@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use latte_agent_core::session::SessionManager;
 use tokio::sync::Semaphore;
-use tokio::time::timeout as tokio_timeout;
 
 /// Max concurrent `delegate` tool calls per manager session.
 const DEFAULT_DELEGATE_CONCURRENCY: usize = 4;
@@ -1477,6 +1476,7 @@ async fn build_runner(
                 // handler wraps this so specialist events get the right
                 // `role` field for the trace consumer.
                 Arc::clone(&sink),
+                cli_session_event_tx().clone(),
             )
             .await
             .map_err(|e| format!("delegate tool setup failed: {}", e))?;
@@ -2122,6 +2122,18 @@ fn terminal_ask_answerer() -> AskAnswerer {
     })
 }
 
+async fn answer_while_pending(
+    answerer: &AskAnswerer,
+    choice_id: &str,
+    request: AskRequest,
+) -> Result<Option<String>, ()> {
+    tokio::select! {
+        biased;
+        _ = latte_agent_core::choice::wait_until_closed(choice_id) => Err(()),
+        answer = answerer(request) => Ok(answer),
+    }
+}
+
 /// 订阅 workflow 的事件通道，把阻塞式 `ask` 变成**终端里可回答**的选择器。
 ///
 /// 修的 bug：`register_workflow_tool` 此前把 receiver 绑到 `_rx` 就不管了
@@ -2192,11 +2204,16 @@ fn spawn_cli_workflow_event_consumer_with(
                                 },
                                 options: q.options,
                             };
-                            let Some(answer) = answerer(req).await else {
-                                ui_emit("[ask] stdin 不可用，取消本次提问");
-                                latte_agent_core::choice::cancel(&choice_id);
-                                break;
-                            };
+                            let answer =
+                                match answer_while_pending(&answerer, &choice_id, req).await {
+                                    Ok(Some(answer)) => answer,
+                                    Ok(None) => {
+                                        ui_emit("[ask] stdin 不可用，取消本次提问");
+                                        latte_agent_core::choice::cancel(&choice_id);
+                                        break;
+                                    }
+                                    Err(()) => break,
+                                };
                             if latte_agent_core::choice::resolve_one(&choice_id, &q.id, answer)
                                 .is_err()
                             {
@@ -2227,9 +2244,9 @@ fn spawn_cli_workflow_event_consumer_with(
                         document_markdown,
                         options,
                     };
-                    let answer = match answerer(req).await {
-                        Some(a) => a,
-                        None => {
+                    let answer = match answer_while_pending(&answerer, &choice_id, req).await {
+                        Ok(Some(a)) => a,
+                        Ok(None) => {
                             // stdin EOF / 读失败：不能静默——挂起的工具
                             // 会永远等下去。取消这次 ask，让工具报错退出，
                             // 至少把控制权还给用户。
@@ -2237,6 +2254,7 @@ fn spawn_cli_workflow_event_consumer_with(
                             latte_agent_core::choice::cancel(&choice_id);
                             continue;
                         }
+                        Err(()) => continue,
                     };
                     if !latte_agent_core::choice::resolve(&choice_id, answer) {
                         ui_emit(&format!(
@@ -2878,6 +2896,40 @@ async fn register_workflow_tool(
 // produced by latte-agent run at init and latte-agent checkpoint
 // create on demand. Auto-checkpoint-on-write is deferred.
 // =====================================================================
+enum DelegateWatchdogError {
+    Stalled(String),
+    TimedOut,
+}
+
+async fn watch_delegate_turn<T>(
+    turn: impl std::future::Future<Output = T>,
+    clock: &latte_agent_core::choice::AskWaitScope,
+    pause_gate: &latte_agent_core::pause_gate::AgentPauseGate,
+    activity: &latte_agent_core::activity::ActivityProbe,
+    budget: Duration,
+    stall_timeout: Option<Duration>,
+) -> Result<T, DelegateWatchdogError> {
+    tokio::pin!(turn);
+    loop {
+        tokio::select! {
+            result = &mut turn => return Ok(result),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if pause_gate.is_paused() || clock.is_waiting() {
+                    activity.touch();
+                    continue;
+                }
+                if clock.active_elapsed() >= budget {
+                    return Err(DelegateWatchdogError::TimedOut);
+                }
+                let idle = activity.idle();
+                if stall_timeout.is_some_and(|limit| idle >= limit) {
+                    return Err(DelegateWatchdogError::Stalled(activity.stall_report(idle)));
+                }
+            }
+        }
+    }
+}
+
 async fn register_delegate_tool(
     tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
     merged: Arc<AgentConfig>,
@@ -2886,6 +2938,7 @@ async fn register_delegate_tool(
     delegate_sem: Arc<Semaphore>,
     env_timeout_secs: Option<u64>,
     delegate_sink: Arc<dyn latte_agent_core::trace::TraceSink>,
+    event_tx: tokio::sync::broadcast::Sender<latte_agent_core::controller::ChatEvent>,
 ) -> AnyResult {
     use latte_rs_agent_tools::types::{PropertyType, Tool, ToolInputProperty, ToolInputSchema};
 
@@ -2939,6 +2992,7 @@ async fn register_delegate_tool(
             let sem = Arc::clone(&delegate_sem);
             let env_timeout = env_timeout_secs;
             let sink = Arc::clone(&delegate_sink);
+            let event_tx = event_tx.clone();
             Box::pin(async move {
                 let tool_err = |msg: String| latte_rs_agent_tools::error::ToolError::Other(msg);
                 let role_id = input
@@ -3026,15 +3080,13 @@ async fn register_delegate_tool(
                 // workflow 路径已经有这两样（子会话日志会落盘），
                 // delegate 路径是最后一处遗漏。
                 let (sub_id, sub_sink) = cli_subsession_store().create(&cli_session_id(), &role_id);
-                let _ = cli_session_event_tx().send(
-                    latte_agent_core::controller::ChatEvent::DelegateStarted {
-                        from_role: "manager".into(),
-                        to_role: role_id.clone(),
-                        task: task.clone(),
-                        sub_id: sub_id.clone(),
-                        wf_id: None,
-                    },
-                );
+                let _ = event_tx.send(latte_agent_core::controller::ChatEvent::DelegateStarted {
+                    from_role: "manager".into(),
+                    to_role: role_id.clone(),
+                    task: task.clone(),
+                    sub_id: sub_id.clone(),
+                    wf_id: None,
+                });
                 // sub_sink 内部已 fanout 到 MemorySink + DiskSink，
                 // 不要再包一层 FanoutSink（会把事件写两份进内存）。
                 // 这里与既有的 scoped_sink 并列：前者给子会话日志，
@@ -3048,10 +3100,7 @@ async fn register_delegate_tool(
                         scoped_sink.clone(),
                         sub_sink,
                     ]));
-                // 活性探针（与 UI 的 delegate 路径同一套）：CLI 的 delegate 是
-                // 一次性 `tokio_timeout(timeout_s)`，同样分不清「任务重」和
-                // 「停着不动」。包一层心跳后，超时分支能把「多久没产出」
-                // 写进错误，人不用靠猜。
+                // Track trace activity independently for each specialist.
                 let activity = Arc::new(latte_agent_core::activity::ActivityProbe::new());
                 let specialist_sink: Arc<dyn latte_agent_core::trace::TraceSink> =
                     activity.wrap(specialist_sink_inner);
@@ -3064,7 +3113,7 @@ async fn register_delegate_tool(
                     if let Some(tm) = &specialist_tm {
                         latte_agent_core::controller::register_todo_tool(
                             tm,
-                            cli_session_event_tx().clone(),
+                            event_tx.clone(),
                             role_id.clone(),
                             state.clone(),
                             Some(sub_id.clone()),
@@ -3075,6 +3124,29 @@ async fn register_delegate_tool(
                 } else {
                     None
                 };
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| tool_err("delegate pool shut down".into()))?;
+                let pause_gate = cli_pause_gate();
+                let clock = latte_agent_core::choice::AskWaitScope::new(Some(pause_gate.clone()));
+                if let Some(tm) = &specialist_tm {
+                    if role.allowed_tools.iter().any(|tool| tool == "ask") {
+                        latte_agent_core::controller::register_subagent_ask_tool(
+                            tm,
+                            event_tx.clone(),
+                            latte_agent_core::controller::AskBlocking {
+                                answer_log: None,
+                                role_id: role_id.clone(),
+                                cancel_flag: None,
+                                agent_pause_gate: Some(pause_gate.clone()),
+                            },
+                            std::env::current_dir().map_err(|e| tool_err(e.to_string()))?,
+                            clock.clone(),
+                        )
+                        .map_err(|e| tool_err(format!("register ask for '{role_id}': {e}")))?;
+                    }
+                }
                 let mut runner = match specialist_tm {
                     // unlimited tool rounds — model decides when it's done.
                     // LoopDetector in agent.rs trips on actual stuck patterns.
@@ -3088,13 +3160,10 @@ async fn register_delegate_tool(
                 if let Some(state) = specialist_todo {
                     runner = runner.with_todo_state(state);
                 }
-                // Session 暂停门：CLI 的 `/pause` 也要能冻住 specialist，
-                // 且 `set_deadline` 会据此取暂停基线（暂停期间不算超时）。
-                runner = runner.with_agent_pause_gate(cli_pause_gate());
+                runner = runner.with_agent_pause_gate(pause_gate.clone());
                 let graceful_timeout_s = timeout_s.saturating_sub(timeout_s.min(5)).max(1);
-                runner.set_deadline(
-                    std::time::Instant::now() + Duration::from_secs(graceful_timeout_s),
-                );
+                runner
+                    .set_dispatch_deadline(clock.clone(), Duration::from_secs(graceful_timeout_s));
                 runner.set_request_budget(latte_agent_core::workflow::delegate_request_budget());
                 let msgs = vec![Message {
                     role: MsgRole::User,
@@ -3102,47 +3171,21 @@ async fn register_delegate_tool(
                     tool_call_id: None,
                     tool_calls: None,
                 }];
-                // specialists are already running).
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|_| tool_err("delegate pool shut down".into()))?;
-                // Run the specialist with a wall-clock timeout + stall watchdog.
-                //
-                // 只挂一个 `tokio_timeout` 分不清「任务重」和「停着不动」：实测
-                // ui-1339475，UI 侧的分派在入口 park 了 3 小时才被判超时。CLI 这
-                // 边用同一个活性探针，两条判据并行——
-                //   - 墙钟：总量兜底（暂停期间由 runner 内部 deadline 扣除）；
-                //   - 心跳：超过 `LATTE_AGENT_STALL_TIMEOUT_SECS` 没有任何 trace
-                //     事件就判 stall，暂停中 / 等答题不算（`stalled` 分支）。
-                let run_fut = async {
-                    let turn = runner.run_turn(&msgs, None);
-                    tokio::pin!(turn);
-                    loop {
-                        tokio::select! {
-                            r = &mut turn => break Ok(r),
-                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                                let waiting = cli_pause_gate().is_paused()
-                                    || latte_agent_core::choice::has_pending_for(&role_id);
-                                if waiting {
-                                    activity.touch();
-                                    continue;
-                                }
-                                let Some(limit) = latte_agent_core::activity::stall_timeout() else {
-                                    continue;
-                                };
-                                if activity.idle() >= limit {
-                                    break Err(activity.stall_report(activity.idle()));
-                                }
-                            }
-                        }
-                    }
-                };
-                let response = match tokio_timeout(Duration::from_secs(timeout_s), run_fut).await {
-                    Ok(Ok(Ok(resp))) => resp,
-                    Ok(Err(report)) => {
+                activity.touch();
+                let response = match watch_delegate_turn(
+                    runner.run_turn(&msgs, None),
+                    &clock,
+                    &pause_gate,
+                    &activity,
+                    Duration::from_secs(timeout_s),
+                    latte_agent_core::activity::stall_timeout(),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => response,
+                    Err(DelegateWatchdogError::Stalled(report)) => {
                         eprintln!("  ← {} stalled（{}）", role_id, report);
-                        let _ = cli_session_event_tx().send(
+                        let _ = event_tx.send(
                             latte_agent_core::controller::ChatEvent::DelegateFinished {
                                 from_role: "manager".into(),
                                 to_role: role_id.clone(),
@@ -3157,11 +3200,11 @@ async fn register_delegate_tool(
                             role_id, report
                         )));
                     }
-                    Ok(Ok(Err(e))) => {
+                    Ok(Err(e)) => {
                         eprintln!("  ← {} failed: {}", role_id, e);
                         // 失败路径也要补 DelegateFinished——否则消费端的
                         // 分派记录永远停在「执行中」（UI 侧同样约定）。
-                        let _ = cli_session_event_tx().send(
+                        let _ = event_tx.send(
                             latte_agent_core::controller::ChatEvent::DelegateFinished {
                                 from_role: "manager".into(),
                                 to_role: role_id.clone(),
@@ -3173,19 +3216,19 @@ async fn register_delegate_tool(
                         );
                         return Err(tool_err(format!("delegate to '{}' failed: {}", role_id, e)));
                     }
-                    Err(_) => {
+                    Err(DelegateWatchdogError::TimedOut) => {
                         let idle = activity.idle();
                         let report = activity.stall_report(idle);
                         eprintln!(
                             "  ← {} timed out after {}s（{}）",
                             role_id, timeout_s, report
                         );
-                        let _ = cli_session_event_tx().send(
+                        let _ = event_tx.send(
                             latte_agent_core::controller::ChatEvent::DelegateFinished {
                                 from_role: "manager".into(),
                                 to_role: role_id.clone(),
                                 status: "timeout".into(),
-                                summary: format!("{timeout_s}s wall-clock timeout（{report}）"),
+                                summary: format!("{timeout_s}s active-work timeout（{report}）"),
                                 sub_id: sub_id.clone(),
                                 wf_id: None,
                             },
@@ -3204,16 +3247,14 @@ async fn register_delegate_tool(
                     response.len(),
                     elapsed.as_secs_f64(),
                 );
-                let _ = cli_session_event_tx().send(
-                    latte_agent_core::controller::ChatEvent::DelegateFinished {
-                        from_role: "manager".into(),
-                        to_role: role_id.clone(),
-                        status: "ok".into(),
-                        summary: response.clone(),
-                        sub_id: sub_id.clone(),
-                        wf_id: None,
-                    },
-                );
+                let _ = event_tx.send(latte_agent_core::controller::ChatEvent::DelegateFinished {
+                    from_role: "manager".into(),
+                    to_role: role_id.clone(),
+                    status: "ok".into(),
+                    summary: response.clone(),
+                    sub_id: sub_id.clone(),
+                    wf_id: None,
+                });
                 Ok(serde_json::json!({
                     "role": role_id,
                     "response": response,
@@ -4178,6 +4219,175 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 
+    #[tokio::test]
+    async fn cli_delegate_ask_reaches_the_model_and_returns_the_terminal_answer() {
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let reply = |message, finish_reason| {
+            serde_json::json!({
+                "id":"cli-delegate-test", "object":"chat.completion", "created":0, "model":"stub",
+                "choices":[{"index":0,"message":message,"finish_reason":finish_reason}],
+                "usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}
+            })
+        };
+        Mock::given(method("POST"))
+            .and(|request: &Request| {
+                let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                request["tools"].as_array().is_some_and(|tools| {
+                    tools.iter().any(|tool| tool["function"]["name"] == "ask" || tool["name"] == "ask")
+                })
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+                serde_json::json!({"role":"assistant","content":null,"tool_calls":[{
+                    "id":"ask-terminal","type":"function","function":{"name":"ask","arguments":serde_json::json!({
+                        "question":"Which terminal option?","options":[{"label":"continue","description":"Go ahead"}]
+                    }).to_string()}
+                }]}), "tool_calls",
+            )))
+            .up_to_n_times(1)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+                serde_json::json!({"role":"assistant","content":"The terminal specialist finished successfully."}), "stop",
+            )))
+            .mount(&server).await;
+        let mut cfg = AgentConfig::default();
+        cfg.models.models = vec![serde_json::from_value(serde_json::json!({
+            "name":"stub", "api":"openai", "provider":"test", "base_url":server.uri(),
+            "api_key":"test-key", "context_window":32000, "max_tokens":256, "tier":"standard"
+        }))
+        .unwrap()];
+        let role = serde_json::from_value(serde_json::json!({
+            "id":"terminal-ask-worker", "name":"Terminal worker", "category":"execution",
+            "model_tier":"standard", "model_chain":["stub"], "tools":["ask"]
+        }))
+        .unwrap();
+        cfg.roles.insert("terminal-ask-worker".into(), role);
+        let resolver = Arc::new(ModelResolver::from_config(&cfg).unwrap());
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let consumer = spawn_cli_workflow_event_consumer_with(
+            rx,
+            canned_answerer(Some("unique terminal answer")),
+        );
+        let tm = build_tool_manager(&[]).await.unwrap();
+        register_delegate_tool(
+            &tm,
+            Arc::new(cfg),
+            resolver,
+            GenerateParams::default(),
+            Arc::new(Semaphore::new(2)),
+            Some(15),
+            Arc::new(latte_agent_core::trace::NullSink),
+            tx,
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            tm.execute(
+                "delegate",
+                serde_json::json!({
+                    "role":"terminal-ask-worker", "task":"clarify this terminal task"
+                }),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result["response"].as_str().unwrap().contains("finished successfully"));
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| {
+                String::from_utf8_lossy(&request.body).contains("unique terminal answer")
+            }));
+        consumer.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_terminal_question_releases_input_for_the_next_dispatch() {
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let (opened, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+        let answerer: AskAnswerer = Arc::new(move |req| {
+            let opened = opened.clone();
+            Box::pin(async move {
+                opened.send(req.question.clone()).unwrap();
+                if req.question == "first dispatch" {
+                    std::future::pending().await
+                } else {
+                    Some("answer for second dispatch".into())
+                }
+            })
+        });
+        let task = spawn_cli_workflow_event_consumer_with(rx, answerer);
+        let request = |id, question: &str| {
+            let mut event = choice_event(id, true, false);
+            if let latte_agent_core::controller::ChatEvent::ChoiceRequested {
+                question: text, ..
+            } = &mut event
+            {
+                *text = question.into();
+            }
+            let answer = latte_agent_core::choice::register(id, event.clone(), tx.clone());
+            tx.send(event).unwrap();
+            answer
+        };
+        let first = request("choice-cli-first-dispatch", "first dispatch");
+        let second = request("choice-cli-second-dispatch", "second dispatch");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), prompts.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("first dispatch")
+        );
+        latte_agent_core::choice::cancel("choice-cli-first-dispatch");
+        assert!(first.await.is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), second)
+                .await
+                .unwrap()
+                .unwrap(),
+            "answer for second dispatch"
+        );
+        assert_eq!(prompts.recv().await.as_deref(), Some("second dispatch"));
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_delegate_watchdog_excludes_session_pause() {
+        let gate = latte_agent_core::pause_gate::AgentPauseGate::new("terminal-test");
+        gate.pause();
+        let clock = latte_agent_core::choice::AskWaitScope::new(Some(gate.clone()));
+        let probe = latte_agent_core::activity::ActivityProbe::new();
+        let watchdog = watch_delegate_turn(
+            std::future::pending::<()>(),
+            &clock,
+            &gate,
+            &probe,
+            Duration::from_millis(100),
+            Some(Duration::from_millis(1000)),
+        );
+        tokio::pin!(watchdog);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), watchdog.as_mut())
+                .await
+                .is_err()
+        );
+        gate.resume();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), watchdog)
+                .await
+                .unwrap(),
+            Err(DelegateWatchdogError::TimedOut)
+        ));
+    }
+
     /// 多题 ask（learn_loop quiz）：逐题作答，收齐后等待方拿到 `1. a\n2. b`。
     #[tokio::test]
     async fn multi_question_ask_is_answered_per_question() {
@@ -4578,7 +4788,8 @@ mod tests {
         // 期间照算超时，正是 ui-1339475 那 6 小时的同类问题），并且时间预算
         // 到期时能把「多久没有产出」讲清楚。
         assert!(
-            body.contains("with_agent_pause_gate(cli_pause_gate())"),
+            body.contains("with_agent_pause_gate(pause_gate.clone())")
+                && body.contains("let pause_gate = cli_pause_gate()"),
             "CLI specialist 必须共享 session 暂停门"
         );
         assert!(

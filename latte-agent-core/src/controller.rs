@@ -8103,7 +8103,7 @@ pub fn register_ask_tool(
     register_ask_tool_inner(tm, event_tx, role_id, blocking, persist, project_cwd, None)
 }
 
-pub(crate) fn register_subagent_ask_tool(
+pub fn register_subagent_ask_tool(
     tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
     event_tx: broadcast::Sender<ChatEvent>,
     blocking: AskBlocking,

@@ -54,7 +54,7 @@
 
 Web Chat 的 `delegate` 可在排队、运行和等待 Advisor 返回审查时按 `sub_id` 取消。角色工具清单包含 `ask` 时，子代理可通过父会话提问并等待回答。回复按问题 ID 投递，取消分派会关闭它的挂起问题。各分派独立判断是否正在等待回答。 [问答 API](api-reference.md#post-apichatchoice-answer)
 
-终端 `latte-agent chat` 的核心工作流已有阻塞问答消费者，终端普通 `delegate` 的 `ask` 支持待补。 [终端委派问题](agent-flow-audit.md#5b-终端普通委派缺少-ask-且等待判断未隔离)
+终端 `latte-agent chat` 的核心工作流和普通 `delegate` 都可在终端回答阻塞问答。普通委派的有效工作时长扣除会话暂停与本次问答等待时间。
 
 ### 检查与返工
 

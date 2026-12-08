@@ -28,33 +28,106 @@
 //! plan 弹窗就会永久静音 advisor、永久冻结超时熔断。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::controller::ChatEvent;
+use crate::pause_gate::AgentPauseGate;
 
 /// One dispatch owns one scope, including steps with no persisted subsession.
-/// A role or a session alone cannot identify a concurrent dispatch.
-#[derive(Clone, Default)]
-pub(crate) struct AskWaitScope(Arc<AtomicUsize>);
+#[derive(Clone)]
+pub struct AskWaitScope(Arc<AskWaitClock>);
 
-impl AskWaitScope {
-    pub(crate) fn is_waiting(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != 0
-    }
+struct AskWaitClock {
+    started: Instant,
+    pause_gate: Option<Arc<AgentPauseGate>>,
+    paused_baseline: Duration,
+    waiting: Mutex<AskWaitTimeline>,
+}
 
-    pub(crate) fn enter(&self) -> AskWaitGuard<'_> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        AskWaitGuard(&self.0)
+#[derive(Default)]
+struct AskWaitTimeline {
+    count: usize,
+    since: Duration,
+    elapsed: Duration,
+}
+
+impl Default for AskWaitScope {
+    fn default() -> Self {
+        Self::new(None)
     }
 }
 
-pub(crate) struct AskWaitGuard<'a>(&'a AtomicUsize);
+impl AskWaitScope {
+    /// Start a dispatch clock that excludes session pause and time awaiting answers.
+    pub fn new(pause_gate: Option<Arc<AgentPauseGate>>) -> Self {
+        let paused_baseline = pause_gate
+            .as_ref()
+            .map(|gate| gate.total_paused())
+            .unwrap_or_default();
+        Self(Arc::new(AskWaitClock {
+            started: Instant::now(),
+            pause_gate,
+            paused_baseline,
+            waiting: Mutex::new(AskWaitTimeline::default()),
+        }))
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.0.waiting.lock().unwrap().count != 0
+    }
+
+    pub fn active_elapsed(&self) -> Duration {
+        let waiting = self.0.waiting.lock().unwrap();
+        let now = self.elapsed_without_pause();
+        let ongoing = if waiting.count == 0 {
+            Duration::ZERO
+        } else {
+            now.saturating_sub(waiting.since)
+        };
+        now.saturating_sub(waiting.elapsed + ongoing)
+    }
+
+    fn elapsed_without_pause(&self) -> Duration {
+        let paused = self
+            .0
+            .pause_gate
+            .as_ref()
+            .map(|gate| gate.total_paused())
+            .unwrap_or_default();
+        self.0
+            .started
+            .elapsed()
+            .saturating_sub(paused.saturating_sub(self.0.paused_baseline))
+    }
+
+    pub(crate) fn enter(&self) -> AskWaitGuard<'_> {
+        let mut waiting = self.0.waiting.lock().unwrap();
+        if waiting.count == 0 {
+            waiting.since = self.elapsed_without_pause();
+        }
+        waiting.count += 1;
+        AskWaitGuard { scope: self }
+    }
+}
+
+pub(crate) struct AskWaitGuard<'a> {
+    scope: &'a AskWaitScope,
+}
 
 impl Drop for AskWaitGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut waiting = self.scope.0.waiting.lock().unwrap();
+        waiting.count -= 1;
+        if waiting.count == 0 {
+            let elapsed = self
+                .scope
+                .elapsed_without_pause()
+                .saturating_sub(waiting.since);
+            waiting.elapsed += elapsed;
+        }
     }
 }
 
@@ -68,6 +141,7 @@ struct Pending {
     /// `same_channel` 判归属，不必把 session_id 一路透传到工具层。
     chan: broadcast::Sender<ChatEvent>,
     notify_cancel: bool,
+    closed: CancellationToken,
     /// 多题弹框期待的题目 id 列表（按题序）。空 = 单题形态。
     ///
     /// 收齐判定的依据：只有 [`expected`] 里每一个 id 都在 [`collected`]
@@ -266,6 +340,7 @@ pub(crate) fn register_with_cancel_notice(
             event,
             chan,
             notify_cancel,
+            closed: CancellationToken::new(),
             expected,
             collected: HashMap::new(),
         },
@@ -286,6 +361,18 @@ pub fn pending_for_channel(chan: &broadcast::Sender<ChatEvent>) -> Vec<ChatEvent
     out.into_iter().map(|(_, ev)| ev.clone()).collect()
 }
 
+/// Resolves when this prompt is answered, cancelled, or already absent.
+pub async fn wait_until_closed(choice_id: &str) {
+    let closed = PENDING
+        .lock()
+        .unwrap()
+        .get(choice_id)
+        .map(|p| p.closed.clone());
+    if let Some(closed) = closed {
+        closed.cancelled().await;
+    }
+}
+
 /// 投递用户答案。返回 `false` 表示没有匹配的挂起提问（已回答 / 已
 /// 超时清理 / 未知 id）——调用方应据此回 404 让前端降级。
 pub fn resolve(choice_id: &str, answer: String) -> bool {
@@ -293,6 +380,7 @@ pub fn resolve(choice_id: &str, answer: String) -> bool {
         Some(p) => {
             // 等待方可能已被取消（cancel/超时后 Receiver 已 drop），
             // 发送失败也视为"已送达不了"，按无挂起处理。
+            p.closed.cancel();
             p.answer.send(answer).is_ok()
         }
         None => false,
@@ -321,6 +409,7 @@ pub fn resolve_one(choice_id: &str, question_id: &str, answer: String) -> Result
     // 单题形态没有 expected：按整体答案处理，保持既有语义。
     if p.expected.is_empty() {
         let p = g.remove(choice_id).expect("just checked");
+        p.closed.cancel();
         return Ok(p.answer.send(answer).is_ok());
     }
     if !p.expected.iter().any(|id| id == question_id) {
@@ -341,16 +430,20 @@ pub fn resolve_one(choice_id: &str, question_id: &str, answer: String) -> Result
         .map(|(i, (_, a))| format!("{}. {a}", i + 1))
         .collect::<Vec<_>>()
         .join("\n");
+    p.closed.cancel();
     Ok(p.answer.send(joined).is_ok())
 }
 
 /// 超时或取消时清理挂起项，避免泄漏。
 pub fn cancel(choice_id: &str) {
     let pending = PENDING.lock().unwrap().remove(choice_id);
-    if let Some(pending) = pending.filter(|p| p.notify_cancel) {
-        let _ = pending.chan.send(ChatEvent::ChoiceCancelled {
-            choice_id: choice_id.into(),
-        });
+    if let Some(pending) = pending {
+        pending.closed.cancel();
+        if pending.notify_cancel {
+            let _ = pending.chan.send(ChatEvent::ChoiceCancelled {
+                choice_id: choice_id.into(),
+            });
+        }
     }
 }
 
@@ -384,6 +477,24 @@ pub fn has_pending_for(role_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ask_clock_excludes_overlapping_pause_and_answer_wait() {
+        let gate = AgentPauseGate::new("ask test");
+        let waiting = AskWaitScope::new(Some(gate.clone()));
+        let sibling = AskWaitScope::new(Some(gate.clone()));
+        let ask = waiting.enter();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.pause();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(waiting.active_elapsed() < Duration::from_millis(10));
+        assert!(sibling.active_elapsed() >= Duration::from_millis(20));
+        drop(ask);
+        gate.resume();
+        let before = waiting.active_elapsed();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(waiting.active_elapsed().saturating_sub(before) >= Duration::from_millis(20));
+    }
 
     /// 测试用弹框快照 + 独立通道。
     fn fixture(choice_id: &str) -> (ChatEvent, broadcast::Sender<ChatEvent>) {

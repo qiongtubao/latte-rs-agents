@@ -2,22 +2,13 @@
 
 本清单覆盖工具、Skill、CLI 与 Web 工作流、fork、子会话、Advisor 和任务返工。初审基线为 `ba09f35`，修复状态按当前实现记录。使用入口和执行流程见[功能清单](agent-feature-inventory.md)。
 
-当前 **11 项已修复、2 项功能问题待处理，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
+当前 **12 项已修复、1 项功能问题待处理，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
 
 ## 待处理
 
 | 顺序 | 编号 | 优先级 | 问题 | 用户影响 |
 | --- | --- | --- | --- | --- |
-| 1 | [5b](#5b-终端普通委派缺少-ask-且等待判断未隔离) | P2 | 终端普通委派缺少 `ask`，且等待判断未隔离 | 角色无法在普通委派中澄清需求，同角色的其他问答可能延后停滞检测 |
-| 2 | [8](#8-全局-skill-覆盖路径尚未接入) | P2 | 全局 Skill 覆盖路径尚未接入 | 全局同名文件无法覆盖内建 Skill，缺失 Skill 会被静默跳过 |
-
-### 5b. 终端普通委派缺少 ask 且等待判断未隔离
-
-`latte-agent chat` 的普通委派单独组装子 runner，尚未注册角色声明的 `ask`。终端已有工作流问答消费者，但普通委派仍按角色名判断等待，同一角色的其他问答会影响停滞检测。外层固定墙钟超时也会计入暂停时间。 [终端问答消费者](../latte-agent-cli/src/commands/chat.rs#L1925) · [子 runner 工具注册](../latte-agent-cli/src/commands/chat.rs#L3063) · [等待与超时](../latte-agent-cli/src/commands/chat.rs#L3125)
-
-**修复方案。** 复用阻塞 `ask` 注册和执行实例的等待状态，将问题接入终端会话消费者，并明确暂停、等答期间各项超时的计时规则。
-
-**验收。** 用终端 mock 回答器验证同角色分派各自接收回答，只有实际等答的分派暂停停滞检测。覆盖终端暂停后恢复，以及取消后释放问题。
+| 1 | [8](#8-全局-skill-覆盖路径尚未接入) | P2 | 全局 Skill 覆盖路径尚未接入 | 全局同名文件无法覆盖内建 Skill，缺失 Skill 会被静默跳过 |
 
 ### 8. 全局 Skill 覆盖路径尚未接入
 
@@ -42,6 +33,7 @@ Skill 解析查找项目 `prompts/`、运行时 `CARGO_MANIFEST_DIR` 指定位�
 | 11 | P1 | Web 终止分派在取消登记锁内同时校验父会话和分派 ID。错配返回 `404`，目标与兄弟分派继续运行。 [接口回归](../latte-agent-ui-server/src/api.rs#L5643) | 已验证 |
 | 9 | P1 | 临时授权在本轮及本轮 Advisor 重试中可用，成功、错误和取消退出都会回收。两轮模型请求回归确认角色固定工具仍可用。 [工具回归](../latte-agent-core/src/controller.rs#L19735) | 已验证 |
 | 10 | P2 | fork 持久化共享工作树归属，历史 fork 可从既有路径恢复归属。最后一个会话退出后按源会话归属清理，未合并成果保留在分支。 [删除顺序及重启回归](../latte-agent-ui-server/src/api.rs#L2753) | 已验证 |
+| 5b | P2 | 终端普通委派可阻塞提问，答案按问题 ID 回到子会话。取消会释放终端输入。每条分派的超时和停滞检测独立计算，问答等待与会话暂停期间暂停计时。 [终端问答回归](../latte-agent-cli/src/commands/chat.rs#L4223) · [时钟回归](../latte-agent-core/src/choice.rs#L482) | 已验证 |
 
 自定义工作流可用 `loop_verdict_values` 启用结构化关卡。旧自由文本关卡沿用原匹配规则。看板自定义 `code_review` 的终审须提供独立的 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT` 行。 [工作流配置示例](../config/workflows/tdd_development.toml) · [终审配置示例](../config/workflows/code_review.toml)
 

@@ -1752,6 +1752,7 @@ pub struct AgentRunner {
     /// 照样弹出 `TimeoutWarning`（900s）——用户看到的是「它卡住了」，
     /// 真相是「它在等你」，而且再等下去会撞 3h 硬上限把整步判死。
     deadline: Option<Deadline>,
+    dispatch_deadline: Option<(crate::choice::AskWaitScope, Duration)>,
     /// 单个 turn 的模型请求次数预算（软上限）。见 [`AgentRunner::set_request_budget`]。
     request_budget: Option<usize>,
     /// 单个 turn 最多允许启动多少个模型发出的工具调用。检查发生在整批
@@ -3658,6 +3659,7 @@ impl AgentRunner {
             step_journal: None,
             resume_step: None,
             deadline: None,
+            dispatch_deadline: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -3714,6 +3716,7 @@ impl AgentRunner {
             step_journal: None,
             resume_step: None,
             deadline: None,
+            dispatch_deadline: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -3762,6 +3765,7 @@ impl AgentRunner {
             step_journal: None,
             resume_step: None,
             deadline: None,
+            dispatch_deadline: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -4878,6 +4882,13 @@ impl AgentRunner {
             dl = dl.with_pause_baseline(gate);
         }
         self.deadline = Some(dl);
+        self.dispatch_deadline = None;
+    }
+
+    /// Use the same active-work clock for the runner and its dispatch watchdog.
+    pub fn set_dispatch_deadline(&mut self, clock: crate::choice::AskWaitScope, budget: Duration) {
+        self.deadline = None;
+        self.dispatch_deadline = Some((clock, budget));
     }
 
     /// Get a reference to the agent.
@@ -5435,15 +5446,20 @@ impl AgentRunner {
             }
             // Deadline 检查（对齐 oh-my-pi `isDeadlineExceeded`）：
             // 每个 model call 前检查，超时时优雅退出、返回已有 partial。
-            if let Some(dl) = self.deadline {
-                if dl.expired(self.agent_pause_gate.as_deref()) {
-                    tracing::info!(
-                        round,
-                        "deadline exceeded, returning partial output or error"
-                    );
-                    deadline_hit = true;
-                    break;
-                }
+            let expired = self
+                .deadline
+                .is_some_and(|deadline| deadline.expired(self.agent_pause_gate.as_deref()))
+                || self
+                    .dispatch_deadline
+                    .as_ref()
+                    .is_some_and(|(clock, budget)| clock.active_elapsed() >= *budget);
+            if expired {
+                tracing::info!(
+                    round,
+                    "deadline exceeded, returning partial output or error"
+                );
+                deadline_hit = true;
+                break;
             }
             if let Some(soft) = self.request_budget {
                 if round >= request_budget_hard(soft) {
