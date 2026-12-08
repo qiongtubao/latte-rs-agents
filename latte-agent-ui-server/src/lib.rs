@@ -60,6 +60,7 @@ pub mod workflows;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::routing::{get, post};
@@ -301,7 +302,7 @@ impl UiBackend {
     ///
     /// 返回新 session 的 id。失败（controller spawn 失败）时不留半成品。
     pub async fn bootstrap_default_session(&self) -> Result<String, String> {
-        let session_id = format!("ui-{}-{}", std::process::id(), unix_ts_millis());
+        let session_id = allocate_session_id();
         let handle = sessions::create_session_handle(
             session_id.clone(),
             &self.initial_role,
@@ -635,6 +636,16 @@ async fn doc_graph_index_loop(cwd: PathBuf) {
 pub(crate) struct AppState {
     backend: Arc<UiBackend>,
     static_dir: Option<PathBuf>,
+}
+
+fn allocate_session_id() -> String {
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "ui-{}-{}-{}",
+        std::process::id(),
+        unix_ts_millis(),
+        SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub(crate) fn unix_ts_millis() -> u64 {

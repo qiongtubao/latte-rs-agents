@@ -28,6 +28,8 @@
 
 ### 4. 同一毫秒内并发 fork 可以生成相同 session ID
 
+并发 ID 冲突已修复。Web 会话的各创建入口共享进程内原子序号。并发回归覆盖 16 个 fork 的独立历史及重启恢复。 [会话 ID 分配器](../latte-agent-ui-server/src/lib.rs)
+
 普通会话创建使用毫秒时间加原子序号，fork 仅用进程号和毫秒时间。两个调用取到同一毫秒值时会使用同一个会话 ID、历史文件及 map 键，最后插入的 handle 覆盖前一个。同一源码还在 fork 历史写入失败时只记录日志，继续返回成功，重启可见历史可能比创建时更短。 [普通 ID 分配](../latte-agent-ui-server/src/api.rs#L186) · [fork ID 与注册](../latte-agent-ui-server/src/api.rs#L285) · [fork 落盘](../latte-agent-ui-server/src/sessions.rs#L963)
 
 **修复与验收。** 让所有创建入口共用 ID 分配器。fork 先完整写入临时文件，完成初始化后原子发布并登记 handle，失败清理临时文件并显式报错。固定时钟并发创建两个 fork，验收 ID、文件和历史均独立，再用写入失败和重启恢复场景验证边界。

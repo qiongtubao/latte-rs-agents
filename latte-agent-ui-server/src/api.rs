@@ -154,13 +154,7 @@ pub async fn create_session(b: &UiBackend) -> Result<SessionInfo, ApiError> {
 /// 面向用户的新建会话：为它按 session id 建独立工作空间（git 仓库 → worktree，
 /// 否则空目录），删除会话时随之删除。建失败降级为项目 cwd，不阻断。
 pub async fn create_session_with_workspace(b: &UiBackend) -> Result<SessionInfo, ApiError> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let session_id = format!(
-        "ui-{}-{}-w{}",
-        std::process::id(),
-        crate::unix_ts_millis(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
+    let session_id = crate::allocate_session_id();
     let cwd = b.cwd.clone();
     let sid = session_id.clone();
     let ws = tokio::task::spawn_blocking(move || {
@@ -187,14 +181,7 @@ pub async fn create_session_in(
     b: &UiBackend,
     agent_cwd: Option<&std::path::Path>,
 ) -> Result<SessionInfo, ApiError> {
-    static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let session_id = format!(
-        "ui-{}-{}-{}",
-        std::process::id(),
-        crate::unix_ts_millis(),
-        SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    create_session_with_id(b, session_id, agent_cwd).await
+    create_session_with_id(b, crate::allocate_session_id(), agent_cwd).await
 }
 
 async fn create_session_with_id(
@@ -282,7 +269,6 @@ pub async fn fork_session(
         src_base.chars().take(40).collect::<String>()
     ));
 
-    let new_id = format!("ui-{}-{}", std::process::id(), crate::unix_ts_millis());
     // 隔离会话的 fork 继承它的工作树：分叉出来的会话必须看到与继承的对话
     // 历史一致的文件状态。工作树已被回收（任务归档过）时退回项目 cwd。
     let src_agent_cwd = src.agent_cwd();
@@ -292,7 +278,7 @@ pub async fn fork_session(
         None
     };
     let handle = create_forked_handle(
-        new_id.clone(),
+        crate::allocate_session_id(),
         &initial_role,
         &b.merged,
         &b.resolver,
@@ -2680,6 +2666,57 @@ mod tests {
             agents_config: ".latte/agents.d".into(),
         })
         .expect("backend")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_forks_keep_distinct_ids_and_histories() {
+        const FORK_COUNT: usize = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(test_backend(dir.path()));
+        let source = create_session(&backend).await.unwrap();
+        let events: Vec<_> = (0..FORK_COUNT)
+            .map(|index| {
+                serde_json::json!({ "type": "UserMessage", "text": format!("Message {index}") })
+            })
+            .collect();
+        let start = Arc::new(tokio::sync::Barrier::new(FORK_COUNT));
+        let mut forks = tokio::task::JoinSet::new();
+        for end in 1..=FORK_COUNT {
+            let backend = backend.clone();
+            let source_id = source.session_id.clone();
+            let prefix = events[..end].to_vec();
+            let start = start.clone();
+            forks.spawn(async move {
+                start.wait().await;
+                let fork = fork_session(&backend, &source_id, prefix.clone())
+                    .await
+                    .unwrap();
+                (fork.session_id, prefix)
+            });
+        }
+
+        let mut branches = HashMap::new();
+        while let Some(branch) = forks.join_next().await {
+            let (id, prefix) = branch.unwrap();
+            assert_ne!(id, source.session_id);
+            assert!(
+                branches.insert(id.clone(), prefix).is_none(),
+                "duplicate fork ID: {id}"
+            );
+        }
+        assert_eq!(branches.len(), FORK_COUNT);
+
+        let restored = test_backend(dir.path());
+        for (id, prefix) in branches {
+            for backend in [backend.as_ref(), &restored] {
+                let history: Vec<_> = session_history(backend, &id)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event["type"] == "UserMessage")
+                    .collect();
+                assert_eq!(history, prefix, "fork {id} must retain its own history");
+            }
+        }
     }
 
     #[test]
