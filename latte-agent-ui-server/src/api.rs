@@ -237,6 +237,8 @@ pub async fn fork_session(
     source_session_id: &str,
     events: Vec<serde_json::Value>,
 ) -> Result<SessionInfo, ApiError> {
+    // A fork must publish its workspace reference before deletion can release it.
+    let _workspace_guard = b.session_fork_delete.read().await;
     // 源 session 必须存在（拿 initial_role + label 派生）。
     let src = resolve_session(b, Some(source_session_id))?;
     let initial_role = src.initial_role.clone();
@@ -284,6 +286,7 @@ pub async fn fork_session(
         &b.resolver,
         &b.cwd,
         inherited_cwd,
+        inherited_cwd.and_then(|cwd| session_workspace_owner(b, &src, cwd)),
         &b.subsession_store,
         event_lines,
         initial_history,
@@ -405,10 +408,35 @@ pub fn session_history(b: &UiBackend, id: &str) -> Result<Vec<serde_json::Value>
     Ok(events)
 }
 
+fn session_workspace_owner(b: &UiBackend, handle: &SessionHandle, root: &Path) -> Option<String> {
+    if let Some(owner) = handle.workspace_owner() {
+        return Some(owner);
+    }
+    // Old fork metadata persisted only the cwd. Match the names used by ordinary
+    // workspaces and keep task-owned trees on their existing cleanup path.
+    let owner = root.file_name()?.to_str()?;
+    if owner == handle.session_id && root != b.cwd {
+        return Some(owner.into());
+    }
+    let mut parts = owner.strip_prefix("ui-")?.split('-');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let timestamp = parts.next()?.parse::<u64>().ok()?;
+    let seq = parts.next()?;
+    if pid != 0 && timestamp != 0
+        && seq.strip_prefix('w').unwrap_or(seq).parse::<u64>().is_ok()
+        && parts.next().is_none()
+        && b.tasks.read().task_owning_worktree(root).is_none()
+    {
+        return Some(owner.into());
+    }
+    None
+}
+
 /// 删除 session：停掉它的 controller（恢复未激活的 no-op）并删
 /// 落盘文件。UI 在删除当前活跃 session 之前会先切到别的 session
 /// （或新建一个）。
 pub async fn delete_session(b: &UiBackend, id: &str) -> Result<(), ApiError> {
+    let _workspace_guard = b.session_fork_delete.write().await;
     let removed = b.sessions.write().remove(id);
     match removed {
         Some(h) => {
@@ -452,12 +480,14 @@ pub async fn delete_session(b: &UiBackend, id: &str) -> Result<(), ApiError> {
                 .values()
                 .any(|o| o.agent_cwd() == agent_cwd)
             {
-                if let Some(branch) =
-                    latte_agent_core::task_worktree::TaskWorktree::remove_session_workspace(
-                        &b.cwd, id, &agent_cwd,
-                    )
-                {
-                    eprintln!("[sessions] 会话 {id} 有未合并的改动，已保留在分支 {branch}");
+                if let Some(owner) = session_workspace_owner(b, &h, &agent_cwd) {
+                    if let Some(branch) =
+                        latte_agent_core::task_worktree::TaskWorktree::remove_session_workspace(
+                            &b.cwd, &owner, &agent_cwd,
+                        )
+                    {
+                        eprintln!("[sessions] 会话 {owner} 有未合并的改动，已保留在分支 {branch}");
+                    }
                 }
             }
             // 任务隔离会话：连它的 worktree 一起回收（树 + 分支）。
@@ -2715,6 +2745,81 @@ mod tests {
                     .filter(|event| event["type"] == "UserMessage")
                     .collect();
                 assert_eq!(history, prefix, "fork {id} must retain its own history");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_session_workspace_survives_until_the_last_fork_is_deleted() {
+        use latte_agent_core::task_worktree::TaskWorktree;
+
+        for (delete_source_first, legacy_fork, unmerged_work) in
+            [(false, false, false), (true, false, false), (true, true, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+            };
+            for args in [
+                &["init", "-q", "-b", "main"][..],
+                &["config", "user.name", "Latte Test"],
+                &["config", "user.email", "latte@example.invalid"],
+                &["commit", "--allow-empty", "-qm", "initial"],
+            ] {
+                let output = git(args);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+            }
+            let backend = test_backend(dir.path());
+            let owner = crate::allocate_session_id();
+            let workspace = TaskWorktree::create_session_workspace(dir.path(), &owner).unwrap();
+            assert_ne!(workspace, dir.path());
+            create_session_with_id(&backend, owner.clone(), Some(&workspace)).await.unwrap();
+            let fork = fork_session(
+                &backend,
+                &owner,
+                vec![serde_json::json!({"type":"UserMessage", "text":"shared workspace"})],
+            )
+            .await
+            .unwrap()
+            .session_id;
+            let (first, last) = if delete_source_first { (&owner, &fork) } else { (&fork, &owner) };
+            if unmerged_work {
+                std::fs::write(workspace.join("work.txt"), "preserve this work").unwrap();
+            }
+            delete_session(&backend, first).await.unwrap();
+            assert!(workspace.is_dir());
+            assert_eq!(resolve_session(&backend, Some(last)).unwrap().agent_cwd(), workspace);
+
+            let backend = if delete_source_first {
+                if legacy_fork {
+                    let history = crate::sessions::SessionPersist::dir_for(dir.path())
+                        .join(format!("{fork}.jsonl"));
+                    let contents = std::fs::read_to_string(&history).unwrap();
+                    let (meta, events) = contents.split_once('\n').unwrap();
+                    let mut meta: serde_json::Value = serde_json::from_str(meta).unwrap();
+                    meta.as_object_mut().unwrap().remove("workspace_owner");
+                    std::fs::write(history, format!("{meta}\n{events}")).unwrap();
+                } else {
+                    assert_eq!(resolve_session(&backend, Some(last)).unwrap().workspace_owner(), Some(owner.clone()));
+                }
+                drop(backend);
+                test_backend(dir.path())
+            } else {
+                backend
+            };
+            delete_session(&backend, last).await.unwrap();
+            assert!(!workspace.exists(), "last reference should release the workspace");
+            let branch = format!("latte/task/{owner}");
+            let output = git(&["show", &format!("{branch}:work.txt")]);
+            if unmerged_work {
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, b"preserve this work");
+            } else {
+                assert!(!git(&["rev-parse", "--verify", &branch]).status.success());
             }
         }
     }

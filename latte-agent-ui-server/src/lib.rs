@@ -124,6 +124,7 @@ pub struct UiBackend {
     /// ChatController + ChatEvent broadcast channel, so chats across
     /// tabs don't pollute each other.
     pub(crate) sessions: Arc<SessionMap>,
+    pub(crate) session_fork_delete: Arc<tokio::sync::RwLock<()>>,
     /// RwLock：角色编辑器（POST /api/roles/config）保存后直接改写内存
     /// 配置，新 session 立即用新配置，无需重启 server。
     pub(crate) merged: Arc<parking_lot::RwLock<AgentConfig>>,
@@ -245,6 +246,7 @@ impl UiBackend {
         );
         let backend = Self {
             sessions: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+            session_fork_delete: Default::default(),
             merged,
             resolver,
             cwd: cwd.clone(),

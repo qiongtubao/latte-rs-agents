@@ -962,6 +962,9 @@ impl TaskWorktree {
         session_id: &str,
         root: &Path,
     ) -> Option<String> {
+        if !safe_task_id(session_id) {
+            return None;
+        }
         let repo = Self::resolve_repo_root(project_root).ok();
         // git 分支下树根按 git 解析出的仓库根派生（可能是 canonical 路径），
         // 与 project_root 直接派生的不一定相同。

@@ -69,6 +69,7 @@ pub(crate) struct SessionPersist {
     /// 隔离会话会把 agent 指回主仓——用户续跑一个隔离任务就直接改到主仓
     /// 工作区，隔离白做。
     agent_cwd: Option<PathBuf>,
+    workspace_owner: Option<String>,
     lines: u64,
     bytes: u64,
     /// 已被显式删除：为 true 时所有落盘追加/compaction 一律静默 no-op，
@@ -102,6 +103,7 @@ impl SessionPersist {
             "initial_role": self.initial_role,
             "created_at_unix_ms": self.created_at_unix_ms,
             "agent_cwd": self.agent_cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "workspace_owner": self.workspace_owner,
         })
         .to_string()
     }
@@ -122,6 +124,9 @@ impl SessionPersist {
             created_at_unix_ms: crate::unix_ts_millis(),
             last_label: None,
             agent_cwd: agent_cwd.map(|p| p.to_path_buf()),
+            workspace_owner: agent_cwd
+                .filter(|root| *root != cwd && root.file_name() == Some(std::ffi::OsStr::new(session_id)))
+                .map(|_| session_id.to_string()),
             lines: 0,
             bytes: 0,
             deleted: false,
@@ -358,6 +363,7 @@ fn load_session_file(path: PathBuf) -> Option<LoadedSession> {
             created_at_unix_ms,
             last_label: label.clone(),
             agent_cwd: agent_cwd.clone(),
+            workspace_owner: meta.get("workspace_owner").and_then(|owner| owner.as_str()).map(str::to_string),
             lines,
             bytes,
             deleted: false,
@@ -911,6 +917,10 @@ impl SessionHandle {
         self.spawn.cwd.clone()
     }
 
+    pub(crate) fn workspace_owner(&self) -> Option<String> {
+        self.persist.as_ref()?.lock().workspace_owner.clone()
+    }
+
     /// agent 的工具工作目录（测试用别名）。
     #[cfg(test)]
     pub(crate) fn agent_cwd_for_test(&self) -> PathBuf {
@@ -1003,6 +1013,7 @@ pub(crate) async fn create_forked_handle(
     // ——那些改动其实在 worktree 里，分叉会话根本看不到，一上手就基于错误
     // 的文件状态继续干。`None` = 与 `cwd` 相同（普通会话的 fork）。
     agent_cwd: Option<&std::path::Path>,
+    workspace_owner: Option<String>,
     subsession_store: &Arc<latte_agent_core::subsession::SubsessionStore>,
     event_lines: Vec<String>,
     initial_history: Vec<latte_ai::models::Message>,
@@ -1012,6 +1023,7 @@ pub(crate) async fn create_forked_handle(
     let mut persist = SessionPersist::create(cwd, &session_id, initial_role, agent_cwd)
         .map_err(|e| format!("prepare fork persistence for '{session_id}': {e}"))?;
     persist.last_label = label.clone();
+    persist.workspace_owner = workspace_owner;
     let staged_fork_history = if event_lines.is_empty() {
         None
     } else {

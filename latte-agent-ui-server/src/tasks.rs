@@ -3388,6 +3388,15 @@ async fn cleanup_worktree_info(
     .map_err(|e| format!("cleanup panic: {e}"))?
 }
 
+impl TaskStore {
+    pub(crate) fn task_owning_worktree(&self, root: &Path) -> Option<String> {
+        self.tasks
+            .values()
+            .find(|task| task.worktree.as_ref().is_some_and(|tree| tree.root == root))
+            .map(|task| task.id.clone())
+    }
+}
+
 /// session 删除时回收它独占的任务工作树。`agent_cwd` = 被删 session 的
 /// agent 工作目录；等于项目 cwd（非隔离）、找不到持有它的任务、或仍有其它
 /// 存活 session 在用同一棵树（rework 复用）时都不动——误删活树比残留更糟。
@@ -3403,14 +3412,7 @@ pub(crate) async fn reclaim_session_worktree(b: &UiBackend, agent_cwd: &Path) {
     {
         return;
     }
-    let owner = {
-        let store = b.tasks.read();
-        store
-            .tasks
-            .values()
-            .find(|t| t.worktree.as_ref().is_some_and(|w| w.root == agent_cwd))
-            .map(|t| t.id.clone())
-    };
+    let owner = b.tasks.read().task_owning_worktree(agent_cwd);
     if let Some(id) = owner {
         cleanup_task_worktree(b, &id, false).await;
     }
