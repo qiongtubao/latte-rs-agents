@@ -60,7 +60,9 @@ output_key = "spec_review"
 max_retries = 1
 # 审查 FAIL → 自动跳回 implement 返工（带本轮审查反馈），直到 PASS 或 3 次迭代耗尽
 loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "FAIL"]
 loop_back_to = "implement"
+loop_no_release_on = "VERDICT: FAIL"
 max_iterations = 3
 prompt = """【不要相信实现报告】你的任务不是复述它说了什么，而是**独立验证**。
 
@@ -74,7 +76,7 @@ prompt = """【不要相信实现报告】你的任务不是复述它说了什�
 4) 实现者 DEVIATIONS 里声明的偏差，判断是否合理。
 
 【输出格式】
-VERDICT: PASS | FAIL
+第一行只写 VERDICT: PASS 或 VERDICT: FAIL，选其一。
 EVIDENCE: 逐条核对结果（计划条目 → 代码位置 → 运行结果）
 GAPS: 缺口清单（缺口 → 影响 → 补救建议；无则写"无"）
 
@@ -106,14 +108,14 @@ ISSUES:
 - Minor: 可选改进
 ASSESSMENT: ✅ 可合入 / ⚠️ 修复 Important 后可合入 / ❌ 必须返工（附返工清单）
 
-最后一行必须是机器可判的闸门行，且与上面的 ASSESSMENT 一致：
-GATE: PASS | REWORK
+最后一行必须是机器可判的闸门行，只写 GATE: PASS 或 GATE: REWORK，并与上面的 ASSESSMENT 一致。
 映射规则（不许偏离）：ASSESSMENT 为 ✅ 可合入 或 ⚠️ 修复 Important 后可合入 → `GATE: PASS`；
 ASSESSMENT 为 ❌ 必须返工 → `GATE: REWORK`。存在任何 Critical 问题时必须 `GATE: REWORK`。"""
 # 质量审查判「必须返工」→ 跳回 implement 重做，直到 PASS 或 3 次迭代耗尽。
 # 此前本步没有任何闸门：reviewer 写「❌ 必须返工」也只是正文，引擎跑完即 ok，
 # 失败被吞成成功（实测 LAT-100：quality_review 产出 ❌ 必须返工，workflow 却判 ok）。
 loop_until = "GATE: PASS"
+loop_verdict_values = ["PASS", "REWORK"]
 loop_back_to = "implement"
 # 迭代耗尽时若仍是 REWORK，直接判死——不许 advisor 复核把带返工清单的硬拒绝
 # 放行成功（见 loop_no_release_on 文档记录的 jemalloc 事故）。

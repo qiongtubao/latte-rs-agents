@@ -32,7 +32,7 @@ struct Cli {
 enum Command {
     Discuss(DiscussCmd),
     Chat(ChatCmd),
-    /// Run a multi-agent discussion using a named workflow
+    /// Run a named discussion or step-based workflow
     Workflow(WorkflowCmd),
     /// Launch the Web UI (axum + SSE + Vite/React frontend).
     /// Runs a chat session through `ChatController` and exposes it via

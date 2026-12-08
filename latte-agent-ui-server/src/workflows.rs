@@ -277,6 +277,7 @@ pub fn def_from_form(form: &WorkflowForm) -> WorkflowDef {
         // 编辑器试运行不落暂存（保存走 toml 原文，不经此函数，
         // 不会丢 toml 里的 staging = true）。
         staging: false,
+        source_dir: None,
         steps: form
             .steps
             .iter()
@@ -309,6 +310,7 @@ pub fn def_from_form(form: &WorkflowForm) -> WorkflowDef {
                 prompt_token_budget: s.prompt_token_budget,
                 prompt_token_ratio: s.prompt_token_ratio,
                 loop_until: None,
+                loop_verdict_values: vec![],
                 loop_back_to: None,
                 // 按病灶路由返工目标（loop_back_routes）同样只在 TOML
                 // 权威版可配；表单编辑器给空 map = 回落 loop_back_to

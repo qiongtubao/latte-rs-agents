@@ -47,7 +47,9 @@ output_key = "build_result"
 max_retries = 1
 # 验证 FAIL → 跳回自身重跑（带本轮失败证据），直到 PASS 或 3 次迭代耗尽。
 loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "FAIL"]
 loop_back_to = "build_and_verify"
+loop_no_release_on = "VERDICT: FAIL"
 max_iterations = 3
 prompt = """按探测结论实际编译并验证，**不许声称"应该能编过"**，必须真跑命令、贴真实输出。
 
@@ -66,7 +68,7 @@ prompt = """按探测结论实际编译并验证，**不许声称"应该能编�
 4) 幂等性：第二次构建应成功且产物完好。
 
 【输出格式】
-VERDICT: PASS | FAIL
+第一行只写 VERDICT: PASS 或 VERDICT: FAIL，选其一。
 EVIDENCE: 逐条核对（预期产物 → 验证命令 → 真实输出/退出码/大小/符号）
 OUT_OF_SCOPE: 判定为上游/环境问题的失败（根因 + 为什么不在本任务修；无则写"无"）
 GAPS: 本任务范围内仍未通过的点（无则写"无"）

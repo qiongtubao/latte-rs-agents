@@ -2017,7 +2017,7 @@ fn cli_subsession_store() -> Arc<latte_agent_core::subsession::SubsessionStore> 
 }
 
 /// 建 CLI REPL 用的 [`WorkflowRunContext`]，挂在会话级事件通道上。
-fn cli_workflow_ctx(
+pub(super) fn cli_workflow_ctx(
     merged: Arc<AgentConfig>,
     resolver: Arc<ModelResolver>,
     default_params: GenerateParams,

@@ -243,6 +243,7 @@ id = "release"
 description = "按 reviewer 结构化问题清单机械放行"
 gate_from = "report"
 loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
 loop_back_to = "fix"
 loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 2

@@ -3,12 +3,15 @@
 //! Mirrors gsd-core's workflow .md files pattern: a workflow is a sequence of
 //! steps, each specifying which agents speak and with what prompt.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::OrchResult;
 
 /// A complete discussion workflow: a sequence of steps with hooks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscussionWorkflow {
     /// Workflow name (e.g. "code_review", "requirements_review").
     pub name: String,
@@ -43,6 +46,7 @@ impl Default for DiscussionWorkflow {
 
 /// A single step within a discussion workflow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowStep {
     /// Step identifier (e.g. "present", "review", "decide").
     pub id: String,
@@ -144,54 +148,26 @@ impl DiscussionWorkflow {
 /// A collection of discussion workflows loaded from one source.
 ///
 /// Source layout supported by [`WorkflowRegistry::load`]:
-///   * **Single file** — legacy `discussion.toml` with
-///     `[default_workflow]` and `[workflows.<id>]` sections.
-///   * **Directory** — one `*.toml` file per workflow. Each file is a
-///     single `DiscussionWorkflow`. The file's `name` field is the
-///     canonical id; duplicate names are rejected.
+///   * **Single file** — one named workflow or a legacy `discussion.toml`
+///     with `[default_workflow]` and `[workflows.<id>]` sections.
+///   * **Directory** — one `*.toml` file per workflow, keyed by its `name` field.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowRegistry {
     /// Optional default workflow (used when caller asks for "default").
     pub default: Option<DiscussionWorkflow>,
     /// Named workflows keyed by their `name` field.
     pub workflows: std::collections::HashMap<String, DiscussionWorkflow>,
-    /// 被跳过的文件：`(文件名, 原因)`。
-    ///
-    /// 目录里放着**两套** workflow schema：本 crate 的 speakers 式，和
-    /// `latte_agent_core::workflow::WorkflowDef` 的 step 式（`role` +
-    /// `output_key` + `output_contract`…，由 chat 里的 `workflow` 工具执行）。
-    /// 后者在这里必然解析失败。原来 [`Self::load_dir`] 一遇到失败就整体
-    /// `Err`，而 [`Self::load_with_global`] 用 `if let Ok(..)` 接 ——
-    /// **一个不属于本 schema 的文件就静默清空整层**，用户看到的是
-    /// `Available: []`。实测 `~/.latte/workflows.d/` 22 个文件里 10 个是
-    /// step 式，字母序第一的 `annotate_code.toml` 直接让 12 个本来能用的
-    /// workflow 全部消失。
-    ///
-    /// 现在改成逐文件容错 + 把原因记在这里，让调用方能讲清"为什么没有它"。
+    /// Named files that require the core execution engine.
+    core_workflows: std::collections::HashMap<String, PathBuf>,
+    /// Files skipped by the discussion engine and their diagnostics.
     pub skipped: Vec<(String, String)>,
 }
 
-/// 把 `DiscussionWorkflow::parse` 的失败分成「不是这套 schema」和「真写错了」。
-///
-/// 目录里混着两套 workflow 格式，绝大多数"解析失败"其实是
-/// `latte_agent_core::workflow::WorkflowDef` 的 step 式文件——它们由 chat 里的
-/// `workflow` 工具执行，本 crate 的 discuss/workflow 子命令跑不了。把这两类
-/// 混成一句 "invalid workflow TOML" 会让人以为文件坏了，然后去改一个本来
-/// 没问题的文件。
-///
-/// 判据取 step 式独有的字段：`role = `（本 crate 是 `speakers = [...]`）、
-/// `output_key`、`output_contract`。命中任一即判为格式不匹配。
-fn classify_parse_failure(content: &str, err: &crate::error::OrchError) -> String {
-    let step_only_markers = ["\nrole = ", "\noutput_key", "[steps.output_contract]"];
-    if step_only_markers.iter().any(|m| content.contains(m)) {
-        return "step 式 workflow（core 的 WorkflowDef 格式，用 role/output_key/output_contract）\
-                ——由 chat 里的 `workflow` 工具执行，discuss/workflow 子命令不支持"
-            .to_string();
-    }
-    format!("解析失败: {err}")
-}
-
 impl WorkflowRegistry {
+    pub fn core_workflow_path(&self, name: &str) -> Option<&Path> {
+        self.core_workflows.get(name).map(PathBuf::as_path)
+    }
+
     /// Load a registry from a path. Detects whether `path` is a file or
     /// directory and dispatches accordingly.
     pub fn load(path: &str) -> OrchResult<Self> {
@@ -234,15 +210,7 @@ impl WorkflowRegistry {
             });
         if let Some(path) = project_dir {
             match Self::load(&path) {
-                Ok(part) => {
-                    if part.default.is_some() {
-                        merged.default = part.default;
-                    }
-                    merged.skipped.extend(part.skipped);
-                    for (id, wf) in part.workflows {
-                        merged.workflows.insert(id, wf);
-                    }
-                }
+                Ok(part) => merged = part,
                 // 目录级失败（读不了目录 / 单文件格式坏了）也要留痕，
                 // 不能像原来那样 `if let Ok` 直接丢。
                 Err(e) => merged
@@ -257,12 +225,23 @@ impl WorkflowRegistry {
                 let as_str = wf_dir.to_string_lossy().into_owned();
                 match Self::load(&as_str) {
                     Ok(global_part) => {
-                        if merged.default.is_none() {
+                        if merged.default.is_none()
+                            && !merged.core_workflows.contains_key("default")
+                        {
                             merged.default = global_part.default;
                         }
                         merged.skipped.extend(global_part.skipped);
                         for (id, wf) in global_part.workflows {
-                            merged.workflows.entry(id).or_insert(wf);
+                            if !merged.core_workflows.contains_key(&id) {
+                                merged.workflows.entry(id).or_insert(wf);
+                            }
+                        }
+                        for (id, path) in global_part.core_workflows {
+                            if !merged.workflows.contains_key(&id)
+                                && !(id == "default" && merged.default.is_some())
+                            {
+                                merged.core_workflows.entry(id).or_insert(path);
+                            }
                         }
                     }
                     Err(e) => merged.skipped.push((as_str, format!("整层加载失败: {e}"))),
@@ -272,9 +251,7 @@ impl WorkflowRegistry {
 
         Ok(merged)
     }
-    /// Load every `*.toml` in `dir` (non-recursive). Each file is parsed
-    /// as a single `DiscussionWorkflow`. A file named `default.toml` (or
-    /// whose `name` field is "default") is also stored in the default slot.
+    /// Register each `*.toml` in `dir` with its corresponding engine.
     fn load_dir(dir: &str) -> OrchResult<Self> {
         let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
             .map_err(|e| {
@@ -299,41 +276,75 @@ impl WorkflowRegistry {
                     continue;
                 }
             };
-            // 单个文件解析失败**不能**让整层作废（见 `skipped` 字段的说明）。
-            let wf = match DiscussionWorkflow::parse(&content) {
-                Ok(wf) => wf,
-                Err(e) => {
-                    registry
-                        .skipped
-                        .push((fname, classify_parse_failure(&content, &e)));
-                    continue;
-                }
-            };
-            let id = wf.name.clone();
-            if registry.workflows.contains_key(&id) {
-                // 重名同理：记原因、保留字母序在前的那个，不要清空整层。
-                registry.skipped.push((
-                    fname,
-                    format!("workflow 名 '{id}' 与前一个文件重复，已保留先加载的那个"),
-                ));
-                continue;
-            }
-            // File named `default.toml` (or matching the workflow's own
-            // `name` of "default") is promoted to the default slot.
-            let is_default =
-                entry.file_stem().and_then(|s| s.to_str()) == Some("default") || id == "default";
-            if is_default {
-                registry.default = Some(wf.clone());
-            }
-            registry.workflows.insert(id, wf);
+            registry.insert_named(entry, fname, &content);
         }
         Ok(registry)
+    }
+
+    fn insert_named(&mut self, path: &Path, filename: String, content: &str) {
+        let discussion = DiscussionWorkflow::parse(content);
+        let id = match &discussion {
+            Ok(workflow) => workflow.name.clone(),
+            Err(error) => {
+                let name = toml::from_str::<toml::Table>(content)
+                    .ok()
+                    .and_then(|table| {
+                        table.get("steps")?.as_array()?;
+                        Some(table.get("name")?.as_str()?.to_owned())
+                    });
+                let Some(name) = name else {
+                    self.skipped.push((filename, format!("解析失败: {error}")));
+                    return;
+                };
+                name
+            }
+        };
+        if self.workflows.contains_key(&id) || self.core_workflows.contains_key(&id) {
+            self.skipped.push((
+                filename,
+                format!("workflow 名 '{id}' 与前一个文件重复，已保留先加载的那个"),
+            ));
+            return;
+        }
+        let is_default = id == "default" || path.file_stem().is_some_and(|stem| stem == "default");
+        match discussion {
+            Ok(workflow) => {
+                if is_default && !self.core_workflows.contains_key("default") {
+                    self.default = Some(workflow.clone());
+                }
+                self.workflows.insert(id, workflow);
+            }
+            Err(error) => {
+                if is_default && self.default.is_none() {
+                    self.core_workflows
+                        .insert("default".into(), path.to_path_buf());
+                }
+                self.core_workflows.insert(id, path.to_path_buf());
+                self.skipped.push((
+                    filename,
+                    format!("step 式 workflow，请用 latte-agent workflow 执行：{error}"),
+                ));
+            }
+        }
     }
 
     /// Load the legacy single-file format (`discussion.toml`) with
     /// `[default_workflow]` and `[workflows.<id>]` sections.
     fn load_file(path: &str) -> OrchResult<Self> {
         let content = std::fs::read_to_string(path)?;
+        let table = toml::from_str::<toml::Table>(&content)
+            .map_err(|e| crate::error::OrchError::Config(format!("invalid workflow TOML: {e}")))?;
+        if table.contains_key("steps") && table.contains_key("name") {
+            let path = Path::new(path);
+            let filename = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            let mut registry = Self::default();
+            registry.insert_named(path, filename, &content);
+            return Ok(registry);
+        }
 
         #[derive(serde::Deserialize, Default)]
         #[serde(default)]
@@ -342,19 +353,26 @@ impl WorkflowRegistry {
             workflows: std::collections::HashMap<String, DiscussionWorkflow>,
         }
 
-        let wf_file: WorkflowsFile = toml::from_str(&content).map_err(|e| {
+        let wf_file: WorkflowsFile = table.try_into().map_err(|e| {
             crate::error::OrchError::Config(format!("invalid workflow TOML: {}", e))
         })?;
         Ok(Self {
             default: wf_file.default_workflow,
             workflows: wf_file.workflows,
-            skipped: Vec::new(),
+            ..Self::default()
         })
     }
 
     /// Resolve a workflow by name. Returns the named workflow if present,
     /// otherwise the default. Errors if neither is available.
     pub fn resolve(&self, name: Option<&str>) -> OrchResult<DiscussionWorkflow> {
+        if self.core_workflow_path(name.unwrap_or("default")).is_some() {
+            return Err(crate::error::OrchError::Config(format!(
+                "workflow '{}' requires the core engine; use latte-agent workflow --workflow {} --topic <TOPIC>",
+                name.unwrap_or("default"),
+                name.unwrap_or("default")
+            )));
+        }
         if let Some(n) = name {
             if let Some(wf) = self.workflows.get(n) {
                 return Ok(wf.clone());
@@ -381,6 +399,35 @@ impl WorkflowRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_registry_routes_shipped_gate_definitions_to_core() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/workflows");
+        let registry = WorkflowRegistry::load(dir.to_str().unwrap()).unwrap();
+        for name in [
+            "build_verify",
+            "implementation_plan",
+            "tdd_development",
+            "unit_test",
+            "code_review",
+            "design_and_plan",
+            "learn",
+            "learn_plan",
+            "outline_split",
+            "task_refine",
+        ] {
+            let path = registry.core_workflow_path(name).expect(name);
+            latte_agent_core::workflow::load_workflow_file(path).expect(name);
+            assert!(registry.resolve(Some(name)).is_err(), "{name}");
+        }
+        assert!(registry.resolve(Some("tech_director_dispatch")).is_ok());
+        let file = dir.join("tdd_development.toml");
+        let single = WorkflowRegistry::load(file.to_str().unwrap()).unwrap();
+        assert_eq!(
+            single.core_workflow_path("tdd_development"),
+            Some(file.as_path())
+        );
+    }
 
     #[test]
     fn test_parse_workflow() {

@@ -300,9 +300,13 @@ pub(crate) fn is_empty_output(s: &str) -> bool {
 /// workflow 的 vars / 嵌套 topic 会污染下游 prompt（日志事故：
 /// 「打回重做」批注原样成为 3 个子 workflow 的输入 topic）。
 pub(crate) fn strip_review_annotation(s: &str) -> String {
+    unannotated_output(s).to_string()
+}
+
+pub(crate) fn unannotated_output(s: &str) -> &str {
     match s.find("\n\n---\n⚠️ [监察审查]") {
-        Some(idx) => s[..idx].to_string(),
-        None => s.to_string(),
+        Some(idx) => &s[..idx],
+        None => s,
     }
 }
 

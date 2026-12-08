@@ -73,10 +73,11 @@ description = "reviewer 终审：覆盖度/粒度/大纲可读性"
 speakers = ["reviewer"]
 output_key = "approved"
 loop_until = "VERDICT: ACCEPT"
+loop_verdict_values = ["ACCEPT", "REVISE", "REJECT"]
 loop_back_to = "breakdown"
 loop_abort_on = "VERDICT: REJECT"
 max_iterations = 2
-prompt = """评审任务树与大纲：覆盖度、粒度、依赖、needs_split 是否判对、大纲是否讲清模块划分。只输出 VERDICT: ACCEPT/REVISE/REJECT 与证据化问题清单，不要重写草案。锚点/标题/needs_split 一致性已由引擎机械校验，不必你复核。"""
+prompt = """评审任务树与大纲：覆盖度、粒度、依赖、needs_split 是否判对、大纲是否讲清模块划分。第一行只写 VERDICT: ACCEPT、VERDICT: REVISE 或 VERDICT: REJECT 之一，另起一行写证据化问题清单。锚点、标题和 needs_split 的一致性已由引擎校验。"""
 
 [steps.output_contract]
 require = ["VERDICT:"]

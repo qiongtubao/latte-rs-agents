@@ -184,6 +184,7 @@ gate_attach = "tasks"
 # （rechapter 步照抄骨架、无权改 depends_on，派过去只会"成功地什么都没改"）。
 gate_invalidate = { path = ".latte/learn-plan/tasks/{{target}}.json", rework = "rechapter", skeleton_fields = ["depends_on"] }
 loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
 loop_back_to = "pages"
 loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3

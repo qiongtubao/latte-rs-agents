@@ -19,7 +19,9 @@ use std::sync::Arc;
 use latte_agent_core::outline::{
     insert_child, parse_outline, rebind_tmp_ids, render_outline, validate_unique_ids, OutlineNode,
 };
-use latte_agent_core::workflow::{load_workflow, run_workflow, WorkflowRunContext};
+use latte_agent_core::workflow::{
+    load_workflow, parse_verdict_field, run_workflow, WorkflowRunContext,
+};
 use latte_ai::params::GenerateParams;
 use serde::{Deserialize, Serialize};
 
@@ -4356,9 +4358,7 @@ fn workspace_has_reviewable_changes(cwd: &Path) -> Option<bool> {
 
 /// 开发 workflow 跑完（→ human_review）后，在同一 session 自动执行
 /// code_review 审查流：机器审查在人工把关之前给出终审意见。
-/// 审查结果只记入任务历史（actor=code_review），**不改变状态**——
-/// 最终 approve/reject 仍由人做。任务已被人工移出 human_review 时
-/// 跳过审查。
+/// 终审拒绝会打回当前 run；其余结论记录在任务历史，保留人工审批。
 #[allow(clippy::too_many_arguments)]
 async fn chain_code_review(
     b: &UiBackend,
@@ -4376,12 +4376,7 @@ async fn chain_code_review(
         let store = b.tasks.read();
         store
             .get(id)
-            .map(|t| {
-                t.state == "human_review"
-                    // 只审**本次** run：中止后重派时旧 run 不得对新 run 发起审查。
-                    && t.runs.last().is_some_and(|r| r.session_id == session_id)
-            })
-            .unwrap_or(false)
+            .is_some_and(|t| is_reviewing_run(t, &session_id))
     };
     if !in_review {
         return;
@@ -4417,7 +4412,7 @@ async fn chain_code_review(
         agent_pause_gate,
         // 与派发 run 同源：分派建 subsession、过 advisor gate。
         subsession_store: Some(b.subsession_store.clone()),
-        session_id: Some(session_id),
+        session_id: Some(session_id.clone()),
         advisor_gate,
         advisor_pause,
         staging: None,
@@ -4427,39 +4422,57 @@ async fn chain_code_review(
     };
     let result = run_workflow(&wf, &topic, &ctx).await;
     let mut store = b.tasks.write();
-    if let Some(t) = store.get_mut(id) {
-        let note = match &result {
-            Ok(s) => format!("code_review 终审：{}", tail_chars(s, 500)),
-            Err(e) => format!("code_review 未完成：{}", tail_chars(e, 300)),
-        };
-        let now = now_ms();
-        // 终审 ❌（不通过）且任务仍在 human_review → 自动打回 rework，
-        // 带着审查反馈；✅/⚠️ 保持 human_review 由人把关。
-        let auto_rework =
-            matches!(&result, Ok(s) if verdict_is_reject(s)) && t.state == "human_review";
-        if auto_rework {
-            t.set_state("rework", "code_review", Some(note), now);
-        } else {
-            t.history.push(HistoryEntry {
-                at: now,
-                from: None,
-                to: t.state.clone(),
-                actor: "code_review".into(),
-                note: Some(note),
-            });
-        }
-        t.updated_at = now;
+    if store
+        .get_mut(id)
+        .is_some_and(|t| apply_code_review_result(t, &session_id, &result, now_ms()))
+    {
         if let Err(e) = store.persist(id) {
             eprintln!("[tasks] persist {id} after code_review: {e}");
         }
     }
 }
 
-/// 判定 code_review 终审结论是否为"不通过"（❌）。
-/// 终审 prompt 约定裁决在输出开头（✅/⚠️/❌），只看前 200 字符——
-/// 避免意见表格里出现的 ❌ 误触发（⚠️ 有条件通过不打回）。
-fn verdict_is_reject(summary: &str) -> bool {
-    summary.chars().take(200).collect::<String>().contains('❌')
+fn is_reviewing_run(task: &Task, session_id: &str) -> bool {
+    task.state == "human_review" && task.runs.last().is_some_and(|r| r.session_id == session_id)
+}
+
+fn apply_code_review_result(
+    task: &mut Task,
+    session_id: &str,
+    result: &Result<String, String>,
+    now: i64,
+) -> bool {
+    if !is_reviewing_run(task, session_id) {
+        return false;
+    }
+    let (reject, note) = match result {
+        Ok(output) => {
+            match parse_verdict_field(output, "VERDICT", &["PASS", "CONDITIONAL", "REJECT"]) {
+                Ok(value) => (
+                    value == "REJECT",
+                    format!("code_review 终审（{value}）：{}", tail_chars(output, 500)),
+                ),
+                Err(error) => (false, format!("code_review 未完成：{error}")),
+            }
+        }
+        Err(error) => (
+            false,
+            format!("code_review 未完成：{}", tail_chars(error, 300)),
+        ),
+    };
+    if reject {
+        task.set_state("rework", "code_review", Some(note), now);
+    } else {
+        task.history.push(HistoryEntry {
+            at: now,
+            from: None,
+            to: task.state.clone(),
+            actor: "code_review".into(),
+            note: Some(note),
+        });
+    }
+    task.updated_at = now;
+    true
 }
 
 /// 状态变更后的家族联动：直接子任务全部 done → 父任务自动 done
@@ -9693,13 +9706,70 @@ mod tests {
     }
 
     #[test]
-    fn verdict_is_reject_checks_head_only() {
-        assert!(verdict_is_reject("## 裁决\n\n❌ 不通过\n\n## 理由\n…"));
-        assert!(!verdict_is_reject("## 裁决\n\n✅ 通过"));
-        assert!(!verdict_is_reject("## 裁决\n\n⚠️ 有条件通过"));
-        // 意见表格里的 ❌ 出现在 200 字符之后 → 不误判
-        let head = "## 裁决\n\n⚠️ 有条件通过\n".to_string() + &"x".repeat(300);
-        assert!(!verdict_is_reject(&format!("{head}\n| 问题 | ❌ |")));
+    fn code_review_uses_structured_verdict_for_current_run() {
+        let (_dir, mut store) = tmp_store();
+        let t = make_running_task(&mut store, "待终审");
+        let t = store.get_mut(&t.id).unwrap();
+        t.set_state("human_review", "workflow", None, 10);
+        for (verdict, expected_note) in [
+            ("VERDICT: PASS\n此前曾标记 ❌，现已修复。", "终审（PASS）"),
+            (
+                "VERDICT: CONDITIONAL\n补测试后可合入。",
+                "终审（CONDITIONAL）",
+            ),
+            ("❌ 不通过", "未完成"),
+            ("VERDICT: PASS\nVERDICT: REJECT", "未完成"),
+        ] {
+            assert!(apply_code_review_result(
+                t,
+                "ui-test",
+                &Ok(verdict.into()),
+                11
+            ));
+            assert_eq!(t.state, "human_review");
+            assert!(t
+                .history
+                .last()
+                .unwrap()
+                .note
+                .as_deref()
+                .unwrap()
+                .contains(expected_note));
+        }
+        assert!(apply_code_review_result(
+            t,
+            "ui-test",
+            &Ok("VERDICT: REJECT\n缺少验证".into()),
+            12
+        ));
+        assert_eq!(t.state, "rework");
+    }
+
+    #[test]
+    fn code_review_ignores_late_results_after_redispatch_or_approval() {
+        let (_dir, mut store) = tmp_store();
+        let t = make_running_task(&mut store, "迟到的审查");
+        let t = store.get_mut(&t.id).unwrap();
+        let reject = Ok("VERDICT: REJECT".into());
+        t.runs.push(TaskRun {
+            session_id: "new-run".into(),
+            started_at: 20,
+            ended_at: Some(21),
+            result: Some("completed".into()),
+        });
+        t.set_state("human_review", "workflow", None, 21);
+        let history_len = t.history.len();
+        let updated_at = t.updated_at;
+        assert!(!apply_code_review_result(t, "ui-test", &reject, 22));
+        assert_eq!(t.state, "human_review");
+        assert_eq!(t.history.len(), history_len);
+        assert_eq!(t.updated_at, updated_at);
+
+        t.set_state("done", "user", None, 23);
+        let history_len = t.history.len();
+        assert!(!apply_code_review_result(t, "new-run", &reject, 24));
+        assert_eq!(t.state, "done");
+        assert_eq!(t.history.len(), history_len);
     }
 
     #[test]

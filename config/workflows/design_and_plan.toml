@@ -125,6 +125,7 @@ max_retries = 1
 # loop_no_release_on：REJECT = 带阻断证据的硬拒绝，耗尽时不许
 # advisor 复核放行（同 implementation_plan 的 gate）。
 loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
 loop_back_to = "brainstorm"
 loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3
@@ -145,7 +146,7 @@ task = """根据以下两份评审结论判定放行与否：
 - 任一份为 ⚠️ 有条件通过（无阻断问题）→ 第一行输出 `VERDICT: PASS`，然后以「【通过条件/修正项】」为标题**原样附上两份评审的全部条件与修正项**（一条都不许丢），再原样完整附上实现计划。修正项必须随计划一并交付，禁止静默丢弃。
 - 任一份（无论裁决为何）指出实测错误（行号/路径/事实核验不符）且这些修正未在实现计划中体现 → 必须输出 `VERDICT: REJECT`，理由列出未吸收的实测错误。
 - 任一份为 ❌ 不通过 / changes-requested / 存在阻断问题 → 只输出 `VERDICT: REJECT` 和阻断原因摘要（一两句，写清每条阻断的 file:line 证据，返工要用），**不要**附实现计划。
-- 输出 REJECT 时，正文中不得再出现字符串「VERDICT: PASS」（会被循环条件误判为放行）。"""
+- 首行裁决只写字段和值，拒绝原因另起一行。"""
 
 [steps.output_contract]
 require = ["VERDICT:"]

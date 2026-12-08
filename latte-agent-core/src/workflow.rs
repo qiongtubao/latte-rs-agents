@@ -54,6 +54,9 @@ pub struct WorkflowDef {
     pub staging: bool,
     #[serde(default)]
     pub steps: Vec<WorkflowStepDef>,
+    /// Optional directory for resolving nested definitions in an explicitly loaded workflow.
+    #[serde(skip)]
+    pub source_dir: Option<PathBuf>,
 }
 
 impl WorkflowDef {
@@ -2616,6 +2619,72 @@ enum SerialLoopNav {
     Rework(usize),
 }
 
+/// Read a single plain `FIELD: VALUE` verdict outside Markdown code fences.
+pub fn parse_verdict_field<'a>(
+    output: &'a str,
+    field: &str,
+    allowed: &[impl AsRef<str>],
+) -> Result<&'a str, String> {
+    let mut verdict = None;
+    let mut fence = None;
+    for line in crate::controller::unannotated_output(output).lines() {
+        let line = line.trim();
+        if let Some(marker @ ('`' | '~')) = line.chars().next() {
+            let width = line.chars().take_while(|&ch| ch == marker).count();
+            match fence {
+                Some((open, size))
+                    if marker == open && width >= size && line[width..].trim().is_empty() =>
+                {
+                    fence = None;
+                }
+                None if width >= 3 => fence = Some((marker, width)),
+                _ => {}
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == field && verdict.replace(value.trim()).is_some() {
+            return Err(format!("裁决字段 {field} 重复"));
+        }
+    }
+    let value = verdict.ok_or_else(|| format!("缺少裁决字段 {field}"))?;
+    if allowed.iter().any(|entry| entry.as_ref() == value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "裁决字段 {field} 的值无效：{}",
+            value.chars().take(80).collect::<String>()
+        ))
+    }
+}
+
+fn loop_verdict<'a>(step: &WorkflowStepDef, output: &'a str) -> Result<Option<&'a str>, String> {
+    if step.loop_verdict_values.is_empty() {
+        return Ok(None);
+    }
+    let (field, _) = step
+        .loop_until
+        .as_deref()
+        .and_then(|cond| cond.split_once(':'))
+        .ok_or_else(|| format!("step '{}' 缺少裁决字段配置", step.id))?;
+    parse_verdict_field(output, field, &step.loop_verdict_values)
+        .map(Some)
+        .map_err(|error| format!("step '{}' 裁决格式不合格：{error}", step.id))
+}
+
+fn matches_loop_marker(output: &str, verdict: Option<&str>, marker: &str) -> bool {
+    match verdict {
+        Some(value) => marker
+            .split_once(':')
+            .is_some_and(|(_, expected)| value == expected.trim()),
+        None => output.contains(marker),
+    }
+}
+
 /// 串行引擎的 loop_until 返工判定（模型步与 learn_loop 确定性步共用，
 /// 两处语义必须保持一致、同步演进）。
 ///
@@ -2645,10 +2714,11 @@ async fn serial_loop_decision(
     let Some(cond) = &step.loop_until else {
         return Ok(SerialLoopNav::Advance);
     };
+    let verdict = loop_verdict(step, last_output)?;
     // 显式声明了熔断标记的 step 才有「不可返工」终局；
     // 缺省一律返工（见 `loop_abort_on` 文档）。
     if let Some(marker) = &step.loop_abort_on {
-        if last_output.contains(marker.as_str()) {
+        if matches_loop_marker(last_output, verdict, marker) {
             return Err(format!(
                 "step '{}' 终止 workflow：{}",
                 step.id,
@@ -2656,7 +2726,7 @@ async fn serial_loop_decision(
             ));
         }
     }
-    if last_output.contains(cond.as_str()) {
+    if matches_loop_marker(last_output, verdict, cond) {
         return Ok(SerialLoopNav::Advance);
     }
     let count = {
@@ -2701,7 +2771,7 @@ async fn serial_loop_decision(
         // （如 VERDICT: REJECT），不许 advisor 复核把
         // 失败吞成成功，直接判死（见 loop_no_release_on）。
         if let Some(marker) = &step.loop_no_release_on {
-            if last_output.contains(marker.as_str()) {
+            if matches_loop_marker(last_output, verdict, marker) {
                 return Err(format!(
                     "step '{}' 循环条件「{cond}」在 {count} 次迭代后仍未满足\
                      （已达 max_iterations={max}），产出含不可放行标记「{marker}」\
@@ -3383,6 +3453,10 @@ pub struct WorkflowStepDef {
     /// 跳回时目标及其全部下游 step 作废重跑。
     #[serde(default)]
     pub loop_until: Option<String>,
+    /// Allowed values for a unique `FIELD: VALUE` verdict line. The field is
+    /// taken from `loop_until`. When omitted, existing substring rules apply.
+    #[serde(default)]
+    pub loop_verdict_values: Vec<String>,
     /// `loop_until` 不满足时跳回的 step id（串行缺省 = 本 step 自己；
     /// DAG 下必填且必须位于更早的 wave）。
     ///
@@ -3984,6 +4058,49 @@ impl WorkflowDef {
                             step.id
                         ));
                     }
+                }
+            }
+            if !step.loop_verdict_values.is_empty() {
+                let Some((field, pass)) = step
+                    .loop_until
+                    .as_deref()
+                    .and_then(|cond| cond.split_once(':'))
+                else {
+                    return Err(format!(
+                        "step '{}': loop_verdict_values requires loop_until = \"FIELD: VALUE\"",
+                        step.id
+                    ));
+                };
+                let valid_marker = |marker: &str| {
+                    marker.split_once(':').is_some_and(|(key, value)| {
+                        key == field && step.loop_verdict_values.iter().any(|v| v == value.trim())
+                    })
+                };
+                if field.is_empty()
+                    || field
+                        .chars()
+                        .any(|ch| !ch.is_ascii_uppercase() && ch != '_')
+                    || step.loop_verdict_values.iter().any(|v| {
+                        v.is_empty() || v.chars().any(|ch| !ch.is_ascii_uppercase() && ch != '_')
+                    })
+                    || [
+                        &step.loop_until,
+                        &step.loop_abort_on,
+                        &step.loop_no_release_on,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|marker| !valid_marker(marker))
+                    || [&step.loop_abort_on, &step.loop_no_release_on]
+                        .into_iter()
+                        .flatten()
+                        .any(|marker| {
+                            marker
+                                .split_once(':')
+                                .is_some_and(|(_, value)| value.trim() == pass.trim())
+                        })
+                {
+                    return Err(format!("step '{}': loop verdict markers must use the same field and one of loop_verdict_values, with a different value for pass and rejection", step.id));
                 }
             }
             if step.fan_out.is_some() {
@@ -4627,15 +4744,7 @@ pub fn load_workflow(name: &str, project_cwd: &Path) -> Result<WorkflowDef, Stri
     for dir in workflows_dirs(project_cwd) {
         let path = dir.join(format!("{name}.toml"));
         if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let wf: WorkflowDef = toml::from_str(&raw)
-                .map_err(|e| format!("invalid workflow {}: {e}", path.display()))?;
-            wf.validate()?;
-            if wf.steps.is_empty() {
-                return Err(format!("workflow '{name}' has no steps"));
-            }
-            return Ok(wf);
+            return read_workflow_file(&path);
         }
     }
     Err(format!(
@@ -4646,6 +4755,25 @@ pub fn load_workflow(name: &str, project_cwd: &Path) -> Result<WorkflowDef, Stri
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+fn read_workflow_file(path: &Path) -> Result<WorkflowDef, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let wf: WorkflowDef =
+        toml::from_str(&raw).map_err(|e| format!("invalid workflow {}: {e}", path.display()))?;
+    wf.validate()?;
+    if wf.steps.is_empty() {
+        return Err(format!("workflow '{}' has no steps", wf.name));
+    }
+    Ok(wf)
+}
+
+/// Load an explicitly selected definition with sibling lookup for nested workflows.
+pub fn load_workflow_file(path: &Path) -> Result<WorkflowDef, String> {
+    let mut wf = read_workflow_file(path)?;
+    wf.source_dir = path.parent().map(Path::to_path_buf);
+    Ok(wf)
 }
 
 /// List available workflows (name + description) for hints/errors.
@@ -4974,6 +5102,7 @@ fn run_nested_workflow(
     name: String,
     topic: String,
     ctx: WorkflowRunContext,
+    source_dir: Option<PathBuf>,
     output_from: Option<String>,
     export: std::collections::BTreeMap<String, String>,
     // 发起本次嵌套的那个 run 的 `wf_id`。仅当 `ctx.root_wf_id` 为
@@ -5008,7 +5137,14 @@ fn run_nested_workflow(
             .root_wf_id
             .clone()
             .unwrap_or_else(|| parent_wf_id.clone());
-        let wf = load_workflow(&name, &ctx.cwd).map_err(|e| {
+        let sibling = source_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{name}.toml")));
+        let mut wf = match sibling.filter(|path| path.exists()) {
+            Some(path) => read_workflow_file(&path),
+            None => load_workflow(&name, &ctx.cwd),
+        }
+        .map_err(|e| {
             let available = list_workflows(&ctx.cwd)
                 .iter()
                 .map(|(n, _)| n.clone())
@@ -5016,6 +5152,7 @@ fn run_nested_workflow(
                 .join(", ");
             format!("nested workflow '{name}': {e}. available workflows: {available}")
         })?;
+        wf.source_dir = source_dir;
         let nested_ctx = WorkflowRunContext {
             // 两种预算都按整棵嵌套树计，原样继承而不是新建。
             dispatch_budget: ctx.dispatch_budget.clone(),
@@ -14651,6 +14788,7 @@ async fn run_workflow_serial(
                     nested_name.clone(),
                     nested_topic,
                     ctx.clone(),
+                    wf.source_dir.clone(),
                     step.output_from.clone(),
                     step.export.clone(),
                     wf_id.to_string(),
@@ -16276,6 +16414,7 @@ async fn run_dag_step(
             nested_name.clone(),
             nested_topic,
             ctx,
+            inp.wf.source_dir.clone(),
             step.output_from.clone(),
             step.export.clone(),
             inp.wf_id.clone(),
@@ -17394,12 +17533,16 @@ async fn run_workflow_dag(
                 let Some(cond) = &step.loop_until else {
                     continue;
                 };
+                let verdict = match loop_verdict(step, out) {
+                    Ok(verdict) => verdict,
+                    Err(error) => return WfOutcome::step_failed(&step.id, error),
+                };
                 // 熔断判定必须在 loop_until 保护内：此前它套在循环外、
                 // 对 wave 里**每个** step 生效，任何产出里出现该字符串
                 // 的无关 step（评审引用裁决原文就够）都能判死整条
                 // workflow。且缺省不再熔断（见 `loop_abort_on`）。
                 if let Some(marker) = &step.loop_abort_on {
-                    if out.contains(marker.as_str()) {
+                    if matches_loop_marker(out, verdict, marker) {
                         return WfOutcome::step_failed(
                             &step.id,
                             format!(
@@ -17410,7 +17553,7 @@ async fn run_workflow_dag(
                         );
                     }
                 }
-                if out.contains(cond.as_str()) {
+                if matches_loop_marker(out, verdict, cond) {
                     continue;
                 }
                 let count = {
@@ -17423,7 +17566,7 @@ async fn run_workflow_dag(
                     // 「不可放行」标记（与串行引擎同款）：硬拒绝不被
                     // advisor 复核放行（见 loop_no_release_on）。
                     if let Some(marker) = &step.loop_no_release_on {
-                        if out.contains(marker.as_str()) {
+                        if matches_loop_marker(out, verdict, marker) {
                             return WfOutcome::step_failed(
                                 &step.id,
                                 format!(
@@ -23382,6 +23525,131 @@ mod resume_tests {
     use crate::role::RoleTemplate;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
+
+    #[test]
+    fn structured_verdict_requires_one_plain_known_value() {
+        let allowed = ["PASS", "REWORK"];
+        assert_eq!(
+            parse_verdict_field(
+                "~~~text\r\nGATE: PASS\r\n~~~\r\nGATE: REWORK",
+                "GATE",
+                &allowed
+            ),
+            Ok("REWORK")
+        );
+        assert_eq!(
+            parse_verdict_field("GATE: REWORK\n说明引用了 GATE: PASS", "GATE", &allowed),
+            Ok("REWORK")
+        );
+        for invalid in [
+            "说明引用了 GATE: PASS",
+            "GATE: PASS | REWORK",
+            "GATE: UNKNOWN",
+            "GATE: PASS\nGATE: REWORK",
+            "```text\nGATE: PASS",
+        ] {
+            assert!(
+                parse_verdict_field(invalid, "GATE", &allowed).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_gate_retries_and_blocks_downstream_until_pass_in_both_engines() {
+        for use_dag in [false, true] {
+            for pass_after_rework in [false, true] {
+                let mut wf: WorkflowDef = toml::from_str(
+                    r#"
+name = "structured_gate"
+max_rounds = 1
+[[steps]]
+id = "implement"
+role = "worker"
+task = "implement-test-feature"
+[[steps]]
+id = "gate"
+role = "worker"
+task = "review-test-feature"
+loop_until = "GATE: PASS"
+loop_verdict_values = ["PASS", "REWORK"]
+loop_back_to = "implement"
+loop_no_release_on = "GATE: REWORK"
+max_iterations = 2
+[[steps]]
+id = "publish"
+role = "worker"
+task = "publish-test-feature"
+"#,
+                )
+                .unwrap();
+                if use_dag {
+                    wf.steps[1].depends_on = vec!["implement".into()];
+                    wf.steps[2].depends_on = vec!["gate".into()];
+                }
+                let server = wiremock::MockServer::start().await;
+                let reject = "评审正文引用 GATE: PASS 作为旧结论。\nGATE: REWORK";
+                let gate = || {
+                    Mock::given(method("POST"))
+                        .and(path("/chat/completions"))
+                        .and(wiremock::matchers::body_string_contains(
+                            "review-test-feature",
+                        ))
+                };
+                gate()
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reject)))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                let follow_up = if pass_after_rework {
+                    "GATE: PASS"
+                } else {
+                    reject
+                };
+                gate()
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_string(openai_body(follow_up)),
+                    )
+                    .mount(&server)
+                    .await;
+                for (prompt, reply) in [
+                    ("implement-test-feature", "implementation"),
+                    ("publish-test-feature", "published"),
+                ] {
+                    Mock::given(method("POST"))
+                        .and(path("/chat/completions"))
+                        .and(wiremock::matchers::body_string_contains(prompt))
+                        .respond_with(
+                            ResponseTemplate::new(200).set_body_string(openai_body(reply)),
+                        )
+                        .mount(&server)
+                        .await;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let (ctx, _rx) =
+                    test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
+                let result = run_workflow(&wf, "test the structured gate", &ctx).await;
+                if pass_after_rework {
+                    assert_eq!(result.unwrap(), "published");
+                } else {
+                    assert!(result.unwrap_err().contains("跳过 advisor 复核"));
+                }
+                let requests = server.received_requests().await.unwrap();
+                let calls = |prompt: &str| {
+                    requests
+                        .iter()
+                        .filter(|req| String::from_utf8_lossy(&req.body).contains(prompt))
+                        .count()
+                };
+                assert_eq!(calls("implement-test-feature"), 2);
+                assert_eq!(calls("review-test-feature"), 2);
+                assert_eq!(
+                    calls("publish-test-feature"),
+                    usize::from(pass_after_rework)
+                );
+            }
+        }
+    }
 
     fn openai_body(content: &str) -> String {
         serde_json::json!({

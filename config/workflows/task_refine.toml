@@ -195,6 +195,7 @@ output_key = "approved"
 # VERDICT: REJECT 为终局（那个 magic string 让 PASS/REJECT 两值词表的
 # gate 永远走不到返工分支）。
 loop_until = "VERDICT: ACCEPT"
+loop_verdict_values = ["ACCEPT", "REVISE", "REJECT"]
 loop_back_to = "refine"
 loop_abort_on = "VERDICT: REJECT"
 max_iterations = 2
@@ -203,7 +204,7 @@ prompt = """根据以下评审结论判定下一步：
 【评审结论】
 {{verdict}}
 
-严格只输出以下三种裁决之一，并附必要的证据化问题清单：
+第一行单独写以下三种裁决之一。必要的证据化问题清单另起一行：
 - `VERDICT: ACCEPT`：评审**没有 blocking 问题**，当前 draft 可以进入后续步骤。
   important / nit 一律**不阻断** —— 原样列出即可，紧接着的 `revise` 步会拿你
   这份清单去打 patch（important 必修、nit 可选），不需要退回 refine 重做。

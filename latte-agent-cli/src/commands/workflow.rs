@@ -1,19 +1,12 @@
-//! `latte-agent workflow` — run a multi-agent discussion driven by a
-//! named workflow file (default: `tech_director_dispatch`).
-//!
-//! The `tech_director_dispatch` workflow is the closest thing the
-//! project has to a "responsible manager": a senior role reads the
-//! task, decomposes it into per-role subtasks, the relevant roles
-//! (PM, architect, programmer, tester) produce their slices, and the
-//! tech_director synthesizes a final answer.
-//!
-//! Internally this is a thin wrapper over `DiscussCmd` with a default
-//! `--workflow` value, so the bulk of the orchestration is unchanged.
+//! Run a named workflow using the engine that supports its configuration.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use clap::Args;
 use latte_agent_core::agent::{Agent, AgentRunner};
+use latte_agent_core::workflow::{load_workflow_file, run_workflow};
 use latte_agent_orchestrator::orchestrator::{DiscussionConfig, DiscussionOrchestrator};
 use latte_agent_orchestrator::ConsensusMethod;
 use latte_ai::params::GenerateParams;
@@ -22,7 +15,7 @@ use super::config_layer::{self, CliOverrides};
 
 type AnyResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Run a multi-agent discussion driven by a named workflow.
+/// Run a named discussion or step-based workflow.
 #[derive(Args, Debug)]
 pub struct WorkflowCmd {
     /// Discussion topic / user's task.
@@ -49,15 +42,15 @@ pub struct WorkflowCmd {
     #[arg(long, default_value = ".latte/models.d")]
     pub models_config: String,
 
-    /// Path to discussion workflow TOML (file or directory).
+    /// Path to workflow configuration (TOML file or directory).
     #[arg(long, default_value = ".latte/workflows.d")]
     pub discussion_config: String,
 
-    /// Maximum discussion rounds.
+    /// Maximum workflow rounds.
     #[arg(long)]
     pub max_rounds: Option<usize>,
 
-    /// Consensus method: majority, none, weighted.
+    /// Consensus method for discussion workflows: majority, none, weighted.
     #[arg(long, default_value = "none")]
     pub consensus: String,
 
@@ -96,8 +89,13 @@ impl WorkflowCmd {
         let resolved =
             config_layer::load(Some(&self.agents_config), Some(&self.models_config), cli)
                 .map_err(|e| format!("failed to load configuration: {}", e))?;
-        let merged = resolved.config;
+        let mut merged = resolved.config;
         let resolver = resolved.resolver;
+        let pinned = self
+            .model_id
+            .as_deref()
+            .map(|id| resolver.resolve_id_or_name(id))
+            .transpose()?;
 
         // 2. Load the named workflow (default: tech_director_dispatch).
         let registry = latte_agent_orchestrator::WorkflowRegistry::load_with_global(Some(
@@ -105,25 +103,43 @@ impl WorkflowCmd {
         ))
         .map_err(|e| format!("failed to load workflows: {}", e))?;
         let wf_name = self.workflow_name();
+        if let Some(path) = registry.core_workflow_path(wf_name) {
+            if !self.roles.is_empty() || self.consensus != "none" {
+                return Err("step-based workflows define their own roles and gates; omit --roles and --consensus".into());
+            }
+            if let Some(model) = pinned {
+                for role in merged.roles.values_mut() {
+                    role.model_chain = vec![model.id.clone()];
+                }
+                resolver.reload_from_config(&merged)?;
+            }
+            let mut workflow = load_workflow_file(path)?;
+            let configured = Path::new(&self.discussion_config);
+            if !path.starts_with(configured) {
+                workflow.source_dir = None;
+            }
+            if let Some(max_rounds) = self.max_rounds {
+                workflow.max_rounds = Some(max_rounds);
+            }
+            let mut ctx = super::chat::cli_workflow_ctx(
+                Arc::new(merged),
+                Arc::new(resolver),
+                GenerateParams::default(),
+                std::env::current_dir()?,
+            );
+            // This one-shot command has no REPL resume command.
+            ctx.agent_pause_gate = None;
+            let output = run_workflow(&workflow, &self.topic, &ctx).await?;
+            println!("{output}");
+            println!("\n=== Workflow Complete ===");
+            return Ok(());
+        }
         let workflow = registry.resolve(Some(&wf_name)).map_err(|e| {
-            // 光报 "not found. Available: []" 会把人引向错误方向——真实原因
-            // 通常是「这个 workflow 是 step 式的，本子命令跑不了」。把
-            // registry 记下的跳过原因一并打出来。
             let mut msg = format!("workflow '{wf_name}' not found: {e}");
             if !registry.skipped.is_empty() {
                 msg.push_str("\n\n以下文件被跳过：");
                 for (file, reason) in &registry.skipped {
                     msg.push_str(&format!("\n  - {file}: {reason}"));
-                }
-                if registry
-                    .skipped
-                    .iter()
-                    .any(|(f, _)| f.starts_with(&wf_name) || f.contains(&wf_name))
-                {
-                    msg.push_str(&format!(
-                            "\n\n`{wf_name}` 正在被跳过的名单里。它是 step 式 workflow，\
-                             改用：latte-agent chat -r manager，然后让 manager 调 `workflow` 工具。"
-                        ));
                 }
             }
             msg
@@ -167,8 +183,10 @@ impl WorkflowCmd {
             }
             let role_for_tools = role.clone();
             let tier = role.default_model_tier;
-            let models = resolver.resolve_chain(&role.id, tier, &role.model_chain)?;
-            let _model_id = models[0].id.clone();
+            let models = match &pinned {
+                Some(model) => vec![model.clone()],
+                None => resolver.resolve_chain(&role.id, tier, &role.model_chain)?,
+            };
             let agent =
                 Agent::new_with_chain(role_name.clone(), role, models, default_params.clone())?;
             let runner = if !role_for_tools.allowed_tools.is_empty() {

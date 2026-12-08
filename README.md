@@ -20,8 +20,11 @@ latte-agent discuss --topic "设计 REST API" \
     --roles pm,architect,programmer,reviewer
 
 # 运行工作流
-latte-agent workflow design-review --input docs/design.md
+latte-agent workflow --discussion-config config/workflows \
+    --workflow tdd_development --topic "按 docs/design.md 实现并验证"
 ```
+
+`workflow` 会根据定义选择讨论引擎或核心执行引擎。带关卡、依赖或扇出的定义由核心引擎执行。
 
 ---
 
