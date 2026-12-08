@@ -5222,11 +5222,19 @@ pub(crate) fn full_tool_pool() -> &'static FullToolPool {
     })
 }
 
-/// Register `request_tool` on the given tool manager. `request_tool` lets
-/// a role ask for temporary access to a tool that is not in its allowed
-/// list. The tool is looked up from the full builtin tool pool and
-/// registered on the fly — no approval needed, but the grant is
-/// per-role-manager (i.e. per-runner, lasts for the session).
+const REQUESTED_TOOL_TAG: &str = "latte:requested-for-turn";
+
+pub(crate) struct RequestedToolsGuard(pub(crate) Arc<dyn latte_rs_agent_tools::types::ToolManager>);
+
+impl Drop for RequestedToolsGuard {
+    fn drop(&mut self) {
+        for tool in self.0.find_tools_by_tag(REQUESTED_TOOL_TAG) {
+            self.0.unregister(&tool.name);
+        }
+    }
+}
+
+/// Register `request_tool`, which adds a builtin tool to the current turn.
 pub(crate) fn register_request_tool(
     tm: Arc<dyn latte_rs_agent_tools::types::ToolManager>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -5316,7 +5324,11 @@ pub(crate) fn register_request_tool(
             // Temporarily grant access: register the tool into the current
             // manager. The tool will appear in the next model request's
             // tool schemas automatically.
-            tm.register(tool.clone(), Some("requested"));
+            let mut tool = tool.clone();
+            tool.tags
+                .get_or_insert_with(Vec::new)
+                .push(REQUESTED_TOOL_TAG.into());
+            tm.register(tool, Some("requested"));
 
             Ok(serde_json::Value::String(format!(
                 "工具 '{tool_name}' 已临时授权，可以在本轮对话中直接调用。原因已记录：{reason}"
@@ -19717,6 +19729,107 @@ require = ["永远不可能出现的验收字符串"]
             names_after.contains(&"read".to_string()),
             "read must be registered after request: {names_after:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn request_tool_grants_end_on_success_failure_and_cancellation() {
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+
+        let success = ResponseTemplate::new(200).set_body_json(dispatch_mock_completion(
+            serde_json::json!({"role": "assistant", "content": "Completed the requested tool check."}),
+            "stop",
+        ));
+        let grant = ResponseTemplate::new(200).set_body_json(dispatch_mock_completion(
+            serde_json::json!({"role":"assistant", "content":null, "tool_calls":[{
+                "id":"call-request-tool", "type":"function", "function": {
+                    "name":"request_tool",
+                    "arguments":serde_json::json!({"tool_name":"read", "reason":"test turn scope"}).to_string(),
+                },
+            }]}),
+            "tool_calls",
+        ));
+        for outcome in ["success", "failure", "cancel"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(grant.clone())
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            let after_grant = match outcome {
+                "failure" => grant.clone(),
+                "cancel" => success.clone().set_delay(std::time::Duration::from_secs(30)),
+                _ => success.clone(),
+            };
+            Mock::given(method("POST"))
+                .and(|request: &Request| tool_names_in_request(&request.body).contains(&"read".into()))
+                .respond_with(after_grant)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(success.clone())
+                .mount(&server)
+                .await;
+
+            let template = delegate_test_role("request-scope", vec!["search".into()]);
+            let params = GenerateParams::default();
+            let role = template.resolve(&params).await.unwrap();
+            let config = delegate_test_config(server.uri(), vec![template]);
+            let resolver = ModelResolver::from_config(&config).unwrap();
+            let models = resolver.resolve_chain(&role.id, role.default_model_tier, &role.model_chain).unwrap();
+            let agent = Agent::new_with_chain(role.id.clone(), role, models, params).unwrap();
+            let tm = build_tool_manager(&["search".into()]).await.unwrap();
+            register_request_tool(tm.clone()).unwrap();
+            let mut runner = AgentRunner::new_with_tools(agent, tm.clone());
+            if outcome == "failure" {
+                runner.set_max_tool_calls(Some(1));
+            }
+            let first = [Message::user("request scope first turn")];
+            if outcome == "cancel" {
+                let mut turn = Box::pin(runner.run_turn_gated(&first, None));
+                let grant_used = async {
+                    loop {
+                        if server.received_requests().await.unwrap().iter().any(|request| {
+                            tool_names_in_request(&request.body).contains(&"read".into())
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    result = &mut turn => panic!("expected a pending turn, got {result:?}"),
+                    result = tokio::time::timeout(std::time::Duration::from_secs(3), grant_used) => {
+                        result.expect("the turn should send the newly granted tool");
+                    }
+                }
+                drop(turn);
+            } else if outcome == "failure" {
+                assert!(matches!(
+                    runner.run_turn_gated(&first, None).await,
+                    Err(AgentError::ToolCallBudgetExceeded { .. })
+                ));
+                runner.set_max_tool_calls(None);
+            } else {
+                runner.run_turn_gated(&first, None).await.unwrap();
+            }
+            assert!(!tm.has("read"), "grant leaked after {outcome}");
+            assert!(tm.has("search"), "configured tool was removed");
+            assert!(tm.has("request_tool"), "request tool was removed");
+            runner
+                .run_turn_gated(&[Message::user("request scope second turn")], None)
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert!(requests.iter().any(|request| {
+                tool_names_in_request(&request.body).contains(&"read".into())
+            }));
+            let second_request = requests.iter().find(|request| {
+                String::from_utf8_lossy(&request.body).contains("request scope second turn")
+            }).expect("second turn request");
+            let tools = tool_names_in_request(&second_request.body);
+            assert!(tools.contains(&"search".into()));
+            assert!(!tools.contains(&"read".into()));
+        }
     }
 
     // ─── code_graph ────────────────────────────────────────────────

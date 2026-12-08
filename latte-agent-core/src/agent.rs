@@ -5150,6 +5150,22 @@ impl AgentRunner {
         new_messages: &[Message],
         system_vars: Option<&serde_json::Value>,
     ) -> AgentResult<String> {
+        let _requested_tools = self.requested_tools_guard();
+        self.run_turn_inner(new_messages, system_vars).await
+    }
+
+    fn requested_tools_guard(&self) -> Option<crate::controller::RequestedToolsGuard> {
+        self.tool_manager
+            .as_ref()
+            .filter(|manager| manager.has("request_tool"))
+            .map(|manager| crate::controller::RequestedToolsGuard(manager.clone()))
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        new_messages: &[Message],
+        system_vars: Option<&serde_json::Value>,
+    ) -> AgentResult<String> {
         // Session-level 暂停：用户按 ⏸ 时 run_turn 入口 park。
         self.park_if_paused("turn entry").await;
         // 模型配置热更新：turn 边界比对配置代际，变了就重建 model chain。
@@ -6597,13 +6613,14 @@ impl AgentRunner {
         new_messages: &[Message],
         system_vars: Option<&serde_json::Value>,
     ) -> AgentResult<String> {
+        let _requested_tools = self.requested_tools_guard();
         let cfg = match self.gate_config.clone() {
             Some(c) => c,
-            None => return self.run_turn(new_messages, system_vars).await,
+            None => return self.run_turn_inner(new_messages, system_vars).await,
         };
         let max_retries = cfg.max_retries;
         // 第 1 次：跑原 turn
-        let mut response = self.run_turn(new_messages, system_vars).await?;
+        let mut response = self.run_turn_inner(new_messages, system_vars).await?;
         let mut tool_count = self.last_turn_tool_count;
         for attempt in 0..=max_retries {
             let verdict = crate::advisor_monitor::check_response_gates(&response, tool_count, &cfg);
@@ -6642,7 +6659,7 @@ impl AgentRunner {
                         q.lock().push_back(hint);
                     }
                     // 重跑：空 new_messages，让 hint 自然落到 context
-                    response = self.run_turn(&[], system_vars).await?;
+                    response = self.run_turn_inner(&[], system_vars).await?;
                     tool_count = self.last_turn_tool_count;
                 }
             }
