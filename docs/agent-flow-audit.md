@@ -1,86 +1,85 @@
-# Latte Agent 功能审查与修复方案
+# Latte Agent 问题清单与验证记录
 
-审查基于 `ba09f35` 及当前工作树，重点覆盖工具、Skill、CLI 与 Web 工作流、fork、子会话、Advisor 和任务返工。入口和内置流程见[功能清单](agent-feature-inventory.md)。以下按用户可见影响排序，每项给出触发条件、修复方案和回归验收条件。
+本清单覆盖工具、Skill、CLI 与 Web 工作流、fork、子会话、Advisor 和任务返工。初审基线为 `ba09f35`，修复状态按当前实现记录。使用入口和执行流程见[功能清单](agent-feature-inventory.md)。
 
-第 1–3 项已按方案修复。下文保留审查时的故障证据。核心工作流可以用 `loop_verdict_values` 声明关卡允许的值，已有自由文本关卡保留原匹配规则。看板自定义 `code_review` 定义的终审需输出独立的 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT` 行。 [工作流配置示例](../config/workflows/tdd_development.toml) · [看板终审定义](../config/workflows/code_review.toml)
+当前 **8 项已修复、5 项功能问题待处理，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
 
-## P1 · 会误放行、误打回或混淆会话
+## 待处理
 
-### 1. CLI 可以加载 TDD 定义，但会跳过审查关卡
+| 顺序 | 编号 | 优先级 | 问题 | 用户影响 |
+| --- | --- | --- | --- | --- |
+| 1 | [11](#11-终止分派未校验父会话归属) | P1 | 终止分派未校验父会话归属 | 会话与分派 ID 错配时，可能终止另一会话的运行 |
+| 2 | [9](#9-request_tool-临时授权跨轮保留) | P1 | `request_tool` 临时授权跨轮保留 | 后续轮次可能继续收到上一轮临时申请的工具 |
+| 3 | [10](#10-共享会话工作树可能残留) | P2 | 共享会话工作树可能残留 | 先删源会话、再删最后一个 fork 时，普通会话工作树可能留在磁盘 |
+| 4 | [5b](#5b-终端普通委派缺少-ask-且等待判断未隔离) | P2 | 终端普通委派缺少 `ask`，且等待判断未隔离 | 角色无法在普通委派中澄清需求，同角色的其他问答可能延后停滞检测 |
+| 5 | [8](#8-全局-skill-覆盖路径尚未接入) | P2 | 全局 Skill 覆盖路径尚未接入 | 全局同名文件无法覆盖内建 Skill，缺失 Skill 会被静默跳过 |
 
-`latte-agent workflow` 使用讨论引擎。`tdd_development.toml` 同时包含讨论引擎需要的 `speakers`、`prompt`，以及核心引擎使用的 `loop_until`、`loop_back_to`、`output_contract`。讨论引擎会接受该文件，Serde 会忽略其结构体未声明的字段。因此在 CLI 指向这份配置时，规格审查给出 `FAIL` 仍可执行质量审查，最终也可能打印 `Workflow Complete`。仅有 `role`/`task` 的新版定义则会在加载时失败。README 的工作流示例还使用了 Clap 不支持的位置参数和 `--input`。 [CLI 执行入口](../latte-agent-cli/src/commands/workflow.rs#L102) · [讨论步骤结构](../latte-agent-orchestrator/src/workflow.rs#L44) · [TDD 返工配置](../config/workflows/tdd_development.toml#L55) · [README 示例](../README.md#L22)
+### 11. 终止分派未校验父会话归属
 
-对 29 个内置 TOML 的字段扫描还发现 `build_verify`、`implementation_plan`、`unit_test` 三份定义同样满足讨论步骤的必填字段，并使用至少一个核心执行字段。应一起检查它们在 CLI 下的执行差异。
+Web 接口用 `session_id` 解析会话，随后只用 `sub_id` 查询并修改进程内取消登记。登记已保存父会话 ID，取消入口尚未用它匹配。现有接口测试覆盖同批分派和已结束分派，跨会话错配待补。 [接口实现](../latte-agent-ui-server/src/api.rs#L1702) · [取消登记](../latte-agent-core/src/sub_cancel.rs#L75) · [现有测试](../latte-agent-ui-server/src/api.rs#L5643)
 
-**修复与验收。** 先让讨论入口识别并拒绝含核心关卡、扇出或依赖字段的定义，指出可用入口。随后让 CLI `workflow` 按定义类型路由到核心执行引擎，保留 `discuss` 的讨论语义，并更正 README。用同一 TDD fixture 分别经 CLI 和 Web 验证规格 `FAIL` 会重做 `implement`，质量审查只在规格通过后启动。
+**修复方案。** 在取消登记的同一把锁内校验分派归属并设置取消信号。归属错配使用现有的 `404` 响应。
 
-### 2. 核心工作流按正文子串判定通过
+**验收。** 创建两个会话，各登记一个分派。请求中的会话与分派错配时，两个分派都继续运行。正确匹配后只有目标分派收到取消信号。
 
-串行和 DAG 引擎都用 `contains` 匹配 `loop_until`。如果 reviewer 在正文里引用了通过标记，而正式状态行是 `REWORK`，流程会提前通过。TDD 质量审查已约定状态在最后一行，但执行器没有读取该行的约束。规格审查同时缺少 `loop_no_release_on = "VERDICT: FAIL"`，因此迭代耗尽时可以由 Advisor 放行显式失败。 [串行判定](../latte-agent-core/src/workflow.rs#L2645) · [DAG 判定](../latte-agent-core/src/workflow.rs#L17392) · [规格与质量关卡](../config/workflows/tdd_development.toml#L61)
+### 9. request_tool 临时授权跨轮保留
 
-**修复与验收。** 让新关卡解析唯一状态字段和枚举值，缺失、重复、未知值按契约失败处理。为依赖自由文本的已有定义保留兼容匹配，逐个迁移机器关卡。TDD 两个关卡都将显式拒绝标为不可放行。串行与 DAG 共用判定函数，覆盖正文引用 `GATE: PASS` 加正式 `GATE: REWORK`、缺失状态、超限仍拒绝及成功后继续等场景。
+申请处理器将工具直接注册到当前 tool manager，并告知模型本轮可用。Web Chat 跨轮复用 runner，注册的工具可能继续出现在下一轮模型请求。 [工具申请](../latte-agent-core/src/controller.rs#L5319) · [主会话 runner 复用](../latte-agent-core/src/controller.rs#L3807)
 
-### 3. 看板自动审查回写存在竞态，且通过说明里的符号可能触发打回
+**修复方案。** 将临时授权放在单轮作用域，并统一处理成功、错误、取消退出时的回收。原有角色工具继续按配置加载。
 
-自动审查启动前核对任务状态和所属 session，模型调用返回后只检查任务当前是否为 `human_review`。如果旧审查尚未结束，任务已重新派发并再次进入 `human_review`，旧结果仍会写入新一轮任务历史，且可能打回新一轮执行。另一个可独立触发的误判是 `verdict_is_reject` 检查前 200 个字符是否含 `❌`，通过裁决后的简短说明也在匹配范围内。 [审查启动](../latte-agent-ui-server/src/tasks.rs#L4375) · [审查回写与裁决](../latte-agent-ui-server/src/tasks.rs#L4428) · [现有裁决测试](../latte-agent-ui-server/src/tasks.rs#L9696)
+**验收。** 两轮 mock 请求中，工具在申请轮次的后续模型请求可见，新轮次恢复角色原始清单。追加取消和失败两条回收用例。
 
-**修复与验收。** 发起时携带 task run/session 标识，回写时在同一任务写锁内校验当前 run 与状态。不匹配时丢弃迟到结果。让 `code_review` 产出显式 `PASS`、`CONDITIONAL`、`REJECT` 裁决并解析指定字段，格式异常记录为审查未完成。用可控的慢审查模拟两轮派发，验证旧结果无法改变新状态；补测通过说明里出现拒绝符号。
+### 10. 共享会话工作树可能残留
 
-### 4. 同一毫秒内并发 fork 可以生成相同 session ID
+fork 会继承源会话的工作树。删除源会话时，只要 fork 仍使用该目录，普通会话的清理就会跳过。之后删除最后一个共享分支，清理调用传入 fork ID，而工作树路径按源会话 ID 派生，所有权校验可能跳过清理。本项已做源码复核，回归用例待补。 [继承工作树](../latte-agent-ui-server/src/api.rs#L274) · [删除时检查共享引用](../latte-agent-ui-server/src/api.rs#L447) · [工作树所有权校验](../latte-agent-core/src/task_worktree.rs#L968)
 
-并发 ID 冲突已修复。Web 会话的各创建入口共享进程内原子序号。并发回归覆盖 16 个 fork 的独立历史及重启恢复。 [会话 ID 分配器](../latte-agent-ui-server/src/lib.rs)
+**修复方案。** 持久化共享工作树的实际 owner ID，在最后一个引用释放时按 owner 清理。
 
-普通会话创建使用毫秒时间加原子序号，fork 仅用进程号和毫秒时间。两个调用取到同一毫秒值时会使用同一个会话 ID、历史文件及 map 键，最后插入的 handle 覆盖前一个。同一源码还在 fork 历史写入失败时只记录日志，继续返回成功，重启可见历史可能比创建时更短。 [普通 ID 分配](../latte-agent-ui-server/src/api.rs#L186) · [fork ID 与注册](../latte-agent-ui-server/src/api.rs#L285) · [fork 落盘](../latte-agent-ui-server/src/sessions.rs#L963)
+**验收。** 交换源会话与 fork 的删除顺序，验证剩余会话始终能访问工作树，最后一个引用释放后触发清理，并保留原有未合并改动处理规则。
 
-**修复与验收。** 让所有创建入口共用 ID 分配器。fork 先完整写入临时文件，完成初始化后原子发布并登记 handle，失败清理临时文件并显式报错。固定时钟并发创建两个 fork，验收 ID、文件和历史均独立，再用写入失败和重启恢复场景验证边界。
+### 5b. 终端普通委派缺少 ask 且等待判断未隔离
 
-## P2 · 能力、停止操作和配置行为与预期不一致
+`latte-agent chat` 的普通委派单独组装子 runner，尚未注册角色声明的 `ask`。终端已有工作流问答消费者，但普通委派仍按角色名判断等待，同一角色的其他问答会影响停滞检测。外层固定墙钟超时也会计入暂停时间。 [终端问答消费者](../latte-agent-cli/src/commands/chat.rs#L1925) · [子 runner 工具注册](../latte-agent-cli/src/commands/chat.rs#L3063) · [等待与超时](../latte-agent-cli/src/commands/chat.rs#L3125)
 
-### 5. 普通 `delegate` 子会话不会注册角色声明的 `ask`
+**修复方案。** 复用阻塞 `ask` 注册和执行实例的等待状态，将问题接入终端会话消费者，并明确暂停、等答期间各项超时的计时规则。
 
-安装配置里 `programmer` 声明了 `ask`。主 chat 和核心工作流都显式注册它，后者会阻塞等待用户回答。普通 `delegate` 组装子 runner 时只为这条路径补接 `request_tool`、递归 `delegate` 和 `todo`，没有注册 `ask`。同一个角色在直接聊天或 workflow 中能提问，委派给它时却缺少这个工具。 [角色配置](../config/agents/programmer.toml#L63) · [delegate 工具组装](../latte-agent-core/src/controller.rs#L9912) · [workflow 的阻塞问答](../latte-agent-core/src/workflow.rs#L12342)
+**验收。** 用终端 mock 回答器验证同角色分派各自接收回答，只有实际等答的分派暂停停滞检测。覆盖终端暂停后恢复，以及取消后释放问题。
 
-**修复与验收。** 共用动态工具注册逻辑，由入口提供各自所需的会话状态。为普通委派接入阻塞 `ask`，将用户答复及取消绑定到该子会话。用 mock 模型验证子角色发起提问、父会话显示弹框、回答回到发起者，取消后对应挂起问题被清理。
+### 8. 全局 Skill 覆盖路径尚未接入
 
-### 6. 委派等待并发槽和等待返回审查时，单子会话取消检查缺席
+Skill 解析查找项目 `prompts/`、运行时 `CARGO_MANIFEST_DIR` 指定位置及内建内容。主角色 prompt 的全局 `prompts.d` 查找当前只用于主 prompt。 [Skill 解析](../latte-agent-core/src/role.rs#L310) · [Skill 使用说明](skill-system.md#项目内-skill-覆盖)
 
-普通 `delegate` 先发送开始事件并登记取消标记，再等待 `sem.acquire()`。它进入运行轮询后才检查单子会话取消标记，因此排队中取消仍可能等到抢到槽位甚至发出调用才被看到。模型返回后，阻塞式 Advisor 审查又位于取消轮询之外，该阶段的单子会话停止也没有在返回前检查。 [开始与取消登记](../latte-agent-core/src/controller.rs#L9883) · [等待并发槽](../latte-agent-core/src/controller.rs#L10098) · [取消与返回审查](../latte-agent-core/src/controller.rs#L10366)
+**修复方案。** 设定项目文件、全局 `prompts.d`、内建的查找优先级，保留现有开发路径的兼容回退。为找不到的显式 Skill 输出含角色和名称的诊断。
 
-**修复与验收。** 让排队、执行、审查共用可等待的取消信号，准备启动模型前复查取消状态，统一发出一次终态。测试占满并发槽后取消排队项，确认它零模型调用。另测审查进行时取消，只结束选中的子会话且不会晚发成功事件。
+**验收。** 覆盖同名冲突的优先顺序、未知 Skill 的诊断，以及只在磁盘上存在的自定义 Skill。
 
-### 7. 问答等待按角色名判断，可能延长另一条分派的超时
+## 已修复
 
-阻塞问题登记在进程级 `PENDING` 表，数据已经保留广播通道，但 `has_pending_for` 只看 `choice-{role}-` 前缀。两个 session 或两条并行分派使用同一角色时，只要其中一条在等回答，另一条的停滞检测就可能顺延。 [等待登记及匹配](../latte-agent-core/src/choice.rs#L333) · [delegate 心跳](../latte-agent-core/src/controller.rs#L10240) · [workflow 超时](../latte-agent-core/src/workflow.rs#L13503)
+| 编号 | 原优先级 | 原问题与现状 | 修复记录 |
+| --- | --- | --- | --- |
+| 1 | P1 | CLI 曾以讨论引擎加载 TDD 等定义，忽略核心关卡。CLI 现在按配置选择引擎，拒绝可以触发返工并在耗尽时以失败退出。 [CLI 路由](../latte-agent-cli/src/commands/workflow.rs#L106) · [端到端用例](../latte-agent-cli/tests/workflow_gates_e2e.rs#L7) | `856468a` |
+| 2 | P1 | 正文引用通过标记曾触发误放行。串行和 DAG 共用结构化裁决解析，已迁移 10 个内置关卡。TDD 的规格与质量关卡在显式拒绝耗尽后均会失败。 [裁决解析](../latte-agent-core/src/workflow.rs#L2623) · [TDD 配置](../config/workflows/tdd_development.toml#L55) | `856468a` |
+| 3 | P1 | 旧审查可以写入新一轮任务，说明中的拒绝符号也可能触发打回。回写现在在任务写锁内校验当前执行和状态，只对明确的 `VERDICT: REJECT` 自动打回。 [回写逻辑](../latte-agent-ui-server/src/tasks.rs#L4424) · [终审定义](../config/workflows/code_review.toml#L73) | `856468a` |
+| 4a | P1 | 同一毫秒内 fork 可能重复使用 Session ID。默认、普通、独立工作区会话与 fork 现在共用进程内原子序号。 [ID 分配器](../latte-agent-ui-server/src/lib.rs#L641) · [并发回归](../latte-agent-ui-server/src/api.rs#L2672) | `648349f` |
+| 4b | P1 | fork 历史写入失败曾返回成功，重启后可能只恢复部分历史。带历史的 fork 现在完整暂存并同步历史，启动 controller 后原子发布，再登记会话。写入或发布失败会清理暂存并返回错误。 [历史暂存与发布](../latte-agent-ui-server/src/sessions.rs#L163) · [故障回归](../latte-agent-ui-server/src/api.rs#L2723) | 当前修复 |
+| 6 | P2 | Web Chat 的 `delegate` 排队、执行或等待 Advisor 返回审查时均可取消。排队期间取消会跳过模型调用，已启动的分派只发出一次终态。 [排队取消回归](../latte-agent-core/src/controller.rs#L14407) · [Advisor 取消回归](../latte-agent-core/src/controller.rs#L14469) | 当前修复 |
+| 7 | P2 | Web Chat 委派与核心工作流的停滞检测和超时提醒按执行实例识别阻塞问答。并行同角色分派各自判断是否等待。 [等待状态](../latte-agent-core/src/choice.rs#L40) · [隔离回归](../latte-agent-core/src/controller.rs#L14639) | 当前修复 |
+| 5a | P2 | Web Chat 中声明 `ask` 的委派角色可阻塞提问。回答送回对应子会话，取消分派时会移除该问题并通知界面。 [工具注册](../latte-agent-core/src/controller.rs#L8094) · [问答回归](../latte-agent-core/src/controller.rs#L14532) | 当前修复 |
 
-**修复与验收。** 用 session 通道与 `sub_id` 或执行实例标识绑定等待状态。保留单角色 UI 展示字段。覆盖同一会话两个同角色子代理及两个不同会话的同角色代理，只有真正等待的分派暂停计时。
+自定义工作流可用 `loop_verdict_values` 启用结构化关卡。旧自由文本关卡沿用原匹配规则。看板自定义 `code_review` 的终审须提供独立的 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT` 行。 [工作流配置示例](../config/workflows/tdd_development.toml) · [终审配置示例](../config/workflows/code_review.toml)
 
-### 8. 全局 Skill 覆盖按文档操作后不生效
+## 验证记录
 
-文档说可用 `$LATTE_HOME/prompts.d/<skill>.md` 覆盖内建 Skill，实际 `RoleTemplate::resolve` 只查项目相对路径、`CARGO_MANIFEST_DIR` 和编译内建。主角色 prompt 已有全局查找逻辑，这条逻辑没有用于 Skill。找不到 Skill 时也会静默跳过。 [覆盖说明](skill-system.md#L257) · [Skill 查找](../latte-agent-core/src/role.rs#L307) · [主 prompt 全局查找](../latte-agent-core/src/role.rs#L924)
+| 范围 | 已记录结果 |
+| --- | --- |
+| #1–3 定向回归 | 26 项通过。覆盖工作流注册、CLI 端到端、串行与 DAG 的返工和超限阻断、看板迟到结果及裁决正文含反例。 |
+| #4a 并发 fork | 修复前复现重复 ID，修复后 3 项相关测试通过。新用例并发创建 16 个 fork，逐一核对内存历史和新后端实例恢复的历史。 |
+| #4b 历史落盘 | 修复前复现暂存失败仍返回成功，修复后 21 项相关测试通过。覆盖暂存路径故障、中途写入失败、发布失败、目标文件冲突、后续追加及重启恢复。 |
+| #6、#7、#5a 委派与问答 | Rust 定向测试 47 项、Web 问答测试 20 项通过。覆盖排队取消零模型请求、审查取消后无迟到结果、同角色问答隔离、精确投递和关闭对应弹窗。Rust 编译检查和前端类型检查通过。 |
+| 初审核心库基线 | 1,362 通过、33 失败、4 忽略。部分失败在模型阶段报 401，其余包括工具 schema、批量读取预算及学习文档模板断言。隔离配置后 6 项定向测试通过，隔离后的两次全量尝试没有完成。 |
+| 初审 Web 与前端基线 | Web 服务库两次均为 279 通过、1 失败，失败用例在构建 runner 时无法解析 manager 模型。前端定向测试 20 项通过，另一个套件因本机无法解析 `markdown-it` 未加载。 |
 
-**修复与验收。** 用统一解析器实现项目文件、全局 `prompts.d`、内建的优先顺序，保留现有开发路径的兼容回退。为找不到的显式 Skill 输出含角色和名称的诊断。测试同名覆盖顺序、未知 Skill 和未打包的磁盘 Skill，并同步文档。
+## 待维护的回归测试
 
-### 9. `request_tool` 的「本轮临时授权」没有对应回收
-
-注册处理器将工具直接加入当前 tool manager，并告诉模型它只在本轮可用。主会话跨 turn 复用 runner，当前路径没有在轮结束、取消或重试时移除 `requested` 工具。后续 turn 仍可能收到此前申请的 schema。 [授权实现](../latte-agent-core/src/controller.rs#L5296) · [主会话 runner 使用](../latte-agent-core/src/controller.rs#L3750)
-
-**修复与验收。** 将临时工具放到 turn 级覆盖层，在成功、错误、取消退出时统一释放。如果产品实际想提供会话级授权，明确文案并提供相同生命周期的管理语义。用两轮 mock 请求核验授权工具出现在第一轮后续模型请求，第二轮恢复初始清单。
-
-## 流程设计判断
-
-- **区分三种重做。** Advisor 修订是一次分派内的处理，`patch` 复用上下文，`restart` 重建 runner。核心 workflow 回跳是步骤依赖失效后的重算。看板 `rework` 是一轮带反馈的新任务执行。建议在 UI 事件里沿用这三种语义，并显示触发原因、次数、关联的 `sub_id` 或任务 run。对于带输出契约的步骤，现有引擎将 Advisor 意见作为提示；需要阻断的条件应落实在可验证的关卡，尤其要明确重试耗尽能否继续。 [Advisor 处置](../latte-agent-core/src/workflow.rs#L13714) · [看板派发模式](../latte-agent-ui-server/src/tasks.rs#L3744)
-- **明确 fork 的工作区生命周期。** 当前 fork 是对话分支，共享源文件工作区。适合继续探索同一改动；需要并行试验不同实现时，应在界面说明共享写入，独立工作区作为明确的创建选项。另有一处清理边界值得覆盖：先删除原会话、再删除最后一个共享普通会话工作树的 fork 时，清理函数收到 fork ID，而工作树所有权校验按原 ID 派生路径，可能留下工作树。应保存工作区 owner，并在最后一个引用释放时按 owner 清理。 [删除时查共享引用](../latte-agent-ui-server/src/api.rs#L455) · [普通工作树所有权校验](../latte-agent-core/src/task_worktree.rs#L960)
-
-## 验证与实施顺序
-
-1. 先修工作流结构化裁决与看板回写归属，给 CLI 增加不兼容定义的前置校验。验收条件是拒绝可以阻断，旧 run 结果无法写进新 run。
-2. 统一 Session ID、fork 持久化和子会话取消链路。验收覆盖并发、排队取消、审查期间取消和冷启动恢复。
-3. 对齐各入口的动态工具与 Skill 解析，补齐配置诊断并更新使用文档。
-
-### 已运行验证
-
-- Rust 核心库离线测试首次运行 1,362 通过、33 失败、4 忽略。部分 workflow 用例在模型阶段报 401，尚未到达各自要验证的关卡。非鉴权失败包括工具 schema 断言、批量读取输出预算及学习文档模板断言。隔离 `LATTE_HOME` 后，Skill 注入、申请工具 schema、子会话事件、DAG 返工、Advisor 重启 runner、恢复后返工这 6 个定向测试全部通过。隔离后的全量复跑停在运行中，串行复跑也达到限时，未获得第二次全量统计。
-- Advisor 的两条旧测试要求在 `WorkflowStarted` 时计交付，当前实现等成功完成才记账，应更新测试并保留失败流程不计交付的覆盖。 [Advisor 记账](../latte-agent-core/src/advisor_monitor.rs#L2198) · [旧断言](../latte-agent-core/src/advisor_monitor.rs#L3358)
-- Web 服务库运行及隔离后复跑均为 279 通过、1 失败。失败的是会话持久化测试，其 runner 构建时无法解析 manager 模型。
-- 前端定向运行工具 API、工作流面板、问答及消息菜单相关测试。3 个套件的 20 条测试通过，另 1 个套件因本机无法解析 `markdown-it` 未能加载。
-- 上述功能缺陷主要由源码路径核对确认。并发及故障注入场景列为修复验收项，尚无新增回归用例。此次交付为功能清单和修复方案，未修改运行时代码。
+**P3 · Advisor 交付记账。** 本轮重跑 Advisor monitor 测试，92 项通过、2 项失败。失败用例仍在 `WorkflowStarted` 时断言 `learn` 已交付。当前实现收到成功的 `WorkflowFinished` 再记交付，失败流程继续保留缺口的用例通过。待更新的断言应覆盖启动时保留缺口、成功后只关闭本次产出的缺口。 [记账实现](../latte-agent-core/src/advisor_monitor.rs#L2207) · [失败用例一](../latte-agent-core/src/advisor_monitor.rs#L3268) · [失败用例二](../latte-agent-core/src/advisor_monitor.rs#L3359) · [通过用例](../latte-agent-core/src/advisor_monitor.rs#L3284)

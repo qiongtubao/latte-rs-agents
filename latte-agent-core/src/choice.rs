@@ -28,10 +28,35 @@
 //! plan 弹窗就会永久静音 advisor、永久冻结超时熔断。
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::controller::ChatEvent;
+
+/// One dispatch owns one scope, including steps with no persisted subsession.
+/// A role or a session alone cannot identify a concurrent dispatch.
+#[derive(Clone, Default)]
+pub(crate) struct AskWaitScope(Arc<AtomicUsize>);
+
+impl AskWaitScope {
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn enter(&self) -> AskWaitGuard<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        AskWaitGuard(&self.0)
+    }
+}
+
+pub(crate) struct AskWaitGuard<'a>(&'a AtomicUsize);
+
+impl Drop for AskWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// 一个挂起的阻塞 ask。
 struct Pending {
@@ -42,6 +67,7 @@ struct Pending {
     /// 该弹框所属的事件通道（= session 的 broadcast）。用
     /// `same_channel` 判归属，不必把 session_id 一路透传到工具层。
     chan: broadcast::Sender<ChatEvent>,
+    notify_cancel: bool,
     /// 多题弹框期待的题目 id 列表（按题序）。空 = 单题形态。
     ///
     /// 收齐判定的依据：只有 [`expected`] 里每一个 id 都在 [`collected`]
@@ -216,6 +242,15 @@ pub fn register(
     event: ChatEvent,
     chan: broadcast::Sender<ChatEvent>,
 ) -> oneshot::Receiver<String> {
+    register_with_cancel_notice(choice_id, event, chan, false)
+}
+
+pub(crate) fn register_with_cancel_notice(
+    choice_id: &str,
+    event: ChatEvent,
+    chan: broadcast::Sender<ChatEvent>,
+    notify_cancel: bool,
+) -> oneshot::Receiver<String> {
     let (tx, rx) = oneshot::channel();
     // 多题弹框：从事件里抽出题目 id 作为"收齐"判据。
     let expected: Vec<String> = match &event {
@@ -230,6 +265,7 @@ pub fn register(
             answer: tx,
             event,
             chan,
+            notify_cancel,
             expected,
             collected: HashMap::new(),
         },
@@ -310,7 +346,12 @@ pub fn resolve_one(choice_id: &str, question_id: &str, answer: String) -> Result
 
 /// 超时或取消时清理挂起项，避免泄漏。
 pub fn cancel(choice_id: &str) {
-    PENDING.lock().unwrap().remove(choice_id);
+    let pending = PENDING.lock().unwrap().remove(choice_id);
+    if let Some(pending) = pending.filter(|p| p.notify_cancel) {
+        let _ = pending.chan.send(ChatEvent::ChoiceCancelled {
+            choice_id: choice_id.into(),
+        });
+    }
 }
 
 /// Drop guard：ask 等待的 future 被 drop（workflow 中止 / 外层超时熔断）
@@ -330,9 +371,7 @@ pub fn has_any_pending() -> bool {
     !PENDING.lock().unwrap().is_empty()
 }
 
-/// 该 role 是否有挂起的阻塞 ask（未回答、未取消）。workflow 超时
-/// 熔断据此判定「子代理不是卡死，而是在等用户回答」——此时暂停
-/// wall-clock 倒计时，等用户把答案交给 choice-answer 再继续。
+/// 进程范围内是否有该角色的挂起 ask。并发分派计时使用各自的 AskWaitScope。
 pub fn has_pending_for(role_id: &str) -> bool {
     let prefix = format!("choice-{role_id}-");
     PENDING

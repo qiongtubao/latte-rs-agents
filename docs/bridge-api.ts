@@ -583,6 +583,7 @@ export const CHAT_EVENT_MAPPING: Record<string, string | null> = {
   ImageGenerated: null,
   PlanProposed: null,
   ChoiceRequested: null,
+  ChoiceCancelled: null,
   TimeoutWarning: null,
   AdvisorTerminated: null,
   UserMessage: null,

@@ -2544,6 +2544,7 @@ export function mountChat(opts: {
   // 确认仍未处理的那条」：历史那张渲染成不可交互的存档卡片；补拉那
   // 张是真的还等着用户 → 替换掉存档卡片，恢复可交互。
   const promptRows = new Map<string, { row: HTMLElement; live: boolean }>();
+  const cancelledChoices = new Set<string>();
 
   /** 弹框去重第一步：本条是否应跳过（已有等价或更权威的卡片）。
    *  非 replay 的重复（= 后端确认仍挂起）会先摘掉旧的存档卡片，
@@ -3756,7 +3757,13 @@ export function mountChat(opts: {
         resetWaitTimer();
         break;
       }
+      case "ChoiceCancelled":
+        cancelledChoices.add(e.choice_id);
+        removePrompt(e.choice_id);
+        pumpChoiceQueue();
+        break;
       case "ChoiceRequested": {
+        if (cancelledChoices.has(e.choice_id)) break;
         // 去重：同一 choice_id 可能同时经 history 重放和挂起弹框补拉
         // 到达（SSE 新连接的 replay 前缀 + GET pending-prompts）。
         if (shouldSkipPrompt(e.choice_id)) break;
@@ -3926,6 +3933,7 @@ export function mountChat(opts: {
     // - 已排队但没触发的自动弹窗定时器同理（1.5s 内切了 session 就会
     //   在新 session 上弹出旧清单）。
     promptRows.clear();
+    cancelledChoices.clear();
     document.getElementById("plan-import-modal")?.remove();
     const pendingPlanTimer = (window as unknown as Record<string, unknown>).__planDebounceTimer;
     if (pendingPlanTimer) {

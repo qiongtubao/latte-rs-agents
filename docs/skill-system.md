@@ -57,7 +57,7 @@ latte-rs-agents/
 
 在 `prompts/` 下创建一个 markdown 文件。文件名惯例：`<name>_skill.md`。
 
-```markdown
+````markdown
 # Database Skill — 数据库操作指南
 
 ## 工具：query_db
@@ -83,9 +83,11 @@ psql -h $DB_HOST -U $DB_USER -d $DB_NAME -c "SELECT * FROM users LIMIT 5"
 - 始终使用参数化查询（如适用）
 - 读取操作优先于写入操作
 - 大表查询加 LIMIT
-```
+````
 
-### 第二步：注册到 Rust 编译时
+### 可选步骤：打包为内建 Skill
+
+项目内的 `prompts/<skill_name>.md` 可直接由角色加载。需要随二进制一起分发时，在 Rust 中加入内建回退。
 
 打开 `latte-agent-core/src/prompts.rs`，添加一行：
 
@@ -106,7 +108,7 @@ pub fn for_skill(name: &str) -> Option<&'static str> {
 }
 ```
 
-### 第三步：在角色配置中启用
+### 第二步：在角色配置中启用
 
 在角色的 TOML 配置中添加 `skills` 字段：
 
@@ -128,6 +130,8 @@ skills = ["screenshot_skill", "database_skill"]  # 启用多个 skill
 ## Skill 加载原理
 
 ### 加载优先级
+
+角色主 prompt 的查找路径：
 
 ```
 1. 配置文件的 prompt_file 路径
@@ -230,7 +234,7 @@ latte-agent debug sessions
 
 ### 模板
 
-```markdown
+````markdown
 # <Name> Skill — <简短描述>
 
 ## 工具：<tool_name>
@@ -250,22 +254,24 @@ latte-agent debug sessions
 
 - 要点一
 - 要点二
-```
+````
 
 ---
 
-## 全局 Skill 覆盖
+## 项目内 Skill 覆盖
 
-用户可以在 `$LATTE_HOME/prompts.d/` 下放置同名文件来覆盖内建 skill：
+从项目目录启动 Latte Agent 时，将同名文件放到该项目的 `prompts/` 下即可覆盖内建 Skill。角色需在 `skills` 中启用对应名称。
 
 ```bash
 # 创建自定义 screenshot_skill（覆盖内建版本）
-mkdir -p ~/.latte/prompts.d
-cp my_custom_screenshot_skill.md ~/.latte/prompts.d/screenshot_skill.md
+mkdir -p prompts
+cp my_custom_screenshot_skill.md prompts/screenshot_skill.md
 
 # 验证覆盖生效
-latte-agent debug prompt --role programmer | grep screenshot
+latte-agent debug prompt --role programmer
 ```
+
+全局 `$LATTE_HOME/prompts.d/` 当前用于角色主 prompt。Skill 的全局覆盖进展见[问题清单](agent-flow-audit.md#8-全局-skill-覆盖路径尚未接入)。
 
 ---
 

@@ -291,7 +291,7 @@ pub async fn fork_session(
         label.clone(),
     )
     .await
-    .map_err(|e| ApiError::internal(format!("fork spawn controller: {e}")))?;
+    .map_err(|e| ApiError::internal(format!("fork session: {e}")))?;
 
     let h = Arc::new(handle);
     let resp = SessionInfo {
@@ -2716,6 +2716,50 @@ mod tests {
                     .collect();
                 assert_eq!(history, prefix, "fork {id} must retain its own history");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_history_io_failure_leaves_no_session_to_restore() {
+        for (blocked_dir, phase) in [("tmp", "stage"), ("ui-sessions", "publish")] {
+            let dir = tempfile::tempdir().unwrap();
+            let backend = test_backend(dir.path());
+            backend.merged.write().advisor.enabled = Some(false);
+            let source = create_session(&backend).await.unwrap();
+            let state_dir = dir.path().join(".latte");
+            let blocked = state_dir.join(blocked_dir);
+            let saved = state_dir.join("saved-dir");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            if blocked.is_dir() {
+                std::fs::rename(&blocked, &saved).unwrap();
+            }
+            std::fs::write(&blocked, "not a directory").unwrap();
+
+            let error = fork_session(
+                &backend,
+                &source.session_id,
+                vec![
+                    serde_json::json!({"type": "UserMessage", "text": "first"}),
+                    serde_json::json!({"type": "RoleTurn", "role_id": "manager", "content": "answer"}),
+                ],
+            )
+            .await
+            .err()
+            .expect("fork must fail when history cannot be saved");
+            assert_eq!(error.status, 500);
+            assert!(error.message.contains(phase), "{error:?}");
+            assert_eq!(backend.sessions.read().len(), 1);
+            assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "not a directory");
+
+            let staging_dir = state_dir.join("tmp");
+            if staging_dir.is_dir() {
+                assert!(std::fs::read_dir(staging_dir).unwrap().next().is_none());
+            }
+            std::fs::remove_file(blocked).unwrap();
+            if saved.is_dir() {
+                std::fs::rename(saved, state_dir.join(blocked_dir)).unwrap();
+            }
+            assert!(test_backend(dir.path()).sessions.read().is_empty());
         }
     }
 

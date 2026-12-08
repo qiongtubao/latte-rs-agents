@@ -689,6 +689,10 @@ pub enum ChatEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         questions: Vec<ChoiceQuestion>,
     },
+    /// A blocking subagent question was withdrawn before it was answered.
+    ChoiceCancelled {
+        choice_id: String,
+    },
     /// 方案 A：工具参数死循环/反复报错时的人工弹窗介入（HIL）。
     /// 前端弹出带代码编辑器的修改框，允许用户直接修正坏 JSON 或参数。
     /// 用户修正后，POST 到 `/api/chat/choice-answer`（choice_id 路由），
@@ -8081,6 +8085,35 @@ pub fn register_ask_tool(
     event_tx: broadcast::Sender<ChatEvent>,
     role_id: String,
     blocking: Option<AskBlocking>,
+    persist: Option<(PathBuf, String)>,
+    project_cwd: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    register_ask_tool_inner(tm, event_tx, role_id, blocking, persist, project_cwd, None)
+}
+
+pub(crate) fn register_subagent_ask_tool(
+    tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
+    event_tx: broadcast::Sender<ChatEvent>,
+    blocking: AskBlocking,
+    project_cwd: PathBuf,
+    wait_scope: crate::choice::AskWaitScope,
+) -> Result<(), Box<dyn std::error::Error>> {
+    register_ask_tool_inner(
+        tm,
+        event_tx,
+        blocking.role_id.clone(),
+        Some(blocking),
+        None,
+        Some(project_cwd),
+        Some(wait_scope),
+    )
+}
+
+fn register_ask_tool_inner(
+    tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
+    event_tx: broadcast::Sender<ChatEvent>,
+    role_id: String,
+    blocking: Option<AskBlocking>,
     // fire-and-forget 分支的弹框快照落盘归属 `(cwd, session_id)`。
     // `Some` 时非阻塞 ask 也写进 `<cwd>/.latte/pending-asks/`，进程
     // 重启后仍能补发给用户（内存 `PROMPTS` 表重启即空）。
@@ -8090,6 +8123,7 @@ pub fn register_ask_tool(
     // 项目根：`document_path` 相对它解析（canonicalize + 逃逸检查）。
     // `None` 时附带文档降级为空，提问照常。
     project_cwd: Option<PathBuf>,
+    wait_scope: Option<crate::choice::AskWaitScope>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use latte_rs_agent_tools::types::{
         PropertyType, SchemaType, SharedToolHandler, Tool, ToolInputProperty, ToolInputSchema,
@@ -8174,6 +8208,7 @@ pub fn register_ask_tool(
         let blocking = blocking.clone();
         let persist = persist.clone();
         let project_cwd = project_cwd.clone();
+        let wait_scope = wait_scope.clone();
         Box::pin(async move {
             let tool_err = |msg: String| latte_rs_agent_tools::error::ToolError::Other(msg);
 
@@ -8486,7 +8521,13 @@ pub fn register_ask_tool(
             // 同时把弹框快照存进挂起项：broadcast 是"没订阅者就丢弃"
             // 的，发的这一刻用户可能没开着这个 session 的 SSE。新连接
             // 会经 `choice::pending_for_channel` 把它补发一遍。
-            let rx = crate::choice::register(&choice_id, requested.clone(), event_tx.clone());
+            let rx = crate::choice::register_with_cancel_notice(
+                &choice_id,
+                requested.clone(),
+                event_tx.clone(),
+                wait_scope.is_some() && blk.answer_log.is_none(),
+            );
+            let _waiting = wait_scope.as_ref().map(crate::choice::AskWaitScope::enter);
             // 跨进程落盘：内存表只能救"弹框事件丢了"，救不了"进程没了"。
             // 服务器一重启，这个 oneshot、正 park 的 workflow future、
             // 整个 runner 一起消失，答案再也没有接收方 —— 那一步永远不
@@ -9378,7 +9419,7 @@ pub(crate) async fn gate_delegate_return(
     mode: ReviewMode,
 ) -> (String, Option<crate::advisor_monitor::ReviewVerdict>) {
     use crate::advisor_monitor::Verdict;
-    // 审查在独立 task 里跑，调用方只按预算**等**它，而不是按预算**杀**它：
+    // 审查在独立 task 里跑。主动放行可转后台，调用方取消则结束审查。
     // - 同步预算耗尽 → 产出放行，审查继续跑完，结论作为「迟到审查」气泡发出
     //   （此前 timeout 直接 drop future：已等的 90s 作废、子会话无痕迹）；
     // - `ReviewMode::Background`（结论本就只作参考的 step）→ 根本不等。
@@ -9386,9 +9427,13 @@ pub(crate) async fn gate_delegate_return(
     let budget = engine.delegate_review_timeout();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_review = tokio_util::sync::CancellationToken::new();
+    let review_guard = cancel_review.clone().drop_guard();
+    let publish_late = tokio_util::sync::CancellationToken::new();
     {
         let engine = Arc::clone(engine);
         let event_tx = event_tx.clone();
+        let publish_late = publish_late.clone();
         let (main_topic, role_id, duties, task, resp, tools, constraints) = (
             main_topic.to_string(),
             role_id.to_string(),
@@ -9399,33 +9444,37 @@ pub(crate) async fn gate_delegate_return(
             constraints.map(str::to_string),
         );
         tokio::spawn(async move {
-            let Ok(_permit) = engine.review_permits().acquire_owned().await else {
-                return;
-            };
-            let _ = start_tx.send(());
-            let r = engine
-                .review_delegate(
-                    &main_topic,
-                    &role_id,
-                    &duties,
-                    &task,
-                    &resp,
-                    &tools,
-                    constraints.as_deref(),
-                    Some(budget),
-                )
-                .await;
-            // 调用方已不等了（超时放行 / 后台模式）：结论晚到，照样让人看见。
-            if let Err(r) = result_tx.send(r) {
-                emit_late_review(&event_tx, &role_id, r);
+            tokio::select! {
+                biased;
+                _ = cancel_review.cancelled() => {}
+                _ = async {
+                    let Ok(_permit) = engine.review_permits().acquire_owned().await else {
+                        return;
+                    };
+                    let _ = start_tx.send(());
+                    let result = engine
+                        .review_delegate(
+                            &main_topic, &role_id, &duties, &task, &resp, &tools,
+                            constraints.as_deref(), Some(budget),
+                        )
+                        .await;
+                    if let Err(result) = result_tx.send(result) {
+                        publish_late.cancelled().await;
+                        emit_late_review(&event_tx, &role_id, result);
+                    }
+                } => {}
             }
         });
     }
     if mode == ReviewMode::Background {
+        publish_late.cancel();
+        review_guard.disarm();
         return (response, None);
     }
     // 排队上限：等许可最多再等一个预算，过了就放行（审查仍会在拿到许可后跑完）。
     if tokio::time::timeout(budget, start_rx).await.is_err() {
+        publish_late.cancel();
+        review_guard.disarm();
         let _ = event_tx.send(ChatEvent::Status {
             message: format!(
                 "⏳ advisor 审查排队超过 {}s：{role_id} 的返回先放行，审查结论稍后补发",
@@ -9447,6 +9496,8 @@ pub(crate) async fn gate_delegate_return(
         }
         Ok(Err(_)) => return (response, None),
         Err(_) => {
+            publish_late.cancel();
+            review_guard.disarm();
             let model = engine.inflight_model();
             tracing::warn!(model = %model, "delegate-return review timed out; passing through, verdict will arrive late");
             let _ = event_tx.send(ChatEvent::Status {
@@ -9885,6 +9936,8 @@ async fn register_delegate_tool(
             //    right-click on those events and fetch the
             //    transcript via /api/sessions/.../subsessions/{sub_id}.
             let (sub_id, sub_sink) = subsession_store.create(session_id.as_str(), &role_id);
+            let sub_cancel = crate::sub_cancel::register_cancellable(&sub_id, &session_id);
+            let sub_cancel_guard = crate::sub_cancel::SubCancelGuard(sub_id.clone());
             let _ = event_tx.send(ChatEvent::DelegateStarted {
                 from_role: "manager".into(),
                 to_role: role_id.clone(),
@@ -9892,12 +9945,69 @@ async fn register_delegate_tool(
                 sub_id: sub_id.clone(),
                 wf_id: None,
             });
-            // per-subsession 取消登记：UI 右键该分派 →「终止此分派」时
-            // 只掐这一条（manager 并行委派多个 specialist 时，不必为了
-            // 停一个而 cancel 整轮）。guard 随 handler 退出自动摘除。
-            let sub_cancel_flag =
-                crate::sub_cancel::register_for_session(&sub_id, Some(session_id.as_str()));
-            let _sub_cancel_guard = crate::sub_cancel::SubCancelGuard(sub_id.clone());
+            let wait_for_cancel = || async {
+                tokio::select! {
+                    biased;
+                    _ = sub_cancel.cancelled() => true,
+                    _ = async {
+                        while !cancel_flag.load(Ordering::SeqCst)
+                            && !turn_cancel_flag.load(Ordering::SeqCst)
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                    } => false,
+                }
+            };
+            let report_cancelled = |individual: bool, started: bool| {
+                sub_cancel_guard.finish();
+                let summary = if individual {
+                    format!("委派 '{role_id}' 被用户手动终止。请勿自动重派同一任务。")
+                } else {
+                    "delegate cancelled by user".into()
+                };
+                if started {
+                    let _ = event_tx.send(ChatEvent::RoleFinished {
+                        role_id: role_id.clone(),
+                        detail: summary.clone(),
+                        status: "cancelled".into(),
+                        sub_id: Some(sub_id.clone()),
+                    });
+                }
+                let _ = event_tx.send(ChatEvent::DelegateFinished {
+                    from_role: "manager".into(),
+                    to_role: role_id.clone(),
+                    status: "cancelled".into(),
+                    summary: summary.clone(),
+                    sub_id: sub_id.clone(),
+                    wf_id: None,
+                });
+                tool_err(summary)
+            };
+            let report_setup_failure = |summary: String| {
+                if !sub_cancel_guard.finish() {
+                    return report_cancelled(true, false);
+                }
+                if cancel_flag.load(Ordering::SeqCst) || turn_cancel_flag.load(Ordering::SeqCst) {
+                    return report_cancelled(false, false);
+                }
+                let _ = event_tx.send(ChatEvent::DelegateFinished {
+                    from_role: "manager".into(),
+                    to_role: role_id.clone(),
+                    status: "failed".into(),
+                    summary: summary.clone(),
+                    sub_id: sub_id.clone(),
+                    wf_id: None,
+                });
+                tool_err(summary)
+            };
+            let _permit = tokio::select! {
+                biased;
+                individual = wait_for_cancel() => return Err(report_cancelled(individual, false)),
+                permit = sem.acquire() => {
+                    permit.map_err(|_| report_setup_failure("delegate pool shut down".into()))?
+                }
+            };
+            let ask_wait = crate::choice::AskWaitScope::default();
             // 后台 bash job 归属本次分派（runner 的 job owner = sub_id）：
             // handler 退出时 kill 名下仍在跑的 job（见 crate::bg_jobs）。
             let _job_guard = crate::bg_jobs::JobOwnerGuard::new(
@@ -9921,29 +10031,38 @@ async fn register_delegate_tool(
             let specialist_tm = if role.allowed_tools.is_empty() {
                 None
             } else {
-                match build_tool_manager_at(&cwd, &role.allowed_tools).await {
-                    Ok(tm) => Some(tm),
-                    Err(e) => {
-                        let summary = format!("tool setup for '{}' failed: {}", role_id, e);
-                        let _ = event_tx.send(ChatEvent::DelegateFinished {
-                            from_role: "manager".into(),
-                            to_role: role_id.clone(),
-                            status: "failed".into(),
-                            summary: summary.clone(),
-                            sub_id: sub_id.clone(),
-                            wf_id: None,
-                        });
-                        return Err(tool_err(summary));
-                    }
-                }
+                let tools = tokio::select! {
+                    biased;
+                    individual = wait_for_cancel() => return Err(report_cancelled(individual, false)),
+                    result = build_tool_manager_at(&cwd, &role.allowed_tools) => result,
+                };
+                Some(tools.map_err(|e| {
+                    report_setup_failure(format!("tool setup for '{role_id}' failed: {e}"))
+                })?)
             };
             // request_tool：与 `build_runner` 对齐——所有带工具的角色都
             // 应有「申请临时使用未授权工具」的软拒绝通道。此前 delegate
             // 派出的 specialist 唯独没有它，角色 prompt 与 allowed_tools
             // 不对齐时只能硬碰壁，连申请的出口都没有。
             if let Some(tm) = &specialist_tm {
-                register_request_tool(tm.clone())
-                    .map_err(|e| tool_err(format!("register request_tool for '{role_id}': {e}")))?;
+                register_request_tool(tm.clone()).map_err(|e| {
+                    report_setup_failure(format!("register request_tool for '{role_id}': {e}"))
+                })?;
+                if role.allowed_tools.iter().any(|tool| tool == "ask") {
+                    register_subagent_ask_tool(
+                        tm,
+                        event_tx.clone(),
+                        AskBlocking {
+                            answer_log: None,
+                            role_id: role_id.clone(),
+                            cancel_flag: Some(cancel_flag.clone()),
+                            agent_pause_gate: Some(agent_pause_gate.clone()),
+                        },
+                        cwd.clone(),
+                        ask_wait.clone(),
+                    )
+                    .map_err(|e| report_setup_failure(format!("register ask for '{role_id}': {e}")))?;
+                }
             }
             // delegate 递归注册（P0 修复）。
             //
@@ -9989,7 +10108,9 @@ async fn register_delegate_tool(
                         Arc::clone(&subagent_usage),
                     )
                     .await
-                    .map_err(|e| tool_err(format!("register delegate for '{role_id}': {e}")))?;
+                    .map_err(|e| {
+                        report_setup_failure(format!("register delegate for '{role_id}': {e}"))
+                    })?;
                 }
             }
             // 子会话 todo：specialist 声明了 "todo" 工具时，注册有状态
@@ -10008,7 +10129,9 @@ async fn register_delegate_tool(
                             state.clone(),
                             Some(sub_id.clone()),
                         )
-                        .map_err(|e| tool_err(format!("register todo for '{}': {}", role_id, e)))?;
+                        .map_err(|e| {
+                            report_setup_failure(format!("register todo for '{role_id}': {e}"))
+                        })?;
                     }
                     Some(state)
                 } else {
@@ -10021,16 +10144,7 @@ async fn register_delegate_tool(
                 default_params.clone(),
             )
             .map_err(|e| {
-                let summary = format!("failed to create agent for '{}': {}", role_id, e);
-                let _ = event_tx.send(ChatEvent::DelegateFinished {
-                    from_role: "manager".into(),
-                    to_role: role_id.clone(),
-                    status: "failed".into(),
-                    summary: summary.clone(),
-                    sub_id: sub_id.clone(),
-                    wf_id: None,
-                });
-                tool_err(summary)
+                report_setup_failure(format!("failed to create agent for '{role_id}': {e}"))
             })?;
             // 工具轮次上限兜底盲改/跑偏循环（实测事故前写死
             // 0 = 无限，靠 LoopDetector 抓「连续 3 次相同调用」，
@@ -10089,6 +10203,13 @@ async fn register_delegate_tool(
             // 代际重建 model chain，用户在 UI 改的指派即刻生效。
             runner = runner.with_model_hot_reload(resolver.clone(), tier, chain_ids.clone());
 
+            // Recheck after setup and before starting the model.
+            if sub_cancel.is_cancelled()
+                || cancel_flag.load(Ordering::SeqCst)
+                || turn_cancel_flag.load(Ordering::SeqCst)
+            {
+                return Err(report_cancelled(sub_cancel.is_cancelled(), false));
+            }
             // Emit RoleStarted so the UI shows the specialist is working
             let task_clone = task.clone();
             let role_id_clone = role_id.clone();
@@ -10099,14 +10220,6 @@ async fn register_delegate_tool(
                 sub_id: Some(sub_id.clone()),
             });
 
-            // 5. Run the specialist with a wall-clock timeout
-            //    (`timeout_s`, resolved above) plus 500ms cancel_flag
-            //    polling. 实测事故前无超时：子代理永不结束时
-            //    父方永远等待。
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|_| tool_err("delegate pool shut down".into()))?;
             // Move runner + messages into a spawned task so we can
             // cancel it from the select! loop. The task owns everything.
             let task_content = task.clone();
@@ -10162,6 +10275,12 @@ async fn register_delegate_tool(
             let mut specialist_usage: Option<latte_ai::models::TokenUsage> = None;
             loop {
                 tokio::select! {
+                    biased;
+                    individual = wait_for_cancel() => {
+                        run_handle.abort();
+                        let _ = (&mut run_handle).await;
+                        return Err(report_cancelled(individual, true));
+                    }
                     r = &mut run_handle => {
                         match r {
                             Ok((Ok(response), usage)) => {
@@ -10253,13 +10372,16 @@ async fn register_delegate_tool(
                         // 停滞：那段时间没有事件是正常的，心跳直接推后，恢复后
                         // 重新给满一份额度。
                         let waiting = agent_pause_gate.is_paused()
-                            || crate::choice::has_pending_for(&role_id);
+                            || ask_wait.is_waiting();
                         if waiting {
                             activity.touch();
                         } else if let Some(limit) = crate::activity::stall_timeout() {
                             let idle = activity.idle();
                             if idle >= limit {
                                 run_handle.abort();
+                                if !sub_cancel_guard.finish() {
+                                    return Err(report_cancelled(true, true));
+                                }
                                 let report = activity.stall_report(idle);
                                 let _ = event_tx.send(ChatEvent::RoleFinished {
                                     role_id: role_id.clone(),
@@ -10295,9 +10417,8 @@ async fn register_delegate_tool(
                                 continue;
                             }
                             // 「等用户答题」不是卡死：specialist 正阻塞在 ask
-                            // 弹窗上时把预算整体顺延一个周期，与 workflow step
-                            // 的处理一致（见 workflow.rs 的 `has_pending_for` 分支）。
-                            if crate::choice::has_pending_for(&role_id) {
+                            // 弹窗上时把预算整体顺延一个周期。
+                            if ask_wait.is_waiting() {
                                 deadline.reset(
                                     std::time::Instant::now()
                                         + std::time::Duration::from_secs(graceful_timeout_s),
@@ -10305,6 +10426,9 @@ async fn register_delegate_tool(
                                 continue;
                             }
                             run_handle.abort();
+                            if !sub_cancel_guard.finish() {
+                                return Err(report_cancelled(true, true));
+                            }
                             let worked = deadline.worked(Some(&agent_pause_gate));
                             let _ = event_tx.send(ChatEvent::RoleFinished {
                                 role_id: role_id.clone(),
@@ -10329,71 +10453,6 @@ async fn register_delegate_tool(
                             });
                             return Err(tool_err(summary));
                         }
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            run_handle.abort();
-                            let _ = event_tx.send(ChatEvent::RoleFinished {
-                                role_id: role_id.clone(),
-                                detail: "cancelled by user".into(),
-                                status: "cancelled".into(),
-                                sub_id: Some(sub_id.clone()),
-                            });
-                            let summary = String::from("delegate cancelled by user");
-                            let _ = event_tx.send(ChatEvent::DelegateFinished {
-                                from_role: "manager".into(),
-                                to_role: role_id.clone(),
-                                status: "cancelled".into(),
-                                summary: summary.clone(),
-                                sub_id: sub_id.clone(),
-                                wf_id: None,
-                            });
-                            return Err(tool_err(summary));
-                        }
-                        if turn_cancel_flag.load(Ordering::SeqCst) {
-                            run_handle.abort();
-                            let _ = event_tx.send(ChatEvent::RoleFinished {
-                                role_id: role_id.clone(),
-                                detail: "cancelled by user".into(),
-                                status: "cancelled".into(),
-                                sub_id: Some(sub_id.clone()),
-                            });
-                            let summary = String::from("delegate cancelled by user");
-                            let _ = event_tx.send(ChatEvent::DelegateFinished {
-                                from_role: "manager".into(),
-                                to_role: role_id.clone(),
-                                status: "cancelled".into(),
-                                summary: summary.clone(),
-                                sub_id: sub_id.clone(),
-                                wf_id: None,
-                            });
-                            return Err(tool_err(summary));
-                        }
-                        // per-subsession 取消：只结束这一条委派，manager
-                        // 的其它并行委派继续跑。错误文案要让 manager 知道
-                        // 是"人为终止"而不是失败——否则它会自动重派，把
-                        // 用户刚掐掉的活again 起一遍。
-                        if sub_cancel_flag.load(Ordering::SeqCst) {
-                            run_handle.abort();
-                            let _ = event_tx.send(ChatEvent::RoleFinished {
-                                role_id: role_id.clone(),
-                                detail: "terminated by user (subsession)".into(),
-                                status: "cancelled".into(),
-                                sub_id: Some(sub_id.clone()),
-                            });
-                            let summary = format!(
-                                "委派 '{role_id}' 被用户手动终止（从 subsession 右键）。\
-                                 这是用户的明确意图，**不要**自动重派同一任务；\
-                                 如需继续请先向用户确认。"
-                            );
-                            let _ = event_tx.send(ChatEvent::DelegateFinished {
-                                from_role: "manager".into(),
-                                to_role: role_id.clone(),
-                                status: "cancelled".into(),
-                                summary: summary.clone(),
-                                sub_id: sub_id.clone(),
-                                wf_id: None,
-                            });
-                            return Err(tool_err(summary));
-                        }
                     }
                 }
             }
@@ -10408,26 +10467,39 @@ async fn register_delegate_tool(
             // 先落成 String：parking_lot 的 guard 不是 Send，跨 await 持锁
             // 会让整个 handler future 失去 Send。
             let topic_snapshot: String = main_topic.lock().clone();
+            if let Some(usage) = specialist_usage.as_ref() {
+                subagent_usage.add(usage);
+            }
             let run_result = match result {
                 // manager delegate 路径保持「只批注不重做」——重做决策
                 // 是 manager 自己的事（它看得到批注，可自行再委派）。
                 // advisor 总开关关闭（advisor_gate None）时跳过审查。
-                Ok(response) if advisor_gate.is_some() => Ok(gate_delegate_return(
-                    &review_engine,
-                    &event_tx,
-                    &topic_snapshot,
-                    &role_id,
-                    &role.system_prompt,
-                    &task,
-                    response,
-                    "",   // manager delegate 路径，调用方无工具计数
-                    None, // manager delegate 无 step 级执行约束
-                    ReviewMode::Blocking,
-                )
-                .await
-                .0),
+                Ok(response) if advisor_gate.is_some() => {
+                    tokio::select! {
+                        biased;
+                        individual = wait_for_cancel() => return Err(report_cancelled(individual, true)),
+                        reviewed = gate_delegate_return(
+                            &review_engine,
+                            &event_tx,
+                            &topic_snapshot,
+                            &role_id,
+                            &role.system_prompt,
+                            &task,
+                            response,
+                            "",   // manager delegate 路径，调用方无工具计数
+                            None, // manager delegate 无 step 级执行约束
+                            ReviewMode::Blocking,
+                        ) => Ok(reviewed.0),
+                    }
+                }
                 other => other,
             };
+            if !sub_cancel_guard.finish() {
+                return Err(report_cancelled(true, true));
+            }
+            if cancel_flag.load(Ordering::SeqCst) || turn_cancel_flag.load(Ordering::SeqCst) {
+                return Err(report_cancelled(false, true));
+            }
 
             // 6. Emit specialist's RoleTurn + RoleFinished so the UI
             //    can show the subagent reply with a reference back to
@@ -10483,13 +10555,6 @@ async fn register_delegate_tool(
 
             // 7. Emit DelegateFinished and return result.
             //
-            // 先把子代理真实用量记进账：manager 的 `total_usage` 看不见子
-            // 会话，不在这里回流，上层（session 预算 / goal token 账本）
-            // 就永远不知道这步花了多少钱。成功/失败都记——失败的调用
-            // 一样烧 token。
-            if let Some(usage) = specialist_usage.as_ref() {
-                subagent_usage.add(usage);
-            }
             match run_result {
                 Ok(response) => {
                     let _ = event_tx.send(ChatEvent::DelegateFinished {
@@ -14245,6 +14310,383 @@ pub(crate) mod tests {
             code_paths: vec![],
             description: String::new(),
         }
+    }
+
+    async fn dispatch_test_tools(
+        server: &wiremock::MockServer,
+        tools: &[&str],
+        review: Option<GateConfig>,
+    ) -> (
+        Arc<dyn latte_rs_agent_tools::types::ToolManager>,
+        broadcast::Sender<ChatEvent>,
+        broadcast::Receiver<ChatEvent>,
+    ) {
+        let config = delegate_test_config(
+            server.uri(),
+            vec![delegate_test_role(
+                "delegate-worker",
+                tools.iter().map(|name| name.to_string()).collect(),
+            )],
+        );
+        let resolver = ModelResolver::from_config(&config).unwrap();
+        let tm = build_tool_manager(&[]).await.unwrap();
+        let (tx, rx) = broadcast::channel(256);
+        register_delegate_tool(
+            &tm,
+            &config,
+            &resolver,
+            GenerateParams::default(),
+            tx.clone(),
+            std::env::temp_dir(),
+            Arc::new(SubsessionStore::new()),
+            server.uri(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            review,
+            fresh_plan_stage(),
+            crate::pause_gate::AgentPauseGate::new("delegate-test"),
+            Arc::new(AtomicU32::new(0)),
+            0,
+            Arc::new(parking_lot::Mutex::new(String::new())),
+            0,
+            Arc::new(SubagentUsageMeter::default()),
+        )
+        .await
+        .unwrap();
+        (tm, tx, rx)
+    }
+
+    fn dispatch_mock_completion(
+        message: serde_json::Value,
+        finish_reason: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": "chatcmpl-delegate-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "stub",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+    }
+
+    fn dispatch_test_task(
+        tasks: &mut tokio::task::JoinSet<
+            Result<serde_json::Value, latte_rs_agent_tools::error::ToolError>,
+        >,
+        tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
+        task: String,
+    ) {
+        let tm = tm.clone();
+        tasks.spawn(async move {
+            tm.execute(
+                "delegate",
+                serde_json::json!({"role": "delegate-worker", "task": task}),
+                None,
+            )
+            .await
+        });
+    }
+
+    async fn dispatch_test_event<T>(
+        events: &mut broadcast::Receiver<ChatEvent>,
+        select: impl Fn(ChatEvent) -> Option<T>,
+    ) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(value) = select(events.recv().await.unwrap()) {
+                    return value;
+                }
+            }
+        })
+        .await
+        .expect("expected delegate event")
+    }
+
+    #[tokio::test]
+    async fn delegate_cancel_in_queue_does_not_make_a_model_request() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(10))
+                    .set_body_json(dispatch_mock_completion(
+                        serde_json::json!({"role": "assistant", "content": "result"}),
+                        "stop",
+                    )),
+            )
+            .mount(&server)
+            .await;
+        let (tm, _, mut events) = dispatch_test_tools(&server, &[], None).await;
+        let mut running = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            dispatch_test_task(&mut running, &tm, format!("running-dispatch-{i}"));
+        }
+        for _ in 0..8 {
+            dispatch_test_event(&mut events, |event| {
+                matches!(event, ChatEvent::RoleStarted { .. }).then_some(())
+            })
+            .await;
+        }
+        let mut queued = tokio::task::JoinSet::new();
+        dispatch_test_task(&mut queued, &tm, "cancel-queued-dispatch".into());
+        let id = dispatch_test_event(&mut events, |event| match event {
+            ChatEvent::DelegateStarted { task, sub_id, .. } if task == "cancel-queued-dispatch" => {
+                Some(sub_id)
+            }
+            _ => None,
+        })
+        .await;
+        assert!(crate::sub_cancel::cancel(&id));
+        let status = dispatch_test_event(&mut events, |event| match event {
+            ChatEvent::DelegateFinished { sub_id, status, .. } if sub_id == id => Some(status),
+            _ => None,
+        })
+        .await;
+        assert_eq!(status, "cancelled");
+        assert!(queued.join_next().await.unwrap().unwrap().is_err());
+        assert_eq!(
+            crate::sub_cancel::active_for_session(&server.uri()).len(),
+            8
+        );
+        running.shutdown().await;
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| {
+                !String::from_utf8_lossy(&request.body).contains("cancel-queued-dispatch")
+            }));
+    }
+
+    #[tokio::test]
+    async fn delegate_cancel_during_advisor_review_drops_the_review() {
+        use wiremock::{
+            matchers::{body_string_contains, method},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(body_string_contains("委派返回审查任务"))
+            .respond_with(ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(1))
+                .set_body_json(dispatch_mock_completion(
+                    serde_json::json!({"role": "assistant", "content": "verdict: intervene\nreason: late-test-review"}), "stop",
+                )))
+            .up_to_n_times(1)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dispatch_mock_completion(
+                serde_json::json!({"role": "assistant", "content": "这是一份完整的委派结果。执行范围已核对，相关输入和输出符合约定，单独记录了边界与后续验证步骤，足以让调用方继续推进。"}), "stop",
+            )))
+            .mount(&server).await;
+        let (tm, _, mut events) =
+            dispatch_test_tools(&server, &[], Some(GateConfig::default())).await;
+        let mut running = tokio::task::JoinSet::new();
+        dispatch_test_task(&mut running, &tm, "cancel review".into());
+        let id = dispatch_test_event(&mut events, |event| match event {
+            ChatEvent::DelegateStarted { sub_id, .. } => Some(sub_id),
+            _ => None,
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|request| {
+                        String::from_utf8_lossy(&request.body).contains("委派返回审查任务")
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("advisor request should be in flight");
+
+        assert!(crate::sub_cancel::cancel(&id));
+        let status = dispatch_test_event(&mut events, |event| match event {
+            ChatEvent::DelegateFinished { sub_id, status, .. } if sub_id == id => Some(status),
+            _ => None,
+        })
+        .await;
+        assert_eq!(status, "cancelled");
+        assert!(running.join_next().await.unwrap().unwrap().is_err());
+        assert!(!crate::sub_cancel::cancel(&id));
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, ChatEvent::RoleTurn { role_id, .. } if role_id == "advisor"));
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_ask_answers_and_cancels_the_matching_subsession() {
+        use wiremock::{
+            matchers::{body_string_contains, method},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(body_string_contains("answer-only-second"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dispatch_mock_completion(
+                serde_json::json!({"role": "assistant", "content": "second completed with answer"}),
+                "stop",
+            )))
+            .mount(&server).await;
+        for task in ["first-ask-task", "second-ask-task"] {
+            let args = serde_json::json!({
+                "question": task,
+                "options": [{"label": "yes", "description": "continue"}],
+            });
+            Mock::given(method("POST"))
+                .and(body_string_contains(task))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(dispatch_mock_completion(
+                        serde_json::json!({
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": format!("call-{task}"),
+                                "type": "function",
+                                "function": {"name": "ask", "arguments": args.to_string()},
+                            }],
+                        }),
+                        "tool_calls",
+                    )),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let (tm, tx, mut events) = dispatch_test_tools(&server, &["ask"], None).await;
+        let mut running = tokio::task::JoinSet::new();
+        dispatch_test_task(&mut running, &tm, "first-ask-task".into());
+        dispatch_test_task(&mut running, &tm, "second-ask-task".into());
+        let mut subs = std::collections::HashMap::new();
+        let mut choices = std::collections::HashMap::new();
+        while choices.len() < 2 {
+            let event = dispatch_test_event(&mut events, Some).await;
+            match event {
+                ChatEvent::DelegateStarted { task, sub_id, .. } => {
+                    subs.insert(task, sub_id);
+                }
+                ChatEvent::ChoiceRequested {
+                    question,
+                    choice_id,
+                    wait: true,
+                    ..
+                } => {
+                    choices.insert(question, choice_id);
+                }
+                _ => {}
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        for task in ["first-ask-task", "second-ask-task"] {
+            assert!(
+                requests.iter().any(|request| {
+                    String::from_utf8_lossy(&request.body).contains(task)
+                        && tool_names_in_request(&request.body)
+                            .iter()
+                            .any(|name| name == "ask")
+                }),
+                "ask must be sent to the model for {task}"
+            );
+        }
+        assert!(crate::sub_cancel::cancel(&subs["first-ask-task"]));
+        dispatch_test_event(&mut events, |event| match event {
+            ChatEvent::ChoiceCancelled { choice_id } if choice_id == choices["first-ask-task"] => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+        let pending = crate::choice::pending_for_channel(&tx);
+        assert!(
+            matches!(&pending[..], [ChatEvent::ChoiceRequested { choice_id, .. }]
+            if choice_id == &choices["second-ask-task"])
+        );
+        assert!(!crate::choice::resolve(
+            &choices["first-ask-task"],
+            "stale answer".into()
+        ));
+        assert!(crate::choice::resolve(
+            &choices["second-ask-task"],
+            "answer-only-second".into()
+        ));
+
+        let results = tokio::time::timeout(std::time::Duration::from_secs(3), running.join_all())
+            .await
+            .unwrap();
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        assert!(results.iter().any(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|value| value == "second completed with answer")
+        }));
+        assert!(crate::choice::pending_for_channel(&tx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn scoped_ask_wait_isolated_from_same_role_in_same_and_other_sessions() {
+        let (first_tx, mut first_rx) = broadcast::channel(16);
+        let (other_tx, mut other_rx) = broadcast::channel(16);
+        let first = crate::choice::AskWaitScope::default();
+        let sibling = crate::choice::AskWaitScope::default();
+        let other = crate::choice::AskWaitScope::default();
+        let mut tasks = tokio::task::JoinSet::new();
+
+        for (tx, scope) in [(first_tx, first.clone()), (other_tx, other.clone())] {
+            let tm = build_tool_manager(&[]).await.unwrap();
+            register_subagent_ask_tool(
+                &tm,
+                tx,
+                AskBlocking {
+                    answer_log: None,
+                    role_id: "same-role".into(),
+                    cancel_flag: None,
+                    agent_pause_gate: None,
+                },
+                std::env::temp_dir(),
+                scope,
+            )
+            .unwrap();
+            tasks.spawn(async move {
+                tm.execute(
+                    "ask",
+                    serde_json::json!({
+                        "question": "continue?", "options": [{"label": "yes"}],
+                    }),
+                    None,
+                )
+                .await
+            });
+        }
+        let extract = |event| match event {
+            ChatEvent::ChoiceRequested { choice_id, .. } => Some(choice_id),
+            _ => None,
+        };
+        let first_id = dispatch_test_event(&mut first_rx, extract).await;
+        let other_id = dispatch_test_event(&mut other_rx, extract).await;
+        assert!(first.is_waiting());
+        assert!(other.is_waiting());
+        assert!(!sibling.is_waiting());
+        assert!(crate::choice::resolve(&first_id, "yes".into()));
+        assert!(tasks.join_next().await.unwrap().unwrap().is_ok());
+        assert!(!first.is_waiting());
+        assert!(other.is_waiting());
+        assert!(!sibling.is_waiting());
+        tasks.shutdown().await;
+        assert!(!other.is_waiting());
+        assert!(!crate::choice::resolve(&other_id, "yes".into()));
     }
 
     /// P0：delegate 派出的 specialist 必须**真的拿到** `delegate` 与

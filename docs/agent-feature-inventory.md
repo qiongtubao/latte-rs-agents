@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | 单角色对话 | [`latte-agent chat`](../latte-agent-cli/src/commands/chat.rs)、Web 聊天 | 多轮对话、流式输出、工具调用、交互式提问与答复 |
 | 单次任务与多角色讨论 | [`run`](../latte-agent-cli/src/commands/run.rs)、[`discuss`](../latte-agent-cli/src/commands/discuss.rs) | 执行无交互任务，或运行多角色讨论及共识轮次 |
-| 工作流 | [`workflow`](../latte-agent-cli/src/commands/workflow.rs)、[Web 工作流 API](../latte-agent-ui-server/src/workflows.rs)、聊天内 `workflow` 工具 | CLI 子命令按定义选择引擎。Web 和聊天工具走核心执行引擎，支持嵌套、扇出、关卡及从检查点续跑 |
-| 会话控制 | `inject`、`pause`、`resume`、`checkpoint`、[Web 会话 API](../latte-agent-ui-server/src/sessions.rs) | 注入指令、暂停及继续、查询历史、保存检查点及回滚 |
+| 工作流 | [`workflow`](../latte-agent-cli/src/commands/workflow.rs)、[Web 工作流 API](../latte-agent-ui-server/src/api.rs#L2200)、聊天内 `workflow` 工具 | CLI 子命令按定义选择引擎。核心执行引擎支持嵌套、扇出、关卡及从检查点续跑 |
+| 会话控制 | `inject`、`pause`、`resume`、`checkpoint`、[Web 会话 API](../latte-agent-ui-server/src/api.rs#L148) | 注入指令、暂停及继续、查询历史、保存检查点及回滚 |
 | Web 面板 | [`ui`](../latte-agent-cli/src/commands/ui.rs)、[前端入口](../latte-agent-cli/ui/src/main.ts) | 管理对话、工作流、角色、模型、工具文档、任务看板及运行记录 |
 | 配置与诊断 | `list`、`config`、`debug`、`test` | 查看加载结果、角色及模型配置、运行追踪和测试 |
 
@@ -33,13 +33,37 @@
 - 文档、学习与图谱：`annotate_code`、`write_doc`、`doc_review_loop`、`update_docs`、`update_graph`、`learn`、`learn_plan`、`learn_loop`、`learn_book_pages`、`learn_audit`。
 - 项目与任务管理：`init_project`、`task_archive`。
 
-## 典型使用流程
+## 使用流程
 
-1. **工具与 Skill**。在角色 TOML 中配置 `tools` 和 `skills`。角色解析时拼接 Skill 指南，进入 Chat 或工作流时构建实际 tool manager。可先用 `latte-agent debug prompt --role <role>` 核对最终 prompt，再从对应执行入口确认工具注册结果。
-2. **选工作流入口**。用 `latte-agent workflow --workflow <name> --topic "任务"` 启动命名工作流，CLI 会为带关卡、依赖或扇出的定义选择核心执行引擎。Web 面板和 manager 的 `workflow` 工具也支持启动核心工作流。已有工作流检查点由 `wf_id` 定位。
-3. **Fork 对话**。Web 聊天消息菜单提供「从此处分叉」。新会话接收选定消息前的可见历史，并从其中完整的主对话文本恢复模型上下文。有可用的源工作树时，fork 继续使用这棵工作树。
-4. **启动子会话**。Chat `delegate` 或核心工作流的角色步骤触发子会话。实现生成 `sub_id`，写独立 trace，向父会话发送开始、进度及完成事件。支持在 UI 查看日志和终止单次分派。
-5. **定点修订**。普通 `delegate` 的返回审查给 manager 加批注，由 manager 决定下一步。核心工作流可依 advisor 返回的 `remedy` 复用 runner 修补或创建新 runner，也可由步骤关卡回跳到上游重做。
-6. **看板重做**。执行成功进入 `human_review`。有待审查代码变更时可链式运行 `code_review`，终审拒绝会尝试把任务置为 `rework`。再次派发时，`redo` 优先按任务类型重跑，`rework` 使用定点返工流程并带上近期审查反馈。
+### 工具与 Skill
 
-具体缺陷、修复方案及测试结果见[功能审查报告](agent-flow-audit.md)。
+在角色 TOML 中配置 `tools` 与 `skills`。角色解析会把 Skill 指南追加到 prompt，实际工具由执行入口注册。可用 `latte-agent debug prompt --role <role>` 检查指南是否加载，再从 Chat、普通委派或 workflow 实际入口核对工具能力。项目内的 Skill 文件放在 `prompts/<skill_name>.md`。 [Skill 使用说明](skill-system.md)
+
+### 工作流
+
+用 `latte-agent workflow --workflow <name> --topic "任务"` 运行命名工作流。从仓库配置直接运行时可加 `--discussion-config config/workflows`。带关卡、依赖或扇出的定义由 CLI 路由到核心执行引擎。Web 面板和 manager 的 `workflow` 工具也可以启动核心流程，执行检查点用 `wf_id` 定位。
+
+结构化关卡使用 `loop_verdict_values` 配置允许的值，并读出唯一的 `FIELD: VALUE` 裁决行。看板终审使用 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT`。Web 编辑器的表单试运行只验证步骤流转，按已保存的 TOML 运行时才使用定义中的关卡。 [TDD 工作流](../config/workflows/tdd_development.toml) · [看板终审](../config/workflows/code_review.toml) · [编辑器试运行](../latte-agent-cli/ui/src/workflows_panel.ts#L518)
+
+### 会话分支与子会话
+
+| 操作 | 会话身份 | 历史与文件 |
+| --- | --- | --- |
+| 聊天消息菜单「从此处分叉」 | 新会话分配独立 Session ID | 复制到选定消息为止的可见历史，完整的主对话文本用于重建模型上下文。带历史的分支在创建成功前完成落盘；有可用的源工作树时共享该工作树 |
+| Chat `delegate` 或核心工作流角色步骤 | 运行归属父会话，单次分派有独立 `sub_id` | 保留独立 trace，父会话接收分派事件；UI 可查日志和请求终止该分派 |
+
+Web Chat 的 `delegate` 可在排队、运行和等待 Advisor 返回审查时按 `sub_id` 取消。角色工具清单包含 `ask` 时，子代理可通过父会话提问并等待回答。回复按问题 ID 投递，取消分派会关闭它的挂起问题。各分派独立判断是否正在等待回答。 [问答 API](api-reference.md#post-apichatchoice-answer)
+
+终端 `latte-agent chat` 的核心工作流已有阻塞问答消费者，终端普通 `delegate` 的 `ask` 支持待补。 [终端委派问题](agent-flow-audit.md#5b-终端普通委派缺少-ask-且等待判断未隔离)
+
+### 检查与返工
+
+| 触发点 | 如何推进 |
+| --- | --- |
+| 普通 `delegate` 返回审查 | Advisor 为返回加批注，manager 决定是否继续或重派 |
+| 核心 workflow 的 Advisor 修订 | `patch` 复用 runner 上下文，`restart` 重建 runner |
+| 核心 workflow 的步骤关卡 | 裁决未通过时可按定义回跳，重跑目标步骤及受影响的下游 |
+| 任务看板自动审查 | 执行成功进入 `human_review`。有待审查代码变更时可执行 `code_review`，当前 run 的拒绝裁决可将任务打回 `rework` |
+| 看板重新派发 | `redo` 优先按任务类型重跑，`rework` 使用定点返工流程并带上近期反馈 |
+
+已修复问题、待处理优先级及验证记录见[问题清单](agent-flow-audit.md)。

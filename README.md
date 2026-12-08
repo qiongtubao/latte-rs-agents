@@ -26,6 +26,8 @@ latte-agent workflow --discussion-config config/workflows \
 
 `workflow` 会根据定义选择讨论引擎或核心执行引擎。带关卡、依赖或扇出的定义由核心引擎执行。
 
+功能入口和执行流程见[功能清单](docs/agent-feature-inventory.md)，修复状态与优先级见[问题清单](docs/agent-flow-audit.md)。
+
 ---
 
 ## Web UI

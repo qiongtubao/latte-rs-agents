@@ -25,6 +25,7 @@ use std::io::{Read, SeekFrom};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,14 +141,17 @@ impl SubsessionStore {
     /// 有持久化时 sink 内部 fanout 到 `MemorySink` + `DiskSink`；
     /// 磁盘不可写时降级到纯内存（`create()` 本身不失败，runner 看不出）。
     pub fn create(&self, session_id: &str, role_name: &str) -> (SubId, Arc<dyn TraceSink>) {
-        let sub_id = format!(
-            "{}-{}",
-            role_name,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros())
-                .unwrap_or(0)
-        );
+        static LAST_SUBSESSION_MICROS: AtomicU64 = AtomicU64::new(0);
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let previous = LAST_SUBSESSION_MICROS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                Some(micros.max(previous + 1))
+            })
+            .expect("subsession timestamp always advances");
+        let sub_id = format!("{role_name}-{}", micros.max(previous + 1));
 
         let mem = Arc::new(MemorySink::new());
         let now = Instant::now();

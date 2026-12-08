@@ -94,6 +94,18 @@ const submitBtn = () => scope().querySelector<HTMLButtonElement>(".choice-card .
 beforeEach(() => { sent.length = 0; answered.length = 0; });
 
 describe("ask 选择框弹窗", () => {
+  it("取消一个子代理问题后只关闭对应弹窗，并显示下一道题", () => {
+    const { chat, messagesEl } = mount();
+    chat.handleEvent(choiceEvent({ choice_id: "first" }));
+    chat.handleEvent(choiceEvent({ choice_id: "second", question: "第二个分派的问题" }));
+
+    chat.handleEvent({ type: "ChoiceCancelled", choice_id: "first" });
+    chat.handleEvent(choiceEvent({ choice_id: "first" }));
+
+    expect(messagesEl.textContent).not.toContain("鉴权方案选哪个？");
+    expect(cardInOverlay()?.textContent).toContain("第二个分派的问题");
+  });
+
   it("ChoiceRequested 立刻弹出居中弹窗（不必下拉到消息流底部）", () => {
     const { chat, messagesEl } = mount();
     chat.handleEvent(choiceEvent());

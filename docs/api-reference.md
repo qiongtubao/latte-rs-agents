@@ -186,7 +186,7 @@
 两条投递路径：
 
 1. **等待方还活着**（同进程）：答案经 core 的 choice 路由直接交给挂起的 `ask` 工具调用，子代理拿着答案继续干活。
-2. **孤儿**（服务器重启过，等待方随进程消失）：从 `<cwd>/.latte/pending-asks/<choice_id>.json` 读回这次提问属于哪个 run，把答案补写成该 run checkpoint 里的一条 `Answer` 记录，然后触发断点续跑。续跑的 run 跳过已完成的 step，走到同一个 `ask` 时 `AnswerLog::recall` 命中、不再弹框，整个 workflow 继续。
+2. **工作流孤儿问答**（服务器重启过，等待方随进程消失）：从 `<cwd>/.latte/pending-asks/<choice_id>.json` 读回这次提问属于哪个 run，把答案补写成该 run checkpoint 里的一条 `Answer` 记录，然后触发断点续跑。续跑的 run 跳过已完成的 step，走到同一个 `ask` 时 `AnswerLog::recall` 命中、不再弹框，整个 workflow 继续。
 
 **响应 `200`** —— 已送达（直达等待方，或答案已落 checkpoint + 续跑已拉起）
 **`404`** —— 既没有等待方也没有可恢复的落盘记录（未知 id / checkpoint 已清）：前端应降级为 `POST /api/chat/send` 回喂
@@ -356,6 +356,7 @@ ChatController 实时事件流。每个会话独立推送。
 | `ImageGenerated` | `role_id` / `path` / `prompt` | generate_image 产物 |
 | `PlanProposed` | `role_id` / `plan_id` / `tasks` | plan 工具提交；slash 命令跑完的 workflow 产出含任务清单时也会代发 |
 | `ChoiceRequested` | `role_id` / `choice_id` / `question` / `multi` / `layout` / `allow_upload` / `wait` / `options` | ask 工具弹框（`wait=true` = 子代理阻塞等答，答案走 `/api/chat/choice-answer`）。`options[]` = `ChoiceOption`：`label` / `description?` / `image?` / `recommended?` / `pros?` / `cons?` / `details?`（后三项供前端「详情」按钮展开优缺点）。UI 收到即弹居中弹窗，收起后右下角留待办铃 |
+| `ChoiceCancelled` | `choice_id` | 普通委派取消后，按 ID 移除仍在等待回答的问题。 |
 | `TimeoutWarning` | `role_id` / `elapsed_secs` / `soft_timeout_secs` / `hard_timeout_secs` / `sub_id?` | 软超时 |
 | `AdvisorTerminated` | `role_id` / `reason` / `detector?` / `sub_id?` | advisor 终止 |
 | `UserMessage` | `text` | 客户端回放用 |
@@ -397,6 +398,7 @@ export type ChatEvent =
   | { type: "ImageGenerated"; role_id: string; path: string; prompt: string }
   | { type: "PlanProposed"; role_id: string; plan_id: string; tasks: ImportTask[] }
   | { type: "ChoiceRequested"; role_id: string; choice_id: string; question: string; multi: boolean; layout: string; allow_upload: boolean; wait: boolean; options: ChoiceOption[] }
+  | { type: "ChoiceCancelled"; choice_id: string }
   | { type: "TimeoutWarning"; role_id: string; elapsed_secs: number; soft_timeout_secs: number; hard_timeout_secs: number; sub_id?: string }
   | { type: "AdvisorTerminated"; role_id: string; reason: string; detector?: string; sub_id?: string }
   | { type: "UserMessage"; text: string }

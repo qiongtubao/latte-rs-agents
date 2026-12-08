@@ -23,10 +23,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 struct PendingDispatch {
     session_id: Option<String>,
     flag: Arc<AtomicBool>,
+    token: CancellationToken,
 }
 
 /// `sub_id` → 该分派的 session 归属与取消旗标。
@@ -45,15 +48,24 @@ pub fn register(sub_id: &str) -> Arc<AtomicBool> {
 /// 登记带 session 归属的分派。goal complete 用 session 查询，而历史
 /// SubsessionStore 不能代表活动状态，因此归属必须和取消旗标同生命周期。
 pub fn register_for_session(sub_id: &str, session_id: Option<&str>) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    PENDING.lock().unwrap().insert(
-        sub_id.to_string(),
-        PendingDispatch {
-            session_id: session_id.map(str::to_string),
-            flag: flag.clone(),
-        },
-    );
-    flag
+    register_dispatch(sub_id, session_id).flag
+}
+
+pub(crate) fn register_cancellable(sub_id: &str, session_id: &str) -> CancellationToken {
+    register_dispatch(sub_id, Some(session_id)).token
+}
+
+fn register_dispatch(sub_id: &str, session_id: Option<&str>) -> PendingDispatch {
+    let pending = PendingDispatch {
+        session_id: session_id.map(str::to_string),
+        flag: Arc::new(AtomicBool::new(false)),
+        token: CancellationToken::new(),
+    };
+    PENDING
+        .lock()
+        .unwrap()
+        .insert(sub_id.into(), pending.clone());
+    pending
 }
 
 /// 请求取消某条分派。
@@ -64,6 +76,7 @@ pub fn cancel(sub_id: &str) -> bool {
     match PENDING.lock().unwrap().get(sub_id) {
         Some(entry) => {
             entry.flag.store(true, Ordering::SeqCst);
+            entry.token.cancel();
             true
         }
         None => false,
@@ -102,6 +115,18 @@ pub fn active_count() -> usize {
 /// Drop guard：分派的 future 结束（正常返回 / 出错 / 被 abort）时自动
 /// 摘除登记，避免 PENDING 泄漏成"永远显示可取消"的僵尸项。
 pub struct SubCancelGuard(pub String);
+
+impl SubCancelGuard {
+    /// Close cancellation before publishing the result. A concurrent user request
+    /// either wins before this point or sees an already ended dispatch.
+    pub(crate) fn finish(&self) -> bool {
+        PENDING
+            .lock()
+            .unwrap()
+            .remove(&self.0)
+            .is_none_or(|entry| !entry.flag.load(Ordering::SeqCst))
+    }
+}
 
 impl Drop for SubCancelGuard {
     fn drop(&mut self) {

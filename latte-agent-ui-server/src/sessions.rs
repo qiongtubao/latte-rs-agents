@@ -21,6 +21,7 @@
 //!     从空开始，本轮只要显示连续性，handle 上 `restored: true` 标记）。
 
 use std::collections::HashMap;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,7 +138,6 @@ impl SessionPersist {
         if !self.path.exists() {
             std::fs::create_dir_all(self.path.parent().expect("dir_for 确保有父目录"))?;
             let mut f = std::fs::File::create(&self.path)?;
-            use std::io::Write;
             let meta = self.meta_line();
             f.write_all(meta.as_bytes())?;
             f.write_all(b"\n")?;
@@ -151,7 +151,6 @@ impl SessionPersist {
             self.bytes = (meta.len() + 1 + line.len() + 1) as u64;
             Ok(())
         } else {
-            use std::io::Write;
             let mut f = std::fs::OpenOptions::new().append(true).open(&self.path)?;
             f.write_all(line.as_bytes())?;
             f.write_all(b"\n")?;
@@ -159,6 +158,35 @@ impl SessionPersist {
             self.bytes += line.len() as u64 + 1;
             Ok(())
         }
+    }
+
+    fn write_fork_history(&self, mut writer: impl Write, event_lines: &[String]) -> io::Result<()> {
+        writeln!(writer, "{}", self.meta_line())?;
+        for line in event_lines {
+            writeln!(writer, "{line}")?;
+        }
+        writer.flush()
+    }
+
+    fn stage_fork_history(&mut self, event_lines: &[String]) -> io::Result<tempfile::NamedTempFile> {
+        let staging_dir = self.path.parent().expect("session file has a parent");
+        std::fs::create_dir_all(staging_dir)?;
+        let mut staged = tempfile::Builder::new()
+            .suffix(".jsonl")
+            .tempfile_in(staging_dir)?;
+        self.write_fork_history(BufWriter::new(staged.as_file_mut()), event_lines)?;
+        staged.as_file().sync_all()?;
+        self.bytes = staged.as_file().metadata()?.len();
+        self.lines = 1 + event_lines.len() as u64;
+        Ok(staged)
+    }
+
+    fn publish_fork_history(&mut self, staged: tempfile::NamedTempFile) -> io::Result<()> {
+        let final_dir = self.final_path.parent().expect("session file has a parent");
+        std::fs::create_dir_all(final_dir)?;
+        staged.persist_noclobber(&self.final_path).map_err(|e| e.error)?;
+        self.path = self.final_path.clone();
+        Ok(())
     }
 
     /// 派发/登记类调用方把"已有工作负载"的 session 立即落盘：
@@ -179,7 +207,6 @@ impl SessionPersist {
         // 只写 meta 行：事件仍由 archiver 经 append_raw 追加（那时
         // path 已是 final_path，走 append 分支，不会再 promote）。
         let mut f = std::fs::File::create(&self.final_path)?;
-        use std::io::Write;
         let meta = self.meta_line();
         f.write_all(meta.as_bytes())?;
         f.write_all(b"\n")?;
@@ -632,7 +659,7 @@ impl SessionHandle {
         if let Some(c) = self.controller.lock().clone() {
             return Ok(c);
         }
-        let c = self.spawn_controller().await?;
+        let c = self.spawn_controller(None).await?;
         *self.controller.lock() = Some(c.clone());
         Ok(c)
     }
@@ -682,7 +709,10 @@ impl SessionHandle {
 
     /// spawn controller + advisor 监察 + event_log 归档（tee 落盘）。
     /// 新 session 在 create 时 eagerly 调；恢复 session 懒调。
-    async fn spawn_controller(&self) -> Result<Arc<ChatController>, String> {
+    async fn spawn_controller(
+        &self,
+        staged_fork_history: Option<tempfile::NamedTempFile>,
+    ) -> Result<Arc<ChatController>, String> {
         let agent_config_snapshot = Arc::new(self.spawn.merged.read().clone());
         let default_params = GenerateParams::default();
         // advisor 总开关来自 agents 配置（`[advisor] enabled`），不再是
@@ -723,6 +753,26 @@ impl SessionHandle {
         // controller runs in the background. We don't keep the receiver
         // here — the per-tab SSE subscriber is what reads events.
         let _rx = controller.spawn(cfg).await;
+
+        // Publish the complete prefix before the monitor and archiver can
+        // start appending new events. The handle is still private to the fork.
+        if let Some(staged) = staged_fork_history {
+            let result = self
+                .persist
+                .as_ref()
+                .expect("staged history has a persistence state")
+                .lock()
+                .publish_fork_history(staged);
+            if let Err(e) = result {
+                controller.abort().await;
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    self.spawn
+                        .subsession_store
+                        .delete_for_session(&self.session_id);
+                }
+                return Err(format!("publish fork history for '{}': {e}", self.session_id));
+            }
+        }
 
         // ── Cold-start seed ──
         // 恢复 session 首次 spawn controller 时，把 event_log 历史里
@@ -939,9 +989,8 @@ pub(crate) async fn create_session_handle(
 /// with a cloned discussion prefix (`event_lines`, already frontend-JSON
 /// strings) for visible history, and `initial_history` (reconstructed
 /// LLM messages) so the fork's agent remembers the branch point. The
-/// prefix is written to disk up front so the fork survives a restart;
-/// the eagerly-spawned controller's archiver then appends any new turns.
-#[allow(clippy::too_many_arguments)]
+/// prefix is staged in full and published before the archiver can append
+/// any new turns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_forked_handle(
     session_id: String,
@@ -960,26 +1009,17 @@ pub(crate) async fn create_forked_handle(
     first_user_msg: Option<String>,
     label: Option<String>,
 ) -> Result<SessionHandle, String> {
-    let persist = match SessionPersist::create(cwd, &session_id, initial_role, agent_cwd) {
-        Ok(mut p) => {
-            // Seed the label into the meta line, then write the cloned
-            // prefix so the fork is durable before any new turn.
-            p.last_label = label.clone();
-            for line in &event_lines {
-                if let Err(e) = p.append_raw(line) {
-                    eprintln!("[ui-sessions] fork persist {}: {e}", p.path.display());
-                    break;
-                }
-            }
-            Some(Arc::new(parking_lot::Mutex::new(p)))
-        }
-        Err(e) => {
-            eprintln!(
-                "[ui-sessions] fork create {}: {e} (session 不持久化)",
-                SessionPersist::path_for(cwd, &session_id).display()
-            );
-            None
-        }
+    let mut persist = SessionPersist::create(cwd, &session_id, initial_role, agent_cwd)
+        .map_err(|e| format!("prepare fork persistence for '{session_id}': {e}"))?;
+    persist.last_label = label.clone();
+    let staged_fork_history = if event_lines.is_empty() {
+        None
+    } else {
+        Some(
+            persist
+                .stage_fork_history(&event_lines)
+                .map_err(|e| format!("stage fork history for '{session_id}': {e}"))?,
+        )
     };
     let now = Instant::now();
     let handle = SessionHandle {
@@ -1002,12 +1042,13 @@ pub(crate) async fn create_forked_handle(
         last_activity: Arc::new(parking_lot::Mutex::new(now)),
         initial_role: initial_role.to_string(),
         restored: false,
-        persist,
+        persist: Some(Arc::new(parking_lot::Mutex::new(persist))),
         stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     // Eager spawn so the seeded `initial_history` is loaded into the
     // controller's context immediately (single-role path).
-    handle.controller_or_spawn().await?;
+    let controller = handle.spawn_controller(staged_fork_history).await?;
+    *handle.controller.lock() = Some(controller);
     Ok(handle)
 }
 
@@ -1091,6 +1132,81 @@ pub fn clean_tmp(cwd: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_history_propagates_a_partial_write_error() {
+        struct LimitedWriter {
+            remaining: usize,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for LimitedWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::Error::other("injected write failure"));
+                }
+                let count = self.remaining.min(data.len());
+                self.bytes.extend_from_slice(&data[..count]);
+                self.remaining -= count;
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let persist = SessionPersist::create(dir.path(), "fork", "manager", None).unwrap();
+        let events = vec!["first".to_string(), "second".to_string()];
+        let mut writer = LimitedWriter {
+            remaining: persist.meta_line().len() + "\nfirst\nsec".len(),
+            bytes: Vec::new(),
+        };
+        let result = persist.write_fork_history(&mut writer, &events);
+        assert_eq!(result.unwrap_err().to_string(), "injected write failure");
+        assert!(writer.bytes.ends_with(b"\nfirst\nsec"));
+        assert!(!persist.final_path.exists());
+    }
+
+    #[test]
+    fn fork_history_publication_preserves_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut persist = SessionPersist::create(dir.path(), "fork", "manager", None).unwrap();
+        let staged = persist
+            .stage_fork_history(&["fork event".to_string()])
+            .unwrap();
+        let staging_path = staged.path().to_path_buf();
+        assert!(staging_path.is_file());
+        assert!(!persist.final_path.exists());
+
+        std::fs::create_dir_all(SessionPersist::dir_for(dir.path())).unwrap();
+        std::fs::write(&persist.final_path, "original").unwrap();
+        let error = persist.publish_fork_history(staged).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&persist.final_path).unwrap(),
+            "original"
+        );
+        assert!(!staging_path.exists());
+    }
+
+    #[test]
+    fn published_fork_history_remains_appendable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut persist = SessionPersist::create(dir.path(), "fork", "manager", None).unwrap();
+        persist.last_label = Some("branch".into());
+        let initial = r#"{"type":"UserMessage","text":"first"}"#;
+        let next = r#"{"type":"UserMessage","text":"next"}"#;
+        let staged = persist.stage_fork_history(&[initial.into()]).unwrap();
+        assert!(load_session_file(persist.final_path.clone()).is_none());
+        persist.publish_fork_history(staged).unwrap();
+        persist.append_raw(next).unwrap();
+
+        let loaded = load_session_file(persist.final_path).unwrap();
+        assert_eq!(loaded.event_log, [initial, next]);
+        assert_eq!(loaded.label.as_deref(), Some("branch"));
+    }
 
     /// 构造一个 event_log（Vec<String>）装进 Arc<RwLock<...>>，
     /// 供 helper 单元测试用。

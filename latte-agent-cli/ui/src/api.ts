@@ -244,6 +244,7 @@ export type ChatEvent =
        *  降级视图（旧前端读到的仍是一道能答的题）。 */
       questions?: ChoiceQuestion[];
     }
+  | { type: "ChoiceCancelled"; choice_id: string }
   | { type: "DelegateStarted"; from_role: string; to_role: string; task: string; sub_id: string; wf_id?: string | null }
   | { type: "DelegateFinished"; from_role: string; to_role: string; status: string; summary: string; sub_id: string; wf_id?: string | null }
   | { type: "WorkflowStarted"; name: string; topic: string; wf_id: string }

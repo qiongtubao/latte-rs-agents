@@ -246,6 +246,7 @@ pub trait ChatRenderer: Send + Sync {
                 ))
                 .await;
             }
+            ChatEvent::ChoiceCancelled { .. } => {}
             // Soft-timeout warning: turn is still alive at this point — the
             // UI side turns it into a "continue / cancel" prompt. The CLI
             // just surfaces it as a status line so the operator can see

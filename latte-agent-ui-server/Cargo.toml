@@ -33,10 +33,10 @@ tokio-stream = { version = "0.1", features = ["sync", "time"] }
 futures-util = "0.3"
 reqwest = { workspace = true }
 base64 = "0.22"
+# Fork history is staged in a temporary file until the controller is initialized.
+tempfile = "3"
 
 [dev-dependencies]
-# tasks.rs 单测：临时 cwd 下的 TaskStore 落盘/恢复。
-tempfile = "3"
 # notion_sync 集成测试：HTTP mock 验证 PUT 4xx/5xx/2xx 与重试。
 wiremock = "0.6"
 # HTTP 层接线测试：直接把请求喂给 build_router 出来的 Router

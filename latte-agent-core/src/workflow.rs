@@ -12333,6 +12333,7 @@ async fn build_role_runner(
     // 作用域，互相污染彼此"读过哪些行"的记录。`None` 时（独立测试、
     // 没有 subsession store 的调用方）保持旧行为：靠角色分。
     sub_id: Option<&str>,
+    ask_wait: crate::choice::AskWaitScope,
 ) -> Result<(AgentRunner, String), String> {
     if role_id == "advisor" {
         return Err("advisor is monitor-only; use reviewer for workflow tasks".into());
@@ -12492,16 +12493,12 @@ async fn build_role_runner(
                 answer_log: answer_log.clone(),
                 role_id: role_id.to_string(),
             };
-            crate::controller::register_ask_tool(
+            crate::controller::register_subagent_ask_tool(
                 &rtm,
                 event_tx.clone(),
-                role_id.to_string(),
-                Some(blocking),
-                // 阻塞分支不用这个：它走 AskBlocking::answer_log 那条
-                // 带 wf_id 的落盘路径（可续跑），比非阻塞快照更完整。
-                None,
-                // document_path 相对项目根解析（与 controller 顶层对齐）。
-                Some(cwd.to_path_buf()),
+                blocking,
+                cwd.to_path_buf(),
+                ask_wait.clone(),
             )
             .map_err(|e| format!("register ask for '{role_id}': {e}"))?;
         }
@@ -13105,6 +13102,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     //
     // guard 随本函数退出自动摘除登记，所以 `is_active(sub_id)` 等价于
     // 「这条分派还在跑」，UI 据此决定是否显示菜单项。
+    let ask_wait = crate::choice::AskWaitScope::default();
     let (sub_cancel_flag, _sub_cancel_guard) = match &sub_id {
         Some(id) => (
             Some(crate::sub_cancel::register_for_session(
@@ -13211,6 +13209,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     Some(inp.answer_log.clone()),
                     inp.plan_stage.clone(),
                     sub_id.as_deref(),
+                    ask_wait.clone(),
                 )
                 .await
                 {
@@ -13634,10 +13633,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     return Err(StepFail::Failed(summary));
                 }
                 _ = &mut timeout => {
-                    // 子代理正挂起等用户回答（ask 阻塞中，choice 表里有
-                    // 该 role 的挂起项）——「等用户」不是卡死，暂停熔断
+                    // 本次分派正挂起等用户回答，暂停提醒
                     // 倒计时：重置 timer 继续等，用户回答后自行恢复。
-                    if crate::choice::has_pending_for(&speaker) {
+                    if ask_wait.is_waiting() {
                         timeout.as_mut().reset(
                             tokio::time::Instant::now()
                                 + std::time::Duration::from_secs(timeout_s),
@@ -13690,7 +13688,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     // 由它按 max_retries 重试或失败冒泡，而不是让 3h 墙钟
                     // 独自兜着一个已经不动了的 step。
                     if let Some(probe) = step_probe.as_ref() {
-                        let waiting = crate::choice::has_pending_for(&speaker)
+                        let waiting = ask_wait.is_waiting()
                             || inp
                                 .agent_pause_gate
                                 .as_ref()
@@ -21708,6 +21706,7 @@ min_chars = 10
             None,
             None,
             None,
+            Default::default(),
         )
         .await
         .expect("worker runner");
@@ -21750,6 +21749,7 @@ min_chars = 10
             None,
             None,
             Some("sub-wf-1"),
+            Default::default(),
         )
         .await
         .expect("worker runner");
@@ -21828,6 +21828,7 @@ min_chars = 10
             None,
             None,
             Some("sub-wf-2"),
+            Default::default(),
         )
         .await
         .expect("worker runner");
