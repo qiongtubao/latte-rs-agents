@@ -3271,6 +3271,10 @@ mod tests {
         s.observe(&wf_started("explore"));
         s.observe(&wf_finished("explore"));
         s.observe(&wf_started("learn"));
+        assert!(!s.deliverables_done.contains("教程 / 学习材料"));
+        s.observe(&wf_finished("learn"));
+        assert!(s.deliverables_done.contains("教程 / 学习材料"));
+        assert!(!s.deliverables_done.contains("任务清单"));
         let facts = s.session_facts().expect("任务清单还欠着，必须继续报缺口");
         assert!(facts.contains("仍然欠着的"), "{facts}");
         assert!(facts.contains("任务清单"), "{facts}");
@@ -3359,6 +3363,8 @@ mod tests {
     fn learn_workflow_counts_as_deliverable_not_research() {
         let mut s = state();
         s.observe(&wf_started("learn"));
+        assert_eq!(s.deliverable_rounds, 0, "启动时仍没有交付");
+        s.observe(&wf_finished("learn"));
         assert_eq!(s.research_rounds, 0);
         assert_eq!(s.deliverable_rounds, 1, "learn 会落盘教程，是交付物");
     }

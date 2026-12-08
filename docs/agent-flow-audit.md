@@ -2,7 +2,7 @@
 
 本清单覆盖工具、Skill、CLI 与 Web 工作流、fork、子会话、Advisor 和任务返工。初审基线为 `ba09f35`，修复状态按当前实现记录。使用入口和执行流程见[功能清单](agent-feature-inventory.md)。
 
-当前 **13 项功能问题已修复，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
+当前 **13 项功能问题已修复，Advisor 交付记账回归已更新**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。
 
 ## 已修复
 
@@ -10,17 +10,17 @@
 | --- | --- | --- | --- |
 | 1 | P1 | CLI 曾以讨论引擎加载 TDD 等定义，忽略核心关卡。CLI 现在按配置选择引擎，拒绝可以触发返工并在耗尽时以失败退出。 [CLI 路由](../latte-agent-cli/src/commands/workflow.rs#L106) · [端到端用例](../latte-agent-cli/tests/workflow_gates_e2e.rs#L7) | `856468a` |
 | 2 | P1 | 正文引用通过标记曾触发误放行。串行和 DAG 共用结构化裁决解析，已迁移 10 个内置关卡。TDD 的规格与质量关卡在显式拒绝耗尽后均会失败。 [裁决解析](../latte-agent-core/src/workflow.rs#L2623) · [TDD 配置](../config/workflows/tdd_development.toml#L55) | `856468a` |
-| 3 | P1 | 旧审查可以写入新一轮任务，说明中的拒绝符号也可能触发打回。回写现在在任务写锁内校验当前执行和状态，只对明确的 `VERDICT: REJECT` 自动打回。 [回写逻辑](../latte-agent-ui-server/src/tasks.rs#L4424) · [终审定义](../config/workflows/code_review.toml#L73) | `856468a` |
-| 4a | P1 | 同一毫秒内 fork 可能重复使用 Session ID。默认、普通、独立工作区会话与 fork 现在共用进程内原子序号。 [ID 分配器](../latte-agent-ui-server/src/lib.rs#L641) · [并发回归](../latte-agent-ui-server/src/api.rs#L2672) | `648349f` |
-| 4b | P1 | fork 历史写入失败曾返回成功，重启后可能只恢复部分历史。带历史的 fork 现在完整暂存并同步历史，启动 controller 后原子发布，再登记会话。写入或发布失败会清理暂存并返回错误。 [历史暂存与发布](../latte-agent-ui-server/src/sessions.rs#L163) · [故障回归](../latte-agent-ui-server/src/api.rs#L2723) | 当前修复 |
-| 6 | P2 | Web Chat 的 `delegate` 排队、执行或等待 Advisor 返回审查时均可取消。排队期间取消会跳过模型调用，已启动的分派只发出一次终态。 [排队取消回归](../latte-agent-core/src/controller.rs#L14407) · [Advisor 取消回归](../latte-agent-core/src/controller.rs#L14469) | 当前修复 |
-| 7 | P2 | Web Chat 委派与核心工作流的停滞检测和超时提醒按执行实例识别阻塞问答。并行同角色分派各自判断是否等待。 [等待状态](../latte-agent-core/src/choice.rs#L40) · [隔离回归](../latte-agent-core/src/controller.rs#L14639) | 当前修复 |
-| 5a | P2 | Web Chat 中声明 `ask` 的委派角色可阻塞提问。回答送回对应子会话，取消分派时会移除该问题并通知界面。 [工具注册](../latte-agent-core/src/controller.rs#L8094) · [问答回归](../latte-agent-core/src/controller.rs#L14532) | 当前修复 |
-| 11 | P1 | Web 终止分派在取消登记锁内同时校验父会话和分派 ID。错配返回 `404`，目标与兄弟分派继续运行。 [接口回归](../latte-agent-ui-server/src/api.rs#L5643) | 已验证 |
-| 9 | P1 | 临时授权在本轮及本轮 Advisor 重试中可用，成功、错误和取消退出都会回收。两轮模型请求回归确认角色固定工具仍可用。 [工具回归](../latte-agent-core/src/controller.rs#L19735) | 已验证 |
-| 10 | P2 | fork 持久化共享工作树归属，历史 fork 可从既有路径恢复归属。最后一个会话退出后按源会话归属清理，未合并成果保留在分支。 [删除顺序及重启回归](../latte-agent-ui-server/src/api.rs#L2753) | 已验证 |
-| 5b | P2 | 终端普通委派可阻塞提问，答案按问题 ID 回到子会话。取消会释放终端输入。每条分派的超时和停滞检测独立计算，问答等待与会话暂停期间暂停计时。 [终端问答回归](../latte-agent-cli/src/commands/chat.rs#L4223) · [时钟回归](../latte-agent-core/src/choice.rs#L482) | 已验证 |
-| 8 | P2 | Skill 依次从项目、全局 `prompts.d`、开发目录和内建资源加载。声明的 Skill 未找到时，日志列出角色和 Skill。 [优先级回归](../latte-agent-core/src/role.rs#L885) · [使用说明](skill-system.md#加载优先级) | 已验证 |
+| 3 | P1 | 旧审查可以写入新一轮任务，说明中的拒绝符号也可能触发打回。回写现在在任务写锁内校验当前执行和状态，只对明确的 `VERDICT: REJECT` 自动打回。 [回写逻辑](../latte-agent-ui-server/src/tasks.rs#L4441) · [终审定义](../config/workflows/code_review.toml#L73) | `856468a` |
+| 4a | P1 | 同一毫秒内 fork 可能重复使用 Session ID。默认、普通、独立工作区会话与 fork 现在共用进程内原子序号。 [ID 分配器](../latte-agent-ui-server/src/lib.rs#L643) · [并发回归](../latte-agent-ui-server/src/api.rs#L2702) | `648349f` |
+| 4b | P1 | fork 历史写入失败曾返回成功，重启后可能只恢复部分历史。带历史的 fork 现在完整暂存并同步历史，启动 controller 后原子发布，再登记会话。写入或发布失败会清理暂存并返回错误。 [历史暂存与发布](../latte-agent-ui-server/src/sessions.rs#L176) · [故障回归](../latte-agent-ui-server/src/api.rs#L2828) | `24e6820` |
+| 6 | P2 | Web Chat 的 `delegate` 排队、执行或等待 Advisor 返回审查时均可取消。排队期间取消会跳过模型调用，已启动的分派只发出一次终态。 [排队取消回归](../latte-agent-core/src/controller.rs#L14419) · [Advisor 取消回归](../latte-agent-core/src/controller.rs#L14481) | `24e6820` |
+| 7 | P2 | Web Chat 委派与核心工作流的停滞检测和超时提醒按执行实例识别阻塞问答。并行同角色分派各自判断是否等待。 [等待状态](../latte-agent-core/src/choice.rs#L40) · [隔离回归](../latte-agent-core/src/controller.rs#L14651) | `24e6820` |
+| 5a | P2 | Web Chat 中声明 `ask` 的委派角色可阻塞提问。回答送回对应子会话，取消分派时会移除该问题并通知界面。 [工具注册](../latte-agent-core/src/controller.rs#L8106) · [问答回归](../latte-agent-core/src/controller.rs#L14544) | `24e6820` |
+| 11 | P1 | Web 终止分派在取消登记锁内同时校验父会话和分派 ID。错配返回 `404`，目标与兄弟分派继续运行。 [接口回归](../latte-agent-ui-server/src/api.rs#L5748) | `2074361` |
+| 9 | P1 | 临时授权在本轮及本轮 Advisor 重试中可用，成功、错误和取消退出都会回收。两轮模型请求回归确认角色固定工具仍可用。 [工具回归](../latte-agent-core/src/controller.rs#L19735) | `79e0837` |
+| 10 | P2 | fork 持久化共享工作树归属，历史 fork 可从既有路径恢复归属。最后一个会话退出后按源会话归属清理，未合并成果保留在分支。 [删除顺序及重启回归](../latte-agent-ui-server/src/api.rs#L2753) | `929287b` |
+| 5b | P2 | 终端普通委派可阻塞提问，答案按问题 ID 回到子会话。取消会释放终端输入。每条分派的超时和停滞检测独立计算，问答等待与会话暂停期间暂停计时。 [终端问答回归](../latte-agent-cli/src/commands/chat.rs#L4223) · [时钟回归](../latte-agent-core/src/choice.rs#L482) | `d8fbe41` |
+| 8 | P2 | Skill 依次从项目、全局 `prompts.d`、开发目录和内建资源加载。声明的 Skill 未找到时，日志列出角色和 Skill。 [优先级回归](../latte-agent-core/src/role.rs#L885) · [使用说明](skill-system.md#加载优先级) | `c7483a2` |
 
 自定义工作流可用 `loop_verdict_values` 启用结构化关卡。旧自由文本关卡沿用原匹配规则。看板自定义 `code_review` 的终审须提供独立的 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT` 行。 [工作流配置示例](../config/workflows/tdd_development.toml) · [终审配置示例](../config/workflows/code_review.toml)
 
@@ -35,6 +35,6 @@
 | 初审核心库基线 | 1,362 通过、33 失败、4 忽略。部分失败在模型阶段报 401，其余包括工具 schema、批量读取预算及学习文档模板断言。隔离配置后 6 项定向测试通过，隔离后的两次全量尝试没有完成。 |
 | 初审 Web 与前端基线 | Web 服务库两次均为 279 通过、1 失败，失败用例在构建 runner 时无法解析 manager 模型。前端定向测试 20 项通过，另一个套件因本机无法解析 `markdown-it` 未加载。 |
 
-## 待维护的回归测试
+## Advisor 交付记账回归
 
-**P3 · Advisor 交付记账。** 本轮重跑 Advisor monitor 测试，92 项通过、2 项失败。失败用例仍在 `WorkflowStarted` 时断言 `learn` 已交付。当前实现收到成功的 `WorkflowFinished` 再记交付，失败流程继续保留缺口的用例通过。待更新的断言应覆盖启动时保留缺口、成功后只关闭本次产出的缺口。 [记账实现](../latte-agent-core/src/advisor_monitor.rs#L2207) · [失败用例一](../latte-agent-core/src/advisor_monitor.rs#L3268) · [失败用例二](../latte-agent-core/src/advisor_monitor.rs#L3359) · [通过用例](../latte-agent-core/src/advisor_monitor.rs#L3284)
+已更新两条仍在 `WorkflowStarted` 时断言交付完成的测试。回归覆盖启动时保留缺口、成功后只记本次产出的交付物，以及失败后保留任务清单缺口。Advisor monitor 测试 94 项通过。 [记账实现](../latte-agent-core/src/advisor_monitor.rs#L2207) · [成功回归](../latte-agent-core/src/advisor_monitor.rs#L3268) · [失败回归](../latte-agent-core/src/advisor_monitor.rs#L3288)
