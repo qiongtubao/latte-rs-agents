@@ -2,21 +2,7 @@
 
 本清单覆盖工具、Skill、CLI 与 Web 工作流、fork、子会话、Advisor 和任务返工。初审基线为 `ba09f35`，修复状态按当前实现记录。使用入口和执行流程见[功能清单](agent-feature-inventory.md)。
 
-当前 **12 项已修复、1 项功能问题待处理，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
-
-## 待处理
-
-| 顺序 | 编号 | 优先级 | 问题 | 用户影响 |
-| --- | --- | --- | --- | --- |
-| 1 | [8](#8-全局-skill-覆盖路径尚未接入) | P2 | 全局 Skill 覆盖路径尚未接入 | 全局同名文件无法覆盖内建 Skill，缺失 Skill 会被静默跳过 |
-
-### 8. 全局 Skill 覆盖路径尚未接入
-
-Skill 解析查找项目 `prompts/`、运行时 `CARGO_MANIFEST_DIR` 指定位置及内建内容。主角色 prompt 的全局 `prompts.d` 查找当前只用于主 prompt。 [Skill 解析](../latte-agent-core/src/role.rs#L310) · [Skill 使用说明](skill-system.md#项目内-skill-覆盖)
-
-**修复方案。** 设定项目文件、全局 `prompts.d`、内建的查找优先级，保留现有开发路径的兼容回退。为找不到的显式 Skill 输出含角色和名称的诊断。
-
-**验收。** 覆盖同名冲突的优先顺序、未知 Skill 的诊断，以及只在磁盘上存在的自定义 Skill。
+当前 **13 项功能问题已修复，另有 1 组回归测试待维护**。第 4 项拆为 4a「ID 冲突」和 4b「历史写入失败」，第 5 项按 Web Chat 与终端 Chat 分为 5a、5b。4b、5a、6、7 的修复已通过定向验证。
 
 ## 已修复
 
@@ -34,6 +20,7 @@ Skill 解析查找项目 `prompts/`、运行时 `CARGO_MANIFEST_DIR` 指定位�
 | 9 | P1 | 临时授权在本轮及本轮 Advisor 重试中可用，成功、错误和取消退出都会回收。两轮模型请求回归确认角色固定工具仍可用。 [工具回归](../latte-agent-core/src/controller.rs#L19735) | 已验证 |
 | 10 | P2 | fork 持久化共享工作树归属，历史 fork 可从既有路径恢复归属。最后一个会话退出后按源会话归属清理，未合并成果保留在分支。 [删除顺序及重启回归](../latte-agent-ui-server/src/api.rs#L2753) | 已验证 |
 | 5b | P2 | 终端普通委派可阻塞提问，答案按问题 ID 回到子会话。取消会释放终端输入。每条分派的超时和停滞检测独立计算，问答等待与会话暂停期间暂停计时。 [终端问答回归](../latte-agent-cli/src/commands/chat.rs#L4223) · [时钟回归](../latte-agent-core/src/choice.rs#L482) | 已验证 |
+| 8 | P2 | Skill 依次从项目、全局 `prompts.d`、开发目录和内建资源加载。声明的 Skill 未找到时，日志列出角色和 Skill。 [优先级回归](../latte-agent-core/src/role.rs#L885) · [使用说明](skill-system.md#加载优先级) | 已验证 |
 
 自定义工作流可用 `loop_verdict_values` 启用结构化关卡。旧自由文本关卡沿用原匹配规则。看板自定义 `code_review` 的终审须提供独立的 `VERDICT: PASS`、`VERDICT: CONDITIONAL` 或 `VERDICT: REJECT` 行。 [工作流配置示例](../config/workflows/tdd_development.toml) · [终审配置示例](../config/workflows/code_review.toml)
 

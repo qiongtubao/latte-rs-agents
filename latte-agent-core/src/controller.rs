@@ -4187,7 +4187,7 @@ async fn build_runner(
         .get(role_id)
         .ok_or_else(|| AgentError::RoleNotFound(role_id.to_string()))?
         .clone();
-    let role = template.resolve(default_params).await?;
+    let role = template.resolve_with_skill_root(default_params, cwd).await?;
     let models = if let Some(id) = primary_id {
         let mut chain = Vec::new();
         chain.push(resolver.resolve_id_or_name(id)?);
@@ -9918,7 +9918,7 @@ async fn register_delegate_tool(
                 })?
                 .clone();
             let role = template
-                .resolve(&default_params)
+                .resolve_with_skill_root(&default_params, &cwd)
                 .await
                 .map_err(|e| tool_err(format!("failed to resolve role '{}': {}", role_id, e)))?;
             // 角色模型指派优先取 resolver 最新快照：角色编辑器保存后

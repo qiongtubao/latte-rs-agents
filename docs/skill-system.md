@@ -142,36 +142,15 @@ skills = ["screenshot_skill", "database_skill"]  # 启用多个 skill
 对于 skill 文件，加载路径：
 
 ```
-1. prompts/<skill_name>.md               ← 项目目录
-2. $CARGO_MANIFEST_DIR/prompts/<skill>.md ← 编译目录
-3. crate::prompts::for_skill(name)        ← 内建回退
+1. <项目目录>/prompts/<skill_name>.md
+2. $LATTE_HOME/prompts.d/<skill_name>.md
+3. $CARGO_MANIFEST_DIR/prompts/<skill_name>.md（设置了环境变量时）
+4. crate::prompts::for_skill(name)（内建回退）
 ```
 
 ### Rust 代码流程
 
-```rust
-// role.rs — RoleTemplate::resolve()
-impl RoleTemplate {
-    pub async fn resolve(&self) -> Role {
-        let main_prompt = self.resolve_prompt().await;
-
-        // 加载并追加所有 skill
-        let mut system_prompt = main_prompt;
-        for skill_name in &self.skills {
-            // 按优先级查找 skill 内容
-            let skill_content = load_skill_from_disk(skill_name)
-                .or_else(|| crate::prompts::for_skill(skill_name));
-
-            if let Some(content) = skill_content {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(&content);
-            }
-        }
-
-        Role { system_prompt, ... }
-    }
-}
-```
+解析角色时，`RoleTemplate::resolve` 按配置顺序加载 Skill，将非空内容追加到角色的 system prompt。声明的 Skill 在所有位置都无法读取时，日志会列出角色 ID 和 Skill 名称，该角色继续加载。 [角色解析](../latte-agent-core/src/role.rs)
 
 ---
 
@@ -271,7 +250,7 @@ cp my_custom_screenshot_skill.md prompts/screenshot_skill.md
 latte-agent debug prompt --role programmer
 ```
 
-全局 `$LATTE_HOME/prompts.d/` 当前用于角色主 prompt。Skill 的全局覆盖进展见[问题清单](agent-flow-audit.md#8-全局-skill-覆盖路径尚未接入)。
+把 `<skill_name>.md` 放到 `$LATTE_HOME/prompts.d/` 可覆盖内建 Skill，默认全局目录为 `~/.latte/prompts.d/`。项目目录有同名文件时优先加载项目版本。
 
 ---
 
@@ -279,5 +258,5 @@ latte-agent debug prompt --role programmer
 
 1. **性能**：Skill 内容在 resolve 时拼接到 system prompt。过长的 skill 会增加 token 消耗。建议每个 skill 保持在 50 行以内。
 2. **冲突**：多个 skill 如果定义相同的工具使用方式，可能导致指令冲突。推荐按职责分离。
-3. **编译时 vs 运行时**：内建 skill 通过 `include_str!` 编译到二进制中。这意味着 `cargo build` 后才能看到 prompt 修改的效果。开发时可以用 `$LATTE_HOME/prompts.d/` 覆盖，无需重新编译。
+3. **编译时 vs 运行时**：内建 skill 通过 `include_str!` 编译到二进制中。这意味着 `cargo build` 后才能看到 prompt 修改的效果。开发时也可使用前面的磁盘覆盖路径。
 4. **目前不支持 Skill 热加载**：每次 resolve 都是从文件读取（或返回常量引用），但配置和角色在 `ChatController::spawn()` 时确定。如果修改 skill 文件，需要重启聊天会话才能生效。

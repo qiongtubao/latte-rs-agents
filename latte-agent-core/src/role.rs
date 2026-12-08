@@ -3,6 +3,8 @@
 //! Mirrors gsd-core's agent definition pattern: each role has an identity (system prompt),
 //! a default model tier, and allowed tools.
 
+use std::path::Path;
+
 use latte_ai::params::GenerateParams;
 use serde::{Deserialize, Serialize};
 
@@ -200,6 +202,15 @@ impl RoleTemplate {
         &self,
         default_params: &GenerateParams,
     ) -> Result<Role, crate::error::AgentError> {
+        self.resolve_with_skill_root(default_params, Path::new("."))
+            .await
+    }
+
+    pub(crate) async fn resolve_with_skill_root(
+        &self,
+        default_params: &GenerateParams,
+        project_root: &Path,
+    ) -> Result<Role, crate::error::AgentError> {
         let category = RoleCategory::parse(&self.category).ok_or_else(|| {
             crate::error::AgentError::Config(format!(
                 "unknown role category '{}' for role '{}'",
@@ -304,26 +315,27 @@ impl RoleTemplate {
         let system_prompt =
             append_project_layers(system_prompt, project_ctx.as_deref(), overlay.as_deref());
 
-        // Load skills: append each skill file content to system prompt.
-        // (Previously the content was loaded and then dropped — the
-        // loop never appended it, so `skills = [...]` was a no-op.)
         let mut system_prompt = system_prompt;
+        let global_root = crate::global_config::GlobalConfig::global_dir();
+        let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").filter(|dir| !dir.is_empty());
         for skill_name in &self.skills {
-            let skill_paths = [
-                format!("prompts/{skill_name}.md"),
-                format!(
-                    "{}/prompts/{skill_name}.md",
-                    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()
-                ),
-            ];
-            if let Some(skill_content) = skill_paths
-                .iter()
-                .find_map(|p| std::fs::read_to_string(p).ok())
-                .or_else(|| crate::prompts::for_skill(skill_name).map(String::from))
+            match resolve_skill(
+                skill_name,
+                project_root,
+                global_root.as_deref(),
+                manifest_dir.as_deref().map(Path::new),
+            )
+            .await
             {
-                let trimmed = skill_content.trim();
-                if !trimmed.is_empty() {
-                    system_prompt.push_str(&format!("\n\n### 技能：{skill_name}\n\n{trimmed}\n"));
+                Some(content) => {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        system_prompt
+                            .push_str(&format!("\n\n### 技能：{skill_name}\n\n{trimmed}\n"));
+                    }
+                }
+                None => {
+                    tracing::warn!(role = %self.id, skill = %skill_name, "Configured skill could not be loaded")
                 }
             }
         }
@@ -870,6 +882,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_overrides_follow_project_global_development_builtin_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let global = dir.path().join("global");
+        let development = dir.path().join("dev");
+        let name = "screenshot_skill";
+        let sources = [
+            (
+                project.join("prompts").join(format!("{name}.md")),
+                "project",
+            ),
+            (
+                global.join("prompts.d").join(format!("{name}.md")),
+                "global",
+            ),
+            (
+                development.join("prompts").join(format!("{name}.md")),
+                "development",
+            ),
+        ];
+        for (path, content) in &sources {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        for (path, expected) in &sources {
+            assert_eq!(
+                resolve_skill(name, &project, Some(&global), Some(&development))
+                    .await
+                    .as_deref(),
+                Some(*expected)
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(
+            resolve_skill(name, &project, Some(&global), Some(&development))
+                .await
+                .as_deref(),
+            crate::prompts::for_skill(name)
+        );
+        assert_eq!(
+            resolve_skill(
+                "missing_custom_skill",
+                &project,
+                Some(&global),
+                Some(&development)
+            )
+            .await,
+            None
+        );
+
+        std::fs::write(
+            project.join("prompts/local_custom_skill.md"),
+            "GUIDE_FROM_WORKSPACE",
+        )
+        .unwrap();
+        let mut template = make_template(None);
+        template.skills = vec!["local_custom_skill".into(), "missing_custom_skill".into()];
+        let role = template
+            .resolve_with_skill_root(&GenerateParams::default(), &project)
+            .await
+            .unwrap();
+        assert!(role.system_prompt.contains("GUIDE_FROM_WORKSPACE"));
+    }
+
+    #[tokio::test]
     async fn test_resolve_uses_project_prompt_first() {
         // Project-side prompt exists; global override also exists.
         // Project must win.
@@ -919,6 +996,33 @@ mod tests {
         })
         .await;
     }
+}
+
+async fn resolve_skill(
+    name: &str,
+    project_root: &Path,
+    global_root: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Option<String> {
+    if name.is_empty()
+        || Path::new(name)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let filename = format!("{name}.md");
+    let paths = [
+        Some(project_root.join("prompts").join(&filename)),
+        global_root.map(|root| root.join("prompts.d").join(&filename)),
+        manifest_dir.map(|dir| dir.join("prompts").join(&filename)),
+    ];
+    for path in paths.into_iter().flatten() {
+        if let Ok(content) = tokio::fs::read_to_string(path).await {
+            return Some(content);
+        }
+    }
+    crate::prompts::for_skill(name).map(str::to_string)
 }
 
 /// Try to load a role's prompt from the global `~/.latte/prompts.d/`

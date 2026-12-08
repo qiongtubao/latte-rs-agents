@@ -12349,7 +12349,7 @@ async fn build_role_runner(
         })?
         .clone();
     let mut role = template
-        .resolve(default_params)
+        .resolve_with_skill_root(default_params, cwd)
         .await
         .map_err(|e| format!("resolve role '{role_id}': {e}"))?;
     // delegate-return 审查的"职责"参照：追加工具协议/ground truth
