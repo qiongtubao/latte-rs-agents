@@ -1706,7 +1706,7 @@ pub async fn chat_cancel_subagent(
 ) -> Result<(), ApiError> {
     let h = resolve_session(b, session_id)?;
     h.touch();
-    if latte_agent_core::sub_cancel::cancel(sub_id) {
+    if latte_agent_core::sub_cancel::cancel_for_session(&h.session_id, sub_id) {
         Ok(())
     } else {
         Err(ApiError::not_found(format!(
@@ -5646,8 +5646,19 @@ mod workflow_resume_tests {
         let b = make_backend(dir.path());
         let sid = add_session(&b, "ui-sub-1").await;
 
-        let target = sub_cancel::register("sub-api-target");
-        let sibling = sub_cancel::register("sub-api-sibling");
+        let target = sub_cancel::register_for_session("sub-api-target", Some(&sid));
+        let sibling = sub_cancel::register_for_session("sub-api-sibling", Some(&sid));
+        let other_sid = add_session(&b, "ui-sub-other").await;
+        let other = sub_cancel::register_for_session("sub-api-other", Some(&other_sid));
+        let _target_guard = sub_cancel::SubCancelGuard("sub-api-target".into());
+        let _sibling_guard = sub_cancel::SubCancelGuard("sub-api-sibling".into());
+        let _other_guard = sub_cancel::SubCancelGuard("sub-api-other".into());
+
+        let err = chat_cancel_subagent(&b, Some(&other_sid), "sub-api-target")
+            .await
+            .expect_err("另一会话不能取消目标分派");
+        assert_eq!(err.status, 404);
+        assert!(!target.load(std::sync::atomic::Ordering::SeqCst));
 
         chat_cancel_subagent(&b, Some(&sid), "sub-api-target")
             .await
@@ -5662,8 +5673,7 @@ mod workflow_resume_tests {
             "兄弟分派必须不受影响，否则退化成 per-turn 取消"
         );
 
-        sub_cancel::unregister("sub-api-target");
-        sub_cancel::unregister("sub-api-sibling");
+        assert!(!other.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// 分派已结束（登记已摘除）时必须回 404，让前端提示「该分派已

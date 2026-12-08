@@ -73,14 +73,22 @@ fn register_dispatch(sub_id: &str, session_id: Option<&str>) -> PendingDispatch 
 /// 返回 `false` 表示没有这条正在跑的分派（已结束 / 未知 sub_id）——
 /// 调用方据此告诉用户"该分派已结束"，而不是假装取消成功。
 pub fn cancel(sub_id: &str) -> bool {
-    match PENDING.lock().unwrap().get(sub_id) {
-        Some(entry) => {
-            entry.flag.store(true, Ordering::SeqCst);
-            entry.token.cancel();
-            true
-        }
-        None => false,
-    }
+    cancel_matching(sub_id, |_| true)
+}
+
+/// Cancel a dispatch only if it belongs to the supplied parent session.
+pub fn cancel_for_session(session_id: &str, sub_id: &str) -> bool {
+    cancel_matching(sub_id, |entry| entry.session_id.as_deref() == Some(session_id))
+}
+
+fn cancel_matching(sub_id: &str, matches: impl FnOnce(&PendingDispatch) -> bool) -> bool {
+    let pending = PENDING.lock().unwrap();
+    let Some(entry) = pending.get(sub_id).filter(|entry| matches(entry)) else {
+        return false;
+    };
+    entry.flag.store(true, Ordering::SeqCst);
+    entry.token.cancel();
+    true
 }
 
 /// 摘除登记。分派结束时调用；[`SubCancelGuard`] 已自动处理，一般不用
