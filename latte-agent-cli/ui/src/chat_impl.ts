@@ -1,4 +1,4 @@
-import { ChatEvent, RoleInfo, effectiveRoleFinishStatus, sendMessage, sendChoiceAnswer, dismissPrompt, sendCommand, switchRole, cancelTurn, cancelSubagent, pauseSessionV2, resumeSessionV2, pauseRole, resumeRole, importTasks, refineParentFor, uploadImage, listWorkflows, listTasks, resumeWorkflow, getCurrentSessionId, setPlanMode, type ImportTask, type ChoiceOption, type TaskView } from "./api";
+import { ChatEvent, RoleInfo, effectiveRoleFinishStatus, sendMessage, sendChoiceAnswer, sendWorkflowTimeoutDecision, dismissPrompt, sendCommand, switchRole, cancelTurn, cancelSubagent, pauseSessionV2, resumeSessionV2, pauseRole, resumeRole, importTasks, refineParentFor, uploadImage, listWorkflows, listTasks, resumeWorkflow, getCurrentSessionId, setPlanMode, type ImportTask, type ChoiceOption, type TaskView } from "./api";
 import { BUILTIN_CMD_HINTS, mergeWorkflowCommands, type CmdHint } from "./cmd_hints";
 /** ChoiceRequested 事件的窄化类型（从 ChatEvent union 抽出）。 */
 type ChoiceRequestedEvent = Extract<ChatEvent, { type: "ChoiceRequested" }>;
@@ -1037,7 +1037,9 @@ export function mountChat(opts: {
     head.className = "choice-modal__head";
     const title = document.createElement("div");
     title.className = "choice-modal__title";
-    title.textContent = `❓ ${entry.e.role_id} 请你选择`;
+    title.textContent = entry.e.layout === "workflow-timeout"
+      ? `${entry.e.role_id} · 超时处置`
+      : `❓ ${entry.e.role_id} 请你选择`;
     head.appendChild(title);
     if (entry.e.wait) {
       const blocked = document.createElement("span");
@@ -1322,6 +1324,70 @@ export function mountChat(opts: {
     });
     bubble.appendChild(hint);
     entry = { e, card, home: bubble, hint, answered: false, collapsed: false };
+    choiceQueue.push(entry);
+    pumpChoiceQueue();
+  }
+
+  function renderWorkflowTimeoutDecision(
+    home: HTMLElement,
+    event: ChoiceRequestedEvent,
+    archived: boolean,
+  ): void {
+    const card = document.createElement("div");
+    card.className = "choice-card workflow-timeout-choice";
+    card.dataset.choiceId = event.choice_id;
+    const question = document.createElement("p");
+    question.className = "choice-question";
+    question.textContent = event.question;
+    card.appendChild(question);
+    home.appendChild(card);
+    if (archived) return;
+
+    const actions = document.createElement("div");
+    actions.className = "choice-foot";
+    const status = document.createElement("p");
+    status.className = "choice-answer";
+    status.setAttribute("role", "status");
+    status.style.whiteSpace = "pre-wrap";
+    status.textContent = event.document_markdown ?? "";
+    card.append(actions, status);
+    const hint = document.createElement("span");
+    hint.className = "choice-inline-hint";
+    const entry: ChoiceEntry = { e: event, card, home, hint, answered: false, collapsed: false };
+    hint.addEventListener("click", () => openChoiceModal(entry));
+    const buttons: HTMLButtonElement[] = [];
+    const choices = [
+      ["从断点继续", "continue"],
+      ["中止", "abort"],
+      ["让 Advisor 分析", "advisor"],
+    ] as const;
+    for (const [label, action] of choices) {
+      if (!event.options.some((option) => option.label === label)) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "choice-submit";
+      button.textContent = label;
+      button.addEventListener("click", async () => {
+        buttons.forEach((current) => { current.disabled = true; });
+        status.textContent = action === "advisor" ? "Advisor 正在分析…" : "正在保存决定…";
+        try {
+          const result = await sendWorkflowTimeoutDecision(event.choice_id, action);
+          if (action === "advisor") {
+            status.textContent = result?.analysis || "Advisor 未提供分析结果。";
+          } else {
+            status.textContent = action === "continue" ? "已发起断点续跑" : "已中止";
+            actions.remove();
+            settleChoice(entry);
+          }
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : String(error);
+        } finally {
+          buttons.forEach((current) => { current.disabled = false; });
+        }
+      });
+      buttons.push(button);
+      actions.appendChild(button);
+    }
     choiceQueue.push(entry);
     pumpChoiceQueue();
   }
@@ -3422,12 +3488,13 @@ export function mountChat(opts: {
         // 先画成红色“失败”，用户会把一次可恢复的子会话重启误认为整个 workflow 已失败。
         const isRecoverableOverflow = e.status === "failed"
           && /context overflow|上下文(?:长度)?超(?:出|限)/i.test(e.summary ?? "");
-        const isFail = e.status !== "ok" && !isRecoverableOverflow;
+        const waitingOnTimeout = e.status === "timeout" && !!e.wf_id;
+        const isFail = e.status !== "ok" && !isRecoverableOverflow && !waitingOnTimeout;
         const kind = isFail ? "error" : "system";
-        const prefix = isRecoverableOverflow ? "↻" : isFail ? "❌" : "✅";
+        const prefix = waitingOnTimeout ? "⏸" : isRecoverableOverflow ? "↻" : isFail ? "❌" : "✅";
         const statusText = isRecoverableOverflow
           ? "上下文超限，正在自动重启"
-          : isFail ? `失败(${e.status})` : "ok";
+          : waitingOnTimeout ? "超时" : isFail ? `失败(${e.status})` : "ok";
         // summary 是专家返回/失败原因的正文，失败时尤其要看，拼进消息里。
         const summary = e.summary?.trim() ? `\n${truncate(e.summary, 300)}` : "";
         const msg = addMessage({ kind, content: `${prefix}${wfTag} ${fi}${e.from_role}←${ti}${e.to_role}(${statusText})${summary}`, subId: e.sub_id });
@@ -3539,16 +3606,22 @@ export function mountChat(opts: {
       }
       case "WorkflowFinished": {
         noteWorkflowClosed(e.wf_id);
-        const isFail = e.status !== "ok";
+        const waitingOnTimeout = e.status === "awaiting_timeout_decision";
+        const isFail = e.status !== "ok" && !waitingOnTimeout;
         // JoinSet::abort_all can drop sibling step futures before they emit
         // DelegateFinished. The workflow terminal is authoritative for all
         // remaining delegates owned by this wf_id.
-        retireWorkflowDelegates(e.wf_id, isFail ? e.status : "工作流已结束");
+        retireWorkflowDelegates(e.wf_id, waitingOnTimeout ? "等待超时处置" : isFail ? e.status : "工作流已结束");
         const stateEl = workflowStates.get(e.wf_id);
         if (stateEl) {
-          stateEl.textContent = isFail ? `❌ ${e.status}` : "✅ 完成";
+          stateEl.textContent = waitingOnTimeout ? "⏸ 等待超时处置" : isFail ? `❌ ${e.status}` : "✅ 完成";
           stateEl.className = `delegate-state ${isFail ? "failed" : "done"}`;
           workflowStates.delete(e.wf_id);
+        }
+        if (waitingOnTimeout) {
+          setFooter("工作流暂停，等待超时处置");
+          resetWaitTimer();
+          break;
         }
         const summary = e.summary?.trim() ? `\n${truncate(e.summary, 300)}` : "";
         const msg = addMessage({
@@ -3767,6 +3840,14 @@ export function mountChat(opts: {
         // 去重：同一 choice_id 可能同时经 history 重放和挂起弹框补拉
         // 到达（SSE 新连接的 replay 前缀 + GET pending-prompts）。
         if (shouldSkipPrompt(e.choice_id)) break;
+        if (e.layout === "workflow-timeout") {
+          const msg = addMessage({ kind: "system", content: `⏸ ${e.role_id} 等待超时处置` });
+          registerPromptRow(e.choice_id, msg);
+          renderWorkflowTimeoutDecision(promptHost(msg, e.choice_id), e, replaying);
+          setFooter("工作流暂停，等待超时处置");
+          resetWaitTimer();
+          break;
+        }
         // advisor 暂停门（choice_id 前缀 "advisor-pause-"）：渲染专用
         // 拍板卡片 + 置顶「已暂停」横幅，不走通用 select+提交流程。
         if (e.choice_id.startsWith("advisor-pause-")) {

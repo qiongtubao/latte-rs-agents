@@ -718,6 +718,17 @@ export async function sendChoiceAnswer(
   }
 }
 
+export function sendWorkflowTimeoutDecision(
+  choiceId: string,
+  action: "advisor" | "continue" | "abort",
+): Promise<{ analysis?: string } | undefined> {
+  return getTransport().request(
+    "POST",
+    "/api/chat/choice-answer",
+    chatBody({ choice_id: choiceId, answer: action }),
+  );
+}
+
 /** GET /api/chat/pending-prompts —— 本 session 仍未被用户处理的弹框
  *  事件（阻塞 ask + 非阻塞 ask/plan），以普通 ChatEvent 形式返回。
  *

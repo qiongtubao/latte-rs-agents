@@ -150,6 +150,7 @@ struct DispatchTimeBudget {
     clock: crate::choice::AskWaitScope,
     limit: Duration,
     requests_started: std::sync::atomic::AtomicUsize,
+    stop_on_timeout: bool,
 }
 
 impl DispatchTimeBudget {
@@ -469,6 +470,9 @@ impl Agent {
                     }
                     self.note_served(mc);
                     return Ok(c);
+                }
+                Err(error) if budget.is_some_and(|budget| budget.stop_on_timeout) && model_read_timed_out(&error) => {
+                    return Err(error.into());
                 }
                 Err(e) => {
                     tried.push(mc.model.id.clone());
@@ -1623,6 +1627,12 @@ fn is_request_rejection(e: &AiError) -> bool {
         }
         _ => false,
     }
+}
+
+pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
+    matches!(error, AiError::Stream(message) if
+        (message.starts_with("等待首个事件超时") && message.ends_with("model/first_event）"))
+        || (message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）")))
 }
 
 /// 失败清单里的一行：请求被拒的条目加前缀点名病灶，其余保持原样。
@@ -3343,6 +3353,13 @@ struct OneCallResult {
     executed_ok: bool,
 }
 
+impl OneCallResult {
+    fn timed_out(&self) -> bool {
+        matches!(self.outcome, Err((ToolCallErrorKind::Timeout, _)))
+    }
+}
+
+
 fn tool_execution_metadata(
     cwd: Option<&std::path::Path>,
     current_session_file: Option<&std::path::Path>,
@@ -4603,6 +4620,10 @@ impl AgentRunner {
                 );
                 pos += 1;
             }
+            if self.stops_on_workflow_timeout() && results.iter().flatten().any(OneCallResult::timed_out) {
+                // No subsequent tool segment may start after a known timeout.
+                break;
+            }
         }
 
         // None 兜底：正常不会走到（每个下标都被指派一次），join Err
@@ -4986,8 +5007,20 @@ impl AgentRunner {
             clock,
             limit: budget,
             requests_started: std::sync::atomic::AtomicUsize::new(0),
+            stop_on_timeout: false,
         });
     }
+
+    pub(crate) fn stop_on_workflow_timeout(&mut self) {
+        if let Some(budget) = &mut self.dispatch_deadline {
+            budget.stop_on_timeout = true;
+        }
+    }
+
+    fn stops_on_workflow_timeout(&self) -> bool {
+        self.dispatch_deadline.as_ref().is_some_and(|budget| budget.stop_on_timeout)
+    }
+
 
     /// Get a reference to the agent.
     pub fn agent(&self) -> &Agent {
@@ -5855,6 +5888,9 @@ impl AgentRunner {
                             }
                             Some(StreamEvent::Error(e)) => {
                                 let err = AiError::Stream(e);
+                                if self.stops_on_workflow_timeout() && model_read_timed_out(&err) {
+                                    return Err(err.into());
+                                }
                                 if let Some((from, next)) = self.try_stream_fallback(
                                     &err,
                                     streamed_any,
@@ -6576,6 +6612,22 @@ impl AgentRunner {
                         output_truncated,
                     )
                     .await;
+
+                if self.stops_on_workflow_timeout() {
+                    if let Some((index, detail)) = results.iter().enumerate().find_map(|(index, result)| {
+                        match &result.outcome {
+                            Err((ToolCallErrorKind::Timeout, detail)) => Some((index, detail)),
+                            _ => None,
+                        }
+                    }) {
+                        // The journal still holds the previous complete batch. This
+                        // batch may contain a write with an unknown outcome.
+                        return Err(AgentError::WorkflowToolTimedOut {
+                            tool: post_parse_calls[index].name.clone(),
+                            cause: detail.clone(),
+                        });
+                    }
+                }
 
                 // 按原始调用顺序记账 + 回填 tool_result：并发/重排只改变
                 // 工具什么时候执行，模型看到的消息序列与严格串行逐字节一致。
@@ -10010,6 +10062,7 @@ mod tests {
             clock: crate::choice::AskWaitScope::default(),
             limit: Duration::from_secs(2),
             requests_started: std::sync::atomic::AtomicUsize::new(0),
+            stop_on_timeout: false,
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget),

@@ -188,7 +188,8 @@ pub(crate) struct ChoiceAnswerRequest {
 pub(crate) async fn chat_choice_answer(
     State(state): State<AppState>,
     Json(req): Json<ChoiceAnswerRequest>,
-) -> StatusCode {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     use api::ChoiceAnswerOutcome as O;
     match api::deliver_session_choice_answer(
         &state.backend,
@@ -200,12 +201,13 @@ pub(crate) async fn chat_choice_answer(
     .await
     {
         // 直达活着的等待方，或答案已落 checkpoint + 断点续跑已拉起。
-        O::DeliveredLive | O::DeliveredViaResume => StatusCode::OK,
+        O::DeliveredLive | O::DeliveredViaResume => StatusCode::OK.into_response(),
         // 多题：这一题收下了，还在等其余题。202 让前端知道"已接受但
         // 未完成"，不要按 404 降级成普通消息（那会让答案走错通道）。
-        O::PartiallyCollected => StatusCode::ACCEPTED,
+        O::PartiallyCollected => StatusCode::ACCEPTED.into_response(),
+        O::TimeoutAnalysis(analysis) => Json(serde_json::json!({"analysis": analysis})).into_response(),
         // 既没有等待方也没有可恢复的落盘记录 → 前端降级成普通消息。
-        O::NotFound => StatusCode::NOT_FOUND,
+        O::NotFound => StatusCode::NOT_FOUND.into_response(),
         // 记录有效但续跑起不来（workflow 定义被删等）。答案已经在
         // checkpoint 里了，不该让前端再把它当普通消息发一遍，所以不回
         // 404；回 500 让 UI 显示失败原因。
@@ -214,7 +216,11 @@ pub(crate) async fn chat_choice_answer(
                 "[ui-choice] {} 的答案未能保存或续跑: {}",
                 req.choice_id, e.message
             );
-            StatusCode::INTERNAL_SERVER_ERROR
+            let (mut status, message): (StatusCode, String) = e.into();
+            if status == StatusCode::NOT_FOUND {
+                status = StatusCode::CONFLICT;
+            }
+            (status, message).into_response()
         }
     }
 }

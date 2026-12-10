@@ -106,7 +106,7 @@ fn agent_error_to_kind(e: &AgentError) -> ModelErrorKind {
         } => ModelErrorKind::Other {
             message: format!("deadline exceeded ({elapsed_secs}s, {tool_rounds} rounds)"),
         },
-        AgentError::DispatchTimeBudget { .. } => ModelErrorKind::Other {
+        AgentError::DispatchTimeBudget { .. } | AgentError::WorkflowToolTimedOut { .. } => ModelErrorKind::Other {
             message: e.to_string(),
         },
         AgentError::Orchestration(s) => ModelErrorKind::Other {
@@ -1620,7 +1620,7 @@ impl ChatController {
                 } = ev
                 {
                     let mut slot = state_slot.write();
-                    if status == "ok" {
+                    if status == "ok" || status == crate::workflow::WORKFLOW_TIMEOUT_WAITING {
                         *slot = None;
                     } else if !wf_id.is_empty() {
                         use std::time::{SystemTime, UNIX_EPOCH};

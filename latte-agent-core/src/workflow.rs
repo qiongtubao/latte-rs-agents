@@ -5112,7 +5112,7 @@ fn run_nested_workflow(
     // 发起 step 的 id：续跑时按 `父workflow名:step_id:嵌套workflow名`
     // 找上次没跑完的那次嵌套 run 的 checkpoint，跳过它已完成的 step。
     step_id: String,
-    ask_wait: crate::choice::AskWaitScope,
+    parent_answers: Arc<AnswerLog>,
     // 是否允许从嵌套 checkpoint 续跑。**返工时必须 false**：续跑会跳过
     // 子流程的骨架步、扇出又因 `skip_fresh` 全命中而不做事，于是子流程
     // 「成功」返回同一份旧产物——父级再判一次，得到同一个驳回，直到
@@ -5214,7 +5214,7 @@ fn run_nested_workflow(
             &nested_ctx,
             nested_wf_id_hint.as_deref(),
             Some((root_wf_id, link)),
-            Some(ask_wait),
+            Some(parent_answers),
         )
         .await?;
         let available = || keyed.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -5258,6 +5258,48 @@ pub const CANCELLED_BY_USER_PREFIX: &str = "workflow cancelled by user";
 /// 该 workflow 错误是否源于用户主动终止（而非执行失败）。
 pub fn is_cancelled_by_user(msg: &str) -> bool {
     msg.starts_with(CANCELLED_BY_USER_PREFIX)
+}
+
+pub const WORKFLOW_TIMEOUT_WAITING: &str = "awaiting_timeout_decision";
+
+#[derive(Clone)]
+struct WorkflowTimeout {
+    reason: String,
+    can_resume: bool,
+}
+
+fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume: bool) {
+    let mut slot = log.timeout.lock();
+    slot.get_or_insert_with(|| WorkflowTimeout {
+        can_resume: error.can_resume && independent_resume,
+        reason: error.reason,
+    });
+}
+
+fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize) -> ChatEvent {
+    let extra = if timeout.can_resume {
+        "可从检查点继续，已完成的步骤会保留。"
+    } else {
+        "执行结果需要核实，当前暂停续跑。可请 Advisor 分析或中止。"
+    };
+    let mut options = vec![ChoiceOption { label: "让 Advisor 分析".into(), ..Default::default() }];
+    if timeout.can_resume {
+        options.push(ChoiceOption { label: "从断点继续".into(), ..Default::default() });
+    }
+    options.push(ChoiceOption { label: "中止".into(), ..Default::default() });
+    ChatEvent::ChoiceRequested {
+        role_id: name.to_string(),
+        choice_id: format!("timeout-{wf_id}"),
+        question: format!("工作流「{name}」已暂停。{}。已完成 {completed} 步。{extra}", timeout.reason),
+        multi: false,
+        layout: "workflow-timeout".into(),
+        allow_upload: false,
+        wait: true,
+        options,
+        document_path: String::new(),
+        document_markdown: String::new(),
+        questions: Vec::new(),
+    }
 }
 
 /// Internal outcome of a workflow engine (serial or DAG), before the
@@ -5739,6 +5781,7 @@ pub struct AnswerLog {
     root_wf_id: Option<String>,
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
+    timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
 }
 
 impl AnswerLog {
@@ -5772,6 +5815,7 @@ impl AnswerLog {
             root_wf_id,
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
+            timeout: Default::default(),
         }
     }
 
@@ -11385,9 +11429,22 @@ async fn run_workflow_inner(
     // 嵌套 run 才有：(根 wf_id, link key)。起跑后在根的 inflight 目录
     // 登记自己的 wf_id（顶层续跑据此续上），成功收尾时摘除。
     nested_link: Option<(String, String)>,
-    ask_wait: Option<crate::choice::AskWaitScope>,
+    parent_answers: Option<Arc<AnswerLog>>,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
+    if resume_wf_id.is_none() && ctx.root_wf_id.is_none() {
+        if let Some(session_id) = ctx.session_id.as_deref() {
+            let awaiting_same_workflow = crate::pending_ask::load_for_session(&ctx.cwd, session_id)
+                .into_iter()
+                .chain(crate::pending_ask::answered_for_session(&ctx.cwd, session_id))
+                .filter(|record| record.timeout.is_some())
+                .any(|record| load_checkpoint(&ctx.cwd, &record.wf_id)
+                    .is_ok_and(|checkpoint| checkpoint.workflow_name == wf.name && checkpoint.topic == topic));
+            if awaiting_same_workflow {
+                return Err("该工作流正在等待超时处置决定".into());
+            }
+        }
+    }
     let uses_dag = wf.uses_dependency_dag();
     if uses_dag {
         wf.validate_dag()?;
@@ -11400,6 +11457,13 @@ async fn run_workflow_inner(
     let mut choice_recoveries = Vec::new();
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
+        if ctx.root_wf_id.is_none() {
+            if let Some(session_id) = ctx.session_id.as_deref() {
+                if let Some(reason) = crate::pending_ask::timeout_resume_block(&ctx.cwd, session_id, rid) {
+                    return Err(reason.to_string());
+                }
+            }
+        }
         if state.workflow_name != wf.name {
             return Err(format!(
                 "resume checkpoint '{rid}' belongs to workflow '{}', not '{}'",
@@ -11413,8 +11477,11 @@ async fn run_workflow_inner(
             if let Some(session_id) = ctx.session_id.as_deref() {
                 choice_recoveries = crate::pending_ask::answered_for_session(&ctx.cwd, session_id)
                     .into_iter().filter(|rec| rec.wf_id == rid).collect();
+                if choice_recoveries.iter().any(|rec| rec.timeout.is_some()) {
+                    state.last_failure = None;
+                }
                 for rec in &choice_recoveries {
-                    if let Some(answer) = &rec.answer {
+                    if let Some(answer) = rec.answer.as_ref().filter(|_| rec.timeout.is_none()) {
                         state.answers.entry(rec.question.clone()).or_insert_with(|| answer.clone());
                     }
                 }
@@ -11646,7 +11713,7 @@ async fn run_workflow_inner(
     if !choice_recoveries.is_empty() {
         let checkpoint = load_checkpoint(&ctx.cwd, &wf_id)?;
         for rec in &choice_recoveries {
-            if checkpoint.answers.get(&rec.question) != rec.answer.as_ref() {
+            if rec.timeout.is_none() && checkpoint.answers.get(&rec.question) != rec.answer.as_ref() {
                 return Err(format!("续跑检查点没有保存选择 {} 的答案", rec.choice_id));
             }
             crate::pending_ask::advance_recovery(&ctx.cwd, &rec.choice_id, &wf_id)
@@ -11707,9 +11774,12 @@ async fn run_workflow_inner(
         ctx.root_wf_id.clone(),
         preloaded,
     );
-    answer_log.ask_wait = ask_wait.unwrap_or_else(|| {
-        crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone())
-    });
+    if let Some(parent) = parent_answers {
+        answer_log.ask_wait = parent.ask_wait.clone();
+        answer_log.timeout = parent.timeout.clone();
+    } else {
+        answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
+    }
     let answer_log = Arc::new(answer_log);
     let engine = async {
         if uses_dag {
@@ -11806,14 +11876,44 @@ async fn run_workflow_inner(
             Err(summary)
         }
         WfOutcome::Failed(failure) => {
+            let timeout = answer_log.timeout.lock().clone();
             if let Some(st) = &created_staging {
                 let _ = ctx.event_tx.send(ChatEvent::Status {
                     message: format!(
-                        "📦 workflow 失败：{} 个暂存文档未提升，保留在 {}（可人工检查后 rm -rf 清理；resume 续跑用新暂存区）",
+                        "📦 workflow 停止：{} 个暂存文档未提升，保留在 {}（可人工检查后 rm -rf 清理；resume 续跑用新暂存区）",
                         st.pending_count(),
                         st.root().display()
                     ),
                 });
+            }
+            if let (Some(mut timeout), Some(session_id)) = (
+                timeout,
+                ctx.session_id.as_deref().filter(|id| id.starts_with("ui-")),
+            ) {
+                timeout.can_resume &= !uses_dag;
+                let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed());
+                let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
+                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, &prompt,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::error!(%wf_id, %error, "could not persist workflow timeout decision");
+                        false
+                    }
+                };
+                if recorded {
+                    let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                        name,
+                        wf_id: wf_id.clone(),
+                        status: WORKFLOW_TIMEOUT_WAITING.into(),
+                        summary: timeout.reason.clone(),
+                    });
+                    if ctx.root_wf_id.is_none() {
+                        let _ = ctx.event_tx.send(prompt);
+                    }
+                    finish_choice_recoveries(ctx, &wf_id);
+                    return Err(timeout.reason);
+                }
             }
             // Failure 是终态诊断，不计入 completed，也不会被 resume 抄入
             // 新 checkpoint。step/role 来自执行引擎的结构化上下文，不能
@@ -11841,6 +11941,11 @@ async fn run_workflow_inner(
             Err(msg)
         }
     };
+    finish_choice_recoveries(ctx, &wf_id);
+    result
+}
+
+fn finish_choice_recoveries(ctx: &WorkflowRunContext, wf_id: &str) {
     if ctx.root_wf_id.is_none() {
         if let Some(session_id) = ctx.session_id.as_deref() {
             for record in crate::pending_ask::answered_for_session(&ctx.cwd, session_id) {
@@ -11850,7 +11955,6 @@ async fn run_workflow_inner(
             }
         }
     }
-    result
 }
 
 /// step 级工具过滤：`step_tools` 为空 → 角色全集；非空 → 求交集
@@ -13258,6 +13362,8 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         .hard_timeout_secs
         .unwrap_or_else(crate::controller::specialist_timeout_secs);
     let step_budget = std::time::Duration::from_secs(step_timeout_s);
+    let timeout_can_resume = inp.max_tool_calls == Some(0)
+        || (!inp.step_tools.is_empty() && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep")));
     let mut dispatch_clock = None;
     let result: Result<SpeakerOut, StepFail> = loop {
         // 2. Runner：patch 续作复用 held_runner；首发与 restart 重建
@@ -13390,6 +13496,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // A return-review redo shares the original dispatch budget.
         let attempt_clock = dispatch_clock.get_or_insert_with(|| ask_wait.since_now()).clone();
         runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);
+        runner.stop_on_workflow_timeout();
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
         let mut run_handle = tokio::spawn(async move {
@@ -13623,13 +13730,22 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     .as_ref()
                                     .map(|t| format!("，最后调用的工具是 '{t}'"))
                                     .unwrap_or_default();
-                                attempt = Err(StepFail::TimedOut(format!(
-                                    "workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"
-                                )));
+                                attempt = Err(StepFail::TimedOut(WorkflowTimeout {
+                                    reason: format!("workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"),
+                                    can_resume: timeout_can_resume,
+                                }));
                                 break;
                             }
-                            if matches!(e, crate::error::AgentError::DispatchTimeBudget { .. }) {
-                                attempt = Err(StepFail::TimedOut(e.to_string()));
+                            let execution_timeout = matches!(&e,
+                                crate::error::AgentError::DispatchTimeBudget { .. }
+                                    | crate::error::AgentError::WorkflowToolTimedOut { .. })
+                                || matches!(&e, crate::error::AgentError::AiClient(error)
+                                    if crate::agent::model_read_timed_out(error));
+                            if execution_timeout {
+                                attempt = Err(StepFail::TimedOut(WorkflowTimeout {
+                                    reason: e.to_string(),
+                                    can_resume: timeout_can_resume,
+                                }));
                                 break;
                             }
                             if let Some(detail) = context_overflow_detail(&e) {
@@ -13663,7 +13779,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         "workflow/dispatch_budget: step '{}' speaker '{}' 执行超时（有效工作 {}s，上限 {}s）",
                         inp.step_id, speaker, attempt_clock.active_elapsed().as_secs(), step_timeout_s
                     );
-                    attempt = Err(StepFail::TimedOut(summary));
+                    attempt = Err(StepFail::TimedOut(WorkflowTimeout { reason: summary, can_resume: timeout_can_resume }));
                     break;
                 }
                 _ = &mut timeout => {
@@ -13733,30 +13849,13 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                             let idle = probe.idle();
                             if idle >= limit {
                                 run_handle.abort();
+                                let _ = (&mut run_handle).await;
                                 let report = probe.stall_report(idle);
-                                let summary = format!(
-                                    "workflow step '{}' speaker '{}' 停滞：{report}。\
-                                     已中止；请缩小任务范围、拆步重派，或先排查卡点\
-                                     （env LATTE_AGENT_STALL_TIMEOUT_SECS 可调，0 = 关闭）",
-                                    inp.step_id, speaker
-                                );
-                                let _ = inp.event_tx.send(ChatEvent::RoleFinished {
-                                    role_id: speaker.clone(),
-                                    detail: format!("stalled for {}s", idle.as_secs()),
-                                    status: "stalled".into(),
-                                    sub_id: sub_id.clone(),
-                                });
-                                if let Some(id) = &sub_id {
-                                    let _ = inp.event_tx.send(ChatEvent::DelegateFinished {
-                                        from_role: "manager".into(),
-                                        to_role: speaker.clone(),
-                                        status: "stalled".into(),
-                                        summary: summary.clone(),
-                                        sub_id: id.clone(),
-                                        wf_id: Some(inp.wf_id.clone()),
-                                    });
-                                }
-                                return Err(StepFail::Failed(summary));
+                                attempt = Err(StepFail::TimedOut(WorkflowTimeout {
+                                    reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
+                                    can_resume: timeout_can_resume,
+                                }));
+                                break;
                             }
                         }
                     }
@@ -14829,7 +14928,7 @@ async fn run_workflow_serial(
                     step.export.clone(),
                     wf_id.to_string(),
                     step.id.clone(),
-                    answer_log.ask_wait.clone(),
+                    answer_log.clone(),
                     // 首轮才允许断点续跑（真的跑到一半挂了）。返工轮必须
                     // 从头跑，否则骨架步被跳过、扇出全命中 skip_fresh，
                     // 子流程「成功」交回同一份旧产物，父级重判必再驳回。
@@ -15005,6 +15104,7 @@ async fn run_workflow_serial(
             // context-overflow fresh restarts are bounded per step and do not
             // reset loop_iters, token accounting, or dispatch budget.
             let mut context_overflow_restarts = 0usize;
+            let one_speaker = active_speakers.len() == 1;
             for (speaker_index, speaker) in active_speakers.into_iter().enumerate() {
                 if ctx.cancel_flag.load(Ordering::SeqCst) {
                     return WfOutcome::Cancelled;
@@ -15154,7 +15254,12 @@ async fn run_workflow_serial(
                                 step.id, speaker, context_overflow_restarts, detail
                             ));
                         }
-                        Err(StepFail::Failed(e) | StepFail::TimedOut(e)) => {
+                        Err(StepFail::TimedOut(timeout)) => {
+                            let message = timeout.reason.clone();
+                            remember_timeout(answer_log, timeout, one_speaker);
+                            return WfOutcome::speaker_failed(&step.id, &speaker, message);
+                        }
+                        Err(StepFail::Failed(e)) => {
                             return WfOutcome::speaker_failed(
                                 &step.id,
                                 &speaker,
@@ -15944,7 +16049,7 @@ enum StepFail {
     /// exceeded. This is kept distinct from ordinary failures so a step
     /// may opt into a fresh, file-based restart.
     ContextOverflow(String),
-    TimedOut(String),
+    TimedOut(WorkflowTimeout),
     Failed(String),
 }
 
@@ -15953,7 +16058,8 @@ impl StepFail {
         match self {
             Self::Cancelled => "cancelled".to_string(),
             Self::ContextOverflow(detail) => format!("context overflow: {detail}"),
-            Self::Failed(message) | Self::TimedOut(message) => message.clone(),
+            Self::Failed(message) => message.clone(),
+            Self::TimedOut(timeout) => timeout.reason.clone(),
         }
     }
 }
@@ -16457,12 +16563,15 @@ async fn run_dag_step(
             step.export.clone(),
             inp.wf_id.clone(),
             step.id.clone(),
-            inp.answer_log.ask_wait.clone(),
+            inp.answer_log.clone(),
             // 与串行引擎同一条规则：返工轮从头跑，不吃旧 checkpoint。
             inp.round == 0,
         )
         .await
         .map_err(|e| {
+            if let Some(timeout) = inp.answer_log.timeout.lock().clone() {
+                return StepFail::TimedOut(timeout);
+            }
             StepFail::Failed(format!(
                 "step '{}' nested workflow '{nested_name}': {e}",
                 step.id
@@ -17533,7 +17642,14 @@ async fn run_workflow_dag(
                             format!("context overflow: {detail}"),
                         );
                     }
-                    Ok(Err((step_id, StepFail::Failed(msg) | StepFail::TimedOut(msg)))) => {
+                    Ok(Err((step_id, StepFail::TimedOut(timeout)))) => {
+                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
+                        set.shutdown().await;
+                        let message = timeout.reason.clone();
+                        remember_timeout(answer_log, timeout, false);
+                        return WfOutcome::step_failed(step_id, message);
+                    }
+                    Ok(Err((step_id, StepFail::Failed(msg)))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
                         return WfOutcome::step_failed(step_id, msg);
@@ -26054,6 +26170,55 @@ max_retries = 2
         assert!(err.contains("workflow/dispatch_budget"), "{err}");
         assert!(err.contains("上限 1s"), "{err}");
         assert!(err.contains("已完成 0/1 步"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn web_workflow_timeout_waits_for_durable_authorization_before_resuming() {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("too late"))
+                .set_delay(std::time::Duration::from_secs(2)))
+            .up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("review complete")))
+            .mount(&server).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "durable_timeout"
+[[steps]]
+id = "review"
+role = "worker"
+tools = ["read"]
+task = "review the sources"
+output_key = "verdict"
+hard_timeout_secs = 1
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut events) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
+        let session_id = "ui-timeout-regression";
+        ctx.session_id = Some(session_id.into());
+        let result = run_workflow(&wf, "review", &ctx).await;
+        assert!(result.unwrap_err().contains("workflow/dispatch_budget"));
+        let records = crate::pending_ask::load_for_session(dir.path(), session_id);
+        assert_eq!(records.len(), 1);
+        let pending = &records[0];
+        assert!(pending.timeout.as_ref().unwrap().can_resume);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, ChatEvent::WorkflowFinished { status, .. } if status == WORKFLOW_TIMEOUT_WAITING)
+        }));
+        let blocked = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+        assert!(blocked.contains("超时处置决定"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        crate::pending_ask::save_timeout_analysis(dir.path(), &pending.choice_id, "inspect previous step")
+            .unwrap();
+        assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0]
+            .event_json.contains("inspect previous step"));
+        crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "continue").unwrap();
+        let response = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap();
+        assert_eq!(response, "review complete");
+        assert!(crate::pending_ask::load(dir.path(), &pending.choice_id).unwrap().recovery_done);
+        assert!(crate::pending_ask::timeout_resume_block(dir.path(), session_id, &pending.wf_id).is_some());
     }
 
     /// 端到端接线验证：真实 workflow run 里，speaker 调阻塞 `ask`、

@@ -20,12 +20,14 @@ import type { ChatEvent } from "./api";
 // 零参函数，调用处传 subId 就报 TS2554（build 里的 tsc 会拦下来）。
 const cancelSubagent = vi.fn(async (_subId: string) => true);
 const cancelTurn = vi.fn(async () => {});
+const timeoutDecision = vi.fn(async (_choiceId: string, _action: string) => ({ analysis: "先核实文件是否已写入" }));
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
   return {
     ...actual,
     cancelSubagent: (subId: string) => cancelSubagent(subId),
     cancelTurn: () => cancelTurn(),
+    sendWorkflowTimeoutDecision: (id: string, action: string) => timeoutDecision(id, action),
   };
 });
 
@@ -117,6 +119,7 @@ function prompts(messagesEl: HTMLElement): HTMLElement[] {
 beforeEach(() => {
   cancelSubagent.mockClear();
   cancelTurn.mockClear();
+  timeoutDecision.mockClear();
 });
 
 describe("并行波超时询问条", () => {
@@ -221,5 +224,29 @@ describe("并行波超时询问条", () => {
     expect(body.textContent, "0 不该被当成真的硬超时秒数渲染").not.toContain(
       "0s 强制终止",
     );
+  });
+});
+
+
+describe("工作流超时处置", () => {
+  it("分析按钮保留弹窗，中止才提交决定", async () => {
+    const { chat, messagesEl } = mount();
+    chat.handleEvent({ type: "WorkflowFinished", name: "review", wf_id: "wf-review",
+      status: "awaiting_timeout_decision", summary: "tool/timeout" });
+    expect(messagesEl.querySelector(".wf-resume-btn")).toBeNull();
+    chat.handleEvent({ type: "ChoiceRequested", role_id: "review", choice_id: "timeout-wf-review",
+      question: "写入结果未知", layout: "workflow-timeout", wait: true,
+      options: [{ label: "让 Advisor 分析" }, { label: "中止" }] });
+    const modal = document.getElementById("choice-modal");
+    expect(modal).not.toBeNull();
+    const button = (label: string) => Array.from(modal!.querySelectorAll<HTMLButtonElement>("button"))
+      .find((candidate) => candidate.textContent === label);
+    expect(button("从断点继续")).toBeUndefined();
+    button("让 Advisor 分析")!.click();
+    await vi.waitFor(() => expect(modal!.textContent).toContain("先核实文件是否已写入"));
+    expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-wf-review", "advisor");
+    button("中止")!.click();
+    await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
+    expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-wf-review", "abort");
   });
 });

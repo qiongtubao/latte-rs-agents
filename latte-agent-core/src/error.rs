@@ -157,6 +157,9 @@ pub enum AgentError {
         skips: usize,
         partial: String,
     },
+    #[error("tool/timeout: 工具 '{tool}' 执行超时（{cause}）")]
+    WorkflowToolTimedOut { tool: String, cause: String },
+
     #[error("{phase}: 分派剩余时间不足（已用 {elapsed_ms}ms，上限 {limit_ms}ms，所需退避 {delay_ms}ms，已派发 {requests} 次模型请求）{}", if cause.is_empty() { String::new() } else { format!("，最近的失败：{cause}") })]
     DispatchTimeBudget {
         phase: &'static str,

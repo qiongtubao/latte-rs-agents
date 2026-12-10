@@ -33,6 +33,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeoutDecision {
+    pub original_wf_id: String,
+    pub can_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<String>,
+}
+
 /// 一条落盘的挂起阻塞 ask。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingAsk {
@@ -65,6 +73,8 @@ pub struct PendingAsk {
     partial_answers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub recovery_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutDecision>,
 }
 
 /// 超过这个年龄的挂起记录不再补发。用户一周前没答的题，续跑的上下文
@@ -155,10 +165,70 @@ pub fn persist(
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
+        timeout: None,
     };
     if let Err(e) = write_record(&path, &rec) {
         tracing::warn!(choice_id, error = %e, "pending ask 落盘失败（run 继续）");
     }
+}
+
+pub(crate) fn persist_timeout(
+    cwd: &Path,
+    session_id: &str,
+    wf_id: &str,
+    can_resume: bool,
+    event: &crate::controller::ChatEvent,
+) -> std::io::Result<()> {
+    let crate::controller::ChatEvent::ChoiceRequested { choice_id, question, role_id, .. } = event else {
+        return Err(std::io::Error::other("expected a timeout choice"));
+    };
+    let path = path_for(cwd, choice_id).ok_or_else(|| std::io::Error::other("invalid timeout choice ID"))?;
+    let event_json = crate::event_json::chat_event_to_frontend_json(event)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let record = PendingAsk {
+        choice_id: choice_id.clone(),
+        session_id: session_id.to_string(),
+        wf_id: wf_id.to_string(),
+        role_id: role_id.clone(),
+        question: question.clone(),
+        event_json,
+        created_at: now_secs(),
+        answer: None,
+        partial_answers: Default::default(),
+        recovery_done: false,
+        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, analysis: None }),
+    };
+    write_record(&path, &record)
+}
+
+pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std::io::Result<()> {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
+        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?
+        .analysis = Some(analysis.to_string());
+    let mut event: serde_json::Value = serde_json::from_str(&record.event_json)?;
+    event["document_markdown"] = serde_json::Value::String(analysis.to_string());
+    record.event_json = serde_json::to_string(&event)?;
+    write_record(&path_for(cwd, choice_id).expect("loaded choice ID"), &record)
+}
+
+/// Generic workflow resume must honor timeout decisions, including after a handoff.
+pub fn timeout_resume_block(cwd: &Path, session_id: &str, wf_id: &str) -> Option<&'static str> {
+    records_for_session(cwd, session_id).iter().find_map(|rec| {
+        let timeout = rec.timeout.as_ref()?;
+        if timeout.original_wf_id != wf_id {
+            return None;
+        }
+        if rec.wf_id != wf_id {
+            return Some("此检查点已有后继运行");
+        }
+        match rec.answer.as_deref() {
+            Some("continue") => None,
+            Some("abort") => Some("用户已中止此运行"),
+            _ => Some("运行正在等待超时处置决定"),
+        }
+    })
 }
 
 /// 落盘一条**非阻塞弹框**快照（fire-and-forget 的 ask、`PlanProposed`）。
@@ -190,6 +260,7 @@ pub fn persist_prompt(cwd: &Path, choice_id: &str, session_id: &str, event_json:
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
+        timeout: None,
     };
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir(cwd))?;
@@ -220,6 +291,31 @@ pub fn accept_answer(
     let Some(mut rec) = load(cwd, choice_id).filter(|rec| !rec.wf_id.is_empty()) else {
         return Ok(None);
     };
+    if let Some(timeout) = &rec.timeout {
+        if question_id.is_some() || !matches!(answer, "continue" | "abort")
+            || (answer == "continue" && !timeout.can_resume)
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "该超时操作不可用"));
+        }
+        if rec.answer.is_none() {
+            rec.answer = Some(answer.to_string());
+            rec.recovery_done = answer == "abort";
+            write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)?;
+            if rec.recovery_done {
+                for mut related in records_for_session(cwd, &rec.session_id) {
+                    if related.wf_id == rec.wf_id && related.timeout.is_none() {
+                        related.recovery_done = true;
+                        if let Some(path) = path_for(cwd, &related.choice_id) {
+                            if let Err(error) = write_record(&path, &related) {
+                                tracing::warn!(choice_id = %related.choice_id, %error, "could not retire choice on workflow abort");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(Some(rec));
+    }
     if rec.answer.is_none() {
         if let Some(question_id) = question_id {
             let event: serde_json::Value = serde_json::from_str(&rec.event_json)?;
@@ -379,7 +475,7 @@ pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
     records_for_session(cwd, session_id)
         .into_iter()
         .filter(|rec| {
-            if rec.answer.is_some() {
+            if rec.answer.is_some() || rec.recovery_done {
                 return false;
             }
             // 非阻塞弹框（wf_id 空）：没有 checkpoint 可查，直接补发。
@@ -389,7 +485,7 @@ pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
                 return now.saturating_sub(rec.created_at) <= MAX_AGE_SECS;
             }
             match crate::workflow::load_checkpoint(cwd, &rec.wf_id) {
-                Ok(state) => !state.has_answer(&rec.question),
+                Ok(state) => rec.timeout.is_some() || !state.has_answer(&rec.question),
                 // checkpoint 没了/坏了 → 续跑不可能成功，别给用户一个点了
                 // 没反应的按钮。
                 Err(_) => false,
@@ -417,6 +513,27 @@ pub(crate) fn cancel_unanswered_run(cwd: &Path, session_id: &str, wf_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_with_unknown_writes_cannot_resume_and_abort_is_persistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        seed_checkpoint(cwd, "wf-timeout");
+        let event = crate::controller::ChatEvent::ChoiceRequested {
+            role_id: "writer".into(), choice_id: "timeout-wf-timeout".into(),
+            question: "write outcome unknown".into(), layout: "workflow-timeout".into(),
+            wait: true, multi: false, allow_upload: false, options: vec![],
+            document_path: String::new(), document_markdown: String::new(), questions: vec![],
+        };
+        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, &event).unwrap();
+        assert!(accept_answer(cwd, "timeout-wf-timeout", None, "continue").is_err());
+        assert_eq!(load_for_session(cwd, "ui-timeout-test").len(), 1);
+        let aborted = accept_answer(cwd, "timeout-wf-timeout", None, "abort").unwrap().unwrap();
+        assert!(aborted.recovery_done);
+        assert!(answered_for_session(cwd, "ui-timeout-test").is_empty());
+        assert!(load_for_session(cwd, "ui-timeout-test").is_empty());
+        assert_eq!(timeout_resume_block(cwd, "ui-timeout-test", "wf-timeout"), Some("用户已中止此运行"));
+    }
 
     /// 造一个最小可用的 checkpoint（load_checkpoint 需要 meta 行）。
     fn seed_checkpoint(cwd: &Path, wf_id: &str) {
@@ -664,6 +781,7 @@ mod tests {
             answer: None,
             partial_answers: Default::default(),
             recovery_done: false,
+        timeout: None,
         };
         let legacy = cwd
             .join(".latte")

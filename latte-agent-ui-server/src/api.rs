@@ -742,12 +742,64 @@ pub async fn pending_dialog_events_json(
     Ok(out)
 }
 
+type TimeoutAnalysisKey = (std::path::PathBuf, String);
+static TIMEOUT_ANALYSES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<TimeoutAnalysisKey>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct TimeoutAnalysisGuard(TimeoutAnalysisKey);
+
+impl Drop for TimeoutAnalysisGuard {
+    fn drop(&mut self) {
+        TIMEOUT_ANALYSES.lock().remove(&self.0);
+    }
+}
+
+async fn advise_on_timeout(
+    backend: &UiBackend,
+    cwd: &std::path::Path,
+    record: &latte_agent_core::pending_ask::PendingAsk,
+) -> Result<String, ApiError> {
+    let timeout = record.timeout.as_ref().filter(|_| record.answer.is_none())
+        .ok_or_else(|| ApiError::bad_request("此超时决定已经处理"))?;
+    if let Some(analysis) = &timeout.analysis {
+        return Ok(analysis.clone());
+    }
+    let key = (cwd.to_path_buf(), record.choice_id.clone());
+    if !TIMEOUT_ANALYSES.lock().insert(key.clone()) {
+        return Err(ApiError { status: 409, message: "Advisor 正在分析此超时".into() });
+    }
+    let _guard = TimeoutAnalysisGuard(key);
+    let record = latte_agent_core::pending_ask::load(cwd, &record.choice_id)
+        .filter(|record| record.answer.is_none())
+        .ok_or_else(|| ApiError::bad_request("此超时决定已经处理"))?;
+    if let Some(analysis) = record.timeout.as_ref().and_then(|timeout| timeout.analysis.clone()) {
+        return Ok(analysis);
+    }
+    let checkpoint = load_checkpoint(cwd, &record.wf_id).map_err(ApiError::not_found)?;
+    let config = Arc::new(backend.merged.read().clone());
+    let engine = latte_agent_core::advisor_monitor::AdvisorReviewEngine::new(
+        config, backend.resolver.clone(), GenerateParams::default(),
+    ).with_watchdog_notes(cwd.to_path_buf(), false);
+    let request = "诊断这次工作流超时。指出日志能支持的触发原因、仍需核实的操作，以及何时可以安全续跑。只提供分析和建议，不执行操作。";
+    let digest = format!("检查点 {}\n工作流 {}\n{}", record.wf_id, checkpoint.workflow_name, record.question);
+    let verdict = tokio::time::timeout(std::time::Duration::from_secs(45),
+        engine.review(request, &digest, "workflow_timeout_decision"),
+    ).await.map_err(|_| ApiError { status: 504, message: "Advisor 分析超时，超时决定仍待处理".into() })?
+     .map_err(|error| ApiError::internal(format!("Advisor 分析失败：{error}")))?;
+    let analysis = [verdict.reason, verdict.basis, verdict.hint].into_iter()
+        .filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    latte_agent_core::pending_ask::save_timeout_analysis(cwd, &record.choice_id, &analysis)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(analysis)
+}
+
 /// [`deliver_choice_answer`] 的结果。
 pub enum ChoiceAnswerOutcome {
     /// 直达活着的等待方。
     DeliveredLive,
     /// 多题弹框：这一题收下了，还在等其余题。等待方尚未被唤醒。
     PartiallyCollected,
+    TimeoutAnalysis(String),
     /// 答案已落进 checkpoint 并触发断点续跑。
     DeliveredViaResume,
     /// 没有等待方也没有可恢复的落盘记录 → 前端降级成普通消息。
@@ -821,11 +873,29 @@ pub async fn deliver_session_choice_answer(
             .map(|record| (cwd, record))
     });
     if let Some((cwd, record)) = persisted {
+        let is_timeout = record.timeout.is_some();
+        if is_timeout && record.answer.as_deref().is_some_and(|saved| saved != answer) {
+            return ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: "此超时决定已提交".into() });
+        }
         if record.recovery_done {
             return ChoiceAnswerOutcome::DeliveredLive;
         }
+        if is_timeout && answer == "advisor" && question_id.is_none() {
+            return match advise_on_timeout(b, cwd, &record).await {
+                Ok(text) => ChoiceAnswerOutcome::TimeoutAnalysis(text),
+                Err(error) => ChoiceAnswerOutcome::ResumeFailed(error),
+            };
+        }
+        if is_timeout && record.answer.is_none() && answer == "continue" {
+            let active = resolve_session(b, Some(&record.session_id)).ok()
+                .and_then(|session| session.try_controller())
+                .is_some_and(|controller| controller.has_active_workflow());
+            if active || b.session_workflows.read().contains_key(&record.session_id) {
+                return ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: "工作流正在收尾，请重试".into() });
+            }
+        }
         match load_checkpoint(cwd, &record.wf_id) {
-            Ok(state) if record.answer.is_none() && state.has_answer(&record.question) => {
+            Ok(state) if !is_timeout && record.answer.is_none() && state.has_answer(&record.question) => {
                 return ChoiceAnswerOutcome::DeliveredLive;
             }
             Ok(_) => {}
@@ -834,8 +904,14 @@ pub async fn deliver_session_choice_answer(
         let record = match latte_agent_core::pending_ask::accept_answer(cwd, choice_id, question_id, &answer) {
             Ok(Some(record)) => record,
             Ok(None) => return ChoiceAnswerOutcome::NotFound,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return ChoiceAnswerOutcome::ResumeFailed(ApiError::bad_request(error.to_string()));
+            }
             Err(error) => return ChoiceAnswerOutcome::ResumeFailed(ApiError::internal(error.to_string())),
         };
+        if is_timeout && record.answer.as_deref().is_some_and(|saved| saved != answer) {
+            return ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: "此超时决定已提交".into() });
+        }
         if record.recovery_done {
             return ChoiceAnswerOutcome::DeliveredLive;
         }
@@ -849,7 +925,7 @@ pub async fn deliver_session_choice_answer(
             b, &record.session_id, Some(record.wf_id), None, Some(choice_id),
         ).await {
             Ok(_) => ChoiceAnswerOutcome::DeliveredViaResume,
-            Err(error) if error.status == 409 => ChoiceAnswerOutcome::DeliveredViaResume,
+            Err(error) if error.status == 409 && !is_timeout => ChoiceAnswerOutcome::DeliveredViaResume,
             Err(error) => ChoiceAnswerOutcome::ResumeFailed(error),
         };
     }
@@ -2502,6 +2578,9 @@ async fn spawn_workflow_resume_for_choice(
         {
             return Err(ApiError { status: 409, message: "choice recovery is no longer available for this run".into() });
         }
+    }
+    if let Some(reason) = latte_agent_core::pending_ask::timeout_resume_block(&cwd, session_id, &wf_id) {
+        return Err(ApiError { status: 409, message: reason.into() });
     }
     if latte_agent_core::pending_ask::load_for_session(&cwd, session_id)
         .iter().any(|record| record.wf_id == wf_id)
@@ -5128,7 +5207,10 @@ mod workflow_resume_tests {
 
     /// 与 tasks.rs 测试同款：临时 cwd + 默认空配置构造 UiBackend。
     fn make_backend(dir: &std::path::Path) -> UiBackend {
-        let cfg = latte_agent_core::AgentConfig::default();
+        make_backend_with_config(dir, latte_agent_core::AgentConfig::default())
+    }
+
+    fn make_backend_with_config(dir: &std::path::Path, cfg: latte_agent_core::AgentConfig) -> UiBackend {
         let resolver = latte_agent_core::ModelResolver::from_config(&cfg).expect("resolver");
         UiBackend::new(crate::UiBackendConfig {
             agent_config: cfg,
@@ -5187,6 +5269,69 @@ mod workflow_resume_tests {
             ),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn advisor_analysis_is_on_demand_and_keeps_timeout_pending() {
+        use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        let body = serde_json::json!({
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                "content": "verdict: warn\nreason: 需要核实已写文件\nhint: 检查本地提交"},
+                "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+        });
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body)).expect(1)
+            .mount(&provider).await;
+        let mut config = latte_agent_core::AgentConfig::default();
+        let model = serde_json::from_value(serde_json::json!({
+            "name": "fixture", "api": "openai", "provider": "timeout-advisor-test",
+            "base_url": provider.uri(), "api_key": "fixture", "tier": "premium",
+            "context_window": 32000, "max_tokens": 512,
+        })).unwrap();
+        config.models.models.push(model);
+        let mut advisor = latte_agent_core::prompts::template_for("advisor").unwrap();
+        advisor.model_chain = vec!["fixture".into()];
+        config.roles.insert("advisor".into(), advisor);
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend_with_config(dir.path(), config);
+        let sid = add_session(&b, "ui-timeout-advisor").await;
+        let run_id = "wf-advisor-fixture";
+        let choice_id = "timeout-wf-advisor-fixture";
+        write_checkpoint(dir.path(), run_id, "fixture");
+        let question = "工具已超时，写入状态未知";
+        let event = serde_json::json!({
+            "type": "ChoiceRequested", "role_id": "fixture", "choice_id": choice_id,
+            "question": question, "layout": "workflow-timeout", "wait": true,
+            "options": [{"label": "让 Advisor 分析"}, {"label": "中止"}],
+        });
+        use latte_agent_core::pending_ask;
+        pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string());
+        let mut record = pending_ask::load(dir.path(), choice_id).unwrap();
+        record.timeout = Some(pending_ask::TimeoutDecision {
+            original_wf_id: run_id.into(), can_resume: false, analysis: None,
+        });
+        std::fs::write(dir.path().join(format!(".latte/pending-asks/{choice_id}.json")),
+            serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(pending_dialog_events_json(&b, &sid).await.unwrap().len(), 1);
+        assert!(provider.received_requests().await.unwrap().is_empty());
+        for _ in 0..2 {
+            let response = deliver_session_choice_answer(&b, Some(&sid), choice_id, None, "advisor".into()).await;
+            match response {
+                ChoiceAnswerOutcome::TimeoutAnalysis(text) => assert!(text.contains("需要核实"), "{text}"),
+                ChoiceAnswerOutcome::ResumeFailed(error) => panic!("Advisor failed: {error:?}"),
+                _ => panic!("unexpected timeout advice reply"),
+            }
+        }
+        let pending = pending_dialog_events_json(&b, &sid).await.unwrap();
+        assert!(pending[0]["document_markdown"].as_str().unwrap().contains("需要核实"));
+        assert!(matches!(deliver_session_choice_answer(&b, Some(&sid), choice_id, None, "continue".into()).await,
+            ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 400, .. })));
+        assert!(matches!(deliver_session_choice_answer(&b, Some(&sid), choice_id, None, "abort".into()).await,
+            ChoiceAnswerOutcome::DeliveredLive));
+        assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
     }
 
     /// session 不存在 → 404。
