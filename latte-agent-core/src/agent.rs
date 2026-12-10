@@ -173,7 +173,7 @@ impl DispatchTimeBudget {
     }
 
     async fn admit_model_request(&self) -> AgentResult<()> {
-        self.clock.wait_until_answered().await;
+        self.clock.wait_until_active().await;
         self.admit(Duration::ZERO, "model/admission", String::new())?;
         self.requests_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -2234,15 +2234,6 @@ impl Deadline {
         elapsed.saturating_sub(paused)
     }
 
-    /// 重设截止时刻，等价于「从现在起重新给满一整份预算」。
-    ///
-    /// 用于「等用户」类暂停的顺延：delegate 的 specialist 正阻塞在 `ask`
-    /// 弹窗上时，那段时间既不是干活也不是暂停门 park（弹窗不 engage
-    /// session 门），若照旧计时，用户还在读题就被判超时。
-    pub(crate) fn reset(&mut self, absolute: std::time::Instant) {
-        *self = Self::new(absolute);
-    }
-
     pub(crate) fn expired(&self, gate: Option<&crate::pause_gate::AgentPauseGate>) -> bool {
         self.worked(gate) >= self.budget
     }
@@ -3445,7 +3436,7 @@ async fn run_one_tool_call(
 
     while attempt < max_attempts {
         if let Some(wait) = &ask_wait {
-            wait.wait_until_answered().await;
+            wait.wait_until_active().await;
         }
         attempt += 1;
         // 1. parse args
@@ -4995,7 +4986,7 @@ impl AgentRunner {
         self.dispatch_deadline = None;
     }
 
-    pub(crate) fn with_activity_probe(mut self, probe: Arc<crate::activity::ActivityProbe>) -> Self {
+    pub fn with_activity_probe(mut self, probe: Arc<crate::activity::ActivityProbe>) -> Self {
         self.activity_probe = Some(probe);
         self
     }
@@ -6757,7 +6748,8 @@ impl AgentRunner {
         }
         if deadline_hit {
             return Err(AgentError::DeadlineExceeded {
-                elapsed_secs: wall_elapsed.as_secs(),
+                elapsed_secs: self.dispatch_deadline.as_ref()
+                    .map_or(wall_elapsed, |budget| budget.clock.active_elapsed()).as_secs(),
                 tool_rounds: round,
                 last_tool: last_executed_tool,
                 partial: last_substantive_response,

@@ -92,8 +92,8 @@
           <thead><tr><th scope="col">范围</th><th scope="col">当前控制点</th><th scope="col">结构性问题</th></tr></thead>
           <tbody>
             <tr><th scope="row">入口与执行登记</th><td>终端 Chat、Web Controller、看板派发及 Web 续跑均可启动流程。Web 会话和任务记录各自登记取消句柄。</td><td>例如 <code>chat_abort</code> 需要依次取消 Controller、会话工作流和看板任务。取消能否到达依赖入口之间的补充查找。</td></tr>
-            <tr><th scope="row">编排与分派</th><td>串行和 DAG 共用 <code>run_step_speaker</code>。嵌套流程已经共享 token 与分派预算。CLI delegate 的运行器和监控器已共用 <code>AskWaitScope</code>。</td><td>工作流步骤以同一有效工作时间预算控制派发和强制终止，等待用户期间暂停计费。Core delegate 仍有单独的计时逻辑。</td></tr>
-            <tr><th scope="row">模型请求</th><td><code>latte-ai</code> 在传输层同时为聚合和流式入口检查首事件和流空闲。默认分别为 100 秒和 120 秒，模型目录的 <code>timeout_secs</code> 同时覆盖两者。Agent 层负责模型回退与冷却。</td><td>上层硬预算可能先于模型读取期限结束分派。工作流已有请求准入与退避预算检查，普通 delegate 和工具适配器仍待接入。</td></tr>
+            <tr><th scope="row">编排与分派</th><td>串行和 DAG 共用 <code>run_step_speaker</code>。嵌套流程已经共享 token 与分派预算。CLI、Web delegate 和工作流步骤的运行器与监控器共用 <code>AskWaitScope</code>。</td><td>工作流步骤以同一有效工作时间预算控制派发和强制终止，等待用户期间暂停计费。普通 delegate 也使用同一份有效工作时间预算约束模型派发和退避。Web delegate 等待返回审阅时额度耗尽，会放行已交付的正文。</td></tr>
+            <tr><th scope="row">模型请求</th><td><code>latte-ai</code> 在传输层同时为聚合和流式入口检查首事件和流空闲。默认分别为 100 秒和 120 秒，模型目录的 <code>timeout_secs</code> 同时覆盖两者。Agent 层负责模型回退与冷却。</td><td>上层硬预算可能先于模型读取期限结束分派。工作流和普通 delegate 已有请求准入与退避预算检查。工具适配器的执行回执、超时后的写入对账仍待接入。</td></tr>
             <tr><th scope="row">工具与后台进程</th><td>工具管理器包裹单次 handler，shell 等工具还持有进程和后台任务。部分机械工作流步骤直接调用实现。编排类工具使用 24 小时工具层兜底。</td><td>外层返回超时、底层工作停止和资源释放是不同事件。执行路径需要共享取消与清理协议，否则机械步骤、子进程和嵌套流程容易被漏掉。</td></tr>
             <tr><th scope="row">提示与恢复</th><td><code>TimeoutWarning</code>、<code>RoleFinished</code>、工作流失败摘要、步骤日志与看板状态来自不同层。「继续等待」只关闭 UI 提示。</td><td>用户很难分清是在等模型、等用户、退避、耗尽步骤预算，还是已发起取消但仍在清理。重试与检查点应由触发故障的层级决定。</td></tr>
           </tbody>

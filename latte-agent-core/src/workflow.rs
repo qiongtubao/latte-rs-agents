@@ -13838,25 +13838,15 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     // 由它按 max_retries 重试或失败冒泡，而不是让 3h 墙钟
                     // 独自兜着一个已经不动了的 step。
                     if let Some(probe) = step_probe.as_ref() {
-                        let waiting = ask_wait.is_waiting()
-                            || inp
-                                .agent_pause_gate
-                                .as_ref()
-                                .is_some_and(|g| g.is_paused());
-                        if waiting || probe.model_io_in_flight() {
-                            probe.touch();
-                        } else if let Some(limit) = crate::activity::stall_timeout() {
-                            let idle = probe.idle();
-                            if idle >= limit {
-                                run_handle.abort();
-                                let _ = (&mut run_handle).await;
-                                let report = probe.stall_report(idle);
-                                attempt = Err(StepFail::TimedOut(WorkflowTimeout {
-                                    reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
-                                    can_resume: timeout_can_resume,
-                                }));
-                                break;
-                            }
+                        if let Some(idle) = probe.stalled_for(&attempt_clock, crate::activity::stall_timeout()) {
+                            run_handle.abort();
+                            let _ = (&mut run_handle).await;
+                            let report = probe.stall_report(idle);
+                            attempt = Err(StepFail::TimedOut(WorkflowTimeout {
+                                reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
+                                can_resume: timeout_can_resume,
+                            }));
+                            break;
                         }
                     }
                     if cancel.load(Ordering::SeqCst) {

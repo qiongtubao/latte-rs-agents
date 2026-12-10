@@ -2904,25 +2904,19 @@ enum DelegateWatchdogError {
 async fn watch_delegate_turn<T>(
     turn: impl std::future::Future<Output = T>,
     clock: &latte_agent_core::choice::AskWaitScope,
-    pause_gate: &latte_agent_core::pause_gate::AgentPauseGate,
     activity: &latte_agent_core::activity::ActivityProbe,
     budget: Duration,
     stall_timeout: Option<Duration>,
 ) -> Result<T, DelegateWatchdogError> {
     tokio::pin!(turn);
+    let hard_limit = clock.wait_for_budget(budget);
+    tokio::pin!(hard_limit);
     loop {
         tokio::select! {
             result = &mut turn => return Ok(result),
+            _ = &mut hard_limit => return Err(DelegateWatchdogError::TimedOut),
             _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                if pause_gate.is_paused() || clock.is_waiting() {
-                    activity.touch();
-                    continue;
-                }
-                if clock.active_elapsed() >= budget {
-                    return Err(DelegateWatchdogError::TimedOut);
-                }
-                let idle = activity.idle();
-                if stall_timeout.is_some_and(|limit| idle >= limit) {
+                if let Some(idle) = activity.stalled_for(clock, stall_timeout) {
                     return Err(DelegateWatchdogError::Stalled(activity.stall_report(idle)));
                 }
             }
@@ -3160,10 +3154,11 @@ async fn register_delegate_tool(
                 if let Some(state) = specialist_todo {
                     runner = runner.with_todo_state(state);
                 }
-                runner = runner.with_agent_pause_gate(pause_gate.clone());
-                let graceful_timeout_s = timeout_s.saturating_sub(timeout_s.min(5)).max(1);
-                runner
-                    .set_dispatch_deadline(clock.clone(), Duration::from_secs(graceful_timeout_s));
+                runner = runner.with_agent_pause_gate(pause_gate.clone())
+                    .with_activity_probe(activity.clone());
+                let clock = clock.since_now();
+                let budget = Duration::from_secs(timeout_s);
+                runner.set_dispatch_deadline(clock.clone(), budget);
                 runner.set_request_budget(latte_agent_core::workflow::delegate_request_budget());
                 let msgs = vec![Message {
                     role: MsgRole::User,
@@ -3175,9 +3170,8 @@ async fn register_delegate_tool(
                 let response = match watch_delegate_turn(
                     runner.run_turn(&msgs, None),
                     &clock,
-                    &pause_gate,
                     &activity,
-                    Duration::from_secs(timeout_s),
+                    budget,
                     latte_agent_core::activity::stall_timeout(),
                 )
                 .await
@@ -3195,12 +3189,13 @@ async fn register_delegate_tool(
                                 wf_id: None,
                             },
                         );
-                        return Err(tool_err(format!(
-                            "delegate to '{}' 停滞：{}",
-                            role_id, report
-                        )));
+                        return Err(latte_rs_agent_tools::error::ToolError::timeout(
+                            format!("delegate '{role_id}' delegate/stall: {report}"), activity.idle(),
+                        ));
                     }
                     Ok(Err(e)) => {
+                        let timed_out = matches!(e, latte_agent_core::error::AgentError::DispatchTimeBudget { .. }
+                            | latte_agent_core::error::AgentError::DeadlineExceeded { .. });
                         eprintln!("  ← {} failed: {}", role_id, e);
                         // 失败路径也要补 DelegateFinished——否则消费端的
                         // 分派记录永远停在「执行中」（UI 侧同样约定）。
@@ -3208,12 +3203,17 @@ async fn register_delegate_tool(
                             latte_agent_core::controller::ChatEvent::DelegateFinished {
                                 from_role: "manager".into(),
                                 to_role: role_id.clone(),
-                                status: "failed".into(),
+                                status: if timed_out { "timeout" } else { "failed" }.into(),
                                 summary: e.to_string(),
                                 sub_id: sub_id.clone(),
                                 wf_id: None,
                             },
                         );
+                        if timed_out {
+                            return Err(latte_rs_agent_tools::error::ToolError::timeout(
+                                format!("delegate '{role_id}' {e}"), budget,
+                            ));
+                        }
                         return Err(tool_err(format!("delegate to '{}' failed: {}", role_id, e)));
                     }
                     Err(DelegateWatchdogError::TimedOut) => {
@@ -3233,10 +3233,9 @@ async fn register_delegate_tool(
                                 wf_id: None,
                             },
                         );
-                        return Err(tool_err(format!(
-                            "delegate to '{}' timed out after {}s：{}",
-                            role_id, timeout_s, report
-                        )));
+                        return Err(latte_rs_agent_tools::error::ToolError::timeout(
+                            format!("delegate '{role_id}' delegate/dispatch_budget"), budget,
+                        ));
                     }
                 };
                 drop(_permit);
@@ -3268,6 +3267,7 @@ async fn register_delegate_tool(
         input_schema,
         handler,
     )
+    .timeout(Duration::MAX)
     .build();
 
     tm.register(tool, Some("manager"));
@@ -4368,7 +4368,6 @@ mod tests {
         let watchdog = watch_delegate_turn(
             std::future::pending::<()>(),
             &clock,
-            &gate,
             &probe,
             Duration::from_millis(100),
             Some(Duration::from_millis(1000)),

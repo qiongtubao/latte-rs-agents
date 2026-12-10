@@ -131,6 +131,17 @@ impl ActivityProbe {
         self.model_in_flight.load(Ordering::Acquire)
     }
 
+    /// The transport monitors in-flight model reads. This probe monitors the
+    /// remaining phases and restarts its window after a suspension.
+    pub fn stalled_for(&self, clock: &crate::choice::AskWaitScope, limit: Option<Duration>) -> Option<Duration> {
+        if clock.is_suspended() || self.model_io_in_flight() {
+            self.touch();
+            return None;
+        }
+        let idle = self.idle();
+        limit.filter(|limit| idle >= *limit).map(|_| idle)
+    }
+
     /// 距上一次心跳多久。
     pub fn idle(&self) -> Duration {
         let last = self.last_ms.load(Ordering::Relaxed);

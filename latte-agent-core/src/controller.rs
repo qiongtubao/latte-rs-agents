@@ -10029,7 +10029,7 @@ async fn register_delegate_tool(
                     permit.map_err(|_| report_setup_failure("delegate pool shut down".into()))?
                 }
             };
-            let ask_wait = crate::choice::AskWaitScope::default();
+            let ask_wait = crate::choice::AskWaitScope::new(Some(agent_pause_gate.clone()));
             // 后台 bash job 归属本次分派（runner 的 job owner = sub_id）：
             // handler 退出时 kill 名下仍在跑的 job（见 crate::bg_jobs）。
             let _job_guard = crate::bg_jobs::JobOwnerGuard::new(
@@ -10201,6 +10201,7 @@ async fn register_delegate_tool(
                 .with_role(role_id.clone())
                 .with_cwd(cwd.clone())
                 .with_sink(specialist_sink)
+                .with_activity_probe(activity.clone())
                 // P0 跟进：delegate 派发的 specialist 此前从未绑定
                 // sub_id（`SubsessionStore::create` 在几行前就已经生成
                 // 了，只是只用来发 DelegateStarted/取消登记，没接到
@@ -10245,30 +10246,12 @@ async fn register_delegate_tool(
             // Move runner + messages into a spawned task so we can
             // cancel it from the select! loop. The task owns everything.
             let task_content = task.clone();
-            // 循环内 deadline（对齐 oh-my-pi）：让 agent 在临近超时时
-            // 优雅退出返回 partial，而不是被 tokio timeout abort 丢失产出。
-            // 内层 deadline 比外层 abort 提前最多 5 秒，优先让 runner
-            // 返回携带 partial 的 DeadlineExceeded；外层只兜真正不返回的调用。
-            let graceful_timeout_s = timeout_s.saturating_sub(timeout_s.min(5)).max(1);
-            runner.set_deadline(
-                std::time::Instant::now() + std::time::Duration::from_secs(graceful_timeout_s),
-            );
+            let budget = std::time::Duration::from_secs(timeout_s);
+            let clock = ask_wait.since_now();
+            runner.set_dispatch_deadline(clock.clone(), budget);
             runner.set_request_budget(crate::workflow::delegate_request_budget());
-            // 外层兜底也必须按「干活时间」判定，不能按墙钟。
-            //
-            // 实测 ui-1339475：会话 02:51 起模型全链不可用 → pause gate 挂住，
-            // specialist 一行输出都没有，人也没处理；gate 一直 engaged，而外层
-            // 的 `tokio::time::sleep(timeout_s)` 照走。结果两轮 delegate 各判
-            // 「超过 10800s 未返回」——第二轮甚至是入口就 park、零次模型调用的
-            // 空转。6 小时里 97% 是「它在等你」被记成「它卡住了」。
-            //
-            // 复用 runner 里同一套 `Deadline` 语义（墙钟 − 已暂停），并且在
-            // deadline 到期时先把「暂停中的部分」顺延掉再判，避免 park 结束时
-            // 立刻误杀。
-            let mut deadline = crate::agent::Deadline::new(
-                std::time::Instant::now() + std::time::Duration::from_secs(graceful_timeout_s),
-            )
-            .with_pause_baseline(&agent_pause_gate);
+            let hard_limit = clock.wait_for_budget(budget);
+            tokio::pin!(hard_limit);
             let delegate_started = std::time::Instant::now();
             let mut run_handle = tokio::spawn(async move {
                 // gated 版：装了 gate_config 时产出先过 D5/D6；
@@ -10290,9 +10273,7 @@ async fn register_delegate_tool(
             // 而 SubCancelGuard 已析构 → 用户再也取消不了它。
             // 两个 500ms 轮询谁先赢是竞态，不能靠"通常是 select 先赢"。
             let _abort_on_drop = crate::sub_cancel::AbortOnDrop(run_handle.abort_handle());
-            // 墙钟兜底不再单独 pin 一个 sleep：它与 500ms 取消轮询共用同一个
-            // 心跳，到点时先按「墙钟 − 已暂停」判一次 `deadline`。这样暂停期间
-            // 不会累积，恢复后也不会因为「暂停前已经过了 3 小时」被立刻误杀。
+            let stall_limit = crate::activity::stall_timeout();
             let result: Result<String, latte_rs_agent_tools::error::ToolError>;
             let mut specialist_usage: Option<latte_ai::models::TokenUsage> = None;
             loop {
@@ -10353,11 +10334,11 @@ async fn register_delegate_tool(
                                 if let AgentError::DeadlineExceeded { elapsed_secs, partial, .. } = &e {
                                     let stripped = strip_think_blocks(partial);
                                     if !is_empty_output(&stripped) && !is_only_think_blocks(partial) {
-                                        result = Err(tool_err(format!(
+                                        result = Err(latte_rs_agent_tools::error::ToolError::timeout(format!(
                                             "subagent failed: 执行超时（已运行 {elapsed_secs}s），被时限截断、没有收尾。\
                                              以下是截断前最后一段正文（可能只是过程旁白，不是结论），请据此决定\
                                              「缩小范围重派」还是「拆步」，不要原样重派：\n\n{stripped}"
-                                        )));
+                                        ), budget));
                                         break;
                                     }
                                 }
@@ -10373,6 +10354,12 @@ async fn register_delegate_tool(
                                         sub_id: Some(sub_id.clone()),
                                     });
                                 }
+                                if matches!(e, AgentError::DispatchTimeBudget { .. } | AgentError::DeadlineExceeded { .. }) {
+                                    result = Err(latte_rs_agent_tools::error::ToolError::timeout(
+                                        format!("delegate '{role_id}' {e}"), budget,
+                                    ));
+                                    break;
+                                }
                                 result = Err(tool_err(format!("subagent failed: {e}")));
                                 break;
                             }
@@ -10382,98 +10369,39 @@ async fn register_delegate_tool(
                             }
                         }
                     }
+                    _ = &mut hard_limit => {
+                        run_handle.abort();
+                        let _ = (&mut run_handle).await;
+                        result = Err(latte_rs_agent_tools::error::ToolError::timeout(
+                            format!("delegate '{role_id}' delegate/dispatch_budget"), budget,
+                        ));
+                        break;
+                    }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                        // 「它到底还在动吗」——墙钟答不了，心跳能。
-                        //
-                        // 实测 ui-1339475：第二轮的 tech_writer 在入口就 park，
-                        // 零模型调用、零 trace 事件，却照样把 3h 墙钟走满，最后
-                        // 报「超过 10800s 未返回」。用户在 UI 上看到气泡转了 3
-                        // 小时，实际它一次都没动。
-                        //
-                        // 暂停（用户在等你处理鉴权/余额）与「等用户答题」都不算
-                        // 停滞：那段时间没有事件是正常的，心跳直接推后，恢复后
-                        // 重新给满一份额度。
-                        let waiting = agent_pause_gate.is_paused()
-                            || ask_wait.is_waiting();
-                        if waiting {
-                            activity.touch();
-                        } else if let Some(limit) = crate::activity::stall_timeout() {
-                            let idle = activity.idle();
-                            if idle >= limit {
-                                run_handle.abort();
-                                if !sub_cancel_guard.finish() {
-                                    return Err(report_cancelled(true, true));
-                                }
-                                let report = activity.stall_report(idle);
-                                let _ = event_tx.send(ChatEvent::RoleFinished {
-                                    role_id: role_id.clone(),
-                                    detail: format!("stalled for {}s", idle.as_secs()),
-                                    status: "stalled".into(),
-                                    sub_id: Some(sub_id.clone()),
-                                });
-                                let summary = format!(
-                                    "delegate '{role_id}' 停滞：{report}。已中止并交回——\
-                                     请缩小任务范围、拆步重派，或先排查它卡在哪一步\
-                                     （env LATTE_AGENT_STALL_TIMEOUT_SECS 可调，0 = 关闭）"
-                                );
-                                let _ = event_tx.send(ChatEvent::DelegateFinished {
-                                    from_role: "manager".into(),
-                                    to_role: role_id.clone(),
-                                    status: "stalled".into(),
-                                    summary: summary.clone(),
-                                    sub_id: sub_id.clone(),
-                                    wf_id: None,
-                                });
-                                return Err(tool_err(summary));
-                            }
-                        }
-                        // 墙钟兜底：只有「真正干活」的时间才算数。暂停（模型
-                        // 不可用自动暂停 / 用户 ⏸）期间 gate 一直 engaged，
-                        // `deadline.worked()` 不增长；恢复后继续按剩余额度跑。
-                        // 暂停中到期不判死，顺延到恢复——否则 gate 一解除就
-                        // 立刻杀掉一个一行都没跑过的 specialist。
-                        if deadline.expired(Some(&agent_pause_gate)) {
-                            if agent_pause_gate.is_paused() {
-                                // 暂时无活可干：把 tick 推后，等 gate 恢复后再判
-                                // （暂停期间 worked 本来就不涨，这里只是不再空转检查）。
-                                continue;
-                            }
-                            // 「等用户答题」不是卡死：specialist 正阻塞在 ask
-                            // 弹窗上时把预算整体顺延一个周期。
-                            if ask_wait.is_waiting() {
-                                deadline.reset(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_secs(graceful_timeout_s),
-                                );
-                                continue;
-                            }
+                        if let Some(idle) = activity.stalled_for(&clock, stall_limit) {
                             run_handle.abort();
+                            let _ = (&mut run_handle).await;
                             if !sub_cancel_guard.finish() {
                                 return Err(report_cancelled(true, true));
                             }
-                            let worked = deadline.worked(Some(&agent_pause_gate));
+                            let report = activity.stall_report(idle);
                             let _ = event_tx.send(ChatEvent::RoleFinished {
                                 role_id: role_id.clone(),
-                                detail: format!("timed out after {timeout_s}s"),
-                                status: "timeout".into(),
+                                detail: report.clone(),
+                                status: "stalled".into(),
                                 sub_id: Some(sub_id.clone()),
                             });
-                            let summary = format!(
-                                "delegate '{role_id}' 超过 {timeout_s}s 未返回（有效工作时长 {}s，已扣除 \
-                                 {}s 暂停），已中止；请缩小任务范围或拆步后重派\
-                                 （env LATTE_AGENT_DELEGATE_TIMEOUT_SECS 可调）",
-                                worked.as_secs(),
-                                agent_pause_gate.total_paused().as_secs()
-                            );
                             let _ = event_tx.send(ChatEvent::DelegateFinished {
                                 from_role: "manager".into(),
                                 to_role: role_id.clone(),
-                                status: "timeout".into(),
-                                summary: summary.clone(),
+                                status: "stalled".into(),
+                                summary: report.clone(),
                                 sub_id: sub_id.clone(),
                                 wf_id: None,
                             });
-                            return Err(tool_err(summary));
+                            return Err(latte_rs_agent_tools::error::ToolError::timeout(
+                                format!("delegate '{role_id}' delegate/stall: {report}"), idle,
+                            ));
                         }
                     }
                 }
@@ -10500,6 +10428,10 @@ async fn register_delegate_tool(
                     tokio::select! {
                         biased;
                         individual = wait_for_cancel() => return Err(report_cancelled(individual, true)),
+                        _ = &mut hard_limit => {
+                            tracing::info!(%role_id, %sub_id, "delegate budget ended during return review");
+                            Ok(response.clone())
+                        }
                         reviewed = gate_delegate_return(
                             &review_engine,
                             &event_tx,
@@ -10507,7 +10439,7 @@ async fn register_delegate_tool(
                             &role_id,
                             &role.system_prompt,
                             &task,
-                            response,
+                            response.clone(),
                             "",   // manager delegate 路径，调用方无工具计数
                             None, // manager delegate 无 step 级执行约束
                             ReviewMode::Blocking,
@@ -10544,6 +10476,7 @@ async fn register_delegate_tool(
                     });
                 }
                 Err(e) => {
+                    let timed_out = matches!(e, latte_rs_agent_tools::error::ToolError::ToolTimeout { .. });
                     // 失败时 sub_sink 中的 trace 在 TurnEnd 前就断了（agent.chat?.await
                     // 提前返回），导致右键「查看日志」看不到失败原因。
                     // 这里写入 TurnEnd 作为 trace 终点事件，让子会话日志有明确结尾。
@@ -10562,16 +10495,18 @@ async fn register_delegate_tool(
                     let _ = event_tx.send(ChatEvent::RoleFinished {
                         role_id: role_id.clone(),
                         detail: format!("error: {}", e),
-                        status: "failed".into(),
+                        status: if timed_out { "timeout" } else { "failed" }.into(),
                         sub_id: Some(sub_id.clone()),
                     });
-                    let _ = event_tx.send(ChatEvent::Error {
-                        kind: Some(crate::trace::ModelErrorKind::Other {
+                    if !timed_out {
+                        let _ = event_tx.send(ChatEvent::Error {
+                            kind: Some(crate::trace::ModelErrorKind::Other {
+                                message: format!("delegate {role_id} failed: {e}"),
+                            }),
                             message: format!("delegate {role_id} failed: {e}"),
-                        }),
-                        message: format!("delegate {role_id} failed: {e}"),
-                        sub_id: Some(sub_id.clone()),
-                    });
+                            sub_id: Some(sub_id.clone()),
+                        });
+                    }
                 }
             }
 
@@ -10594,26 +10529,26 @@ async fn register_delegate_tool(
                     Ok(serde_json::Value::String(response))
                 }
                 Err(e) => {
+                    let timed_out = matches!(e, latte_rs_agent_tools::error::ToolError::ToolTimeout { .. });
                     let summary = format!("delegate to '{}' failed: {}", role_id, e);
                     let _ = event_tx.send(ChatEvent::DelegateFinished {
                         from_role: "manager".into(),
                         to_role: role_id.clone(),
-                        status: "failed".into(),
+                        status: if timed_out { "timeout" } else { "failed" }.into(),
                         summary: summary.clone(),
                         sub_id: sub_id.clone(),
                         wf_id: None,
                     });
-                    Err(tool_err(summary))
+                    if timed_out { Err(e) } else { Err(tool_err(summary)) }
                 }
             }
         })
     });
 
     let usage = delegate_tool_hint(merged);
+    // The delegate owns its budget and can wait indefinitely for an answer.
     let tool = Tool::builder("delegate".to_string(), usage, input_schema, handler)
-        .timeout(std::time::Duration::from_secs(
-            ORCHESTRATION_TOOL_TIMEOUT_SECS,
-        ))
+        .timeout(std::time::Duration::MAX)
         .build();
 
     tm.register(tool, Some("manager"));
@@ -16012,10 +15947,8 @@ pub(crate) mod tests {
         .await
         .expect("delegate 必须在熔断后返回，而不是挂死")
         .expect_err("超时熔断应返回 tool error");
-        assert!(
-            err.to_string().contains("未返回"),
-            "错误应说明超时中止: {err}"
-        );
+        assert!(matches!(err, latte_rs_agent_tools::error::ToolError::ToolTimeout { timeout_ms: 1000, .. }));
+        assert!(err.to_string().contains("delegate/dispatch_budget"), "{err}");
 
         // DelegateFinished status="timeout" 必须已广播（UI 依赖它收尾）。
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -16152,29 +16085,23 @@ pub(crate) mod tests {
         );
         tokio::pin!(call);
         // 墙钟已经越过 1s 兜底：只要 gate 还 engaged，就绝不能返回超时。
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-        let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut call).await;
+        let early = tokio::time::timeout(std::time::Duration::from_millis(1200), &mut call).await;
         assert!(early.is_err(), "暂停期间 delegate 必须仍在等待，不能判超时");
 
-        // 恢复后剩余额度照常流逝，正常判超时并把「已暂停」写进摘要。
+        // The entire active budget remains available when the gate is released.
         gate.resume();
+        let resumed = std::time::Instant::now();
         let err = tokio::time::timeout(std::time::Duration::from_secs(15), call)
             .await
             .expect("恢复后 delegate 必须按剩余额度熔断返回")
             .expect_err("超时熔断应返回 tool error");
-        let msg = err.to_string();
-        assert!(msg.contains("未返回"), "错误应说明超时中止: {msg}");
-        assert!(msg.contains("已扣除"), "错误应交代扣除了暂停时间: {msg}");
+        assert!(matches!(err, latte_rs_agent_tools::error::ToolError::ToolTimeout { timeout_ms: 1000, .. }));
+        assert!(resumed.elapsed() >= std::time::Duration::from_millis(900));
     }
 
-    /// 回归（ui-1339475）：一个「不再产出任何事件」的 specialist 不该把
-    /// 3h 墙钟走满才被发现。
-    ///
-    /// 实测：第二轮 tech_writer 在入口就 park，零模型调用、零 trace 事件，
-    /// 外层仍按墙钟记满 10800s 报「未返回」。墙钟分不清「任务重」和「已经
-    /// 不动了」；心跳分得清——这里用 1s 的停滞阈值 + 永不返回的模型端复现。
+    /// The delegate stall watchdog leaves active HTTP reads to the model transport.
     #[tokio::test]
-    async fn delegate_aborts_stalled_specialist_without_progress() {
+    async fn delegate_gives_a_slow_model_call_its_own_timeout() {
         use crate::config::{ModelCatalog, ModelDef};
         use crate::role::RoleTemplate;
         use wiremock::matchers::{method, path};
@@ -16187,8 +16114,10 @@ pub(crate) mod tests {
                     .and(path("/chat/completions"))
                     .respond_with(
                         ResponseTemplate::new(200)
-                            .set_delay(std::time::Duration::from_secs(60))
-                            .set_body_string("{}"),
+                            .set_delay(std::time::Duration::from_millis(1600))
+                            .set_body_json(serde_json::json!({
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Completed review with evidence"}, "finish_reason": "stop"}],
+                            })),
                     ),
             )
             .await;
@@ -16275,30 +16204,18 @@ pub(crate) mod tests {
         .await
         .expect("register delegate");
 
-        // 墙钟兜底放宽到 60s（本用例不该走到它），停滞阈值 1s。
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
+        // The read outlasts the stall threshold and remains within its own deadline.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
             TEST_STALL_TIMEOUT.scope(
                 1,
                 TEST_SPECIALIST_TIMEOUT.scope(
-                    60,
-                    tm.execute(
-                        "delegate",
-                        serde_json::json!({ "role": "programmer", "task": "挂住不动" }),
-                        None,
-                    ),
+                    4,
+                    tm.execute("delegate", serde_json::json!({"role": "programmer", "task": "review"}), None),
                 ),
             ),
-        )
-        .await
-        .expect("停滞必须在墙钟兜底之前判出来")
-        .expect_err("停滞应返回 tool error");
-        let msg = err.to_string();
-        assert!(msg.contains("停滞"), "错误应说明是停滞而非超时: {msg}");
-        assert!(
-            msg.contains("没有任何事件"),
-            "错误应带上心跳报告（多久没动）: {msg}"
-        );
+        ).await.expect("delegate must finish").expect("model read is not a stall");
+        assert!(result.to_string().contains("Completed review"));
 
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -16310,8 +16227,8 @@ pub(crate) mod tests {
             }
         })
         .await
-        .expect("DelegateFinished stalled 事件");
-        assert_eq!(status, "stalled", "UI 据此收尾气泡");
+        .expect("DelegateFinished event");
+        assert_eq!(status, "ok");
     }
 
     #[test]

@@ -84,11 +84,15 @@ impl AskWaitScope {
         self.0.waiting.lock().unwrap().count != 0
     }
 
+    pub fn is_suspended(&self) -> bool {
+        self.is_waiting() || self.0.pause_gate.as_ref().is_some_and(|gate| gate.is_paused())
+    }
+
     pub fn active_elapsed(&self) -> Duration {
         self.active_total().saturating_sub(self.1)
     }
 
-    pub(crate) fn since_now(&self) -> Self {
+    pub fn since_now(&self) -> Self {
         Self(self.0.clone(), self.active_total())
     }
 
@@ -102,11 +106,23 @@ impl AskWaitScope {
         }
     }
 
-    async fn wait_for_budget(&self, budget: Duration) {
+    pub(crate) async fn wait_until_active(&self) {
         loop {
             self.wait_until_answered().await;
+            if let Some(gate) = &self.0.pause_gate {
+                gate.wait_until_resumed(None).await;
+            }
+            if !self.is_suspended() {
+                return;
+            }
+        }
+    }
+
+    pub async fn wait_for_budget(&self, budget: Duration) {
+        loop {
+            self.wait_until_active().await;
             let remaining = budget.saturating_sub(self.active_elapsed());
-            if remaining.is_zero() {
+            if remaining.is_zero() && !self.is_suspended() {
                 return;
             }
             tokio::time::sleep(

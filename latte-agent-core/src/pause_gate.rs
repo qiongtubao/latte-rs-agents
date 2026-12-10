@@ -238,32 +238,19 @@ impl AgentPauseGate {
     /// 回 `Cancelled`），但门**保持** engaged。Abort 一个 run 不要求
     /// 取消整个 session。
     pub async fn wait_until_resumed(&self, cancel: Option<CancellationToken>) -> WaitResult {
-        if !self.is_paused() {
-            return WaitResult::Ok;
-        }
-        // 监听 cancel + notify 两者；任一触发就重新检查状态。
         loop {
+            let notified = self.notify.notified();
+            if !self.is_paused() {
+                return WaitResult::Ok;
+            }
             if let Some(ct) = cancel.as_ref() {
                 tokio::select! {
                     biased;
-                    _ = ct.cancelled() => {
-                        // 即使 abort 也不影响 gate；下一次其他 waiter
-                        // 还会 await。让调用方决定后续行为。
-                        return WaitResult::Cancelled;
-                    }
-                    _ = self.notify.notified() => {
-                        if !self.is_paused() {
-                            return WaitResult::Ok;
-                        }
-                        // notify 触发但 gate 仍 engaged（race：
-                        // 我们唤醒的时刻 gate 又被 pause）→ 继续等。
-                    }
+                    _ = ct.cancelled() => return WaitResult::Cancelled,
+                    _ = notified => {},
                 }
             } else {
-                self.notify.notified().await;
-                if !self.is_paused() {
-                    return WaitResult::Ok;
-                }
+                notified.await;
             }
         }
     }
