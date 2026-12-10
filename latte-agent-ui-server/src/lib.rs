@@ -1265,7 +1265,7 @@ mod tests {
     ///      当普通消息重发；
     ///   3. 答案进了 checkpoint 后同一题不再补发（不让人重答）。
     #[tokio::test]
-    async fn restart_orphan_ask_answer_lands_in_checkpoint_and_drives_resume() {
+    async fn restart_orphan_ask_answer_recovers_when_resume_can_start() {
         use latte_agent_core::config::{AgentConfig, ModelCatalog, ModelDef};
         use latte_agent_core::role::RoleTemplate;
 
@@ -1348,9 +1348,14 @@ mod tests {
         std::fs::create_dir_all(&runs).unwrap();
         let meta = serde_json::json!({
             "type": "meta", "wf_id": wf_id,
-            "workflow_name": "design_and_plan", "topic": "主题", "started_at": 1,
+            "workflow_name": "orphan_choice_fixture", "topic": "主题", "started_at": 1,
         });
-        std::fs::write(runs.join(format!("{wf_id}.jsonl")), format!("{meta}\n")).unwrap();
+        let completed = serde_json::json!({
+            "type": "step", "wf_id": wf_id, "workflow_name": "orphan_choice_fixture",
+            "topic": "主题", "step_id": "probe", "output_key": "probe", "output": "saved",
+            "finished_at": 1,
+        });
+        std::fs::write(runs.join(format!("{wf_id}.jsonl")), format!("{meta}\n{completed}\n")).unwrap();
         // 2) 一条挂起的阻塞 ask 记录（进程被 kill 时留在盘上的那份）。
         let choice_id = "choice-tutor-0";
         let question = "先重构还是先加功能？";
@@ -1383,8 +1388,7 @@ mod tests {
         );
 
         // ② 回答：等待方早已不存在（choice::resolve 必失败）。
-        // workflow 定义 design_and_plan 在这个空 ws 里找不到 → 续跑起不来，
-        // 但答案必须已经落进 checkpoint，且**不能**回 NotFound。
+        // The workflow definition is not available during the first attempt.
         let outcome =
             crate::api::deliver_choice_answer(&backend, choice_id, "先重构".to_string()).await;
         assert!(
@@ -1395,11 +1399,8 @@ mod tests {
             ),
             "孤儿 ask 的回答不能被当成 NotFound（那会让前端把它当普通消息重发）"
         );
-        let state = latte_agent_core::workflow::load_checkpoint(&ws, wf_id).expect("checkpoint");
-        assert!(
-            state.has_answer(question),
-            "答案必须先落进 checkpoint 再尝试续跑，否则续跑失败就等于白答"
-        );
+        let saved = latte_agent_core::pending_ask::load(&ws, choice_id).expect("saved answer");
+        assert_eq!(saved.answer.as_deref(), Some("先重构"));
 
         // ③ 已答过的题不再补发（不让用户重答）。
         let pending2 = crate::api::pending_dialog_events_json(&backend, &sid)
@@ -1409,8 +1410,39 @@ mod tests {
             !pending2.iter().any(|v| v["choice_id"] == choice_id),
             "答案已在 checkpoint 里，这道题不该再弹: {pending2:?}"
         );
-        // 落盘记录也应销账。
-        assert!(latte_agent_core::pending_ask::load(&ws, choice_id).is_none());
+        // A failed startup must leave the resume intent available on reconnect.
+        let outstanding = latte_agent_core::pending_ask::answered_for_session(&ws, &sid);
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].wf_id, wf_id);
+
+        let workflows = ws.join(".latte/workflows.d");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("orphan_choice_fixture.toml"),
+            r#"name = "orphan_choice_fixture"
+max_rounds = 1
+[[steps]]
+id = "probe"
+role = "manager"
+task = "already completed"
+output_key = "probe"
+"#,
+        ).unwrap();
+        // Simulate reconnect after the answer was saved but startup failed.
+        crate::api::pending_dialog_events_json(&backend, &sid).await.unwrap();
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let record = latte_agent_core::pending_ask::load(&ws, choice_id).unwrap();
+                if record.recovery_done {
+                    break record;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.expect("reconnect should resume the saved choice");
+        assert_ne!(recovered.wf_id, wf_id);
+        let state = latte_agent_core::workflow::load_checkpoint(&ws, &recovered.wf_id).unwrap();
+        assert!(state.has_answer(question));
+        assert!(latte_agent_core::pending_ask::answered_for_session(&ws, &sid).is_empty());
 
         let _ = std::fs::remove_dir_all(&ws);
     }

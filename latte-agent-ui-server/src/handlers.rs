@@ -178,6 +178,7 @@ pub(crate) async fn chat_send(
 pub(crate) struct ChoiceAnswerRequest {
     choice_id: String,
     answer: String,
+    session_id: Option<String>,
     /// 多题弹框：这个答案属于哪一道题（`ChoiceQuestion.id`，如 `q2`）。
     /// 缺省 = 单题形态，行为与改造前逐字一致。
     #[serde(default)]
@@ -189,8 +190,9 @@ pub(crate) async fn chat_choice_answer(
     Json(req): Json<ChoiceAnswerRequest>,
 ) -> StatusCode {
     use api::ChoiceAnswerOutcome as O;
-    match api::deliver_choice_answer_for(
+    match api::deliver_session_choice_answer(
         &state.backend,
+        req.session_id.as_deref(),
         &req.choice_id,
         req.question_id.as_deref(),
         req.answer,
@@ -209,7 +211,7 @@ pub(crate) async fn chat_choice_answer(
         // 404；回 500 让 UI 显示失败原因。
         O::ResumeFailed(e) => {
             eprintln!(
-                "[ui-choice] {} 的答案已落 checkpoint，但续跑失败: {}",
+                "[ui-choice] {} 的答案未能保存或续跑: {}",
                 req.choice_id, e.message
             );
             StatusCode::INTERNAL_SERVER_ERROR

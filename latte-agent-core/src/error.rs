@@ -157,6 +157,16 @@ pub enum AgentError {
         skips: usize,
         partial: String,
     },
+    #[error("{phase}: 分派剩余时间不足（已用 {elapsed_ms}ms，上限 {limit_ms}ms，所需退避 {delay_ms}ms，已派发 {requests} 次模型请求）{}", if cause.is_empty() { String::new() } else { format!("，最近的失败：{cause}") })]
+    DispatchTimeBudget {
+        phase: &'static str,
+        elapsed_ms: u128,
+        limit_ms: u128,
+        delay_ms: u128,
+        requests: usize,
+        cause: String,
+    },
+
     /// Wall-clock deadline exceeded before completion.
     #[error("deadline exceeded after {elapsed_secs}s ({tool_rounds} tool rounds){}", last_tool.as_ref().map(|t| format!(", last tool: {t}")).unwrap_or_default())]
     DeadlineExceeded {

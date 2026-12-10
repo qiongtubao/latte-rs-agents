@@ -59,7 +59,7 @@ fn to_chat_event(ev: &JobEvent, sub_id: Option<String>) -> ChatEvent {
 
 fn install_hook() {
     HOOK.call_once(|| {
-        jobs::set_job_event_hook(|ev: &JobEvent| {
+        jobs::set_job_event_hook(Box::new(|ev: &JobEvent| {
             let Some(owner) = ev.owner.as_deref() else {
                 return;
             };
@@ -67,7 +67,7 @@ fn install_hook() {
             if let Some(route) = routes.get(owner) {
                 let _ = route.event_tx.send(to_chat_event(ev, route.sub_id.clone()));
             }
-        });
+        }));
     });
 }
 

@@ -690,6 +690,22 @@ pub async fn pending_dialog_events_json(
     b: &UiBackend,
     id: &str,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
+    let session = resolve_session(b, Some(id))?;
+    let cwd = session.agent_cwd();
+    if !session.try_controller().is_some_and(|controller| controller.has_active_workflow()) {
+        if let Some(record) = latte_agent_core::pending_ask::answered_for_session(&cwd, id).first() {
+            if let Err(error) = spawn_workflow_resume_for_choice(
+                b, id, Some(record.wf_id.clone()), None, Some(&record.choice_id),
+            ).await {
+                if error.status != 409 {
+                    eprintln!(
+                        "[ui-choice] recovery for {} in {id} remains pending: {}",
+                        record.wf_id, error.message
+                    );
+                }
+            }
+        }
+    }
     let live = pending_choice_events(b, id).await.unwrap_or_default();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<serde_json::Value> = Vec::new();
@@ -713,8 +729,10 @@ pub async fn pending_dialog_events_json(
             }
         }
     }
-    for rec in latte_agent_core::pending_ask::load_for_session(&b.cwd, id) {
-        if seen.contains(&rec.choice_id) {
+    for rec in latte_agent_core::pending_ask::load_for_session(&cwd, id)
+        .into_iter().chain(latte_agent_core::pending_ask::load_for_session(&b.cwd, id))
+    {
+        if !seen.insert(rec.choice_id.clone()) {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&rec.event_json) {
@@ -770,6 +788,16 @@ pub async fn deliver_choice_answer_for(
     question_id: Option<&str>,
     answer: String,
 ) -> ChoiceAnswerOutcome {
+    deliver_session_choice_answer(b, None, choice_id, question_id, answer).await
+}
+
+pub async fn deliver_session_choice_answer(
+    b: &UiBackend,
+    session_id: Option<&str>,
+    choice_id: &str,
+    question_id: Option<&str>,
+    answer: String,
+) -> ChoiceAnswerOutcome {
     // 无论走哪条路，非阻塞补发表里的同 id 快照都该销账（内存 + 落盘
     // 两处：重启后补发的那份只在盘上）。注意这在 `pending_ask::load`
     // **之前** —— 非阻塞快照与阻塞 ask 记录用的是不同的 wf_id 约定
@@ -779,6 +807,51 @@ pub async fn deliver_choice_answer_for(
     // 页面就再也拿不到这个弹框，剩下的题永远答不了、等待方无限挂起。
     if question_id.is_none() {
         latte_agent_core::choice::dismiss_prompt(choice_id);
+    }
+    let session_cwd = match session_id {
+        Some(id) => match resolve_session(b, Some(id)) {
+            Ok(session) => session.agent_cwd(),
+            Err(error) => return ChoiceAnswerOutcome::ResumeFailed(error),
+        },
+        None => b.cwd.clone(),
+    };
+    let persisted = [&session_cwd, &b.cwd].into_iter().find_map(|cwd| {
+        latte_agent_core::pending_ask::load(cwd, choice_id)
+            .filter(|record| !record.wf_id.is_empty() && session_id.is_none_or(|id| id == record.session_id))
+            .map(|record| (cwd, record))
+    });
+    if let Some((cwd, record)) = persisted {
+        if record.recovery_done {
+            return ChoiceAnswerOutcome::DeliveredLive;
+        }
+        match load_checkpoint(cwd, &record.wf_id) {
+            Ok(state) if record.answer.is_none() && state.has_answer(&record.question) => {
+                return ChoiceAnswerOutcome::DeliveredLive;
+            }
+            Ok(_) => {}
+            Err(error) => return ChoiceAnswerOutcome::ResumeFailed(ApiError::not_found(error)),
+        }
+        let record = match latte_agent_core::pending_ask::accept_answer(cwd, choice_id, question_id, &answer) {
+            Ok(Some(record)) => record,
+            Ok(None) => return ChoiceAnswerOutcome::NotFound,
+            Err(error) => return ChoiceAnswerOutcome::ResumeFailed(ApiError::internal(error.to_string())),
+        };
+        if record.recovery_done {
+            return ChoiceAnswerOutcome::DeliveredLive;
+        }
+        let Some(answer) = record.answer else {
+            return ChoiceAnswerOutcome::PartiallyCollected;
+        };
+        if latte_agent_core::choice::resolve(choice_id, answer) {
+            return ChoiceAnswerOutcome::DeliveredLive;
+        }
+        return match spawn_workflow_resume_for_choice(
+            b, &record.session_id, Some(record.wf_id), None, Some(choice_id),
+        ).await {
+            Ok(_) => ChoiceAnswerOutcome::DeliveredViaResume,
+            Err(error) if error.status == 409 => ChoiceAnswerOutcome::DeliveredViaResume,
+            Err(error) => ChoiceAnswerOutcome::ResumeFailed(error),
+        };
     }
     if let Some(qid) = question_id {
         match latte_agent_core::choice::resolve_one(choice_id, qid, answer.clone()) {
@@ -793,48 +866,7 @@ pub async fn deliver_choice_answer_for(
     } else if latte_agent_core::choice::resolve(choice_id, answer.clone()) {
         return ChoiceAnswerOutcome::DeliveredLive;
     }
-    let Some(rec) = latte_agent_core::pending_ask::load(&b.cwd, choice_id) else {
-        return ChoiceAnswerOutcome::NotFound;
-    };
-    match latte_agent_core::workflow::load_checkpoint(&b.cwd, &rec.wf_id) {
-        // 落盘记录还在但问题已经有答案 = 重复提交（多 tab / 重复点击）。
-        // 当成已送达，不触发第二次续跑。
-        Ok(state) if state.has_answer(&rec.question) => {
-            latte_agent_core::pending_ask::remove(&b.cwd, choice_id);
-            return ChoiceAnswerOutcome::DeliveredLive;
-        }
-        Ok(_) => {}
-        // checkpoint 没了，续跑无从下手。
-        Err(_) => {
-            latte_agent_core::pending_ask::remove(&b.cwd, choice_id);
-            return ChoiceAnswerOutcome::NotFound;
-        }
-    }
-    // 先写答案再删记录：反过来的话，两步之间崩溃会让答案和凭据一起没。
-    latte_agent_core::workflow::record_answer_for_run(
-        &b.cwd,
-        &rec.wf_id,
-        &rec.role_id,
-        &rec.question,
-        &answer,
-    );
-    latte_agent_core::pending_ask::remove(&b.cwd, choice_id);
-    // 让用户看到"答案收到了、正在续跑"，而不是点完一片安静。
-    if let Ok(tx) = session_event_sender(b, &rec.session_id).await {
-        let _ = tx.send(ChatEvent::Status {
-            message: format!(
-                "↩ 收到你对「{}」的回答：{answer} —— 原提问方已随服务重启消失，正从断点续跑该 workflow",
-                rec.question.chars().take(40).collect::<String>()
-            ),
-        });
-    }
-    match spawn_workflow_resume(b, &rec.session_id, Some(rec.wf_id.clone()), None).await {
-        Ok(_) => ChoiceAnswerOutcome::DeliveredViaResume,
-        // 409 = 这个 session 已经有 workflow 在跑。答案已经落进
-        // checkpoint，那个 run（或它的下一次 resume）会读到，算送达。
-        Err(e) if e.status == 409 => ChoiceAnswerOutcome::DeliveredViaResume,
-        Err(e) => ChoiceAnswerOutcome::ResumeFailed(e),
-    }
+    ChoiceAnswerOutcome::NotFound
 }
 
 /// 用户已处理某个非阻塞弹框（提交选择 / 跳过 / 关掉不再需要）→ 从
@@ -2404,6 +2436,16 @@ async fn spawn_workflow_resume(
     wf_id: Option<String>,
     topic: Option<String>,
 ) -> Result<serde_json::Value, ApiError> {
+    spawn_workflow_resume_for_choice(b, session_id, wf_id, topic, None).await
+}
+
+async fn spawn_workflow_resume_for_choice(
+    b: &UiBackend,
+    session_id: &str,
+    wf_id: Option<String>,
+    topic: Option<String>,
+    choice_id: Option<&str>,
+) -> Result<serde_json::Value, ApiError> {
     let h = resolve_session(b, Some(session_id))?;
     let controller = h
         .controller_or_spawn()
@@ -2452,15 +2494,24 @@ async fn spawn_workflow_resume(
     // 启动前校验：checkpoint 存在（load_checkpoint 内含 wf_id 安全
     // 检查：拒绝空 / 含路径分隔符 / `..`），workflow 定义可加载。
     // 校验失败要释放刚注册的 guard，否则会永久堵住这个 session。
-    let validated = (|| -> Result<_, ApiError> {
-        let ckpt = load_checkpoint(&b.cwd, &wf_id).map_err(ApiError::not_found)?;
-        let wf = load_workflow(&ckpt.workflow_name, &b.cwd).map_err(ApiError::not_found)?;
-        Ok(wf)
-    })();
-    let wf = match validated {
-        Ok(wf) => wf,
-        Err(e) => return Err(e),
-    };
+    let cwd = h.agent_cwd();
+    if let Some(choice_id) = choice_id {
+        let current = latte_agent_core::pending_ask::load(&cwd, choice_id);
+        if !current.is_some_and(|record| record.wf_id == wf_id && record.answer.is_some() && !record.recovery_done)
+            || controller.has_active_workflow()
+        {
+            return Err(ApiError { status: 409, message: "choice recovery is no longer available for this run".into() });
+        }
+    }
+    if latte_agent_core::pending_ask::load_for_session(&cwd, session_id)
+        .iter().any(|record| record.wf_id == wf_id)
+    {
+        return Err(ApiError { status: 409, message: "workflow is waiting for a user answer".into() });
+    }
+    let ckpt = load_checkpoint(&cwd, &wf_id).map_err(ApiError::not_found)?;
+    let wf = load_workflow(&ckpt.workflow_name, &cwd)
+        .or_else(|_| load_workflow(&ckpt.workflow_name, &b.cwd))
+        .map_err(ApiError::not_found)?;
 
     // 配置与 advisor 闸门在**同一次读锁**里取齐（见 workflow_cfg_snapshot）。
     let (merged_cfg, advisor_gate) = b.workflow_cfg_snapshot();
@@ -2469,8 +2520,8 @@ async fn spawn_workflow_resume(
         resolver: b.resolver.clone(),
         default_params: GenerateParams::default(),
         // 续跑必须落在这个 session 自己的工作空间（git worktree），
-        // 不能退回项目根。`.latte` 是指回主仓的软链，断点文件两边都能读到。
-        cwd: h.agent_cwd(),
+        // 不能退回项目根。有已跟踪的 .latte 文件时，工作树可能有自己的状态目录。
+        cwd,
         artifact_paths: None,
         event_tx: controller.event_sender(),
         cancel_flag: cancel,
@@ -5292,10 +5343,8 @@ mod workflow_resume_tests {
         let project = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let b = make_backend(project.path());
-        write_checkpoint(project.path(), "wf-a", "learn");
         write_workflow(project.path(), "learn");
-        // 工作空间没有软链时，续跑读的是自己的 `.latte`。把同一份断点放进去，
-        // 才能区分「写进工作空间」和「写回项目根」。
+        // 工作空间没有软链，断点只存在于会话自己的 .latte 目录。
         write_checkpoint(workspace.path(), "wf-a", "learn");
         let h = crate::sessions::create_session_handle(
             "ui-ws".into(),

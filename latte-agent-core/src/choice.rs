@@ -38,13 +38,14 @@ use crate::pause_gate::AgentPauseGate;
 
 /// One dispatch owns one scope, including steps with no persisted subsession.
 #[derive(Clone)]
-pub struct AskWaitScope(Arc<AskWaitClock>);
+pub struct AskWaitScope(Arc<AskWaitClock>, Duration);
 
 struct AskWaitClock {
     started: Instant,
     pause_gate: Option<Arc<AgentPauseGate>>,
     paused_baseline: Duration,
     waiting: Mutex<AskWaitTimeline>,
+    answered: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -67,12 +68,16 @@ impl AskWaitScope {
             .as_ref()
             .map(|gate| gate.total_paused())
             .unwrap_or_default();
-        Self(Arc::new(AskWaitClock {
-            started: Instant::now(),
-            pause_gate,
-            paused_baseline,
-            waiting: Mutex::new(AskWaitTimeline::default()),
-        }))
+        Self(
+            Arc::new(AskWaitClock {
+                started: Instant::now(),
+                pause_gate,
+                paused_baseline,
+                waiting: Mutex::new(AskWaitTimeline::default()),
+                answered: tokio::sync::Notify::new(),
+            }),
+            Duration::ZERO,
+        )
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -80,6 +85,45 @@ impl AskWaitScope {
     }
 
     pub fn active_elapsed(&self) -> Duration {
+        self.active_total().saturating_sub(self.1)
+    }
+
+    pub(crate) fn since_now(&self) -> Self {
+        Self(self.0.clone(), self.active_total())
+    }
+
+    pub(crate) async fn wait_until_answered(&self) {
+        loop {
+            let answered = self.0.answered.notified();
+            if !self.is_waiting() {
+                return;
+            }
+            answered.await;
+        }
+    }
+
+    async fn wait_for_budget(&self, budget: Duration) {
+        loop {
+            self.wait_until_answered().await;
+            let remaining = budget.saturating_sub(self.active_elapsed());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::time::sleep(
+                remaining.clamp(Duration::from_millis(10), Duration::from_millis(500)),
+            )
+            .await;
+        }
+    }
+
+    pub(crate) async fn wait_for_active_budget(&self, budget: Option<Duration>) {
+        match budget {
+            Some(budget) => self.wait_for_budget(budget).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn active_total(&self) -> Duration {
         let waiting = self.0.waiting.lock().unwrap();
         let now = self.elapsed_without_pause();
         let ongoing = if waiting.count == 0 {
@@ -127,6 +171,7 @@ impl Drop for AskWaitGuard<'_> {
                 .elapsed_without_pause()
                 .saturating_sub(waiting.since);
             waiting.elapsed += elapsed;
+            self.scope.0.answered.notify_waiters();
         }
     }
 }
@@ -494,6 +539,33 @@ mod tests {
         let before = waiting.active_elapsed();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(waiting.active_elapsed().saturating_sub(before) >= Duration::from_millis(20));
+    }
+
+    #[tokio::test]
+    async fn root_question_parks_sibling_and_freezes_its_hard_budget() {
+        let root = AskWaitScope::default();
+        let question = root.enter();
+        let sibling = root.since_now();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), sibling.wait_until_answered())
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(
+            Duration::from_millis(40),
+            sibling.wait_for_active_budget(Some(Duration::from_millis(10))),
+        )
+        .await
+        .is_err());
+        assert_eq!(sibling.active_elapsed(), Duration::ZERO);
+        drop(question);
+        sibling.wait_until_answered().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            sibling.wait_for_active_budget(Some(Duration::from_millis(10))),
+        )
+        .await
+        .unwrap();
     }
 
     /// 测试用弹框快照 + 独立通道。

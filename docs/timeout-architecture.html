@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Latte Agent 超时与执行生命周期设计</title>
+  <style>
+    :root{--ink:#17243a;--muted:#46566c;--paper:#f5f7fb;--white:#fff;--line:#d8e0ec;--accent:#174f8b;--blue:#e9f2fe;--navy:#112949;--warn:#794616;--cream:#fff5e8}
+    *{box-sizing:border-box}
+    html{scroll-padding-top:1rem}
+    body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.76 "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+    a{color:var(--accent);text-underline-offset:.2em}
+    a:focus-visible,summary:focus-visible{outline:2px solid #236fbd;outline-offset:3px}
+    .hero{background:var(--navy);color:var(--white);padding:3.5rem max(1.25rem,calc((100vw - 1200px)/2)) 3rem;border-bottom:5px solid #63a6ec}
+    .hero p{max-width:70ch;margin:1rem 0 0;color:#e3edfa}
+    .hero .meta{margin:0;color:#b5d4fb;font-size:.9rem}
+    h1{font-size:clamp(2rem,4vw,3.2rem);line-height:1.18;margin:.6rem 0}
+    h2{line-height:1.3;font-size:1.65rem;margin:0 0 1rem}
+    h3{line-height:1.4;margin:1.6rem 0 .45rem;font-size:1.15rem}
+    h4{margin:0 0 .35rem;font-size:1rem}
+    p{margin:.65rem 0}
+    ul,ol{padding-left:1.45rem}
+    li+li{margin-top:.45rem}
+    .layout{display:grid;grid-template-columns:205px minmax(0,1fr);gap:1.75rem;max-width:1240px;padding:1.8rem 1.25rem 3rem;margin:auto}
+    nav{align-self:start;position:sticky;top:1.5rem;padding:1rem;border:1px solid var(--line);border-radius:12px;background:var(--white)}
+    nav strong{display:block;margin-bottom:.35rem}
+    nav a{display:block;padding:.17rem 0;text-decoration:none}
+    nav a:hover{text-decoration:underline}
+    main{min-width:0}
+    section{margin-bottom:1.05rem;padding:1.5rem clamp(1rem,3vw,2rem);border:1px solid var(--line);border-radius:14px;background:var(--white)}
+    .table{overflow-x:auto;margin:1rem 0;border:1px solid var(--line);border-radius:9px}
+    table{width:100%;border-collapse:collapse;line-height:1.62;font-size:.94rem}
+    th,td{padding:.68rem .8rem;text-align:left;vertical-align:top}
+    thead th{background:var(--blue)}
+    tbody th{min-width:7rem}
+    tbody tr+tr{border-top:1px solid var(--line)}
+    .sources,.small,figcaption{color:var(--muted);font-size:.875rem}
+    .note{padding:.7rem 1rem;background:var(--blue);border-left:4px solid #397abd;border-radius:4px;margin:1rem 0}
+    .risk{background:var(--cream);border-left-color:#cd853b;color:var(--warn)}
+    .flow{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin:.9rem 0}
+    .node{padding:.48rem .7rem;border:1px solid #aac5e5;background:var(--blue);border-radius:8px;font-weight:650}
+    .arrow{color:var(--muted);font-weight:bold}
+    figure{margin:1rem 0}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:.75rem;margin:.9rem 0}
+    .card{padding:.9rem;border:1px solid var(--line);border-radius:9px;background:#f8faff}
+    .card p{margin:.2rem 0 0}
+    code,pre{font-family:"DejaVu Sans Mono",Consolas,monospace;font-size:.875em}
+    code{background:#eaf0f8;border-radius:4px;padding:.1em .3em;overflow-wrap:anywhere}
+    pre{background:#142943;color:#eef6ff;padding:.9rem 1rem;border-radius:9px;overflow:auto;line-height:1.6}
+    pre code{background:transparent;padding:0;overflow-wrap:normal}
+    details{padding:.55rem .85rem;border:1px solid var(--line);border-radius:8px;margin:.55rem 0;background:#f9fbfe}
+    summary{cursor:pointer;font-weight:650;color:var(--accent)}
+    .skip{position:absolute;left:-100vw}
+    .skip:focus{left:1rem;top:1rem;padding:.3rem .6rem;background:white;z-index:5}
+    @media(max-width:780px){.layout{grid-template-columns:1fr;gap:1rem;padding-top:1rem} nav{position:static} nav a{display:inline-block;margin-right:.85rem}.hero{padding-top:2rem;padding-bottom:2rem}th,td{padding:.55rem;min-width:7rem}}
+    @media print{body{background:white}.hero{background:white;color:var(--ink);padding:0 0 1rem}.hero p,.hero .meta{color:var(--ink)}.layout{display:block;padding:0}nav,.skip{display:none}section{padding:1rem 0;border:0;border-bottom:1px solid var(--line)}h2,h3{break-after:avoid}tr,.card{break-inside:avoid}pre{white-space:pre-wrap}}
+  </style>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+<header class="hero">
+  <p class="meta">架构设计提案 · 2026-12-09</p>
+  <h1>Latte Agent 超时与执行生命周期设计</h1>
+  <p>由统一的执行上下文管理所有权、预算与取消。模型和工具负责结束到期的调用。交互任务达到超时决策点后保留进度，由用户决定继续还是中止。弹窗提供「让 Advisor 分析」按钮，帮助定位具体原因。</p>
+</header>
+<div class="layout">
+  <nav aria-label="文档目录">
+    <strong>目录</strong>
+    <a href="#assessment">现状与故障路径</a>
+    <a href="#ownership">所有权与计时</a>
+    <a href="#policy">预算、配置与继承</a>
+    <a href="#attempts">最小尝试与重试冲突</a>
+    <a href="#outcomes">取消、重试与恢复</a>
+    <a href="#pause-continue">暂停与继续</a>
+    <a href="#human-decision">超时弹窗与 Advisor</a>
+    <a href="#observability">事件与诊断</a>
+    <a href="#guarantees">整治范围与保证</a>
+    <a href="#open-cases">尚未闭合的场景</a>
+    <a href="#improvements">六类场景的改进</a>
+    <a href="#migration">迁移与验收</a>
+    <a href="#references">参考实现</a>
+    <a href="#choice-examples">提问恢复改造示例</a>
+  </nav>
+
+  <main id="main">
+    <section id="assessment">
+      <h2>现状与故障路径</h2>
+      <p>Latte 已有模型流空闲检测、工具时限、分派停滞检测、暂停门、分派与 token 预算、检查点和后台任务清理。主要缺口在于<strong>同一份工作的截止、取消、重试与终态分别由多处判断</strong>。改变一处秒数会改变哪一层先返回，却可能把另一个入口的行为留在原地。</p>
+      <div class="table" tabindex="0" role="region" aria-label="现有超时和取消职责">
+        <table>
+          <thead><tr><th scope="col">范围</th><th scope="col">当前控制点</th><th scope="col">结构性问题</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">入口与执行登记</th><td>终端 Chat、Web Controller、看板派发及 Web 续跑均可启动流程。Web 会话和任务记录各自登记取消句柄。</td><td>例如 <code>chat_abort</code> 需要依次取消 Controller、会话工作流和看板任务。取消能否到达依赖入口之间的补充查找。</td></tr>
+            <tr><th scope="row">编排与分派</th><td>串行和 DAG 共用 <code>run_step_speaker</code>。嵌套流程已经共享 token 与分派预算。CLI delegate 的运行器和监控器已共用 <code>AskWaitScope</code>。</td><td>工作流步骤以同一有效工作时间预算控制派发和强制终止，等待用户期间暂停计费。Core delegate 仍有单独的计时逻辑。</td></tr>
+            <tr><th scope="row">模型请求</th><td><code>latte-ai</code> 在传输层同时为聚合和流式入口检查首事件和流空闲。默认分别为 100 秒和 120 秒，模型目录的 <code>timeout_secs</code> 同时覆盖两者。Agent 层负责模型回退与冷却。</td><td>上层硬预算可能先于模型读取期限结束分派。工作流已有请求准入与退避预算检查，普通 delegate 和工具适配器仍待接入。</td></tr>
+            <tr><th scope="row">工具与后台进程</th><td>工具管理器包裹单次 handler，shell 等工具还持有进程和后台任务。部分机械工作流步骤直接调用实现。编排类工具使用 24 小时工具层兜底。</td><td>外层返回超时、底层工作停止和资源释放是不同事件。执行路径需要共享取消与清理协议，否则机械步骤、子进程和嵌套流程容易被漏掉。</td></tr>
+            <tr><th scope="row">提示与恢复</th><td><code>TimeoutWarning</code>、<code>RoleFinished</code>、工作流失败摘要、步骤日志与看板状态来自不同层。「继续等待」只关闭 UI 提示。</td><td>用户很难分清是在等模型、等用户、退避、耗尽步骤预算，还是已发起取消但仍在清理。重试与检查点应由触发故障的层级决定。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="sources">代码依据 <a href="../latte-agent-ui-server/src/api.rs#L1751">Web 会话取消</a> · <a href="../latte-agent-cli/src/commands/chat.rs#L3185">CLI delegate</a> · <a href="../latte-agent-core/src/workflow.rs#L13413">步骤计时</a> · <a href="../latte-agent-core/src/controller.rs#L9578">编排工具与配置</a> · <a href="../../latte-rs-model-router/latte-ai/src/client.rs#L189">模型传输</a> · <a href="../../latte-rs-agent-tools/src/core/tool_manager.rs#L277">工具管理器</a> · <a href="../latte-agent-cli/ui/src/chat_impl.ts#L3054">Web 提醒</a></p>
+      <h3>已接入的执行边界</h3>
+      <ul>
+        <li>工作流模型分派使用同一份有效工作时间预算。请求派发、换模型、限流退避和分派监控共同遵守该预算。软提醒与预算分开。预算到期保留已完成的工具往返快照，截断正文不进入后续验收。</li>
+        <li>模型传输在发出请求时开始等待首事件，之后用正文、推理增量和工具参数更新流空闲计时。聚合与直接流式使用同一计时器，只有心跳或空事件的连接仍可超时。429 交给上层退避策略处理。</li>
+        <li>本地取消或超时会丢弃传输任务持有的 HTTP future。工具写入和远端生成的停止、提交状态仍需各自的回执。真正超时的持久化决策卡、按需 Advisor 和未知写入对账仍待接入。</li>
+      </ul>
+      <h3>71 秒体现了哪条路径</h3>
+      <figure>
+        <div class="flow" aria-label="审阅超时的实际时间线">
+          <span class="node">37 秒 · 提醒</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">70 秒 · 内部截止生效</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">71.169 秒 · 第三轮结束，退出</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">75 秒 · 外层硬上限未触发</span>
+        </div>
+        <figcaption>三次模型请求都返回了工具调用，共执行十三次 <code>read</code>。运行器在下一次请求前检查 <code>75 - 5</code> 秒的内部截止，退出时尚无审阅裁决。日志给出有效配置，无法据此定位旧配置文件。现有工作流已改用固定源码证据审阅，分派也已移除提前 5 秒停止派发的旧规则。</figcaption>
+      </figure>
+      <p class="sources"><a href="../.latte/ui-sessions/ui-1188553-1796793214474-0.jsonl">会话事件</a> · <a href="../.latte/ui-sessions/ui-1188553-1796793214474-0/reviewer-1796793407333869.jsonl">审阅子会话 trace</a> · <a href="../latte-agent-core/src/agent.rs#L5447">下一轮请求前的检查</a> · <a href="../config/workflows/book_outline.toml">现有书籍审阅流程</a></p>
+    </section>
+
+    <section id="ownership">
+      <h2>所有权与计时</h2>
+      <p>在 Core 提供共享的执行上下文和分派监控器。入口创建根执行，子工作沿所有权树登记。已有 <code>WorkflowRunContext</code> 带入根上下文，普通 delegate 使用同一个分派入口。模型路由和工具库接收取消信号、该调用的额度和结果分类接口，依赖方向保持向下。</p>
+      <figure>
+        <div class="flow" aria-label="执行所有权从会话到模型与工具">
+          <span class="node">CLI / Web / 看板</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">会话 → 根执行</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">嵌套流程 / 分派</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">模型尝试 / 工具调用 / 后台任务</span>
+        </div>
+        <figcaption>暂停、取消和可用预算沿树向下传播。阶段变化、结果及检查点沿树向上汇报。会话可拥有多个根执行，Web 现有单会话工作流准入继续由入口策略决定。</figcaption>
+      </figure>
+      <div class="grid">
+        <article class="card"><h4>工作时间</h4><p>单调时钟。分派开始执行才计时。暂停已生效、等待用户、尚未获调度时暂停计费。根执行有至少一个子项在工作时计时，并发的同一时间段只记一次。token、请求和分派次数另累计。</p></article>
+        <article class="card"><h4>调用时间</h4><p>模型连接、首个有效事件、事件间空闲，工具执行或子进程上限，由拥有 I/O 的适配器计时。在途资源保持自己的保护，直到正常返回或被取消。</p></article>
+        <article class="card"><h4>等待时间</h4><p>分别记录排队、用户答复、外部条件与退避。退避与等待外部条件占用已声明的端到端期限；从分派工作时钟排除。队列或远程租约的到期由宿主处理。</p></article>
+      </div>
+      <p><strong>暂停在安全边界生效。</strong> 请求暂停先阻止新工作，界面显示「正在暂停」。在途调用按原有调用期限收敛，或在适配器支持且能安全取消时提前停止。收到静止确认后停止该执行的工作计时。任何子分派发出的阻塞式 <code>ask</code> 暂停它所属的整个根执行，包括并行分支；其他独立运行继续。重叠暂停按时间区间并集扣除。</p>
+      <p><strong>订阅和执行各有生命周期。</strong> SSE 关闭、浏览器刷新和终端退出按各入口的执行归属处理。已登记为后台运行的工作继续由根执行管理，重连只回放状态；绑定前台的执行由入口通过同一个取消接口结束。所有权登记和准入必须先于任务启动，便于在入口异常退出时回收资源。</p>
+      <p><strong>监控独立于日志。</strong> 模型有效增量与工具活动用于识别调用仍在进行。业务进度另外看可核验的里程碑，例如通过校验的输出或已持久化的检查点。心跳、通用 trace、重试通知和供应商的空 keep-alive 可以证明连接活着，不能刷新业务进度。长时间静默但有明确期限的工具以该工具期限判断；实际等待状态须暴露给 UI。</p>
+      <p class="sources">可复用实现 <a href="../latte-agent-core/src/choice.rs#L41">AskWaitScope</a> · <a href="../latte-agent-core/src/pause_gate.rs#L65">暂停门</a> · <a href="../latte-agent-core/src/activity.rs#L108">活动探针</a> · <a href="../latte-agent-core/src/workflow.rs#L4971">WorkflowRunContext</a></p>
+    </section>
+
+    <section id="policy">
+      <h2>预算、配置与继承</h2>
+      <div class="table" tabindex="0" role="region" aria-label="各层时限归属">
+        <table>
+          <thead><tr><th scope="col">归属</th><th scope="col">限制</th><th scope="col">达到限制时</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">根执行</th><td>可选的有效工作上限、显式端到端期限、共享 token / 分派 / 请求额度。交互工作流保持现有入口语义，批任务可声明绝对期限。</td><td>预算到顶后停止派发，保存可恢复状态，终止在途子项。并发操作通过同一个额度账本扣减。</td></tr>
+            <tr><th scope="row">分派</th><td>提醒阈值、工作上限、停滞阈值、请求和工具调用次数。提醒随阶段和活动状态显示。</td><td>余量不足时停止开启新一轮。硬边界触发合作取消，再在有限清理窗口后强制终止。</td></tr>
+            <tr><th scope="row">模型尝试</th><td>连接、首有效事件、流空闲、请求尝试上限。模型可声明慢推理配置。</td><td>产生有类型的失败。由模型路由判断重连、退避或模型回退，并检查父预算余量。</td></tr>
+            <tr><th scope="row">工具调用</th><td>工具定义的上限、可取消性、是否可重放、后台进程和写入归属。</td><td>由工具适配器结束实际 I/O 或清理进程。副作用状态不明时，先核实或交给用户处理。</td></tr>
+            <tr><th scope="row">宿主</th><td>排队、租约、后台工作保留期、进程关闭期限。提示抑制单独配置。</td><td>释放调度资源或标记恢复所需的状态。按自身层级出事件。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ol>
+        <li><strong>配置在创建执行时解析一次。</strong> 基于仓库的配置覆盖规则解析默认、环境、项目及步骤值。解析结果记录值、来源、单位和用途。运行中只接受显式预算变更，事件带上额度差值。建议用明确的禁用值表示可关闭的限制；兼容期原样读取各旧字段的语义。</li>
+        <li><strong>子作用域有自己的限制，也继承祖先限制。</strong> 多个同类期限取最紧值。有效工作时钟和真实调用时钟保持独立，监控器分别判断。初始化模型尝试时先检查所有祖先的剩余预算。只有显式的端到端期限可直接折算成传输层的绝对截止。DAG 中兄弟不能各得到整棵树的独立重试额度。</li>
+        <li><strong>区分提醒、收尾和强制终止。</strong> 提醒不扣额，也不续期。收尾边界允许当前操作完成并保存已经通过校验的输出，同时禁止新模型轮次和新工具调用。硬边界取消在途操作。由策略计算是否为收尾预留时间，界面公开显示相应边界，避免将全部配置为隐藏的固定减五秒。</li>
+        <li><strong>辅助工作显式标注归属。</strong> Advisor 的观察性审查和阻断式审批应分别建模。后者需要独立的阶段与可见等待原因。代码图索引和看板后台工作保留各自的调度策略。其工具调用仍继承执行归属与取消。</li>
+      </ol>
+      <div class="note"><strong>旧配置迁移。</strong> 步骤 <code>hard_timeout_secs</code> 映射为分派上限，并可保留原墙钟行为直到项目选择切换。<code>LATTE_AGENT_DELEGATE_TIMEOUT_SECS</code> 作为旧分派默认项，<code>LATTE_AGENT_STEP_WARN_SECS</code> 只控制提醒。<code>LATTE_AGENT_STALL_TIMEOUT_SECS</code> 对应分派停滞。模型 <code>timeout_secs</code> 兼容映射首事件与流空闲，后续允许分别覆盖。24 小时编排工具兜底在所有子任务接管取消和清理后移除，由宿主关闭策略接管资源清理。</div>
+      <h3>共享边界示意</h3>
+      <pre><code>ExecutionContext  { execution_id, parent, cancellation, policy, budget, state }
+ExecutionPolicy   { active_limits, wall_deadline, stall, warning, cleanup }
+CallContext       { scope_id, cancellation, phase_limits, remaining_budget }
+ExecutionOutcome  { cause, scope_id, phase, retry_class, checkpoint, cleanup }</code></pre>
+      <p class="small">以上是职责与数据流示意。类型应放在现有依赖方向允许的位置，避免模型库和工具库引入 Core。入口只需注册、发命令和订阅，工作流步骤只声明所需策略。</p>
+    </section>
+
+    <section id="attempts">
+      <h2>最小尝试与重试冲突</h2>
+      <p>一个逻辑模型调用可以重连、换模型或变更传输方式。每次实际发出的 HTTP 请求都是一次独立尝试。一个逻辑工具调用也可能多次执行，每次真正进入 handler 或启动进程都占一次工具尝试。同一个工具的状态查询，可以是独立的只读调用，不能用重新执行原操作来代替。</p>
+      <div class="table" tabindex="0" role="region" aria-label="最小尝试中的现有冲突">
+        <table>
+          <thead><tr><th scope="col">路径</th><th scope="col">当前行为</th><th scope="col">实际后果</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">OpenAI 兼容 HTTP 返回 429</th><td>除了 401/403，流请求收到非成功状态后，适配器会立即尝试同一请求的非流式版本。这个分支也包含 429。</td><td>上层限流退避尚未收到错误，底层已发出第二个 POST。在同一次逻辑调用里，隐藏的第二次发送还可能与换模型、重连和外层重试叠加。</td></tr>
+            <tr><th scope="row">流式与聚合调用</th><td><code>latte-ai::chat()</code> 在读取 receiver 时检查首事件和空闲。<code>chat_stream()</code> 返回原始 receiver，<code>AgentRunner</code> 的逐增量路径直接等待 <code>recv()</code>。</td><td>两入口的首事件和流空闲保护不同。直接流路径可能要等上层停滞或步骤期限才返回，模型回退无法得到及时的调用级失败。</td></tr>
+            <tr><th scope="row">HTTP 超时后的取消</th><td>聚合调用超时会丢弃 receiver。流适配器把网络读取放在独立任务中，关键等待没有与 receiver 关闭同时竞争。</td><td>本地调用可能先返回失败，仍等响应或字节的请求可能继续。若立即重试，旧请求与新请求可能重叠。即便关闭本地连接，也不能据此推断服务端没有处理或计费。</td></tr>
+            <tr><th scope="row">模型恢复的多重计数</th><td>空响应重试、流错误回退、全链不可用后的退避都有各自计数。步骤的模型轮次预算设在这些内部循环之外。</td><td>一次模型轮次可能发送多次 HTTP 请求。限制逻辑轮次无法限制真实请求量，后续步骤重试也可能把内部重试重新用一遍。流错误回退已保护可见正文，但空响应重试分支没有复用该保护条件。</td></tr>
+            <tr><th scope="row">shell 与工具管理器</th><td>工具管理器按定义给 <code>bash</code> 设置 300 秒外层限制，前台 handler 也按输入 <code>timeout</code> 等待子进程。该分支只对 <code>wait_with_output</code> 加内层时限。</td><td>输入更大的时限无法越过工具层的 300 秒，写 stdin 等阶段也可能耗掉外层额度。超时丢弃等待，前台分支未显式终止并回收进程树，工具返回超时不能当作清理凭据。</td></tr>
+            <tr><th scope="row">工具错误回放</th><td>默认已禁止对明确的 <code>ToolTimeout</code> 自动重放。部分一般执行错误仍可原参数再执行一次，策略只接收错误分类，未核对工具的副作用和剩余时间。</td><td>未知提交状态或已经部分写入的操作，可能因错误分类过宽而被重放。模型收到工具错误后重发同一操作，也需要经过相同的写入归属和幂等检查。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="sources">代码依据 <a href="../../latte-rs-model-router/latte-ai/src/client.rs#L812">流请求失败后的第二次发送</a> · <a href="../../latte-rs-model-router/latte-ai/src/client.rs#L494">聚合读取期限</a> · <a href="../../latte-rs-model-router/latte-ai/src/client.rs#L784">独立 HTTP 读取任务</a> · <a href="../latte-agent-core/src/agent.rs#L5640">运行器流重试</a> · <a href="../../latte-rs-agent-tools/src/tools/shell.rs#L625">前台 shell 生命周期</a> · <a href="../latte-agent-core/src/agent.rs#L112">默认工具重试策略</a></p>
+      <p class="note"><strong>本地复现。</strong> 使用真实 Latte CLI 和本地模拟模型。第一个 <code>stream=true</code> POST 收到 <code>429</code> 与 <code>Retry-After: 60</code>，同一端点在约 7 毫秒后收到第二个 <code>stream=false</code> POST。时间是这一轮样本；这个实验确认了自动重发发生在退避之前。</p>
+      <h3>最小尝试的执行约定</h3>
+      <ol>
+        <li><strong>每类逻辑操作只有一处决定重试。</strong> 模型路由统一决定重连、换模型和显式传输回退。传输适配器报告单次尝试的阶段、错误及服务端 <code>Retry-After</code>，不隐式补发推理请求。工具调度层按能力与副作用决定是否重试，工具适配器负责执行一次、取消和报告清理；远程 SDK 的内建自动重试也要关闭或纳入同一账本。</li>
+        <li><strong>有余量才允许发送。</strong> 初次发送与每次重试都扣物理尝试额度，同时扣父级共享额度。确认还有尝试名额、上次尝试已停止或已安全隔离，并检查退避后有无足够的尝试时间。阶段时限最多使用该尝试剩余时间，阶段切换不额外发额度。例如只剩 8 秒、服务端要求再等 10 秒时，直接交回预算不足并保存原始 429。已经预约的退避必须支持取消。</li>
+        <li><strong>先识别结果是否已对外可见。</strong> 尚未发布的模型增量可以丢弃后重试，已显示的正文只能通过有明确标识的重开或独立续写恢复。工具参数片段须等完整响应并校验后才提交执行。网络已发送但回执未知的写操作进入待核实，同一逻辑操作用同一幂等键，尝试 ID 每次不同。</li>
+        <li><strong>文件锁和进程归属延续到清理。</strong> 达到期限先取消并关闭实际连接，或终止整组子进程并回收。只有确认停止、隔离或可靠核实提交状态后，才允许下一尝试更新同一目标。普通业务错误、校验错误和副作用未知都需要明确分类，重试决策不能只读错误文案。</li>
+      </ol>
+      <pre><code>admit(logical_call, attempt_id, root_budget)
+  → execute_once(cancellation, phase_deadlines)
+  → observe(result, visible_output, side_effect, cleanup)
+  → decide(retry_owner, remaining_budget, retry_after)</code></pre>
+      <p class="note"><strong>最先锁定的回归。</strong> 模拟 429 时在退避前只观察到一个 POST。流式和聚合模式的首事件超时分类一致。工具超时且写入状态未知时只执行一次，后续调用先核实。通过嵌套工作流重试时，实际 HTTP 请求总数仍受根额度控制。父取消和重试就绪同时发生时，以已接受的取消状态为准，禁止新发送。</p>
+    </section>
+
+    <section id="outcomes">
+      <h2>取消、重试与恢复</h2>
+      <p>下表描述技术处置与适用的恢复规则。交互任务发生实际执行超时后，默认由用户授权下一次尝试。无人值守任务使用启动前声明的有限重试或停止策略。</p>
+      <p>根执行和分派只有一处可以提交最终状态。取消一旦受理，拥有者向子项传播信号，禁止新工作并进入清理。拿到资源关闭或隔离确认后才释放写入许可。清理超时单独记录，隔离残留执行，核实之前拒绝在同一写入目标上重派。使用现有 <code>AbortOnDrop</code>、进程组和后台 Job guard 兜住异常退出；<code>abort</code> 本身不证明外部副作用已停止。</p>
+      <p>典型状态从「排队」进入「运行」，可因暂停、外部等待或退避离开运行，条件满足后回到运行。到收尾边界进入「正在收尾」，用户取消或触发硬边界则进入「正在取消」，清理后提交一次终态。成功回报与取消相撞时，由拥有者根据已登记的运行身份和已接受的状态变更顺序决定结果。取消已受理的尝试无权发布，成功已提交后到达的取消返回已结束。</p>
+      <div class="table" tabindex="0" role="region" aria-label="终止原因和重试归属">
+        <table>
+          <thead><tr><th scope="col">原因</th><th scope="col">接手方</th><th scope="col">恢复规则</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">连接、首事件、流空闲、临时 429/5xx</th><td>模型路由</td><td>按剩余预算有限重试或回退。遵守 <code>Retry-After</code>，退避可取消。部分流已对外发送时必须有明确续写或新尝试协议，避免重复拼接正文或重放工具。</td></tr>
+            <tr><th scope="row">工具超时</th><td>工具适配器</td><td>明确为只读、幂等或有幂等键，并确认先前调用已停止，才允许有限重放。写入回执未知时转为待核实。</td></tr>
+            <tr><th scope="row">停滞、分派超限、根预算耗尽</th><td>分派监控器 / 工作流</td><td>先落盘再收尾。若要重试步骤，计划必须允许且根执行有余量。显式续跑绑定旧检查点与新尝试身份，继承累计消耗；额外额度由用户或批任务政策显式给出。</td></tr>
+            <tr><th scope="row">用户取消、等待用户、鉴权与余额</th><td>执行所有者 / 会话</td><td>用户取消进入终态。等待类状态保留原因和恢复条件，修复后走有明确归属的 resume。分派不会因等待用户而消耗工作额度。</td></tr>
+            <tr><th scope="row">输出无效或审阅驳回</th><td>工作流</td><td>单独记返工轮次与反馈。超时截断内容只存为草稿。审阅和发布门必须收到完整、通过解析和校验的产出。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>沿用步骤日志、父子运行关联和看板运行身份检查。断点记录逻辑步骤、尝试 ID、输入摘要、已确认产物、工具往返和累计预算。持久化累计时长与剩余预算，重启后重新创建单调时钟。托管任务的端到端期限另存绝对时间。发布提交检查当前运行身份，并按确定性产物键写入，旧运行的迟到结果不能改写当前卡片。</p>
+      <p class="sources"><a href="../latte-agent-core/src/step_journal.rs">步骤日志与嵌套续跑</a> · <a href="../latte-agent-core/src/sub_cancel.rs#L157">AbortOnDrop</a> · <a href="../latte-agent-core/src/bg_jobs.rs#L78">后台任务归属</a> · <a href="../latte-agent-ui-server/src/tasks.rs#L4850">看板运行身份校验</a></p>
+    </section>
+
+    <section id="pause-continue">
+      <h2>暂停与继续</h2>
+      <p>现在有多个入口都显示「继续」，但动作不同。会话可释放暂停门；超时卡的「继续等待」只在本地隐藏提醒，当前尝试一直在跑；冷启动后的 <code>resume-session</code> 还可能选取最近可续跑的工作流，从检查点启动新尝试。模型暂不可用和 Advisor 干预另有等待机制。现有 Advisor 暂停门默认可在 600 秒后自动释放，也可由用户输入触发释放。这些语义需要在执行层和界面一起收口。</p>
+      <p class="sources">现有实现 <a href="../latte-agent-ui-server/src/api.rs#L1801">会话暂停与恢复</a> · <a href="../latte-agent-core/src/pause_gate.rs#L109">会话暂停门</a> · <a href="../latte-agent-cli/ui/src/chat_impl.ts#L3054">继续等待</a> · <a href="../latte-agent-core/src/agent.rs#L3933">模型不可用等待</a> · <a href="../latte-agent-core/src/advisor_monitor.rs#L193">Advisor 暂停门</a></p>
+      <div class="table" tabindex="0" role="region" aria-label="各暂停和继续动作的含义">
+        <table>
+          <thead><tr><th scope="col">界面状态</th><th scope="col">执行状态</th><th scope="col">动作及后果</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">正在运行 · 超时提醒</th><td>原尝试仍活动，工作时间继续计。达到的是提醒阈值。</td><td>「继续等待」收起本次提示，维持原尝试和预算。「暂停」另行阻止新工作。「延长期限」仅在策略允许时发后端变更。</td></tr>
+            <tr><th scope="row">正在暂停 / 已暂停</th><td>手动暂停撤销新工作准入。当前调用到安全边界后才进入已暂停，并停止有效工作计时。若回收了在途调用，保留其阶段及可恢复状态。</td><td>「继续运行」只解除手动暂停。仍可运行的尝试从保留状态醒来；需要重启的工作显示恢复点和可能重做的内容，按服务端给出的操作恢复。</td></tr>
+            <tr><th scope="row">等待用户答复</th><td>整个根执行在安全边界暂停，等待对应选择框。静止后停计工作时间，停用该根执行的停滞检测和超时提醒。</td><td>提交有效选择后继续同一个根执行。若重启，先恢复原选择框，收到答案后才从该根的检查点续跑。</td></tr>
+            <tr><th scope="row">等待外部条件</th><td>显示凭证、余额或外部可用性问题及受影响范围。</td><td>修复后解除对应原因。若此前已有实际超时，下一次尝试仍按独立的超时决策处理。</td></tr>
+            <tr><th scope="row">已超时 · 等待决定</th><td>该尝试已退出或仍在清理。已保存的产物和已通过的步骤可继续使用。</td><td>「从断点继续」在清理、额度和权限满足时，为明确的步骤创建新尝试。「中止」结束该提示标出的执行范围。</td></tr>
+            <tr><th scope="row">服务重启 · 可恢复</th><td>旧运行已无存活尝试。恢复候选来自持久记录，可能有多条。</td><td>展示具体工作流、步骤和检查点。选择「恢复此工作流」后才开始续跑。通用「继续运行」只处理存活的暂停状态。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>同一个执行可以同时有多个暂停原因。</strong> 记录原因及作用域，分别解除。比如用户先暂停会话，某个模型请求随后在清理时到期。点击「继续运行」只解除手动暂停，超时步骤仍等待决策，兄弟是否能运行按依赖和剩余原因判断。打开或关闭弹窗、发送普通消息、收到 Advisor 建议，均不解除超时决策。中间没有新进展时，同一提醒只更新原卡片；实际超时发生时，将原提醒升级成决策卡。</p>
+      <p>运行、暂停、释放暂停、延长期限、从断点启动和中止使用独立的后端动作。UI 根据服务端返回的状态版本、作用域和可用操作启用按钮。收到旧状态的点击时，后端返回最新状态供界面更新。会话和看板对同一运行显示同一种状态，避免在一个页面继续、另一个页面仍停在旧提醒。</p>
+      <h3 id="blocking-choice">阻塞式选择与超时分开处理</h3>
+      <ol>
+        <li><strong>发出问题时保存等待状态。</strong> 持久化 <code>choice_id</code>、根执行 ID、检查点与问题选项，然后展示选择框。根执行立即停止派发，在途操作完成或取消到各自的安全边界。清理过程中某个调用若到期，单独记录它的结果，原问题继续等待回答。非阻塞通知不冻结执行。</li>
+        <li><strong>等待答复没有执行超时。</strong> 已暂停后不扣工作预算、不触发停滞或超时提醒、不自动选择或续跑。已声明的外部租约或绝对期限仍可到期，恢复时据实校验和显示，不把用户等待记成执行失败。仍在有效根执行中的阻塞问题随执行记录保留。非阻塞通知沿用七天补发限制。</li>
+        <li><strong>重启只恢复弹框。</strong> 回到对应会话后补发同一个 <code>choice_id</code>，未答复时保持「等待用户答复」。用户提交后先持久化答案，再唤醒存活执行或按根检查点启动续跑。若已保存答案但尚未启动时再次重启，应按记录继续恢复，同一个问题只接受一次有效答案、只派发一次恢复。已有多个阻塞问题时依次展示，相关待答复原因全部解除后再继续。</li>
+      </ol>
+      <p class="sources">现有衔接点 <a href="../latte-agent-core/src/pending_ask.rs#L9">落盘、重放与答复后续跑</a> · <a href="../latte-agent-core/src/pending_ask.rs#L64">现有七天补发限制</a></p>
+    </section>
+
+    <section id="human-decision">
+      <h2>超时弹窗与 Advisor</h2>
+      <p><strong>到期调用由系统收尾，任务是否继续由用户决定。</strong> 交互式执行里，触发真正的模型、工具、停滞或分派超时时，当前执行所有者保存进度、按边界结束在途调用，并把受影响的执行标记为「等待超时决策」。此时可以正常浏览会话与产物。受影响的执行不再发起下一次尝试，直到用户确认。普通运行时长提醒可继续以低干扰方式显示。</p>
+      <figure>
+        <div class="flow" aria-label="交互式超时处理流程">
+          <span class="node">超时 → 停止新工作</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">保存进度 · 确认清理</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">弹窗 · 等待用户</span><span class="arrow" aria-hidden="true">→</span>
+          <span class="node">安全续跑 / 中止</span>
+        </div>
+        <figcaption>清理与弹窗可以同时推进。弹窗在清理未确认时显示此状态，并禁用会启动重复写入的操作。用户始终可以选择中止当前执行。</figcaption>
+      </figure>
+      <h3>弹窗要让用户知道会发生什么</h3>
+      <div class="table" tabindex="0" role="region" aria-label="超时弹窗按状态提供的操作">
+        <table>
+          <thead><tr><th scope="col">当前状态</th><th scope="col">弹窗显示</th><th scope="col">用户可选择</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">仍在执行，仅达到提醒时间</th><td>当前阶段、最近有效进展、已用时间、硬上限是否可延长。</td><td>继续等当前尝试、关闭提醒或中止。只有后端明确接受额度变更时，才显示「延长期限」。</td></tr>
+            <tr><th scope="row">调用超时，检查点可用</th><td>超时来源、是否已清理、尝试次数、保留了哪些结果、续跑会重做什么。</td><td>从检查点继续，或在适用时选择换模型再试。申请额外预算须显示额度，并由后端验证。也可以中止。</td></tr>
+            <tr><th scope="row">仍在清理或写入状态未知</th><td>当前持有的资源、结果为何不能确认、需要验证的状态，以及可用的只读核对方法。</td><td>等待清理、核对状态或中止。核实或隔离完成前，禁用可能重复写入的续跑。</td></tr>
+            <tr><th scope="row">硬限制已耗尽</th><td>点名用尽的是用户可调整的步骤预算，还是不可由这次决策更改的宿主或上游限制。</td><td>预算可调整时确认额度后从检查点继续。其余显示可用的安全恢复路径，以及中止。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note"><strong>书籍大纲示例。</strong> 「大纲审阅用尽步骤预算。调查、草稿和源码引证已保存，没有审阅裁决。当前审阅已停止。继续只会重试审阅，整书计划仍需审阅通过后才能提交。」操作为「继续审阅」或「中止写书」。如果展示的是存活分派的提醒，应明确写「继续等待当前尝试」。</div>
+      <h3>点「让 Advisor 分析」才开始诊断</h3>
+      <p>提醒或弹窗出现时，后端先用已有事件显示事实、最近进展和可用操作，并提供「让 Advisor 分析」按钮。用户可以先请它定位，再决定等待、续跑或中止。点击后分析结果回到原卡片，显示「目前卡在哪」「证据」「还不能确认什么」「建议操作」。继续和中止始终按后端状态提供，分析请求本身不解除暂停。</p>
+      <div class="table" tabindex="0" role="region" aria-label="Advisor 按具体场景定位问题">
+        <table>
+          <thead><tr><th scope="col">场景</th><th scope="col">Advisor 查看什么</th><th scope="col">建议如何落到具体操作</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">运行久，但还在正常产出</th><td>最后一次有效增量、当前阶段与剩余期限。分开看有效增量和连接心跳。</td><td>说明最近仍有进展，建议继续等待当前尝试。若硬上限临近且可调整，单独提示延长期限。</td></tr>
+            <tr><th scope="row">首事件超时、流卡住或限流</th><td>HTTP 状态和重试提示、是否已收到过有效内容、由谁结束调用、候选模型与剩余额度。</td><td>说明是连接、首事件、流停滞还是限流。已确认限流时建议按提示等待，或在允许的情况下换模型。证据只有静默时，保留模型正在推理的可能。</td></tr>
+            <tr><th scope="row">书籍审阅在第 71 秒退出</th><td>75 秒外层、70 秒内部截止、71.169 秒 trace、三个已返回模型调用、最后的读文件批次与缺失裁决。</td><td>定位到步骤预算在下一轮前用尽。指出调查和草稿可复用，建议只重试审阅。若工具配置仍导致重复取证，指出下一次需要缩小取证范围。</td></tr>
+            <tr><th scope="row">写工具超时，提交状态未知</th><td>工具执行记录、进程或远程回执、产物版本与幂等键。检查有无清理确认。</td><td>指出需要核实的文件或回执，建议先做只读检查。续跑按钮保持受后端约束。</td></tr>
+            <tr><th scope="row">点击继续后仍不动</th><td>手动暂停是否解除、是否还在等答复、根预算是否耗尽、检查点与运行身份是否有效。</td><td>列出仍然生效的具体阻塞原因，指向对应处理动作。已有一个继续请求生效时，不建议重复派发。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>分析输入使用与该卡片绑定的状态快照、清理回执和必要的日志摘要。每个状态版本合并重复点击，分析使用独立、有界的时限。Advisor 的失败、超时或取消只更新建议栏。它不提交决策、不发起重试、不延长期限。执行状态变化后标记旧建议已过期，必要时可按最新状态再点分析。</p>
+      <article class="card" aria-label="超时弹窗示例">
+        <h4>弹窗示例 · 大纲审阅已停止</h4>
+        <p>步骤预算用尽，已保存源码引证和大纲草稿。恢复入口为「继续审阅」，停止入口为「中止写书」。</p>
+        <details>
+          <summary>让 Advisor 分析（示例结果）</summary>
+          <p>审阅模型连续三次返回了读文件请求。第三轮工具调用完成时已运行 71.169 秒，超过运行器的 70 秒内部截止，但外层 75 秒强制终止尚未触发。建议用保存的源码证据从审阅步骤继续。现有记录还不足以保证下一次审阅会在期限内结束。</p>
+        </details>
+      </article>
+      <h3>重连、并发与无人值守</h3>
+      <ul>
+        <li>复用现有待答复事件、回放与落盘机制。待决策记录绑定根执行 ID、受影响的分派或步骤、检查点与状态版本。刷新、断线和重启后能重新找回；多标签页答复以服务端接受的第一条有效决策为准。</li>
+        <li>实际执行超时的处置默认作用于受影响步骤及其依赖分支。根预算用尽、共同写入目标状态未知或根执行已有暂停原因时，按根执行范围暂停。阻塞式提问始终使用根执行的答复等待机制。UI 聚合多条提示，并在中止前说明影响范围。</li>
+        <li>等待人决定期间停计有效工作时间，提前声明的绝对截止、资源保护和租约仍生效。超时弹窗关闭或网络断开不视为同意继续。可回收的运行资源应在进入等待后释放。</li>
+        <li>终端交互使用同一决策事件。无人值守执行采用启动前声明的有限策略，并记录采用了哪项策略。执行预算和隔离权限不能通过弹窗越过。</li>
+      </ul>
+      <p class="sources">现有衔接点 <a href="../latte-agent-cli/ui/src/chat_impl.ts#L3011">Web 超时提醒</a> · <a href="../latte-agent-core/src/pending_ask.rs#L38">持久化待答复记录</a> · <a href="../latte-agent-ui-server/src/api.rs#L632">待答复恢复</a> · <a href="../latte-agent-core/src/advisor_monitor.rs">Advisor 审阅路径</a></p>
+    </section>
+
+    <section id="observability">
+      <h2>事件与诊断</h2>
+      <p>同一份结构化事件用于 trace、Web SSE、CLI 输出和任务面板。终态代码区分 <code>MODEL_FIRST_EVENT_TIMEOUT</code>、<code>MODEL_STREAM_IDLE</code>、<code>TOOL_TIMEOUT</code>、<code>DISPATCH_STALLED</code>、<code>BUDGET_EXHAUSTED</code>、<code>CANCELLED</code> 与 <code>CLEANUP_TIMEOUT</code>。现有事件可兼容保留展示文案，恢复决策直接读取结构化字段。</p>
+      <ul>
+        <li>记录根执行、父级、步骤、尝试与调用 ID，以及阶段和计时种类。记录生效限制、来源、经过的工作时间、等待时间、墙钟时间、最后一次有效进展及时间。</li>
+        <li>记录重试负责人、剩余额度、下一次尝试时间、检查点引用和子项清理状态。预算耗尽时保留最终触发的预算，也保留上一次底层失败原因。</li>
+        <li>界面显示「正在接收」「正在暂停」「等待用户」「等待重试」「正在取消」「可从检查点续跑」等实际状态。「关闭提醒」只关闭提示；若策略允许延长，提供单独的「增加运行预算」动作。</li>
+        <li>聚合各阶段延迟分布、按原因的终止率、重试成功率、成功调用距父预算的余量、清理超时率和旧回报拦截次数。指标维度使用有限集合，运行 ID 放日志，便于排查且避免高基数。</li>
+      </ul>
+      <details>
+        <summary>示例一 · 慢模型持续输出，上一轮还没结束</summary>
+        <p>有效流事件持续刷新模型空闲和执行进度。用户可以看到正在接收。仍受已显式设置的上层预算约束。若进入预留的收尾区间，只完成当前操作，在硬边界撤销在途调用并保存可恢复状态。</p>
+      </details>
+      <details>
+        <summary>示例二 · 章节 A 提问，章节 B 到安全边界后暂停</summary>
+        <p>A 发出阻塞式选择后，整本书停止派发。B 已开始的写入或模型调用到安全边界后停住，已确认的工作继续保留。用户离线或重启后，重新打开会话仍显示 A 的原问题。答复写入后，整本书从相应的检查点继续，等待期间不计为超时。</p>
+      </details>
+      <details>
+        <summary>示例三 · 模型在首事件前超时，父预算只剩很少</summary>
+        <p>模型层报告首事件超时。模型路由核对退避和下一次尝试是否还有足够额度。额度不足就返回父预算耗尽及导致重试的原因。工作流保留已通过的证据和草稿，不自动按全新整书执行计算。</p>
+      </details>
+      <details>
+        <summary>示例四 · 写工具超时，程序可能已经写入文件</summary>
+        <p>该操作进入清理或待核实，旧尝试仍持有写入隔离。检查临时产物、幂等键或最终回执后才能继续。原尝试的迟到结果不能替新运行提交状态。</p>
+      </details>
+    </section>
+
+    <section id="guarantees">
+      <h2>整治范围与保证</h2>
+      <p>新设计能系统消除 Latte 自己制造的计时、重试和终态冲突。对网络、供应商和无法受控的外部副作用，能保证的是在本地按约定收敛、如实记录不确定状态、保留可恢复进度。每项保证都以相关入口和适配器完成迁移为前提。</p>
+      <div class="table" tabindex="0" role="region" aria-label="专项整治的保证与边界">
+        <table>
+          <thead><tr><th scope="col">问题</th><th scope="col">可验收保证</th><th scope="col">成立条件或剩余风险</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">重复计时与重试叠加</th><td>同类期限有明确归属。每次物理尝试先获共享额度，取消已受理后停止发新请求。CLI、Web、看板和续跑采用同样规则。</td><td>包括 SDK 内部重发、协议回退、Advisor、图谱和直接运行的机械步骤。兼容入口若仍有先触发的旧计时器，就不能承诺统一语义。</td></tr>
+            <tr><th scope="row">模型慢、断网或供应商限流</th><td>分别报告首事件、流空闲、退避、预算耗尽与真实取消。正常增量可延长空闲窗口；只按可用预算做有限尝试。</td><td>静默推理和服务端卡住无法总从客户端区分。阈值需要按模型与任务实际数据校准。供应商可能继续计算或计费；取消本地连接只能终止本地等待。</td></tr>
+            <tr><th scope="row">工具或远程写入回执丢失</th><td>结果未知时保留尝试记录，阻止自动重放。旧尝试无法提交 Latte 管理的产物和看板状态。</td><td>外部系统需要幂等键、可查状态或适配器提供隔离能力，才能自动恢复。外部操作不具备这些能力时，保留「提交状态未知」并待核实。</td></tr>
+            <tr><th scope="row">进程挂起、崩溃及子进程失控</th><td>本地监控器恢复调度后按记录处理到期。重启后按持久化的运行身份、预算和检查点对账，再决定恢复或隔离。</td><td>进程暂停期间无法自行执法。需要跨进程保证时，由外部监管进程或租约接管。租约过期只表明所有权失效，写入端仍须拒绝已失效的运行身份。</td></tr>
+            <tr><th scope="row">多任务同时退避、恢复或争抢资源</th><td>根账本约束一棵执行树。调度器另按模型供应商或账户管理并发与重试入场，等待不占在途执行许可。</td><td>各任务单独合规仍可能造成系统级重试拥塞。协调范围必须覆盖共享同一配额的执行者，退避按许可重新入场，且取消后移除排队候选。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>什么算专项整治完成</h3>
+      <ol>
+        <li><strong>路径覆盖。</strong> 生产路径清单中，每个计时、重试入口都有对应的拥有者和回归用例。新旧实现切换时同一执行只由一套机制执法。关闭临时开关后复测旁路。</li>
+        <li><strong>可证伪的行为验收。</strong> 故障注入时，账本里的模型发送和工具执行与实际次数一致；退避期间取消后没有新请求；清理状态未知时没有自动写重试；故障恢复后没有迟到的旧结果提交。至少在用户等待、并发、重启和发布临界点分别验证一次。</li>
+        <li><strong>灰度结果可解释。</strong> 按 provider 和阶段查看超时率、每逻辑调用的物理尝试数、取消到清理的延迟以及恢复成功率。若坏结果集中于某入口或版本，通过执行事件定位后回退该阶段策略。是否调阈值根据灰度基线决定，不把超时率降到零作为验收目标。</li>
+      </ol>
+      <p class="note"><strong>收口标准。</strong> 可以解释每次超时是谁触发的，最多还会做几次尝试，旧工作是否确认停止，以及能从哪里安全恢复。若任何一项只能依靠猜测，就应保留相应状态并阻止不安全的重放。</p>
+    </section>
+
+    <section id="open-cases">
+      <h2>尚未闭合的场景</h2>
+      <p>统一计时、用户决策与 Advisor 已给出各层职责。下列场景还需要额外协议、宿主能力，或明确交给项目策略。表中的补充条件是验收依据，尚需实现与验证。</p>
+      <p class="note"><strong>持续输出时如何判定。</strong> 只要接收端持续及时收到有效事件，流空闲计时就不会到期。显式配置的整体执行期限仍可到期，应显示「工作预算耗尽」，同时说明流在截止前还有活动。持续活动但尚未交付只触发单独的进度提醒，前提是该步骤声明了可验收的进度目标。未设置业务进度目标时，不能仅凭输出多、运行久就判为停滞。</p>
+      <div class="table" tabindex="0" role="region" aria-label="超时设计的剩余场景与补充条件">
+        <table>
+          <thead><tr><th scope="col">场景</th><th scope="col">现在缺少什么</th><th scope="col">补齐后可以承诺什么</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">一直有输出，未达到步骤的业务里程碑</th><td>模型持续写分析或反复读不同文件，说明调用仍活跃。流空闲保护和重复调用检测无法评价业务进展。</td><td>给关键步骤定义可观察里程碑及进度窗口。长探索可声明适合的阶段和额度。里程碑缺失时给出进度提醒、最近进展与检查点，由用户决定缩小范围、继续或停止。Advisor 使用同样证据定位。</td></tr>
+            <tr><th scope="row">用户离线，任务长期等待答复</th><td>根执行暂停后仍需保存待答复记录，并释放可回收资源。长时间等待可能让源码版本、授权或模型配置变化。</td><td>待答复状态、选择框与根检查点一起保留，重连和重启后恢复。等待期间不触发执行超时。答复后核对输入版本、权限和额度，仍有效才恢复执行。</td></tr>
+            <tr><th scope="row">发布已成功，记录结果前崩溃</th><td>检查点和运行身份校验能防旧结果覆盖，仍存在产物已写入但状态未落盘的窗口。仅凭失败状态续跑可能重复提交。</td><td>本地产物使用可对账的发布记录和确定性提交键。重启后先核实产物与记录，再补记完成或安全续跑。对不支持查询或幂等键的外部写入，保留「提交状态未知」，由用户核实。</td></tr>
+            <tr><th scope="row">监控器本身卡死，或旧执行者恢复后继续写</th><td>进程暂停、事件循环失去调度时，内部计时器和 UI 事件都无法执行。多进程或多台机器的旧执行者还可能在租约过期后恢复。</td><td>需要进程外监管执行终止或隔离；存在多执行者时，共享写入端必须校验运行代次。只有对受监管资源才能承诺停止。外部操作没有隔离能力时，等待核实并阻止同一写入目标重派。</td></tr>
+            <tr><th scope="row">所有任务都合规，共享队列仍然饿死</th><td>单棵执行树的预算无法约束同一账户下的多棵树。暂停恢复、批量任务和供应商冷却结束可能同时入队。任务可能还没开始，工作时钟也没启动。</td><td>用供应商或账户级并发额度、重试配额、排队期限及公平调度来处理拥塞。界面显示排队原因和取消动作。用多任务压力测试验证退避恢复不会挤占新任务。</td></tr>
+            <tr><th scope="row">传输断在一半，服务端无法从中间续传</th><td>看得见的部分正文可以保留，模型流未必提供可恢复游标。下次生成的内容可能分叉，半截工具参数也无从确认。</td><td>有明确续传协议时从可验证位置接续。否则保留上一段为未完成输出，从最近完整边界开启新尝试，并在界面标明。半截工具调用不执行，已经提交的独立工具结果按回执恢复。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>整治顺序。</strong> 先验收未知写入与发布崩溃后的对账，防止一次超时造成重复副作用。再覆盖长时间待决策、无业务进展和排队饥饿。部署需要跨进程硬保证时，验收外部监管和共享写入保护。模型服务能否恢复、外部操作能否核实，仍取决于对方提供的能力。</p>
+    </section>
+
+    <section id="improvements">
+      <h2>六类场景的改进</h2>
+      <h3>交互任务有有效输出时，优先保住当前调用</h3>
+      <p>把普通交互步骤的短运行时限设为提醒或收尾阈值。提醒到点时显示仍在接收输出，允许用户继续等、暂停或中止。若已进入收尾阶段，让有有效增量的在途请求完成，收尾期间不启动新的模型轮次或工具批次；当前调用结束后，已有完整产物可继续提交校验，剩余步骤由用户决定是否续跑。无有效事件仍按流空闲规则处理。显式硬期限、输出上限、共享额度和宿主资源限制继续执行，命中时显示具体原因。</p>
+      <p>这个行为可按运行类型启用。交互工作流默认采用提醒加安全收尾；对定时交付、有资源隔离要求或无人值守的运行，保留明确的硬期限。迁移时已有 <code>hard_timeout_secs</code> 配置继续按原语义执行，待项目明确选择新策略后再切换。<code>code2book</code> 应先把大纲审阅的 180 秒拆成用户可见的提醒与明确的收尾策略，再验证终端和 Web 的实际行为。</p>
+      <div class="table" tabindex="0" role="region" aria-label="六类场景与参考项目的改进对照">
+        <table>
+          <thead><tr><th scope="col">场景</th><th scope="col">参考项目的具体做法</th><th scope="col">Latte 可落地的改进</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">有输出，但整步到期或尚未交付</th><td>Codex 与 deepseek-harness 按下一条流事件计空闲。oh-my-pi 的子代理硬墙钟默认关闭，显式设置后仍可中止，并在 agent 循环另有边界检查。 <a href="../../../github/codex/codex-rs/codex-api/src/sse/responses.rs#L620">Codex SSE</a> · <a href="../../../github/deepseek-harness/packages/util/timeout/src/index.ts#L163">空闲计时</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/task/settings.ts#L561">子代理硬期限</a></td><td>流活性、步骤预算、业务进度分别显示。普通交互允许当前有效流完成；到了收尾阈值不再开新一轮。里程碑缺失只提示用户，可按需请 Advisor 分析。</td></tr>
+            <tr><th scope="row">用户长期离线</th><td>oh-my-pi 将普通等待和带独立期限的提问分开。deepseek-harness 的部分计时提问可以进入时限已过、仍可后来答复的状态，审批有单独边界。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/extensibility/extensions/user-wait.ts#L22">两类等待</a> · <a href="../../../github/deepseek-harness/packages/interaction/user-questions/src/index.ts#L156">延迟应答</a></td><td>阻塞提问暂停整个根执行，保存选择框和恢复点，并释放可回收的执行许可。重启先弹原选择框，收到有效答复后继续。任务超时决策走另一条入口。</td></tr>
+            <tr><th scope="row">发布成功后、确认前崩溃</th><td>Codex 在创建项目的特定路径把数据更新和幂等键写入同一事务。deepseek-harness 重启修复工具记录时区分「未启动」与「已启动、结果未知」。 <a href="../../../github/codex/codex-rs/state/src/runtime/projects.rs#L219">幂等事务示例</a> · <a href="../../../github/deepseek-harness/packages/core/session/src/repair.ts#L164">中断工具修复</a></td><td>本地发布写入可对账的提交标识，崩溃后根据产物、提交记录和原运行身份补记成功。有记录但结果未知的外部写入暂停，待核实再决定是否重试。</td></tr>
+            <tr><th scope="row">监控进程或旧执行者失控</th><td>Codex 使用进程组及父进程退出信号管理部分子进程。oh-my-pi 清理分派名下的后台任务，并区分尚未清理完成。deepseek-harness 在清理挂起时拒绝复用同一持久执行环境。 <a href="../../../github/codex/codex-rs/core/src/spawn.rs#L113">子进程归属</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/task/executor.ts#L6434">清理回执</a> · <a href="../../../github/deepseek-harness/packages/ptc-runtime/ptc-runtime-node/src/worker.ts#L83">复用保护</a></td><td>先给本地 shell、后台 job 和机械步骤统一取消及回收；回收未确认时拒绝复用同一写入目标。运行器自身失去调度或具有跨进程写入时，由宿主隔离并检查运行代次。</td></tr>
+            <tr><th scope="row">共享队列饥饿</th><td>oh-my-pi 用并发受限的工作池，取消即停止领取新任务，并把特定并发准入 429 交给会话恢复。这个池约束单批任务；同一供应商账户上的多个进程还需要共同调度。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/task/parallel.ts#L13">取消感知工作池</a> · <a href="../../../github/oh-my-pi/packages/ai/src/utils/openai-http.ts#L45">并发拒绝</a></td><td>将排队期限和执行期限分开。按供应商或账户设共享并发和重试入场额度，退避释放许可，恢复时重新排队。多任务压力测试覆盖新任务被重试挤占。</td></tr>
+            <tr><th scope="row">流中断，只有一半正文</th><td>oh-my-pi 对已经展示的纯文本保存上下文并另行有限续写，排除包含工具调用的场景。deepseek-harness 给暂态流标记尝试 ID，与持久结果分开结算。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/session/turn-recovery.ts#L830">纯文本中断续写</a> · <a href="../../../github/deepseek-harness/packages/api/session-controller/src/client/sessions/assistant-stream.ts#L123">暂态和持久结果</a></td><td>保留可见的部分，用户允许后按新尝试显示续写，防止静默重复正文。存在工具调用时从最近完整回执恢复；只有提供方支持可验证续传时才接原流。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>先验证有输出时的行为。</strong> 模拟每隔几秒返回有效增量并跨过原步骤阈值。普通交互策略应显示提醒并保留当前调用，收尾后不启动新一轮。再模拟流中途完全静默、客户端仅收到 keep-alive、显式硬期限到期三种情况，核对 UI 分别显示正确的原因和恢复选项。</p>
+    </section>
+
+    <section id="migration">
+      <h2>迁移与验收</h2>
+      <ol>
+        <li><strong>盘点并给现有路径加观测。</strong> 标注每个生产计时点的归属、时钟、覆盖来源、终态与取消边界。把基础设施计时（ACK、关闭等待、租约）和执行策略计时分别登记。先比对旧计时与拟议共享计时的触发点，不引入第二个会终止任务的监控器。</li>
+        <li><strong>提取 Core 分派监控器。</strong> 从 CLI delegate 已共享的时钟行为开始，接入 Core delegate、串行与 DAG speaker。沿同一入口登记机械步骤、Advisor 阶段、后台进程与嵌套运行。先保留兼容配置，由根执行的身份统一承接 Chat、看板和续跑取消，再移除对应的旧定时器及句柄扫描。</li>
+        <li><strong>接通调用层的预算与取消。</strong> 扩展模型与工具适配器的执行上下文，把首事件、流空闲、工具超时和显式取消分类回传。模型路由统一管理模型重试；工具只按能力执行，经核实的幂等写入才重放。</li>
+        <li><strong>闭合终态与恢复协议。</strong> 引入具备运行身份的检查点与发布校验，UI 和 CLI 使用同一事件语义。兼容期以路径和状态统计核对。所有入口通过同一验收矩阵后，再废弃先前的重复计时与临时设置。</li>
+      </ol>
+      <div class="table" tabindex="0" role="region" aria-label="统一行为的验收矩阵">
+        <table>
+          <thead><tr><th scope="col">验收组</th><th scope="col">必须成立</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">入口一致性</th><td>同一 mock 脚本经 CLI、Web Chat、看板派发与续跑执行。给定相同政策，比较阶段、终止代码、累计消耗和恢复点。</td></tr>
+            <tr><th scope="row">计时确定性</th><td>用可注入单调时钟模拟长流、首事件无响应、无效心跳、用户暂停、两个并发 <code>ask</code> 和退避。覆盖 70/75 秒边界、相邻事件竞争和休眠恢复。</td></tr>
+            <tr><th scope="row">资源与重试</th><td>取消在途模型、阻塞工具、进程组、机械步骤和嵌套 DAG。每个拥有者只发一次终态。没有新的无主任务。用 mock 服务核对账本与实际 POST 次数，覆盖 429、换模型、步骤重试和退避取消。写入不发生重复提交。</td></tr>
+            <tr><th scope="row">恢复与发布</th><td>进程重启后恢复预算账本。重放旧版书籍审阅检查点，恢复证据和草稿；缺裁决、截断或迟到回报都不能发布；仅重跑未完成节点。</td></tr>
+            <tr><th scope="row">暂停与人机决策</th><td>「继续等待」不修改预算，「继续运行」只解除手动暂停。阻塞提问使整个根执行不再派发；等待不会触发执行超时。重启后补发同一个选择框，提交有效答案后只续跑一次。手动暂停、答复等待和超时决策分别解除。只有点击按钮才启动 Advisor，重复点击合并，过期建议标记失效。</td></tr>
+            <tr><th scope="row">持续约束</th><td>在 CI 核对运行器与编排入口的生产计时点。新增执行超时必须由共享策略或有说明的边界适配器拥有，并覆盖暂停、取消和清理用例。基础设施局部计时和测试时钟可直接使用。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>首个交付切面。</strong> 同一个分派模型先贯通 CLI delegate、Core delegate 与工作流 speaker，使用暂停、等待答复和强制取消三类回归锁定语义。接着迁移入口所有权与底层适配器。这样每一阶段都能独立验证，同时沿同一套设计逐步收敛。</p>
+    </section>
+
+    <section id="references">
+      <h2>参考实现</h2>
+      <ul>
+        <li><strong>Codex</strong> 将事件流空闲与请求重试计数分开。流重连由单独的状态记录，传输回退保留服务端要求的等待。Latte 可复用这个职责划分，额度仍由自己的父执行约束。 <a href="../../../github/codex/codex-rs/codex-api/src/sse/responses.rs#L620">SSE 空闲</a> · <a href="../../../github/codex/codex-rs/core/src/responses_retry.rs#L114">重连与回退</a></li>
+        <li><strong>oh-my-pi</strong> 对建立连接阶段使用可撤销保护，之后分别处理首事件和流中空闲。Agent 循环在模型和工具边界检查执行期限。Latte 可以采用阶段边界，并由共享分派监控器处理暂停及取消。 <a href="../../../github/oh-my-pi/packages/ai/src/utils/idle-iterator.ts#L94">传输阶段</a> · <a href="../../../github/oh-my-pi/packages/agent/src/agent-loop.ts#L1364">循环边界</a></li>
+        <li><strong>deepseek-harness</strong> 为模型流空闲和工具超时生成各自的结构化结果，并组合调用方取消。模型流清理先结束连接，避免等待已卡死的迭代器再次挂住。Latte 可沿用信号和原因的区分，并把写入结果核实纳入工具协议。 <a href="../../../github/deepseek-harness/packages/llm/llm-deepseek/src/adapter.ts#L70">模型空闲与取消</a> · <a href="../../../github/deepseek-harness/packages/guard/timeout-policy/src/index.ts#L52">工具期限</a></li>
+      </ul>
+      <h3 id="reference-gaps">参考项目仍有分层边界</h3>
+      <div class="table" tabindex="0" role="region" aria-label="参考项目未统一的超时与重试边界">
+        <table>
+          <thead><tr><th scope="col">项目</th><th scope="col">已收口的路径</th><th scope="col">仍独立管理的路径或例外</th></tr></thead>
+          <tbody>
+            <tr>
+              <th scope="row">Codex</th>
+              <td>HTTP 层默认把 429 留给上层，允许针对 5xx 与传输错误重试。上层流恢复保留 <code>Retry-After</code>，采样退避受取消信号控制。</td>
+              <td>Responses 的 HTTP 请求预算和外层流恢复预算仍分别计数。外层若重开 HTTP 流，会重新进入请求层重试。WebSocket 切换到 HTTP 会重置流重试计数。当前版本默认启用一项有条件的无限连接重试，对符合条件的外部会话允许持续等待网络恢复。每层设限并不等于给一次采样设了统一的物理尝试额度。 <a href="../../../github/codex/codex-rs/model-provider-info/src/lib.rs#L518">HTTP 配置</a> · <a href="../../../github/codex/codex-rs/codex-api/src/endpoint/session.rs#L142">HTTP 流请求</a> · <a href="../../../github/codex/codex-rs/core/src/responses_retry.rs#L119">流重试与切换</a> · <a href="../../../github/codex/codex-rs/features/src/lib.rs#L1807">默认开关</a></td>
+            </tr>
+            <tr>
+              <th scope="row">oh-my-pi</th>
+              <td>代码明确记录过 429 在传输层和会话层重复等待。带 <code>max_parallel_requests</code> 标记的 429 已直接交给会话恢复，并有测试要求只发一次。传输层标记重试耗尽后，会话层跳过同模型重放。</td>
+              <td>普通 429 和部分临时错误仍可由 OpenAI HTTP 层尝试，默认最多六次发送；会话恢复还可换模型或凭据。首事件信号能限制一次传输及其退避，单次传输的计数并不覆盖整个换链过程。 <a href="../../../github/oh-my-pi/packages/ai/src/utils/openai-http.ts#L33">传输重试</a> · <a href="../../../github/oh-my-pi/packages/ai/test/x-should-retry.test.ts#L46">限流回归</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/session/turn-recovery.ts#L2981">会话恢复交接</a></td>
+            </tr>
+            <tr>
+              <th scope="row">deepseek-harness</th>
+              <td><code>llm-pi-ai</code> 移除了 provider 层通用重试配置，把模型恢复交给 <code>llm-retry</code>；正常模式受次数限制，退避可取消。</td>
+              <td>工具超时是协作式取消。若 handler 忽略信号，包装器仍在等待。文档规定插件注册顺序决定工具期限覆盖整组重试还是单次尝试。SDK 的 RPC 超时只放弃本地等待，服务端工作可能继续。<code>llm-retry</code> 还提供有意保留的无次数上限 <code>always</code> 模式。 <a href="../../../github/deepseek-harness/packages/llm/llm-pi-ai/src/config.ts#L453">移除旧配置</a> · <a href="../../../github/deepseek-harness/packages/llm/llm-retry/src/index.ts#L191">模型恢复策略</a> · <a href="../../../github/deepseek-harness/packages/guard/timeout-policy/README.md#L69">工具超时与重试组合</a> · <a href="../../../github/deepseek-harness/packages/sdk/client/src/client.ts#L426">RPC 超时语义</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Latte 可以保留传输重连、会话恢复和工具清理的独立职责。它们应同时服从同一个父预算，并明确传递重试是否已耗尽、取消是否已确认。无限等待网络恢复可以是交互式策略，产品需要明确显示等待状态并提供取消；批任务继续使用其端到端期限。</p>
+      <p>三份参考代码都把流空闲当作等待下一条事件的时限。Codex 在每次读取下一条 SSE 事件时启动一次计时，deepseek-harness 为每次读取重新启用空闲计时，并响应上游取消。oh-my-pi 额外支持配置 agent 期限，并在循环和工具边界检查它。该期限可以阻止下一轮继续发请求或执行工具，和流中空闲是两条独立判断。 <a href="../../../github/codex/codex-rs/codex-api/src/sse/responses.rs#L620">Codex SSE</a> · <a href="../../../github/deepseek-harness/packages/util/timeout/src/index.ts#L163">deepseek-harness 空闲计时</a> · <a href="../../../github/oh-my-pi/packages/agent/src/agent-loop.ts#L1451">oh-my-pi 循环期限</a> · <a href="../../../github/oh-my-pi/packages/agent/src/agent-loop.ts#L1774">工具边界</a></p>
+      <h3 id="reference-blocking-choices">三种工具如何等待用户与恢复</h3>
+      <div class="table" tabindex="0" role="region" aria-label="参考项目的提问、恢复与资源回收对照">
+        <table>
+          <thead><tr><th scope="col">项目</th><th scope="col">等待方式</th><th scope="col">重连或重启后的边界</th><th scope="col">可借鉴之处</th></tr></thead>
+          <tbody>
+            <tr>
+              <th scope="row">Codex</th>
+              <td><code>request_user_input</code> 由根线程调用，当前 turn 等待绑定到原问题的回复。用户等待单独记时。这条路径暂停本轮推进；已在途工具仍由本轮的工具收尾管理。 <a href="../../../github/codex/codex-rs/core/src/tools/handlers/request_user_input.rs#L64">根线程入口</a> · <a href="../../../github/codex/codex-rs/core/src/session/mod.rs#L3960">绑定问题与等待</a> · <a href="../../../github/codex/codex-rs/core/src/session/turn.rs#L4184">本轮工具收尾</a></td>
+              <td>连接恢复时会从存活的服务端回调表重放待答请求。答复句柄绑定仍活着的 turn；这条重放路径的依据在内存，未见它从磁盘重建原问题的可答复句柄。 <a href="../../../github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1369">重连重放</a> · <a href="../../../github/codex/codex-rs/app-server/src/outgoing_message.rs#L151">内存请求表</a></td>
+              <td>按问题 ID 校验答复的有效性，给用户等待单独建状态与计时。Latte 用自己的持久化记录补上重启恢复。</td>
+            </tr>
+            <tr>
+              <th scope="row">oh-my-pi</th>
+              <td>普通 <code>ask</code> 的自动答复倒计时默认关闭。<code>waitForUser</code> 把 agent 标为等用户，并释放电脑控制回合的屏幕保持。启用 <code>ask.timeout</code> 后，普通表单可按各自语义提交预选值；配置写入审批到期会拒绝。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/session/agent-session.ts#L1890">等待状态</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/modes/settings.ts#L1751">默认与到期行为</a></td>
+              <td>检查的 RPC 弹框在进程内 <code>pendingRequests</code> 表里等待。未找到该入口重启后按原标识恢复同一个可答弹框的路径。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L1526">RPC 待答复表</a></td>
+              <td>等待期间释放可回收资源，工具按归属收尾。Latte 的阻塞式问题继续等待用户明确回答。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/task/executor.ts#L6434">按所有者回收后台任务</a></td>
+            </tr>
+            <tr>
+              <th scope="row">deepseek-harness</th>
+              <td>普通阻塞式提问走活跃等待。另有计时提问，等待窗口结束会返回 <code>pending</code>，允许之后按原 <code>callId</code> 回复。迟来的回复以用户消息进入 agent。 <a href="../../../github/deepseek-harness/packages/interaction/user-questions/src/index.ts#L248">计时提问</a> · <a href="../../../github/deepseek-harness/packages/interaction/user-questions/src/index.ts#L188">按问题 ID 答复</a></td>
+              <td>计时提问可由持久事件重新投影。会话修复发现问题已开始但结果未知时，原问题可恢复为可答；旧版普通阻塞提问不在这套投影内。计时提问允许先返回待处理状态，未提供 Latte 所要求的整根暂停语义。 <a href="../../../github/deepseek-harness/packages/interaction/user-questions/src/projection.ts#L220">问题投影与重启修复</a></td>
+              <td>借鉴持久事件重建和答复去重。恢复工具时保留「未启动」与「已启动、结果未知」的区别，未知的写入先核实。 <a href="../../../github/deepseek-harness/packages/core/session/src/repair.ts#L164">中断工具结果</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>Latte 的选择。</strong> 保留自身已有的阻塞式 <code>ask</code> 落盘、原选择框补发和根检查点续跑。借鉴三个实现的待答复身份、资源释放和未知结果标记。仍缺的关键行为是阻塞问题冻结整个根执行，以及答案落盘后由恢复系统可靠启动同一条续跑。</p>
+      <p class="small">参考本地工作树。Codex <code>c2ac3c5ebd</code>，oh-my-pi <code>10dc0ddc68</code>，deepseek-harness <code>da0d984253</code>。文档可离线阅读；源码链接按当前目录布局解析，迁移到其他目录时需同时保持相关仓库的相对位置。</p>
+    </section>
+
+    <section id="choice-examples">
+      <h2>提问恢复改造示例</h2>
+      <p>用同一个假设场景对照。一本书有并行的 A、B 两章。A 发现有两个合适阅读入口，问用户「从 CLI 还是 Web Chat 开始？」。B 已经开始跑一项只读源码分析。用户打开了两个浏览器标签页，并可能在决定前关掉电脑。</p>
+
+      <h3>Codex · 识别用户回答的是哪一次提问</h3>
+      <p>Codex 给问题绑定当前 turn 的 <code>reply_id</code>。前端答复经原句柄进入线程，Core 在处理时确认该问题仍然有效。客户端重连时，存活的服务端能重放待答请求。同一段文字再次出现时，仍是另一条请求。 <a href="../../../github/codex/codex-rs/core/src/session/mod.rs#L3980">绑定原问题</a> · <a href="../../../github/codex/codex-rs/core/src/session/prompts.rs#L116">提交答复</a></p>
+      <p><strong>在 Latte 中怎么用。</strong> 两个标签页分别点击 CLI 和 Web 时，后端按 <code>choice_id</code>、所属根执行、步骤与问题版本接受第一份有效答复。稍后到达的标签页看到「已回答：Web Chat」。同一工作流的另一步即使也问「从 CLI 还是 Web Chat 开始？」，使用不同的问题身份。现有 <code>AnswerLog</code> 以问题文字回放，保留用于旧检查点，新记录应带问题身份和持久化的恢复定位。 <a href="../latte-agent-core/src/workflow.rs#L5867">当前答案匹配</a></p>
+
+      <h3>oh-my-pi · 暂停执行并释放等待期间用不到的资源</h3>
+      <p>oh-my-pi 的 <code>waitForUser</code> 把 agent 标为等用户，并释放电脑控制回合的屏幕保持。在关闭普通提问倒计时的默认配置下，提问不会靠时钟代答。工具和后台任务还有单独的清理流程。 <a href="../../../github/oh-my-pi/packages/coding-agent/src/session/agent-session.ts#L1890">等待进入与退出</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/modes/settings.ts#L1751">默认倒计时</a> · <a href="../../../github/oh-my-pi/packages/coding-agent/src/task/executor.ts#L6434">后台任务回收</a></p>
+      <p><strong>在 Latte 中怎么用。</strong> A 提问后，根执行立即停止放行新模型请求、工具批次和 DAG 节点。B 正在读源码，可以结束手头的读取并保存结果；它的下一轮停在安全边界。等整棵运行树静止后显示「等待用户答复」，工作时间暂停，释放已确认不用的执行许可。若 B 当时持有写入目标且清理尚未确认，则保留该目标的隔离。普通问题不启动超时提醒，也不在用户离线时自动代答。</p>
+
+      <h3>deepseek-harness · 从持久记录恢复问题，并区分工具结果未知</h3>
+      <p>deepseek-harness 通过事件重建部分计时提问，使用原 <code>callId</code> 接收后续答案。若会话重启时发现工具已启动、结尾未记录，会标成 <code>TOOL_OUTCOME_UNKNOWN</code>，和根本没启动分开。其计时提问允许结束当前等待，Latte 可以采用持久化和结果分类，同时保持根执行等待答复。 <a href="../../../github/deepseek-harness/packages/interaction/user-questions/src/projection.ts#L220">问题的持久状态</a> · <a href="../../../github/deepseek-harness/packages/core/session/src/repair.ts#L164">中断工具修复</a></p>
+      <p><strong>在 Latte 中怎么用。</strong> 服务重启后，用户打开原会话，仍见 A 的同一个选择框。点击 Web 后先持久化答复及续跑意图。如果服务在启动续跑之前再次崩溃，下一次启动读取已接受的答案并补做恢复；界面显示「已回答，等待恢复」。若日志表明 B 的发布操作已启动但没有回执，B 进入核实状态；A 的答复仍然有效，系统暂停可能重复发布的工作。</p>
+
+      <h3>接到 Latte 现有代码</h3>
+      <div class="table" tabindex="0" role="region" aria-label="Latte 改造点与验收示例">
+        <table>
+          <thead><tr><th scope="col">改造点</th><th scope="col">建议实现</th><th scope="col">验收示例</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">根执行控制</th><td>在 <code>WorkflowRunContext</code> 传递根等待状态，子工作流沿现有根身份继承。串行、DAG、模型发起和工具入口检查同一个准入边界。现有 <code>AskWaitScope</code> 继续用于记录等待时间。</td><td>A 提问后 B 不启动下一轮。等待足够长时间以跨过原步骤时限，仍然只显示待答复。</td></tr>
+            <tr><th scope="row">问题与答案身份</th><td>扩展 <code>PendingAsk</code>，保存根、具体步骤、问题 ID、选项版本与检查点。新记录按身份匹配答案，旧检查点保留按题面回放的兼容路径。仍在等待的根问题随执行记录保留。</td><td>两个标签页提交相反答案，只接受第一份。另一步的同题面不会复用旧答案。重启后看到原选项。</td></tr>
+            <tr><th scope="row">可靠恢复</th><td>在同一次可验证的持久状态变更中写入答案和续跑意图，再确认提交成功。恢复执行者用同一个恢复标识领取。确认所属根已经恢复后再清理记录。重启扫描已回答但未恢复的记录。继续使用现有根检查点和运行身份校验。</td><td>分别在收答案前、写完答案后、恢复已领取时强制重启。无答案时重弹；有答案时不会再次要求选择；任一时刻只有一个有效续跑拥有者。</td></tr>
+            <tr><th scope="row">超时与 Advisor</th><td>阻塞选择使用独立的待答复状态。真实执行超时仍走超时提示与裁决。只有用户在该提示点击「让 Advisor 分析」才开始诊断。</td><td>A 等用户时没有超时弹窗。若 B 的在途工具在收尾时真实超时，记录其独立原因，且原问题仍可恢复。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="sources">改造落点 <a href="../latte-agent-core/src/workflow.rs#L4971">运行上下文</a> · <a href="../latte-agent-core/src/pending_ask.rs#L38">问题落盘</a> · <a href="../latte-agent-ui-server/src/api.rs#L813">当前答复到续跑路径</a> · <a href="../latte-agent-core/src/workflow.rs#L5919">当前答案写入接口</a></p>
+      <p class="note"><strong>首个故障注入用例。</strong> 答案写完后、旧待答复记录清理后、启动续跑前杀死服务。当前孤儿答复路径按这三个动作顺序执行。新实现应通过持久化的续跑意图接上这个窗口，并能向用户确认答复是否真正保存。</p>
+    </section>
+  </main>
+</div>
+</body>
+</html>

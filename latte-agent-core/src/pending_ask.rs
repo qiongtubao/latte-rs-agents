@@ -59,11 +59,19 @@ pub struct PendingAsk {
     pub event_json: String,
     /// 落盘时间（秒）。用于淘汰陈旧记录。
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    partial_answers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub recovery_done: bool,
 }
 
 /// 超过这个年龄的挂起记录不再补发。用户一周前没答的题，续跑的上下文
 /// 早已不成立，弹出来只会让人困惑（记录本身留着，便于排查）。
 const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+static RECOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -88,6 +96,16 @@ fn safe_id(choice_id: &str) -> bool {
 
 fn path_for(cwd: &Path, choice_id: &str) -> Option<PathBuf> {
     safe_id(choice_id).then(|| dir(cwd).join(format!("{choice_id}.json")))
+}
+
+fn write_record(path: &Path, rec: &PendingAsk) -> std::io::Result<()> {
+    let parent = path.parent().expect("pending ask path has a parent");
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(tmp.as_file_mut(), rec)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// 非阻塞弹框快照的落盘路径。
@@ -134,14 +152,11 @@ pub fn persist(
         question: question.trim().to_string(),
         event_json: event_json.to_string(),
         created_at: now_secs(),
+        answer: None,
+        partial_answers: Default::default(),
+        recovery_done: false,
     };
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(dir(cwd))?;
-        let json = serde_json::to_string(&rec)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&path, json)
-    };
-    if let Err(e) = write() {
+    if let Err(e) = write_record(&path, &rec) {
         tracing::warn!(choice_id, error = %e, "pending ask 落盘失败（run 继续）");
     }
 }
@@ -172,6 +187,9 @@ pub fn persist_prompt(cwd: &Path, choice_id: &str, session_id: &str, event_json:
         question: String::new(),
         event_json: event_json.to_string(),
         created_at: now_secs(),
+        answer: None,
+        partial_answers: Default::default(),
+        recovery_done: false,
     };
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir(cwd))?;
@@ -189,6 +207,79 @@ pub fn load(cwd: &Path, choice_id: &str) -> Option<PendingAsk> {
     let path = path_for(cwd, choice_id)?;
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Store the first orphan answer and leave its recovery intent on disk.
+pub fn accept_answer(
+    cwd: &Path,
+    choice_id: &str,
+    question_id: Option<&str>,
+    answer: &str,
+) -> std::io::Result<Option<PendingAsk>> {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut rec) = load(cwd, choice_id).filter(|rec| !rec.wf_id.is_empty()) else {
+        return Ok(None);
+    };
+    if rec.answer.is_none() {
+        if let Some(question_id) = question_id {
+            let event: serde_json::Value = serde_json::from_str(&rec.event_json)?;
+            let expected: Vec<_> = event["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|question| question["id"].as_str())
+                .collect();
+            if expected.is_empty() || !expected.contains(&question_id) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unknown question ID",
+                ));
+            }
+            rec.partial_answers
+                .entry(question_id.to_string())
+                .or_insert_with(|| answer.to_string());
+            if expected
+                .iter()
+                .all(|id| rec.partial_answers.contains_key(*id))
+            {
+                rec.answer = Some(
+                    expected
+                        .iter()
+                        .enumerate()
+                        .map(|(index, id)| format!("{}. {}", index + 1, rec.partial_answers[*id]))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        } else {
+            rec.answer = Some(answer.to_string());
+        }
+        write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)?;
+    }
+    Ok(Some(rec))
+}
+
+/// Point a recovery intent at the successor checkpoint before it runs work.
+pub(crate) fn advance_recovery(cwd: &Path, choice_id: &str, wf_id: &str) -> std::io::Result<()> {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rec = load(cwd, choice_id)
+        .filter(|rec| rec.answer.is_some())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "pending choice recovery")
+        })?;
+    rec.wf_id = wf_id.to_string();
+    write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
+}
+
+pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str) {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut rec) = load(cwd, choice_id) {
+        rec.recovery_done = true;
+        if let Err(error) = write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
+        {
+            tracing::warn!(choice_id, %error, "could not close choice recovery");
+        }
+    }
 }
 
 /// 删掉一条挂起记录（幂等）。答案送达（活着的 run）或补写进 checkpoint
@@ -254,16 +345,15 @@ pub fn remove_prompt(cwd: &Path, choice_id: &str) {
 /// 本 session 仍需要补发的挂起 ask，按 `choice_id` 稳定排序。
 ///
 /// 过滤掉三类不该再弹的：
-/// - 太老的（见 [`MAX_AGE_SECS`]）；
+/// - 太老的非阻塞弹框（见 [`MAX_AGE_SECS`]）；
 /// - checkpoint 文件已经不在的（run 的落盘被清了，续跑无从下手）；
 /// - 问题已经有答案的 —— 这是**关键的自洽点**：无论答案是活着的 run
 ///   记的还是重启后补写的，它都会成为 checkpoint 里的一条 `Answer` 行，
 ///   于是这条挂起记录自动失效，不会重复弹给用户。
-pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
+fn records_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
     let Ok(rd) = std::fs::read_dir(dir(cwd)) else {
         return Vec::new();
     };
-    let now = now_secs();
     let mut out: Vec<PendingAsk> = Vec::new();
     for entry in rd.flatten() {
         if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
@@ -278,27 +368,50 @@ pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
         if rec.session_id != session_id {
             continue;
         }
-        if now.saturating_sub(rec.created_at) > MAX_AGE_SECS {
-            continue;
-        }
-        // 非阻塞弹框（wf_id 空）：没有 checkpoint 可查，直接补发。
-        // 它们的"答案"是下一条 user 消息，不需要续跑，但用户必须
-        // 能重新看到——这正是进程重启后最容易永久丢失的一类。
-        if rec.wf_id.is_empty() {
-            out.push(rec);
-            continue;
-        }
-        match crate::workflow::load_checkpoint(cwd, &rec.wf_id) {
-            Ok(state) if state.has_answer(&rec.question) => continue,
-            Ok(_) => {}
-            // checkpoint 没了/坏了 → 续跑不可能成功，别给用户一个点了
-            // 没反应的按钮。
-            Err(_) => continue,
-        }
         out.push(rec);
     }
     out.sort_by(|a, b| a.choice_id.cmp(&b.choice_id));
     out
+}
+
+pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
+    let now = now_secs();
+    records_for_session(cwd, session_id)
+        .into_iter()
+        .filter(|rec| {
+            if rec.answer.is_some() {
+                return false;
+            }
+            // 非阻塞弹框（wf_id 空）：没有 checkpoint 可查，直接补发。
+            // 它们的"答案"是下一条 user 消息，不需要续跑，但用户必须
+            // 能重新看到——这正是进程重启后最容易永久丢失的一类。
+            if rec.wf_id.is_empty() {
+                return now.saturating_sub(rec.created_at) <= MAX_AGE_SECS;
+            }
+            match crate::workflow::load_checkpoint(cwd, &rec.wf_id) {
+                Ok(state) => !state.has_answer(&rec.question),
+                // checkpoint 没了/坏了 → 续跑不可能成功，别给用户一个点了
+                // 没反应的按钮。
+                Err(_) => false,
+            }
+        })
+        .collect()
+}
+
+pub fn answered_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
+    records_for_session(cwd, session_id)
+        .into_iter()
+        .filter(|rec| rec.answer.is_some() && !rec.recovery_done)
+        .collect()
+}
+
+pub(crate) fn cancel_unanswered_run(cwd: &Path, session_id: &str, wf_id: &str) {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    for rec in records_for_session(cwd, session_id) {
+        if rec.wf_id == wf_id && rec.answer.is_none() {
+            remove(cwd, &rec.choice_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,9 +503,8 @@ mod tests {
         assert!(load_for_session(cwd, "sess-a").is_empty());
     }
 
-    /// 陈旧记录淘汰：一周前没答的题，续跑上下文早已不成立。
     #[test]
-    fn stale_record_is_not_replayed() {
+    fn blocking_question_with_checkpoint_is_replayed_after_a_week() {
         let d = tempfile::tempdir().unwrap();
         let cwd = d.path();
         seed_checkpoint(cwd, "wf-1");
@@ -404,6 +516,54 @@ mod tests {
         rec.created_at = now_secs() - (8 * 24 * 3600);
         std::fs::write(&p, serde_json::to_string(&rec).unwrap()).unwrap();
 
+        assert_eq!(load_for_session(cwd, "sess-a").len(), 1);
+    }
+
+    #[test]
+    fn accepted_answer_survives_reload_and_keeps_first_selection() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        seed_checkpoint(cwd, "wf-1");
+        persist_one(cwd, "choice-tutor-0", "sess-a", "wf-1", "选哪个？");
+        accept_answer(cwd, "choice-tutor-0", None, "A")
+            .unwrap()
+            .unwrap();
+        accept_answer(cwd, "choice-tutor-0", None, "B")
+            .unwrap()
+            .unwrap();
+        assert!(load_for_session(cwd, "sess-a").is_empty());
+        let records = answered_for_session(cwd, "sess-a");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].answer.as_deref(), Some("A"));
+        advance_recovery(cwd, "choice-tutor-0", "wf-2").unwrap();
+        assert_eq!(answered_for_session(cwd, "sess-a")[0].wf_id, "wf-2");
+        finish_recovery(cwd, "choice-tutor-0");
+        assert!(answered_for_session(cwd, "sess-a").is_empty());
+    }
+
+    #[test]
+    fn multi_question_answer_stays_pending_until_all_choices_arrive() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        seed_checkpoint(cwd, "wf-1");
+        persist(
+            cwd,
+            "choice-tutor-0",
+            "sess-a",
+            "wf-1",
+            "tutor",
+            "两道题",
+            r#"{"type":"ChoiceRequested","questions":[{"id":"q1"},{"id":"q2"}]}"#,
+        );
+        let first = accept_answer(cwd, "choice-tutor-0", Some("q2"), "B")
+            .unwrap()
+            .unwrap();
+        assert!(first.answer.is_none());
+        assert_eq!(load_for_session(cwd, "sess-a").len(), 1);
+        let second = accept_answer(cwd, "choice-tutor-0", Some("q1"), "A")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.answer.as_deref(), Some("1. A\n2. B"));
         assert!(load_for_session(cwd, "sess-a").is_empty());
     }
 
@@ -501,6 +661,9 @@ mod tests {
             question: String::new(),
             event_json: r#"{"type":"PlanProposed"}"#.into(),
             created_at: now_secs(),
+            answer: None,
+            partial_answers: Default::default(),
+            recovery_done: false,
         };
         let legacy = cwd
             .join(".latte")

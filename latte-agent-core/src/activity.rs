@@ -18,7 +18,7 @@
 //! 暂停与「等用户答题」**不算停滞**：那段时间没有事件是正常的，判定前
 //! 由调用方显式跳过并把心跳推后（[`ActivityProbe::touch`]）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,10 +26,8 @@ use crate::trace::{TraceEvent, TraceSink};
 
 /// 停滞判定的默认阈值（秒）：30 分钟没有任何 trace 事件。
 ///
-/// 为什么不是更短：非流式调用只在**开始**时发一条 `ModelCallSlow`（默认
-/// 120s 阈值），一次 20 分钟的慢模型调用中间可以完全没有事件。阈值压在
-/// 慢调用时长之内会误杀正在生成的长回答。而真正卡死的分派（例如停在
-/// pause gate 上）是**一条事件都没有**，30 分钟足够区分。
+/// 工作流的模型读取由传输层检测首事件和流空闲。聚合模式即使持续收到内容，
+/// 也可能长时间没有 trace，因此工作流探针在模型请求期间不判停滞。
 ///
 /// env `LATTE_AGENT_STALL_TIMEOUT_SECS` 覆盖；`0` = 关闭本看门狗。
 pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 30 * 60;
@@ -76,6 +74,7 @@ pub struct ActivityProbe {
     last_ms: AtomicU64,
     /// 累计事件数。用来在错误信息里区分「一直没动过」与「动过又停了」。
     events: AtomicU64,
+    model_in_flight: AtomicBool,
     /// 最后一条事件的变体名（`ToolExec` / `ModelCall` …）。
     last_name: parking_lot::Mutex<String>,
 }
@@ -101,6 +100,7 @@ impl ActivityProbe {
             started: Instant::now(),
             last_ms: AtomicU64::new(0),
             events: AtomicU64::new(0),
+            model_in_flight: AtomicBool::new(false),
             last_name: parking_lot::Mutex::new(String::new()),
         }
     }
@@ -120,6 +120,15 @@ impl ActivityProbe {
     pub fn touch(&self) {
         let ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn begin_model_io(&self) -> ModelIoGuard<'_> {
+        self.model_in_flight.store(true, Ordering::Release);
+        ModelIoGuard(self)
+    }
+
+    pub(crate) fn model_io_in_flight(&self) -> bool {
+        self.model_in_flight.load(Ordering::Acquire)
     }
 
     /// 距上一次心跳多久。
@@ -159,6 +168,15 @@ impl ActivityProbe {
             probe: Arc::clone(self),
             inner,
         })
+    }
+}
+
+pub(crate) struct ModelIoGuard<'a>(&'a ActivityProbe);
+
+impl Drop for ModelIoGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.model_in_flight.store(false, Ordering::Release);
     }
 }
 

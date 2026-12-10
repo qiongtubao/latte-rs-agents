@@ -179,6 +179,43 @@ pub fn adopt(cwd: &Path, old_root: &str, new_root: &str) {
     let _ = std::fs::remove_dir_all(&old);
 }
 
+/// Prepare the successor without disturbing its source checkpoint. The choice
+/// recovery record may still point to the source if the process stops here.
+pub(crate) fn copy_for_choice_resume(
+    cwd: &Path,
+    old_root: &str,
+    new_root: &str,
+) -> std::io::Result<()> {
+    let old = inflight_dir(cwd, old_root);
+    let new = inflight_dir(cwd, new_root);
+    let entries = match std::fs::read_dir(&old) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let Some(key) = name
+            .strip_prefix("live-")
+            .or_else(|| name.strip_prefix("carry-"))
+        else {
+            continue;
+        };
+        // A step that started has newer state than its unused carried copy.
+        if name.starts_with("carry-") && old.join(format!("live-{key}")).exists() {
+            continue;
+        }
+        std::fs::create_dir_all(&new)?;
+        std::fs::copy(entry.path(), new.join(format!("carry-{key}")))?;
+    }
+    Ok(())
+}
+
 /// 删除某根 run 的整个进行中目录（session 删除时用）。
 pub fn remove_root(cwd: &Path, root_wf_id: &str) {
     let _ = std::fs::remove_dir_all(inflight_dir(cwd, root_wf_id));

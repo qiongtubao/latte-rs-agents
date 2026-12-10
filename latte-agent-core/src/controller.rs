@@ -106,6 +106,9 @@ fn agent_error_to_kind(e: &AgentError) -> ModelErrorKind {
         } => ModelErrorKind::Other {
             message: format!("deadline exceeded ({elapsed_secs}s, {tool_rounds} rounds)"),
         },
+        AgentError::DispatchTimeBudget { .. } => ModelErrorKind::Other {
+            message: e.to_string(),
+        },
         AgentError::Orchestration(s) => ModelErrorKind::Other {
             message: format!("orchestration: {s}"),
         },
@@ -8374,8 +8377,12 @@ fn register_ask_tool_inner(
             }
 
             let choice_id = format!(
-                "choice-{}-{}",
+                "choice-{}-{}-{}",
                 role_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
                 CHOICE_SEQ.fetch_add(1, Ordering::Relaxed)
             );
 
@@ -8521,8 +8528,8 @@ fn register_ask_tool_inner(
             };
             // 阻塞模式（workflow/delegate 子代理）：挂起等 UI 经
             // `/api/chat/choice-answer` 把答案送进 choice 路由；
-            // 无限等待用户，取消则报错退出。暂停门在每次 select
-            // 迭代前检查——用户按 ⏸ 时冻结等待，▶ 继续后恢复。
+            // 等待用户或者取消。即使另有手动暂停，也要接收并保存用户答案；
+            // 手动暂停由执行边界单独处理。
             //
             // **注册必须先于广播**：反过来的话，弹框已经到了前端而
             // PENDING 里还没有挂起项，用户秒答 → `resolve` 返回 false
@@ -8577,6 +8584,11 @@ fn register_ask_tool_inner(
             // 清理 PENDING，防泄漏——否则 has_any_pending 永远为真，
             // advisor 被永久静音。
             let _choice_guard = crate::choice::ChoiceGuard(choice_id.clone());
+            if blk.answer_log.is_some() {
+                let _ = event_tx.send(ChatEvent::Status {
+                    message: "工作流等待用户答复。在途操作将在安全边界停下，等待答复不消耗运行预算。".into(),
+                });
+            }
             let _ = event_tx.send(requested);
             let cancel_watch = {
                 let cf = blk.cancel_flag.clone();
@@ -8594,25 +8606,15 @@ fn register_ask_tool_inner(
             };
             tokio::pin!(rx);
             tokio::pin!(cancel_watch);
-            let answered = loop {
-                // 每次 select 迭代前检查暂停门：按 ⏸ 时冻结等待，
-                // ▶ 继续后恢复，不丢失选择框状态。
-                if let Some(gate) = &blk.agent_pause_gate {
-                    gate.wait_until_resumed(None).await;
-                }
-                tokio::select! {
-                    a = &mut rx => break a.ok(),
-                    _ = &mut cancel_watch => {
-                        crate::choice::cancel(&choice_id);
-                        // 用户主动掐了这一轮 —— 这是有意的放弃，落盘
-                        // 记录也该走，否则重启后又弹一遍一个已被放弃的
-                        // 问题。（进程被 kill 时 Drop 根本不跑，记录留在
-                        // 盘上，这正是孤儿恢复要的。）
-                        clear_persisted_ask(blk.answer_log.as_deref(), &choice_id);
-                        return Err(tool_err(format!(
-                            "等待用户回答期间 turn 被取消（choice_id={choice_id}）"
-                        )));
-                    }
+            let answered = tokio::select! {
+                a = &mut rx => a.ok(),
+                _ = &mut cancel_watch => {
+                    crate::choice::cancel(&choice_id);
+                    // 主动取消会清理挂起记录。进程被杀时记录留给重启恢复。
+                    clear_persisted_ask(blk.answer_log.as_deref(), &choice_id);
+                    return Err(tool_err(format!(
+                        "等待用户回答期间 turn 被取消（choice_id={choice_id}）"
+                    )));
                 }
             };
             match answered {
@@ -8627,7 +8629,15 @@ fn register_ask_tool_inner(
                     // 答案已进 checkpoint → 挂起记录销账。
                     // 顺序要紧：先 record 再删。反过来的话，两步之间崩溃
                     // 会让答案和挂起记录一起消失，用户白答一次。
-                    clear_persisted_ask(blk.answer_log.as_deref(), &choice_id);
+                    if let Some(log) = &blk.answer_log {
+                        // Web answers already carry a durable recovery intent. Keep
+                        // it until the owning root reaches a terminal state.
+                        if crate::pending_ask::load(log.cwd(), &choice_id)
+                            .is_none_or(|record| record.answer.is_none())
+                        {
+                            clear_persisted_ask(Some(log), &choice_id);
+                        }
+                    }
                     Ok(serde_json::Value::String(format!(
                     "用户已回答你的问题「{question}」，选择：{answer}。请据此继续完成任务，不要重复提问同一个问题。"
                     )))
@@ -8653,9 +8663,9 @@ fn register_ask_tool_inner(
         input_schema,
         handler,
     )
-    // 见 ORCHESTRATION_TOOL_TIMEOUT_SECS：阻塞 ask 无限等用户作答，
-    // 不被工具管理器 25min 默认熔断掐断。
-    .timeout(std::time::Duration::from_secs(ORCHESTRATION_TOOL_TIMEOUT_SECS))
+    // User wait is ended by an answer or cancellation. The tool manager
+    // otherwise applies a default timeout even when no limit is set.
+    .timeout(std::time::Duration::MAX)
     // ask 的 handler 明确按「垃圾输入也尽力弹框」设计（宽松布尔、别名、
     // pros/cons 乱形状都收编，见下方 ChoiceOption 的反序列化容错），而
     // 共享层的递归 schema 校验比它严格（如 cons:[{text}] 会被拒）。
@@ -13790,10 +13800,8 @@ pub(crate) mod tests {
         assert!(text.contains("不要重复提问"), "{text}");
     }
 
-    /// 编排类工具必须显式带 `ORCHESTRATION_TOOL_TIMEOUT_SECS`，不能吃
-    /// 工具管理器 25min 默认熔断。`ask` 是本测试能低成本注册的代表；
-    /// `workflow` / `delegate` 用同一常量（漏配的后果见常量文档：
-    /// 25min 熔断 + 孤儿 step + resume 空等 50 分钟）。
+    /// Ask waits for an explicit answer or cancellation even when the tool
+    /// manager would otherwise apply its default invocation timeout.
     #[tokio::test]
     async fn orchestration_tools_opt_out_of_manager_default_timeout() {
         let tm = build_tool_manager(&[]).await.expect("tool manager");
@@ -13816,16 +13824,8 @@ pub(crate) mod tests {
         let tool = tm.get_tool("ask").expect("ask 已注册");
         assert_eq!(
             tool.timeout,
-            Some(std::time::Duration::from_secs(
-                ORCHESTRATION_TOOL_TIMEOUT_SECS
-            )),
+            Some(std::time::Duration::MAX),
             "阻塞 ask 必须显式声明超时，否则被工具管理器默认值熔断"
-        );
-        // 25min（工具管理器默认）远小于本值——回归防线：一旦有人把
-        // 常量改小到默认值量级，这条会炸。
-        assert!(
-            tool.timeout.expect("timeout") > std::time::Duration::from_secs(1500),
-            "编排工具超时不得回落到 25min 量级"
         );
     }
 

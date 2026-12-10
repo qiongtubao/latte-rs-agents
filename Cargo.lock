@@ -1298,7 +1298,6 @@ dependencies = [
  "glob",
  "globset",
  "ignore",
- "libc",
  "log",
  "path-clean",
  "regex",

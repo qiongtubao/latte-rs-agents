@@ -5112,6 +5112,7 @@ fn run_nested_workflow(
     // 发起 step 的 id：续跑时按 `父workflow名:step_id:嵌套workflow名`
     // 找上次没跑完的那次嵌套 run 的 checkpoint，跳过它已完成的 step。
     step_id: String,
+    ask_wait: crate::choice::AskWaitScope,
     // 是否允许从嵌套 checkpoint 续跑。**返工时必须 false**：续跑会跳过
     // 子流程的骨架步、扇出又因 `skip_fresh` 全命中而不做事，于是子流程
     // 「成功」返回同一份旧产物——父级再判一次，得到同一个驳回，直到
@@ -5213,6 +5214,7 @@ fn run_nested_workflow(
             &nested_ctx,
             nested_wf_id_hint.as_deref(),
             Some((root_wf_id, link)),
+            Some(ask_wait),
         )
         .await?;
         let available = || keyed.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -5736,9 +5738,26 @@ pub struct AnswerLog {
     /// 嵌套 ask 的答案就只能续跑子 run，父流水线永远醒不过来。
     root_wf_id: Option<String>,
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    ask_wait: crate::choice::AskWaitScope,
 }
 
 impl AnswerLog {
+    async fn wait_for_work(&self, cancel: &AtomicBool, turn_cancel: Option<&AtomicBool>) -> bool {
+        while self.ask_wait.is_waiting() {
+            if cancel.load(Ordering::SeqCst)
+                || turn_cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return false;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                self.ask_wait.wait_until_answered(),
+            )
+            .await;
+        }
+        !cancel.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn new(
         cwd: &Path,
         wf_id: &str,
@@ -5752,6 +5771,7 @@ impl AnswerLog {
             session_id,
             root_wf_id,
             seen: std::sync::Mutex::new(preloaded),
+            ask_wait: crate::choice::AskWaitScope::default(),
         }
     }
 
@@ -11329,7 +11349,7 @@ pub async fn run_workflow(
     topic: &str,
     ctx: &WorkflowRunContext,
 ) -> Result<String, String> {
-    run_workflow_inner(wf, topic, ctx, None, None)
+    run_workflow_inner(wf, topic, ctx, None, None, None)
         .await
         .map(|(out, _)| out)
 }
@@ -11350,7 +11370,7 @@ pub async fn run_workflow_resume(
     ctx: &WorkflowRunContext,
     resume_wf_id: &str,
 ) -> Result<String, String> {
-    run_workflow_inner(wf, topic, ctx, Some(resume_wf_id), None)
+    run_workflow_inner(wf, topic, ctx, Some(resume_wf_id), None, None)
         .await
         .map(|(out, _)| out)
 }
@@ -11365,6 +11385,7 @@ async fn run_workflow_inner(
     // 嵌套 run 才有：(根 wf_id, link key)。起跑后在根的 inflight 目录
     // 登记自己的 wf_id（顶层续跑据此续上），成功收尾时摘除。
     nested_link: Option<(String, String)>,
+    ask_wait: Option<crate::choice::AskWaitScope>,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
     let uses_dag = wf.uses_dependency_dag();
@@ -11376,8 +11397,9 @@ async fn run_workflow_inner(
     // the same workflow, and carry over its completed steps.
     let mut resume: Option<CheckpointState> = None;
     let mut topic = topic.to_string();
+    let mut choice_recoveries = Vec::new();
     if let Some(rid) = resume_wf_id {
-        let state = load_checkpoint(&ctx.cwd, rid)?;
+        let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if state.workflow_name != wf.name {
             return Err(format!(
                 "resume checkpoint '{rid}' belongs to workflow '{}', not '{}'",
@@ -11386,6 +11408,17 @@ async fn run_workflow_inner(
         }
         if topic.trim().is_empty() {
             topic = state.topic.clone();
+        }
+        if ctx.root_wf_id.is_none() {
+            if let Some(session_id) = ctx.session_id.as_deref() {
+                choice_recoveries = crate::pending_ask::answered_for_session(&ctx.cwd, session_id)
+                    .into_iter().filter(|rec| rec.wf_id == rid).collect();
+                for rec in &choice_recoveries {
+                    if let Some(answer) = &rec.answer {
+                        state.answers.entry(rec.question.clone()).or_insert_with(|| answer.clone());
+                    }
+                }
+            }
         }
         resume = Some(state);
     }
@@ -11406,7 +11439,12 @@ async fn run_workflow_inner(
     // 名下，供各 step 的 runner 在起跑时消费。嵌套 run 的 root_wf_id 已经在
     // ctx 里（指向外层），不在这里重复 adopt。
     if let (Some(rid), None) = (resume_wf_id, ctx.root_wf_id.as_deref()) {
-        crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
+        if choice_recoveries.is_empty() {
+            crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
+        } else {
+            crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
+                .map_err(|error| format!("无法复制续跑检查点 {rid}: {error}"))?;
+        }
     }
 
     // 嵌套 run 起跑即登记自己的 wf_id 到**根** run 的 inflight 目录：
@@ -11605,6 +11643,19 @@ async fn run_workflow_inner(
             ),
         });
     }
+    if !choice_recoveries.is_empty() {
+        let checkpoint = load_checkpoint(&ctx.cwd, &wf_id)?;
+        for rec in &choice_recoveries {
+            if checkpoint.answers.get(&rec.question) != rec.answer.as_ref() {
+                return Err(format!("续跑检查点没有保存选择 {} 的答案", rec.choice_id));
+            }
+            crate::pending_ask::advance_recovery(&ctx.cwd, &rec.choice_id, &wf_id)
+                .map_err(|error| format!("无法保存选择 {} 的续跑位置: {error}", rec.choice_id))?;
+        }
+        if let Some(previous) = resume_wf_id {
+            crate::step_journal::remove_root(&ctx.cwd, previous);
+        }
+    }
     let _ = ctx.event_tx.send(ChatEvent::WorkflowStarted {
         name: name.clone(),
         topic: topic.clone(),
@@ -11649,13 +11700,17 @@ async fn run_workflow_inner(
             }
         }
     }
-    let answer_log = Arc::new(AnswerLog::new(
+    let mut answer_log = AnswerLog::new(
         &ctx.cwd,
         &wf_id,
         ctx.session_id.clone(),
         ctx.root_wf_id.clone(),
         preloaded,
-    ));
+    );
+    answer_log.ask_wait = ask_wait.unwrap_or_else(|| {
+        crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone())
+    });
+    let answer_log = Arc::new(answer_log);
     let engine = async {
         if uses_dag {
             run_workflow_dag(wf, &topic, ctx, &wf_id, &ckpt, resume.as_ref(), &answer_log).await
@@ -11684,7 +11739,7 @@ async fn run_workflow_inner(
         }
     }
 
-    match outcome {
+    let result = match outcome {
         WfOutcome::Ok(last_output, keyed_outputs) => {
             // 暂存提升：只有创建者（顶层 run）在这里收尾；嵌套 run 的
             // created_staging 是 None，草稿继续留给外层终审。
@@ -11725,6 +11780,11 @@ async fn run_workflow_inner(
             Ok((last_output, keyed_outputs))
         }
         WfOutcome::Cancelled => {
+            if ctx.root_wf_id.is_none() {
+                if let Some(session_id) = ctx.session_id.as_deref() {
+                    crate::pending_ask::cancel_unanswered_run(&ctx.cwd, session_id, &wf_id);
+                }
+            }
             if let Some(st) = &created_staging {
                 let _ = ctx.event_tx.send(ChatEvent::Status {
                     message: format!(
@@ -11739,7 +11799,7 @@ async fn run_workflow_inner(
             let summary = format!("{CANCELLED_BY_USER_PREFIX}（wf_id={wf_id}）");
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name,
-                wf_id,
+                wf_id: wf_id.clone(),
                 status: "cancelled".into(),
                 summary: summary.clone(),
             });
@@ -11774,13 +11834,23 @@ async fn run_workflow_inner(
             );
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name,
-                wf_id,
+                wf_id: wf_id.clone(),
                 status: "failed".into(),
                 summary: msg.clone(),
             });
             Err(msg)
         }
+    };
+    if ctx.root_wf_id.is_none() {
+        if let Some(session_id) = ctx.session_id.as_deref() {
+            for record in crate::pending_ask::answered_for_session(&ctx.cwd, session_id) {
+                if record.wf_id == wf_id {
+                    crate::pending_ask::finish_recovery(&ctx.cwd, &record.choice_id);
+                }
+            }
+        }
     }
+    result
 }
 
 /// step 级工具过滤：`step_tools` 为空 → 角色全集；非空 → 求交集
@@ -13029,6 +13099,9 @@ struct SpeakerOut {
 }
 
 async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> {
+    if !inp.answer_log.wait_for_work(&inp.cancel_flag, inp.turn_cancel_flag.as_deref()).await {
+        return Err(StepFail::Cancelled);
+    }
     let speaker = inp.speaker.clone();
     // 分派单元预算（runaway 兜底，见 [`DispatchBudget`]）。
     //
@@ -13102,7 +13175,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     //
     // guard 随本函数退出自动摘除登记，所以 `is_active(sub_id)` 等价于
     // 「这条分派还在跑」，UI 据此决定是否显示菜单项。
-    let ask_wait = crate::choice::AskWaitScope::default();
+    let ask_wait = inp.answer_log.ask_wait.clone();
     let (sub_cancel_flag, _sub_cancel_guard) = match &sub_id {
         Some(id) => (
             Some(crate::sub_cancel::register_for_session(
@@ -13181,6 +13254,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     // 探针随旧 sink 一起留着，心跳继续累计）。用于「无进展」判定——
     // 3h 墙钟只知道跑了多久，不知道它还在不在动。
     let mut step_probe: Option<Arc<crate::activity::ActivityProbe>> = None;
+    let step_timeout_s = inp
+        .hard_timeout_secs
+        .unwrap_or_else(crate::controller::specialist_timeout_secs);
+    let step_budget = std::time::Duration::from_secs(step_timeout_s);
+    let mut dispatch_clock = None;
     let result: Result<SpeakerOut, StepFail> = loop {
         // 2. Runner：patch 续作复用 held_runner；首发与 restart 重建
         //    （全新 subagent，无跨次记忆）+ sink + gate。
@@ -13251,7 +13329,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 sub_id: sub_id.clone(),
                             }),
                         ])));
-                    r = r.with_sink(specialist_sink);
+                    r = r.with_sink(specialist_sink).with_activity_probe(step_activity);
                 }
                 if let Some(gate) = inp.advisor_gate.clone() {
                     r = r.with_gate_config(gate_for_step(gate, inp.step_has_output_contract));
@@ -13309,20 +13387,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         }
         let prompt = prompt_for_turn.clone();
         let cancel = inp.cancel_flag.clone();
-        // 循环内 deadline（对齐 oh-my-pi）：在 runner 被 move 进 spawn 之前设好。
-        // 墙钟只做兜底（默认数小时，见 specialist_timeout_secs）；常规的「这一步
-        // 该收手了」由请求次数预算判定。
-        let step_timeout_s = inp
-            .hard_timeout_secs
-            .unwrap_or_else(crate::controller::specialist_timeout_secs);
-        let graceful_timeout_s = if inp.hard_timeout_secs.is_some() {
-            step_timeout_s.saturating_sub(step_timeout_s.min(5)).max(1)
-        } else {
-            step_timeout_s
-        };
-        runner.set_deadline(
-            std::time::Instant::now() + std::time::Duration::from_secs(graceful_timeout_s),
-        );
+        // A return-review redo shares the original dispatch budget.
+        let attempt_clock = dispatch_clock.get_or_insert_with(|| ask_wait.since_now()).clone();
+        runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
         let mut run_handle = tokio::spawn(async move {
@@ -13354,18 +13421,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             .unwrap_or_else(crate::controller::specialist_warn_secs);
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_s));
         tokio::pin!(timeout);
-        // 只有 step 显式配置 hard_timeout_secs 才启用 outer abort；旧 workflow
-        // 仍沿用全局 runner deadline，不改变历史运行时长语义。
-        let hard_timeout = async {
-            match inp.hard_timeout_secs {
-                Some(secs) => tokio::time::sleep(std::time::Duration::from_secs(secs)).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
+        let hard_timeout = attempt_clock.wait_for_active_budget(Some(step_budget));
         tokio::pin!(hard_timeout);
         // step 实际起跑时刻：TimeoutWarning 复发时据此报真实已跑秒数
         // （而不是每次都报一个 soft_timeout_secs 的固定值）。
-        let step_started = tokio::time::Instant::now();
         let attempt: Result<(String, usize, String), StepFail>;
         loop {
             tokio::select! {
@@ -13554,34 +13613,23 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 break;
                             }
                             if let crate::error::AgentError::DeadlineExceeded {
-                                elapsed_secs,
                                 tool_rounds,
                                 last_tool,
-                                partial,
+                                ..
                             } = &e
                             {
-                                // 已有正文：降级采纳并显式标注截断（同死循环熔断）。
-                                // 截断标记会让后续校验的重试批注说清「是超时截断」，
-                                // 而不是只报一个内容层面的验收错误。
-                                if let Some((notice, adopted)) = degrade_partial_on_break(
-                                    &speaker,
-                                    &inp.step_id,
-                                    &format!("执行超时（已运行 {elapsed_secs}s）"),
-                                    partial,
-                                ) {
-                                    let _ = inp
-                                        .event_tx
-                                        .send(ChatEvent::Status { message: notice });
-                                    attempt = Ok((adopted, tool_count, tool_summary));
-                                    break;
-                                }
+                                let elapsed_secs = attempt_clock.active_elapsed().as_secs();
                                 let last_info = last_tool
                                     .as_ref()
                                     .map(|t| format!("，最后调用的工具是 '{t}'"))
                                     .unwrap_or_default();
-                                attempt = Err(StepFail::Failed(format!(
-                                    "subagent '{speaker}' 执行超时（已运行 {elapsed_secs}s，完成了 {tool_rounds} 轮工具调用{last_info}，未能及时输出正文）"
+                                attempt = Err(StepFail::TimedOut(format!(
+                                    "workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"
                                 )));
+                                break;
+                            }
+                            if matches!(e, crate::error::AgentError::DispatchTimeBudget { .. }) {
+                                attempt = Err(StepFail::TimedOut(e.to_string()));
                                 break;
                             }
                             if let Some(detail) = context_overflow_detail(&e) {
@@ -13610,27 +13658,13 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                 }
                 _ = &mut hard_timeout => {
                     run_handle.abort();
+                    let _ = (&mut run_handle).await;
                     let summary = format!(
-                        "workflow step '{}' speaker '{}' 超过 {}s 硬上限，已中止；请缩小任务范围或提高 hard_timeout_secs",
-                        inp.step_id, speaker, step_timeout_s
+                        "workflow/dispatch_budget: step '{}' speaker '{}' 执行超时（有效工作 {}s，上限 {}s）",
+                        inp.step_id, speaker, attempt_clock.active_elapsed().as_secs(), step_timeout_s
                     );
-                    let _ = inp.event_tx.send(ChatEvent::RoleFinished {
-                        role_id: speaker.clone(),
-                        detail: format!("timed out after {step_timeout_s}s"),
-                        status: "timeout".into(),
-                        sub_id: sub_id.clone(),
-                    });
-                    if let Some(id) = &sub_id {
-                        let _ = inp.event_tx.send(ChatEvent::DelegateFinished {
-                            from_role: "manager".into(),
-                            to_role: speaker.clone(),
-                            status: "timeout".into(),
-                            summary: summary.clone(),
-                            sub_id: id.clone(),
-                            wf_id: Some(inp.wf_id.clone()),
-                        });
-                    }
-                    return Err(StepFail::Failed(summary));
+                    attempt = Err(StepFail::TimedOut(summary));
+                    break;
                 }
                 _ = &mut timeout => {
                     // 本次分派正挂起等用户回答，暂停提醒
@@ -13663,7 +13697,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     // 这条提醒本身不硬杀；真实硬兜底是 step_timeout_s 对应
                     // 的 runner deadline。常规收手优先由请求预算、三元组
                     // 重复错误和工具循环检测触发，避免用短墙钟误杀健康长任务。
-                    let elapsed_secs = step_started.elapsed().as_secs();
+                    let elapsed_secs = attempt_clock.active_elapsed().as_secs();
                     let _ = inp.event_tx.send(ChatEvent::TimeoutWarning {
                         role_id: speaker.clone(),
                         elapsed_secs,
@@ -13693,7 +13727,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 .agent_pause_gate
                                 .as_ref()
                                 .is_some_and(|g| g.is_paused());
-                        if waiting {
+                        if waiting || probe.model_io_in_flight() {
                             probe.touch();
                         } else if let Some(limit) = crate::activity::stall_timeout() {
                             let idle = probe.idle();
@@ -13938,10 +13972,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         }
     };
 
-    // step 到终态就摘掉快照——成功产出已经由 checkpoint 的 Step 记录接管，
-    // 失败是确定性结局、后续重试要全新 subagent。只有「进程被杀/被取消
-    // drop」这种没走到这里的场景才留得住快照，那正是续跑要恢复的。
-    crate::step_journal::clear_step(&inp.cwd, &journal_root, &journal_key);
+    // A timeout keeps the last completed tool exchange for checkpoint resume.
+    if !matches!(result, Err(StepFail::TimedOut(_))) {
+        crate::step_journal::clear_step(&inp.cwd, &journal_root, &journal_key);
+    }
     // 5. 收尾事件（RoleTurn 由引擎的 WorkflowTurn 承担，不重复发）。
     match &result {
         Ok(out) => {
@@ -13963,8 +13997,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                 });
             }
         }
-        Err(failure @ (StepFail::Failed(_) | StepFail::ContextOverflow(_))) => {
+        Err(failure @ (StepFail::Failed(_) | StepFail::ContextOverflow(_) | StepFail::TimedOut(_))) => {
             let msg = failure.message();
+            let status = if matches!(failure, StepFail::TimedOut(_)) { "timeout" } else { "failed" };
             // 失败时 sub_sink 的 trace 在 TurnEnd 前断了——补写终结
             // 事件，让子会话日志有明确结尾（同 delegate 路径）。
             if let Some(sink) = &sub_sink {
@@ -14000,14 +14035,14 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             let _ = inp.event_tx.send(ChatEvent::RoleFinished {
                 role_id: speaker.clone(),
                 detail: format!("error: {msg}"),
-                status: "failed".into(),
+                status: status.into(),
                 sub_id: sub_id.clone(),
             });
             if let Some(id) = &sub_id {
                 let _ = inp.event_tx.send(ChatEvent::DelegateFinished {
                     from_role: "manager".into(),
                     to_role: speaker.clone(),
-                    status: "failed".into(),
+                    status: status.into(),
                     summary: msg.clone(),
                     sub_id: id.clone(),
                     wf_id: Some(inp.wf_id.clone()),
@@ -14177,6 +14212,9 @@ async fn run_workflow_serial(
         let mut material_refreshed = false;
         let mut idx = 0;
         while idx < wf.steps.len() {
+            if !answer_log.wait_for_work(&ctx.cancel_flag, ctx.turn_cancel_flag.as_deref()).await {
+                return WfOutcome::Cancelled;
+            }
             let step = &wf.steps[idx];
             if wf.name == "learn_loop" {
                 if let Err(e) = ensure_learn_lock(&mut learn_lock, &vars, ctx) {
@@ -14791,6 +14829,7 @@ async fn run_workflow_serial(
                     step.export.clone(),
                     wf_id.to_string(),
                     step.id.clone(),
+                    answer_log.ask_wait.clone(),
                     // 首轮才允许断点续跑（真的跑到一半挂了）。返工轮必须
                     // 从头跑，否则骨架步被跳过、扇出全命中 skip_fresh，
                     // 子流程「成功」交回同一份旧产物，父级重判必再驳回。
@@ -15115,7 +15154,7 @@ async fn run_workflow_serial(
                                 step.id, speaker, context_overflow_restarts, detail
                             ));
                         }
-                        Err(StepFail::Failed(e)) => {
+                        Err(StepFail::Failed(e) | StepFail::TimedOut(e)) => {
                             return WfOutcome::speaker_failed(
                                 &step.id,
                                 &speaker,
@@ -15905,6 +15944,7 @@ enum StepFail {
     /// exceeded. This is kept distinct from ordinary failures so a step
     /// may opt into a fresh, file-based restart.
     ContextOverflow(String),
+    TimedOut(String),
     Failed(String),
 }
 
@@ -15913,7 +15953,7 @@ impl StepFail {
         match self {
             Self::Cancelled => "cancelled".to_string(),
             Self::ContextOverflow(detail) => format!("context overflow: {detail}"),
-            Self::Failed(message) => message.clone(),
+            Self::Failed(message) | Self::TimedOut(message) => message.clone(),
         }
     }
 }
@@ -16350,7 +16390,7 @@ async fn run_dag_step(
     StepFail,
 > {
     let step = &inp.wf.steps[inp.step_idx];
-    if inp.cancel_flag.load(Ordering::SeqCst) {
+    if !inp.answer_log.wait_for_work(&inp.cancel_flag, inp.turn_cancel_flag.as_deref()).await {
         return Err(StepFail::Cancelled);
     }
     let first_role = step.roles().first().cloned().unwrap_or_default();
@@ -16417,6 +16457,7 @@ async fn run_dag_step(
             step.export.clone(),
             inp.wf_id.clone(),
             step.id.clone(),
+            inp.answer_log.ask_wait.clone(),
             // 与串行引擎同一条规则：返工轮从头跑，不吃旧 checkpoint。
             inp.round == 0,
         )
@@ -16593,6 +16634,7 @@ async fn run_dag_step(
                     return Err(match e {
                         StepFail::Cancelled => StepFail::Cancelled,
                         StepFail::ContextOverflow(detail) => StepFail::ContextOverflow(detail),
+                        StepFail::TimedOut(msg) => StepFail::TimedOut(msg),
                         StepFail::Failed(msg) => StepFail::Failed(format!(
                             "step '{}' speaker '{}': {msg}",
                             step.id, speaker
@@ -17491,7 +17533,7 @@ async fn run_workflow_dag(
                             format!("context overflow: {detail}"),
                         );
                     }
-                    Ok(Err((step_id, StepFail::Failed(msg)))) => {
+                    Ok(Err((step_id, StepFail::Failed(msg) | StepFail::TimedOut(msg)))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
                         return WfOutcome::step_failed(step_id, msg);
@@ -25983,6 +26025,37 @@ max_iterations = 3
         assert_eq!(state.answers.get("选哪个？").map(String::as_str), Some("B"));
     }
 
+    #[tokio::test]
+    async fn workflow_step_hard_limit_ends_a_pending_model_call_without_retry() {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(openai_body("too late"))
+                    .set_delay(std::time::Duration::from_secs(2)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "deadline_regression"
+[[steps]]
+id = "review"
+role = "worker"
+task = "review the sources"
+output_key = "verdict"
+hard_timeout_secs = 1
+max_retries = 2
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
+        let err = run_workflow(&wf, "review", &ctx).await.expect_err("the hard limit must end the call");
+        assert!(err.contains("workflow/dispatch_budget"), "{err}");
+        assert!(err.contains("上限 1s"), "{err}");
+        assert!(err.contains("已完成 0/1 步"), "{err}");
+    }
+
     /// 端到端接线验证：真实 workflow run 里，speaker 调阻塞 `ask`、
     /// 用户作答后，答案必须出现在该 run 的 checkpoint 里。
     ///
@@ -26050,6 +26123,7 @@ id = "interview"
 role = "worker"
 task = "先问用户：{{topic}}"
 output_key = "user_profile"
+hard_timeout_secs = 1
 "#,
         )
         .unwrap();
@@ -26061,6 +26135,9 @@ output_key = "user_profile"
         let answerer = tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
                 if let ChatEvent::ChoiceRequested { choice_id, .. } = ev {
+                    // This is longer than the speaker's hard limit. User
+                    // waiting must not consume that limit.
+                    tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
                     crate::choice::resolve(&choice_id, "改源码/做实现".to_string());
                     return true;
                 }
@@ -35128,7 +35205,7 @@ skip_fresh = "out/{{item_id}}.txt"
 
         let ctx = ctx_at(&server.uri(), root.to_path_buf());
         // 直接跑内层：模拟「续跑时产物已新鲜」。
-        let (out, keyed) = run_workflow_inner(&inner, "测试", &ctx, None, None)
+        let (out, keyed) = run_workflow_inner(&inner, "测试", &ctx, None, None, None)
             .await
             .expect("全 skip_fresh 时应成功且产出非空");
         let _ = out;

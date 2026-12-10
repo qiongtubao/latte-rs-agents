@@ -60,7 +60,7 @@ pub enum ToolCallErrorKind {
     /// 路径/换参数。（日志事故：ENOENT、Tool not found 这类错误被
     /// 原样重试一次再失败，96 次 ToolRetry 0 次恢复。）
     PermanentExec { reason: String },
-    /// 工具内部 timeout。瞬时错误，重试一次。
+    /// 工具超时，可能已产生副作用。
     Timeout,
 }
 
@@ -143,6 +143,40 @@ pub enum WaitPolicy {
     /// Return `AgentError::ModelsUnavailable` immediately. The error
     /// carries `next_retry_in` so the caller can decide when to retry.
     NoWait,
+}
+
+/// Shared by request admission, cooldown handling, and the workflow monitor.
+struct DispatchTimeBudget {
+    clock: crate::choice::AskWaitScope,
+    limit: Duration,
+    requests_started: std::sync::atomic::AtomicUsize,
+}
+
+impl DispatchTimeBudget {
+    fn remaining(&self) -> Duration {
+        self.limit.saturating_sub(self.clock.active_elapsed())
+    }
+
+    fn admit(&self, delay: Duration, phase: &'static str, cause: String) -> AgentResult<()> {
+        if delay >= self.remaining() {
+            return Err(AgentError::DispatchTimeBudget {
+                phase,
+                elapsed_ms: self.clock.active_elapsed().as_millis(),
+                limit_ms: self.limit.as_millis(),
+                delay_ms: delay.as_millis(),
+                requests: self.requests_started.load(std::sync::atomic::Ordering::Relaxed),
+                cause,
+            });
+        }
+        Ok(())
+    }
+
+    async fn admit_model_request(&self) -> AgentResult<()> {
+        self.clock.wait_until_answered().await;
+        self.admit(Duration::ZERO, "model/admission", String::new())?;
+        self.requests_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 // ─── ModelClient ──────────────────────────────────────────────────────────
@@ -369,6 +403,16 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
     ) -> AgentResult<Completion> {
+        self.chat_with_budget(messages, params, wait, None).await
+    }
+
+    async fn chat_with_budget(
+        &self,
+        messages: &[Message],
+        params: Option<&GenerateParams>,
+        wait: WaitPolicy,
+        budget: Option<&DispatchTimeBudget>,
+    ) -> AgentResult<Completion> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
         let mut failures: Vec<(String, String)> = Vec::with_capacity(self.model_chain.len());
@@ -409,6 +453,9 @@ impl Agent {
                     },
                 ));
                 continue;
+            }
+            if let Some(budget) = budget {
+                budget.admit_model_request().await?;
             }
             match mc.client.chat(messages, p).await {
                 Ok(c) => {
@@ -470,13 +517,14 @@ impl Agent {
 
         if wait == WaitPolicy::WaitAndRetry {
             if let Some(d) = earliest {
+                if let Some(budget) = budget {
+                    budget.admit(d, "model/cooldown", failures.iter().map(|(model, failure)| format!("{model}: {failure}")).collect::<Vec<_>>().join("；"))?;
+                }
                 tokio::time::sleep(d).await;
-                // After waiting, retry the highest-priority usable model once
-                // （余额不足的账户不算：重试它毫无意义）。
-                if let Some(mc) = self.model_chain.iter().find(|mc| {
-                    crate::billing::blocked(&mc.model).is_none()
-                        && crate::credentials::blocked(&mc.model).is_none()
-                }) {
+                if let Some(budget) = budget {
+                    budget.admit_model_request().await?;
+                }
+                if let Some(mc) = self.model_chain.iter().find(|mc| mc.is_available()) {
                     match mc.client.chat(messages, p).await {
                         Ok(c) => {
                             if let Some(reason) = completion_rejection_reason(&c) {
@@ -540,6 +588,15 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
     ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
+        self.chat_stream_with_budget(messages, params, None).await
+    }
+
+    async fn chat_stream_with_budget(
+        &self,
+        messages: &[Message],
+        params: Option<&GenerateParams>,
+        budget: Option<&DispatchTimeBudget>,
+    ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
         let mut failures: Vec<(String, String)> = Vec::with_capacity(self.model_chain.len());
@@ -579,6 +636,9 @@ impl Agent {
                     },
                 ));
                 continue;
+            }
+            if let Some(budget) = budget {
+                budget.admit_model_request().await?;
             }
             match mc.client.chat_stream(messages, p).await {
                 Ok(rx) => {
@@ -1752,7 +1812,8 @@ pub struct AgentRunner {
     /// 照样弹出 `TimeoutWarning`（900s）——用户看到的是「它卡住了」，
     /// 真相是「它在等你」，而且再等下去会撞 3h 硬上限把整步判死。
     deadline: Option<Deadline>,
-    dispatch_deadline: Option<(crate::choice::AskWaitScope, Duration)>,
+    dispatch_deadline: Option<DispatchTimeBudget>,
+    activity_probe: Option<Arc<crate::activity::ActivityProbe>>,
     /// 单个 turn 的模型请求次数预算（软上限）。见 [`AgentRunner::set_request_budget`]。
     request_budget: Option<usize>,
     /// 单个 turn 最多允许启动多少个模型发出的工具调用。检查发生在整批
@@ -3340,6 +3401,7 @@ async fn run_one_tool_call(
     token_budget: Option<Arc<SharedTokenBudget>>,
     token_budget_ceiling: Option<u64>,
     output_truncated: bool,
+    ask_wait: Option<crate::choice::AskWaitScope>,
 ) -> OneCallResult {
     use crate::trace::{ToolStatus, TraceEvent};
     let resolved_name = tc.name.clone();
@@ -3365,6 +3427,9 @@ async fn run_one_tool_call(
     let mut executed_ok = false;
 
     while attempt < max_attempts {
+        if let Some(wait) = &ask_wait {
+            wait.wait_until_answered().await;
+        }
         attempt += 1;
         // 1. parse args
         let mut tc_args = tc.args.clone();
@@ -3660,6 +3725,7 @@ impl AgentRunner {
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
+            activity_probe: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -3717,6 +3783,7 @@ impl AgentRunner {
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
+            activity_probe: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -3766,6 +3833,7 @@ impl AgentRunner {
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
+            activity_probe: None,
             request_budget: None,
             max_tool_calls: None,
             shared_token_budget: None,
@@ -3902,6 +3970,21 @@ impl AgentRunner {
         }
         self.agent_pause_gate = Some(gate);
         self
+    }
+
+    async fn wait_for_model_retry(&self, error: &AgentError, attempt: u32) -> AgentResult<bool> {
+        if let (Some(budget), AgentError::ModelsUnavailable { next_retry_in: Some(delay), .. }) =
+            (&self.dispatch_deadline, error)
+        {
+            if attempt >= auto_pause_max_retries() {
+                return Ok(false);
+            }
+            let delay = auto_pause_backoff(attempt, *delay);
+            budget.admit(delay, "model/backoff", model_failures_summary(error))?;
+            tokio::time::sleep(delay).await;
+            return Ok(true);
+        }
+        Ok(self.pause_wait_model_unavailable(error, attempt).await)
     }
 
     /// 模型全链不可用（`ModelsUnavailable`）时的自动暂停。
@@ -4084,6 +4167,9 @@ impl AgentRunner {
     /// 上限：用户按 ⏸ 是显式意图，默认不自动恢复；无人值守场景可用
     /// 这个 env 配上限。
     async fn park_if_paused(&self, site: &str) {
+        if let Some(budget) = &self.dispatch_deadline {
+            budget.clock.wait_until_answered().await;
+        }
         let Some(gate) = self.agent_pause_gate.clone() else {
             return;
         };
@@ -4421,6 +4507,7 @@ impl AgentRunner {
                     let token_budget_ceiling = self.shared_token_budget_ceiling;
                     let tc_c = tc.clone();
                     let sem_c = sem.clone();
+                    let ask_wait = self.dispatch_deadline.as_ref().map(|budget| budget.clock.clone());
                     set.spawn(async move {
                         let _permit = sem_c.acquire().await;
                         let r = std::panic::AssertUnwindSafe(run_one_tool_call(
@@ -4437,6 +4524,7 @@ impl AgentRunner {
                             token_budget_c,
                             token_budget_ceiling,
                             output_truncated,
+                            ask_wait,
                         ))
                         .catch_unwind()
                         .await;
@@ -4509,6 +4597,7 @@ impl AgentRunner {
                         self.shared_token_budget.clone(),
                         self.shared_token_budget_ceiling,
                         output_truncated,
+                        self.dispatch_deadline.as_ref().map(|budget| budget.clock.clone()),
                     )
                     .await,
                 );
@@ -4885,10 +4974,19 @@ impl AgentRunner {
         self.dispatch_deadline = None;
     }
 
+    pub(crate) fn with_activity_probe(mut self, probe: Arc<crate::activity::ActivityProbe>) -> Self {
+        self.activity_probe = Some(probe);
+        self
+    }
+
     /// Use the same active-work clock for the runner and its dispatch watchdog.
     pub fn set_dispatch_deadline(&mut self, clock: crate::choice::AskWaitScope, budget: Duration) {
         self.deadline = None;
-        self.dispatch_deadline = Some((clock, budget));
+        self.dispatch_deadline = Some(DispatchTimeBudget {
+            clock,
+            limit: budget,
+            requests_started: std::sync::atomic::AtomicUsize::new(0),
+        });
     }
 
     /// Get a reference to the agent.
@@ -5452,7 +5550,7 @@ impl AgentRunner {
                 || self
                     .dispatch_deadline
                     .as_ref()
-                    .is_some_and(|(clock, budget)| clock.active_elapsed() >= *budget);
+                    .is_some_and(|budget| budget.remaining().is_zero());
             if expired {
                 tracing::info!(
                     round,
@@ -5637,6 +5735,8 @@ impl AgentRunner {
                     break;
                 }
             };
+            let activity_probe = self.activity_probe.clone();
+            let model_io = activity_probe.as_deref().map(crate::activity::ActivityProbe::begin_model_io);
             let completion = if self.is_stream_mode() {
                 // Stream 模式：逐 Delta 消费，发 ModelDelta trace 让 UI 逐 token 渲染。
                 // Done 携带完整 tool_calls + usage，组装成 Completion 后下游工具循环零改动。
@@ -5662,13 +5762,17 @@ impl AgentRunner {
                     let mut rx = loop {
                         match self
                             .agent
-                            .chat_stream(&messages, chat_params.as_ref())
+                            .chat_stream_with_budget(
+                                &messages,
+                                chat_params.as_ref(),
+                                self.dispatch_deadline.as_ref(),
+                            )
                             .await
                         {
                             Ok(rx) => break rx,
                             Err(e @ AgentError::ModelsUnavailable { .. }) => {
                                 let overflow = failures_include_context_overflow(&e);
-                                if !self.pause_wait_model_unavailable(&e, unavail_attempt).await {
+                                if !self.wait_for_model_retry(&e, unavail_attempt).await? {
                                     return Err(e);
                                 }
                                 unavail_attempt = unavail_attempt.saturating_add(1);
@@ -5857,10 +5961,15 @@ impl AgentRunner {
                             reload_after_park = false;
                             self.maybe_reload_models();
                         }
-                        let chat = self.agent.chat(
+                        let chat = self.agent.chat_with_budget(
                             &messages,
                             chat_params.as_ref(),
-                            WaitPolicy::WaitAndRetry,
+                            if self.dispatch_deadline.is_some() {
+                                WaitPolicy::NoWait
+                            } else {
+                                WaitPolicy::WaitAndRetry
+                            },
+                            self.dispatch_deadline.as_ref(),
                         );
                         tokio::pin!(chat);
                         let mut pause_wait = Box::pin(async {
@@ -5907,7 +6016,7 @@ impl AgentRunner {
                         Ok(c) => break c,
                         Err(e @ AgentError::ModelsUnavailable { .. }) => {
                             let overflow = failures_include_context_overflow(&e);
-                            if !self.pause_wait_model_unavailable(&e, unavail_attempt).await {
+                            if !self.wait_for_model_retry(&e, unavail_attempt).await? {
                                 return Err(e);
                             }
                             unavail_attempt = unavail_attempt.saturating_add(1);
@@ -5932,6 +6041,7 @@ impl AgentRunner {
                     }
                 }
             };
+            drop(model_io);
             let latency_ms = chat_start.elapsed().as_millis() as u64;
 
             let actual_usage = completion_usage(&completion);
@@ -9876,6 +9986,37 @@ mod tests {
         assert!(summary.contains("m1"), "{summary}");
         assert!(summary.contains("冷却中"), "{summary}");
         assert!(!summary.contains("（）"), "摘要不能是空括号：{summary}");
+    }
+
+    #[tokio::test]
+    async fn retry_wait_longer_than_dispatch_budget_does_not_send_another_post() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let agent = Agent::new_with_chain(
+            "budgeted".into(),
+            test_role(),
+            vec![model_at(&server, "limited")],
+            GenerateParams::default(),
+        ).unwrap();
+        let budget = DispatchTimeBudget {
+            clock: crate::choice::AskWaitScope::default(),
+            limit: Duration::from_secs(2),
+            requests_started: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = agent.chat_with_budget(
+            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget),
+        ).await.expect_err("429 backoff cannot fit in the dispatch budget");
+        assert!(matches!(err, AgentError::DispatchTimeBudget {
+            phase: "model/cooldown", requests: 1, cause, ..
+        } if cause.contains("429")));
     }
 
     #[tokio::test]
