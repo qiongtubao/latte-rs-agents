@@ -87,6 +87,7 @@ pub mod session;
 pub mod session_store;
 pub mod staging;
 pub mod step_journal;
+mod tool_effects;
 pub mod sub_cancel;
 pub mod subsession;
 mod subsession_disk;

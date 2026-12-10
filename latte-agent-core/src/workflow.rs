@@ -5573,12 +5573,28 @@ impl CheckpointState {
     }
 }
 
-/// Load and validate a checkpoint file for resume. `wf_id` comes from
-/// tool input, so reject anything that isn't a plain file name.
-pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, String> {
+fn validate_checkpoint_id(wf_id: &str) -> Result<(), String> {
     if wf_id.is_empty() || wf_id.contains('/') || wf_id.contains('\\') || wf_id.contains("..") {
         return Err(format!("invalid resume wf_id '{wf_id}'"));
     }
+    Ok(())
+}
+
+/// Refuse to replay a checkpoint when an earlier tool call may have changed state.
+pub fn check_tool_effects_for_resume(cwd: &Path, wf_id: &str) -> Result<(), String> {
+    validate_checkpoint_id(wf_id)?;
+    if crate::tool_effects::resume_block(cwd, wf_id)
+        .map_err(|error| format!("无法核实工具执行回执：{error}"))?
+    {
+        return Err("存在未核实或未进入检查点的工具执行，暂停续跑".into());
+    }
+    Ok(())
+}
+
+/// Load and validate a checkpoint file for resume. `wf_id` comes from
+/// tool input, so reject anything that isn't a plain file name.
+pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, String> {
+    validate_checkpoint_id(wf_id)?;
     let path = checkpoint_path(cwd, wf_id);
     let raw = std::fs::read_to_string(&path).map_err(|_| {
         format!(
@@ -11458,6 +11474,9 @@ async fn run_workflow_inner(
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
+            check_tool_effects_for_resume(&ctx.cwd, rid)?;
+        }
+        if ctx.root_wf_id.is_none() {
             if let Some(session_id) = ctx.session_id.as_deref() {
                 if let Some(reason) = crate::pending_ask::timeout_resume_block(&ctx.cwd, session_id, rid) {
                     return Err(reason.to_string());
@@ -11890,7 +11909,14 @@ async fn run_workflow_inner(
                 timeout,
                 ctx.session_id.as_deref().filter(|id| id.starts_with("ui-")),
             ) {
-                timeout.can_resume &= !uses_dag;
+                timeout.can_resume &= !uses_dag
+                    && matches!(crate::tool_effects::resume_block(&ctx.cwd, &wf_id), Ok(false));
+                if ctx.root_wf_id.is_none() {
+                    let summary = crate::tool_effects::timeout_summary(&ctx.cwd, &wf_id);
+                    if !summary.is_empty() {
+                        timeout.reason = format!("{}。{summary}", timeout.reason);
+                    }
+                }
                 let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed());
                 let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
                     &ctx.cwd, session_id, &wf_id, timeout.can_resume, &prompt,
@@ -26160,6 +26186,49 @@ max_retries = 2
         assert!(err.contains("workflow/dispatch_budget"), "{err}");
         assert!(err.contains("上限 1s"), "{err}");
         assert!(err.contains("已完成 0/1 步"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn web_timeout_reports_the_real_write_receipt_without_replaying() {
+        let server = wiremock::MockServer::start().await;
+        let write_call = serde_json::json!({"choices": [{
+            "index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "write-once", "type": "function", "function": {
+                    "name": "write", "arguments": r#"{"path":"output.md","content":"first and only write"}"#
+                }}]
+            }
+        }]});
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(write_call))
+            .up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("too late"))
+                .set_delay(std::time::Duration::from_secs(5)))
+            .mount(&server).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "write_timeout"
+[[steps]]
+id = "draft"
+role = "worker"
+tools = ["write"]
+task = "write a draft"
+output_key = "draft"
+hard_timeout_secs = 2
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_at(&server.uri());
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["write".into()];
+        let (mut ctx, _) = test_ctx_at(config, dir.path().to_path_buf());
+        let session_id = "ui-effect-regression";
+        ctx.session_id = Some(session_id.into());
+        let err = run_workflow(&wf, "draft", &ctx).await.unwrap_err();
+        assert!(err.contains("1 次写入的文件内容已核实"), "{err}");
+        assert!(err.contains("0 次已返回但尚未进入检查点"), "{err}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("output.md")).unwrap(), "first and only write");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let pending = crate::pending_ask::load_for_session(dir.path(), session_id);
+        assert!(!pending[0].timeout.as_ref().unwrap().can_resume);
+        assert!(pending[0].question.contains("1 次写入的文件内容已核实"));
     }
 
     #[tokio::test]

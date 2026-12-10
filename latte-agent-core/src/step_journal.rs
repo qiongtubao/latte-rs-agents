@@ -61,20 +61,23 @@ pub struct StepJournalCfg {
 
 impl StepJournalCfg {
     pub fn save(&self, messages: &[Message], tool_count: usize, tool_summaries: &[String]) {
-        save_step(
+        let saved = SavedStep {
+            prompt: self.prompt.clone(),
+            messages: messages.to_vec(),
+            tool_count,
+            tool_summaries: tool_summaries.to_vec(),
+        };
+        if let Err(error) = write_step(
             &self.cwd,
             &self.root,
             &self.key,
-            &SavedStep {
-                prompt: self.prompt.clone(),
-                messages: messages.to_vec(),
-                tool_count,
-                tool_summaries: tool_summaries.to_vec(),
-            },
-        );
+            &saved,
+        ).and_then(|()| crate::tool_effects::checkpoint(self, messages)) {
+            tracing::warn!(key = %self.key, %error, "step checkpoint could not reconcile tool receipts");
+        }
     }
 }
-fn inflight_dir(cwd: &Path, root_wf_id: &str) -> PathBuf {
+pub(crate) fn inflight_dir(cwd: &Path, root_wf_id: &str) -> PathBuf {
     cwd.join(".latte")
         .join("workflow-runs")
         .join(format!("{root_wf_id}.inflight"))
@@ -109,13 +112,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// 记录当前 step 的对话。失败只 warn：快照是恢复手段，不能拖垮运行。
 pub fn save_step(cwd: &Path, root_wf_id: &str, key: &str, saved: &SavedStep) {
-    let path = file(cwd, root_wf_id, "live-step", key);
-    let result = serde_json::to_vec(saved)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        .and_then(|bytes| write_atomic(&path, &bytes));
-    if let Err(e) = result {
-        tracing::warn!(key, error = %e, "step journal write failed (run continues)");
+    if let Err(error) = write_step(cwd, root_wf_id, key, saved) {
+        tracing::warn!(key, %error, "step journal write failed (run continues)");
     }
+}
+
+fn write_step(cwd: &Path, root_wf_id: &str, key: &str, saved: &SavedStep) -> std::io::Result<()> {
+    let path = file(cwd, root_wf_id, "live-step", key);
+    let bytes = serde_json::to_vec(saved)?;
+    write_atomic(&path, &bytes)
 }
 
 /// step 正常收尾（成功或确定性失败）后清掉自己的快照。
@@ -174,6 +179,8 @@ pub fn adopt(cwd: &Path, old_root: &str, new_root: &str) {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Some(rest) = name.strip_prefix("live-") {
             let _ = std::fs::rename(e.path(), new.join(format!("carry-{rest}")));
+        } else if name.starts_with("carry-effect.") {
+            let _ = std::fs::rename(e.path(), new.join(&name));
         }
     }
     let _ = std::fs::remove_dir_all(&old);

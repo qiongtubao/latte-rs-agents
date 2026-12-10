@@ -3410,6 +3410,7 @@ async fn run_one_tool_call(
     token_budget_ceiling: Option<u64>,
     output_truncated: bool,
     ask_wait: Option<crate::choice::AskWaitScope>,
+    journal: Option<crate::step_journal::StepJournalCfg>,
 ) -> OneCallResult {
     use crate::trace::{ToolStatus, TraceEvent};
     let resolved_name = tc.name.clone();
@@ -3568,8 +3569,24 @@ async fn run_one_tool_call(
         // 按目标文件互斥，挡住「并行 delegate 子代理 / 主 agent + 子代理」
         // 同时写同一文件的竞态。许可持到本次 execute 返回（作用域尾 drop）。
         let _write_permit = acquire_write_permit(&resolved_name, &input).await;
+        let tracked = journal.as_ref().filter(|_| crate::tool_effects::tracked(short_tool_name(&full_name)));
+        let operation = match tracked.map(|journal| crate::tool_effects::Operation::begin(
+            journal, &full_name, &tc.id, &input,
+        )).transpose() {
+            Ok(value) => value,
+            Err(error) => {
+                let reason = format!("执行回执无法保存，工具未执行：{error}");
+                final_outcome = Err((ToolCallErrorKind::PermanentExec { reason: reason.clone() }, reason));
+                break;
+            }
+        };
         let tool_start = Instant::now();
         let exec_result = tm.execute(&full_name, input.clone(), Some(ctx)).await;
+        if let (Some(operation), Some(journal)) = (operation, tracked) {
+            if let Err(error) = operation.finish(&journal.cwd, &input, &exec_result) {
+                tracing::warn!(tool = %full_name, %error, "tool returned but its execution receipt could not be updated");
+            }
+        }
         let tool_latency = tool_start.elapsed().as_millis() as u64;
         normalized_args = serde_json::to_string(&canonical_json(&input))
             .unwrap_or_else(|_| normalize_tool_args(&tc.args));
@@ -3679,7 +3696,7 @@ async fn run_one_tool_call(
             Ok(_) => break,
             Err((k, _)) => k.clone(),
         };
-        let retrying = retry_policy.retryable(&current_kind) && attempt < max_attempts;
+        let retrying = tracked.is_none() && retry_policy.retryable(&current_kind) && attempt < max_attempts;
         sink.emit(TraceEvent::ToolRetry {
             meta: meta.refreshed(),
             name: tc.name.clone(),
@@ -4516,6 +4533,7 @@ impl AgentRunner {
                     let tc_c = tc.clone();
                     let sem_c = sem.clone();
                     let ask_wait = self.dispatch_deadline.as_ref().map(|budget| budget.clock.clone());
+                    let journal = self.step_journal.clone();
                     set.spawn(async move {
                         let _permit = sem_c.acquire().await;
                         let r = std::panic::AssertUnwindSafe(run_one_tool_call(
@@ -4533,6 +4551,7 @@ impl AgentRunner {
                             token_budget_ceiling,
                             output_truncated,
                             ask_wait,
+                            journal,
                         ))
                         .catch_unwind()
                         .await;
@@ -4606,6 +4625,7 @@ impl AgentRunner {
                         self.shared_token_budget_ceiling,
                         output_truncated,
                         self.dispatch_deadline.as_ref().map(|budget| budget.clock.clone()),
+                        self.step_journal.clone(),
                     )
                     .await,
                 );

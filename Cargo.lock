@@ -1216,6 +1216,7 @@ dependencies = [
  "latte-rs-agent-tools",
  "parking_lot",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_path_to_error",

@@ -2588,6 +2588,8 @@ async fn spawn_workflow_resume_for_choice(
         return Err(ApiError { status: 409, message: "workflow is waiting for a user answer".into() });
     }
     let ckpt = load_checkpoint(&cwd, &wf_id).map_err(ApiError::not_found)?;
+    latte_agent_core::workflow::check_tool_effects_for_resume(&cwd, &wf_id)
+        .map_err(|message| ApiError { status: 409, message })?;
     let wf = load_workflow(&ckpt.workflow_name, &cwd)
         .or_else(|_| load_workflow(&ckpt.workflow_name, &b.cwd))
         .map_err(ApiError::not_found)?;
