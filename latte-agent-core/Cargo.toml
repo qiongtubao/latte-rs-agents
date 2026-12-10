@@ -14,7 +14,7 @@ latte-ai = { workspace = true }
 latte-rs-agent-tools = { workspace = true }
 
 tokio = { workspace = true }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 futures = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }

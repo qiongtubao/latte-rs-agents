@@ -206,6 +206,7 @@ pub(crate) async fn chat_choice_answer(
         // 未完成"，不要按 404 降级成普通消息（那会让答案走错通道）。
         O::PartiallyCollected => StatusCode::ACCEPTED.into_response(),
         O::TimeoutAnalysis(analysis) => Json(serde_json::json!({"analysis": analysis})).into_response(),
+        O::TimeoutWritesVerified(count) => Json(serde_json::json!({"verified_writes": count})).into_response(),
         // 既没有等待方也没有可恢复的落盘记录 → 前端降级成普通消息。
         O::NotFound => StatusCode::NOT_FOUND.into_response(),
         // 记录有效但续跑起不来（workflow 定义被删等）。答案已经在

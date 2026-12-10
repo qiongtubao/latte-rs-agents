@@ -128,6 +128,40 @@ pub fn clear_step(cwd: &Path, root_wf_id: &str, key: &str) {
     let _ = std::fs::remove_file(file(cwd, root_wf_id, "live-step", key));
 }
 
+pub(crate) fn saved_step(cwd: &Path, root: &str, key: &str) -> Option<SavedStep> {
+    let live = file(cwd, root, "live-step", key);
+    let bytes = std::fs::read(live).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            std::fs::read(file(cwd, root, "carry-step", key))
+        } else {
+            Err(error)
+        }
+    }).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Keep the exact fan-out input used by a recoverable parallel run.
+pub(crate) fn record_parallel_input(
+    cwd: &Path,
+    root: &str,
+    step: &str,
+    items: &[(String, String)],
+) -> std::io::Result<()> {
+    let input = serde_json::to_vec(items)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    let fingerprint = serde_json::to_vec(digest.as_ref())?;
+    let live = file(cwd, root, "live-parallel-input", step);
+    let inherited = file(cwd, root, "carry-parallel-input", step);
+    match std::fs::read(&live).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound { std::fs::read(inherited) } else { Err(error) }
+    }) {
+        Ok(previous) if previous == fingerprint => Ok(()),
+        Ok(_) => Err(std::io::Error::other("扇出输入已变化，不能复用原分支结果")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => write_atomic(&live, &fingerprint),
+        Err(error) => Err(error),
+    }
+}
+
 /// 取走续跑带来的快照（读取即消费）。`prompt` 不一致 / 文件损坏 → None。
 pub fn take_carried_step(
     cwd: &Path,
@@ -179,7 +213,7 @@ pub fn adopt(cwd: &Path, old_root: &str, new_root: &str) {
         let name = e.file_name().to_string_lossy().into_owned();
         if let Some(rest) = name.strip_prefix("live-") {
             let _ = std::fs::rename(e.path(), new.join(format!("carry-{rest}")));
-        } else if name.starts_with("carry-effect.") {
+        } else if name.starts_with("carry-effect.") || name.starts_with("carry-parallel-input.") {
             let _ = std::fs::rename(e.path(), new.join(&name));
         }
     }
@@ -249,6 +283,19 @@ mod tests {
             tool_count: 0,
             tool_summaries: vec![],
         }
+    }
+
+    #[test]
+    fn parallel_input_follows_resume_and_rejects_changed_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let items = vec![("a".into(), r#"{"id":"a","title":"original"}"#.into())];
+        record_parallel_input(cwd, "one", "fan", &items).unwrap();
+        copy_for_choice_resume(cwd, "one", "two").unwrap();
+        record_parallel_input(cwd, "two", "fan", &items).unwrap();
+        adopt(cwd, "two", "three");
+        let changed = vec![("a".into(), r#"{"id":"a","title":"changed"}"#.into())];
+        assert!(record_parallel_input(cwd, "three", "fan", &changed).is_err());
     }
 
     #[test]

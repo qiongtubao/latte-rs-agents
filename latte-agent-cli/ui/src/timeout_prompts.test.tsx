@@ -20,7 +20,9 @@ import type { ChatEvent } from "./api";
 // 零参函数，调用处传 subId 就报 TS2554（build 里的 tsc 会拦下来）。
 const cancelSubagent = vi.fn(async (_subId: string) => true);
 const cancelTurn = vi.fn(async () => {});
-const timeoutDecision = vi.fn(async (_choiceId: string, _action: string) => ({ analysis: "先核实文件是否已写入" }));
+const timeoutDecision = vi.fn(async (_choiceId: string, action: string) => (
+  action === "verify_write" ? { verified_writes: 1 } : { analysis: "先核实文件是否已写入" }
+));
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
   return {
@@ -249,4 +251,23 @@ describe("工作流超时处置", () => {
     await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
     expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-wf-review", "abort");
   });
+});
+
+
+it("核实写入后开放继续，核实本身不启动续跑", async () => {
+  const { chat } = mount();
+  chat.handleEvent({ type: "ChoiceRequested", role_id: "writer", choice_id: "timeout-wf-write",
+    question: "可先核实写入，再决定是否继续。", layout: "workflow-timeout", wait: true,
+    options: [{ label: "核实写入" }, { label: "中止" }] });
+  const modal = document.getElementById("choice-modal")!;
+  const proceed = modal.querySelector<HTMLButtonElement>("[data-timeout-continue]")!;
+  expect(proceed.hidden).toBe(true);
+  const verify = Array.from(modal.querySelectorAll<HTMLButtonElement>("button"))
+    .find((button) => button.textContent === "核实写入")!;
+  verify.click();
+  await vi.waitFor(() => expect(proceed.hidden).toBe(false));
+  expect(timeoutDecision.mock.calls).toEqual([["timeout-wf-write", "verify_write"]]);
+  proceed.click();
+  await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
+  expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-wf-write", "continue");
 });

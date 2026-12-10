@@ -1360,20 +1360,30 @@ export function mountChat(opts: {
       ["从断点继续", "continue"],
       ["中止", "abort"],
       ["让 Advisor 分析", "advisor"],
+      ["核实写入", "verify_write"],
     ] as const;
     for (const [label, action] of choices) {
-      if (!event.options.some((option) => option.label === label)) continue;
+      const available = event.options.some((option) => option.label === label);
+      if (!available && !(action === "continue"
+        && event.options.some((option) => option.label === "核实写入"))) continue;
       const button = document.createElement("button");
       button.type = "button";
       button.className = "choice-submit";
       button.textContent = label;
+      button.hidden = !available;
+      if (action === "continue") button.dataset.timeoutContinue = "";
       button.addEventListener("click", async () => {
         buttons.forEach((current) => { current.disabled = true; });
-        status.textContent = action === "advisor" ? "Advisor 正在分析…" : "正在保存决定…";
+        status.textContent = action === "advisor" ? "Advisor 正在分析…"
+          : action === "verify_write" ? "正在核对文件与检查点…" : "正在保存决定…";
         try {
           const result = await sendWorkflowTimeoutDecision(event.choice_id, action);
           if (action === "advisor") {
             status.textContent = result?.analysis || "Advisor 未提供分析结果。";
+          } else if (action === "verify_write") {
+            status.textContent = `已核实 ${result?.verified_writes ?? 0} 项写入，可以选择继续。`;
+            const proceed = actions.querySelector<HTMLButtonElement>("[data-timeout-continue]");
+            if (proceed && result?.verified_writes) proceed.hidden = false;
           } else {
             status.textContent = action === "continue" ? "已发起断点续跑" : "已中止";
             actions.remove();

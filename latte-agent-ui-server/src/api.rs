@@ -800,6 +800,7 @@ pub enum ChoiceAnswerOutcome {
     /// 多题弹框：这一题收下了，还在等其余题。等待方尚未被唤醒。
     PartiallyCollected,
     TimeoutAnalysis(String),
+    TimeoutWritesVerified(usize),
     /// 答案已落进 checkpoint 并触发断点续跑。
     DeliveredViaResume,
     /// 没有等待方也没有可恢复的落盘记录 → 前端降级成普通消息。
@@ -886,7 +887,7 @@ pub async fn deliver_session_choice_answer(
                 Err(error) => ChoiceAnswerOutcome::ResumeFailed(error),
             };
         }
-        if is_timeout && record.answer.is_none() && answer == "continue" {
+        if is_timeout && record.answer.is_none() && matches!(answer.as_str(), "continue" | "verify_write") {
             let active = resolve_session(b, Some(&record.session_id)).ok()
                 .and_then(|session| session.try_controller())
                 .is_some_and(|controller| controller.has_active_workflow());
@@ -901,11 +902,23 @@ pub async fn deliver_session_choice_answer(
             Ok(_) => {}
             Err(error) => return ChoiceAnswerOutcome::ResumeFailed(ApiError::not_found(error)),
         }
+        if is_timeout && answer == "verify_write" && question_id.is_none() {
+            if session_id != Some(record.session_id.as_str()) {
+                return ChoiceAnswerOutcome::ResumeFailed(ApiError::bad_request("请提供超时决定所属的会话"));
+            }
+            return match latte_agent_core::pending_ask::verify_timeout_writes(cwd, choice_id) {
+                Ok(count) => ChoiceAnswerOutcome::TimeoutWritesVerified(count),
+                Err(error) => ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: error.to_string() }),
+            };
+        }
         let record = match latte_agent_core::pending_ask::accept_answer(cwd, choice_id, question_id, &answer) {
             Ok(Some(record)) => record,
             Ok(None) => return ChoiceAnswerOutcome::NotFound,
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
                 return ChoiceAnswerOutcome::ResumeFailed(ApiError::bad_request(error.to_string()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: error.to_string() });
             }
             Err(error) => return ChoiceAnswerOutcome::ResumeFailed(ApiError::internal(error.to_string())),
         };
@@ -5313,7 +5326,7 @@ mod workflow_resume_tests {
         pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string());
         let mut record = pending_ask::load(dir.path(), choice_id).unwrap();
         record.timeout = Some(pending_ask::TimeoutDecision {
-            original_wf_id: run_id.into(), can_resume: false, analysis: None,
+            original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, analysis: None,
         });
         std::fs::write(dir.path().join(format!(".latte/pending-asks/{choice_id}.json")),
             serde_json::to_vec(&record).unwrap()).unwrap();

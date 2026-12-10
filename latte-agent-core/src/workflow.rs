@@ -5266,6 +5266,7 @@ pub const WORKFLOW_TIMEOUT_WAITING: &str = "awaiting_timeout_decision";
 struct WorkflowTimeout {
     reason: String,
     can_resume: bool,
+    write_verification_step: Option<String>,
 }
 
 fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume: bool) {
@@ -5273,18 +5274,68 @@ fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume:
     slot.get_or_insert_with(|| WorkflowTimeout {
         can_resume: error.can_resume && independent_resume,
         reason: error.reason,
+        write_verification_step: error.write_verification_step.filter(|_| independent_resume),
     });
+}
+
+// These workflows run developer-defined file maintenance in the DAG engine,
+// including when a speaker is configured with only read-only tools.
+fn supports_parallel_timeout_resume(wf: &WorkflowDef) -> bool {
+    wf.uses_dependency_dag()
+        && wf.effective_max_rounds() == 1
+        && !wf.staging
+        && !matches!(wf.name.as_str(), "learn_loop" | "doc_review_loop" | "learn_book_pages")
+        && wf.steps.iter().all(|step| {
+            !step.declared_roles().is_empty()
+                && step.workflow.is_none()
+                && step.loop_until.is_none()
+                && step.submit_plan_from.is_none()
+                && step.gate_from.is_none()
+                && step.collect_plan_tasks.is_none()
+                && !step.require_plan_submit
+                && step.fan_out.as_ref().is_none_or(|fan_out| {
+                    !fan_out.tolerate_failures && fan_out.skip_fresh.is_none()
+                })
+                && (step.max_tool_calls == Some(0) || (!step.tools.is_empty()
+                    && step.tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep" | "write"))))
+        })
+}
+
+fn parallel_checkpoint_can_resume(wf: &WorkflowDef, state: &CheckpointState) -> bool {
+    supports_parallel_timeout_resume(wf) && wf.steps.iter().all(|step| {
+        step.max_tool_calls == Some(0)
+            || !step.tools.iter().any(|tool| tool == "write")
+            || state.completed.iter().any(|(id, _, _)| id == &step.id)
+    })
+}
+
+fn supports_verified_write_resume(wf: &WorkflowDef) -> bool {
+    let [step] = wf.steps.as_slice() else { return false };
+    !wf.uses_dependency_dag()
+        && !wf.staging
+        && wf.effective_max_rounds() == 1
+        && step.declared_roles().len() == 1
+        && step.workflow.is_none()
+        && step.submit_plan_from.is_none()
+        && step.gate_from.is_none()
+        && step.collect_plan_tasks.is_none()
+        && step.loop_until.is_none()
 }
 
 fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize) -> ChatEvent {
     let extra = if timeout.can_resume {
         "可从检查点继续，已完成的步骤会保留。"
+    } else if timeout.write_verification_step.is_some() {
+        "可先核实写入，再决定是否继续。"
     } else {
         "执行结果需要核实，当前暂停续跑。可请 Advisor 分析或中止。"
     };
     let mut options = vec![ChoiceOption { label: "让 Advisor 分析".into(), ..Default::default() }];
     if timeout.can_resume {
         options.push(ChoiceOption { label: "从断点继续".into(), ..Default::default() });
+    }
+    if timeout.write_verification_step.is_some() {
+        options.push(ChoiceOption { label: "核实写入".into(), ..Default::default() });
     }
     options.push(ChoiceOption { label: "中止".into(), ..Default::default() });
     ChatEvent::ChoiceRequested {
@@ -5798,6 +5849,8 @@ pub struct AnswerLog {
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
+    verified_write_step: Option<String>,
+    running_speakers: tokio_util::task::TaskTracker,
 }
 
 impl AnswerLog {
@@ -5832,6 +5885,8 @@ impl AnswerLog {
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
+            verified_write_step: None,
+            running_speakers: tokio_util::task::TaskTracker::new(),
         }
     }
 
@@ -11508,6 +11563,26 @@ async fn run_workflow_inner(
         }
         resume = Some(state);
     }
+    if let Some((rid, session_id)) = resume_wf_id.zip(ctx.session_id.as_deref()) {
+        if crate::pending_ask::is_parallel_resume(&ctx.cwd, session_id, rid)
+            && resume.as_ref().is_none_or(|state| {
+                state.topic != topic || !parallel_checkpoint_can_resume(wf, state)
+            })
+        {
+            return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
+        }
+    }
+    let verified_write_step = resume_wf_id.zip(ctx.session_id.as_deref())
+        .and_then(|(rid, session_id)| crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid));
+    if let (Some(rid), Some(step)) = (resume_wf_id, verified_write_step.as_deref()) {
+        if !supports_verified_write_resume(wf)
+            || resume.as_ref().is_some_and(|state| state.topic != topic)
+        {
+            return Err("工作流定义或主题已变化，无法安全恢复已核实的写入".into());
+        }
+        crate::tool_effects::verify_checkpointed_writes(&ctx.cwd, rid, step)
+            .map_err(|error| error.to_string())?;
+    }
     let name = wf.name.clone();
     let wf_id = format!(
         "wf-{}-{}",
@@ -11796,9 +11871,11 @@ async fn run_workflow_inner(
     if let Some(parent) = parent_answers {
         answer_log.ask_wait = parent.ask_wait.clone();
         answer_log.timeout = parent.timeout.clone();
+        answer_log.running_speakers = parent.running_speakers.clone();
     } else {
         answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
     }
+    answer_log.verified_write_step = verified_write_step;
     let answer_log = Arc::new(answer_log);
     let engine = async {
         if uses_dag {
@@ -11909,8 +11986,21 @@ async fn run_workflow_inner(
                 timeout,
                 ctx.session_id.as_deref().filter(|id| id.starts_with("ui-")),
             ) {
-                timeout.can_resume &= !uses_dag
+                // Start with a single-step serial workflow so there is no other
+                // dispatch that could run before the verified snapshot is restored.
+                timeout.write_verification_step = timeout.write_verification_step.filter(|_| {
+                    ctx.root_wf_id.is_none() && !timeout.can_resume && supports_verified_write_resume(wf)
+                });
+                let parallel_resume = uses_dag && ctx.root_wf_id.is_none() && supports_parallel_timeout_resume(wf);
+                timeout.can_resume &= (!uses_dag || parallel_resume)
                     && matches!(crate::tool_effects::resume_block(&ctx.cwd, &wf_id), Ok(false));
+                if parallel_resume && timeout.can_resume {
+                    answer_log.running_speakers.close();
+                    if tokio::time::timeout(std::time::Duration::from_secs(5), answer_log.running_speakers.wait()).await.is_err() {
+                        timeout.can_resume = false;
+                        timeout.reason.push_str("。尚未确认所有并行分支停止");
+                    }
+                }
                 if ctx.root_wf_id.is_none() {
                     let summary = crate::tool_effects::timeout_summary(&ctx.cwd, &wf_id);
                     if !summary.is_empty() {
@@ -11919,7 +12009,7 @@ async fn run_workflow_inner(
                 }
                 let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed());
                 let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
-                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, &prompt,
+                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume, timeout.write_verification_step.clone(), &prompt,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -13360,8 +13450,16 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     }
     // 续跑回灌只在「本次分派的首个 runner」生效一次：读取即消费，且
     // prompt 必须逐字节一致——上游产出/返工反馈变了就作废从头跑。
-    let mut carried_step =
-        crate::step_journal::take_carried_step(&inp.cwd, &journal_root, &journal_key, &inp.prompt);
+    let mut carried_step = if let Some(required_key) = &inp.answer_log.verified_write_step {
+        let saved = crate::step_journal::saved_step(&inp.cwd, &journal_root, &journal_key);
+        if required_key != &journal_key || saved.as_ref().is_none_or(|step| step.prompt != inp.prompt) {
+            return Err(StepFail::Failed("已核实写入的步骤快照或提示词已变化，无法续跑".into()));
+        }
+        // Leave the carried copy intact until a newer live snapshot exists.
+        saved
+    } else {
+        crate::step_journal::take_carried_step(&inp.cwd, &journal_root, &journal_key, &inp.prompt)
+    };
     let mut prompt_for_turn = inp.prompt.clone();
     let mut redo: u8 = 0;
     // 续作句柄：advisor 打回判 remedy=patch 时**复用同一 runner** 追加
@@ -13390,6 +13488,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     let step_budget = std::time::Duration::from_secs(step_timeout_s);
     let timeout_can_resume = inp.max_tool_calls == Some(0)
         || (!inp.step_tools.is_empty() && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep")));
+    let verify_local_write = inp.staging.is_none()
+        && inp.step_tools.iter().any(|tool| tool == "write")
+        && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "write" | "read" | "find" | "grep"));
     let mut dispatch_clock = None;
     let result: Result<SpeakerOut, StepFail> = loop {
         // 2. Runner：patch 续作复用 held_runner；首发与 restart 重建
@@ -13525,7 +13626,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         runner.stop_on_workflow_timeout();
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
-        let mut run_handle = tokio::spawn(async move {
+        let mut run_handle = inp.answer_log.running_speakers.spawn(async move {
             let result = runner.run_turn_gated(&[Message::user(prompt)], None).await;
             let tool_count = runner.last_turn_tool_count;
             let tool_summary = runner.take_last_turn_tool_summary();
@@ -13759,6 +13860,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 attempt = Err(StepFail::TimedOut(WorkflowTimeout {
                                     reason: format!("workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"),
                                     can_resume: timeout_can_resume,
+                                    write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
                                 }));
                                 break;
                             }
@@ -13771,6 +13873,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 attempt = Err(StepFail::TimedOut(WorkflowTimeout {
                                     reason: e.to_string(),
                                     can_resume: timeout_can_resume,
+                                    write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
                                 }));
                                 break;
                             }
@@ -13805,7 +13908,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         "workflow/dispatch_budget: step '{}' speaker '{}' 执行超时（有效工作 {}s，上限 {}s）",
                         inp.step_id, speaker, attempt_clock.active_elapsed().as_secs(), step_timeout_s
                     );
-                    attempt = Err(StepFail::TimedOut(WorkflowTimeout { reason: summary, can_resume: timeout_can_resume }));
+                    attempt = Err(StepFail::TimedOut(WorkflowTimeout { reason: summary, can_resume: timeout_can_resume,
+                        write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
+                    }));
                     break;
                 }
                 _ = &mut timeout => {
@@ -13871,6 +13976,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                             attempt = Err(StepFail::TimedOut(WorkflowTimeout {
                                 reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
                                 can_resume: timeout_can_resume,
+                                write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
                             }));
                             break;
                         }
@@ -17115,6 +17221,7 @@ async fn run_workflow_dag(
         Ok(w) => w,
         Err(e) => return WfOutcome::failed(e),
     };
+    let parallel_recovery = ctx.root_wf_id.is_none() && supports_parallel_timeout_resume(wf);
     let wf_arc = Arc::new(wf.clone());
     let total = wf.steps.len();
     let sem = Arc::new(Semaphore::new(workflow_concurrency()));
@@ -17229,7 +17336,9 @@ async fn run_workflow_dag(
             let mut carried_fan_out: Vec<(usize, Option<String>, String)> = Vec::new();
             // fan_out step 下标 → 派发的元素个数；全部完成才记一次 checkpoint。
             let mut fan_out_expected: HashMap<usize, usize> = HashMap::new();
-            let mut fan_out_got: HashMap<usize, Vec<String>> = HashMap::new();
+            let mut fan_out_got: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+            let mut fan_out_order: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+            let mut completed_branches = Vec::new();
             // outline 开跑前的引擎返工单。模型改成 FULL 时，本 wave 收口前写回。
             let mut feedback_guards: Vec<EngineFeedbackGuard> = Vec::new();
             // MODE: PATCH 且没有点名章节时，write_chapter 不派发，但仍要记完成。
@@ -17316,6 +17425,18 @@ async fn run_workflow_dag(
                     None => vec![None],
                     Some(fo) => match load_fan_out_items(fo, &vars, &ctx.cwd) {
                         Ok(items) => {
+                            if parallel_recovery {
+                                if let Err(error) = crate::step_journal::record_parallel_input(
+                                    &ctx.cwd, answer_log.resume_wf_id(), &wf.steps[idx].id, &items,
+                                ) {
+                                    set.shutdown().await;
+                                    return WfOutcome::step_failed(&wf.steps[idx].id, error.to_string());
+                                }
+                            }
+                            let order: HashMap<_, _> = items.iter().enumerate()
+                                .map(|(index, (id, _))| (id.clone(), index)).collect();
+                            prior_items.retain(|(id, _)| order.contains_key(id));
+                            fan_out_order.insert(idx, order);
                             let total = items.len();
                             let allow = patch_fan_out_allowlist(
                                 &wf.name,
@@ -17431,6 +17552,7 @@ async fn run_workflow_dag(
                     && pending_items.is_empty()
                     && !prior_items.is_empty()
                 {
+                    prior_items.sort_by_key(|(id, _)| fan_out_order[&idx].get(id).copied());
                     let joined = prior_items
                         .iter()
                         .map(|(_, output)| output.as_str())
@@ -17443,15 +17565,9 @@ async fn run_workflow_dag(
                     continue;
                 }
                 if wf.steps[idx].fan_out.is_some() {
-                    fan_out_expected.insert(idx, item_vars.len());
+                    fan_out_expected.insert(idx, pending_items.len() + prior_items.len());
                     if !prior_items.is_empty() {
-                        fan_out_got.insert(
-                            idx,
-                            prior_items
-                                .iter()
-                                .map(|(_, output)| output.clone())
-                                .collect(),
-                        );
+                        fan_out_got.insert(idx, prior_items.clone());
                     }
                     let skip_note = {
                         let fresh = item_vars.len();
@@ -17603,6 +17719,7 @@ async fn run_workflow_dag(
             let mut wave_results: Vec<(usize, Option<String>, String)> = carried_fan_out;
             let mut wave_exports: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
+            let mut wave_timeout = None;
             while let Some(joined) = set.join_next().await {
                 match joined {
                     Ok(Ok((step_idx, step_id, output_key, out, exported, item_label))) => {
@@ -17610,9 +17727,10 @@ async fn run_workflow_dag(
                         if let Some(&expected) = fan_out_expected.get(&step_idx) {
                             if !item_label.is_empty() {
                                 ckpt.record_fan_out_item(&step_id, &item_label, &out);
+                                completed_branches.push((step_id.clone(), Some(item_label.clone())));
                             }
                             let got = fan_out_got.entry(step_idx).or_default();
-                            got.push(out);
+                            got.push((item_label, out));
                             if got.len() < expected {
                                 continue;
                             }
@@ -17620,20 +17738,25 @@ async fn run_workflow_dag(
                                 .fan_out
                                 .as_ref()
                                 .is_some_and(|f| f.tolerate_failures)
-                                && got.iter().all(|o| o.starts_with(FAN_OUT_ITEM_FAILED))
+                                && got.iter().all(|(_, output)| output.starts_with(FAN_OUT_ITEM_FAILED))
                             {
+                                if wave_timeout.is_some() {
+                                    continue;
+                                }
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                                 set.abort_all();
                                 return WfOutcome::step_failed(
                                     &step_id,
                                     format!(
                                         "step '{step_id}' fan_out 全部 {expected} 个元素都失败：{}",
-                                        got.first().map(|s| s.as_str()).unwrap_or("")
+                                        got.first().map(|(_, output)| output.as_str()).unwrap_or("")
                                     ),
                                 );
                             }
-                            let joined = got.join("\n\n");
+                            got.sort_by_key(|(id, _)| fan_out_order[&step_idx].get(id).copied());
+                            let joined = got.iter().map(|(_, output)| output.as_str()).collect::<Vec<_>>().join("\n\n");
                             ckpt.record_step(&step_id, output_key.as_deref(), &joined);
+                            completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, joined.clone());
                             wave_results.push((step_idx, output_key, joined));
                         } else {
@@ -17641,9 +17764,13 @@ async fn run_workflow_dag(
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                             }
                             ckpt.record_step(&step_id, output_key.as_deref(), &out);
+                            completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, out.clone());
                             wave_results.push((step_idx, output_key, out));
                         }
+                    }
+                    _ if wave_timeout.is_some() => {
+                        // Join cancellation and other terminal results still need draining.
                     }
                     Ok(Err((_step_id, StepFail::Cancelled))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
@@ -17659,11 +17786,8 @@ async fn run_workflow_dag(
                         );
                     }
                     Ok(Err((step_id, StepFail::TimedOut(timeout)))) => {
-                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
-                        set.shutdown().await;
-                        let message = timeout.reason.clone();
-                        remember_timeout(answer_log, timeout, false);
-                        return WfOutcome::step_failed(step_id, message);
+                        set.abort_all();
+                        wave_timeout = Some((step_id, timeout));
                     }
                     Ok(Err((step_id, StepFail::Failed(msg)))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
@@ -17676,6 +17800,27 @@ async fn run_workflow_dag(
                         return WfOutcome::failed(format!("workflow step task failed: {join_err}"));
                     }
                 }
+            }
+            if let Some((step_id, mut timeout)) = wave_timeout {
+                restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
+                let checkpoint = load_checkpoint(&ctx.cwd, wf_id);
+                let saved = checkpoint.as_ref().is_ok_and(|state| {
+                    completed_branches.iter().all(|(step, item)| match item {
+                        Some(item) => state.fan_out.get(step).is_some_and(|items| items.iter().any(|(id, _)| id == item)),
+                        None => state.completed.iter().any(|(id, _, _)| id == step),
+                    })
+                });
+                timeout.can_resume = parallel_recovery && saved && checkpoint.as_ref()
+                    .is_ok_and(|state| parallel_checkpoint_can_resume(wf, state));
+                timeout.write_verification_step = None;
+                timeout.reason.push_str(if saved {
+                    "。同波已完成的分支和扇出项已保存"
+                } else {
+                    "。无法确认同波结果已保存，暂不允许续跑"
+                });
+                let message = timeout.reason.clone();
+                remember_timeout(answer_log, timeout, true);
+                return WfOutcome::step_failed(step_id, message);
             }
             wave_results.extend(patch_only_notes);
             for (_sidx, output_key, out) in &wave_results {
@@ -24396,6 +24541,102 @@ task = "汇总"
     }
 
     /// 扇出中途被掐断时，已完成的元素写进 checkpoint；resume 只补没写完的。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_timeout_resume_skips_saved_steps_and_fan_out_items() {
+        use wiremock::matchers::body_string_contains;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "parallel_timeout_resume"
+[[steps]]
+id = "prep"
+role = "worker"
+tools = ["read"]
+task = "PREPARE"
+[[steps]]
+id = "peer"
+role = "worker"
+tools = ["write"]
+depends_on = ["prep"]
+task = "COMPLETE_PEER"
+output_key = "peer_result"
+[[steps]]
+id = "each"
+role = "worker"
+tools = ["read"]
+depends_on = ["prep"]
+task = "ITEM={{item_id}}"
+output_key = "items_result"
+hard_timeout_secs = 2
+[steps.fan_out]
+file = "plan.json"
+[[steps]]
+id = "final"
+role = "worker"
+tools = ["read"]
+depends_on = ["peer", "each"]
+task = "FINAL {{peer_result}} {{items_result}}"
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plan.json"),
+            r#"{"knowledge_points":[{"id":"fast"},{"id":"slow"}]}"#).unwrap();
+        let provider = wiremock::MockServer::start().await;
+        for (marker, result) in [("PREPARE", "prepared"), ("ITEM=fast", "fast saved")] {
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(result)))
+                .expect(1).mount(&provider).await;
+        }
+        let peer_write = serde_json::json!({"choices": [{
+            "index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{"id": "peer-write", "type": "function", "function": {
+                    "name": "write", "arguments": r#"{"path":"peer.md","content":"peer output"}"#
+                }}]
+            }
+        }]});
+        Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains("COMPLETE_PEER"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(peer_write))
+            .up_to_n_times(1).expect(1).mount(&provider).await;
+        Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains("peer-write"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("peer saved")))
+            .expect(1).mount(&provider).await;
+        Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains("ITEM=slow"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("too late"))
+                .set_delay(std::time::Duration::from_secs(5)))
+            .expect(1).mount(&provider).await;
+        let mut config = test_config_at(&provider.uri());
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["read".into(), "write".into()];
+        let (mut ctx, _) = test_ctx_at(config, dir.path().to_path_buf());
+        let session_id = "ui-parallel-timeout-regression";
+        ctx.session_id = Some(session_id.into());
+        run_workflow(&wf, "review", &ctx).await.unwrap_err();
+        let pending = crate::pending_ask::load_for_session(dir.path(), session_id);
+        assert_eq!(pending.len(), 1);
+        let record = &pending[0];
+        assert!(record.timeout.as_ref().unwrap().parallel_resume);
+        assert!(record.timeout.as_ref().unwrap().can_resume, "{}", record.question);
+        let checkpoint = load_checkpoint(dir.path(), &record.wf_id).unwrap();
+        assert!(checkpoint.completed.iter().any(|(id, _, _)| id == "peer"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("peer.md")).unwrap(), "peer output");
+        assert_eq!(checkpoint.fan_out["each"], vec![("fast".into(), "fast saved".into())]);
+        assert!(run_workflow_resume(&wf, "review", &ctx, &record.wf_id).await.unwrap_err()
+            .contains("等待超时处置决定"));
+        crate::pending_ask::accept_answer(dir.path(), &record.choice_id, None, "continue").unwrap();
+        let mut unsafe_def = wf.clone();
+        unsafe_def.steps[2].tools = vec!["write".into()];
+        assert!(run_workflow_resume(&unsafe_def, "review", &ctx, &record.wf_id).await.unwrap_err()
+            .contains("只读执行条件已变化"));
+
+        provider.reset().await;
+        for marker in ["ITEM=slow", "FINAL peer saved fast saved"] {
+            let response = if marker.starts_with("ITEM") { "slow saved" } else { "complete" };
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(response)))
+                .expect(1).mount(&provider).await;
+        }
+        assert_eq!(run_workflow_resume(&wf, "review", &ctx, &record.wf_id).await.unwrap(), "complete");
+        let requests = provider.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("slow saved"));
+    }
+
     #[tokio::test]
     async fn fan_out_resume_skips_checkpointed_items() {
         let wf: WorkflowDef = toml::from_str(
@@ -26229,6 +26470,33 @@ hard_timeout_secs = 2
         let pending = crate::pending_ask::load_for_session(dir.path(), session_id);
         assert!(!pending[0].timeout.as_ref().unwrap().can_resume);
         assert!(pending[0].question.contains("1 次写入的文件内容已核实"));
+        let saved = &pending[0];
+        let choice_id = &saved.choice_id;
+        let target = dir.path().join("output.md");
+        assert!(saved.event_json.contains("核实写入"));
+        assert!(crate::pending_ask::accept_answer(dir.path(), choice_id, None, "continue").is_err());
+        std::fs::write(&target, "changed outside the workflow").unwrap();
+        assert!(crate::pending_ask::verify_timeout_writes(dir.path(), choice_id).is_err());
+        std::fs::write(&target, "first and only write").unwrap();
+        assert_eq!(crate::pending_ask::verify_timeout_writes(dir.path(), choice_id).unwrap(), 1);
+        assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0].event_json.contains("从断点继续"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        std::fs::write(&target, "changed after verification").unwrap();
+        assert!(crate::pending_ask::accept_answer(dir.path(), choice_id, None, "continue").is_err());
+        std::fs::write(&target, "first and only write").unwrap();
+        crate::pending_ask::accept_answer(dir.path(), choice_id, None, "continue").unwrap();
+
+        server.reset().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("finished from saved write")))
+            .expect(1).mount(&server).await;
+        let result = run_workflow_resume(&wf, "draft", &ctx, &saved.wf_id).await.unwrap();
+        assert_eq!(result, "finished from saved write");
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "tool" && message["tool_call_id"] == "write-once"
+        }), "{body}");
     }
 
     #[tokio::test]

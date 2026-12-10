@@ -235,6 +235,43 @@ pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
         }))
 }
 
+pub(crate) fn verify_checkpointed_writes(cwd: &Path, root: &str, step: &str) -> io::Result<usize> {
+    let conflict = |message| io::Error::other(message);
+    if resume_block(cwd, root)? {
+        return Err(conflict("存在结果不明或尚未进入检查点的操作"));
+    }
+    let snapshot = crate::step_journal::saved_step(cwd, root, step)
+        .ok_or_else(|| conflict("找不到可核对的步骤快照"))?;
+    let mut verified = 0;
+    for (_, receipt) in records(cwd, root)? {
+        if receipt.step != step || receipt.outcome == Outcome::Rejected {
+            continue;
+        }
+        let written = receipt
+            .written_path
+            .as_deref()
+            .zip(receipt.expected.as_ref());
+        let Some((path, expected)) = written.filter(|_| receipt.tool == "write" && !receipt.staged)
+        else {
+            return Err(conflict("此步骤包含暂存或尚未支持核实的操作"));
+        };
+        if !snapshot.messages.iter().any(|message| {
+            message.role == latte_ai::models::Role::Tool
+                && message.tool_call_id.as_deref() == Some(receipt.call_id.as_str())
+        }) {
+            return Err(conflict("步骤快照没有保存对应的工具结果"));
+        }
+        if file_hash(cwd, path).as_ref() != Some(expected) {
+            return Err(conflict("工作区文件缺失或内容已变化，无法核实原写入"));
+        }
+        verified += 1;
+    }
+    if verified == 0 {
+        return Err(conflict("此步骤没有可核实的本地写入"));
+    }
+    Ok(verified)
+}
+
 pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     let records = match records(cwd, root) {
         Ok(records) if records.is_empty() => return String::new(),
@@ -246,6 +283,7 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     let mut unresolved = 0;
     let mut uncheckpointed = 0;
     let mut ids = Vec::new();
+    let mut verified_paths = Vec::new();
     let mut file_checks = 0;
     for (_, receipt) in records {
         if matches!(receipt.outcome, Outcome::Started | Outcome::Unknown) {
@@ -275,6 +313,9 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
                         staged += 1;
                     } else {
                         confirmed += 1;
+                        if verified_paths.len() < 5 {
+                            verified_paths.push(format!("{}（{}）", path.display(), receipt.id));
+                        }
                     }
                 }
             }
@@ -285,7 +326,12 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     } else {
         format!(" 待核实操作：{}。", ids.join("、"))
     };
-    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{affected}")
+    let verified = if verified_paths.is_empty() {
+        String::new()
+    } else {
+        format!(" 已确认文件：{}。", verified_paths.join("、"))
+    };
+    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{affected}{verified}")
 }
 
 #[cfg(test)]

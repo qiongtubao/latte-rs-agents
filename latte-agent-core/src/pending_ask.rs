@@ -37,6 +37,10 @@ use serde::{Deserialize, Serialize};
 pub struct TimeoutDecision {
     pub original_wf_id: String,
     pub can_resume: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_verification_step: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<String>,
 }
@@ -177,6 +181,8 @@ pub(crate) fn persist_timeout(
     session_id: &str,
     wf_id: &str,
     can_resume: bool,
+    parallel_resume: bool,
+    write_verification_step: Option<String>,
     event: &crate::controller::ChatEvent,
 ) -> std::io::Result<()> {
     let crate::controller::ChatEvent::ChoiceRequested { choice_id, question, role_id, .. } = event else {
@@ -196,9 +202,34 @@ pub(crate) fn persist_timeout(
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
-        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, analysis: None }),
+        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, analysis: None }),
     };
     write_record(&path, &record)
+}
+
+/// Verify current file contents and the recorded tool reply without starting a run.
+pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usize> {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
+        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
+    let step = timeout.write_verification_step.as_deref()
+        .ok_or_else(|| std::io::Error::other("此工作流暂不支持写入核实后续跑"))?;
+    let verified = crate::tool_effects::verify_checkpointed_writes(cwd, &record.wf_id, step)?;
+    timeout.can_resume = true;
+    let mut event: serde_json::Value = serde_json::from_str(&record.event_json)?;
+    let options = event["options"].as_array_mut()
+        .ok_or_else(|| std::io::Error::other("无效的超时选择"))?;
+    if !options.iter().any(|option| option["label"] == "从断点继续") {
+        options.insert(0, serde_json::json!({"label": "从断点继续"}));
+    }
+    let question = event["question"].as_str().unwrap_or_default()
+        .replace("可先核实写入，再决定是否继续。", "已核实写入，可从保存的工具结果继续。");
+    event["question"] = serde_json::Value::String(question.clone());
+    record.question = question;
+    record.event_json = serde_json::to_string(&event)?;
+    write_record(&path_for(cwd, choice_id).expect("loaded choice ID"), &record)?;
+    Ok(verified)
 }
 
 pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std::io::Result<()> {
@@ -211,6 +242,24 @@ pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std
     event["document_markdown"] = serde_json::Value::String(analysis.to_string());
     record.event_json = serde_json::to_string(&event)?;
     write_record(&path_for(cwd, choice_id).expect("loaded choice ID"), &record)
+}
+
+pub(crate) fn verified_step_for_resume(cwd: &Path, session_id: &str, wf_id: &str) -> Option<String> {
+    records_for_session(cwd, session_id).into_iter().find_map(|record| {
+        if record.wf_id == wf_id && record.answer.as_deref() == Some("continue") {
+            record.timeout?.write_verification_step
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn is_parallel_resume(cwd: &Path, session_id: &str, wf_id: &str) -> bool {
+    records_for_session(cwd, session_id).iter().any(|record| {
+        record.wf_id == wf_id
+            && record.answer.as_deref() == Some("continue")
+            && record.timeout.as_ref().is_some_and(|timeout| timeout.parallel_resume)
+    })
 }
 
 /// Generic workflow resume must honor timeout decisions, including after a handoff.
@@ -296,6 +345,12 @@ pub fn accept_answer(
             || (answer == "continue" && !timeout.can_resume)
         {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "该超时操作不可用"));
+        }
+        if rec.answer.is_none() && answer == "continue" {
+            if let Some(step) = &timeout.write_verification_step {
+                crate::tool_effects::verify_checkpointed_writes(cwd, &rec.wf_id, step)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+            }
         }
         if rec.answer.is_none() {
             rec.answer = Some(answer.to_string());
@@ -525,7 +580,7 @@ mod tests {
             wait: true, multi: false, allow_upload: false, options: vec![],
             document_path: String::new(), document_markdown: String::new(), questions: vec![],
         };
-        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, &event).unwrap();
+        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, &event).unwrap();
         assert!(accept_answer(cwd, "timeout-wf-timeout", None, "continue").is_err());
         assert_eq!(load_for_session(cwd, "ui-timeout-test").len(), 1);
         let aborted = accept_answer(cwd, "timeout-wf-timeout", None, "abort").unwrap().unwrap();

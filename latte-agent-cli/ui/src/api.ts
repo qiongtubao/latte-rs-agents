@@ -720,8 +720,8 @@ export async function sendChoiceAnswer(
 
 export function sendWorkflowTimeoutDecision(
   choiceId: string,
-  action: "advisor" | "continue" | "abort",
-): Promise<{ analysis?: string } | undefined> {
+  action: "advisor" | "continue" | "abort" | "verify_write",
+): Promise<{ analysis?: string; verified_writes?: number } | undefined> {
   return getTransport().request(
     "POST",
     "/api/chat/choice-answer",
