@@ -1037,7 +1037,7 @@ export function mountChat(opts: {
     head.className = "choice-modal__head";
     const title = document.createElement("div");
     title.className = "choice-modal__title";
-    title.textContent = entry.e.layout === "workflow-timeout"
+    title.textContent = (entry.e.layout === "workflow-timeout" || entry.e.layout === "delegate-timeout")
       ? `${entry.e.role_id} · 超时处置`
       : `❓ ${entry.e.role_id} 请你选择`;
     head.appendChild(title);
@@ -1328,7 +1328,7 @@ export function mountChat(opts: {
     pumpChoiceQueue();
   }
 
-  function renderWorkflowTimeoutDecision(
+  function renderTimeoutDecision(
     home: HTMLElement,
     event: ChoiceRequestedEvent,
     archived: boolean,
@@ -3201,11 +3201,13 @@ export function mountChat(opts: {
         const status = effectiveRoleFinishStatus(e);
         const presentation = status === "ok"
           ? { state: "done" as const, icon: "✅", label: "完成" }
-          : status === "timeout"
-            ? { state: "error" as const, icon: "⏱", label: "超时" }
-            : status === "cancelled"
-              ? { state: "error" as const, icon: "⏹", label: "已取消" }
-              : { state: "error" as const, icon: "❌", label: "失败" };
+          : status === "waiting"
+            ? { state: "done" as const, icon: "⏸", label: "等待处理" }
+            : status === "timeout"
+              ? { state: "error" as const, icon: "⏱", label: "超时" }
+              : status === "cancelled"
+                ? { state: "error" as const, icon: "⏹", label: "已取消" }
+                : { state: "error" as const, icon: "❌", label: "失败" };
         const text = `${presentation.icon} ${e.role_id} ${presentation.label}`;
         const entry = takeExecutingRow(e.role_id, e.sub_id);
         if (entry) {
@@ -3498,13 +3500,13 @@ export function mountChat(opts: {
         // 先画成红色“失败”，用户会把一次可恢复的子会话重启误认为整个 workflow 已失败。
         const isRecoverableOverflow = e.status === "failed"
           && /context overflow|上下文(?:长度)?超(?:出|限)/i.test(e.summary ?? "");
-        const waitingOnTimeout = e.status === "timeout" && !!e.wf_id;
+        const waitingOnTimeout = e.status === "waiting" || (e.status === "timeout" && !!e.wf_id);
         const isFail = e.status !== "ok" && !isRecoverableOverflow && !waitingOnTimeout;
         const kind = isFail ? "error" : "system";
         const prefix = waitingOnTimeout ? "⏸" : isRecoverableOverflow ? "↻" : isFail ? "❌" : "✅";
         const statusText = isRecoverableOverflow
           ? "上下文超限，正在自动重启"
-          : waitingOnTimeout ? "超时" : isFail ? `失败(${e.status})` : "ok";
+          : waitingOnTimeout ? "等待处理" : isFail ? `失败(${e.status})` : "ok";
         // summary 是专家返回/失败原因的正文，失败时尤其要看，拼进消息里。
         const summary = e.summary?.trim() ? `\n${truncate(e.summary, 300)}` : "";
         const msg = addMessage({ kind, content: `${prefix}${wfTag} ${fi}${e.from_role}←${ti}${e.to_role}(${statusText})${summary}`, subId: e.sub_id });
@@ -3517,8 +3519,8 @@ export function mountChat(opts: {
         if (finishedBadge) {
           finishedBadge.textContent = isRecoverableOverflow
             ? "↻ 正在重启"
-            : isFail ? `❌ ${e.status}` : "✅ 完成";
-          finishedBadge.className = `delegate-state ${isRecoverableOverflow ? "pending" : isFail ? "failed" : "done"}`;
+            : waitingOnTimeout ? "⏸ 等待处理" : isFail ? `❌ ${e.status}` : "✅ 完成";
+          finishedBadge.className = `delegate-state ${isRecoverableOverflow || waitingOnTimeout ? "pending" : isFail ? "failed" : "done"}`;
         }
         // 这条分派结束 → 收掉它的超时询问条。DelegateFinished 是分派
         // 结束最可靠的信号（RoleFinished 在某些路径上不带 sub_id），
@@ -3850,11 +3852,15 @@ export function mountChat(opts: {
         // 去重：同一 choice_id 可能同时经 history 重放和挂起弹框补拉
         // 到达（SSE 新连接的 replay 前缀 + GET pending-prompts）。
         if (shouldSkipPrompt(e.choice_id)) break;
-        if (e.layout === "workflow-timeout") {
+        if (e.layout === "workflow-timeout" || e.layout === "delegate-timeout") {
           const msg = addMessage({ kind: "system", content: `⏸ ${e.role_id} 等待超时处置` });
           registerPromptRow(e.choice_id, msg);
-          renderWorkflowTimeoutDecision(promptHost(msg, e.choice_id), e, replaying);
-          setFooter("工作流暂停，等待超时处置");
+          renderTimeoutDecision(promptHost(msg, e.choice_id), e, replaying);
+          if (e.layout === "workflow-timeout") {
+            setFooter("工作流暂停，等待超时处置");
+          } else if (!replaying) {
+            setFooter("委派暂停，等待处理");
+          }
           resetWaitTimer();
           break;
         }

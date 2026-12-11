@@ -163,7 +163,7 @@ export interface TodoPhase {
   tasks: TodoTask[];
 }
 
-export type RoleFinishStatus = "ok" | "failed" | "timeout" | "cancelled";
+export type RoleFinishStatus = "ok" | "failed" | "timeout" | "cancelled" | "waiting";
 
 /** New events carry status explicitly. Archived events predate that field, so
  * only those fall back to the legacy detail text. */
@@ -171,7 +171,7 @@ export function effectiveRoleFinishStatus(event: {
   status?: RoleFinishStatus | string;
   detail: string;
 }): RoleFinishStatus {
-  if (event.status === "ok" || event.status === "failed" || event.status === "timeout" || event.status === "cancelled") {
+  if (event.status === "ok" || event.status === "failed" || event.status === "timeout" || event.status === "cancelled" || event.status === "waiting") {
     return event.status;
   }
   const detail = event.detail.toLowerCase();

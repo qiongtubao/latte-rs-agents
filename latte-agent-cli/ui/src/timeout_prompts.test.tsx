@@ -271,3 +271,27 @@ it("核实写入后开放继续，核实本身不启动续跑", async () => {
   await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
   expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-wf-write", "continue");
 });
+
+it("委派恢复弹窗允许先分析，再明确继续", async () => {
+  const { chat, messagesEl } = mount();
+  const choiceId = "delegate-resume-reviewer-123-0";
+  const event: ChatEvent = {
+    type: "ChoiceRequested", role_id: "reviewer", choice_id: choiceId,
+    question: "委派已中断，已保存工具往返。", layout: "delegate-timeout", wait: true,
+    options: [{ label: "让 Advisor 分析" }, { label: "从断点继续" }, { label: "中止" }],
+  };
+  chat.handleEvent(event);
+  chat.handleEvent(event);
+  const modal = document.getElementById("choice-modal")!;
+  expect(modal.textContent).toContain("委派已中断");
+  const button = (label: string) => Array.from(modal.querySelectorAll<HTMLButtonElement>("button"))
+    .find((candidate) => candidate.textContent === label);
+  expect(button("核实写入")).toBeUndefined();
+  button("让 Advisor 分析")!.click();
+  await vi.waitFor(() => expect(modal.textContent).toContain("先核实文件是否已写入"));
+  expect(timeoutDecision.mock.calls).toEqual([[choiceId, "advisor"]]);
+  button("从断点继续")!.click();
+  await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
+  expect(timeoutDecision.mock.calls).toEqual([[choiceId, "advisor"], [choiceId, "continue"]]);
+  expect(messagesEl.textContent).toContain("已发起断点续跑");
+});

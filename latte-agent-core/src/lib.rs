@@ -51,6 +51,7 @@ pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod controller;
+pub mod delegate_recovery;
 pub mod credentials;
 pub mod dispatch_ledger;
 pub mod doc_graph_tools;

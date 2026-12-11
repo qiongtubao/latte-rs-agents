@@ -22,7 +22,7 @@
 //! 内核 page cache 已经在做缓冲，足够。
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -113,7 +113,7 @@ impl SubsessionDiskSink {
         }
 
         let path = session_dir.join(format!("{}.jsonl", self.sub_id));
-        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+        let mut file = match OpenOptions::new().read(true).create(true).append(true).open(&path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!(
@@ -124,6 +124,27 @@ impl SubsessionDiskSink {
                 return None;
             }
         };
+
+        match file.metadata() {
+            Ok(metadata) if metadata.len() > 0 => {
+                // A hard stop can leave a partial event at EOF. Keep the next
+                // valid event on its own line when reopening this child.
+                let mut last_byte = [0];
+                if file.seek(SeekFrom::End(-1)).is_err()
+                    || file.read_exact(&mut last_byte).is_err()
+                    || (last_byte[0] != b'\n' && file.write_all(b"\n").is_err())
+                {
+                    eprintln!("[subsession] could not reopen {}", path.display());
+                    return None;
+                }
+                return Some(file);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("[subsession] stat {}: {error}", path.display());
+                return None;
+            }
+        }
 
         let meta = serde_json::json!({
             "type": META_TYPE,

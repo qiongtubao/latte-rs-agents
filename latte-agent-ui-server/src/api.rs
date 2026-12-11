@@ -468,6 +468,7 @@ pub async fn delete_session(b: &UiBackend, id: &str) -> Result<(), ApiError> {
             // 没了就不该再被补发成弹框。
             latte_agent_core::pending_ask::remove_for_session(&b.cwd, id);
             let agent_cwd = h.agent_cwd();
+            latte_agent_core::delegate_recovery::remove_session(&agent_cwd, id);
             h.delete_files();
             // 该 session 的 workflow 断点 / 暂存草稿一并删除：同一任务重跑时
             // 不该读到上一次的缓存文档。
@@ -739,6 +740,16 @@ pub async fn pending_dialog_events_json(
             out.push(v);
         }
     }
+    for record in latte_agent_core::delegate_recovery::pending(&cwd, id) {
+        if seen.insert(record.choice_id()) {
+            let event = record.event(&cwd);
+            if let Ok(json) = latte_agent_core::event_json::chat_event_to_frontend_json(&event) {
+                if let Ok(value) = serde_json::from_str(&json) {
+                    out.push(value);
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -776,21 +787,112 @@ async fn advise_on_timeout(
         return Ok(analysis);
     }
     let checkpoint = load_checkpoint(cwd, &record.wf_id).map_err(ApiError::not_found)?;
+    let request = "诊断这次工作流超时。指出日志能支持的触发原因、仍需核实的操作，以及何时可以安全续跑。只提供分析和建议，不执行操作。";
+    let digest = format!("检查点 {}\n工作流 {}\n{}", record.wf_id, checkpoint.workflow_name, record.question);
+    let analysis = run_timeout_advisor(backend, cwd, request, &digest, "workflow_timeout_decision").await?;
+    latte_agent_core::pending_ask::save_timeout_analysis(cwd, &record.choice_id, &analysis)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(analysis)
+}
+
+async fn run_timeout_advisor(
+    backend: &UiBackend,
+    cwd: &std::path::Path,
+    request: &str,
+    digest: &str,
+    source: &str,
+) -> Result<String, ApiError> {
     let config = Arc::new(backend.merged.read().clone());
     let engine = latte_agent_core::advisor_monitor::AdvisorReviewEngine::new(
         config, backend.resolver.clone(), GenerateParams::default(),
     ).with_watchdog_notes(cwd.to_path_buf(), false);
-    let request = "诊断这次工作流超时。指出日志能支持的触发原因、仍需核实的操作，以及何时可以安全续跑。只提供分析和建议，不执行操作。";
-    let digest = format!("检查点 {}\n工作流 {}\n{}", record.wf_id, checkpoint.workflow_name, record.question);
     let verdict = tokio::time::timeout(std::time::Duration::from_secs(45),
-        engine.review(request, &digest, "workflow_timeout_decision"),
+        engine.review(request, digest, source),
     ).await.map_err(|_| ApiError { status: 504, message: "Advisor 分析超时，超时决定仍待处理".into() })?
      .map_err(|error| ApiError::internal(format!("Advisor 分析失败：{error}")))?;
-    let analysis = [verdict.reason, verdict.basis, verdict.hint].into_iter()
-        .filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
-    latte_agent_core::pending_ask::save_timeout_analysis(cwd, &record.choice_id, &analysis)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok(analysis)
+    Ok([verdict.reason, verdict.basis, verdict.hint].into_iter()
+        .filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n"))
+}
+
+async fn answer_delegate_recovery(
+    b: &UiBackend,
+    session_id: Option<&str>,
+    choice_id: &str,
+    question_id: Option<&str>,
+    answer: &str,
+) -> Result<ChoiceAnswerOutcome, ApiError> {
+    use latte_agent_core::delegate_recovery::Lease;
+
+    let id = session_id.ok_or_else(|| ApiError::bad_request("请提供委派所属会话"))?;
+    if question_id.is_some() || !matches!(answer, "continue" | "abort" | "advisor") {
+        return Err(ApiError::bad_request("未知委派恢复操作"));
+    }
+    let workspace_guard = b.session_fork_delete.read().await;
+    let session = resolve_session(b, Some(id))?;
+    let cwd = session.agent_cwd();
+    let mut lease = Lease::acquire(&cwd, id, choice_id).map_err(|error| {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::WouldBlock => ApiError { status: 409, message: "该委派正在运行或正在收尾".into() },
+            ErrorKind::NotFound => ApiError::not_found("委派恢复决定已失效或不属于此会话"),
+            ErrorKind::InvalidInput => ApiError::bad_request("无效的委派恢复决定"),
+            _ => ApiError::internal(error.to_string()),
+        }
+    })?;
+    match answer {
+        "advisor" => {
+            let key = (cwd.clone(), choice_id.to_owned());
+            if !TIMEOUT_ANALYSES.lock().insert(key.clone()) {
+                return Err(ApiError { status: 409, message: "Advisor 正在分析此委派".into() });
+            }
+            let _guard = TimeoutAnalysisGuard(key);
+            let record = lease.record.clone();
+            drop(lease);
+            drop(workspace_guard);
+            use latte_agent_core::trace::TraceEvent;
+            let trace = b.subsession_store.read_persisted_last_n(&record.sub_id, 16, 8192)
+                .map(|(events, _)| events.into_iter().map(|event| match event {
+                    TraceEvent::ModelCallFailed { error_kind, latency_ms, .. } =>
+                        format!("模型请求失败（{}，{latency_ms}ms）", error_kind.label()),
+                    TraceEvent::ModelCallSlow { elapsed_secs, .. } =>
+                        format!("模型请求已运行 {elapsed_secs}s"),
+                    TraceEvent::ToolExec { name, latency_ms, .. } =>
+                        format!("工具 {name} 调用结束（{latency_ms}ms）"),
+                    other => other.variant_name().into(),
+                }).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            let digest = format!(
+                "子会话 {}\n角色 {}\n任务 {}\n中断情况 {}\n最近的事件\n{}",
+                record.sub_id, record.role_id, record.task.chars().take(2000).collect::<String>(),
+                record.reason(), trace
+            );
+            let request = "分析这次委派中断。依据给出的情况解释能确认的原因、还需核查的线索和继续的影响。不要声称已查看未提供的日志。";
+            run_timeout_advisor(b, &cwd, request, &digest, "delegate_timeout_decision")
+                .await.map(ChoiceAnswerOutcome::TimeoutAnalysis)
+        }
+        "abort" => {
+            let record = lease.record.clone();
+            lease.close().map_err(|error| ApiError::internal(error.to_string()))?;
+            let controller = session.controller_or_spawn().await.ok();
+            if let Some(controller) = controller {
+                let events = controller.event_sender();
+                let _ = events.send(ChatEvent::ChoiceCancelled { choice_id: choice_id.into() });
+                let _ = events.send(ChatEvent::DelegateFinished {
+                    from_role: "manager".into(), to_role: record.role_id, sub_id: record.sub_id,
+                    status: "cancelled".into(), summary: "用户中止了委派续跑".into(), wf_id: None,
+                });
+            }
+            Ok(ChoiceAnswerOutcome::DeliveredLive)
+        }
+        _ => {
+            let controller = session.controller_or_spawn().await
+                .map_err(|error| ApiError::internal(format!("启动会话控制器失败：{error}")))?;
+            let (merged, advisor_gate) = b.workflow_cfg_snapshot();
+            controller.resume_delegate(lease, &merged, advisor_gate).await
+                .map_err(|message| ApiError { status: 409, message })?;
+            let _ = controller.event_sender().send(ChatEvent::ChoiceCancelled { choice_id: choice_id.into() });
+            Ok(ChoiceAnswerOutcome::DeliveredViaResume)
+        }
+    }
 }
 
 /// [`deliver_choice_answer`] 的结果。
@@ -851,6 +953,10 @@ pub async fn deliver_session_choice_answer(
     question_id: Option<&str>,
     answer: String,
 ) -> ChoiceAnswerOutcome {
+    if choice_id.starts_with(latte_agent_core::delegate_recovery::CHOICE_PREFIX) {
+        return answer_delegate_recovery(b, session_id, choice_id, question_id, &answer)
+            .await.unwrap_or_else(ChoiceAnswerOutcome::ResumeFailed);
+    }
     // 无论走哪条路，非阻塞补发表里的同 id 快照都该销账（内存 + 落盘
     // 两处：重启后补发的那份只在盘上）。注意这在 `pending_ask::load`
     // **之前** —— 非阻塞快照与阻塞 ask 记录用的是不同的 wf_id 约定
@@ -5284,6 +5390,48 @@ mod workflow_resume_tests {
             ),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegate_restart_prompt_is_scoped_and_abort_survives_reload() {
+        let cwd = tempfile::tempdir().unwrap();
+        let backend = make_backend(cwd.path());
+        let sid = add_session(&backend, "ui-delegate-replay").await;
+        let other = add_session(&backend, "ui-delegate-other").await;
+        let sub_id = "reviewer-12345";
+        let choice_id = format!("delegate-resume-{sub_id}-0");
+        let dir = cwd.path().join(".latte/workflow-runs/delegates").join(&sid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{sub_id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "session_id": sid, "sub_id": sub_id, "role_id": "reviewer",
+                "task": "Review the local report", "fingerprint": [],
+                "attempt": 0, "state": "running",
+            })).unwrap(),
+        ).unwrap();
+
+        let pending = pending_dialog_events_json(&backend, &sid).await.unwrap();
+        assert!(pending.iter().any(|event| event["choice_id"] == choice_id
+            && event["layout"] == "delegate-timeout"));
+        assert!(pending_dialog_events_json(&backend, &other).await.unwrap().is_empty());
+        assert!(matches!(
+            deliver_session_choice_answer(&backend, Some(&other), &choice_id, None, "abort".into()).await,
+            ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 404, .. })
+        ));
+        assert!(matches!(
+            deliver_session_choice_answer(&backend, Some(&sid), &choice_id, None, "abort".into()).await,
+            ChoiceAnswerOutcome::DeliveredLive
+        ));
+        drop(backend);
+
+        let backend = make_backend(cwd.path());
+        add_session(&backend, &sid).await;
+        assert!(pending_dialog_events_json(&backend, &sid).await.unwrap().is_empty());
+        assert!(matches!(
+            deliver_session_choice_answer(&backend, Some(&sid), &choice_id, None, "continue".into()).await,
+            ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 404, .. })
+        ));
     }
 
     #[tokio::test]

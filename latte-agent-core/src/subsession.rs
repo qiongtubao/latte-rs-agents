@@ -95,6 +95,10 @@ impl SubsessionStore {
         }
     }
 
+    pub(crate) fn has_persistence(&self) -> bool {
+        self.persistence.is_some()
+    }
+
     /// 带磁盘落盘的构造。`base_dir` 通常是 `<cwd>/.latte/ui-sessions`。
     ///
     /// 启动时：
@@ -192,6 +196,27 @@ impl SubsessionStore {
         ));
 
         (sub_id, fanout)
+    }
+
+    /// Reopen the original child event stream without hiding its disk history
+    /// behind a new, empty memory sink after a process restart.
+    pub(crate) fn reopen(&self, session_id: &str, sub_id: &str, role: &str) -> Result<Arc<dyn TraceSink>, String> {
+        let inner = self.inner.lock();
+        if let Some((_, entry)) = inner.iter().find(|((session, child), _)| session == session_id && child == sub_id) {
+            let mut sinks: Vec<Arc<dyn TraceSink>> = vec![entry.sink.clone()];
+            if let Some(disk) = &entry._disk_sink {
+                sinks.push(disk.clone());
+            }
+            return Ok(Arc::new(FanoutSink::new(sinks)));
+        }
+        let persistence = self.persistence.as_ref().ok_or("child log persistence is unavailable")?;
+        let mut index = persistence.sub_to_session.write();
+        if index.get(sub_id).is_some_and(|owner| owner != session_id) {
+            return Err("child log belongs to another session".into());
+        }
+        let sink = SubsessionDiskSink::try_new(&persistence.base_dir, session_id, sub_id, role)?;
+        index.insert(sub_id.into(), session_id.into());
+        Ok(Arc::new(sink))
     }
 
     /// 复用已有 subsession 或新建。用于主角色 runner（manager 等）--
