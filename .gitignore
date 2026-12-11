@@ -13,6 +13,7 @@
 /.latte/cli-sessions/
 /.latte/pending-asks/
 /.latte/workflow-runs/
+/.latte/staging/
 /.latte/code_graph/
 /.latte/.tasks-dirty/
 /.latte/.docs-dirty/

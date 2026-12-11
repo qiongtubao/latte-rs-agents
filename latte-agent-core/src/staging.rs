@@ -7,7 +7,7 @@
 //! 方案：workflow toml 声明 `staging = true` 后，本次 run 内所有角色
 //! 的 `write` 被重定向到 `<cwd>/.latte/staging/<wf_id>/`（按项目相对
 //! 路径镜像），`read` 优先读暂存副本（overlay，下游能看到本 run 最新
-//! 草稿而不是旧文件或空气）。workflow 整体 ok 时 [`Staging::promote`]
+//! 草稿而不是旧文件或空气）。workflow 整体 ok 时由发布日志
 //! 把文件移到目标位置；失败/取消则保留暂存目录供人工检查，一行
 //! `rm -rf` 可清理。
 //!
@@ -22,15 +22,17 @@
 //! 已知边界：`edit` / `doc_write` / `spawn` 等其它写通道仍不拦截；
 //! 目录 listing 不合并暂存项。
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use latte_rs_agent_tools::error::ToolError;
 use latte_rs_agent_tools::types::{SharedToolHandler, Tool, ToolManager};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// 一条暂存写入记录。只进内存（promote 用），不落盘——暂存目录本身
-/// 就是现场，manifest 文件反而是第二个真相源。
+/// Acknowledged draft writes become eligible for a publication plan only
+/// after the workflow accepts its final output.
 #[derive(Debug, Clone, Serialize)]
 struct ManifestEntry {
     /// 归一化后的绝对目标路径（promote 的目的地）。
@@ -38,14 +40,199 @@ struct ManifestEntry {
     /// 暂存文件绝对路径。
     staged: String,
     role: String,
-    bytes: usize,
+    digest: Vec<u8>,
 }
 
 pub struct Staging {
     /// `<cwd>/.latte/staging/<wf_id>`。
     root: PathBuf,
     cwd: PathBuf,
+    workflow_id: String,
     entries: parking_lot::Mutex<Vec<ManifestEntry>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PublishEntry {
+    destination: PathBuf,
+    resolved_destination: PathBuf,
+    draft: PathBuf,
+    digest: Vec<u8>,
+    previous_digest: Option<Vec<u8>>,
+    published: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Publication {
+    entries: Vec<PublishEntry>,
+    pub summary: String,
+    pub keyed_outputs: std::collections::HashMap<String, String>,
+    completed: bool,
+}
+
+fn file_digest(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::other(format!("{} 不是普通文件", path.display())));
+    }
+    let mut file = File::open(path)?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(Some(digest.finish().as_ref().to_vec()));
+        }
+        digest.update(&buffer[..read]);
+    }
+}
+
+fn resolved_destination(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("目标缺少父目录"))?;
+    let mut existing = parent;
+    let ancestor = loop {
+        match existing.canonicalize() {
+            Ok(ancestor) => break ancestor,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(ancestor.join(path.strip_prefix(existing).map_err(io::Error::other)?))
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn save_publication(path: &Path, publication: &Publication) -> io::Result<()> {
+    let parent = path.parent().expect("publication directory");
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temp, publication)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    sync_directory(parent)
+}
+
+impl Publication {
+    fn path(cwd: &Path, wf_id: &str) -> PathBuf {
+        cwd.join(".latte/workflow-runs")
+            .join(format!("{wf_id}.publication.json"))
+    }
+
+    pub(crate) fn load(cwd: &Path, wf_id: &str) -> io::Result<Option<Self>> {
+        match std::fs::read(Self::path(cwd, wf_id)) {
+            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    // The intent survives cleanup so a restart after the last rename can
+    // return the accepted result without starting the workflow engine again.
+    pub(crate) fn publish(&mut self, cwd: &Path, wf_id: &str) -> io::Result<usize> {
+        let root = cwd.join(".latte/staging").join(wf_id);
+        let plan_path = Self::path(cwd, wf_id);
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(plan_path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|error| io::Error::other(format!("发布正在收尾或无法加锁：{error}")))?;
+        // Another process may have advanced the plan between load and lock.
+        *self = Self::load(cwd, wf_id)?.ok_or_else(|| io::Error::other("找不到发布计划"))?;
+        if self.completed {
+            return Ok(self.entries.len());
+        }
+        for index in 0..self.entries.len() {
+            let entry = &self.entries[index];
+            if !entry.draft.starts_with(&root)
+                || !entry.destination.is_absolute()
+                || entry.destination.starts_with(&root)
+                || [&entry.destination, &entry.draft].iter().any(|path| {
+                    path.components()
+                        .any(|component| component == Component::ParentDir)
+                })
+            {
+                return Err(io::Error::other("暂存发布路径无效"));
+            }
+            if resolved_destination(&entry.destination)? != entry.resolved_destination {
+                return Err(io::Error::other(format!(
+                    "{} 的父目录指向已变化",
+                    entry.destination.display()
+                )));
+            }
+            let found = file_digest(&entry.destination)?;
+            if found.as_ref() == Some(&entry.digest) {
+                if !entry.published {
+                    if let Some(parent) = entry.destination.parent() {
+                        sync_directory(parent)?;
+                    }
+                    self.entries[index].published = true;
+                    save_publication(&plan_path, self)?;
+                }
+                continue;
+            }
+            if entry.published
+                || found != entry.previous_digest
+                || !entry
+                    .draft
+                    .canonicalize()?
+                    .starts_with(root.canonicalize()?)
+                || file_digest(&entry.draft)?.as_ref() != Some(&entry.digest)
+            {
+                return Err(io::Error::other(format!(
+                    "{} 的目标文件或草稿已变化",
+                    entry.destination.display()
+                )));
+            }
+            let parent = entry
+                .destination
+                .parent()
+                .ok_or_else(|| io::Error::other("目标缺少父目录"))?;
+            std::fs::create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut draft = File::open(&entry.draft)?;
+            std::io::copy(&mut draft, &mut temp)?;
+            temp.as_file()
+                .set_permissions(draft.metadata()?.permissions())?;
+            temp.as_file().sync_all()?;
+            if file_digest(temp.path())?.as_ref() != Some(&entry.digest)
+                || resolved_destination(&entry.destination)? != entry.resolved_destination
+                || file_digest(&entry.destination)? != entry.previous_digest
+            {
+                return Err(io::Error::other(format!(
+                    "{} 在发布时已变化",
+                    entry.destination.display()
+                )));
+            }
+            temp.persist(&entry.destination)?;
+            sync_directory(parent)?;
+            self.entries[index].published = true;
+            save_publication(&plan_path, self)?;
+        }
+        self.completed = true;
+        save_publication(&plan_path, self)?;
+        if let Err(error) = std::fs::remove_dir_all(&root) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%wf_id, %error, "could not remove published staging drafts");
+            }
+        }
+        Ok(self.entries.len())
+    }
 }
 
 impl Staging {
@@ -55,8 +242,21 @@ impl Staging {
         Arc::new(Self {
             root,
             cwd: cwd.to_path_buf(),
+            workflow_id: wf_id.into(),
             entries: parking_lot::Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn has_unapproved_drafts(cwd: &Path, wf_id: &str) -> io::Result<bool> {
+        match std::fs::read_dir(cwd.join(".latte/staging").join(wf_id)) {
+            Ok(mut entries) => entries.next().transpose().map(|entry| entry.is_some()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn remove_publication(cwd: &Path, wf_id: &str) {
+        let _ = std::fs::remove_file(Publication::path(cwd, wf_id));
     }
 
     pub fn root(&self) -> &Path {
@@ -107,20 +307,27 @@ impl Staging {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| ToolError::other("path is required"))?;
                     let dest_abs = st.resolve(path);
+                    if dest_abs
+                        .components()
+                        .any(|part| part == Component::ParentDir)
+                    {
+                        return Err(ToolError::other("暂存写入路径不能包含 .."));
+                    }
                     let staged = st.staged_path(&dest_abs);
                     let mut rewritten = input.clone();
                     rewritten["path"] = serde_json::json!(staged.to_string_lossy());
                     let mut out = (orig_handler)(rewritten, ctx).await?;
-                    let bytes = input
+                    let content = input
                         .get("content")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.len())
-                        .unwrap_or(0);
+                        .and_then(|value| value.as_str())
+                        .ok_or_else(|| ToolError::other("content is required"))?;
                     st.entries.lock().push(ManifestEntry {
                         dest_abs: dest_abs.to_string_lossy().into_owned(),
                         staged: staged.to_string_lossy().into_owned(),
                         role,
-                        bytes,
+                        digest: ring::digest::digest(&ring::digest::SHA256, content.as_bytes())
+                            .as_ref()
+                            .to_vec(),
                     });
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("path".into(), serde_json::json!(path));
@@ -315,59 +522,64 @@ impl Staging {
                     Ok(out)
                 })
             });
-            let wrapped = Tool::builder(
-                "bash",
-                format!(
-                    "{}（workflow 暂存模式：草稿区在 $LATTE_STAGING_ROOT。\
-                     产出文档请用 write 工具——bash 直接写仓库不进暂存区、\
-                     终审 promote 也不会带上它。读已被本 run 改过的文件请用 read 工具。）",
-                    orig.description
-                ),
-                orig.input_schema.clone(),
-                handler,
-            )
-            .concurrency_safe(orig.concurrency_safe)
-            .build();
+            let mut wrapped = orig;
+            wrapped.description = format!(
+                "{}（workflow 暂存模式：草稿区在 $LATTE_STAGING_ROOT。\
+                 产出文档请用 write 工具——bash 直接写仓库不进暂存区、\
+                 终审 promote 也不会带上它。读已被本 run 改过的文件请用 read 工具。）",
+                wrapped.description,
+            );
+            wrapped.handler = handler;
             tm.unregister("bash");
             tm.register(wrapped, None);
         }
     }
 
-    /// workflow 成功结束：把暂存文件移到目标位置（同一文件多次写取
-    /// 最后一次）。返回 (已提升列表, 错误列表)；全部成功时清理暂存
-    /// 目录，有错误则保留现场。
-    pub fn promote(&self) -> (Vec<(String, usize)>, Vec<String>) {
-        let entries = self.entries.lock().clone();
-        // 去重：dest_abs → 最后一次写入。
-        let mut last: std::collections::HashMap<String, (String, usize)> =
-            std::collections::HashMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for e in entries {
-            if !last.contains_key(&e.dest_abs) {
-                order.push(e.dest_abs.clone());
-            }
-            last.insert(e.dest_abs, (e.staged, e.bytes));
+    pub(crate) fn prepare_publication(
+        &self,
+        summary: String,
+        keyed_outputs: std::collections::HashMap<String, String>,
+    ) -> io::Result<Publication> {
+        let mut last = std::collections::BTreeMap::new();
+        for entry in self.entries.lock().iter() {
+            last.insert(entry.dest_abs.clone(), entry.clone());
         }
-        let mut promoted = Vec::new();
-        let mut errors = Vec::new();
-        for dest_abs in order {
-            let (staged, bytes) = &last[&dest_abs];
-            let dest = PathBuf::from(&dest_abs);
-            let result = (|| -> std::io::Result<()> {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
+        let entries = last
+            .into_values()
+            .map(|entry| {
+                let destination = PathBuf::from(entry.dest_abs);
+                let draft = PathBuf::from(entry.staged);
+                let digest = file_digest(&draft)?.ok_or_else(|| {
+                    io::Error::other(format!("暂存草稿不存在：{}", draft.display()))
+                })?;
+                if digest != entry.digest {
+                    return Err(io::Error::other(format!(
+                        "暂存草稿已变化：{}",
+                        draft.display()
+                    )));
                 }
-                move_file(Path::new(staged), &dest)
-            })();
-            match result {
-                Ok(()) => promoted.push((dest_abs, *bytes)),
-                Err(e) => errors.push(format!("{dest_abs}: {e}")),
-            }
-        }
-        if errors.is_empty() {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-        (promoted, errors)
+                let previous_digest = file_digest(&destination)?;
+                Ok(PublishEntry {
+                    resolved_destination: resolved_destination(&destination)?,
+                    destination,
+                    draft,
+                    digest,
+                    previous_digest,
+                    published: false,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let publication = Publication {
+            entries,
+            summary,
+            keyed_outputs,
+            completed: false,
+        };
+        save_publication(
+            &Publication::path(&self.cwd, &self.workflow_id),
+            &publication,
+        )?;
+        Ok(publication)
     }
 
     /// 暂存区当前文件数（失败分支的提示文案用）。
@@ -451,17 +663,6 @@ fn mentions_path_token(haystack: &str, needle: &str) -> bool {
         }
     }
     false
-}
-
-/// rename 优先，跨设备等失败回退 copy+remove。
-fn move_file(src: &Path, dest: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dest)?;
-            std::fs::remove_file(src)
-        }
-    }
 }
 
 /// 复制 tools crate `file.rs::parse_path_selector` 的规则（该函数是
@@ -631,6 +832,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_recovers_after_a_rename_and_refuses_an_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let id = "wf-restart-publish";
+        let staging = Staging::new(cwd, id);
+        let tm = make_tm().await;
+        staging.wrap_tools(&tm, "writer");
+        for name in ["a.md", "b.md"] {
+            std::fs::write(cwd.join(name), "previous").unwrap();
+            tm.execute(
+                "write",
+                serde_json::json!({"path": name, "content": "approved"}),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        }
+        let plan = staging
+            .prepare_publication("accepted".into(), Default::default())
+            .unwrap();
+        drop(plan);
+        drop(staging);
+        // The first rename reached the destination but its progress record did not.
+        std::fs::write(cwd.join("a.md"), "approved").unwrap();
+        std::fs::write(cwd.join("b.md"), "external edit").unwrap();
+        let mut plan = Publication::load(cwd, id).unwrap().unwrap();
+        assert!(plan.publish(cwd, id).is_err());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("b.md")).unwrap(),
+            "external edit"
+        );
+
+        std::fs::write(cwd.join("b.md"), "previous").unwrap();
+        let mut plan = Publication::load(cwd, id).unwrap().unwrap();
+        assert_eq!(plan.publish(cwd, id).unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("b.md")).unwrap(),
+            "approved"
+        );
+        assert_eq!(plan.summary, "accepted");
+        assert!(!cwd.join(".latte/staging").join(id).exists());
+
+        std::fs::write(cwd.join("a.md"), "later revision").unwrap();
+        let mut plan = Publication::load(cwd, id).unwrap().unwrap();
+        assert_eq!(plan.publish(cwd, id).unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.md")).unwrap(),
+            "later revision"
+        );
+    }
+
+    #[tokio::test]
     async fn promote_moves_last_write_and_cleans_up() {
         let dir = std::env::temp_dir().join(format!("staging-promote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -661,9 +914,10 @@ mod tests {
         .await
         .unwrap();
 
-        let (promoted, errors) = st.promote();
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(promoted.len(), 2);
+        let mut plan = st
+            .prepare_publication("done".into(), Default::default())
+            .unwrap();
+        assert_eq!(plan.publish(&dir, "wf-t2").unwrap(), 2);
         assert_eq!(
             std::fs::read_to_string(dir.join("a.md")).unwrap(),
             "v2-final"

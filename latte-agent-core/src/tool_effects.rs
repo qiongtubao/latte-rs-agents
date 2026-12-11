@@ -39,7 +39,7 @@ struct Receipt {
 pub(crate) fn tracked(tool: &str) -> bool {
     matches!(
         tool,
-        "write" | "edit" | "delete" | "ast_edit" | "bash" | "shell" | "python"
+        "write" | "edit" | "delete" | "ast_edit" | "bash" | "spawn" | "shell" | "python"
     )
 }
 

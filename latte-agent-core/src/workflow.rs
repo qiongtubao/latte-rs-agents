@@ -5549,6 +5549,7 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
         }
         if let Some(wf_id) = path.file_stem().and_then(|s| s.to_str()) {
             let _ = std::fs::remove_dir_all(cwd.join(".latte").join("staging").join(wf_id));
+            crate::staging::Staging::remove_publication(cwd, wf_id);
             crate::step_journal::remove_root(cwd, wf_id);
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -5654,6 +5655,27 @@ pub fn check_tool_effects_for_resume(cwd: &Path, wf_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn staged_publication_for_resume(
+    cwd: &Path,
+    wf_id: &str,
+    workflow: &WorkflowDef,
+    state: &CheckpointState,
+    topic: &str,
+) -> Result<Option<crate::staging::Publication>, String> {
+    let publication = crate::staging::Publication::load(cwd, wf_id)
+        .map_err(|error| format!("无法读取暂存发布计划：{error}"))?;
+    if publication.is_some() {
+        if !workflow.staging || state.workflow_name != workflow.name || state.topic != topic {
+            return Err("工作流定义或主题已变化，无法继续暂存发布".into());
+        }
+    } else if crate::staging::Staging::has_unapproved_drafts(cwd, wf_id)
+        .map_err(|error| format!("无法检查原暂存区：{error}"))?
+    {
+        return Err("原暂存区仍有草稿，但没有已通过验收的发布计划，暂停续跑".into());
+    }
+    Ok(publication)
+}
+
 /// Validate an explicit resume and repair acknowledged local writes when the
 /// workflow can guarantee that the matching snapshot is restored.
 pub fn prepare_tool_effects_for_resume(
@@ -5664,6 +5686,19 @@ pub fn prepare_tool_effects_for_resume(
     topic: &str,
 ) -> Result<Option<String>, String> {
     validate_checkpoint_id(wf_id)?;
+    if staged_publication_for_resume(cwd, wf_id, workflow, state, topic)?.is_some() {
+        return Ok(None);
+    }
+    prepare_nonpublication_tool_effects(cwd, wf_id, workflow, state, topic)
+}
+
+fn prepare_nonpublication_tool_effects(
+    cwd: &Path,
+    wf_id: &str,
+    workflow: &WorkflowDef,
+    state: &CheckpointState,
+    topic: &str,
+) -> Result<Option<String>, String> {
     let keys = crate::tool_effects::acknowledged_write_steps(cwd, wf_id)
         .map_err(|error| format!("无法核实工具执行回执：{error}"))?;
     let workflow_name = crate::step_journal::workflow_name_of(wf_id);
@@ -11552,6 +11587,28 @@ pub async fn run_workflow_resume(
         .map(|(out, _)| out)
 }
 
+fn finish_staging_publication(
+    ctx: &WorkflowRunContext,
+    name: &str,
+    wf_id: &str,
+    mut publication: crate::staging::Publication,
+) -> Result<(String, std::collections::HashMap<String, String>), String> {
+    let count = publication.publish(&ctx.cwd, wf_id).map_err(|error| {
+        let reason = format!("暂存发布未完成，可从原检查点继续发布（{wf_id}）：{error}");
+        let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+            name: name.into(), wf_id: wf_id.into(), status: "failed".into(), summary: reason.clone(),
+        });
+        reason
+    })?;
+    let _ = ctx.event_tx.send(ChatEvent::Status {
+        message: format!("📦 暂存发布完成，已确认 {count} 个文件"),
+    });
+    let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+        name: name.into(), wf_id: wf_id.into(), status: "ok".into(), summary: publication.summary.clone(),
+    });
+    Ok((publication.summary, publication.keyed_outputs))
+}
+
 /// 返回值：(最终输出, output_key → 各 step 产出)。后者供嵌套 step 的
 /// `output_from` 选取子 workflow 的中间产物。
 async fn run_workflow_inner(
@@ -11607,8 +11664,20 @@ async fn run_workflow_inner(
         if topic.trim().is_empty() {
             topic = state.topic.clone();
         }
+        if let Some(publication) = staged_publication_for_resume(&ctx.cwd, rid, wf, &state, &topic)? {
+            let _activity = ctx.session_id.as_deref()
+                .and_then(|id| track_session_workflow(id, rid.to_owned()));
+            let result = finish_staging_publication(ctx, &wf.name, rid, publication);
+            if result.is_ok() {
+                if let Some((root, link)) = &nested_link {
+                    crate::step_journal::clear_nested_link(&ctx.cwd, root, link);
+                }
+                crate::step_journal::remove_root(&ctx.cwd, rid);
+            }
+            return result;
+        }
         if ctx.root_wf_id.is_none() {
-            verified_write_step = prepare_tool_effects_for_resume(&ctx.cwd, rid, wf, &state, &topic)?;
+            verified_write_step = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
             if let Some(session_id) = ctx.session_id.as_deref() {
                 if let Some(approved_step) =
                     crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid)
@@ -11964,28 +12033,24 @@ async fn run_workflow_inner(
 
     let result = match outcome {
         WfOutcome::Ok(last_output, keyed_outputs) => {
-            // 暂存提升：只有创建者（顶层 run）在这里收尾；嵌套 run 的
-            // created_staging 是 None，草稿继续留给外层终审。
-            if let Some(st) = &created_staging {
-                let (promoted, errors) = st.promote();
-                let message = if errors.is_empty() {
-                    format!(
-                        "📦 staging 提升完成：{} 个文档已落到目标路径（{}）",
-                        promoted.len(),
-                        promoted
-                            .iter()
-                            .map(|(p, _)| p.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                } else {
-                    format!(
-                        "⚠️ staging 部分提升失败（暂存区保留在 {}）：{}",
-                        st.root().display(),
-                        errors.join("; ")
-                    )
-                };
-                let _ = ctx.event_tx.send(ChatEvent::Status { message });
+            if let Some(staging) = &created_staging {
+                let publication = staging.prepare_publication(last_output, keyed_outputs).map_err(|error| {
+                    let reason = format!("暂存发布计划未能保存，草稿已保留：{error}");
+                    let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                        name: name.clone(), wf_id: wf_id.clone(), status: "failed".into(), summary: reason.clone(),
+                    });
+                    reason
+                })?;
+                let result = finish_staging_publication(ctx, &name, &wf_id, publication);
+                if result.is_ok() {
+                    if let Some((root, link)) = &nested_link {
+                        crate::step_journal::clear_nested_link(&ctx.cwd, root, link);
+                    }
+                    if ctx.root_wf_id.is_none() {
+                        crate::step_journal::remove_root(&ctx.cwd, &wf_id);
+                    }
+                }
+                return result;
             }
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name,
@@ -12051,6 +12116,11 @@ async fn run_workflow_inner(
                 let parallel_resume = uses_dag && ctx.root_wf_id.is_none() && supports_parallel_timeout_resume(wf);
                 timeout.can_resume &= (!uses_dag || parallel_resume)
                     && matches!(crate::tool_effects::resume_block(&ctx.cwd, &wf_id), Ok(false));
+                if created_staging.as_ref().is_some_and(|staging| staging.pending_count() > 0) {
+                    timeout.can_resume = false;
+                    timeout.write_verification_step = None;
+                    timeout.reason.push_str("。草稿仍在暂存区，尚未形成通过验收的发布计划");
+                }
                 if parallel_resume && timeout.can_resume {
                     answer_log.running_speakers.close();
                     if tokio::time::timeout(std::time::Duration::from_secs(5), answer_log.running_speakers.wait()).await.is_err() {
@@ -26503,6 +26573,84 @@ max_retries = 2
         assert!(err.contains("workflow/dispatch_budget"), "{err}");
         assert!(err.contains("上限 1s"), "{err}");
         assert!(err.contains("已完成 0/1 步"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_command_timeout_stops_the_workflow_without_replaying() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let command = serde_json::json!({
+            "command": "echo started > started; (sleep 0.9; touch leaked) & wait",
+            "timeout": 0.25,
+        });
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": "shell-once", "type": "function",
+                        "function": {"name": "bash", "arguments": command.to_string()}}]
+                }}]
+            }))).expect(1).mount(&server).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "command_timeout"
+staging = true
+[[steps]]
+id = "probe"
+role = "worker"
+tools = ["bash"]
+task = "run the command once"
+hard_timeout_secs = 5
+"#).unwrap();
+        let mut config = test_config_at(&server.uri());
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["bash".into()];
+        let (mut ctx, _) = test_ctx_at(config, cwd.path().into());
+        ctx.session_id = Some("ui-command-timeout".into());
+        let error = run_workflow(&wf, "probe", &ctx).await.unwrap_err();
+        assert!(error.contains("tool/timeout"), "{error}");
+        assert!(cwd.path().join("started").exists());
+        let pending = crate::pending_ask::load_for_session(cwd.path(), "ui-command-timeout");
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].timeout.as_ref().unwrap().can_resume);
+        assert!(check_tool_effects_for_resume(cwd.path(), &pending[0].wf_id).is_err());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!cwd.path().join("leaked").exists());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_publication_resume_never_reenters_the_workflow_engine() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "staged_resume"
+staging = true
+[[steps]]
+id = "draft"
+role = "worker"
+tools = ["write"]
+task = "draft"
+"#).unwrap();
+        let root = "wf-staged_resume-100";
+        let checkpoint = CheckpointLog::new(cwd.path(), root, "staged_resume", "draft", [], None);
+        checkpoint.record_step("draft", None, "accepted");
+        let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
+        let staging = crate::staging::Staging::new(cwd.path(), root);
+        let tm = crate::controller::build_tool_manager_at(cwd.path(), &["write".into()]).await.unwrap();
+        staging.wrap_tools(&tm, "worker");
+        tm.execute("write", serde_json::json!({"path": "report.md", "content": "reviewed draft"}), None)
+            .await.unwrap();
+        staging.prepare_publication("accepted".into(), Default::default()).unwrap();
+        drop(staging);
+
+        let target = cwd.path().join("report.md");
+        std::fs::write(&target, "user revision").unwrap();
+        let error = run_workflow_resume(&wf, "draft", &ctx, root).await.unwrap_err();
+        assert!(error.contains("暂存发布未完成"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "user revision");
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(run_workflow_resume(&wf, "", &ctx, root).await.unwrap(), "accepted");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "reviewed draft");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]
