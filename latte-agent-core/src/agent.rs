@@ -6614,6 +6614,26 @@ impl AgentRunner {
                     (0..post_parse_calls.len()).collect()
                 };
 
+                // Preserve the assistant side of native write-only batches before any
+                // write starts. Recovery can join it with acknowledged tool receipts.
+                if let Some(journal) = &self.step_journal {
+                    if !tool_calls.is_empty()
+                        && tool_calls.len() == post_parse_calls.len()
+                        && tool_calls.iter().zip(&post_parse_calls).all(|(call, parsed)| {
+                            call.id == parsed.id && !call.id.is_empty()
+                                && call.name == "write" && parsed.name == "write"
+                        })
+                    {
+                        if let Err(error) = journal.prepare_write_batch(
+                            &messages[1 + context_prefix_len..],
+                            self.last_turn_tool_count,
+                            &self.last_turn_tool_summaries,
+                        ) {
+                            tracing::warn!(key = %journal.key, %error, "could not save pending write batch");
+                        }
+                    }
+                }
+
                 let results = self
                     .execute_tool_batch(
                         &tm,

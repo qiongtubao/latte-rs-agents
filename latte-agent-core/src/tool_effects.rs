@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use latte_ai::models::{Message, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -31,6 +32,8 @@ struct Receipt {
     written_path: Option<PathBuf>,
     staged: bool,
     checkpointed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_reply: Option<Value>,
 }
 
 pub(crate) fn tracked(tool: &str) -> bool {
@@ -71,6 +74,7 @@ impl Operation {
             written_path: None,
             staged: false,
             checkpointed: false,
+            write_reply: None,
         };
         let path = crate::step_journal::inflight_dir(&journal.cwd, &journal.root)
             .join(format!("live-effect.{id}.json"));
@@ -90,7 +94,7 @@ impl Operation {
                 Outcome::Unknown
             }
             Ok(value) => {
-                if self.record.tool == "write"
+                if self.record.is_write()
                     && value["success"] == true
                     && value["path"].as_str() == input["path"].as_str()
                 {
@@ -99,6 +103,12 @@ impl Operation {
                         self.record.written_path = workspace_relative(cwd, Path::new(target));
                         self.record.staged = staged.is_some();
                     }
+                    if !self.record.staged
+                        && self.record.written_path.is_some()
+                        && serde_json::to_vec(value)?.len() <= 8192
+                    {
+                        self.record.write_reply = Some(value.clone());
+                    }
                 }
                 Outcome::Acknowledged
             }
@@ -106,6 +116,55 @@ impl Operation {
             Err(_) => Outcome::Unknown,
         };
         store(&self.path, &self.record)
+    }
+}
+
+impl Receipt {
+    fn is_write(&self) -> bool {
+        self.tool == "write"
+    }
+
+    fn has_reply_in(&self, snapshot: &crate::step_journal::SavedStep) -> bool {
+        !self.call_id.is_empty()
+            && snapshot.messages.iter().any(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some(self.call_id.as_str())
+            })
+    }
+
+    fn matches_write_call(&self, cwd: &Path, call: &latte_ai::models::ToolCall) -> bool {
+        self.is_write()
+            && call.name == "write"
+            && !call.id.is_empty()
+            && self.call_id == call.id
+            && call.arguments["path"]
+                .as_str()
+                .and_then(|path| requested_relative(cwd, Path::new(path)))
+                == self.requested_path
+            && call.arguments["content"]
+                .as_str()
+                .map(|content| {
+                    hex(ring::digest::digest(
+                        &ring::digest::SHA256,
+                        content.as_bytes(),
+                    ))
+                })
+                .as_ref()
+                == self.expected.as_ref()
+    }
+
+    fn has_native_write_reply(
+        &self,
+        cwd: &Path,
+        snapshot: &crate::step_journal::SavedStep,
+    ) -> bool {
+        self.has_reply_in(snapshot)
+            && snapshot
+                .messages
+                .iter()
+                .filter_map(|message| message.tool_calls.as_ref())
+                .flatten()
+                .any(|call| self.matches_write_call(cwd, call))
     }
 }
 
@@ -230,46 +289,144 @@ pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
         .into_iter()
         .any(|(_, receipt)| match receipt.outcome {
             Outcome::Started | Outcome::Unknown => true,
-            Outcome::Acknowledged => !receipt.checkpointed,
+            // A stop between the two atomic renames can leave the receipt flag
+            // stale even though the tool result is in the saved conversation.
+            Outcome::Acknowledged => {
+                !receipt.checkpointed
+                    && !crate::step_journal::saved_step(cwd, root, &receipt.step)
+                        .is_some_and(|saved| receipt.has_native_write_reply(cwd, &saved))
+            }
             Outcome::Rejected => false,
         }))
 }
 
-pub(crate) fn verify_checkpointed_writes(cwd: &Path, root: &str, step: &str) -> io::Result<usize> {
+pub(crate) fn has_acknowledged_write(cwd: &Path, root: &str, step: &str) -> bool {
+    records(cwd, root).map_or(true, |records| {
+        records.iter().any(|(_, receipt)| {
+            receipt.step == step && receipt.is_write() && receipt.outcome == Outcome::Acknowledged
+        })
+    })
+}
+
+pub(crate) fn acknowledged_write_steps(cwd: &Path, root: &str) -> io::Result<Vec<String>> {
+    Ok(records(cwd, root)?
+        .into_iter()
+        .filter_map(|(_, receipt)| {
+            (receipt.is_write() && receipt.outcome == Outcome::Acknowledged).then_some(receipt.step)
+        })
+        .collect())
+}
+
+/// Verify files first. If the batch snapshot is missing its replies, repair it
+/// using the original call IDs and the exact acknowledgements. Never run tools here.
+pub(crate) fn verify_writes_for_resume(cwd: &Path, root: &str, step: &str) -> io::Result<usize> {
+    use crate::step_journal;
     let conflict = |message| io::Error::other(message);
-    if resume_block(cwd, root)? {
-        return Err(conflict("存在结果不明或尚未进入检查点的操作"));
-    }
-    let snapshot = crate::step_journal::saved_step(cwd, root, step)
-        .ok_or_else(|| conflict("找不到可核对的步骤快照"))?;
-    let mut verified = 0;
-    for (_, receipt) in records(cwd, root)? {
-        if receipt.step != step || receipt.outcome == Outcome::Rejected {
+    let records = records(cwd, root)?;
+    let saved = step_journal::saved_step(cwd, root, step);
+    let mut verified = Vec::new();
+    let mut missing = Vec::new();
+    for (_, receipt) in &records {
+        if matches!(receipt.outcome, Outcome::Started | Outcome::Unknown) {
+            return Err(conflict("存在结果不明的操作"));
+        }
+        if receipt.outcome == Outcome::Rejected {
+            continue;
+        }
+        if receipt.step != step {
+            if !receipt.checkpointed
+                && !step_journal::saved_step(cwd, root, &receipt.step)
+                    .is_some_and(|snapshot| receipt.has_reply_in(&snapshot))
+            {
+                return Err(conflict("其他步骤存在尚未进入检查点的操作"));
+            }
             continue;
         }
         let written = receipt
             .written_path
             .as_deref()
             .zip(receipt.expected.as_ref());
-        let Some((path, expected)) = written.filter(|_| receipt.tool == "write" && !receipt.staged)
+        let Some((path, expected)) = written.filter(|_| receipt.is_write() && !receipt.staged)
         else {
             return Err(conflict("此步骤包含暂存或尚未支持核实的操作"));
         };
-        if !snapshot.messages.iter().any(|message| {
-            message.role == latte_ai::models::Role::Tool
-                && message.tool_call_id.as_deref() == Some(receipt.call_id.as_str())
-        }) {
-            return Err(conflict("步骤快照没有保存对应的工具结果"));
-        }
-        if file_hash(cwd, path).as_ref() != Some(expected) {
+        if receipt
+            .requested_path
+            .as_deref()
+            .is_some_and(|requested| workspace_relative(cwd, requested).as_deref() != Some(path))
+            || file_hash(cwd, path).as_ref() != Some(expected)
+        {
             return Err(conflict("工作区文件缺失或内容已变化，无法核实原写入"));
         }
-        verified += 1;
+        if verified
+            .iter()
+            .any(|prior: &&Receipt| prior.call_id == receipt.call_id)
+        {
+            return Err(conflict("同一步骤的写入回执重复使用调用 ID"));
+        }
+        verified.push(receipt);
+        if !saved
+            .as_ref()
+            .is_some_and(|snapshot| receipt.has_native_write_reply(cwd, snapshot))
+        {
+            missing.push(receipt);
+        }
     }
-    if verified == 0 {
+    if verified.is_empty() {
         return Err(conflict("此步骤没有可核实的本地写入"));
     }
-    Ok(verified)
+    if !missing.is_empty() {
+        let mut batch = step_journal::pending_write_batch(cwd, root, step)
+            .ok_or_else(|| conflict("找不到保存的写入调用批次"))?;
+        let calls = batch
+            .messages
+            .last()
+            .filter(|message| message.role == Role::Assistant)
+            .and_then(|message| message.tool_calls.clone())
+            .ok_or_else(|| conflict("没有可恢复的写入调用"))?;
+        if calls.len() != missing.len() || calls.is_empty() {
+            return Err(conflict("写入调用批次尚未完整返回"));
+        }
+        let mut restored = std::collections::HashSet::new();
+        for call in &calls {
+            let receipt = missing
+                .iter()
+                .copied()
+                .find(|receipt| receipt.matches_write_call(cwd, call))
+                .ok_or_else(|| conflict("写入回执与原工具调用不匹配"))?;
+            if !restored.insert(&call.id) || receipt.call_id.is_empty() {
+                return Err(conflict("写入回执的调用 ID 重复或为空"));
+            }
+            let reply = receipt
+                .write_reply
+                .as_ref()
+                .ok_or_else(|| conflict("回执没有保存对应的写入结果"))?;
+            batch.messages.push(Message::tool_result(
+                &call.id,
+                serde_json::to_string_pretty(reply)?,
+            ));
+            batch
+                .tool_summaries
+                .push(format!("{} → 已核实本地写入", call.name));
+            batch.tool_count += 1;
+        }
+        if !verified
+            .iter()
+            .all(|receipt| receipt.has_native_write_reply(cwd, &batch))
+        {
+            return Err(conflict("恢复后的批次缺少先前的写入结果"));
+        }
+        step_journal::write_step(cwd, root, step, &batch)?;
+    }
+    let count = verified.len();
+    for (path, mut receipt) in records {
+        if receipt.step == step && receipt.outcome == Outcome::Acknowledged && !receipt.checkpointed
+        {
+            receipt.checkpointed = true;
+            store(&path, &receipt)?;
+        }
+    }
+    Ok(count)
 }
 
 pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
@@ -392,6 +549,67 @@ mod tests {
         assert!(!resume_block(dir.path(), &journal.root).unwrap());
         std::fs::write(&file, "modified later").unwrap();
         assert!(timeout_summary(dir.path(), &journal.root).contains("0 次写入的文件内容已核实"));
+    }
+
+    #[test]
+    fn only_a_complete_acknowledged_write_batch_can_rebuild_the_snapshot() {
+        use latte_ai::models::ToolCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let journal = journal(cwd);
+        let calls = ["first", "second"].map(|id| ToolCall {
+            id: id.into(),
+            name: "write".into(),
+            arguments: json!({"path": format!("{id}.md"), "content": id}),
+            arguments_raw: None,
+            arguments_parse_error: None,
+        });
+        let messages = [
+            Message::user(&journal.prompt),
+            Message::assistant_with_tool_calls("", calls.to_vec()),
+        ];
+        journal.prepare_write_batch(&messages, 0, &[]).unwrap();
+
+        for call in &calls {
+            let path = call.arguments["path"].as_str().unwrap();
+            let operation = Operation::begin(&journal, "write", &call.id, &call.arguments).unwrap();
+            std::fs::write(cwd.join(path), &call.id).unwrap();
+            if call.id == "second" {
+                assert!(verify_writes_for_resume(cwd, &journal.root, &journal.key).is_err());
+                assert!(
+                    crate::step_journal::saved_step(cwd, &journal.root, &journal.key).is_none()
+                );
+            }
+            operation
+                .finish(
+                    cwd,
+                    &call.arguments,
+                    &Ok(json!({"success": true, "path": path})),
+                )
+                .unwrap();
+        }
+        assert!(resume_block(cwd, &journal.root).unwrap());
+        assert_eq!(
+            verify_writes_for_resume(cwd, &journal.root, &journal.key).unwrap(),
+            2
+        );
+        let saved = crate::step_journal::saved_step(cwd, &journal.root, &journal.key).unwrap();
+        assert_eq!(saved.tool_count, 2);
+        assert_eq!(saved.messages[2].tool_call_id.as_deref(), Some("first"));
+        assert_eq!(saved.messages[3].tool_call_id.as_deref(), Some("second"));
+        assert!(!resume_block(cwd, &journal.root).unwrap());
+        assert_eq!(
+            verify_writes_for_resume(cwd, &journal.root, &journal.key).unwrap(),
+            2
+        );
+        assert_eq!(
+            crate::step_journal::saved_step(cwd, &journal.root, &journal.key)
+                .unwrap()
+                .messages
+                .len(),
+            4
+        );
     }
 
     #[test]

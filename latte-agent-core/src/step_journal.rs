@@ -60,6 +60,24 @@ pub struct StepJournalCfg {
 }
 
 impl StepJournalCfg {
+    pub(crate) fn prepare_write_batch(
+        &self,
+        messages: &[Message],
+        tool_count: usize,
+        tool_summaries: &[String],
+    ) -> std::io::Result<()> {
+        let saved = SavedStep {
+            prompt: self.prompt.clone(),
+            messages: messages.to_vec(),
+            tool_count,
+            tool_summaries: tool_summaries.to_vec(),
+        };
+        write_atomic(
+            &file(&self.cwd, &self.root, "live-write-batch", &self.key),
+            &serde_json::to_vec(&saved)?,
+        )
+    }
+
     pub fn save(&self, messages: &[Message], tool_count: usize, tool_summaries: &[String]) {
         let saved = SavedStep {
             prompt: self.prompt.clone(),
@@ -117,7 +135,7 @@ pub fn save_step(cwd: &Path, root_wf_id: &str, key: &str, saved: &SavedStep) {
     }
 }
 
-fn write_step(cwd: &Path, root_wf_id: &str, key: &str, saved: &SavedStep) -> std::io::Result<()> {
+pub(crate) fn write_step(cwd: &Path, root_wf_id: &str, key: &str, saved: &SavedStep) -> std::io::Result<()> {
     let path = file(cwd, root_wf_id, "live-step", key);
     let bytes = serde_json::to_vec(saved)?;
     write_atomic(&path, &bytes)
@@ -138,6 +156,11 @@ pub(crate) fn saved_step(cwd: &Path, root: &str, key: &str) -> Option<SavedStep>
         }
     }).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn pending_write_batch(cwd: &Path, root: &str, key: &str) -> Option<SavedStep> {
+    let path = file(cwd, root, "live-write-batch", key);
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// Keep the exact fan-out input used by a recoverable parallel run.

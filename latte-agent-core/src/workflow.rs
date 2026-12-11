@@ -5313,6 +5313,8 @@ fn supports_verified_write_resume(wf: &WorkflowDef) -> bool {
     let [step] = wf.steps.as_slice() else { return false };
     !wf.uses_dependency_dag()
         && !wf.staging
+        && step.tools.iter().any(|tool| tool == "write")
+        && step.tools.iter().all(|tool| matches!(tool.as_str(), "write" | "read" | "find" | "grep"))
         && wf.effective_max_rounds() == 1
         && step.declared_roles().len() == 1
         && step.workflow.is_none()
@@ -5560,20 +5562,30 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
 /// directory on first use). Failures only warn — a checkpoint is a
 /// recovery aid, never a reason to fail the run.
 fn append_checkpoint(cwd: &Path, wf_id: &str, record: &CheckpointRecord) {
-    let write = || -> std::io::Result<()> {
-        let line = serde_json::to_string(record)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::create_dir_all(checkpoint_dir(cwd))?;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(checkpoint_path(cwd, wf_id))?;
-        use std::io::Write as _;
-        writeln!(f, "{line}")
-    };
-    if let Err(e) = write() {
-        tracing::warn!(wf_id, error = %e, "workflow checkpoint write failed (run continues)");
+    if let Err(error) = write_checkpoint_line(cwd, wf_id, record, false) {
+        tracing::warn!(wf_id, %error, "workflow checkpoint write failed (run continues)");
     }
+}
+
+fn write_checkpoint_line(
+    cwd: &Path,
+    wf_id: &str,
+    record: &CheckpointRecord,
+    durable: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    std::fs::create_dir_all(checkpoint_dir(cwd))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(checkpoint_path(cwd, wf_id))?;
+    file.write_all(&line)?;
+    if durable {
+        file.sync_data()?;
+    }
+    Ok(())
 }
 
 /// Last terminal failure recovered from a checkpoint. It remains diagnostic
@@ -5640,6 +5652,47 @@ pub fn check_tool_effects_for_resume(cwd: &Path, wf_id: &str) -> Result<(), Stri
         return Err("存在未核实或未进入检查点的工具执行，暂停续跑".into());
     }
     Ok(())
+}
+
+/// Validate an explicit resume and repair acknowledged local writes when the
+/// workflow can guarantee that the matching snapshot is restored.
+pub fn prepare_tool_effects_for_resume(
+    cwd: &Path,
+    wf_id: &str,
+    workflow: &WorkflowDef,
+    state: &CheckpointState,
+    topic: &str,
+) -> Result<Option<String>, String> {
+    validate_checkpoint_id(wf_id)?;
+    let keys = crate::tool_effects::acknowledged_write_steps(cwd, wf_id)
+        .map_err(|error| format!("无法核实工具执行回执：{error}"))?;
+    let workflow_name = crate::step_journal::workflow_name_of(wf_id);
+    let prefix = format!("{workflow_name}:");
+    let incomplete_writes = keys.iter().filter(|key| {
+        let step_id = key.strip_prefix(&prefix).and_then(|tail| tail.split_once(':'))
+            .map(|(step_id, _)| step_id);
+        !state.completed.iter().any(|(id, _, _)| Some(id.as_str()) == step_id)
+    }).collect::<Vec<_>>();
+    let mut verified_step = None;
+    if !incomplete_writes.is_empty() {
+        let [step] = workflow.steps.as_slice() else {
+            return Err("有已写入但尚未完成的步骤，当前工作流无法安全恢复".into());
+        };
+        if !supports_verified_write_resume(workflow)
+            || state.workflow_name != workflow.name || state.topic != topic
+        {
+            return Err("工作流定义或主题已变化，无法安全恢复已核实的写入".into());
+        }
+        let key = format!("{workflow_name}:{}:{}", step.id, step.declared_roles()[0]);
+        if incomplete_writes.iter().any(|observed| *observed != &key) {
+            return Err("写入回执与当前步骤或角色不匹配，暂停续跑".into());
+        }
+        crate::tool_effects::verify_writes_for_resume(cwd, wf_id, &key)
+            .map_err(|error| error.to_string())?;
+        verified_step = Some(key);
+    }
+    check_tool_effects_for_resume(cwd, wf_id)?;
+    Ok(verified_step)
 }
 
 /// Load and validate a checkpoint file for resume. `wf_id` comes from
@@ -6044,7 +6097,14 @@ impl CheckpointLog {
 
     /// Persist one completed step's output and bump the counter.
     fn record_step(&self, step_id: &str, output_key: Option<&str>, output: &str) {
-        append_checkpoint(
+        if let Err(error) = self.write_step(step_id, output_key, output, false) {
+            tracing::warn!(wf_id = %self.wf_id, %error, "workflow checkpoint write failed (run continues)");
+            self.completed.lock().insert(step_id.to_string());
+        }
+    }
+
+    fn write_step(&self, step_id: &str, output_key: Option<&str>, output: &str, durable: bool) -> std::io::Result<()> {
+        write_checkpoint_line(
             &self.cwd,
             &self.wf_id,
             &CheckpointRecord::Step {
@@ -6052,12 +6112,14 @@ impl CheckpointLog {
                 workflow_name: self.workflow_name.clone(),
                 topic: self.topic.clone(),
                 step_id: step_id.to_string(),
-                output_key: output_key.map(|s| s.to_string()),
+                output_key: output_key.map(str::to_string),
                 output: output.to_string(),
                 finished_at: now_secs(),
             },
-        );
+            durable,
+        )?;
         self.completed.lock().insert(step_id.to_string());
+        Ok(())
     }
 
     /// 落盘一个 `loop_until` step 的返工进度（迭代轮数 + 收敛度量）。
@@ -11526,11 +11588,9 @@ async fn run_workflow_inner(
     let mut resume: Option<CheckpointState> = None;
     let mut topic = topic.to_string();
     let mut choice_recoveries = Vec::new();
+    let mut verified_write_step = None;
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
-        if ctx.root_wf_id.is_none() {
-            check_tool_effects_for_resume(&ctx.cwd, rid)?;
-        }
         if ctx.root_wf_id.is_none() {
             if let Some(session_id) = ctx.session_id.as_deref() {
                 if let Some(reason) = crate::pending_ask::timeout_resume_block(&ctx.cwd, session_id, rid) {
@@ -11548,7 +11608,15 @@ async fn run_workflow_inner(
             topic = state.topic.clone();
         }
         if ctx.root_wf_id.is_none() {
+            verified_write_step = prepare_tool_effects_for_resume(&ctx.cwd, rid, wf, &state, &topic)?;
             if let Some(session_id) = ctx.session_id.as_deref() {
+                if let Some(approved_step) =
+                    crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid)
+                {
+                    if verified_write_step.as_ref() != Some(&approved_step) {
+                        return Err("已核实写入的步骤或工具配置已变化，无法续跑".into());
+                    }
+                }
                 choice_recoveries = crate::pending_ask::answered_for_session(&ctx.cwd, session_id)
                     .into_iter().filter(|rec| rec.wf_id == rid).collect();
                 if choice_recoveries.iter().any(|rec| rec.timeout.is_some()) {
@@ -11572,17 +11640,6 @@ async fn run_workflow_inner(
             return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
         }
     }
-    let verified_write_step = resume_wf_id.zip(ctx.session_id.as_deref())
-        .and_then(|(rid, session_id)| crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid));
-    if let (Some(rid), Some(step)) = (resume_wf_id, verified_write_step.as_deref()) {
-        if !supports_verified_write_resume(wf)
-            || resume.as_ref().is_some_and(|state| state.topic != topic)
-        {
-            return Err("工作流定义或主题已变化，无法安全恢复已核实的写入".into());
-        }
-        crate::tool_effects::verify_checkpointed_writes(&ctx.cwd, rid, step)
-            .map_err(|error| error.to_string())?;
-    }
     let name = wf.name.clone();
     let wf_id = format!(
         "wf-{}-{}",
@@ -11600,7 +11657,7 @@ async fn run_workflow_inner(
     // 名下，供各 step 的 runner 在起跑时消费。嵌套 run 的 root_wf_id 已经在
     // ctx 里（指向外层），不在这里重复 adopt。
     if let (Some(rid), None) = (resume_wf_id, ctx.root_wf_id.as_deref()) {
-        if choice_recoveries.is_empty() {
+        if choice_recoveries.is_empty() && verified_write_step.is_none() {
             crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
         } else {
             crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
@@ -14193,8 +14250,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         }
     };
 
-    // A timeout keeps the last completed tool exchange for checkpoint resume.
-    if !matches!(result, Err(StepFail::TimedOut(_))) {
+    // Keep write replies until the workflow commits the step. The speaker can
+    // finish before the workflow validates and records the final step output.
+    if !matches!(result, Err(StepFail::TimedOut(_)))
+        && !crate::tool_effects::has_acknowledged_write(&inp.cwd, &journal_root, &journal_key)
+    {
         crate::step_journal::clear_step(&inp.cwd, &journal_root, &journal_key);
     }
     // 5. 收尾事件（RoleTurn 由引擎的 WorkflowTurn 承担，不重复发）。
@@ -15144,6 +15204,7 @@ async fn run_workflow_serial(
                     learn_lock.as_ref().map(|l| l.slug.as_str()),
                 )
             });
+            let checkpoint_before_publish = supports_verified_write_resume(wf) && ledger_guard.is_none();
             if let Some(slug) = ledger_guard
                 .as_ref()
                 .and_then(|g| g.locked_slug_for_topic(topic))
@@ -16048,16 +16109,16 @@ async fn run_workflow_serial(
                             }
                         }
                     }
-                    // 契约合格的产出才发事件 / 进 transcript / last_output。
-                    // （run_step_speaker 已剥离 <think>；step_transcript /
-                    // last_output 保留原文供后续 speaker 与最终总结使用。）
-                    let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
-                        wf_id: wf_id.to_string(),
-                        step_id: step.id.clone(),
-                        role_id: speaker.clone(),
-                        content: response.clone(),
-                        round,
-                    });
+                    // A single writer's accepted result is published after its checkpoint.
+                    if !checkpoint_before_publish {
+                        let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                            wf_id: wf_id.to_string(),
+                            step_id: step.id.clone(),
+                            role_id: speaker.clone(),
+                            content: response.clone(),
+                            round,
+                        });
+                    }
                     step_transcript.push_str(&format!("[{speaker}]: {response}\n"));
                     // 收集而非覆盖：见 `aggregate_step_output`。
                     speaker_outputs.push((speaker.clone(), response));
@@ -16106,7 +16167,22 @@ async fn run_workflow_serial(
                 );
                 keyed.insert(key.clone(), last_output.clone());
             }
-            ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+            if checkpoint_before_publish {
+                if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &last_output, true) {
+                    return WfOutcome::step_failed(&step.id, format!("步骤结果未能写入检查点：{error}"));
+                }
+                if let Some((speaker, response)) = speaker_outputs.first() {
+                    let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                        wf_id: wf_id.to_string(),
+                        step_id: step.id.clone(),
+                        role_id: speaker.clone(),
+                        content: response.clone(),
+                        round,
+                    });
+                }
+            } else {
+                ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+            }
             // 跨 step 循环：产出不含 loop_until 子串 → 跳回 loop_back_to
             // （缺省 = 自己）重做，本 step 产出作为批注预置进目标 prompt；
             // 迭代上限 max_iterations（缺省 3，硬上限 10），耗尽即失败。
@@ -26429,6 +26505,48 @@ max_retries = 2
         assert!(err.contains("已完成 0/1 步"), "{err}");
     }
 
+    #[test]
+    fn cold_resume_preflight_restores_acknowledged_write_before_the_checkpoint() {
+        use latte_ai::models::{Message, ToolCall};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "cold_write"
+[[steps]]
+id = "draft"
+role = "worker"
+tools = ["write"]
+task = "draft"
+output_key = "draft"
+"#).unwrap();
+        let root = "wf-cold_write-100";
+        let checkpoint = CheckpointLog::new(dir.path(), root, "cold_write", "draft", [], None);
+        drop(checkpoint);
+        let journal = crate::step_journal::StepJournalCfg {
+            cwd: dir.path().into(), root: root.into(), key: "cold_write:draft:worker".into(),
+            prompt: "draft".into(),
+        };
+        let args = serde_json::json!({"path": "output.md", "content": "already written"});
+        let call = ToolCall {
+            id: "original-write".into(), name: "write".into(), arguments: args.clone(),
+            arguments_raw: None, arguments_parse_error: None,
+        };
+        journal.prepare_write_batch(&[
+            Message::user("draft"), Message::assistant_with_tool_calls("", vec![call]),
+        ], 0, &[]).unwrap();
+        let operation = crate::tool_effects::Operation::begin(&journal, "write", "original-write", &args).unwrap();
+        std::fs::write(dir.path().join("output.md"), "already written").unwrap();
+        operation.finish(dir.path(), &args, &Ok(serde_json::json!({
+            "path": "output.md", "success": true, "bytesWritten": 15,
+        }))).unwrap();
+        let state = load_checkpoint(dir.path(), root).unwrap();
+        assert!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "different topic").is_err());
+        assert_eq!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "draft").unwrap(), Some(journal.key.clone()));
+        let saved = crate::step_journal::saved_step(dir.path(), root, &journal.key).unwrap();
+        assert_eq!(saved.messages.last().unwrap().tool_call_id.as_deref(), Some("original-write"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("output.md")).unwrap(), "already written");
+    }
+
     #[tokio::test]
     async fn web_timeout_reports_the_real_write_receipt_without_replaying() {
         let server = wiremock::MockServer::start().await;
@@ -26459,7 +26577,7 @@ hard_timeout_secs = 2
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config_at(&server.uri());
         Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["write".into()];
-        let (mut ctx, _) = test_ctx_at(config, dir.path().to_path_buf());
+        let (mut ctx, mut events) = test_ctx_at(config, dir.path().to_path_buf());
         let session_id = "ui-effect-regression";
         ctx.session_id = Some(session_id.into());
         let err = run_workflow(&wf, "draft", &ctx).await.unwrap_err();
@@ -26474,11 +26592,22 @@ hard_timeout_secs = 2
         let choice_id = &saved.choice_id;
         let target = dir.path().join("output.md");
         assert!(saved.event_json.contains("核实写入"));
+        let step_key = saved.timeout.as_ref().unwrap().write_verification_step.as_deref().unwrap();
+        // Keep the real write receipt and write-ahead batch, but simulate losing
+        // the complete message snapshot before it reached disk.
+        crate::step_journal::clear_step(dir.path(), &saved.wf_id, step_key);
+        assert!(crate::step_journal::saved_step(dir.path(), &saved.wf_id, step_key).is_none());
         assert!(crate::pending_ask::accept_answer(dir.path(), choice_id, None, "continue").is_err());
         std::fs::write(&target, "changed outside the workflow").unwrap();
         assert!(crate::pending_ask::verify_timeout_writes(dir.path(), choice_id).is_err());
         std::fs::write(&target, "first and only write").unwrap();
         assert_eq!(crate::pending_ask::verify_timeout_writes(dir.path(), choice_id).unwrap(), 1);
+        let recovered = crate::step_journal::saved_step(dir.path(), &saved.wf_id, step_key).unwrap();
+        assert_eq!(recovered.tool_count, 1);
+        assert!(recovered.messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("write-once")
+                && message.as_text().contains("bytesWritten")
+        }));
         assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0].event_json.contains("从断点继续"));
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         std::fs::write(&target, "changed after verification").unwrap();
@@ -26490,8 +26619,25 @@ hard_timeout_secs = 2
         Mock::given(method("POST")).and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("finished from saved write")))
             .expect(1).mount(&server).await;
-        let result = run_workflow_resume(&wf, "draft", &ctx, &saved.wf_id).await.unwrap();
-        assert_eq!(result, "finished from saved write");
+        let published = async {
+            loop {
+                if let ChatEvent::WorkflowTurn { wf_id, content, .. } = events.recv().await.unwrap() {
+                    if content == "finished from saved write" {
+                        let checkpoint = load_checkpoint(dir.path(), &wf_id).unwrap();
+                        assert!(checkpoint.completed.iter().any(|(step, _, output)| {
+                            step == "draft" && output == &content
+                        }));
+                        break;
+                    }
+                }
+            }
+        };
+        let (result, observed) = tokio::join!(
+            run_workflow_resume(&wf, "draft", &ctx, &saved.wf_id),
+            tokio::time::timeout(std::time::Duration::from_secs(5), published),
+        );
+        assert_eq!(result.unwrap(), "finished from saved write");
+        observed.expect("validated workflow output should be published");
         let requests = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert!(body["messages"].as_array().unwrap().iter().any(|message| {

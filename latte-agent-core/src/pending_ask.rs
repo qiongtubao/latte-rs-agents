@@ -207,7 +207,7 @@ pub(crate) fn persist_timeout(
     write_record(&path, &record)
 }
 
-/// Verify current file contents and the recorded tool reply without starting a run.
+/// Verify current files and recover saved tool replies without starting a run.
 pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usize> {
     let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
     let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
@@ -215,7 +215,7 @@ pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usi
     let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
     let step = timeout.write_verification_step.as_deref()
         .ok_or_else(|| std::io::Error::other("此工作流暂不支持写入核实后续跑"))?;
-    let verified = crate::tool_effects::verify_checkpointed_writes(cwd, &record.wf_id, step)?;
+    let verified = crate::tool_effects::verify_writes_for_resume(cwd, &record.wf_id, step)?;
     timeout.can_resume = true;
     let mut event: serde_json::Value = serde_json::from_str(&record.event_json)?;
     let options = event["options"].as_array_mut()
@@ -348,7 +348,7 @@ pub fn accept_answer(
         }
         if rec.answer.is_none() && answer == "continue" {
             if let Some(step) = &timeout.write_verification_step {
-                crate::tool_effects::verify_checkpointed_writes(cwd, &rec.wf_id, step)
+                crate::tool_effects::verify_writes_for_resume(cwd, &rec.wf_id, step)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
             }
         }
