@@ -1808,6 +1808,8 @@ pub struct AgentRunner {
     step_journal: Option<crate::step_journal::StepJournalCfg>,
     /// 续跑带来的、尚未被下一次 `run_turn` 消费的 step 快照（工具往返部分）。
     resume_step: Option<crate::step_journal::SavedStep>,
+    pub(crate) delegate_parent_turn: Option<String>,
+    pub(crate) delegate_finalization: bool,
     // 强制 native function-calling：tool schema 经 GenerateParams.tools
     // 下发，模型返回结构化 `completion.tool_calls`。文本 `<tool_call>`
     // 协议已移除，不再有降级路径——provider 必须支持 OpenAI/Anthropic
@@ -3565,6 +3567,9 @@ async fn run_one_tool_call(
             anchor_scope_id,
             &meta.role,
         );
+        if resolved_name == "delegate" {
+            crate::delegate_recovery::set_native_id(&mut ctx.metadata, &tc.id);
+        }
         // P1b：per-path 写锁——写类工具（write/edit/delete/ast_edit）
         // 按目标文件互斥，挡住「并行 delegate 子代理 / 主 agent + 子代理」
         // 同时写同一文件的竞态。许可持到本次 execute 返回（作用域尾 drop）。
@@ -3747,6 +3752,8 @@ impl AgentRunner {
             stream_mode: None,
             model_source: None,
             step_journal: None,
+            delegate_parent_turn: None,
+            delegate_finalization: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3805,6 +3812,8 @@ impl AgentRunner {
             stream_mode: None,
             model_source: None,
             step_journal: None,
+            delegate_parent_turn: None,
+            delegate_finalization: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3855,6 +3864,8 @@ impl AgentRunner {
             stream_mode: None,
             model_source: None,
             step_journal: None,
+            delegate_parent_turn: None,
+            delegate_finalization: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -4733,6 +4744,10 @@ impl AgentRunner {
     /// prompt 一致再调用；`run_turn` 会把这段历史拼在 system + context 之后。
     pub fn restore_step(&mut self, saved: crate::step_journal::SavedStep) {
         self.resume_step = Some(saved);
+    }
+
+    pub(crate) fn discard_restored_step(&mut self) {
+        self.resume_step = None;
     }
 
     /// 配置代际变了就重新解析并替换 model chain。调用点：`run_turn`
@@ -5739,7 +5754,10 @@ impl AgentRunner {
             // 就下发不出去。
             let chat_params: Option<GenerateParams> = {
                 let mut p = self.agent.params.clone();
-                if let Some(tm) = self.tool_manager.as_ref() {
+                if self.delegate_finalization {
+                    p.tools.clear();
+                    p.tool_choice = latte_ai::models::ToolChoice::None;
+                } else if let Some(tm) = self.tool_manager.as_ref() {
                     p.tools = build_tool_schemas(tm);
                     // 显式声明「允许一条响应里发多个工具调用」。调用方已经
                     // 明确设过就尊重它，不覆盖。
@@ -6442,7 +6460,7 @@ impl AgentRunner {
                 }
             }
 
-            if let Some(tm) = self.tool_manager.clone() {
+            if let Some(tm) = self.tool_manager.clone().filter(|_| !self.delegate_finalization) {
                 // ── 必需工具门（循环内硬约束）─────────────────────────
                 //
                 // 放在 `max_tool_calls` 预检**之前**：被拦下的批次不执行，
@@ -6634,6 +6652,25 @@ impl AgentRunner {
                     }
                 }
 
+                if let (Some(turn), Some(cwd)) = (&self.delegate_parent_turn, &self.cwd) {
+                    match (&tool_calls[..], &post_parse_calls[..]) {
+                        ([call], [parsed]) if call.name == "delegate" && parsed.name == "delegate"
+                            && !call.id.is_empty() && call.id == parsed.id =>
+                        {
+                            if let Err(error) = crate::delegate_recovery::save_parent_call(
+                                cwd, &self.session_id, turn, &self.role_id, &call.id,
+                                self.context.messages(), &messages[1 + context_prefix_len..],
+                            ) {
+                                tracing::warn!(%error, "could not save native parent delegate call");
+                            }
+                        }
+                        // A later tool batch changes the continuation boundary.
+                        // Do not recover an earlier batch as if the newer work
+                        // had never started.
+                        _ => crate::delegate_recovery::clear_parent_call(cwd, &self.session_id, turn),
+                    }
+                }
+
                 let results = self
                     .execute_tool_batch(
                         &tm,
@@ -6643,6 +6680,17 @@ impl AgentRunner {
                         output_truncated,
                     )
                     .await;
+
+                if self.delegate_parent_turn.is_some() && results.iter().enumerate().any(|(index, result)| {
+                    post_parse_calls[index].name == "delegate"
+                        && result.outcome.as_ref().is_ok_and(|text| {
+                            serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
+                                value[crate::delegate_recovery::WAITING_RESULT] == true
+                            })
+                        })
+                }) {
+                    return Err(AgentError::DelegateAwaitingRecovery);
+                }
 
                 if self.stops_on_workflow_timeout() {
                     if let Some((index, detail)) = results.iter().enumerate().find_map(|(index, result)| {
@@ -6829,6 +6877,11 @@ impl AgentRunner {
             None => return self.run_turn_inner(new_messages, system_vars).await,
         };
         let max_retries = cfg.max_retries;
+        let delegate_retry = if self.delegate_finalization {
+            self.resume_step.clone().map(|saved| (self.context.clone(), saved))
+        } else {
+            None
+        };
         // 第 1 次：跑原 turn
         let mut response = self.run_turn_inner(new_messages, system_vars).await?;
         let mut tool_count = self.last_turn_tool_count;
@@ -6865,7 +6918,12 @@ impl AgentRunner {
                     }
                     // 注入 hint 到 advisor 队列，下一次 run_turn
                     // 入口的 drain_advisor_hints 会自动加进 context
-                    if let Some(q) = &self.advisor_hints {
+                    if let Some((context, saved)) = &delegate_retry {
+                        self.context = context.clone();
+                        let mut saved = saved.clone();
+                        saved.messages.push(Message::user(format!("🦉 advisor 监察：\n{hint}")));
+                        self.restore_step(saved);
+                    } else if let Some(q) = &self.advisor_hints {
                         q.lock().push_back(hint);
                     }
                     // 重跑：空 new_messages，让 hint 自然落到 context

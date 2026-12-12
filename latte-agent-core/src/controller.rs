@@ -106,7 +106,8 @@ fn agent_error_to_kind(e: &AgentError) -> ModelErrorKind {
         } => ModelErrorKind::Other {
             message: format!("deadline exceeded ({elapsed_secs}s, {tool_rounds} rounds)"),
         },
-        AgentError::DispatchTimeBudget { .. } | AgentError::WorkflowToolTimedOut { .. } => ModelErrorKind::Other {
+        AgentError::DispatchTimeBudget { .. } | AgentError::WorkflowToolTimedOut { .. }
+        | AgentError::DelegateAwaitingRecovery => ModelErrorKind::Other {
             message: e.to_string(),
         },
         AgentError::Orchestration(s) => ModelErrorKind::Other {
@@ -1316,6 +1317,7 @@ pub struct ChoiceOption {
 
 enum ControllerInput {
     Input(String),
+    ResumeDelegateParent(crate::delegate_recovery::SharedLease),
     Pause,
     Resume,
     /// Session-level resume used by the V2 pause gate endpoint. Unlike
@@ -1812,6 +1814,15 @@ impl ChatController {
         if lease.record.session_id != config.session_id || !lease.is_in(&config.cwd) {
             return Err("委派恢复记录与当前会话不匹配".into());
         }
+        let parent_inbox = self.input_tx.lock().await.clone();
+        if lease.record.result().is_some() {
+            let tx = parent_inbox.as_ref().ok_or("主会话驱动未启动")?;
+            lease.start().map_err(|error| error.to_string())?;
+            tx.send(ControllerInput::ResumeDelegateParent(Arc::new(parking_lot::Mutex::new(lease))))
+                .map_err(|_| "主会话驱动已关闭")?;
+            return Ok(());
+        }
+        lease.record.verify_tools_for_resume(&config.cwd).map_err(|error| error.to_string())?;
         let role_id = lease.record.role_id.clone();
         if let Some(message) = plan_gate_rejection(&self.plan_stage, &role_id) {
             return Err(message);
@@ -1837,6 +1848,12 @@ impl ChatController {
                 let still_running = lease.lock().running();
                 if still_running {
                     crate::delegate_recovery::publish_waiting(&lease, &event_tx, error.to_string());
+                }
+            }
+            let ready = lease.lock().record.result().is_some();
+            if ready {
+                if let Some(tx) = parent_inbox {
+                    let _ = tx.send(ControllerInput::ResumeDelegateParent(lease));
                 }
             }
         });
@@ -2631,6 +2648,7 @@ async fn run_multi_role_loop(
                         message: "multi-role 模式不支持 /role 或 /model 命令".into(),
                     });
                 }
+                Some(ControllerInput::ResumeDelegateParent(_)) => {}
                 None => break 'rounds,
             }
         };
@@ -3085,6 +3103,89 @@ async fn run_multi_role_loop(
 
 // ─── Single-role mode ────────────────────────────────────────────
 
+async fn resume_native_delegate_parent(
+    lease: crate::delegate_recovery::SharedLease,
+    runner: &mut AgentRunner,
+    config: &ControllerConfig,
+    role: &str,
+    events: &broadcast::Sender<ChatEvent>,
+    cancel: &AtomicBool,
+    turn_cancel: &AtomicBool,
+) {
+    let (parent, result) = {
+        let lease = lease.lock();
+        let Some(parent) = lease.record.parent.clone() else { return };
+        let Some(result) = lease.record.result() else { return };
+        (parent, result.to_owned())
+    };
+    let checkpoint = crate::delegate_recovery::parent_checkpoint(&config.cwd, &config.session_id, &parent);
+    let Some(checkpoint) = checkpoint else {
+        let _ = lease.lock().close();
+        let _ = events.send(ChatEvent::Status {
+            message: "主会话已收到更新的输入。恢复的子结果已保留在原委派日志中。".into(),
+        });
+        return;
+    };
+    if role != parent.role_id || cancel.load(Ordering::SeqCst) {
+        let _ = events.send(ChatEvent::Status {
+            message: format!("主会话待续跑，原角色为 {}。", parent.role_id),
+        });
+        let _ = events.send(lease.lock().record.event(&config.cwd));
+        return;
+    }
+    let Some((context, exchange)) = checkpoint.complete_exchange(&result) else {
+        let _ = events.send(ChatEvent::Status { message: "原委派调用不完整，已保留子结果。".into() });
+        return;
+    };
+    let previous_history = runner.context().messages().to_vec();
+    runner.context_mut().clear();
+    for message in context {
+        runner.context_mut().push(message);
+    }
+    runner.restore_step(exchange);
+    // New tool side effects during the recovered manager call would need
+    // their own recovery transaction. This continuation synthesizes only.
+    runner.delegate_finalization = true;
+    let _ = events.send(ChatEvent::RoleStarted {
+        role_id: role.into(), detail: "接收已恢复的委派结果".into(), sub_id: None,
+    });
+    let outcome = run_turn_cancellable(runner, &[], cancel, turn_cancel).await;
+    runner.delegate_finalization = false;
+    runner.discard_restored_step();
+    match outcome {
+        Ok(response) if !response.trim().is_empty() => {
+            let _ = events.send(ChatEvent::RoleTurn {
+                role_id: role.into(), content: strip_think_blocks(&response), is_complete: true, sub_id: None,
+            });
+            let _ = events.send(ChatEvent::RoleFinished {
+                role_id: role.into(), detail: "委派结果已接回主会话".into(), status: "ok".into(), sub_id: None,
+            });
+            if let Err(error) = lease.lock().close() {
+                tracing::warn!(%error, "could not retire native delegate response");
+            }
+        }
+        outcome => {
+            runner.context_mut().clear();
+            for message in previous_history {
+                runner.context_mut().push(message);
+            }
+            if cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
+                let _ = lease.lock().close();
+                let _ = events.send(ChatEvent::RoleFinished {
+                    role_id: role.into(), detail: "已取消主会话续跑".into(), status: "cancelled".into(), sub_id: None,
+                });
+                return;
+            }
+            let detail = outcome.err().map(|error| error.to_string())
+                .unwrap_or_else(|| "主会话未返回正文".into());
+            let _ = events.send(ChatEvent::RoleFinished {
+                role_id: role.into(), detail, status: "waiting".into(), sub_id: None,
+            });
+            let _ = events.send(lease.lock().record.event(&config.cwd));
+        }
+    }
+}
+
 async fn run_single_role_loop(
     config: ControllerConfig,
     input_rx: &mut mpsc::UnboundedReceiver<ControllerInput>,
@@ -3312,6 +3413,17 @@ async fn run_single_role_loop(
                                 if trimmed.is_empty() {
                                     continue;
                                 }
+                                let parent_turn = if config.session_id.starts_with("ui-") {
+                                    match crate::delegate_recovery::begin_parent_turn(&config.cwd, &config.session_id) {
+                                        Ok(turn) => Some(turn),
+                                        Err(error) => {
+                                            tracing::warn!(%error, "could not start native delegate recovery tracking");
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
 
                                 // workflow slash 失败时合成的善后输入：Some 时不
                                 // continue，落到下面的正常 turn 路径直接开一轮
@@ -3848,6 +3960,7 @@ async fn run_single_role_loop(
                                 // Run the turn with cancellation support (no
                                 // auto-timeout — user hits the stop button).
                                 let user_msg = [Message::user(trimmed.clone())];
+                                runner.delegate_parent_turn = parent_turn.as_ref().map(|turn| turn.id.clone());
                                 let turn_result = run_turn_cancellable(
                                     &mut runner,
                                     &user_msg,
@@ -3855,6 +3968,13 @@ async fn run_single_role_loop(
                                     &turn_cancel_flag,
                                 )
                                 .await;
+                                runner.delegate_parent_turn = None;
+                                if cancel_flag.load(Ordering::SeqCst) || turn_cancel_flag.load(Ordering::SeqCst)
+                                {
+                                    if let Some(turn) = &parent_turn {
+                                        crate::delegate_recovery::retire_parent_result(&config.cwd, &config.session_id, &turn.id);
+                                    }
+                                }
                                 match turn_result {
                                     Ok(response) => {
                                         let mid = runner.agent().model_chain.first().map(|mc| mc.model.id.clone()).unwrap_or_else(|| "?".into());
@@ -3872,6 +3992,9 @@ async fn run_single_role_loop(
                                         let in_delta = usage_after.input_tokens - usage_before.input_tokens;
                                         let out_delta = usage_after.output_tokens - usage_before.output_tokens;
                                         let _ = event_tx.send(ChatEvent::RoleTurn { role_id: current_role.clone(), content: strip_think_blocks(&response), is_complete: true, sub_id: None });
+                                        if let Some(turn) = &parent_turn {
+                                            crate::delegate_recovery::retire_parent_result(&config.cwd, &config.session_id, &turn.id);
+                                        }
                                         let _ = event_tx.send(ChatEvent::Status { message: format!("[{current_role} · {mid} · tokens: +{in_delta} in / +{out_delta} out]") });
                                         let _ = event_tx.send(ChatEvent::RoleFinished {
                                             role_id: current_role.clone(),
@@ -4061,6 +4184,12 @@ async fn run_single_role_loop(
                                             }
                                         }
                                     }
+                                    Err(AgentError::DelegateAwaitingRecovery) => {
+                                        let _ = event_tx.send(ChatEvent::RoleFinished {
+                                            role_id: current_role.clone(), detail: "委派等待处理".into(),
+                                            status: "waiting".into(), sub_id: None,
+                                        });
+                                    }
                                     Err(e) => {
                                         let _ = event_tx.send(ChatEvent::RoleFinished {
                                             role_id: current_role.clone(),
@@ -4084,6 +4213,12 @@ async fn run_single_role_loop(
                                         }
                                     }
                                 }
+                            }
+                            Some(ControllerInput::ResumeDelegateParent(lease)) => {
+                                resume_native_delegate_parent(
+                                    lease, &mut runner, &config, &current_role, event_tx,
+                                    &cancel_flag, &turn_cancel_flag,
+                                ).await;
                             }
                             Some(ControllerInput::SwitchRole(new_role)) => {
                                 // 重复"切换"到当前角色（UI 重连/刷新会重复发
@@ -5376,7 +5511,7 @@ fn register_request_tool_with_recovery(
             }
 
             if forbid_grants {
-                return Err(tool_err("从断点继续的只读委派不能申请新增工具权限".into()));
+                return Err(tool_err("从断点继续的委派不能申请新增工具权限".into()));
             }
 
             // Temporarily grant access: register the tool into the current
@@ -9886,7 +10021,7 @@ async fn register_delegate_tool(
     // 派发幂等台账（见 crate::dispatch_ledger）：同一 (role, task) 正在
     // 跑就拒、已成功就复用上次结果。与 delegate_counter 同生命周期。
     let ledger = crate::dispatch_ledger::DispatchLedger::new();
-    let handler: SharedToolHandler = Arc::new(move |input: serde_json::Value, _ctx| {
+    let handler: SharedToolHandler = Arc::new(move |input: serde_json::Value, ctx| {
         let resume = resume.clone();
         let merged = Arc::clone(&merged_owned);
         let resolver = Arc::clone(&resolver_owned);
@@ -10038,6 +10173,7 @@ async fn register_delegate_tool(
                 if !lease.record.matches_role(&role) {
                     return Err(tool_err("角色提示词或工具权限已变化，无法安全恢复".into()));
                 }
+                lease.record.verify_tools_for_resume(&cwd).map_err(|error| tool_err(error.to_string()))?;
                 let sub_id = lease.record.sub_id.clone();
                 let sink = subsession_store.reopen(&session_id, &sub_id, &role_id).map_err(tool_err)?;
                 (sub_id, sink)
@@ -10047,7 +10183,8 @@ async fn register_delegate_tool(
             let recovery = if resume.is_some() {
                 resume.clone()
             } else if depth == 0 && subsession_store.has_persistence() {
-                match crate::delegate_recovery::Lease::create(&cwd, &session_id, &sub_id, &role, &task) {
+                let parent = crate::delegate_recovery::parent_for_call(&cwd, &session_id, ctx.metadata.as_ref());
+                match crate::delegate_recovery::Lease::create(&cwd, &session_id, &sub_id, &role, &task, parent) {
                     Ok(lease) => lease.map(|lease| Arc::new(parking_lot::Mutex::new(lease))),
                     Err(error) => {
                         tracing::warn!(%sub_id, %error, "delegate recovery registration failed");
@@ -10070,6 +10207,13 @@ async fn register_delegate_tool(
                     if let Err(error) = lease.lock().close() {
                         tracing::warn!(%sub_id, %error, "failed to close delegate recovery");
                     }
+                }
+            };
+            let awaiting_result = |reason: &str| {
+                if recovery.as_ref().is_some_and(|lease| lease.lock().record.parent.is_some()) && resume.is_none() {
+                    serde_json::json!({(crate::delegate_recovery::WAITING_RESULT): true, "message": reason})
+                } else {
+                    serde_json::Value::String(reason.into())
                 }
             };
             let report_recovery_timeout = |reason: String| {
@@ -10377,6 +10521,9 @@ async fn register_delegate_tool(
             let budget = std::time::Duration::from_secs(timeout_s);
             let clock = ask_wait.since_now();
             runner.set_dispatch_deadline(clock.clone(), budget);
+            if recovery.as_ref().is_some_and(|lease| lease.lock().record.allows_writes()) {
+                runner.stop_on_workflow_timeout();
+            }
             runner.set_request_budget(crate::workflow::delegate_request_budget());
             let hard_limit = clock.wait_for_budget(budget);
             tokio::pin!(hard_limit);
@@ -10536,7 +10683,7 @@ async fn register_delegate_tool(
                                 wf_id: None,
                             });
                             if waiting {
-                                return Ok(serde_json::Value::String(format!(
+                                return Ok(awaiting_result(&format!(
                                     "委派 {sub_id} 停滞，已保留断点，正等待用户选择继续或中止。请勿自动重派该任务。"
                                 )));
                             }
@@ -10600,7 +10747,15 @@ async fn register_delegate_tool(
                 Err(error @ latte_rs_agent_tools::error::ToolError::ToolTimeout { .. }) => {
                     report_recovery_timeout(error.to_string().chars().take(1200).collect())
                 }
-                _ => {
+                Ok(response) => {
+                    if let Some(lease) = &recovery {
+                        if let Err(error) = lease.lock().finish_child(response) {
+                            tracing::warn!(%sub_id, %error, "failed to persist delegate result");
+                        }
+                    }
+                    false
+                }
+                Err(_) => {
                     close_recovery();
                     false
                 }
@@ -10691,7 +10846,7 @@ async fn register_delegate_tool(
                         wf_id: None,
                     });
                     if waiting {
-                        Ok(serde_json::Value::String(format!(
+                        Ok(awaiting_result(&format!(
                             "委派 {sub_id} 超时，已保留断点，正等待用户选择继续或中止。请勿自动重派该任务。"
                         )))
                     } else if timed_out {
@@ -16128,6 +16283,118 @@ pub(crate) mod tests {
         .await
         .expect("DelegateFinished timeout 事件");
         assert_eq!(status, "timeout");
+    }
+
+    #[tokio::test]
+    async fn delegate_restart_returns_to_the_original_native_parent_call() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let log_dir = cwd.path().join("subsessions");
+        let server = wiremock::MockServer::start().await;
+        server.register(
+            Mock::given(method("POST")).and(path("/chat/completions")).respond_with(
+                |request: &wiremock::Request| {
+                    let body = String::from_utf8_lossy(&request.body);
+                    if body.contains("original manager turn") {
+                        return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [{
+                                "id": "original-delegate-call", "type": "function",
+                                "function": {"name": "delegate", "arguments": "{\"role\":\"delegate-reader\",\"task\":\"original child task\"}"}
+                            }]}, "finish_reason": "tool_calls"}]
+                        }));
+                    }
+                    ResponseTemplate::new(200).set_delay(Duration::from_secs(30)).set_body_string("{}")
+                },
+            )
+        ).await;
+
+        let mut cfg = stub_single_role_config(server.uri(), cwd.path());
+        let mut merged = cfg.agent_config.as_ref().clone();
+        merged.roles.get_mut("manager").unwrap().tools = vec!["delegate".into()];
+        merged.roles.insert("delegate-reader".into(), delegate_test_role("delegate-reader", Vec::new()));
+        cfg.agent_config = Arc::new(merged.clone());
+        cfg.session_id = "ui-native-parent-test".into();
+        cfg.subsession_store = Arc::new(SubsessionStore::with_persistence(log_dir.clone()));
+
+        let tm = build_tool_manager(&[]).await.unwrap();
+        let (tx, mut rx) = broadcast::channel(256);
+        register_delegate_tool(
+            &tm, &merged, &cfg.model_resolver, GenerateParams::default(), tx,
+            cwd.path().into(), cfg.subsession_store.clone(), cfg.session_id.clone(),
+            Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), None,
+            fresh_plan_stage(), crate::pause_gate::AgentPauseGate::new("delegate-parent-test"),
+            Arc::new(AtomicU32::new(0)), 0, Arc::new(parking_lot::Mutex::new(String::new())),
+            0, Arc::new(SubagentUsageMeter::default()), None,
+        ).await.unwrap();
+        let role = merged.roles["manager"].resolve_with_skill_root(&GenerateParams::default(), cwd.path()).await.unwrap();
+        let models = cfg.model_resolver.resolve_chain("manager", role.default_model_tier, &role.model_chain).unwrap();
+        let agent = Agent::new_with_chain("manager".into(), role, models, GenerateParams::default()).unwrap();
+        let mut runner = AgentRunner::new_with_tools(agent, tm)
+            .with_cwd(cwd.path().into()).with_role("manager").with_session_id(cfg.session_id.clone());
+        let turn = crate::delegate_recovery::begin_parent_turn(cwd.path(), &cfg.session_id).unwrap();
+        runner.delegate_parent_turn = Some(turn.id.clone());
+        let old_process = tokio::spawn(async move {
+            let _turn = turn;
+            runner.run_turn(&[Message::user("original manager turn")], None).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(rx.recv().await.unwrap(), ChatEvent::DelegateStarted { .. }) {}
+        }).await.unwrap();
+        assert!(wait_until(|| async {
+            server.received_requests().await.unwrap().iter()
+                .any(|request| String::from_utf8_lossy(&request.body).contains("original child task")
+                    && !String::from_utf8_lossy(&request.body).contains("original manager turn"))
+        }).await);
+        old_process.abort();
+        assert!(old_process.await.unwrap_err().is_cancelled());
+
+        let pending = crate::delegate_recovery::pending(cwd.path(), &cfg.session_id);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].parent.is_some());
+        let lease = crate::delegate_recovery::Lease::acquire(cwd.path(), &cfg.session_id, &pending[0].choice_id()).unwrap();
+        server.reset().await;
+        let parent_replies = Arc::new(AtomicU32::new(0));
+        let reply_count = parent_replies.clone();
+        server.register(
+            Mock::given(method("POST")).and(path("/chat/completions")).respond_with(
+                move |request: &wiremock::Request| {
+                    let body = String::from_utf8_lossy(&request.body);
+                    let response = if body.contains("original manager turn") {
+                        assert!(body.contains("original-delegate-call") && body.contains("restored child answer"), "{body}");
+                        if reply_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "short"
+                        } else {
+                            "The manager finished the user task from the original restored delegate tool result"
+                        }
+                    } else {
+                        "restored child answer"
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": response}, "finish_reason": "stop"}]
+                    }))
+                },
+            ).expect(3)
+        ).await;
+
+        cfg.subsession_store = Arc::new(SubsessionStore::with_persistence(log_dir));
+        let sid = cfg.session_id.clone();
+        let controller = ChatController::new(256);
+        let mut rx = controller.spawn(cfg).await;
+        controller.resume_delegate(lease, &merged, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ChatEvent::RoleTurn { role_id, content, sub_id: None, is_complete: true } = rx.recv().await.unwrap() {
+                    assert_eq!(role_id, "manager");
+                    assert_eq!(content, "The manager finished the user task from the original restored delegate tool result");
+                    break;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(parent_replies.load(Ordering::SeqCst), 2);
+        assert!(crate::delegate_recovery::pending(cwd.path(), &sid).is_empty());
+        controller.abort().await;
     }
 
     #[tokio::test]

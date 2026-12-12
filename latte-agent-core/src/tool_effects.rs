@@ -284,6 +284,12 @@ pub(crate) fn checkpoint(
     Ok(())
 }
 
+pub(crate) fn has_uncertain_operations(cwd: &Path, root: &str) -> io::Result<bool> {
+    Ok(records(cwd, root)?.iter().any(|(_, receipt)| {
+        matches!(receipt.outcome, Outcome::Started | Outcome::Unknown)
+    }))
+}
+
 pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
     Ok(records(cwd, root)?
         .into_iter()

@@ -876,10 +876,12 @@ async fn answer_delegate_recovery(
             if let Some(controller) = controller {
                 let events = controller.event_sender();
                 let _ = events.send(ChatEvent::ChoiceCancelled { choice_id: choice_id.into() });
-                let _ = events.send(ChatEvent::DelegateFinished {
-                    from_role: "manager".into(), to_role: record.role_id, sub_id: record.sub_id,
-                    status: "cancelled".into(), summary: "用户中止了委派续跑".into(), wf_id: None,
-                });
+                if record.result().is_none() {
+                    let _ = events.send(ChatEvent::DelegateFinished {
+                        from_role: "manager".into(), to_role: record.role_id, sub_id: record.sub_id,
+                        status: "cancelled".into(), summary: "用户中止了委派续跑".into(), wf_id: None,
+                    });
+                }
             }
             Ok(ChoiceAnswerOutcome::DeliveredLive)
         }

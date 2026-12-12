@@ -157,6 +157,9 @@ pub enum AgentError {
         skips: usize,
         partial: String,
     },
+    #[error("委派等待用户决定")]
+    DelegateAwaitingRecovery,
+
     #[error("tool/timeout: 工具 '{tool}' 执行超时（{cause}）")]
     WorkflowToolTimedOut { tool: String, cause: String },
 
