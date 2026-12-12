@@ -5448,11 +5448,53 @@ fn supports_verified_write_resume(wf: &WorkflowDef) -> bool {
         && step.loop_until.is_none()
 }
 
-fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize) -> ChatEvent {
+fn supports_command_recovery(wf: &WorkflowDef) -> bool {
+    let [step] = wf.steps.as_slice() else { return false };
+    !wf.uses_dependency_dag()
+        && !wf.staging
+        && !matches!(wf.name.as_str(), "learn_loop" | "doc_review_loop" | "learn_book_pages")
+        && wf.effective_max_rounds() == 1
+        && step.declared_roles().len() == 1
+        && step.workflow.is_none()
+        && step.loop_until.is_none()
+        && step.submit_plan_from.is_none()
+        && step.gate_from.is_none()
+        && step.collect_plan_tasks.is_none()
+        && !step.require_plan_submit
+        && step.export.is_empty()
+        && step.tools.iter().any(|tool| crate::tool_effects::is_command(tool))
+        && step.tools.iter().all(|tool| matches!(tool.as_str(), "bash" | "spawn" | "read" | "find" | "grep" | "list" | "search"))
+}
+
+fn validate_reconciled_command(
+    cwd: &Path,
+    root: &str,
+    wf: &WorkflowDef,
+    state: &CheckpointState,
+    topic: &str,
+) -> Result<Option<String>, String> {
+    let step = crate::tool_effects::reconciled_command_step(cwd, root)
+        .map_err(|error| error.to_string())?;
+    if let Some(key) = &step {
+        if !supports_command_recovery(wf) || state.workflow_name != wf.name || state.topic != topic {
+            return Err("工作流定义或主题已变化，无法安全接着处理已核实的命令".into());
+        }
+        let step = &wf.steps[0];
+        let expected = format!("{}:{}:{}", crate::step_journal::workflow_name_of(root), step.id, step.declared_roles()[0]);
+        if key != &expected {
+            return Err("命令回执与原步骤不匹配，暂停续跑".into());
+        }
+    }
+    Ok(step)
+}
+
+fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize, command_review: bool) -> ChatEvent {
     let extra = if timeout.can_resume {
         "可从检查点继续，已完成的步骤会保留。"
     } else if timeout.write_verification_step.is_some() {
         "可先核实写入，再决定是否继续。"
+    } else if command_review {
+        "请人工核实并处置命令影响。确认后可仅总结现有结果，续跑不会执行工具。"
     } else {
         "执行结果需要核实，当前暂停续跑。可请 Advisor 分析或中止。"
     };
@@ -5462,6 +5504,9 @@ fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed:
     }
     if timeout.write_verification_step.is_some() {
         options.push(ChoiceOption { label: "核实写入".into(), ..Default::default() });
+    }
+    if command_review {
+        options.push(ChoiceOption { label: "已核实命令影响".into(), ..Default::default() });
     }
     options.push(ChoiceOption { label: "中止".into(), ..Default::default() });
     ChatEvent::ChoiceRequested {
@@ -5823,6 +5868,7 @@ pub fn prepare_tool_effects_for_resume(
     if staged_publication_for_resume(cwd, wf_id, workflow, state, topic)?.is_some() {
         return Ok(Default::default());
     }
+    validate_reconciled_command(cwd, wf_id, workflow, state, topic)?;
     prepare_nonpublication_tool_effects(cwd, wf_id, workflow, state, topic)
 }
 
@@ -6134,6 +6180,7 @@ pub struct AnswerLog {
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
+    reconciled_command_step: Option<String>,
     verified_write_steps: std::collections::HashSet<String>,
     running_speakers: tokio_util::task::TaskTracker,
 }
@@ -6170,6 +6217,7 @@ impl AnswerLog {
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
+            reconciled_command_step: None,
             verified_write_steps: Default::default(),
             running_speakers: tokio_util::task::TaskTracker::new(),
         }
@@ -11842,6 +11890,7 @@ async fn run_workflow_inner(
     let mut resume: Option<CheckpointState> = None;
     let mut topic = topic.to_string();
     let mut choice_recoveries = Vec::new();
+    let mut reconciled_command_step = None;
     let mut verified_write_steps = std::collections::HashSet::new();
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
@@ -11875,6 +11924,7 @@ async fn run_workflow_inner(
         }
         validate_parallel_launch(wf, &state, &ctx.merged)?;
         if ctx.root_wf_id.is_none() {
+            reconciled_command_step = validate_reconciled_command(&ctx.cwd, rid, wf, &state, &topic)?;
             verified_write_steps = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
             if let Some(session_id) = ctx.session_id.as_deref() {
                 if let Some(approved_step) =
@@ -11932,7 +11982,7 @@ async fn run_workflow_inner(
     // 名下，供各 step 的 runner 在起跑时消费。嵌套 run 的 root_wf_id 已经在
     // ctx 里（指向外层），不在这里重复 adopt。
     if let (Some(rid), None) = (resume_wf_id, ctx.root_wf_id.as_deref()) {
-        if choice_recoveries.is_empty() && verified_write_steps.is_empty() && !generic_parallel_recovery(wf) {
+        if choice_recoveries.is_empty() && verified_write_steps.is_empty() && reconciled_command_step.is_none() && !generic_parallel_recovery(wf) {
             crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
         } else {
             crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
@@ -12218,6 +12268,7 @@ async fn run_workflow_inner(
     } else {
         answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
     }
+    answer_log.reconciled_command_step = reconciled_command_step;
     answer_log.verified_write_steps = verified_write_steps;
     let answer_log = Arc::new(answer_log);
     let engine = async {
@@ -12358,9 +12409,22 @@ async fn run_workflow_inner(
                         timeout.reason = format!("{}。{summary}", timeout.reason);
                     }
                 }
-                let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed());
+                if supports_command_recovery(wf)
+                    && crate::tool_effects::reconciled_command_step(&ctx.cwd, &wf_id).ok().flatten().is_some()
+                {
+                    timeout.can_resume = true;
+                }
+                let command_review_step = if ctx.root_wf_id.is_none() && supports_command_recovery(wf)
+                    && !timeout.can_resume
+                {
+                    crate::tool_effects::command_review_step(&ctx.cwd, &wf_id).ok().flatten()
+                } else {
+                    None
+                };
+                let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed(), command_review_step.is_some());
                 let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
-                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume, timeout.write_verification_step.clone(), &prompt,
+                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume,
+                    timeout.write_verification_step.clone(), command_review_step, &prompt,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -13801,10 +13865,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     }
     // 续跑回灌只在「本次分派的首个 runner」生效一次：读取即消费，且
     // prompt 必须逐字节一致——上游产出/返工反馈变了就作废从头跑。
-    let mut carried_step = if inp.answer_log.verified_write_steps.contains(&journal_key) {
+    let command_reconciled = inp.answer_log.reconciled_command_step.as_deref() == Some(journal_key.as_str());
+    let mut carried_step = if command_reconciled || inp.answer_log.verified_write_steps.contains(&journal_key) {
         let saved = crate::step_journal::saved_step(&inp.cwd, &journal_root, &journal_key);
         if saved.as_ref().is_none_or(|step| step.prompt != inp.prompt) {
-            return Err(StepFail::Failed("已核实写入的步骤快照或提示词已变化，无法续跑".into()));
+            return Err(StepFail::Failed("已核实的工具步骤快照或提示词已变化，无法续跑".into()));
         }
         // Leave the carried copy intact until a newer live snapshot exists.
         saved
@@ -13938,6 +14003,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             }
         };
         let mut runner = runner;
+        runner.tool_free_recovery = command_reconciled;
         runner = runner.with_step_journal(crate::step_journal::StepJournalCfg {
             cwd: inp.cwd.clone(),
             root: journal_root.clone(),
@@ -14546,7 +14612,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
 
     // Keep write replies until the workflow commits the step. The speaker can
     // finish before the workflow validates and records the final step output.
-    if !matches!(result, Err(StepFail::TimedOut(_)))
+    if !command_reconciled && !matches!(result, Err(StepFail::TimedOut(_)))
         && !crate::tool_effects::has_acknowledged_write(&inp.cwd, &journal_root, &journal_key)
     {
         crate::step_journal::clear_step(&inp.cwd, &journal_root, &journal_key);
@@ -26970,6 +27036,69 @@ max_retries = 2
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn external_command_timeout_can_continue_after_manual_reconciliation_without_tools() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let command = serde_json::json!({
+            "command": "printf one >> effects.txt; sleep 4",
+            "timeout": 0.2,
+        });
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": "original-shell-call", "type": "function",
+                        "function": {"name": "bash", "arguments": command.to_string()}}]
+                }}]
+            }))).expect(1).mount(&server).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "reconcile_timeout"
+[[steps]]
+id = "probe"
+role = "worker"
+tools = ["bash"]
+task = "run the command once"
+hard_timeout_secs = 5
+"#).unwrap();
+        let mut config = test_config_at(&server.uri());
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["bash".into()];
+        let (mut ctx, _) = test_ctx_at(config, cwd.path().into());
+        let sid = "ui-command-reconcile";
+        ctx.session_id = Some(sid.into());
+        let error = run_workflow(&wf, "probe", &ctx).await.unwrap_err();
+        assert!(error.contains("新增 effects.txt"), "{error}");
+        let record = crate::pending_ask::load_for_session(cwd.path(), sid).pop().unwrap();
+        assert!(record.event_json.contains("已核实命令影响"));
+        assert!(!record.timeout.as_ref().unwrap().can_resume);
+        assert!(crate::pending_ask::accept_answer(cwd.path(), &record.choice_id, None, "continue").is_err());
+        assert!(check_tool_effects_for_resume(cwd.path(), &record.wf_id).is_err());
+        crate::pending_ask::confirm_timeout_command(cwd.path(), &record.choice_id).unwrap();
+        let confirmed = crate::pending_ask::load(cwd.path(), &record.choice_id).unwrap();
+        assert!(confirmed.timeout.as_ref().unwrap().can_resume);
+        assert!(confirmed.answer.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(run_workflow_resume(&wf, "probe", &ctx, &record.wf_id).await.is_err());
+        crate::pending_ask::accept_answer(cwd.path(), &record.choice_id, None, "continue").unwrap();
+
+        server.reset().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert!(body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty));
+                let messages = body["messages"].as_array().unwrap();
+                assert!(messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "original-shell-call"
+                        && message["content"].to_string().contains("用户已人工核实并处置影响")
+                }));
+                ResponseTemplate::new(200).set_body_string(openai_body("The command timed out after making a local change. The operator reviewed the effects."))
+            }).expect(1).mount(&server).await;
+        let output = run_workflow_resume(&wf, "probe", &ctx, &record.wf_id).await.unwrap();
+        assert!(output.contains("timed out after making a local change"));
+        assert_eq!(std::fs::read_to_string(cwd.path().join("effects.txt")).unwrap(), "one");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn external_command_timeout_stops_the_workflow_without_replaying() {
         let cwd = tempfile::tempdir().unwrap();
         let server = wiremock::MockServer::start().await;
@@ -27072,7 +27201,7 @@ output_key = "draft"
             id: "original-write".into(), name: "write".into(), arguments: args.clone(),
             arguments_raw: None, arguments_parse_error: None,
         };
-        journal.prepare_write_batch(&[
+        journal.prepare_batch("live-write-batch", &[
             Message::user("draft"), Message::assistant_with_tool_calls("", vec![call]),
         ], 0, &[]).unwrap();
         let operation = crate::tool_effects::Operation::begin(&journal, "write", "original-write", &args).unwrap();

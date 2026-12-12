@@ -42,6 +42,8 @@ pub struct TimeoutDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_verification_step: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_review_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<String>,
 }
 
@@ -183,6 +185,7 @@ pub(crate) fn persist_timeout(
     can_resume: bool,
     parallel_resume: bool,
     write_verification_step: Option<String>,
+    command_review_step: Option<String>,
     event: &crate::controller::ChatEvent,
 ) -> std::io::Result<()> {
     let crate::controller::ChatEvent::ChoiceRequested { choice_id, question, role_id, .. } = event else {
@@ -202,7 +205,7 @@ pub(crate) fn persist_timeout(
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
-        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, analysis: None }),
+        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, command_review_step, analysis: None }),
     };
     write_record(&path, &record)
 }
@@ -230,6 +233,32 @@ pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usi
     record.event_json = serde_json::to_string(&event)?;
     write_record(&path_for(cwd, choice_id).expect("loaded choice ID"), &record)?;
     Ok(verified)
+}
+
+/// Record the operator's disposition and preserve the original call result.
+pub fn confirm_timeout_command(cwd: &Path, choice_id: &str) -> std::io::Result<()> {
+    let _guard = RECOVERY.lock().unwrap_or_else(|error| error.into_inner());
+    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
+        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
+    let step = timeout.command_review_step.as_deref()
+        .ok_or_else(|| std::io::Error::other("此超时记录不支持人工处置后续跑"))?;
+    let mut event: serde_json::Value = serde_json::from_str(&record.event_json)?;
+    let options = event["options"].as_array_mut()
+        .ok_or_else(|| std::io::Error::other("无效的超时选择"))?;
+    options.retain(|option| option["label"] != "已核实命令影响");
+    if !options.iter().any(|option| option["label"] == "从断点继续") {
+        options.insert(0, serde_json::json!({"label": "从断点继续"}));
+    }
+    let question = event["question"].as_str().unwrap_or_default()
+        .replace("请人工核实并处置命令影响。确认后可仅总结现有结果，续跑不会执行工具。",
+            "已记录人工处置。继续时只会总结现有结果，所有工具已禁用。");
+    event["question"] = serde_json::Value::String(question.clone());
+    crate::tool_effects::reconcile_command(cwd, &record.wf_id, step)?;
+    timeout.can_resume = true;
+    record.question = question;
+    record.event_json = serde_json::to_string(&event)?;
+    write_record(&path_for(cwd, choice_id).expect("loaded timeout choice"), &record)
 }
 
 pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std::io::Result<()> {
@@ -347,6 +376,11 @@ pub fn accept_answer(
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "该超时操作不可用"));
         }
         if rec.answer.is_none() && answer == "continue" {
+            if let Some(step) = &timeout.command_review_step {
+                if crate::tool_effects::reconciled_command_step(cwd, &rec.wf_id)?.as_ref() != Some(step) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "命令人工处置记录未完成"));
+                }
+            }
             if let Some(step) = &timeout.write_verification_step {
                 crate::tool_effects::verify_writes_for_resume(cwd, &rec.wf_id, step)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
@@ -580,7 +614,7 @@ mod tests {
             wait: true, multi: false, allow_upload: false, options: vec![],
             document_path: String::new(), document_markdown: String::new(), questions: vec![],
         };
-        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, &event).unwrap();
+        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, None, &event).unwrap();
         assert!(accept_answer(cwd, "timeout-wf-timeout", None, "continue").is_err());
         assert_eq!(load_for_session(cwd, "ui-timeout-test").len(), 1);
         let aborted = accept_answer(cwd, "timeout-wf-timeout", None, "abort").unwrap().unwrap();

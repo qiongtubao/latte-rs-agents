@@ -1214,6 +1214,7 @@ dependencies = [
  "handlebars",
  "latte-ai",
  "latte-rs-agent-tools",
+ "libc",
  "parking_lot",
  "reqwest",
  "ring",

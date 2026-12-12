@@ -41,5 +41,8 @@ uuid = { version = "1", features = ["v4"] }
 ring = "0.17"
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 wiremock = "0.6"

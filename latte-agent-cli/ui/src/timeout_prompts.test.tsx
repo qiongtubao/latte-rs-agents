@@ -21,7 +21,7 @@ import type { ChatEvent } from "./api";
 const cancelSubagent = vi.fn(async (_subId: string) => true);
 const cancelTurn = vi.fn(async () => {});
 const timeoutDecision = vi.fn(async (_choiceId: string, action: string) => (
-  action === "verify_write" ? { verified_writes: 1 } : { analysis: "先核实文件是否已写入" }
+  action === "verify_write" ? { verified_writes: 1 } : action === "confirm_command" ? { command_confirmed: true } : { analysis: "先核实文件是否已写入" }
 ));
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
@@ -294,4 +294,22 @@ it("委派恢复弹窗允许先分析，再明确继续", async () => {
   await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
   expect(timeoutDecision.mock.calls).toEqual([[choiceId, "advisor"], [choiceId, "continue"]]);
   expect(messagesEl.textContent).toContain("已发起断点续跑");
+});
+
+it("记录人工处置后才开放命令总结续跑", async () => {
+  const { chat } = mount();
+  chat.handleEvent({ type: "ChoiceRequested", role_id: "worker", choice_id: "timeout-command",
+    question: "请人工核实命令影响", layout: "workflow-timeout", wait: true,
+    options: [{ label: "已核实命令影响" }, { label: "中止" }] });
+  const modal = document.getElementById("choice-modal")!;
+  const proceed = modal.querySelector<HTMLButtonElement>("[data-timeout-continue]")!;
+  expect(proceed.hidden).toBe(true);
+  Array.from(modal.querySelectorAll<HTMLButtonElement>("button"))
+    .find((button) => button.textContent === "已核实命令影响")!.click();
+  await vi.waitFor(() => expect(proceed.hidden).toBe(false));
+  expect(timeoutDecision.mock.calls).toEqual([["timeout-command", "confirm_command"]]);
+  expect(modal.textContent).toContain("所有工具已禁用");
+  proceed.click();
+  await vi.waitFor(() => expect(document.getElementById("choice-modal")).toBeNull());
+  expect(timeoutDecision).toHaveBeenLastCalledWith("timeout-command", "continue");
 });

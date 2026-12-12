@@ -3145,12 +3145,12 @@ async fn resume_native_delegate_parent(
     runner.restore_step(exchange);
     // New tool side effects during the recovered manager call would need
     // their own recovery transaction. This continuation synthesizes only.
-    runner.delegate_finalization = true;
+    runner.tool_free_recovery = true;
     let _ = events.send(ChatEvent::RoleStarted {
         role_id: role.into(), detail: "接收已恢复的委派结果".into(), sub_id: None,
     });
     let outcome = run_turn_cancellable(runner, &[], cancel, turn_cancel).await;
-    runner.delegate_finalization = false;
+    runner.tool_free_recovery = false;
     runner.discard_restored_step();
     match outcome {
         Ok(response) if !response.trim().is_empty() => {

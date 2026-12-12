@@ -16,6 +16,7 @@ enum Outcome {
     Acknowledged,
     Rejected,
     Unknown,
+    Reconciled,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +35,43 @@ struct Receipt {
     checkpointed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_reply: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<CommandObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommandObservation {
+    fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<crate::command_observation::Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<u64>,
+}
+
+pub(crate) fn is_command(tool: &str) -> bool {
+    matches!(tool, "bash" | "spawn")
+}
+
+fn command_fingerprint(tool: &str, input: &Value) -> Option<String> {
+    if !is_command(tool)
+        || input["command"].as_str().is_none_or(str::is_empty)
+        || ["async", "wait", "kill"]
+            .iter()
+            .any(|key| input[*key] == true)
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(
+        tool,
+        &input["command"],
+        &input["args"],
+        &input["env"],
+        &input["stdin"],
+    ))
+    .ok()?;
+    Some(hex(ring::digest::digest(&ring::digest::SHA256, &bytes)))
 }
 
 pub(crate) fn tracked(tool: &str) -> bool {
@@ -75,6 +113,12 @@ impl Operation {
             staged: false,
             checkpointed: false,
             write_reply: None,
+            command: command_fingerprint(tool, input).map(|fingerprint| CommandObservation {
+                fingerprint,
+                before: Some(crate::command_observation::Snapshot::capture(&journal.cwd)),
+                on_timeout: None,
+                confirmed_at: None,
+            }),
         };
         let path = crate::step_journal::inflight_dir(&journal.cwd, &journal.root)
             .join(format!("live-effect.{id}.json"));
@@ -115,6 +159,14 @@ impl Operation {
             Err(ToolError::Validation { .. } | ToolError::ToolNotFound { .. }) => Outcome::Rejected,
             Err(_) => Outcome::Unknown,
         };
+        if let Some(command) = &mut self.record.command {
+            let before = command.before.take();
+            if matches!(result, Err(ToolError::ToolTimeout { .. })) {
+                command.on_timeout = before.map(|before| {
+                    before.describe_changes(&crate::command_observation::Snapshot::capture(cwd))
+                });
+            }
+        }
         store(&self.path, &self.record)
     }
 }
@@ -285,9 +337,106 @@ pub(crate) fn checkpoint(
 }
 
 pub(crate) fn has_uncertain_operations(cwd: &Path, root: &str) -> io::Result<bool> {
-    Ok(records(cwd, root)?.iter().any(|(_, receipt)| {
-        matches!(receipt.outcome, Outcome::Started | Outcome::Unknown)
-    }))
+    Ok(records(cwd, root)?
+        .iter()
+        .any(|(_, receipt)| matches!(receipt.outcome, Outcome::Started | Outcome::Unknown)))
+}
+
+fn command_record(
+    cwd: &Path,
+    root: &str,
+) -> io::Result<Option<(PathBuf, Receipt, crate::step_journal::SavedStep)>> {
+    let mut effects = records(cwd, root)?
+        .into_iter()
+        .filter(|(_, receipt)| receipt.outcome != Outcome::Rejected);
+    let Some((path, receipt)) = effects.next() else {
+        return Ok(None);
+    };
+    if effects.next().is_some()
+        || !matches!(receipt.outcome, Outcome::Unknown | Outcome::Reconciled)
+    {
+        return Ok(None);
+    }
+    let Some(command) = receipt
+        .command
+        .as_ref()
+        .filter(|command| command.on_timeout.is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(batch) = crate::step_journal::pending_command_batch(cwd, root, &receipt.step) else {
+        return Ok(None);
+    };
+    let Some(assistant) = batch
+        .messages
+        .last()
+        .filter(|message| message.role == Role::Assistant)
+    else {
+        return Ok(None);
+    };
+    let Some([call]) = assistant.tool_calls.as_deref() else {
+        return Ok(None);
+    };
+    if call.id != receipt.call_id
+        || receipt.call_id.is_empty()
+        || call.name != receipt.tool
+        || command_fingerprint(&call.name, &call.arguments).as_ref() != Some(&command.fingerprint)
+    {
+        return Ok(None);
+    }
+    Ok(Some((path, receipt, batch)))
+}
+
+pub(crate) fn command_review_step(cwd: &Path, root: &str) -> io::Result<Option<String>> {
+    Ok(command_record(cwd, root)?.map(|(_, receipt, _)| receipt.step))
+}
+
+pub(crate) fn reconcile_command(cwd: &Path, root: &str, step: &str) -> io::Result<()> {
+    let (path, mut receipt, mut batch) = command_record(cwd, root)?
+        .filter(|(_, receipt, _)| receipt.step == step)
+        .ok_or_else(|| io::Error::other("找不到可核实的命令超时回执和原工具调用"))?;
+    let command = receipt.command.as_mut().expect("verified command receipt");
+    if command.confirmed_at.is_none() {
+        command.confirmed_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+    }
+    let observation = command
+        .on_timeout
+        .as_deref()
+        .expect("verified timeout observation");
+    batch.messages.push(Message::tool_result(&receipt.call_id, format!(
+        "命令超时。用户已人工核实并处置影响。执行结果仍未确认为成功。只能报告已知情况，不重跑命令。{observation}"
+    )));
+    batch
+        .tool_summaries
+        .push(format!("{} → ✗ 命令超时，用户已人工处置", receipt.tool));
+    crate::step_journal::write_step(cwd, root, step, &batch)?;
+    receipt.outcome = Outcome::Reconciled;
+    store(&path, &receipt)
+}
+
+pub(crate) fn reconciled_command_step(cwd: &Path, root: &str) -> io::Result<Option<String>> {
+    let Some((_, receipt, _)) = command_record(cwd, root)? else {
+        return Ok(None);
+    };
+    if receipt.outcome != Outcome::Reconciled {
+        return Ok(None);
+    }
+    let confirmed = receipt
+        .command
+        .as_ref()
+        .is_some_and(|command| command.confirmed_at.is_some());
+    if !confirmed
+        || !crate::step_journal::saved_step(cwd, root, &receipt.step)
+            .is_some_and(|snapshot| receipt.has_reply_in(&snapshot))
+    {
+        return Err(io::Error::other("命令的人工处置结果未进入检查点"));
+    }
+    Ok(Some(receipt.step))
 }
 
 pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
@@ -303,6 +452,8 @@ pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
                         .is_some_and(|saved| receipt.has_native_write_reply(cwd, &saved))
             }
             Outcome::Rejected => false,
+            Outcome::Reconciled => !reconciled_command_step(cwd, root)
+                .is_ok_and(|step| step.as_ref() == Some(&receipt.step)),
         }))
 }
 
@@ -360,7 +511,8 @@ fn verify_write_branch(
             continue;
         }
         if receipt.step != step {
-            if !pending_branches.contains(&receipt.step) && !receipt.checkpointed
+            if !pending_branches.contains(&receipt.step)
+                && !receipt.checkpointed
                 && !step_journal::saved_step(cwd, root, &receipt.step)
                     .is_some_and(|snapshot| receipt.has_reply_in(&snapshot))
             {
@@ -468,7 +620,26 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     let mut ids = Vec::new();
     let mut verified_paths = Vec::new();
     let mut file_checks = 0;
+    let mut command_observations = Vec::new();
     for (_, receipt) in records {
+        if command_observations.len() < 3 {
+            if let Some(command) = &receipt.command {
+                if let Some(observation) = &command.on_timeout {
+                    command_observations
+                        .push(format!("{} {}：{observation}", receipt.tool, receipt.id));
+                } else if receipt.outcome == Outcome::Started {
+                    if let Some(before) = &command.before {
+                        let after = crate::command_observation::Snapshot::capture(cwd);
+                        command_observations.push(format!(
+                            "{} {} 尚无终止回执。{}",
+                            receipt.tool,
+                            receipt.id,
+                            before.describe_changes(&after)
+                        ));
+                    }
+                }
+            }
+        }
         if matches!(receipt.outcome, Outcome::Started | Outcome::Unknown) {
             unresolved += 1;
             if ids.len() < 5 {
@@ -514,7 +685,12 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     } else {
         format!(" 已确认文件：{}。", verified_paths.join("、"))
     };
-    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{affected}{verified}")
+    let observations = if command_observations.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", command_observations.join(" "))
+    };
+    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{affected}{verified}{observations}")
 }
 
 #[cfg(test)]
@@ -530,6 +706,45 @@ mod tests {
             key: "writer:write".into(),
             prompt: "write an artifact".into(),
         }
+    }
+
+    #[test]
+    fn interrupted_command_reports_observed_changes_without_unlocking_resume() {
+        let cwd = tempfile::tempdir().unwrap();
+        let journal = journal(cwd.path());
+        let args = json!({"command": "perform external work"});
+        let call = latte_ai::models::ToolCall {
+            id: "in-flight".into(),
+            name: "bash".into(),
+            arguments: args.clone(),
+            arguments_raw: None,
+            arguments_parse_error: None,
+        };
+        journal
+            .prepare_batch(
+                "live-command-batch",
+                &[
+                    Message::user("run"),
+                    Message::assistant_with_tool_calls("", vec![call]),
+                ],
+                0,
+                &[],
+            )
+            .unwrap();
+        let operation = Operation::begin(&journal, "bash", "in-flight", &args).unwrap();
+        std::fs::write(cwd.path().join("partial.txt"), "already changed").unwrap();
+        drop(operation);
+        let summary = timeout_summary(cwd.path(), &journal.root);
+        assert!(
+            summary.contains("新增 partial.txt") && summary.contains("尚无终止回执"),
+            "{summary}"
+        );
+        assert_eq!(
+            command_review_step(cwd.path(), &journal.root).unwrap(),
+            None
+        );
+        assert!(reconcile_command(cwd.path(), &journal.root, &journal.key).is_err());
+        assert!(resume_block(cwd.path(), &journal.root).unwrap());
     }
 
     #[test]
@@ -595,7 +810,9 @@ mod tests {
             Message::user(&journal.prompt),
             Message::assistant_with_tool_calls("", calls.to_vec()),
         ];
-        journal.prepare_write_batch(&messages, 0, &[]).unwrap();
+        journal
+            .prepare_batch("live-write-batch", &messages, 0, &[])
+            .unwrap();
 
         for call in &calls {
             let path = call.arguments["path"].as_str().unwrap();

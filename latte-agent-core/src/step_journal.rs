@@ -60,8 +60,9 @@ pub struct StepJournalCfg {
 }
 
 impl StepJournalCfg {
-    pub(crate) fn prepare_write_batch(
+    pub(crate) fn prepare_batch(
         &self,
+        kind: &'static str,
         messages: &[Message],
         tool_count: usize,
         tool_summaries: &[String],
@@ -73,7 +74,7 @@ impl StepJournalCfg {
             tool_summaries: tool_summaries.to_vec(),
         };
         write_atomic(
-            &file(&self.cwd, &self.root, "live-write-batch", &self.key),
+            &file(&self.cwd, &self.root, kind, &self.key),
             &serde_json::to_vec(&saved)?,
         )
     }
@@ -120,12 +121,13 @@ fn file(cwd: &Path, root_wf_id: &str, kind: &str, key: &str) -> PathBuf {
 
 /// 原子写：先写临时文件再 rename，进程在任意时刻被杀都不会留下半截 JSON。
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    let dir = path.parent().expect("journal file has a parent");
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 /// 记录当前 step 的对话。失败只 warn：快照是恢复手段，不能拖垮运行。
@@ -159,10 +161,18 @@ pub(crate) fn saved_step(cwd: &Path, root: &str, key: &str) -> Option<SavedStep>
 }
 
 pub(crate) fn pending_write_batch(cwd: &Path, root: &str, key: &str) -> Option<SavedStep> {
-    let path = file(cwd, root, "live-write-batch", key);
+    pending_batch(cwd, root, key, "write-batch")
+}
+
+pub(crate) fn pending_command_batch(cwd: &Path, root: &str, key: &str) -> Option<SavedStep> {
+    pending_batch(cwd, root, key, "command-batch")
+}
+
+fn pending_batch(cwd: &Path, root: &str, key: &str, kind: &str) -> Option<SavedStep> {
+    let path = file(cwd, root, &format!("live-{kind}"), key);
     let bytes = std::fs::read(path).or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            std::fs::read(file(cwd, root, "carry-write-batch", key))
+            std::fs::read(file(cwd, root, &format!("carry-{kind}"), key))
         } else {
             Err(error)
         }

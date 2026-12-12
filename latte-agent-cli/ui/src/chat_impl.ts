@@ -1361,11 +1361,12 @@ export function mountChat(opts: {
       ["中止", "abort"],
       ["让 Advisor 分析", "advisor"],
       ["核实写入", "verify_write"],
+      ["已核实命令影响", "confirm_command"],
     ] as const;
     for (const [label, action] of choices) {
       const available = event.options.some((option) => option.label === label);
       if (!available && !(action === "continue"
-        && event.options.some((option) => option.label === "核实写入"))) continue;
+        && event.options.some((option) => ["核实写入", "已核实命令影响"].includes(option.label)))) continue;
       const button = document.createElement("button");
       button.type = "button";
       button.className = "choice-submit";
@@ -1380,6 +1381,13 @@ export function mountChat(opts: {
           const result = await sendWorkflowTimeoutDecision(event.choice_id, action);
           if (action === "advisor") {
             status.textContent = result?.analysis || "Advisor 未提供分析结果。";
+          } else if (action === "confirm_command") {
+            if (result?.command_confirmed) {
+              status.textContent = "已记录人工处置。继续时只会总结现有结果，所有工具已禁用。";
+              const proceed = actions.querySelector<HTMLButtonElement>("[data-timeout-continue]");
+              if (proceed) proceed.hidden = false;
+              button.remove();
+            }
           } else if (action === "verify_write") {
             status.textContent = `已核实 ${result?.verified_writes ?? 0} 项写入，可以选择继续。`;
             const proceed = actions.querySelector<HTMLButtonElement>("[data-timeout-continue]");

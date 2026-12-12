@@ -1809,7 +1809,7 @@ pub struct AgentRunner {
     /// 续跑带来的、尚未被下一次 `run_turn` 消费的 step 快照（工具往返部分）。
     resume_step: Option<crate::step_journal::SavedStep>,
     pub(crate) delegate_parent_turn: Option<String>,
-    pub(crate) delegate_finalization: bool,
+    pub(crate) tool_free_recovery: bool,
     // 强制 native function-calling：tool schema 经 GenerateParams.tools
     // 下发，模型返回结构化 `completion.tool_calls`。文本 `<tool_call>`
     // 协议已移除，不再有降级路径——provider 必须支持 OpenAI/Anthropic
@@ -3753,7 +3753,7 @@ impl AgentRunner {
             model_source: None,
             step_journal: None,
             delegate_parent_turn: None,
-            delegate_finalization: false,
+            tool_free_recovery: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3813,7 +3813,7 @@ impl AgentRunner {
             model_source: None,
             step_journal: None,
             delegate_parent_turn: None,
-            delegate_finalization: false,
+            tool_free_recovery: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3865,7 +3865,7 @@ impl AgentRunner {
             model_source: None,
             step_journal: None,
             delegate_parent_turn: None,
-            delegate_finalization: false,
+            tool_free_recovery: false,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -5754,7 +5754,7 @@ impl AgentRunner {
             // 就下发不出去。
             let chat_params: Option<GenerateParams> = {
                 let mut p = self.agent.params.clone();
-                if self.delegate_finalization {
+                if self.tool_free_recovery {
                     p.tools.clear();
                     p.tool_choice = latte_ai::models::ToolChoice::None;
                 } else if let Some(tm) = self.tool_manager.as_ref() {
@@ -6460,7 +6460,7 @@ impl AgentRunner {
                 }
             }
 
-            if let Some(tm) = self.tool_manager.clone().filter(|_| !self.delegate_finalization) {
+            if let Some(tm) = self.tool_manager.clone().filter(|_| !self.tool_free_recovery) {
                 // ── 必需工具门（循环内硬约束）─────────────────────────
                 //
                 // 放在 `max_tool_calls` 预检**之前**：被拦下的批次不执行，
@@ -6642,12 +6642,28 @@ impl AgentRunner {
                                 && call.name == "write" && parsed.name == "write"
                         })
                     {
-                        if let Err(error) = journal.prepare_write_batch(
+                        if let Err(error) = journal.prepare_batch(
+                            "live-write-batch",
                             &messages[1 + context_prefix_len..],
                             self.last_turn_tool_count,
                             &self.last_turn_tool_summaries,
                         ) {
                             tracing::warn!(key = %journal.key, %error, "could not save pending write batch");
+                        }
+                    }
+                }
+
+                if let (Some(journal), [call], [parsed]) = (&self.step_journal, &tool_calls[..], &post_parse_calls[..]) {
+                    if crate::tool_effects::is_command(&call.name) && call.name == parsed.name
+                        && call.id == parsed.id && !call.id.is_empty()
+                    {
+                        if let Err(error) = journal.prepare_batch(
+                            "live-command-batch",
+                            &messages[1 + context_prefix_len..],
+                            self.last_turn_tool_count,
+                            &self.last_turn_tool_summaries,
+                        ) {
+                            tracing::warn!(key = %journal.key, %error, "could not save pending command call");
                         }
                     }
                 }
@@ -6877,7 +6893,7 @@ impl AgentRunner {
             None => return self.run_turn_inner(new_messages, system_vars).await,
         };
         let max_retries = cfg.max_retries;
-        let delegate_retry = if self.delegate_finalization {
+        let delegate_retry = if self.tool_free_recovery {
             self.resume_step.clone().map(|saved| (self.context.clone(), saved))
         } else {
             None

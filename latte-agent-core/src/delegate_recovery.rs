@@ -704,7 +704,8 @@ mod tests {
             arguments_parse_error: None,
         };
         journal
-            .prepare_write_batch(
+            .prepare_batch(
+                            "live-write-batch",
                 &[
                     Message::user(&journal.prompt),
                     Message::assistant_with_tool_calls("", vec![call]),
