@@ -326,6 +326,26 @@ pub(crate) fn acknowledged_write_steps(cwd: &Path, root: &str) -> io::Result<Vec
 /// Verify files first. If the batch snapshot is missing its replies, repair it
 /// using the original call IDs and the exact acknowledgements. Never run tools here.
 pub(crate) fn verify_writes_for_resume(cwd: &Path, root: &str, step: &str) -> io::Result<usize> {
+    verify_write_branch(cwd, root, step, &std::collections::HashSet::new())
+}
+
+pub(crate) fn verify_parallel_writes_for_resume(
+    cwd: &Path,
+    root: &str,
+    branches: &std::collections::HashSet<String>,
+) -> io::Result<()> {
+    for branch in branches {
+        verify_write_branch(cwd, root, branch, branches)?;
+    }
+    Ok(())
+}
+
+fn verify_write_branch(
+    cwd: &Path,
+    root: &str,
+    step: &str,
+    pending_branches: &std::collections::HashSet<String>,
+) -> io::Result<usize> {
     use crate::step_journal;
     let conflict = |message| io::Error::other(message);
     let records = records(cwd, root)?;
@@ -340,7 +360,7 @@ pub(crate) fn verify_writes_for_resume(cwd: &Path, root: &str, step: &str) -> io
             continue;
         }
         if receipt.step != step {
-            if !receipt.checkpointed
+            if !pending_branches.contains(&receipt.step) && !receipt.checkpointed
                 && !step_journal::saved_step(cwd, root, &receipt.step)
                     .is_some_and(|snapshot| receipt.has_reply_in(&snapshot))
             {

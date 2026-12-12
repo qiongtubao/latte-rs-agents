@@ -2713,13 +2713,15 @@ async fn spawn_workflow_resume_for_choice(
         .or_else(|_| load_workflow(&ckpt.workflow_name, &b.cwd))
         .map_err(ApiError::not_found)?;
 
+    let (merged_cfg, advisor_gate) = b.workflow_cfg_snapshot();
+    latte_agent_core::workflow::validate_parallel_launch(&wf, &ckpt, &merged_cfg)
+        .map_err(|message| ApiError { status: 409, message })?;
     let resume_topic = topic.as_deref().filter(|topic| !topic.trim().is_empty())
         .unwrap_or(&ckpt.topic);
     latte_agent_core::workflow::prepare_tool_effects_for_resume(&cwd, &wf_id, &wf, &ckpt, resume_topic)
         .map_err(|message| ApiError { status: 409, message })?;
 
     // 配置与 advisor 闸门在**同一次读锁**里取齐（见 workflow_cfg_snapshot）。
-    let (merged_cfg, advisor_gate) = b.workflow_cfg_snapshot();
     let ctx = WorkflowRunContext {
         merged: merged_cfg,
         resolver: b.resolver.clone(),

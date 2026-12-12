@@ -5280,33 +5280,157 @@ fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume:
 
 // These workflows run developer-defined file maintenance in the DAG engine,
 // including when a speaker is configured with only read-only tools.
-fn supports_parallel_timeout_resume(wf: &WorkflowDef) -> bool {
+fn generic_parallel_recovery(wf: &WorkflowDef) -> bool {
     wf.uses_dependency_dag()
         && wf.effective_max_rounds() == 1
         && !wf.staging
         && !matches!(wf.name.as_str(), "learn_loop" | "doc_review_loop" | "learn_book_pages")
-        && wf.steps.iter().all(|step| {
-            !step.declared_roles().is_empty()
-                && step.workflow.is_none()
-                && step.loop_until.is_none()
-                && step.submit_plan_from.is_none()
-                && step.gate_from.is_none()
-                && step.collect_plan_tasks.is_none()
-                && !step.require_plan_submit
-                && step.fan_out.as_ref().is_none_or(|fan_out| {
-                    !fan_out.tolerate_failures && fan_out.skip_fresh.is_none()
-                })
-                && (step.max_tool_calls == Some(0) || (!step.tools.is_empty()
-                    && step.tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep" | "write"))))
+}
+
+fn resumable_parallel_tools(tools: &[String]) -> bool {
+    tools.iter().all(|tool| matches!(tool.as_str(),
+        "read" | "find" | "grep" | "search" | "list" | "code_graph" | "code-graph" | "write"
+    ))
+}
+
+fn parallel_branch_shape(step: &WorkflowStepDef) -> bool {
+    !step.declared_roles().is_empty()
+        && step.workflow.is_none()
+        && step.loop_until.is_none()
+        && step.submit_plan_from.is_none()
+        && step.gate_from.is_none()
+        && step.collect_plan_tasks.is_none()
+        && !step.require_plan_submit
+        && step.fan_out.as_ref().is_none_or(|fan_out| {
+            !fan_out.tolerate_failures && fan_out.skip_fresh.is_none()
         })
 }
 
-fn parallel_checkpoint_can_resume(wf: &WorkflowDef, state: &CheckpointState) -> bool {
-    supports_parallel_timeout_resume(wf) && wf.steps.iter().all(|step| {
-        step.max_tool_calls == Some(0)
-            || !step.tools.iter().any(|tool| tool == "write")
-            || state.completed.iter().any(|(id, _, _)| id == &step.id)
-    })
+fn recoverable_parallel_branch(step: &WorkflowStepDef) -> bool {
+    parallel_branch_shape(step) && (step.max_tool_calls == Some(0)
+        || (!step.tools.is_empty() && resumable_parallel_tools(&step.tools)))
+}
+
+pub fn validate_parallel_launch(
+    wf: &WorkflowDef,
+    state: &CheckpointState,
+    config: &AgentConfig,
+) -> Result<(), String> {
+    if !generic_parallel_recovery(wf) {
+        return Ok(());
+    }
+    let invalid = dag_invalidated_steps(wf, state);
+    let modern = state.parallel_policy.as_ref() == Some(&parallel_policy(wf));
+    if (state.parallel_policy.is_some() && !modern)
+        || state.parallel_role_tools.as_ref().is_some_and(|tools| tools != &parallel_role_tools(wf, config))
+    {
+        return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
+    }
+    for step in &wf.steps {
+        if !invalid.contains(&step.id) && state.completed.iter().any(|(id, key, _)| id == &step.id && key == &step.output_key) {
+            if !step.export.is_empty() {
+                return Err(format!("并行步骤 '{}' 的跨步骤导出值未保存在检查点，无法安全续跑", step.id));
+            }
+            continue;
+        }
+        let authorized = if step.max_tool_calls == Some(0) {
+            true
+        } else if step.tools.is_empty() {
+            step.declared_roles().iter().all(|role| config.roles.get(role).is_some_and(|role| {
+                role.tools.is_empty() || (state.parallel_role_tools.is_some()
+                    && resumable_parallel_tools(&role.tools)
+                    && !role.tools.iter().any(|tool| tool == "write"))
+            }))
+        } else {
+            resumable_parallel_tools(&step.tools) && (modern || !step.tools.iter().any(|tool| tool == "write"))
+        };
+        if !parallel_branch_shape(step) || !authorized {
+            return Err(format!("并行步骤 '{}' 尚未完成，缺少可安全续跑的执行证据", step.id));
+        }
+    }
+    Ok(())
+}
+
+fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
+    let steps: Vec<_> = wf.steps.iter().map(|step| serde_json::json!({
+        "id": step.id,
+        "depends_on": step.depends_on,
+        "output_key": step.output_key,
+        "nested_workflow": step.workflow,
+        "export": step.export,
+        "task": step.task_text(),
+        "roles": step.declared_roles(),
+        "optional_speakers": format!("{:?}", step.optional_speakers),
+        "when_any": step.when_any,
+        "unless_any": step.unless_any,
+        "match_scope": format!("{:?}", step.match_scope),
+        "tools": step.tools,
+        "max_tool_calls": step.max_tool_calls,
+        "read_paths": step.read_path_allowlist,
+        "write_paths": step.write_path_allowlist,
+        "eligible": recoverable_parallel_branch(step),
+        "fan_out": step.fan_out.as_ref().map(|fan_out| format!("{fan_out:?}")),
+        "output_contract": format!("{:?}", step.output_contract),
+    })).collect();
+    let bytes = serde_json::to_vec(&steps).expect("serializable workflow recovery metadata");
+    ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().to_vec()
+}
+
+fn parallel_role_tools(wf: &WorkflowDef, config: &AgentConfig) -> Vec<u8> {
+    let roles: Vec<_> = wf.steps.iter().filter(|step| step.tools.is_empty() && step.max_tool_calls != Some(0))
+        .flat_map(WorkflowStepDef::declared_roles).collect::<BTreeSet<_>>()
+        .into_iter().map(|role| {
+            let tools: Option<BTreeSet<String>> = config.roles.get(&role)
+                .map(|config| config.tools.iter().cloned().collect());
+            (role, tools)
+        }).collect();
+    let bytes = serde_json::to_vec(&roles).expect("serializable inherited tool policy");
+    ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().to_vec()
+}
+
+/// In a DAG, a failure invalidates its descendants, regardless of TOML order.
+/// Other branches in the same or earlier waves keep their accepted results.
+fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::collections::HashSet<String> {
+    let mut invalid = learn_rework_invalidated(&wf.name, &state.completed);
+    if let Some(step_id) = state.last_failure.as_ref().and_then(|failure| failure.step_id.as_ref()) {
+        // Keep completed items of the failed fan-out. The step itself is
+        // reusable only if it never reported a terminal failure.
+        invalid.insert(step_id.clone());
+    }
+    for step in &wf.steps {
+        if step.loop_until.is_some() {
+            invalid.insert(step.id.clone());
+        }
+    }
+    if generic_parallel_recovery(wf) {
+        let known: std::collections::HashSet<&str> = state.completed.iter()
+            .filter_map(|(id, key, _)| wf.steps.iter()
+                .find(|step| step.id == *id && step.output_key == *key).map(|_| id.as_str()))
+            .collect();
+        for step in &wf.steps {
+            if state.completed.iter().any(|(id, _, _)| id == &step.id)
+                && (!known.contains(step.id.as_str())
+                    || step.depends_on.iter().any(|dep| !known.contains(dep.as_str())))
+            {
+                invalid.insert(step.id.clone());
+            }
+        }
+    }
+    loop {
+        let before = invalid.len();
+        for step in &wf.steps {
+            if step.depends_on.iter().any(|id| invalid.contains(id)) {
+                invalid.insert(step.id.clone());
+            }
+        }
+        if invalid.len() == before {
+            return invalid;
+        }
+    }
+}
+
+fn parallel_checkpoint_can_resume(wf: &WorkflowDef, state: &CheckpointState, config: &AgentConfig) -> bool {
+    generic_parallel_recovery(wf) && validate_parallel_launch(wf, state, config).is_ok()
 }
 
 fn supports_verified_write_resume(wf: &WorkflowDef) -> bool {
@@ -5431,6 +5555,13 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_paths: Option<Vec<String>>,
     },
+    ParallelPolicy {
+        wf_id: String,
+        digest: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherited_tools: Option<Vec<u8>>,
+    },
+    FanOutInput { wf_id: String, step_id: String, digest: Vec<u8> },
     /// One completed step.
     Step {
         wf_id: String,
@@ -5613,6 +5744,9 @@ pub struct CheckpointState {
     /// 扇出 step → 已完成元素 `(item_id, output)`，按完成顺序。同一
     /// item 后写覆盖。step 本身不因此算完成。
     fan_out: std::collections::HashMap<String, Vec<(String, String)>>,
+    parallel_policy: Option<Vec<u8>>,
+    parallel_role_tools: Option<Vec<u8>>,
+    fan_out_inputs: HashMap<String, Vec<u8>>,
     /// Last terminal failure, if the run reached a structured failure path.
     /// It does not count as completion; resume uses it only to target repair.
     last_failure: Option<CheckpointFailure>,
@@ -5684,10 +5818,10 @@ pub fn prepare_tool_effects_for_resume(
     workflow: &WorkflowDef,
     state: &CheckpointState,
     topic: &str,
-) -> Result<Option<String>, String> {
+) -> Result<std::collections::HashSet<String>, String> {
     validate_checkpoint_id(wf_id)?;
     if staged_publication_for_resume(cwd, wf_id, workflow, state, topic)?.is_some() {
-        return Ok(None);
+        return Ok(Default::default());
     }
     prepare_nonpublication_tool_effects(cwd, wf_id, workflow, state, topic)
 }
@@ -5698,36 +5832,73 @@ fn prepare_nonpublication_tool_effects(
     workflow: &WorkflowDef,
     state: &CheckpointState,
     topic: &str,
-) -> Result<Option<String>, String> {
+) -> Result<std::collections::HashSet<String>, String> {
+    if generic_parallel_recovery(workflow)
+        && ((state.topic != topic && (state.parallel_policy.is_some()
+            || !state.completed.is_empty() || !state.fan_out.is_empty()))
+            || state.parallel_policy.as_ref().is_some_and(|policy| policy != &parallel_policy(workflow)))
+    {
+        return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
+    }
+    if generic_parallel_recovery(workflow) {
+        for step in &workflow.steps {
+            if step.fan_out.is_some()
+                && !state.completed.iter().any(|(id, key, _)| id == &step.id && key == &step.output_key)
+                && state.fan_out.get(&step.id).is_some_and(|items| !items.is_empty())
+                && !state.fan_out_inputs.contains_key(&step.id)
+                && !crate::step_journal::has_parallel_input(cwd, wf_id, &step.id)
+            {
+                return Err(format!("旧运行的扇出步骤 '{}' 没有输入指纹，无法安全复用结果", step.id));
+            }
+        }
+    }
     let keys = crate::tool_effects::acknowledged_write_steps(cwd, wf_id)
         .map_err(|error| format!("无法核实工具执行回执：{error}"))?;
+    let invalid = if workflow.uses_dependency_dag() {
+        dag_invalidated_steps(workflow, state)
+    } else {
+        Default::default()
+    };
     let workflow_name = crate::step_journal::workflow_name_of(wf_id);
-    let prefix = format!("{workflow_name}:");
-    let incomplete_writes = keys.iter().filter(|key| {
-        let step_id = key.strip_prefix(&prefix).and_then(|tail| tail.split_once(':'))
-            .map(|(step_id, _)| step_id);
-        !state.completed.iter().any(|(id, _, _)| Some(id.as_str()) == step_id)
-    }).collect::<Vec<_>>();
-    let mut verified_step = None;
-    if !incomplete_writes.is_empty() {
-        let [step] = workflow.steps.as_slice() else {
-            return Err("有已写入但尚未完成的步骤，当前工作流无法安全恢复".into());
-        };
-        if !supports_verified_write_resume(workflow)
-            || state.workflow_name != workflow.name || state.topic != topic
-        {
-            return Err("工作流定义或主题已变化，无法安全恢复已核实的写入".into());
+    let mut verified_steps = std::collections::HashSet::new();
+    for key in keys {
+        let branch = workflow.steps.iter().find_map(|step| {
+            step.declared_roles().into_iter().find_map(|role| {
+                let base = format!("{workflow_name}:{}:{role}", step.id);
+                if step.fan_out.is_some() {
+                    key.strip_prefix(&(base + ":")).filter(|item| !item.is_empty())
+                        .map(|item| (step, Some(item)))
+                } else {
+                    (key == base).then_some((step, None))
+                }
+            })
+        }).ok_or("写入回执与当前步骤或角色不匹配，暂停续跑")?;
+        let (step, item) = branch;
+        let done = !invalid.contains(&step.id) && state.completed.iter()
+            .any(|(id, output, _)| id == &step.id && output == &step.output_key);
+        let done_item = item.is_some_and(|item| state.fan_out.get(&step.id).is_some_and(|items| {
+            items.iter().any(|(id, _)| id == item)
+        }));
+        let failed_branch = state.last_failure.as_ref().and_then(|failure| failure.step_id.as_deref())
+            == Some(step.id.as_str());
+        let has_input_evidence = state.fan_out_inputs.contains_key(&step.id)
+            || crate::step_journal::has_parallel_input(cwd, wf_id, &step.id);
+        if done || (done_item && has_input_evidence && (!invalid.contains(&step.id) || failed_branch)) {
+            continue;
         }
-        let key = format!("{workflow_name}:{}:{}", step.id, step.declared_roles()[0]);
-        if incomplete_writes.iter().any(|observed| *observed != &key) {
-            return Err("写入回执与当前步骤或角色不匹配，暂停续跑".into());
+        let supported = supports_verified_write_resume(workflow)
+            || (generic_parallel_recovery(workflow) && recoverable_parallel_branch(step)
+                && step.declared_roles().len() == 1
+                && (item.is_none() || has_input_evidence));
+        if !supported || state.workflow_name != workflow.name || state.topic != topic {
+            return Err("已写入的分支缺少足够的恢复证据，暂停续跑".into());
         }
-        crate::tool_effects::verify_writes_for_resume(cwd, wf_id, &key)
-            .map_err(|error| error.to_string())?;
-        verified_step = Some(key);
+        verified_steps.insert(key);
     }
+    crate::tool_effects::verify_parallel_writes_for_resume(cwd, wf_id, &verified_steps)
+        .map_err(|error| error.to_string())?;
     check_tool_effects_for_resume(cwd, wf_id)?;
-    Ok(verified_step)
+    Ok(verified_steps)
 }
 
 /// Load and validate a checkpoint file for resume. `wf_id` comes from
@@ -5735,7 +5906,7 @@ fn prepare_nonpublication_tool_effects(
 pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, String> {
     validate_checkpoint_id(wf_id)?;
     let path = checkpoint_path(cwd, wf_id);
-    let raw = std::fs::read_to_string(&path).map_err(|_| {
+    let raw = std::fs::read(&path).map_err(|_| {
         format!(
             "resume checkpoint '{wf_id}' not found at {}",
             path.display()
@@ -5749,18 +5920,41 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut loop_iters: std::collections::HashMap<String, (u64, Option<i64>)> =
         std::collections::HashMap::new();
-    for (lineno, line) in raw.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
+    let mut parallel_policy = None;
+    let mut parallel_role_tools = None;
+    let mut fan_out_inputs = HashMap::new();
+    let mut lines = raw.split(|byte| *byte == b'\n').enumerate().peekable();
+    while let Some((lineno, line)) = lines.next() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let rec: CheckpointRecord = serde_json::from_str(line).map_err(|e| {
-            format!(
-                "checkpoint '{wf_id}' line {}: invalid JSON: {e}",
-                lineno + 1
-            )
-        })?;
+        let rec: CheckpointRecord = match serde_json::from_slice(line) {
+            Ok(record) => record,
+            Err(error) if meta.is_some() && lines.peek().is_none()
+                && !raw.ends_with(b"\n") && (error.is_eof() || std::str::from_utf8(line).is_err()) =>
+            {
+                tracing::warn!(wf_id, line = lineno + 1, "ignoring truncated checkpoint tail");
+                break;
+            }
+            Err(error) => return Err(format!("checkpoint '{wf_id}' line {}: invalid JSON: {error}", lineno + 1)),
+        };
+        let owner = match &rec {
+            CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
+            | CheckpointRecord::FanOutItem { wf_id, .. } | CheckpointRecord::LoopIter { wf_id, .. }
+            | CheckpointRecord::ParallelPolicy { wf_id, .. } | CheckpointRecord::FanOutInput { wf_id, .. } => wf_id,
+        };
+        if owner != wf_id {
+            return Err(format!("checkpoint '{wf_id}' line {}: run ID mismatch", lineno + 1));
+        }
         match rec {
+            CheckpointRecord::ParallelPolicy { digest, inherited_tools, .. } => {
+                parallel_policy = Some(digest);
+                parallel_role_tools = inherited_tools;
+            }
+            CheckpointRecord::FanOutInput { step_id, digest, .. } => {
+                fan_out_inputs.insert(step_id, digest);
+            }
             CheckpointRecord::Meta {
                 workflow_name,
                 topic,
@@ -5836,6 +6030,9 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         completed,
         answers,
         fan_out,
+        parallel_policy,
+        parallel_role_tools,
+        fan_out_inputs,
         last_failure,
         session_id,
         artifact_paths,
@@ -5937,7 +6134,7 @@ pub struct AnswerLog {
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
-    verified_write_step: Option<String>,
+    verified_write_steps: std::collections::HashSet<String>,
     running_speakers: tokio_util::task::TaskTracker,
 }
 
@@ -5973,7 +6170,7 @@ impl AnswerLog {
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
-            verified_write_step: None,
+            verified_write_steps: Default::default(),
             running_speakers: tokio_util::task::TaskTracker::new(),
         }
     }
@@ -11645,7 +11842,7 @@ async fn run_workflow_inner(
     let mut resume: Option<CheckpointState> = None;
     let mut topic = topic.to_string();
     let mut choice_recoveries = Vec::new();
-    let mut verified_write_step = None;
+    let mut verified_write_steps = std::collections::HashSet::new();
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
@@ -11676,13 +11873,14 @@ async fn run_workflow_inner(
             }
             return result;
         }
+        validate_parallel_launch(wf, &state, &ctx.merged)?;
         if ctx.root_wf_id.is_none() {
-            verified_write_step = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
+            verified_write_steps = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
             if let Some(session_id) = ctx.session_id.as_deref() {
                 if let Some(approved_step) =
                     crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid)
                 {
-                    if verified_write_step.as_ref() != Some(&approved_step) {
+                    if !verified_write_steps.contains(&approved_step) {
                         return Err("已核实写入的步骤或工具配置已变化，无法续跑".into());
                     }
                 }
@@ -11698,12 +11896,20 @@ async fn run_workflow_inner(
                 }
             }
         }
+        if uses_dag {
+            let invalid = dag_invalidated_steps(wf, &state);
+            let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
+            state.completed.retain(|(id, key, _)| !invalid.contains(id)
+                && wf.steps.iter().any(|step| step.id == *id && step.output_key == *key));
+            state.fan_out.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
+            state.fan_out_inputs.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
+        }
         resume = Some(state);
     }
     if let Some((rid, session_id)) = resume_wf_id.zip(ctx.session_id.as_deref()) {
         if crate::pending_ask::is_parallel_resume(&ctx.cwd, session_id, rid)
             && resume.as_ref().is_none_or(|state| {
-                state.topic != topic || !parallel_checkpoint_can_resume(wf, state)
+                state.topic != topic || !parallel_checkpoint_can_resume(wf, state, &ctx.merged)
             })
         {
             return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
@@ -11726,7 +11932,7 @@ async fn run_workflow_inner(
     // 名下，供各 step 的 runner 在起跑时消费。嵌套 run 的 root_wf_id 已经在
     // ctx 里（指向外层），不在这里重复 adopt。
     if let (Some(rid), None) = (resume_wf_id, ctx.root_wf_id.as_deref()) {
-        if choice_recoveries.is_empty() && verified_write_step.is_none() {
+        if choice_recoveries.is_empty() && verified_write_steps.is_empty() && !generic_parallel_recovery(wf) {
             crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
         } else {
             crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
@@ -11851,6 +12057,12 @@ async fn run_workflow_inner(
         ctx.session_id.clone(),
         ctx.artifact_paths.clone(),
     );
+    if generic_parallel_recovery(wf) {
+        write_checkpoint_line(&ctx.cwd, &wf_id, &CheckpointRecord::ParallelPolicy {
+            wf_id: wf_id.clone(), digest: parallel_policy(wf),
+            inherited_tools: Some(parallel_role_tools(wf, &ctx.merged)),
+        }, true).map_err(|error| format!("无法保存并行恢复策略：{error}"))?;
+    }
     // Copy the carried-over records into the new run's checkpoint file so it
     // stays self-contained (a second resume needs only the new wf_id).
     if let Some(state) = &resume {
@@ -11889,6 +12101,11 @@ async fn run_workflow_inner(
                     answered_at: now_secs(),
                 },
             );
+        }
+        for (step_id, digest) in &state.fan_out_inputs {
+            write_checkpoint_line(&ctx.cwd, &wf_id, &CheckpointRecord::FanOutInput {
+                wf_id: wf_id.clone(), step_id: step_id.clone(), digest: digest.clone(),
+            }, true).map_err(|error| format!("无法保存扇出输入检查点：{error}"))?;
         }
         for (step_id, items) in &state.fan_out {
             for (item_id, output) in items {
@@ -12001,7 +12218,7 @@ async fn run_workflow_inner(
     } else {
         answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
     }
-    answer_log.verified_write_step = verified_write_step;
+    answer_log.verified_write_steps = verified_write_steps;
     let answer_log = Arc::new(answer_log);
     let engine = async {
         if uses_dag {
@@ -12113,9 +12330,11 @@ async fn run_workflow_inner(
                 timeout.write_verification_step = timeout.write_verification_step.filter(|_| {
                     ctx.root_wf_id.is_none() && !timeout.can_resume && supports_verified_write_resume(wf)
                 });
-                let parallel_resume = uses_dag && ctx.root_wf_id.is_none() && supports_parallel_timeout_resume(wf);
-                timeout.can_resume &= (!uses_dag || parallel_resume)
-                    && matches!(crate::tool_effects::resume_block(&ctx.cwd, &wf_id), Ok(false));
+                let parallel_resume = uses_dag && ctx.root_wf_id.is_none() && generic_parallel_recovery(wf);
+                timeout.can_resume &= !uses_dag || parallel_resume;
+                if !parallel_resume {
+                    timeout.can_resume &= matches!(crate::tool_effects::resume_block(&ctx.cwd, &wf_id), Ok(false));
+                }
                 if created_staging.as_ref().is_some_and(|staging| staging.pending_count() > 0) {
                     timeout.can_resume = false;
                     timeout.write_verification_step = None;
@@ -12126,6 +12345,11 @@ async fn run_workflow_inner(
                     if tokio::time::timeout(std::time::Duration::from_secs(5), answer_log.running_speakers.wait()).await.is_err() {
                         timeout.can_resume = false;
                         timeout.reason.push_str("。尚未确认所有并行分支停止");
+                    } else if let Err(error) = load_checkpoint(&ctx.cwd, &wf_id).and_then(|state| {
+                        prepare_nonpublication_tool_effects(&ctx.cwd, &wf_id, wf, &state, &topic)
+                    }) {
+                        timeout.can_resume = false;
+                        timeout.reason.push_str(&format!("。{error}"));
                     }
                 }
                 if ctx.root_wf_id.is_none() {
@@ -13577,9 +13801,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     }
     // 续跑回灌只在「本次分派的首个 runner」生效一次：读取即消费，且
     // prompt 必须逐字节一致——上游产出/返工反馈变了就作废从头跑。
-    let mut carried_step = if let Some(required_key) = &inp.answer_log.verified_write_step {
+    let mut carried_step = if inp.answer_log.verified_write_steps.contains(&journal_key) {
         let saved = crate::step_journal::saved_step(&inp.cwd, &journal_root, &journal_key);
-        if required_key != &journal_key || saved.as_ref().is_none_or(|step| step.prompt != inp.prompt) {
+        if saved.as_ref().is_none_or(|step| step.prompt != inp.prompt) {
             return Err(StepFail::Failed("已核实写入的步骤快照或提示词已变化，无法续跑".into()));
         }
         // Leave the carried copy intact until a newer live snapshot exists.
@@ -17367,7 +17591,7 @@ async fn run_workflow_dag(
         Ok(w) => w,
         Err(e) => return WfOutcome::failed(e),
     };
-    let parallel_recovery = ctx.root_wf_id.is_none() && supports_parallel_timeout_resume(wf);
+    let parallel_recovery = ctx.root_wf_id.is_none() && generic_parallel_recovery(wf);
     let wf_arc = Arc::new(wf.clone());
     let total = wf.steps.len();
     let sem = Arc::new(Semaphore::new(workflow_concurrency()));
@@ -17416,20 +17640,8 @@ async fn run_workflow_dag(
     // 就成了最终结论，返工永远不会发生。
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if let Some(state) = resume {
-        // 失败点之后的所有步都不算完成（与串行引擎同一条规则：
-        // 续跑会从失败步重跑，其下游的旧产出依赖已变）。
-        // `None` = 没有结构化失败记录 → 沿用「已完成的都跳过」。
-        let resume_idx: Option<usize> = state
-            .last_failure
-            .as_ref()
-            .and_then(|f| f.step_id.as_deref())
-            .and_then(|id| wf.steps.iter().position(|s| s.id == id));
         for (step_id, output_key, output) in &state.completed {
-            let at = wf.steps.iter().position(|s| s.id == *step_id);
-            let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
-            let before_failure = resume_idx.is_none_or(|r| at.is_some_and(|i| i < r));
-            // 与串行引擎同一条规则：失败点之后的所有步都不算完成。
-            if !rework_pending.contains(step_id.as_str()) && !looping && before_failure {
+            if !rework_pending.contains(step_id.as_str()) {
                 done_steps.insert(step_id.as_str());
             }
             outputs.insert(step_id.clone(), output.clone());
@@ -17469,6 +17681,35 @@ async fn run_workflow_dag(
             let wave = &waves[wave_idx];
             if ctx.cancel_flag.load(Ordering::SeqCst) {
                 return WfOutcome::Cancelled;
+            }
+            // Validate carried fan-out inputs before starting any branch in this
+            // wave. Use these exact items for dispatch after validation.
+            let mut carried_inputs = HashMap::new();
+            if parallel_recovery {
+                if let Some(state) = resume {
+                    for &idx in wave {
+                        let step = &wf.steps[idx];
+                        let previous = state.fan_out_inputs.get(&step.id);
+                        let has_items = state.fan_out.get(&step.id).is_some_and(|items| !items.is_empty());
+                        if done_steps.contains(step.id.as_str()) || (previous.is_none() && !has_items) {
+                            continue;
+                        }
+                        let Some(fan_out) = &step.fan_out else { continue };
+                        let items = match load_fan_out_items(fan_out, &vars, &ctx.cwd) {
+                            Ok(items) => items,
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        };
+                        if previous.is_some_and(|digest| digest != &crate::step_journal::parallel_input_digest(&items)) {
+                            return WfOutcome::step_failed(&step.id, "扇出输入已变化，不能复用原分支结果");
+                        }
+                        if let Err(error) = crate::step_journal::record_parallel_input(
+                            &ctx.cwd, answer_log.resume_wf_id(), &step.id, &items, previous.is_none(),
+                        ) {
+                            return WfOutcome::step_failed(&step.id, error.to_string());
+                        }
+                        carried_inputs.insert(idx, items);
+                    }
+                }
             }
             type DagStepOk = (
                 usize,
@@ -17569,14 +17810,26 @@ async fn run_workflow_dag(
                     .fan_out
                 {
                     None => vec![None],
-                    Some(fo) => match load_fan_out_items(fo, &vars, &ctx.cwd) {
+                    Some(fo) => match carried_inputs.remove(&idx).map_or_else(|| load_fan_out_items(fo, &vars, &ctx.cwd), Ok) {
                         Ok(items) => {
                             if parallel_recovery {
-                                if let Err(error) = crate::step_journal::record_parallel_input(
-                                    &ctx.cwd, answer_log.resume_wf_id(), &wf.steps[idx].id, &items,
-                                ) {
+                                let step_id = &wf.steps[idx].id;
+                                let digest = crate::step_journal::parallel_input_digest(&items);
+                                let previous = resume.and_then(|state| state.fan_out_inputs.get(step_id));
+                                if previous.is_some_and(|previous| previous != &digest) {
                                     set.shutdown().await;
-                                    return WfOutcome::step_failed(&wf.steps[idx].id, error.to_string());
+                                    return WfOutcome::step_failed(step_id, "扇出输入已变化，不能复用原分支结果");
+                                }
+                                if let Err(error) = crate::step_journal::record_parallel_input(
+                                    &ctx.cwd, answer_log.resume_wf_id(), step_id, &items,
+                                    previous.is_none() && !prior_items.is_empty(),
+                                ).and_then(|()| write_checkpoint_line(
+                                    &ctx.cwd, wf_id, &CheckpointRecord::FanOutInput {
+                                        wf_id: wf_id.into(), step_id: step_id.clone(), digest,
+                                    }, true,
+                                )) {
+                                    set.shutdown().await;
+                                    return WfOutcome::step_failed(step_id, error.to_string());
                                 }
                             }
                             let order: HashMap<_, _> = items.iter().enumerate()
@@ -17866,6 +18119,7 @@ async fn run_workflow_dag(
             let mut wave_exports: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
             let mut wave_timeout = None;
+            let mut wave_failure = None;
             while let Some(joined) = set.join_next().await {
                 match joined {
                     Ok(Ok((step_idx, step_id, output_key, out, exported, item_label))) => {
@@ -17915,7 +18169,7 @@ async fn run_workflow_dag(
                             wave_results.push((step_idx, output_key, out));
                         }
                     }
-                    _ if wave_timeout.is_some() => {
+                    _ if wave_timeout.is_some() || wave_failure.is_some() => {
                         // Join cancellation and other terminal results still need draining.
                     }
                     Ok(Err((_step_id, StepFail::Cancelled))) => {
@@ -17936,9 +18190,8 @@ async fn run_workflow_dag(
                         wave_timeout = Some((step_id, timeout));
                     }
                     Ok(Err((step_id, StepFail::Failed(msg)))) => {
-                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
-                        return WfOutcome::step_failed(step_id, msg);
+                        wave_failure = Some(WfOutcome::step_failed(step_id, msg));
                     }
                     Err(join_err) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
@@ -17946,6 +18199,10 @@ async fn run_workflow_dag(
                         return WfOutcome::failed(format!("workflow step task failed: {join_err}"));
                     }
                 }
+            }
+            if let Some(failure) = wave_failure {
+                restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
+                return failure;
             }
             if let Some((step_id, mut timeout)) = wave_timeout {
                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
@@ -17957,7 +18214,7 @@ async fn run_workflow_dag(
                     })
                 });
                 timeout.can_resume = parallel_recovery && saved && checkpoint.as_ref()
-                    .is_ok_and(|state| parallel_checkpoint_can_resume(wf, state));
+                    .is_ok_and(|state| parallel_checkpoint_can_resume(wf, state, &ctx.merged));
                 timeout.write_verification_step = None;
                 timeout.reason.push_str(if saved {
                     "。同波已完成的分支和扇出项已保存"
@@ -24686,6 +24943,142 @@ task = "汇总"
         );
     }
 
+    #[tokio::test]
+    async fn legacy_dag_resume_keeps_an_independent_peer_and_ignores_a_torn_tail() {
+        use wiremock::matchers::body_string_contains;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "old_peer"
+[[steps]]
+id = "prep"
+role = "worker"
+tools = ["read"]
+task = "OLD_PREP"
+[[steps]]
+id = "failed"
+role = "worker"
+tools = ["read"]
+depends_on = ["prep"]
+task = "RETRY_FAILED"
+output_key = "recovered"
+[[steps]]
+id = "peer"
+role = "worker"
+tools = ["bash"]
+depends_on = ["prep"]
+task = "NEVER_REPLAY_PEER"
+output_key = "saved_peer"
+[[steps]]
+id = "join"
+role = "worker"
+tools = ["read"]
+depends_on = ["failed", "peer"]
+task = "JOIN {{recovered}} {{saved_peer}}"
+"#).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let wf_id = "wf-old_peer-100";
+        let log = CheckpointLog::new(cwd.path(), wf_id, &wf.name, "original", [], None);
+        log.record_step("prep", None, "prepared");
+        log.record_step("peer", Some("saved_peer"), "peer kept");
+        append_checkpoint(cwd.path(), wf_id, &CheckpointRecord::Failure {
+            wf_id: wf_id.into(), step_id: Some("failed".into()), role: None,
+            reason: "interrupted".into(), tokens_used: None, failed_at: 0,
+        });
+        let path_on_disk = checkpoint_path(cwd.path(), wf_id);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path_on_disk).unwrap();
+            file.write_all(b"{\"type\":\"step\",\"output\":\"unterminated").unwrap();
+        }
+        let checkpoint = load_checkpoint(cwd.path(), wf_id).unwrap();
+        assert_eq!(checkpoint.completed.len(), 2);
+
+        let server = wiremock::MockServer::start().await;
+        for (marker, response) in [("RETRY_FAILED", "recovered"), ("JOIN recovered peer kept", "done")] {
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(response)))
+                .expect(1).mount(&server).await;
+        }
+        let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
+        assert_eq!(run_workflow_resume(&wf, "", &ctx, wf_id).await.unwrap(), "done");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        // A malformed complete row is not a torn append.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path_on_disk).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        assert!(load_checkpoint(cwd.path(), wf_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn parallel_resume_restores_each_acknowledged_writer_without_replaying() {
+        use wiremock::matchers::body_string_contains;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "parallel_writers"
+[[steps]]
+id = "prep"
+role = "worker"
+tools = ["read"]
+task = "PLAN_WRITERS"
+[[steps]]
+id = "a"
+role = "worker"
+tools = ["write"]
+depends_on = ["prep"]
+task = "WRITE_ALPHA"
+hard_timeout_secs = 2
+[[steps]]
+id = "b"
+role = "worker"
+tools = ["write"]
+depends_on = ["prep"]
+task = "WRITE_BETA"
+hard_timeout_secs = 2
+"#).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains("PLAN_WRITERS"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("ready")))
+            .expect(1).mount(&server).await;
+        for (marker, name, call_id) in [("WRITE_ALPHA", "a.md", "original-alpha"), ("WRITE_BETA", "b.md", "original-beta")] {
+            let args = serde_json::json!({"path": name, "content": marker});
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": "write", "arguments": args.to_string()}}]
+                    }}]
+                }))).up_to_n_times(1).expect(1).mount(&server).await;
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(call_id))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("too late"))
+                    .set_delay(std::time::Duration::from_secs(8)))
+                .expect(1).mount(&server).await;
+        }
+        let mut config = test_config_at(&server.uri());
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["read".into(), "write".into()];
+        let (mut ctx, _) = test_ctx_at(config, cwd.path().into());
+        let sid = "ui-parallel-writes";
+        ctx.session_id = Some(sid.into());
+        run_workflow(&wf, "write", &ctx).await.unwrap_err();
+        let pending = crate::pending_ask::load_for_session(cwd.path(), sid);
+        let record = &pending[0];
+        assert!(record.timeout.as_ref().unwrap().can_resume, "{}", record.question);
+        for (step, marker) in [("a", "WRITE_ALPHA"), ("b", "WRITE_BETA")] {
+            assert_eq!(std::fs::read_to_string(cwd.path().join(format!("{step}.md"))).unwrap(), marker);
+            crate::step_journal::clear_step(cwd.path(), &record.wf_id, &format!("parallel_writers:{step}:worker"));
+        }
+        crate::pending_ask::accept_answer(cwd.path(), &record.choice_id, None, "continue").unwrap();
+        server.reset().await;
+        for (id, reply) in [("original-alpha", "alpha finished"), ("original-beta", "beta finished")] {
+            Mock::given(method("POST")).and(path("/chat/completions")).and(body_string_contains(id))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
+                .expect(1).mount(&server).await;
+        }
+        run_workflow_resume(&wf, "write", &ctx, &record.wf_id).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
     /// 扇出中途被掐断时，已完成的元素写进 checkpoint；resume 只补没写完的。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parallel_timeout_resume_skips_saved_steps_and_fan_out_items() {
@@ -26689,7 +27082,7 @@ output_key = "draft"
         }))).unwrap();
         let state = load_checkpoint(dir.path(), root).unwrap();
         assert!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "different topic").is_err());
-        assert_eq!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "draft").unwrap(), Some(journal.key.clone()));
+        assert_eq!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "draft").unwrap(), std::collections::HashSet::from([journal.key.clone()]));
         let saved = crate::step_journal::saved_step(dir.path(), root, &journal.key).unwrap();
         assert_eq!(saved.messages.last().unwrap().tool_call_id.as_deref(), Some("original-write"));
         assert_eq!(std::fs::read_to_string(dir.path().join("output.md")).unwrap(), "already written");

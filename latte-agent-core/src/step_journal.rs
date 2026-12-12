@@ -160,7 +160,24 @@ pub(crate) fn saved_step(cwd: &Path, root: &str, key: &str) -> Option<SavedStep>
 
 pub(crate) fn pending_write_batch(cwd: &Path, root: &str, key: &str) -> Option<SavedStep> {
     let path = file(cwd, root, "live-write-batch", key);
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let bytes = std::fs::read(path).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            std::fs::read(file(cwd, root, "carry-write-batch", key))
+        } else {
+            Err(error)
+        }
+    }).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn has_parallel_input(cwd: &Path, root: &str, step: &str) -> bool {
+    ["live-parallel-input", "carry-parallel-input"].iter()
+        .any(|kind| file(cwd, root, kind, step).is_file())
+}
+
+pub(crate) fn parallel_input_digest(items: &[(String, String)]) -> Vec<u8> {
+    let input = serde_json::to_vec(items).expect("serializable fan-out input");
+    ring::digest::digest(&ring::digest::SHA256, &input).as_ref().to_vec()
 }
 
 /// Keep the exact fan-out input used by a recoverable parallel run.
@@ -169,10 +186,9 @@ pub(crate) fn record_parallel_input(
     root: &str,
     step: &str,
     items: &[(String, String)],
+    require_existing: bool,
 ) -> std::io::Result<()> {
-    let input = serde_json::to_vec(items)?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
-    let fingerprint = serde_json::to_vec(digest.as_ref())?;
+    let fingerprint = serde_json::to_vec(&parallel_input_digest(items))?;
     let live = file(cwd, root, "live-parallel-input", step);
     let inherited = file(cwd, root, "carry-parallel-input", step);
     match std::fs::read(&live).or_else(|error| {
@@ -180,6 +196,8 @@ pub(crate) fn record_parallel_input(
     }) {
         Ok(previous) if previous == fingerprint => Ok(()),
         Ok(_) => Err(std::io::Error::other("扇出输入已变化，不能复用原分支结果")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && require_existing =>
+            Err(std::io::Error::other("旧运行的扇出结果没有输入指纹，无法安全复用")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => write_atomic(&live, &fingerprint),
         Err(error) => Err(error),
     }
@@ -313,12 +331,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         let items = vec![("a".into(), r#"{"id":"a","title":"original"}"#.into())];
-        record_parallel_input(cwd, "one", "fan", &items).unwrap();
+        record_parallel_input(cwd, "one", "fan", &items, false).unwrap();
         copy_for_choice_resume(cwd, "one", "two").unwrap();
-        record_parallel_input(cwd, "two", "fan", &items).unwrap();
+        record_parallel_input(cwd, "two", "fan", &items, false).unwrap();
         adopt(cwd, "two", "three");
         let changed = vec![("a".into(), r#"{"id":"a","title":"changed"}"#.into())];
-        assert!(record_parallel_input(cwd, "three", "fan", &changed).is_err());
+        assert!(record_parallel_input(cwd, "three", "fan", &changed, false).is_err());
     }
 
     #[test]
