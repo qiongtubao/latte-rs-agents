@@ -9,6 +9,12 @@ use serde_json::Value;
 
 use crate::step_journal::StepJournalCfg;
 
+#[cfg(unix)]
+#[path = "write_commit.rs"]
+mod write_commit;
+#[cfg(unix)]
+pub(crate) use write_commit::wrap as wrap_builtin_write;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -36,7 +42,15 @@ struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_reply: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_intent: Option<WriteIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<CommandObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WriteIntent {
+    target: PathBuf,
+    reply: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +127,7 @@ impl Operation {
             staged: false,
             checkpointed: false,
             write_reply: None,
+            write_intent: None,
             command: command_fingerprint(tool, input).map(|fingerprint| CommandObservation {
                 fingerprint,
                 before: Some(crate::command_observation::Snapshot::capture(&journal.cwd)),
@@ -124,6 +139,21 @@ impl Operation {
             .join(format!("live-effect.{id}.json"));
         store(&path, &record)?;
         Ok(Self { record, path })
+    }
+
+    pub(crate) async fn execute<F: std::future::Future>(
+        &self,
+        cwd: &Path,
+        future: F,
+    ) -> F::Output {
+        #[cfg(unix)]
+        if self.record.is_write() && !self.record.call_id.is_empty() {
+            return write_commit::RECEIPT
+                .scope((cwd.to_owned(), self.path.clone()), future)
+                .await;
+        }
+        let _ = cwd;
+        future.await
     }
 
     pub(crate) fn finish(
@@ -167,7 +197,20 @@ impl Operation {
                 });
             }
         }
-        store(&self.path, &self.record)
+        #[cfg(unix)]
+        if self.record.is_write() {
+            // Publication may have reached disk before an error in the
+            // executor or an outer hook. Keep its proof until recovery.
+            if self.record.write_reply.is_none() {
+                self.record.write_intent = read_receipt(&self.path)?.write_intent;
+            }
+        }
+        store(&self.path, &self.record)?;
+        #[cfg(unix)]
+        if self.record.write_reply.is_some() {
+            write_commit::remove_witness(&self.path);
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +271,8 @@ fn store(path: &Path, record: &Receipt) -> io::Result<()> {
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -270,17 +315,22 @@ fn hex(digest: ring::digest::Digest) -> String {
         .collect()
 }
 
+const MAX_VERIFIABLE_WRITE: usize = 16 * 1024 * 1024;
+
 fn file_hash(cwd: &Path, relative: &Path) -> Option<String> {
     let root = cwd.canonicalize().ok()?;
     let target = root.join(relative).canonicalize().ok()?;
     if !target.starts_with(&root) || !target.metadata().ok()?.is_file() {
         return None;
     }
-    let bytes = 16 * 1024 * 1024;
-    let mut file = std::fs::File::open(target).ok()?.take(bytes + 1);
-    if !file.get_ref().metadata().ok()?.is_file() {
+    hash_open_file(std::fs::File::open(target).ok()?)
+}
+
+fn hash_open_file(file: std::fs::File) -> Option<String> {
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
+    let mut file = file.take(MAX_VERIFIABLE_WRITE as u64 + 1);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0; 8192];
     loop {
@@ -290,6 +340,10 @@ fn file_hash(cwd: &Path, relative: &Path) -> Option<String> {
         }
         digest.update(&buffer[..count]);
     }
+}
+
+fn read_receipt(path: &Path) -> io::Result<Receipt> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 fn records(cwd: &Path, root: &str) -> io::Result<Vec<(PathBuf, Receipt)>> {
@@ -307,12 +361,22 @@ fn records(cwd: &Path, root: &str) -> io::Result<Vec<(PathBuf, Receipt)>> {
         if (name.starts_with("live-effect.") || name.starts_with("carry-effect."))
             && name.ends_with(".json")
         {
-            records.push((
-                entry.path(),
-                serde_json::from_slice(&std::fs::read(entry.path())?)?,
-            ));
+            records.push((entry.path(), read_receipt(&entry.path())?));
         }
     }
+    Ok(records)
+}
+
+fn recoverable_records(cwd: &Path, root: &str) -> io::Result<Vec<(PathBuf, Receipt)>> {
+    let records = records(cwd, root)?;
+    #[cfg(unix)]
+    let records = records
+        .into_iter()
+        .map(|(path, mut receipt)| {
+            write_commit::recover(cwd, &path, &mut receipt);
+            (path, receipt)
+        })
+        .collect();
     Ok(records)
 }
 
@@ -320,6 +384,7 @@ pub(crate) fn checkpoint(
     journal: &StepJournalCfg,
     messages: &[latte_ai::models::Message],
 ) -> io::Result<()> {
+    let mut synced = false;
     for (path, mut receipt) in records(&journal.cwd, &journal.root)? {
         if receipt.step == journal.key
             && !receipt.call_id.is_empty()
@@ -329,6 +394,10 @@ pub(crate) fn checkpoint(
                 .iter()
                 .any(|message| message.tool_call_id.as_deref() == Some(&receipt.call_id))
         {
+            if !synced {
+                crate::step_journal::sync_live_step(&journal.cwd, &journal.root, &journal.key)?;
+                synced = true;
+            }
             receipt.checkpointed = true;
             store(&path, &receipt)?;
         }
@@ -337,7 +406,7 @@ pub(crate) fn checkpoint(
 }
 
 pub(crate) fn has_uncertain_operations(cwd: &Path, root: &str) -> io::Result<bool> {
-    Ok(records(cwd, root)?
+    Ok(recoverable_records(cwd, root)?
         .iter()
         .any(|(_, receipt)| matches!(receipt.outcome, Outcome::Started | Outcome::Unknown)))
 }
@@ -458,7 +527,7 @@ pub(crate) fn resume_block(cwd: &Path, root: &str) -> io::Result<bool> {
 }
 
 pub(crate) fn has_acknowledged_write(cwd: &Path, root: &str, step: &str) -> bool {
-    records(cwd, root).map_or(true, |records| {
+    recoverable_records(cwd, root).map_or(true, |records| {
         records.iter().any(|(_, receipt)| {
             receipt.step == step && receipt.is_write() && receipt.outcome == Outcome::Acknowledged
         })
@@ -466,7 +535,7 @@ pub(crate) fn has_acknowledged_write(cwd: &Path, root: &str, step: &str) -> bool
 }
 
 pub(crate) fn acknowledged_write_steps(cwd: &Path, root: &str) -> io::Result<Vec<String>> {
-    Ok(records(cwd, root)?
+    Ok(recoverable_records(cwd, root)?
         .into_iter()
         .filter_map(|(_, receipt)| {
             (receipt.is_write() && receipt.outcome == Outcome::Acknowledged).then_some(receipt.step)
@@ -499,7 +568,7 @@ fn verify_write_branch(
 ) -> io::Result<usize> {
     use crate::step_journal;
     let conflict = |message| io::Error::other(message);
-    let records = records(cwd, root)?;
+    let records = recoverable_records(cwd, root)?;
     let saved = step_journal::saved_step(cwd, root, step);
     let mut verified = Vec::new();
     let mut missing = Vec::new();
@@ -543,11 +612,26 @@ fn verify_write_branch(
             return Err(conflict("同一步骤的写入回执重复使用调用 ID"));
         }
         verified.push(receipt);
-        if !saved
+        #[cfg(unix)]
+        if receipt.write_intent.is_some() {
+            write_commit::sync_target(cwd, path)?;
+        }
+        let already_saved = saved
             .as_ref()
-            .is_some_and(|snapshot| receipt.has_native_write_reply(cwd, snapshot))
-        {
+            .is_some_and(|snapshot| receipt.has_native_write_reply(cwd, snapshot));
+        if !already_saved {
             missing.push(receipt);
+        } else if receipt.write_intent.is_some()
+            && !saved.as_ref().is_some_and(|snapshot| {
+                snapshot.messages.iter().any(|message| {
+                    message.role == Role::Tool
+                        && message.tool_call_id.as_deref() == Some(receipt.call_id.as_str())
+                        && serde_json::from_str::<Value>(&message.as_text()).ok().as_ref()
+                            == receipt.write_reply.as_ref()
+                })
+            })
+        {
+            return Err(conflict("保存的工具结果与文件发布凭据不一致"));
         }
     }
     if verified.is_empty() {
@@ -596,19 +680,25 @@ fn verify_write_branch(
         }
         step_journal::write_step(cwd, root, step, &batch)?;
     }
+    if verified.iter().any(|receipt| !receipt.checkpointed) {
+        step_journal::sync_saved_step(cwd, root, step)?;
+    }
     let count = verified.len();
     for (path, mut receipt) in records {
         if receipt.step == step && receipt.outcome == Outcome::Acknowledged && !receipt.checkpointed
         {
             receipt.checkpointed = true;
+            receipt.write_intent = None;
             store(&path, &receipt)?;
+            #[cfg(unix)]
+            write_commit::remove_witness(&path);
         }
     }
     Ok(count)
 }
 
 pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
-    let records = match records(cwd, root) {
+    let records = match recoverable_records(cwd, root) {
         Ok(records) if records.is_empty() => return String::new(),
         Ok(records) => records,
         Err(_) => return "无法读取工具执行回执，需核实。".into(),
@@ -617,6 +707,7 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     let mut staged = 0;
     let mut unresolved = 0;
     let mut uncheckpointed = 0;
+    let mut missing_write_replies = 0;
     let mut ids = Vec::new();
     let mut verified_paths = Vec::new();
     let mut file_checks = 0;
@@ -652,7 +743,11 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
             }
         }
         if receipt.outcome == Outcome::Acknowledged {
-            uncheckpointed += usize::from(!receipt.checkpointed);
+            if receipt.write_intent.is_some() {
+                missing_write_replies += 1;
+            } else {
+                uncheckpointed += usize::from(!receipt.checkpointed);
+            }
             if let Some((path, expected)) = receipt
                 .written_path
                 .as_deref()
@@ -690,7 +785,12 @@ pub(crate) fn timeout_summary(cwd: &Path, root: &str) -> String {
     } else {
         format!(" {}", command_observations.join(" "))
     };
-    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{affected}{verified}{observations}")
+    let missing_replies = if missing_write_replies == 0 {
+        String::new()
+    } else {
+        format!(" {missing_write_replies} 次写入已发布，成功回执待恢复。")
+    };
+    format!("工具回执（抽查至多 8 个文件版本）：{confirmed} 次写入的文件内容已核实，{staged} 次仅核实暂存内容，{uncheckpointed} 次已返回但尚未进入检查点，{unresolved} 次结果不明。{missing_replies}{affected}{verified}{observations}")
 }
 
 #[cfg(test)]

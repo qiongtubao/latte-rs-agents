@@ -73,10 +73,9 @@ impl StepJournalCfg {
             tool_count,
             tool_summaries: tool_summaries.to_vec(),
         };
-        write_atomic(
-            &file(&self.cwd, &self.root, kind, &self.key),
-            &serde_json::to_vec(&saved)?,
-        )
+        let path = file(&self.cwd, &self.root, kind, &self.key);
+        write_atomic(&path, &serde_json::to_vec(&saved)?)?;
+        sync_journal_file(&path)
     }
 
     pub fn save(&self, messages: &[Message], tool_count: usize, tool_summaries: &[String]) {
@@ -128,6 +127,27 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     temp.write_all(bytes)?;
     temp.persist(path)?;
     Ok(())
+}
+
+fn sync_journal_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().expect("journal file has a parent"))?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn sync_live_step(cwd: &Path, root: &str, key: &str) -> std::io::Result<()> {
+    sync_journal_file(&file(cwd, root, "live-step", key))
+}
+
+pub(crate) fn sync_saved_step(cwd: &Path, root: &str, key: &str) -> std::io::Result<()> {
+    sync_live_step(cwd, root, key).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            sync_journal_file(&file(cwd, root, "carry-step", key))
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// 记录当前 step 的对话。失败只 warn：快照是恢复手段，不能拖垮运行。

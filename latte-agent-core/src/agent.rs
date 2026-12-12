@@ -3586,7 +3586,11 @@ async fn run_one_tool_call(
             }
         };
         let tool_start = Instant::now();
-        let exec_result = tm.execute(&full_name, input.clone(), Some(ctx)).await;
+        let execute = tm.execute(&full_name, input.clone(), Some(ctx));
+        let exec_result = match (&operation, tracked) {
+            (Some(operation), Some(journal)) => operation.execute(&journal.cwd, execute).await,
+            _ => execute.await,
+        };
         if let (Some(operation), Some(journal)) = (operation, tracked) {
             if let Err(error) = operation.finish(&journal.cwd, &input, &exec_result) {
                 tracing::warn!(tool = %full_name, %error, "tool returned but its execution receipt could not be updated");
@@ -6642,14 +6646,14 @@ impl AgentRunner {
                                 && call.name == "write" && parsed.name == "write"
                         })
                     {
-                        if let Err(error) = journal.prepare_batch(
+                        journal.prepare_batch(
                             "live-write-batch",
                             &messages[1 + context_prefix_len..],
                             self.last_turn_tool_count,
                             &self.last_turn_tool_summaries,
-                        ) {
-                            tracing::warn!(key = %journal.key, %error, "could not save pending write batch");
-                        }
+                        ).map_err(|error| AgentError::Tool(format!(
+                            "写入调用批次无法保存，未执行写入：{error}"
+                        )))?;
                     }
                 }
 

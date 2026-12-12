@@ -5326,6 +5326,11 @@ pub async fn build_tool_manager_at(
             .map_err(|error| format!("register_package: {error}"))?;
     }
     mgr.register(code_graph_tool(), None);
+    #[cfg(unix)]
+    if let Some(write) = mgr.get_tool("write") {
+        mgr.unregister("write");
+        mgr.register(crate::tool_effects::wrap_builtin_write(write), None);
+    }
     enrich_registered_tools(&mgr, cwd);
     FULL_TOOL_POOL.get_or_init(|| {
         mgr.get_tool_names()
@@ -5384,6 +5389,12 @@ pub(crate) fn full_tool_pool() -> &'static FullToolPool {
         let mut pool = FullToolPool::new();
         for package in builtin_tool_packages() {
             for tool in package.tools {
+                #[cfg(unix)]
+                let tool = if tool.name == "write" {
+                    crate::tool_effects::wrap_builtin_write(tool)
+                } else {
+                    tool
+                };
                 let tool = enrich_tool_for_model(
                     tool,
                     Path::new("."),

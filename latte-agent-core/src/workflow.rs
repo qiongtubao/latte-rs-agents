@@ -27175,8 +27175,18 @@ task = "draft"
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn cold_resume_preflight_restores_acknowledged_write_before_the_checkpoint() {
+    #[tokio::test]
+    async fn cold_resume_preflight_restores_acknowledged_write_before_the_checkpoint() {
+        cold_resume_restores_write(false).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cold_resume_preflight_restores_published_write_without_its_success_receipt() {
+        cold_resume_restores_write(true).await;
+    }
+
+    async fn cold_resume_restores_write(lose_receipt: bool) {
         use latte_ai::models::{Message, ToolCall};
 
         let dir = tempfile::tempdir().unwrap();
@@ -27196,7 +27206,8 @@ output_key = "draft"
             cwd: dir.path().into(), root: root.into(), key: "cold_write:draft:worker".into(),
             prompt: "draft".into(),
         };
-        let args = serde_json::json!({"path": "output.md", "content": "already written"});
+        let target = dir.path().join("output.md");
+        let args = serde_json::json!({"path": target, "content": "already written"});
         let call = ToolCall {
             id: "original-write".into(), name: "write".into(), arguments: args.clone(),
             arguments_raw: None, arguments_parse_error: None,
@@ -27205,16 +27216,18 @@ output_key = "draft"
             Message::user("draft"), Message::assistant_with_tool_calls("", vec![call]),
         ], 0, &[]).unwrap();
         let operation = crate::tool_effects::Operation::begin(&journal, "write", "original-write", &args).unwrap();
-        std::fs::write(dir.path().join("output.md"), "already written").unwrap();
-        operation.finish(dir.path(), &args, &Ok(serde_json::json!({
-            "path": "output.md", "success": true, "bytesWritten": 15,
-        }))).unwrap();
+        let tm = build_tool_manager(&["write".into()]).await.unwrap();
+        let result = operation.execute(dir.path(), tm.execute("write", args.clone(), None)).await;
+        assert!(result.is_ok(), "{result:?}");
+        if !lose_receipt {
+            operation.finish(dir.path(), &args, &result).unwrap();
+        }
         let state = load_checkpoint(dir.path(), root).unwrap();
         assert!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "different topic").is_err());
         assert_eq!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "draft").unwrap(), std::collections::HashSet::from([journal.key.clone()]));
         let saved = crate::step_journal::saved_step(dir.path(), root, &journal.key).unwrap();
         assert_eq!(saved.messages.last().unwrap().tool_call_id.as_deref(), Some("original-write"));
-        assert_eq!(std::fs::read_to_string(dir.path().join("output.md")).unwrap(), "already written");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "already written");
     }
 
     #[tokio::test]
