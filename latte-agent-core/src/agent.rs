@@ -6636,14 +6636,15 @@ impl AgentRunner {
                     (0..post_parse_calls.len()).collect()
                 };
 
-                // Preserve the assistant side of native write-only batches before any
-                // write starts. Recovery can join it with acknowledged tool receipts.
+                // Preserve native batches with writes and supported local queries
+                // before dispatch, so recovery can restore the original call IDs.
                 if let Some(journal) = &self.step_journal {
-                    if !tool_calls.is_empty()
+                    if tool_calls.iter().any(|call| call.name == "write")
                         && tool_calls.len() == post_parse_calls.len()
                         && tool_calls.iter().zip(&post_parse_calls).all(|(call, parsed)| {
                             call.id == parsed.id && !call.id.is_empty()
-                                && call.name == "write" && parsed.name == "write"
+                                && call.name == parsed.name
+                                && (call.name == "write" || crate::tool_effects::write_batch_read(&call.name))
                         })
                     {
                         journal.prepare_batch(

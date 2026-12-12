@@ -5438,7 +5438,7 @@ fn supports_verified_write_resume(wf: &WorkflowDef) -> bool {
     !wf.uses_dependency_dag()
         && !wf.staging
         && step.tools.iter().any(|tool| tool == "write")
-        && step.tools.iter().all(|tool| matches!(tool.as_str(), "write" | "read" | "find" | "grep"))
+        && step.tools.iter().all(|tool| tool == "write" || crate::tool_effects::write_batch_read(tool))
         && wf.effective_max_rounds() == 1
         && step.declared_roles().len() == 1
         && step.workflow.is_none()
@@ -13906,7 +13906,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         || (!inp.step_tools.is_empty() && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep")));
     let verify_local_write = inp.staging.is_none()
         && inp.step_tools.iter().any(|tool| tool == "write")
-        && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "write" | "read" | "find" | "grep"));
+        && inp.step_tools.iter().all(|tool| tool == "write" || crate::tool_effects::write_batch_read(tool));
     let mut dispatch_clock = None;
     let result: Result<SpeakerOut, StepFail> = loop {
         // 2. Runner：patch 续作复用 held_runner；首发与 restart 重建
@@ -27177,20 +27177,26 @@ task = "draft"
 
     #[tokio::test]
     async fn cold_resume_preflight_restores_acknowledged_write_before_the_checkpoint() {
-        cold_resume_restores_write(false).await;
+        cold_resume_restores_write(false, false).await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn cold_resume_preflight_restores_published_write_without_its_success_receipt() {
-        cold_resume_restores_write(true).await;
+        cold_resume_restores_write(true, false).await;
     }
 
-    async fn cold_resume_restores_write(lose_receipt: bool) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cold_resume_restores_published_write_from_a_mixed_batch() {
+        cold_resume_restores_write(true, true).await;
+    }
+
+    async fn cold_resume_restores_write(lose_receipt: bool, mixed: bool) {
         use latte_ai::models::{Message, ToolCall};
 
         let dir = tempfile::tempdir().unwrap();
-        let wf: WorkflowDef = toml::from_str(r#"
+        let mut wf: WorkflowDef = toml::from_str(r#"
 name = "cold_write"
 [[steps]]
 id = "draft"
@@ -27199,6 +27205,9 @@ tools = ["write"]
 task = "draft"
 output_key = "draft"
 "#).unwrap();
+        if mixed {
+            wf.steps[0].tools.push("read".into());
+        }
         let root = "wf-cold_write-100";
         let checkpoint = CheckpointLog::new(dir.path(), root, "cold_write", "draft", [], None);
         drop(checkpoint);
@@ -27208,12 +27217,19 @@ output_key = "draft"
         };
         let target = dir.path().join("output.md");
         let args = serde_json::json!({"path": target, "content": "already written"});
-        let call = ToolCall {
+        let mut calls = vec![ToolCall {
             id: "original-write".into(), name: "write".into(), arguments: args.clone(),
             arguments_raw: None, arguments_parse_error: None,
-        };
+        }];
+        if mixed {
+            calls.push(ToolCall {
+                id: "unreturned-read".into(), name: "read".into(),
+                arguments: serde_json::json!({"path": target}),
+                arguments_raw: None, arguments_parse_error: None,
+            });
+        }
         journal.prepare_batch("live-write-batch", &[
-            Message::user("draft"), Message::assistant_with_tool_calls("", vec![call]),
+            Message::user("draft"), Message::assistant_with_tool_calls("", calls),
         ], 0, &[]).unwrap();
         let operation = crate::tool_effects::Operation::begin(&journal, "write", "original-write", &args).unwrap();
         let tm = build_tool_manager(&["write".into()]).await.unwrap();
@@ -27226,20 +27242,41 @@ output_key = "draft"
         assert!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "different topic").is_err());
         assert_eq!(prepare_tool_effects_for_resume(dir.path(), root, &wf, &state, "draft").unwrap(), std::collections::HashSet::from([journal.key.clone()]));
         let saved = crate::step_journal::saved_step(dir.path(), root, &journal.key).unwrap();
-        assert_eq!(saved.messages.last().unwrap().tool_call_id.as_deref(), Some("original-write"));
+        assert_eq!(saved.messages[2].tool_call_id.as_deref(), Some("original-write"));
+        assert_eq!(saved.tool_count, 1);
+        if mixed {
+            assert_eq!(saved.messages[3].tool_call_id.as_deref(), Some("unreturned-read"));
+            assert!(saved.messages[3].as_text().contains("可重新调用此只读工具"));
+        }
         assert_eq!(std::fs::read_to_string(target).unwrap(), "already written");
     }
 
     #[tokio::test]
     async fn web_timeout_reports_the_real_write_receipt_without_replaying() {
+        web_timeout_recovers_write_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn web_timeout_recovers_mixed_write_batch_without_replaying_tools() {
+        web_timeout_recovers_write_batch(true).await;
+    }
+
+    async fn web_timeout_recovers_write_batch(mixed: bool) {
         let server = wiremock::MockServer::start().await;
-        let write_call = serde_json::json!({"choices": [{
+        let mut write_call = serde_json::json!({"choices": [{
             "index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "tool_calls": [{"id": "write-once", "type": "function", "function": {
                     "name": "write", "arguments": r#"{"path":"output.md","content":"first and only write"}"#
                 }}]
             }
         }]});
+        if mixed {
+            write_call["choices"][0]["message"]["tool_calls"].as_array_mut().unwrap().push(
+                serde_json::json!({"id": "read-after-write", "type": "function", "function": {
+                    "name": "read", "arguments": r#"{"path":"output.md"}"#
+                }}),
+            );
+        }
         Mock::given(method("POST")).and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(write_call))
             .up_to_n_times(1).mount(&server).await;
@@ -27247,7 +27284,7 @@ output_key = "draft"
             .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("too late"))
                 .set_delay(std::time::Duration::from_secs(5)))
             .mount(&server).await;
-        let wf: WorkflowDef = toml::from_str(r#"
+        let mut wf: WorkflowDef = toml::from_str(r#"
 name = "write_timeout"
 [[steps]]
 id = "draft"
@@ -27257,9 +27294,12 @@ task = "write a draft"
 output_key = "draft"
 hard_timeout_secs = 2
 "#).unwrap();
+        if mixed {
+            wf.steps[0].tools.push("read".into());
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config_at(&server.uri());
-        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = vec!["write".into()];
+        Arc::make_mut(&mut config).roles.get_mut("worker").unwrap().tools = wf.steps[0].tools.clone();
         let (mut ctx, mut events) = test_ctx_at(config, dir.path().to_path_buf());
         let session_id = "ui-effect-regression";
         ctx.session_id = Some(session_id.into());
@@ -27291,6 +27331,12 @@ hard_timeout_secs = 2
             message.tool_call_id.as_deref() == Some("write-once")
                 && message.as_text().contains("bytesWritten")
         }));
+        if mixed {
+            assert!(recovered.messages.iter().any(|message| {
+                message.tool_call_id.as_deref() == Some("read-after-write")
+                    && message.as_text().contains("可重新调用此只读工具")
+            }));
+        }
         assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0].event_json.contains("从断点继续"));
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         std::fs::write(&target, "changed after verification").unwrap();
@@ -27326,6 +27372,11 @@ hard_timeout_secs = 2
         assert!(body["messages"].as_array().unwrap().iter().any(|message| {
             message["role"] == "tool" && message["tool_call_id"] == "write-once"
         }), "{body}");
+        if mixed {
+            let messages = body["messages"].as_array().unwrap();
+            let ids: Vec<_> = messages.iter().filter_map(|message| message["tool_call_id"].as_str()).collect();
+            assert_eq!(ids, ["write-once", "read-after-write"]);
+        }
     }
 
     #[tokio::test]

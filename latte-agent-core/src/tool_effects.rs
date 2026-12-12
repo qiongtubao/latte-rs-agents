@@ -95,6 +95,12 @@ pub(crate) fn tracked(tool: &str) -> bool {
     )
 }
 
+/// An interrupted query can be represented as a missing result in the native
+/// batch. Keep this to the exact builtin names supported by write recovery.
+pub(crate) fn write_batch_read(tool: &str) -> bool {
+    matches!(tool, "read" | "find" | "grep")
+}
+
 pub(crate) struct Operation {
     record: Receipt,
     path: PathBuf,
@@ -646,19 +652,34 @@ fn verify_write_branch(
             .filter(|message| message.role == Role::Assistant)
             .and_then(|message| message.tool_calls.clone())
             .ok_or_else(|| conflict("没有可恢复的写入调用"))?;
-        if calls.len() != missing.len() || calls.is_empty() {
+        if calls.iter().filter(|call| call.name == "write").count() != missing.len() {
             return Err(conflict("写入调用批次尚未完整返回"));
         }
         let mut restored = std::collections::HashSet::new();
         for call in &calls {
+            if call.id.is_empty() || !restored.insert(&call.id) {
+                return Err(conflict("恢复批次的调用 ID 重复或为空"));
+            }
+            if write_batch_read(&call.name) {
+                let reply = serde_json::json!({
+                    "success": false,
+                    "error": "恢复时没有保存这次只读调用的结果。如仍需要，可重新调用此只读工具。",
+                });
+                batch.messages.push(Message::tool_result(
+                    &call.id,
+                    serde_json::to_string(&reply)?,
+                ));
+                batch.tool_summaries.push(format!("{} → ✗ 结果未保存", call.name));
+                continue;
+            }
+            if call.name != "write" {
+                return Err(conflict("恢复批次包含尚未支持的工具"));
+            }
             let receipt = missing
                 .iter()
                 .copied()
                 .find(|receipt| receipt.matches_write_call(cwd, call))
                 .ok_or_else(|| conflict("写入回执与原工具调用不匹配"))?;
-            if !restored.insert(&call.id) || receipt.call_id.is_empty() {
-                return Err(conflict("写入回执的调用 ID 重复或为空"));
-            }
             let reply = receipt
                 .write_reply
                 .as_ref()
