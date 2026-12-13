@@ -1,0 +1,875 @@
+//! Bounded navigation of the pinned tree. A name match is not proof of dispatch.
+use super::*;
+
+const MAX_CANDIDATES: usize = 256;
+const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ROUTE_FILES: usize = 24;
+const MAX_ROUTE_DEFINITIONS: usize = 80;
+const MAX_CALLS_PER_DEFINITION: usize = 8;
+
+#[derive(Deserialize)]
+struct Profile {
+    identify: Vec<String>,
+    markers: Vec<String>,
+    navigation: Vec<String>,
+    groups: Vec<Group>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct Case {
+    condition_any: Vec<String>,
+    observe_any: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_condition: Vec<String>,
+}
+
+impl Case {
+    fn matches(&self, condition: &str, observe: &str) -> bool {
+        let contains = |text: &str, options: &[String]| {
+            let words = tokens(text);
+            options.iter().any(|term| {
+                if identifier(term) {
+                    words.contains(term.as_str())
+                } else {
+                    text.contains(term)
+                }
+            })
+        };
+        contains(condition, &self.condition_any)
+            && !contains(condition, &self.exclude_condition)
+            && contains(observe, &self.observe_any)
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct Group {
+    #[serde(default)]
+    requires: Option<String>,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    compare: Option<String>,
+    #[serde(default)]
+    experiment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cases: Option<[Case; 2]>,
+    terms: Vec<String>,
+    edges: Vec<[String; 2]>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub(super) struct Route {
+    scanned: usize,
+    skipped_files: usize,
+    omitted_definitions: usize,
+    groups: Vec<Group>,
+    unresolved: Vec<String>,
+}
+
+impl Route {
+    fn promised(&self, text: &str) -> Vec<&Group> {
+        let words = tokens(text);
+        let mentions = |s: &str| {
+            if identifier(s) {
+                words.contains(s)
+            } else {
+                text.contains(s)
+            }
+        };
+        let named = |group: &Group| group.terms.iter().any(|term| mentions(term));
+        let aliases: BTreeSet<_> = self
+            .groups
+            .iter()
+            .filter(|g| g.requires.is_none() && named(g))
+            .flat_map(|g| &g.terms)
+            .collect();
+        self.groups
+            .iter()
+            .filter(|g| {
+                named(g)
+                    && g.requires
+                        .as_ref()
+                        .is_none_or(|name| mentions(name) || aliases.contains(name))
+            })
+            .collect()
+    }
+
+    // Retrying an unchanged draft cannot produce sources outside this survey.
+    pub(super) fn check_scope(&self, goal: &str) -> Result<(), String> {
+        let missing: Vec<_> = self
+            .promised(goal)
+            .iter()
+            .flat_map(|g| &g.edges)
+            .map(|[a, b]| format!("{a} -> {b}"))
+            .filter(|edge| self.unresolved.contains(edge))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "当前调查范围无法确认主题要求的调用点 {}。请调整 paths 范围或收窄主题。",
+            missing.join("、")
+        ))
+    }
+}
+
+struct Node {
+    path: String,
+    name: String,
+    start: usize,
+    end: usize,
+    calls: Vec<(usize, String)>,
+}
+
+fn tokens(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(super) fn discover(
+    cwd: &Path,
+    revision: &str,
+    paths: &[String],
+    goal: &str,
+    files: &mut BTreeMap<String, Value>,
+) -> Result<Route, String> {
+    let mut route = Route::default();
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut remaining = MAX_INDEX_BYTES;
+    for path in paths.iter().take(MAX_CANDIDATES) {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(raw) = source_text(cwd, revision, path) else {
+            continue;
+        };
+        if raw.len() > remaining {
+            continue;
+        }
+        remaining -= raw.len();
+        let sites = symbols::index(graph_language(path)?, &raw)?;
+        route.scanned += 1;
+        // AST preorder gives each call to the closest enclosing function.
+        let mut stack: Vec<(usize, usize)> = vec![];
+        for site in sites.iter() {
+            while stack.last().is_some_and(|&(_, end)| end < site.byte_end()) {
+                stack.pop();
+            }
+            match site.kind {
+                Kind::Definition => {
+                    stack.push((nodes.len(), site.byte_end()));
+                    nodes.push(Node {
+                        path: path.clone(),
+                        name: site.name.clone(),
+                        start: site.start,
+                        end: site.end,
+                        calls: vec![],
+                    });
+                }
+                Kind::Call => {
+                    if let Some(&(i, _)) = stack.last() {
+                        nodes[i].calls.push((site.start, site.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    route.skipped_files = paths.len() - route.scanned;
+    let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
+    for (i, n) in nodes.iter().enumerate() {
+        by_name.entry(&n.name).or_default().push(i);
+    }
+    let resolve = |name: &str| by_name.get(name).filter(|v| v.len() == 1).map(|v| v[0]);
+    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
+        .map_err(|e| e.to_string())?;
+    // A limited paths= survey cannot prove the repository lacks an entry.
+    // Check tracked names only, never add out-of-scope sources to the survey.
+    let identified = profile.identify.iter().all(|s| resolve(s).is_some());
+    let markers_present = if identified || profile.markers.is_empty() {
+        false
+    } else {
+        let mut args = vec!["ls-tree", "-r", "--name-only", "-z", revision, "--"];
+        args.extend(profile.markers.iter().map(String::as_str));
+        let listed = git(cwd, &args)?;
+        let listed = String::from_utf8_lossy(&listed);
+        let tracked: BTreeSet<_> = listed.split('\0').collect();
+        profile.markers.iter().all(|p| tracked.contains(p.as_str()))
+    };
+    if identified || markers_present {
+        route.groups = profile.groups;
+    }
+    let mut queue = VecDeque::new();
+    // Keep distinct candidate definitions for explicit requests. Only
+    // unambiguous calls may extend the traversal across files.
+    for name in requested_symbols(goal) {
+        if let Some(indices) = by_name.get(name) {
+            queue.extend(indices.iter().copied().take(6));
+        }
+    }
+    for group in &route.groups {
+        for [name, callee] in &group.edges {
+            if let Some(i) =
+                resolve(name).filter(|&i| nodes[i].calls.iter().any(|(_, c)| c == callee))
+            {
+                queue.push_back(i);
+            } else {
+                route.unresolved.push(format!("{name} -> {callee}"));
+            }
+        }
+    }
+    if !route.groups.is_empty() {
+        queue.extend(profile.navigation.iter().filter_map(|s| resolve(s)));
+    }
+    let words = tokens(goal);
+    for name in words.into_iter().chain(["main", "run", "start"]) {
+        if let Some(i) = resolve(name) {
+            queue.push_back(i)
+        }
+    }
+    let mut links = vec![vec![]; nodes.len()];
+    let mut reverse = vec![vec![]; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for (_, callee) in &n.calls {
+            if let Some(j) = resolve(callee) {
+                links[i].push(j);
+                reverse[j].push(i);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut fallback = 0;
+    while seen.len() < MAX_ROUTE_DEFINITIONS {
+        let i = if let Some(i) = queue.pop_front() {
+            i
+        } else {
+            if fallback == nodes.len() {
+                break;
+            }
+            fallback += 1;
+            fallback - 1
+        };
+        let n = &nodes[i];
+        if (files.len() >= MAX_ROUTE_FILES && !files.contains_key(&n.path)) || !seen.insert(i) {
+            continue;
+        }
+        let file = files
+            .entry(n.path.clone())
+            .or_insert_with(|| json!({"backend":"code_graph","result":{"definitions":[]}}));
+        let important = |s: &str| {
+            route
+                .groups
+                .iter()
+                .flat_map(|g| &g.edges)
+                .any(|[a, b]| a == &n.name && b == s)
+        };
+        let calls: Vec<_> = n
+            .calls
+            .iter()
+            .filter(|(_, s)| important(s) || resolve(s).is_some())
+            .collect();
+        // Preserve one site per required callee before repeated calls consume
+        // the display budget. Prefer remaining required sites next.
+        let mut required = BTreeSet::new();
+        let (mut calls, mut rest): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|(_, s)| important(s) && required.insert(s.as_str()));
+        rest.sort_by_key(|(_, name)| !important(name));
+        calls.extend(rest);
+        calls.truncate(MAX_CALLS_PER_DEFINITION);
+        let omitted = n.calls.len() - calls.len();
+        let definitions = file["result"]["definitions"]
+            .as_array_mut()
+            .expect("graph definitions");
+        definitions.push(json!({
+            "path":n.path,"symbol":n.name,"start":n.start,"end":n.end,
+            "calls":calls,"omitted_calls":omitted
+        }));
+        queue.extend(&links[i]);
+        queue.extend(&reverse[i]);
+    }
+    route.omitted_definitions = nodes.len() - seen.len();
+    for [name, callee] in route.groups.iter().flat_map(|group| &group.edges) {
+        if resolve(name).is_some_and(|i| !seen.contains(&i)) {
+            let edge = format!("{name} -> {callee}");
+            if !route.unresolved.contains(&edge) {
+                route.unresolved.push(edge);
+            }
+        }
+    }
+    Ok(route)
+}
+
+impl Group {
+    fn accepts_contrast(&self, article: &Article) -> bool {
+        let Some(c) = article
+            .coverage
+            .as_ref()
+            .filter(|c| c.stages.iter().any(|s| s == "branch"))
+        else {
+            return false;
+        };
+        let Some(other) = &c.contrast else {
+            return false;
+        };
+        let Some([a, b]) = &self.cases else {
+            return true;
+        };
+        let paired = |x: &Case, y: &Case| {
+            x.matches(&c.condition, &c.observe) && y.matches(&other.condition, &other.observe)
+        };
+        paired(a, b) || paired(b, a)
+    }
+}
+
+fn sources(article: &Article) -> impl Iterator<Item = &Source> {
+    std::iter::once(&article.source).chain(&article.supporting_sources)
+}
+
+// Rebuild authority from the pinned survey, never from model-supplied keys
+// or human-readable verdict text.
+#[derive(Default)]
+pub(super) struct Gaps {
+    messages: Vec<String>,
+    edits: BTreeSet<String>,
+    missing: BTreeSet<String>,
+}
+
+impl Gaps {
+    fn verdict(&self) -> Result<(), String> {
+        if self.messages.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("链路缺口\n{}", self.messages.join("\n")))
+        }
+    }
+
+    pub(super) fn prompt(
+        &self,
+        survey: &Survey,
+        outline: &Outline,
+        selected: &[&Article],
+    ) -> Result<String, String> {
+        let order = outline_articles(outline)
+            .map(|a| (&a.key, &a.title, &a.after))
+            .collect::<Vec<_>>();
+        let mut names = self.missing.clone();
+        names.extend(
+            selected
+                .iter()
+                .flat_map(|a| sources(a))
+                .map(|s| s.symbol.clone()),
+        );
+        let mut definitions = vec![];
+        for file in survey.files.values() {
+            for d in file["result"]["definitions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if d["symbol"].as_str().is_some_and(|s| names.contains(s)) {
+                    definitions.push(d);
+                }
+            }
+        }
+        let groups = survey
+            .route
+            .iter()
+            .flat_map(|r| &r.groups)
+            .filter(|g| g.compare.as_ref().is_some_and(|n| names.contains(n)))
+            .collect::<Vec<_>>();
+        let insert = if self.coverage_only() {
+            "本轮只修订实验，articles 每项只填 key 和完整 coverage，不得插入新篇或改动原篇内容。"
+        } else {
+            INSERT_GUIDE
+        };
+        Ok(format!(
+            "仅修订链路缺口。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            self.messages.join("\n"),
+            compact(&(&survey.topic, &outline.title, &outline.promise))?,
+            compact(&order)?,
+            compact(&selected)?,
+            compact(&self.missing)?,
+            compact(&(definitions, groups))?
+        ))
+    }
+
+    pub(super) fn coverage_only(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    pub(super) fn validate_insertions(&self, items: &[Insertion]) -> Result<(), String> {
+        for item in items {
+            if !sources(&item.article).any(|s| self.missing.contains(&s.symbol)) {
+                return Err(format!(
+                    "新增文章 {} 未引用本轮缺失的符号",
+                    item.article.key
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check(survey: &Survey, outline: &Outline) -> Result<(), String> {
+    gaps(survey, outline)?.verdict()
+}
+
+fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
+    let mut report = Gaps::default();
+    let Some(route) = &survey.route else {
+        return Ok(report);
+    };
+    let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
+    let words = tokens(&text);
+    let articles: Vec<_> = outline_articles(outline).collect();
+    let gaps = &mut report.messages;
+    for a in &articles {
+        if a.coverage
+            .as_ref()
+            .is_some_and(|c| c.stages.iter().any(|s| s == "branch") && c.contrast.is_none())
+        {
+            report.edits.insert(a.key.clone());
+            gaps.push(format!(
+                "{} 缺少 branch 的 contrast 对照条件与观察结果",
+                a.key
+            ));
+        }
+    }
+    let mut definitions = BTreeMap::<&str, Vec<(&str, &Value)>>::new();
+    for (path, file) in &survey.files {
+        for d in file["result"]["definitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = d["symbol"].as_str() {
+                definitions.entry(name).or_default().push((path, d));
+            }
+        }
+    }
+    for (name, defs) in &definitions {
+        if !words.contains(name) {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        let cited = defs.iter().any(|(path, d)| {
+            let (Some(start), Some(end)) = (d["start"].as_u64(), d["end"].as_u64()) else {
+                return false;
+            };
+            if candidates.len() < 3 {
+                candidates.push(format!("{path}:{start}-{end}"));
+            }
+            articles.iter().copied().flat_map(sources).any(|s| {
+                s.path == *path
+                    && s.symbol == **name
+                    && s.start >= start as usize
+                    && s.end <= end as usize
+            })
+        });
+        if !cited {
+            report.missing.insert((*name).to_owned());
+            for article in &articles {
+                if tokens(&article.title).contains(name)
+                    || tokens(&article.question).contains(name)
+                    || sources(article).any(|s| s.symbol == **name)
+                {
+                    report.edits.insert(article.key.clone());
+                }
+            }
+            gaps.push(format!(
+                "全书承诺的 {name} 缺引文，候选定义 {}",
+                candidates.join("、")
+            ));
+        }
+    }
+    for group in route.promised(&text) {
+        let mut reported_contrast = false;
+        for [name, callee] in &group.edges {
+            let mut sites = Vec::new();
+            for (path, d) in definitions.get(name.as_str()).into_iter().flatten() {
+                for call in d["calls"].as_array().into_iter().flatten() {
+                    if call[1] == *callee {
+                        if let Some(line) = call[0].as_u64() {
+                            sites.push((*path, line as usize));
+                        }
+                    }
+                }
+            }
+            let Some(&(path, line)) = sites.first() else {
+                return Err(format!(
+                    "固定版本未确认 {name} → {callee}，请收窄承诺或重新限定调查范围"
+                ));
+            };
+            let first = group.entry.as_ref() == Some(name);
+            let compare = group.compare.as_ref() == Some(name);
+            let mut cited = Vec::new();
+            let accepted = articles
+                .iter()
+                .take(if first { 1 } else { articles.len() })
+                .any(|a| {
+                    if !sources(a).any(|s| {
+                        s.symbol == *name
+                            && sites
+                                .iter()
+                                .any(|&(p, l)| s.path == p && s.start <= l && l <= s.end)
+                    }) {
+                        return false;
+                    }
+                    cited.push(a.key.clone());
+                    !compare || group.accepts_contrast(a)
+                });
+            if !accepted {
+                if !cited.is_empty() {
+                    report.edits.extend(cited);
+                    if reported_contrast {
+                        continue;
+                    }
+                    reported_contrast = true;
+                    gaps.push(format!("{name} → {callee} 的 branch 篇需在同一篇给出匹配的两组条件和观察点（contrast）。{}",group.experiment.as_deref().unwrap_or_default()));
+                } else {
+                    report.missing.insert(name.clone());
+                    for article in articles.iter().take(if first { 1 } else { articles.len() }) {
+                        if first || sources(article).any(|s| s.symbol == *name) {
+                            report.edits.insert(article.key.clone());
+                        }
+                    }
+                    gaps.push(format!(
+                        "{}需引用 {name} → {callee} 的调用点 {path}:{line}",
+                        if first {
+                            "第一篇"
+                        } else if compare {
+                            "含 contrast 的 branch 篇"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<OutlineReview> {
+    let reason = verdict.strip_prefix("VERDICT: REJECT\n链路缺口\n")?;
+    let outline: Outline = decode(draft).ok()?;
+    let survey: Survey = decode(survey).ok()?;
+    let report = gaps(&survey, &outline).ok()?;
+    if report.messages.is_empty() || reason != report.messages.join("\n") {
+        return None;
+    }
+    Some(OutlineReview {
+        base: outline_version(draft),
+        approved: false,
+        evidence_only: false,
+        articles: Some(report.edits.iter().cloned().collect()),
+        requests: vec![],
+        withdraw: vec![],
+        reason: reason.into(),
+        gap_repair: Some(report),
+    })
+}
+
+pub(super) const INSERT_GUIDE: &str = r#"缺少机制时可只补篇并传 articles 空数组。在顶层增加 "insertions":[{"anchor":"原篇key","position":"before","article":{...}}]。position 取 before 或 after。仅在 before 且新篇是原篇阅读先修时可在该插入项设置 "prerequisite":true，不会增加原篇的写作依赖。article 必须为完整新篇，含新 key、title、question、source、supporting_sources、after、write_after、coverage。每处引文含 path、symbol、start、end，连续 1–24 行。coverage 含 stages（entry、branch、state、result 中 1–2 项）、condition、observe。branch 另含 contrast 对象，给出不同的 condition 和 observe，说明默认和对照路径如何复现。"#;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Position {
+    Before,
+    After,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Insertion {
+    anchor: String,
+    position: Position,
+    #[serde(default)]
+    prerequisite: bool,
+    article: Article,
+}
+
+pub(super) fn insert(
+    outline: &mut Outline,
+    scope: &[String],
+    insertions: Vec<Insertion>,
+) -> Result<(), String> {
+    if insertions.is_empty() {
+        return Ok(());
+    }
+    if outline_articles(outline).count() + insertions.len() > 24 {
+        return Err("补篇后超过 24 篇".into());
+    }
+    let mut before = BTreeMap::<String, Vec<Article>>::new();
+    let mut after = BTreeMap::<String, Vec<Article>>::new();
+    let mut prerequisites = BTreeMap::<String, Vec<String>>::new();
+    for item in insertions {
+        if !scope.contains(&item.anchor) {
+            return Err("插入位置超出修订范围".into());
+        }
+        if item.prerequisite {
+            if !matches!(item.position, Position::Before) {
+                return Err("阅读先修只能插在原篇之前".into());
+            }
+            prerequisites
+                .entry(item.anchor.clone())
+                .or_default()
+                .push(item.article.key.clone());
+        }
+        let map = match item.position {
+            Position::Before => &mut before,
+            Position::After => &mut after,
+        };
+        map.entry(item.anchor).or_default().push(item.article);
+    }
+    for chapter in outline.parts.iter_mut().flat_map(|p| &mut p.chapters) {
+        for mut article in std::mem::take(&mut chapter.articles) {
+            if let Some(keys) = prerequisites.remove(&article.key) {
+                // Older drafts inherit write_after from after. Freeze that
+                // original schedule before appending reading prerequisites.
+                if article.write_after.is_none() {
+                    article.write_after = Some(article.after.clone());
+                }
+                article.after.extend(keys);
+            }
+            let key = &article.key;
+            let following = after.remove(key).unwrap_or_default();
+            chapter
+                .articles
+                .extend(before.remove(key).unwrap_or_default());
+            chapter.articles.push(article);
+            chapter.articles.extend(following);
+        }
+    }
+    if !before.is_empty() || !after.is_empty() {
+        return Err("插入位置不存在".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        for i in 0..10 {
+            let code = match i {
+                0 => "fn main() { step1(); }".to_string(),
+                9 => "fn step9() {}".to_string(),
+                _ => format!("fn step{i}() {{\n step{}();\n}}", i + 1),
+            };
+            std::fs::write(cwd.join(format!("f{i}.rs")), code).unwrap();
+        }
+        git(cwd, &["add", "."]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Pin route",
+            ],
+        )
+        .unwrap();
+        std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
+        dir
+    }
+
+    fn article(key: &str, i: usize, stages: &[&str]) -> Value {
+        let name = if i == 0 {
+            "main".to_string()
+        } else {
+            format!("step{i}")
+        };
+        json!({"key":key,"title":format!("检查第{i}步"),"question":format!("第{i}步如何运行？"),
+            "source":{"path":format!("f{i}.rs"),"symbol":name,"start":1,"end":1},
+            "after":[],"write_after":[],"coverage":{"stages":stages,"condition":format!("触发第{i}步"),"observe":format!("记录第{i}步的状态")}})
+    }
+
+    #[tokio::test]
+    async fn scoped_files_cannot_hide_a_promised_entry() {
+        let dir = fixture();
+        let cwd = dir.path();
+        for path in [
+            "src/jemalloc.c",
+            "src/arena.c",
+            "include/jemalloc/internal/arena_inlines_b.h",
+            "include/jemalloc/jemalloc_defs.h.in",
+        ] {
+            let file = cwd.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "void example(void) {}").unwrap();
+        }
+        git(cwd, &["add", "src", "include"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Pin markers",
+            ],
+        )
+        .unwrap();
+        std::fs::remove_file(cwd.join("src/jemalloc.c")).unwrap();
+        let error = survey(cwd, "paths=src/arena.c -- 跟踪 je_malloc(64) 的小对象分配")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("je_malloc -> imalloc_fastpath") && error.contains("arena_malloc_hard"),
+            "{error}"
+        );
+        let raw = survey(cwd, "paths=src/arena.c -- 只看局部状态")
+            .await
+            .unwrap();
+        let s: Survey = decode(&raw).unwrap();
+        assert_eq!(s.files.len(), 1);
+        let route = s.route.unwrap();
+        let group = route
+            .promised("malloc(64)")
+            .into_iter()
+            .find(|g| g.compare.as_deref() == Some("arena_malloc"))
+            .unwrap();
+        let mut a = article("check", 1, &["branch"]);
+        a["coverage"]["condition"] = json!("先清空线程缓存再申请");
+        a["coverage"]["observe"] = json!("进入 arena_malloc_small");
+        a["coverage"]["contrast"] = json!({"condition":"设置 MALLOC_CONF=tcache:false 后启动","observe":"进入 arena_cache_bin_fill_small"});
+        let matches =
+            |a: &Value| group.accepts_contrast(&serde_json::from_value(a.clone()).unwrap());
+        assert!(!matches(&a));
+        a["coverage"]["observe"] = json!("进入 arena_cache_bin_fill_small");
+        a["coverage"]["contrast"]["observe"] = json!("进入 arena_malloc_small");
+        assert!(matches(&a));
+        a["coverage"]["condition"] = json!("设置 tcache:false 并清空线程缓存");
+        assert!(!matches(&a));
+    }
+
+    #[tokio::test]
+    async fn pinned_route_gaps_can_be_inserted_without_replacing_neighbors() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let mut s: Survey = decode(&raw).unwrap();
+        assert_eq!(s.files.len(), 10);
+        assert_eq!(
+            s.files["f8.rs"]["result"]["definitions"][0]["calls"],
+            json!([[2, "step9"]])
+        );
+        let explicit: Survey =
+            decode(&survey(cwd, "paths=f0.rs,f1.rs -- 仅看入口").await.unwrap()).unwrap();
+        assert_eq!(explicit.files.len(), 2);
+        let mut first = article("open", 0, &["entry", "branch"]);
+        let mut last = article("finish", 9, &["state", "result"]);
+        last.as_object_mut().unwrap().remove("write_after");
+        let make = |first: &Value| {
+            json!({"title":"跟踪请求","promise":"跟踪 main 到 step8 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[first,last]}]}]}).to_string()
+        };
+        let mut original: Outline = decode(&make(&first)).unwrap();
+        let gaps = check(&s, &original).unwrap_err();
+        assert!(gaps.contains("contrast") && gaps.contains("step8"));
+        first["coverage"]["contrast"] =
+            json!({"condition":"清空缓存后提交","observe":"观察首次加载"});
+        let draft = make(&first);
+        original = decode(&draft).unwrap();
+        validate_outline(cwd, &s, &mut original, &Default::default()).unwrap();
+        let review = gap_review(&draft, &raw, &verdict(check(&s, &original))).unwrap();
+        let apply = |patch: Value| {
+            review.apply(
+                cwd,
+                &draft,
+                &raw,
+                &patch.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        assert!(gap_review(&draft, &raw, "VERDICT: REJECT\n链路缺口\n过期的检查").is_none());
+        assert!(
+            apply(json!({"articles":[{"key":"open","title":"越权修改"}]}))
+                .unwrap_err()
+                .contains("未经授权")
+        );
+        let mut patch = json!({"articles":[],"insertions":[{"anchor":"finish","position":"before","article":article("middle",8,&["state"])}]});
+        let mut extra = patch.clone();
+        extra["insertions"][0]["article"] = article("unrelated", 4, &["state"]);
+        assert!(apply(extra).unwrap_err().contains("未引用本轮缺失"));
+        let mut prerequisite = patch.clone();
+        prerequisite["insertions"][0]["prerequisite"] = json!(true);
+        let linked: Outline = decode(&apply(prerequisite.clone()).unwrap()).unwrap();
+        let finish = outline_articles(&linked).last().unwrap();
+        assert_eq!(finish.after, ["middle"]);
+        assert!(finish.writing_dependencies().is_empty());
+        prerequisite["insertions"][0]["position"] = json!("after");
+        assert!(apply(prerequisite).unwrap_err().contains("先修只能"));
+        let snapshot = apply(patch.clone()).unwrap();
+        assert!(
+            decode::<Value>(&snapshot)
+                .unwrap()
+                .get(REVISED_ARTICLES)
+                .is_none()
+        );
+        let revised: Outline = decode(&snapshot).unwrap();
+        let articles: Vec<_> = outline_articles(&revised).collect();
+        assert_eq!(articles[0], outline_articles(&original).next().unwrap());
+        assert_eq!(articles[2], outline_articles(&original).last().unwrap());
+        check(&s, &revised).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None,
+            entry: None,
+            compare: None,
+            experiment: None,
+            cases: None,
+            terms: vec!["step8".into()],
+            edges: vec![["step8".into(), "step9".into()]],
+        });
+        assert!(check(&s, &revised).unwrap_err().contains("f8.rs:2"));
+        // The insertion names the right function but still misses its call.
+        // Validation must reject it before the workflow replaces its draft.
+        let scoped = compact(&s).unwrap();
+        let scoped_review = gap_review(&draft, &scoped, &verdict(check(&s, &original))).unwrap();
+        let retry = |patch: &Value| {
+            scoped_review.apply(
+                cwd,
+                &draft,
+                &scoped,
+                &patch.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        assert!(retry(&patch).unwrap_err().contains("f8.rs:2"));
+        patch["insertions"][0]["article"]["source"]["end"] = json!(2);
+        assert!(retry(&patch).is_ok());
+        check(&s, &decode(&apply(patch.clone()).unwrap()).unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups[0].compare = Some("step8".into());
+        assert!(
+            check(&s, &decode(&apply(patch.clone()).unwrap()).unwrap())
+                .unwrap_err()
+                .contains("contrast")
+        );
+        patch["insertions"][0]["article"]["coverage"]["stages"] = json!(["branch"]);
+        patch["insertions"][0]["article"]["coverage"]["contrast"] =
+            json!({"condition":"关闭缓存后提交","observe":"观察后端响应"});
+        check(&s, &decode(&apply(patch.clone()).unwrap()).unwrap()).unwrap();
+        patch["insertions"][0]["article"]["after"] = json!(["finish"]);
+        assert!(apply(patch.clone()).is_err());
+        patch["insertions"][0]["anchor"] = json!("unlisted");
+        assert!(apply(patch).unwrap_err().contains("超出修订范围"));
+    }
+}

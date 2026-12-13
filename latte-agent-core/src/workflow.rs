@@ -16199,9 +16199,11 @@ async fn run_workflow_serial(
                 let book_review = wf.name == "book_outline" && step.id == "review";
                 let prior_outline = vars.get("outline_draft");
                 let outline_review = if book_draft {
-                    prior_outline.zip(vars.get("outline_review"))
-                        .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review))
-                        .filter(|review| !review.approved() && !review.needs_evidence())
+                    prior_outline.zip(vars.get("outline_check")).zip(vars.get("survey"))
+                        .and_then(|((draft, check), survey)| crate::code2book::gap_review(draft, survey, check))
+                        .or_else(|| prior_outline.zip(vars.get("outline_review"))
+                            .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review))
+                            .filter(|review| !review.approved() && !review.needs_evidence()))
                 } else {
                     None
                 };

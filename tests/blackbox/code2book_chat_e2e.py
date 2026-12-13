@@ -64,7 +64,9 @@ def book_fixture(independent=False):
                 key=article, title=title, question=question, source=source(path, symbol, lines),
                 after=[LESSONS[i - 1][1]] if i else [],
                 coverage=dict(stages=[("entry", "state", "branch", "result")[i]],
-                              condition=title, observe=CHAPTERS[i][1]),
+                              condition=title, observe=CHAPTERS[i][1],
+                              **({"contrast": dict(condition="只提交没有子任务的普通任务",
+                                                  observe="该任务无需等待子任务即可派发")} if i == 2 else {})),
                 # The last two articles read the same source. Keep their reading
                 # order but let both start once the import article is complete.
                 **({"write_after": []} if independent else
@@ -191,6 +193,17 @@ class Mock(BaseHTTPRequestHandler):
                 content = "VERDICT: REJECT\nexample_reason 太抽象，说明命令怎样交给后端、二零二代表什么、何时出现提案。"
             else:
                 content = "VERDICT: PASS\n入门读者能用示例独立解释分支与执行结果，注释与给定代码一致。"
+        elif "仅修订链路缺口" in prompt:
+            assert "index 缺少 branch 的 contrast" in prompt
+            self.counts["gap-patch"] += 1
+            article = book_fixture(independent=True)["parts"][1]["chapters"][0]["articles"][0]
+            assert LESSONS[0][3] not in prompt and LESSONS[3][3] not in prompt
+            patch = {key: article[key] for key in ("key", "coverage")}
+            if self.counts["gap-patch"] == 1:
+                patch["title"] = "不应越权改标题"
+            else:
+                assert "本轮只允许修订 coverage" in prompt
+            content = json.dumps({"articles": [patch]}, ensure_ascii=False)
         elif "仅修订审阅点名的文章" in prompt:
             self.counts["outline-patch"] += 1
             lesson = LESSONS[1]
@@ -227,6 +240,8 @@ class Mock(BaseHTTPRequestHandler):
             elif self.counts["outline"] == 2:
                 outline["title"] = "从零读懂 Latte Agent 整个项目"
                 outline["promise"] = "读完能掌握各个模块、插件扩展和工作流执行全过程。"
+            elif not self.server.fail_first_review:
+                del outline["parts"][1]["chapters"][0]["articles"][0]["coverage"]["contrast"]
             content = json.dumps(outline, ensure_ascii=False)
         elif "分析大纲审阅为何暂停" in prompt:
             assert "PASS 与 EVIDENCE 冲突" in prompt
@@ -809,6 +824,7 @@ tools = ["read"]
                     assert report["pages"] == expected
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
+            assert Mock.counts["gap-patch"] == (0 if args.web else 2), Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
             assert Mock.counts["outline-patch"] == (4 if args.web else 2), Mock.counts
             assert Mock.counts["scoped-review"] == (6 if args.web else 2), Mock.counts

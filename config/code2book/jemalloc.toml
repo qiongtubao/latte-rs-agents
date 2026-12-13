@@ -1,0 +1,75 @@
+# Only enforce a group if the book promises the operation. Resolve all locations from Git.
+markers = ["src/jemalloc.c", "include/jemalloc/jemalloc_defs.h.in", "include/jemalloc/internal/arena_inlines_b.h"]
+identify = ["je_malloc", "je_free", "arena_malloc_small"]
+navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "je_mallctl"]
+[[groups]]
+terms = ["malloc", "je_malloc"]
+entry = "je_malloc"
+compare = "imalloc_fastpath"
+cases = [
+ {condition_any = ["预热", "复用", "再次申请", "再次分配"], exclude_condition = ["tcache:false"], observe_any = ["fastpath_success_finish", "tcache_success"]},
+ {condition_any = ["清空", "空缓存", "thread.tcache.flush"], exclude_condition = ["tcache:false"], observe_any = ["tcache_alloc_small_hard", "arena_cache_bin_fill_small", "fallback_alloc"]},
+]
+experiment = "默认配置下同线程预热并复用同一尺寸，比较空缓存首次申请。记录快路径是否成功返回。"
+edges = [
+ ["je_malloc", "imalloc_fastpath"],
+ ["imalloc_fastpath", "sz_size2index_usize_fastpath"],
+ ["imalloc_fastpath", "cache_bin_alloc_easy"],
+ ["imalloc_fastpath", "cache_bin_alloc"],
+ ["imalloc_fastpath", "fastpath_success_finish"],
+]
+[[groups]]
+terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_malloc_small"]
+requires = "malloc"
+compare = "arena_malloc"
+cases = [
+ {condition_any = ["清空", "空缓存", "thread.tcache.flush"], exclude_condition = ["tcache:false"], observe_any = ["tcache_alloc_small_hard", "arena_cache_bin_fill_small"]},
+ {condition_any = ["tcache:false"], observe_any = ["arena_malloc_hard", "arena_malloc_small"]},
+]
+experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。"
+edges = [
+ ["arena_malloc", "tcache_alloc_small"],
+ ["tcache_alloc_small", "tcache_alloc_small_hard"],
+ ["tcache_alloc_small_hard", "arena_cache_bin_fill_small"],
+ ["arena_malloc", "arena_malloc_hard"],
+ ["arena_malloc_hard", "arena_malloc_small"],
+ ["arena_malloc_small", "arena_bin_malloc_no_fresh_slab"],
+ ["arena_slab_reg_alloc", "bitmap_sfu"],
+]
+[[groups]]
+terms = ["free", "je_free"]
+compare = "je_free"
+cases = [
+ {condition_any = ["默认", "开启缓存", "tcache:true"], exclude_condition = ["tcache:false"], observe_any = ["free_fastpath", "cache_bin_dalloc_easy"]},
+ {condition_any = ["tcache:false"], observe_any = ["arena_dalloc_no_tcache", "arena_dalloc_small"]},
+]
+experiment = "比较默认回填缓存和禁用缓存时的释放路径，检查是否实际进入 arena。"
+edges = [
+ ["free_fastpath", "cache_bin_dalloc_easy"],
+ ["je_free", "free_fastpath"],
+ ["je_free", "free_default"],
+]
+[[groups]]
+terms = ["脏页", "dirty", "arena_decay"]
+compare = "pac_decay_stashed"
+cases = [
+ {condition_any = ["muzzy_decay_ms", "try_muzzy"], exclude_condition = ["muzzy_decay_ms:0", "强制清理", "fully_decay"], observe_any = ["extent_purge_lazy_wrapper", "pmuzzy"]},
+ {condition_any = ["fully_decay", "muzzy_decay_ms:0", "强制清理"], observe_any = ["extent_dalloc_wrapper"]},
+]
+experiment = "区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
+edges = [
+ ["pac_dalloc_impl", "ecache_dalloc"],
+ ["arena_decay_ticks", "arena_decay"],
+ ["pac_decay_stashed", "extent_purge_lazy_wrapper"],
+ ["pac_decay_stashed", "extent_dalloc_wrapper"],
+]
+[[groups]]
+terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_dalloc_small"]
+requires = "free"
+edges = [
+ ["arena_dalloc", "arena_dalloc_no_tcache"],
+ ["arena_dalloc_no_tcache", "arena_dalloc_small"],
+ ["arena_dalloc_small", "arena_dalloc_bin"],
+ ["arena_dalloc_bin_locked_step", "bitmap_unset"],
+ ["arena_dalloc_bin_locked_step", "arena_dalloc_bin_locked_handle_newly_empty"],
+]

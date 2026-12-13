@@ -18,7 +18,7 @@ task = '''为只写过简单程序的读者写一篇文章，解释材料中的 
 
 优先从项目真实动作开场，带读者看这个动作交给当前源码的输入及界面能观察到的结果。有先修篇时指出本篇承接什么。日常类比只用来解释某个陌生词或机制，核心例子必须回到项目自身。
 
-按 coverage 的条件和观察点设计例子。材料中有 experiment 时，example_input 和 example_result 必须原样复制其 input 和 result（包括纯数字），在 example_reason 解释输入输出含义。实验只核对输入和标准输出，不能据此声称跟踪了函数调用。没有 experiment 时只描述预期结果。
+按 coverage 的条件和观察点设计例子。有 contrast 时在 example_reason 解释如何复现对照路径及预期差异。材料中有 experiment 时，example_input 和 example_result 必须原样复制其 input 和 result（包括纯数字），在 example_reason 解释输入输出含义。实验只核对输入和标准输出，不能据此声称跟踪了函数调用。没有 experiment 时只描述预期结果。
 
 固定源码与章节位置：{{material}}
 

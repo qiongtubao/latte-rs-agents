@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 
+mod planning;
+pub(crate) use planning::gap_review;
+
 const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
@@ -84,6 +87,8 @@ struct Survey {
     project_intro: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coverage_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<planning::Route>,
     files: BTreeMap<String, Value>,
 }
 
@@ -128,7 +133,16 @@ struct Article {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Contrast {
+    condition: String,
+    observe: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Coverage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contrast: Option<Contrast>,
     stages: Vec<String>,
     condition: String,
     observe: String,
@@ -190,6 +204,8 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
+    #[serde(skip)]
+    gap_repair: Option<planning::Gaps>,
     base: Vec<u8>,
     approved: bool,
     #[serde(default)]
@@ -502,6 +518,7 @@ pub(crate) fn bind_outline_review_in_scope(
         }
     }
     let review = OutlineReview {
+        gap_repair: None,
         base: outline_version(draft),
         approved,
         evidence_only,
@@ -1423,6 +1440,9 @@ impl OutlineReview {
         let selected = outline_articles(&outline)
             .filter(|article| keys.contains(&article.key))
             .collect::<Vec<_>>();
+        if let Some(gaps) = &self.gap_repair {
+            return gaps.prompt(&survey, &outline, &selected).map(Some);
+        }
         let evidence = evidence
             .and_then(|raw| decode::<BTreeMap<String, Value>>(raw).ok())
             .unwrap_or_default();
@@ -1478,7 +1498,7 @@ impl OutlineReview {
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
         Ok(Some(format!(
-            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。触发条件或观察点改变时同步提交更新后的 coverage 对象。必须且只能包含待修文章，每篇一次。",
+            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。触发条件或观察点改变时同步提交更新后的 coverage 对象。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             compact(&selected)?,
@@ -1486,7 +1506,9 @@ impl OutlineReview {
             compact(&bodies)?,
             compact(&files)?,
             inventory.prompt(cwd, &survey.revision, Some(keys))?,
-            self.reason
+            self.reason,
+            planning::INSERT_GUIDE,
+            outline.promise
         )))
     }
 
@@ -1503,14 +1525,16 @@ impl OutlineReview {
         #[serde(deny_unknown_fields)]
         struct Patch {
             articles: Vec<ArticlePatch>,
+            #[serde(default)]
+            insertions: Vec<planning::Insertion>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ArticlePatch {
             key: String,
-            title: String,
-            question: String,
-            source: Source,
+            title: Option<String>,
+            question: Option<String>,
+            source: Option<Source>,
             supporting_sources: Option<Vec<Source>>,
             coverage: Option<Coverage>,
         }
@@ -1520,12 +1544,19 @@ impl OutlineReview {
         }
         let mut outline: Outline = decode(draft)?;
         let mut patches = BTreeMap::new();
-        for edit in decode::<Patch>(patch)?.articles {
+        let Patch {
+            articles,
+            insertions,
+        } = decode::<Patch>(patch)?;
+        let structural = !insertions.is_empty();
+        for edit in articles {
             if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), edit).is_some() {
                 return Err("补丁包含未经授权或重复的文章".into());
             }
         }
-        if patches.len() != scope.len() {
+        if !structural
+            && (patches.is_empty() || self.gap_repair.is_none() && patches.len() != scope.len())
+        {
             return Err("补丁缺少待修文章".into());
         }
         let survey: Survey = decode(survey)?;
@@ -1537,28 +1568,51 @@ impl OutlineReview {
             .flat_map(|chapter| &mut chapter.articles)
         {
             if let Some(edit) = patches.remove(&article.key) {
-                if article.title == edit.title
-                    && article.question == edit.question
-                    && article.source == edit.source
+                if self.gap_repair.is_none()
+                    && (edit.title.is_none() || edit.question.is_none() || edit.source.is_none())
+                {
+                    return Err("审阅补丁需要完整的 title、question 和 source".into());
+                }
+                let changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
+                    || edit
+                        .question
+                        .as_ref()
+                        .is_some_and(|q| q != &article.question)
+                    || edit.source.as_ref().is_some_and(|s| s != &article.source)
+                    || edit
+                        .supporting_sources
+                        .as_ref()
+                        .is_some_and(|sources| sources != &article.supporting_sources);
+                if changes_content
+                    && self
+                        .gap_repair
+                        .as_ref()
+                        .is_some_and(planning::Gaps::coverage_only)
+                {
+                    return Err("本轮只允许修订 coverage 实验条件与观察点".into());
+                }
+                if !changes_content
                     && edit
                         .coverage
                         .as_ref()
                         .is_none_or(|c| article.coverage.as_ref() == Some(c))
-                    && edit
-                        .supporting_sources
-                        .as_ref()
-                        .is_none_or(|sources| sources == &article.supporting_sources)
                 {
                     return Err(format!("文章 {} 没有发生修订", article.key));
                 }
-                if retained.contains_key(&article.key)
-                    && !same_review_target(cwd, &survey.revision, &article.source, &edit.source)?
-                {
-                    retained.remove(&article.key);
+                if let Some(source) = edit.source {
+                    if retained.contains_key(&article.key)
+                        && !same_review_target(cwd, &survey.revision, &article.source, &source)?
+                    {
+                        retained.remove(&article.key);
+                    }
+                    article.source = source;
                 }
-                article.title = edit.title;
-                article.question = edit.question;
-                article.source = edit.source;
+                if let Some(title) = edit.title {
+                    article.title = title;
+                }
+                if let Some(question) = edit.question {
+                    article.question = question;
+                }
                 if let Some(coverage) = edit.coverage {
                     article.coverage = Some(coverage);
                 }
@@ -1570,9 +1624,25 @@ impl OutlineReview {
         if !patches.is_empty() {
             return Err("待修文章在草稿中不存在".into());
         }
+        let anchors;
+        let allowed = if let Some(gaps) = &self.gap_repair {
+            gaps.validate_insertions(&insertions)?;
+            anchors = outline_articles(&outline)
+                .map(|a| a.key.clone())
+                .collect::<Vec<_>>();
+            anchors.as_slice()
+        } else {
+            scope.as_slice()
+        };
+        planning::insert(&mut outline, allowed, insertions)?;
         validate_outline(cwd, &survey, &mut outline, inventory)?;
+        if self.gap_repair.is_some() {
+            planning::check(&survey, &outline)?;
+        }
         let retained = canonical_review_sources(&outline, retained)?;
-        let snapshot = outline_snapshot(&outline, inventory, Some(scope))?;
+        // A changed reading order or a pre-review repair requires a full review.
+        let revised = (!structural && self.gap_repair.is_none()).then_some(scope.as_slice());
+        let snapshot = outline_snapshot(&outline, inventory, revised)?;
         if retained.is_empty() {
             return Ok(snapshot);
         }
@@ -2143,6 +2213,14 @@ fn requested_symbols(goal: &str) -> Vec<&str> {
 }
 
 async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
+    let cwd = cwd.to_owned();
+    let topic = topic.to_owned();
+    tokio::task::spawn_blocking(move || survey_pinned(&cwd, &topic))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
     let (format, mut paths, outline, goal) = topic_parts(topic)?;
     let revision = String::from_utf8_lossy(&git(cwd, &["rev-parse", "HEAD"])?)
         .trim()
@@ -2154,7 +2232,9 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
         let listing = String::from_utf8_lossy(&listing);
         project_intro = listing
             .split('\0')
-            .find(|path| path.eq_ignore_ascii_case("README.md"))
+            .find(|path| {
+                path.eq_ignore_ascii_case("README.md") || path.eq_ignore_ascii_case("README")
+            })
             .and_then(|path| source_text(cwd, &revision, path).ok())
             .map(|readme| readme.chars().take(MAX_PROJECT_INTRO_CHARS).collect());
         let goal_lower = goal.to_ascii_lowercase();
@@ -2192,22 +2272,14 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
                 let support_file = path.split('/').any(|part| {
                     matches!(
                         part,
-                        "bindings" | "tests" | "fixtures" | "scripts" | "examples"
+                        "bindings" | "test" | "tests" | "fixtures" | "scripts" | "examples"
                     )
                 });
                 (support_file, std::cmp::Reverse(score), path.to_string())
             })
             .collect();
         candidates.sort();
-        // Keep room for implementation files in projects with many inline headers.
-        let mut inline_headers = 0;
-        paths.extend(candidates.into_iter().map(|(_, _, p)| p).filter(|path| {
-            if path.ends_with(".h") && path.contains("_inlines") {
-                inline_headers += 1;
-                return inline_headers <= 2;
-            }
-            true
-        }));
+        paths.extend(candidates.into_iter().map(|(_, _, p)| p));
     }
     let prior_outline = outline
         .map(|path| -> Result<String, String> {
@@ -2223,8 +2295,12 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
         .transpose()?;
     let named_symbols = requested_symbols(&goal);
     let mut files = BTreeMap::new();
+    let route = planning::discover(cwd, &revision, &paths, &goal, &mut files)?;
+    if auto_select && !files.is_empty() {
+        paths.clear();
+    }
     for path in paths {
-        if files.len() == MAX_SOURCE_FILES {
+        if auto_select && files.len() == MAX_SOURCE_FILES {
             break;
         }
         if syntax(&path).is_none() {
@@ -2242,6 +2318,10 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
             .filter(|name| text.contains(name))
             .collect::<Vec<_>>();
         let mut result = symbols::functions(&path, lang, &text, &selected, false)?;
+        if let Some(graph) = files.get_mut(&path) {
+            graph["result"]["matches"] = result["matches"].take();
+            continue;
+        }
         if !selected.is_empty() && result["shown"] == 0 {
             result = symbols::functions(&path, lang, &text, &[], false)?;
         }
@@ -2255,15 +2335,22 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
     if files.is_empty() {
         return Err("该范围没有支持的源码".into());
     }
-    encode(&Survey {
+    route.check_scope(&goal)?;
+    let survey = Survey {
         revision,
         format,
         topic: goal,
+        route:Some(route),
         prior_outline,
         project_intro,
-        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。"#.into()),
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。"#.into()),
         files,
-    })
+    };
+    if auto_select {
+        compact(&survey)
+    } else {
+        encode(&survey)
+    }
 }
 
 fn encode(value: &impl Serialize) -> Result<String, String> {
@@ -2734,6 +2821,20 @@ fn validate_coverage(outline: &Outline, required: bool) -> Result<(), String> {
                 article.key
             ));
         }
+        if let Some(other) = &c.contrast {
+            if !content(&other.condition)
+                || !content(&other.observe)
+                || other.condition.trim() == c.condition.trim()
+                || other.observe.trim() == c.observe.trim()
+                || other.condition.trim() == other.observe.trim()
+                || !experiments.insert((other.condition.trim(), other.observe.trim()))
+            {
+                return Err(format!(
+                    "文章 {} 的对照实验需要不同的触发条件和可区分的结果",
+                    article.key
+                ));
+            }
+        }
         for stage in &c.stages {
             missing.remove(stage.as_str());
         }
@@ -2888,6 +2989,13 @@ fn outline_markdown(book: &Book) -> String {
                         "  - 验证条件为{}。观察目标为{}。",
                         c.condition, c.observe
                     );
+                    if let Some(other) = &c.contrast {
+                        let _ = writeln!(
+                            out,
+                            "  - 对照条件为{}。预期差异为{}。",
+                            other.condition, other.observe
+                        );
+                    }
                 }
                 for source in article
                     .supporting_sources
@@ -3058,6 +3166,7 @@ fn legacy_check(article: &Article) -> Option<Coverage> {
         return None;
     }
     Some(Coverage {
+        contrast: None,
         stages: vec![],
         condition: steps.into(),
         observe: question.into(),
@@ -3091,6 +3200,9 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, Strin
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
             if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {
                 let _ = write!(description, "\n验证条件为{}。观察目标为{}。", c.condition, c.observe);
+                if let Some(other)=&c.contrast {
+                    let _=write!(description,"\n对照条件为{}。预期差异为{}。",other.condition,other.observe);
+                }
             }
             json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":deps.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
         }).collect::<Vec<_>>();
@@ -3744,6 +3856,7 @@ pub(crate) async fn execute(
             let inventory = outline_evidence_inventory(draft);
             let checked = decode(draft).and_then(|mut outline| {
                 validate_outline(cwd, &survey, &mut outline, &inventory)?;
+                planning::check(&survey, &outline)?;
                 Ok(outline)
             });
             if matches!(action, Action::CheckOutline) {
@@ -3913,11 +4026,13 @@ mod outline_repair_tests {
         assert!(validate_coverage(&outline, true).is_err());
         let articles = &mut outline.parts[0].chapters[0].articles;
         articles[0].coverage = Some(Coverage {
+            contrast: None,
             stages: vec!["entry".into(), "branch".into()],
             condition: "发送请求".into(),
             observe: "比较缓存命中与未命中".into(),
         });
         articles[1].coverage = Some(Coverage {
+            contrast: None,
             stages: vec!["state".into()],
             condition: "写入数据".into(),
             observe: "查看输出".into(),
@@ -4367,6 +4482,7 @@ mod outline_repair_tests {
             prior_outline: None,
             project_intro: None,
             coverage_contract: None,
+            route: None,
             files: BTreeMap::from([("src/api.rs".into(), json!({}))]),
         })
         .unwrap();
@@ -4536,6 +4652,7 @@ mod outline_repair_tests {
             prior_outline: None,
             project_intro: None,
             coverage_contract: None,
+            route: None,
             files: BTreeMap::from([(
                 "src/lib.rs".into(),
                 json!({
@@ -4707,6 +4824,7 @@ mod outline_repair_tests {
             prior_outline: None,
             project_intro: None,
             coverage_contract: None,
+            route: None,
             files: BTreeMap::new(),
         };
         let dir = tempfile::tempdir().unwrap();

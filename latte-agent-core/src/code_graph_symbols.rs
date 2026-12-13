@@ -23,6 +23,12 @@ pub(crate) struct Site {
     head_end: usize,
 }
 
+impl Site {
+    pub(crate) fn byte_end(&self) -> usize {
+        self.bytes.end
+    }
+}
+
 type Cache = VecDeque<((String, [u8; 32]), Arc<Vec<Site>>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
@@ -42,7 +48,7 @@ fn declarator(mut n: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn site(n: Node<'_>, text: &str) -> Option<Site> {
+fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
     let field = |key: &str| n.child_by_field_name(key);
     let (kind, target, body) = match n.kind() {
         "function_definition"
@@ -77,7 +83,24 @@ fn site(n: Node<'_>, text: &str) -> Option<Site> {
         _ => return None,
     };
     let id = declarator(target)?;
-    let name = text.get(id.byte_range())?;
+    let mut name = text.get(id.byte_range())?;
+    // In C, stacked prefix attributes can consume the declarator. Tree-sitter
+    // then parses the typed parameter list as a malformed trailing call.
+    if lang == "c" && kind == Kind::Definition && !name.bytes().any(|b| b.is_ascii_lowercase()) {
+        if let Some(call) = id
+            .parent()
+            .filter(|p| p.kind() == "function_declarator")
+            .and_then(|p| p.named_child(p.named_child_count().checked_sub(1)? as _))
+            .filter(|c| c.kind() == "call_expression" && c.has_error())
+            .and_then(|c| c.child_by_field_name("function"))
+            .filter(|f| f.kind() == "identifier")
+        {
+            let candidate = text.get(call.byte_range())?;
+            if candidate.bytes().any(|b| b.is_ascii_lowercase()) {
+                name = candidate;
+            }
+        }
+    }
     if name.is_empty() || name.len() > 256 {
         return None;
     }
@@ -116,8 +139,16 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
     let mut cursor = tree.walk();
     let mut sites = Vec::new();
     'visit: loop {
-        if let Some(s) = site(cursor.node(), text) {
-            sites.push(s)
+        if let Some(s) = site(cursor.node(), text, lang) {
+            if !(lang == "c"
+                && s.kind == Kind::Call
+                && cursor
+                    .node()
+                    .parent()
+                    .is_some_and(|p| p.kind() == "function_declarator"))
+            {
+                sites.push(s)
+            }
         }
         if cursor.goto_first_child() {
             continue;
@@ -187,6 +218,19 @@ pub(crate) fn functions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn c_prefix_attributes_do_not_replace_the_function_name() {
+        let text =
+            "void NOTHROW * ATTR(malloc) ALLOC_SIZE(1)\nallocate(size_t size) {return fast(size);}";
+        let sites = index("c", text).unwrap();
+        assert_eq!(
+            sites.iter().map(|s| (&*s.name, s.kind)).collect::<Vec<_>>(),
+            [("allocate", Kind::Definition), ("fast", Kind::Call)]
+        );
+        let normal = index("c", "int API(int n) AFTER(n) { return n; }").unwrap();
+        assert_eq!(normal[0].name, "API");
+    }
+
     #[test]
     fn exact_names_and_roles() {
         for (lang, src) in [
