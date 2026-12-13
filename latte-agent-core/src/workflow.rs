@@ -5360,6 +5360,35 @@ pub fn is_cancelled_by_user(msg: &str) -> bool {
 pub const WORKFLOW_TIMEOUT_WAITING: &str = "awaiting_timeout_decision";
 pub const WORKFLOW_REVIEW_WAITING: &str = "awaiting_review_decision";
 
+// Each NEED_EVIDENCE verdict requests one pass. The final verdict of an
+// exhausted batch has been saved, but its pass starts only on continuation.
+// Count completed verdicts too: older resumed files copied Steps without LoopIter.
+fn outline_evidence_budget(
+    batch: usize,
+    recorded: usize,
+    requested: usize,
+    remaining: Option<i64>,
+) -> (usize, usize) {
+    let batch = batch.clamp(1, 10);
+    let used = recorded.max(requested);
+    // An unreserved verdict after exhaustion starts a new batch. Older runs
+    // could lose counters at every copy, so don't assume alignment to multiples
+    // of batch (e.g. nine verdicts but only three recorded passes).
+    let left = remaining.and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| batch.saturating_sub(recorded))
+        .min(batch);
+    let limit = if requested > recorded && (left == 0 || remaining.is_none()) {
+        requested.saturating_add(batch - 1)
+    } else {
+        recorded.saturating_add(left).max(used)
+    };
+    (used, limit)
+}
+
+fn book_model_notice_covers_warning(soft: u64, slow: u64, in_flight: bool) -> bool {
+    in_flight && slow > 0 && soft >= slow
+}
+
 pub fn workflow_is_waiting_for_decision(status: &str) -> bool {
     matches!(status, WORKFLOW_TIMEOUT_WAITING | WORKFLOW_REVIEW_WAITING)
 }
@@ -5801,6 +5830,7 @@ enum CheckpointRecord {
         /// 已发生的返工轮数（含已放行的最后一轮）。
         iters: u64,
         /// 最近一轮的收敛度量读数（`loop_progress_marker` 后的整数）。
+        /// book_outline 的 review_evidence 单独记录本批剩余补证次数。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<i64>,
     },
@@ -14607,6 +14637,16 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         );
                         continue;
                     }
+                    // A tool-free book call already emits one ModelCallSlow status.
+                    // Keep the independent deadline and any earlier custom warning.
+                    if retry_enabled && book_model_notice_covers_warning(
+                        timeout_s, crate::agent::slow_model_call_notice().as_secs(),
+                        step_probe.as_ref().is_some_and(|p| p.model_io_in_flight()),
+                    ) {
+                        timeout.as_mut().reset(tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(timeout_s));
+                        continue;
+                    }
                     // 发 TimeoutWarning，让 UI 弹「继续等待 / 终止当前任务」。
                     // 这条提醒本身不硬杀；真实硬兜底是 step_timeout_s 对应
                     // 的 runner deadline。常规收手优先由请求预算、三元组
@@ -15107,6 +15147,33 @@ async fn run_workflow_serial(
             })
             .unwrap_or_default();
         let mut feedback_history: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut evidence_limit = None;
+        if wf.name == "book_outline" {
+            if let (Some(target), Some(review)) = (
+                wf.steps.iter().position(|s| s.id == "review_evidence"),
+                wf.steps.iter().find(|s| s.id == "review"),
+            ) {
+                let requested = resume.map_or(0, |state| {
+                    crate::code2book::evidence_passes_requested(&state.completed)
+                });
+                let count = loop_iters.entry(target).or_default();
+                let (used, limit) = outline_evidence_budget(
+                    review.max_iterations.unwrap_or(3), *count, requested,
+                    loop_metrics.get(&target).copied(),
+                );
+                evidence_limit = Some(limit);
+                *count = used;
+                if used > 0 {
+                    // Reserve the resumed pass before any lookup or model request.
+                    if let Err(error) = write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::LoopIter {
+                        wf_id: wf_id.to_string(), step_id: "review_evidence".into(),
+                        iters: used as u64, metric: Some((limit - used) as i64),
+                    }, true) {
+                        return WfOutcome::step_failed("review_evidence", format!("补证进度未能写入检查点：{error}"));
+                    }
+                }
+            }
+        }
         // 机械装配步（collect_plan_tasks.on_fail）已定向返工的次数，key = step 下标。
         let mut collect_fail_iters: HashMap<usize, usize> = HashMap::new();
         // 每个 step 被**进入**过几次（含跳回重做）。嵌套 workflow step 用它
@@ -16994,13 +17061,17 @@ async fn run_workflow_serial(
                     return WfOutcome::step_failed(&step.id, "待补证裁决缺少 review_evidence 路由");
                 };
                 let count = loop_iters.entry(target).or_insert(0);
-                if *count >= step.max_iterations.unwrap_or(3).min(10) {
-                    return WfOutcome::review_paused("已达到自动补证次数上限，仍有证据待核实");
+                let batch = step.max_iterations.unwrap_or(3).clamp(1, 10);
+                let limit = evidence_limit.unwrap_or(batch);
+                if *count >= limit {
+                    return WfOutcome::review_paused(format!(
+                        "自动补证已用 {count}/{limit} 轮，仍有证据待核实。选择继续审阅将追加 {batch} 轮补证额度"
+                    ));
                 }
                 *count += 1;
                 if let Err(error) = write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::LoopIter {
                     wf_id: wf_id.to_string(), step_id: target_id.to_string(),
-                    iters: *count as u64, metric: None,
+                    iters: *count as u64, metric: Some((limit - *count) as i64),
                 }, true) {
                     return WfOutcome::step_failed(&step.id, format!("补证进度未能写入检查点：{error}"));
                 }
@@ -18963,6 +19034,24 @@ mod remove_session_runs_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_resume_reserves_one_pass_and_keeps_cumulative_budget() {
+        assert_eq!(outline_evidence_budget(3, 0, 0, None), (0, 3));
+        assert_eq!(outline_evidence_budget(3, 3, 3, Some(0)), (3, 3));
+        assert_eq!(outline_evidence_budget(3, 3, 4, Some(0)), (4, 6));
+        assert_eq!(outline_evidence_budget(3, 0, 5, None), (5, 7));
+        assert_eq!(outline_evidence_budget(3, 3, 9, None), (9, 11));
+        assert_eq!(outline_evidence_budget(3, 9, 9, Some(2)), (9, 11));
+        assert_eq!(outline_evidence_budget(3, 11, 12, Some(0)), (12, 14));
+    }
+
+    #[test]
+    fn book_model_notice_preserves_early_and_non_model_warnings() {
+        assert!(book_model_notice_covers_warning(120, 120, true));
+        assert!(!book_model_notice_covers_warning(2, 120, true));
+        assert!(!book_model_notice_covers_warning(120, 120, false));
+    }
 
     #[test]
     fn research_and_planning_workflows_are_disjoint() {

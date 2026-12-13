@@ -17,6 +17,9 @@ const MAX_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_TARGET_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EXCERPT: usize = 24;
 const MAX_REPAIR_SOURCE_BYTES: usize = 12 * 1024;
+// A review accumulates evidence across multiple passes, unlike a repair prompt.
+const MAX_REVIEW_SOURCE_BYTES: usize = 32 * 1024;
+const MAX_REVIEW_NEIGHBOR_BYTES: usize = 4 * 1024;
 const MAX_REPAIR_FUNCTION_LINES: usize = 120;
 const MAX_EVIDENCE_REQUESTS: usize = 6;
 const MAX_EVIDENCE_CANDIDATES: usize = 6;
@@ -263,11 +266,20 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
         .and_then(|mut evidence| {
             evidence.remove("$supplement_version");
             evidence.remove("$supplement_review");
-            evidence.remove("$supplement_unresolved");
+            evidence.remove("$neighbor_bytes");
+            if evidence
+                .get("$supplement_unresolved")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.is_empty())
+            {
+                evidence.remove("$supplement_unresolved");
+            }
             if let Some(keys) = targets {
                 evidence.retain(|article, _| {
-                    matches!(article.as_str(), "$supplemental" | "$supplement_status")
-                        || keys.contains(article)
+                    matches!(
+                        article.as_str(),
+                        "$supplemental" | "$supplement_status" | "$supplement_unresolved"
+                    ) || keys.contains(article)
                 });
                 if let Some(supplemental) = evidence
                     .get_mut("$supplemental")
@@ -726,6 +738,73 @@ fn review_windows(
     Ok((windows, limit < end))
 }
 
+// Follow short, unambiguous definitions in the same pinned translation unit.
+// No repository-wide searches for speculative calls. Never use a partial body
+// or count a neighbor as satisfying an outstanding explicit request.
+fn review_neighbors(
+    cwd: &Path,
+    revision: &str,
+    root: &Source,
+    snippets: &mut Vec<Value>,
+    remaining: &mut usize,
+) -> Result<(), String> {
+    if !root.path.ends_with(".c") || root.definition.is_none() || *remaining == 0 {
+        return Ok(());
+    }
+    let raw = pinned_source_text(cwd, revision, &root.path, MAX_TARGET_SOURCE_BYTES)?;
+    let sites = symbols::index(graph_language(&root.path)?, &raw)?;
+    let mut queue = VecDeque::from([(root.start, root.end, 0)]);
+    let mut seen = HashSet::from([root.symbol.as_str()]);
+    while let Some((start, end, depth)) = queue.pop_front() {
+        for call in sites
+            .iter()
+            .filter(|s| s.kind == Kind::Call && start <= s.start && s.end <= end)
+        {
+            if !identifier(&call.name) || !seen.insert(&call.name) {
+                continue;
+            }
+            if seen.len() > 24 {
+                return Ok(());
+            }
+            let mut defs = sites
+                .iter()
+                .filter(|s| s.kind == Kind::Definition && s.name == call.name);
+            let Some(def) = defs.next() else { continue };
+            if defs.next().is_some() || def.end - def.start >= MAX_EXCERPT {
+                continue;
+            }
+            let source = Source {
+                path: root.path.clone(),
+                symbol: def.name.clone(),
+                start: def.start,
+                end: def.end,
+                definition: Some(Definition {
+                    start: def.start,
+                    end: def.end,
+                }),
+            };
+            if snippets
+                .iter()
+                .any(|entry| entry["source"] == json!(source))
+            {
+                continue;
+            }
+            let code = excerpt_from_text(&raw, &source)?;
+            let snippet = json!({"source":source,"code":code,"kind":"definition"});
+            let size = compact(&snippet)?.len() + 1;
+            if size > *remaining {
+                continue;
+            }
+            *remaining -= size;
+            snippets.push(snippet);
+            if depth == 0 {
+                queue.push_back((def.start, def.end, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn supplement_review_evidence(
     cwd: &Path,
     draft: &str,
@@ -743,6 +822,7 @@ async fn supplement_review_evidence(
         .unwrap_or_default();
     if previous.get("$supplement_review") == Some(&review_version)
         && previous.contains_key("$supplement_unresolved")
+        && previous.contains_key("$neighbor_bytes")
     {
         evidence.append(&mut previous);
         return Ok(());
@@ -763,7 +843,8 @@ async fn supplement_review_evidence(
     let mut supplemental = previous
         .remove("$supplemental")
         .unwrap_or_else(|| json!({}));
-    let mut remaining = MAX_REPAIR_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
+    let mut remaining = MAX_REVIEW_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
+    let mut roots = Vec::new();
     let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
     let mut notes = Vec::new();
 
@@ -781,6 +862,7 @@ async fn supplement_review_evidence(
                     .as_array_mut()
                     .ok_or("补证行段格式不正确")?;
                 let mut added = false;
+                let mut over_limit = false;
                 for snippet in windows {
                     if article_snippets.iter().any(|existing| {
                         existing["source"] == snippet["source"]
@@ -788,8 +870,9 @@ async fn supplement_review_evidence(
                     }) {
                         continue;
                     }
-                    let size = compact(&snippet)?.len();
+                    let size = compact(&snippet)?.len() + 1;
                     if size > remaining {
+                        over_limit = true;
                         notes.push(format!(
                             "{} 的 {} 超出审阅输入上限，请指定所需行段或修订承诺。",
                             request.article, request.symbol
@@ -801,12 +884,17 @@ async fn supplement_review_evidence(
                         break;
                     }
                     remaining -= size;
+                    if request.lines.is_none() && request.anchor.is_none() {
+                        let source: Source = serde_json::from_value(snippet["source"].clone())
+                            .map_err(|e| e.to_string())?;
+                        roots.push((request.article.clone(), source));
+                    }
                     article_snippets.push(snippet);
                     added = true;
                 }
                 if truncated {
                     notes.push(format!("{} 的 {} 只展示前 {MAX_REPAIR_FUNCTION_LINES} 行，后续分支请用 lines 或 anchor 补取。",request.article,request.symbol));
-                } else if !added {
+                } else if !added && !over_limit {
                     notes.push(format!(
                         "{} 的 {} 未新增行段，请指定仍缺的行段或修订承诺。",
                         request.article, request.symbol
@@ -826,6 +914,25 @@ async fn supplement_review_evidence(
         }
     }
 
+    // Requested snippets always take priority. Bound prefetch across the draft,
+    // including resumed runs, separately from the total evidence budget.
+    let used = previous
+        .get("$neighbor_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let budget = MAX_REVIEW_NEIGHBOR_BYTES
+        .saturating_sub(used)
+        .min(remaining);
+    let mut available = budget;
+    for (article, root) in roots {
+        if let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) {
+            let _ = review_neighbors(cwd, &survey.revision, &root, entries, &mut available);
+        }
+    }
+    evidence.insert(
+        "$neighbor_bytes".into(),
+        json!(used.saturating_add(budget - available)),
+    );
     evidence.insert("$supplement_unresolved".into(), json!(unresolved));
     evidence.insert("$supplement_version".into(), version);
     evidence.insert("$supplement_review".into(), review_version);
@@ -937,6 +1044,25 @@ fn canonical_review_sources(
         }
     }
     Ok(canonical)
+}
+
+pub(crate) fn evidence_passes_requested(steps: &[(String, Option<String>, String)]) -> usize {
+    let mut draft = None;
+    let mut requested = 0;
+    for (id, _, output) in steps {
+        match id.as_str() {
+            "draft" => draft = Some(output.as_str()),
+            "review"
+                if draft
+                    .and_then(|d| outline_review_for(d, output))
+                    .is_some_and(|review| review.needs_evidence()) =>
+            {
+                requested += 1
+            }
+            _ => {}
+        }
+    }
+    requested
 }
 
 pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
@@ -2877,6 +3003,52 @@ mod outline_repair_tests {
     use super::*;
 
     #[tokio::test]
+    async fn c_review_expands_two_pinned_hops_and_respects_budget() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let file = cwd.join("decay.c");
+        std::fs::write(&file, "void deep(void) {}\nvoid leaf(void) { deep(); }\nvoid middle(void) { leaf(); }\nvoid decay(void) { middle(); middle(); }\n").unwrap();
+        git(cwd, &["add", "decay.c"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "snapshot",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(file, "void decay(void) { changed(); }").unwrap();
+        let request = EvidenceRequest {
+            article: "stats".into(),
+            symbol: "decay".into(),
+            path: Some("decay.c".into()),
+            lines: None,
+            anchor: None,
+        };
+        let (root, _) = fetch_review_evidence(cwd, revision.trim(), &request)
+            .await
+            .unwrap();
+        let mut entries = vec![];
+        review_neighbors(cwd, revision.trim(), &root, &mut entries, &mut 1).unwrap();
+        assert!(entries.is_empty());
+        let mut remaining = MAX_REVIEW_NEIGHBOR_BYTES;
+        review_neighbors(cwd, revision.trim(), &root, &mut entries, &mut remaining).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["source"]["symbol"], "middle");
+        assert_eq!(entries[1]["source"]["symbol"], "leaf");
+        assert!(remaining < MAX_REVIEW_NEIGHBOR_BYTES);
+    }
+
+    #[tokio::test]
     async fn c_review_finds_the_pinned_definition_after_a_wrong_path_hint() {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
@@ -3329,6 +3501,11 @@ mod outline_repair_tests {
         .unwrap();
         let review = outline_review_for(&draft, &accepted).unwrap();
         assert!(review.needs_evidence());
+        let mut steps = vec![("draft".into(), None, draft.clone())];
+        steps.extend((0..4).map(|_| ("review".into(), None, accepted.clone())));
+        steps.push(("draft".into(), None, "changed".into()));
+        steps.push(("review".into(), None, accepted.clone()));
+        assert_eq!(evidence_passes_requested(&steps), 4);
         assert!(!review.approved());
         assert_eq!(review.requests[0].lines.as_ref().unwrap().start, 2);
         let invalid = [

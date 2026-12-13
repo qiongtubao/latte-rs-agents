@@ -2868,7 +2868,7 @@ fn uuid_or_timestamp() -> String {
 }
 /// 一次「仍在等待」状态（见 run_turn 非流式分支）。默认 120s；
 /// 测试可用 `LATTE_AGENT_SLOW_CALL_NOTICE_SECS` 调小。
-fn slow_model_call_notice() -> Duration {
+pub(crate) fn slow_model_call_notice() -> Duration {
     std::env::var("LATTE_AGENT_SLOW_CALL_NOTICE_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())

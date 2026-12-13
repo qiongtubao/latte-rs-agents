@@ -233,6 +233,13 @@ class Mock(BaseHTTPRequestHandler):
                         requests=[dict(article="import-plan", symbol="import_tasks",
                                        path="latte-agent-ui-server/src/lib.rs", anchor='"/tasks/import"')]),
                         ensure_ascii=False)
+                elif self.server.fail_first_review and self.counts["scoped-review"] <= 5:
+                    # Exhaust the first three passes, then require a second pass after
+                    # continuation. A stale 3/3 counter would pause a second time.
+                    line = source(SOURCE_B, "import_tasks", 1)["start"] + self.counts["scoped-review"]
+                    content = json.dumps(dict(status="need_evidence", reason="核对相邻实现行",
+                        requests=[dict(article="import-plan", symbol="import_tasks",
+                                       path=SOURCE_B, lines=dict(start=line, end=line))]), ensure_ascii=False)
                 else:
                     assert "supplemental" in prompt and "/tasks/import" in prompt and "post(import_tasks)" in prompt
                     content = json.dumps(dict(status="pass", reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
@@ -279,7 +286,7 @@ budget = "deepseek-v4-flash"
 '''
 
 
-def verify(book):
+def verify(book, web):
     assert (book / "OUTLINE.md").is_file()
     outline = (book / "OUTLINE.md").read_text()
     assert outline.startswith(f"# {TITLE}\n")
@@ -293,7 +300,12 @@ def verify(book):
     revised["supporting_sources"] = [dict(supporting, definition=definition)]
     assert persisted["outline"] == expected, persisted["outline"]
     reviewed = persisted["review_sources"]["import-plan"]
-    assert len(reviewed) == 1 and reviewed[0]["path"] == "latte-agent-ui-server/src/lib.rs", reviewed
+    assert reviewed[0]["path"] == "latte-agent-ui-server/src/lib.rs", reviewed
+    expected_lines = range(definition["start"] + 2, definition["start"] + 6) if web else ()
+    assert reviewed[1:] == [
+        dict(path=SOURCE_B, symbol="import_tasks", start=line, end=line, definition=definition)
+        for line in expected_lines
+    ], reviewed
     assert "latte-agent-ui-server/src/lib.rs" in outline
     for chapter, article, *_ in LESSONS:
         root = book / "chapters" / chapter
@@ -477,6 +489,14 @@ def web_flow(binary, cwd, models, env, book_store):
                              for item in api(f"/api/chat/pending-prompts?id={sid}") if item["type"] == "ChoiceRequested"),
                  "doubled budget was not restored after restart")
             api("/api/chat/choice-answer", dict(session_id=sid, choice_id=retry_choice["choice_id"], answer="continue"))
+            exhausted = wait(lambda: next((
+                item for item in api(f"/api/chat/pending-prompts?id={sid}")
+                if item["type"] == "ChoiceRequested" and "自动补证已用 3/3" in item["question"]
+            ), None), "missing evidence budget decision")
+            assert "追加 3 轮" in exhausted["question"]
+            assert Mock.counts["scoped-review"] == 4
+            assert not list(book_store.glob("*/outline.json"))
+            api("/api/chat/choice-answer", dict(session_id=sid, choice_id=exhausted["choice_id"], answer="continue"))
             outline = wait(lambda: next(iter(book_store.glob("*/outline.json")), None), "Chat did not generate outline")
             book_id = outline.parent.name
             plan = wait(lambda: next((p for p in api(f"/api/chat/pending-prompts?id={sid}") if p["type"] == "PlanProposed"), None), "Chat did not submit plan")
@@ -501,7 +521,11 @@ def web_flow(binary, cwd, models, env, book_store):
                 "dispatch": sum(len(item.encode()) for item in dispatch_events),
             }
             print("Outline UI payload bytes:", public_payload_bytes)
-            assert sum(public_payload_bytes.values()) < 1024, public_payload_bytes
+            # The budget-resume fixture adds four evidence/dispatch pairs.
+            # Keep the original cap for the rest and bound each extra status.
+            extra = evidence_events[-4:] + dispatch_events[-4:]
+            assert len(extra) == 8 and all(len(item.encode()) <= 64 for item in extra), extra
+            assert sum(len(item.encode()) for item in evidence_events[:-4] + dispatch_events[:-4]) < 1024, public_payload_bytes
             assert not api("/api/tasks"), "the command should wait for import approval"
             partial = json.loads(json.dumps(plan["tasks"]))
             partial[0]["subtasks"].pop()
@@ -577,7 +601,7 @@ def main():
             if args.web:
                 outline = (ROOT / "config/workflows/book_outline.toml").read_text()
                 (home / "workflows.d" / "book_outline.toml").write_text(
-                    outline.replace("soft_timeout_secs = 90\nhard_timeout_secs = 300", "soft_timeout_secs = 2\nhard_timeout_secs = 3", 1)
+                    outline.replace("soft_timeout_secs = 120\nhard_timeout_secs = 300", "soft_timeout_secs = 2\nhard_timeout_secs = 3", 1)
                 )
             models = tmp / "models.toml"
             models.write_text(config(server.server_port))
@@ -644,7 +668,7 @@ tools = ["read"]
                 for chapter, article, *_ in LESSONS:
                     call_chat(args.bin.resolve(), cwd, models, env, f"/book-write {book_id}/{chapter}/{article}")
                 book = cwd / "docs/books" / book_id
-            verify(book)
+            verify(book, args.web)
             before_export = {k: v for k, v in Mock.counts.items() if k != "other"}
             article_html = book / "chapters/dispatch-work/index.article.html"
             article_md = book / "chapters/handling-retries/readme.article.md"
@@ -658,9 +682,9 @@ tools = ["read"]
             assert article_md.read_bytes() == expected_md
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
-            assert Mock.counts["outline-review"] == (6 if args.web else 4), Mock.counts
+            assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
             assert Mock.counts["outline-patch"] == (4 if args.web else 2), Mock.counts
-            assert Mock.counts["scoped-review"] == 2, Mock.counts
+            assert Mock.counts["scoped-review"] == (6 if args.web else 2), Mock.counts
             assert [Mock.counts[lesson[1]] for lesson in LESSONS] == [2, 1, 1, 2], Mock.counts
             print(f"PASS {book} {dict(Mock.counts)}")
     finally:

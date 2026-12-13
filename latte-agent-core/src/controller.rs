@@ -361,7 +361,7 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
             } => {
                 let _ = self.event_tx.send(ChatEvent::Status {
                     message: format!(
-                        "⏳ {} 的模型调用（{}）已超过 {}s 未返回——多为厂商慢速生成或大上下文，不是卡死，仍在等待",
+                        "⏳ {} 的模型调用（{}）已超过 {}s 未返回，仍在等待模型响应",
                         meta.role, model_id, elapsed_secs
                     ),
                 });
