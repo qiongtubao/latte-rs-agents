@@ -2865,9 +2865,9 @@ fn validate_stages(outline: &Outline, survey: Option<&Survey>) -> Result<(), Str
     let missing = missing_stages(outline);
     if !missing.is_empty() {
         // A missing entry article can also account for a missing stage.
-        // Prefer actionable citation gaps, but never accept a missing stage.
+        // Prefer actionable entry or citation gaps, but never accept a missing stage.
         if let Some(survey) = survey {
-            planning::check_source_gaps(survey, outline)?;
+            planning::check_repairable_gaps(survey, outline)?;
         }
         if missing.contains("entry") {
             return Err("第一篇必须覆盖操作入口 entry".into());

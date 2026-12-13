@@ -331,6 +331,7 @@ fn sources(article: &Article) -> impl Iterator<Item = &Source> {
 // never conceal the loss of another one with the same caller.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
+    EntryStage,
     Experiment(String),
     Definition(String),
     Call(String, String),
@@ -463,9 +464,14 @@ impl Gaps {
         let missing = missing_stages(outline);
         let stage_hint = if missing.is_empty() {
             String::new()
+        } else if self.missing.is_empty() {
+            format!(
+                "仍缺阶段 {}。请在本批补齐，entry 必须在第一篇。",
+                missing.into_iter().collect::<Vec<_>>().join("、")
+            )
         } else {
             format!(
-                "仍缺阶段 {}。分批时保留已覆盖阶段，最迟在补齐最后一处源码引文时补齐全部阶段。entry 必须在第一篇。",
+                "仍缺阶段 {}。分批时保留已覆盖阶段，最迟在补齐最后一处源码引文时补齐全部阶段。第一篇补入入口调用点时必须同时标注 entry。",
                 missing.into_iter().collect::<Vec<_>>().join("、")
             )
         };
@@ -513,9 +519,9 @@ impl Gaps {
     }
 }
 
-pub(super) fn check_source_gaps(survey: &Survey, outline: &Outline) -> Result<(), String> {
+pub(super) fn check_repairable_gaps(survey: &Survey, outline: &Outline) -> Result<(), String> {
     let report = gaps(survey, outline)?;
-    if report.missing.is_empty() {
+    if report.missing.is_empty() && !report.issues.contains(&Gap::EntryStage) {
         return Ok(());
     }
     report.verdict()
@@ -634,6 +640,25 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                     cited.push(a.key.clone());
                     !compare || group.accepts_contrast(a)
                 });
+            // Once the first article owns the pinned entry call, inserting
+            // another article ahead of it would reopen that call gap.
+            if let Some(article) = articles.first().filter(|article| {
+                first
+                    && accepted
+                    && article
+                        .coverage
+                        .as_ref()
+                        .is_some_and(|c| !c.stages.iter().any(|s| s == "entry"))
+            }) {
+                if !report.issues.insert(Gap::EntryStage) {
+                    continue;
+                }
+                report.edits.insert(article.key.clone());
+                report.messages.push(format!(
+                    "第一篇 {} 已引用 {name} 的入口调用点，需在 coverage.stages 中包含 entry",
+                    article.key
+                ));
+            }
             if !accepted {
                 if !cited.is_empty() {
                     report
@@ -946,6 +971,76 @@ mod tests {
             .clear();
         let invalid = verdict(validate_outline(cwd, &s, &mut outline, &Default::default()));
         assert!(gap_review(&draft, &raw, &invalid).is_none());
+    }
+
+    #[tokio::test]
+    async fn pinned_entry_requires_its_stage_and_can_recover_a_stranded_checkpoint() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None,
+            entry: Some("main".into()),
+            compare: None,
+            experiment: None,
+            cases: None,
+            terms: vec!["main".into()],
+            edges: vec![["main".into(), "step1".into()]],
+        });
+        let raw = compact(&s).unwrap();
+        let mut branch = article("dispatch", 1, &["branch"]);
+        branch["coverage"]["contrast"] = json!({"condition":"清空缓存","observe":"读取后端"});
+        let make = |promise: &str, articles: Vec<Value>| {
+            json!({"title":"跟踪请求","promise":promise,
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":articles}]}]}).to_string()
+        };
+        let review = |draft: &str| {
+            let mut outline: Outline = decode(draft).unwrap();
+            let status = verdict(
+                validate_outline(cwd, &s, &mut outline, &Default::default())
+                    .and_then(|_| check(&s, &outline)),
+            );
+            gap_review(draft, &raw, &status).expect("entry must be locally repairable")
+        };
+        let last = article("finish", 9, &["state", "result"]);
+        let draft = make(
+            "跟踪 main 到 step8 的流程",
+            vec![branch.clone(), last.clone()],
+        );
+        let mut open = article("open", 0, &["state"]);
+        let insert = |a: &Value| {
+            let patch = json!({"articles":[],"insertions":[{"anchor":"dispatch","position":"before","article":a}]});
+            review(&draft).apply(
+                cwd,
+                &draft,
+                &raw,
+                &patch.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        assert!(insert(&open).unwrap_err().contains("entry"));
+        let stranded = make("跟踪 main 的流程", vec![open.clone(), branch, last]);
+        open["coverage"]["stages"] = json!(["entry"]);
+        assert!(insert(&open).is_ok());
+        let repair = review(&stranded);
+        let apply = |edit: Value| {
+            repair.apply(
+                cwd,
+                &stranded,
+                &raw,
+                &json!({"articles":[edit]}).to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        let mut edit = json!({"key":"open","coverage":open["coverage"]});
+        let fixed: Outline = decode(&apply(edit.clone()).unwrap()).unwrap();
+        check(&s, &fixed).unwrap();
+        assert!(missing_stages(&fixed).is_empty());
+        edit["title"] = json!("无关改动");
+        assert!(apply(edit).unwrap_err().contains("只允许修订 coverage"));
     }
 
     #[tokio::test]
