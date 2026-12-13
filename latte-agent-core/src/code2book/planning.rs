@@ -395,11 +395,17 @@ impl Gaps {
         if !improved || unfinished {
             return next.verdict();
         }
+        // Only outstanding citations allow another insertion. Preserve stages
+        // already covered, and require all stages on the last source batch.
+        let original: Outline = decode(original_draft)?;
+        if next.missing.is_empty() || !missing_stages(outline).is_subset(&missing_stages(&original))
+        {
+            validate_stages(outline, None)?;
+        }
         // A batch can close a gap while slipping in a redundant article. Undo
         // each change in isolation: at least one resolved gap must reopen.
         // This only scans the in-memory survey (at most 24 articles).
         if changed.len() > 1 {
-            let original: Outline = decode(original_draft)?;
             for key in changed {
                 let prior = outline_articles(&original).find(|a| a.key == *key);
                 let reverted = outline_articles(outline)
@@ -459,7 +465,7 @@ impl Gaps {
             String::new()
         } else {
             format!(
-                "本批需同时补齐阶段 {}。entry 必须在第一篇。",
+                "仍缺阶段 {}。分批时保留已覆盖阶段，最迟在补齐最后一处源码引文时补齐全部阶段。entry 必须在第一篇。",
                 missing.into_iter().collect::<Vec<_>>().join("、")
             )
         };
@@ -915,7 +921,7 @@ mod tests {
                 .repair_prompt(cwd, &draft, &raw, None, &Default::default())
                 .unwrap()
                 .unwrap()
-                .contains("同时补齐阶段 entry")
+                .contains("仍缺阶段 entry")
         );
         let apply = |stage: &str| {
             let patch = json!({"articles":[],"insertions":[{"anchor":"dispatch","position":"before","prerequisite":true,"article":article("open",0,&[stage])}]});
@@ -940,6 +946,72 @@ mod tests {
             .clear();
         let invalid = verdict(validate_outline(cwd, &s, &mut outline, &Default::default()));
         assert!(gap_review(&draft, &raw, &invalid).is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_insertions_resume_before_result_and_require_it_to_finish() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let s: Survey = decode(&raw).unwrap();
+        let mut branch = article("dispatch", 1, &["branch"]);
+        branch["coverage"]["contrast"] = json!({"condition":"清空缓存","observe":"读取后端"});
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 到 step8 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[branch, article("store", 2, &["state"])]}]}]}).to_string();
+        let check_draft = |draft: &str| {
+            let mut outline: Outline = decode(draft).unwrap();
+            verdict(
+                validate_outline(cwd, &s, &mut outline, &Default::default())
+                    .and_then(|_| check(&s, &outline)),
+            )
+        };
+        let apply = |draft: &str, item: Value| {
+            let review = gap_review(draft, &raw, &check_draft(draft)).unwrap();
+            review.apply(
+                cwd,
+                draft,
+                &raw,
+                &json!({"articles":[],"insertions":[item]}).to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        let entry =
+            json!({"anchor":"dispatch","position":"before","article":article("open",0,&["entry"])});
+        let mut malformed = entry.clone();
+        malformed["article"]["coverage"]["observe"] = json!("");
+        assert!(apply(&draft, malformed).is_err());
+        let mut covered: Value = decode(&draft).unwrap();
+        covered["parts"][0]["chapters"][0]["articles"][0]["coverage"]["stages"] =
+            json!(["entry", "branch"]);
+        let displaced =
+            json!({"anchor":"dispatch","position":"before","article":article("open",0,&["state"])});
+        assert!(
+            apply(&covered.to_string(), displaced)
+                .unwrap_err()
+                .contains("第一篇")
+        );
+        let partial = apply(&draft, entry).unwrap();
+        let status = check_draft(&partial);
+        assert!(status.contains("剩余缺口数 1") && status.contains("step8"));
+        let history = vec![("check".into(), None, status)];
+        assert!(pending_gap_repair(&history, Some(1), &partial, &raw));
+        let finish = |stage: &str| json!({"anchor":"store","position":"after","article":article("finish",8,&[stage])});
+        assert!(
+            apply(&partial, finish("state"))
+                .unwrap_err()
+                .contains("result")
+        );
+        let done = apply(&partial, finish("result")).unwrap();
+        assert!(check_draft(&done).starts_with("VERDICT: PASS"));
+        let outline: Outline = decode(&done).unwrap();
+        assert_eq!(
+            outline_articles(&outline)
+                .map(|a| a.key.as_str())
+                .collect::<Vec<_>>(),
+            ["open", "dispatch", "store", "finish"]
+        );
     }
 
     #[tokio::test]

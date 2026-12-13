@@ -1640,9 +1640,11 @@ impl OutlineReview {
             scope.as_slice()
         };
         planning::insert(&mut outline, allowed, insertions)?;
-        validate_outline(cwd, &survey, &mut outline, inventory)?;
         if let Some(gaps) = &self.gap_repair {
+            validate_outline_articles(cwd, &survey, &mut outline, inventory)?;
             gaps.validate_progress(&survey, &outline, draft, &changed)?;
+        } else {
+            validate_outline(cwd, &survey, &mut outline, inventory)?;
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.
@@ -2806,11 +2808,7 @@ fn missing_stages(outline: &Outline) -> BTreeSet<&'static str> {
     missing
 }
 
-fn validate_coverage(
-    outline: &Outline,
-    required: bool,
-    survey: Option<&Survey>,
-) -> Result<(), String> {
+fn validate_experiments(outline: &Outline, required: bool) -> Result<(), String> {
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
@@ -2856,6 +2854,14 @@ fn validate_coverage(
             }
         }
     }
+    Ok(())
+}
+
+fn validate_stages(outline: &Outline, survey: Option<&Survey>) -> Result<(), String> {
+    // Older books without a coverage contract can omit experiments entirely.
+    if outline_articles(outline).all(|a| a.coverage.is_none()) {
+        return Ok(());
+    }
     let missing = missing_stages(outline);
     if !missing.is_empty() {
         // A missing entry article can also account for a missing stage.
@@ -2875,6 +2881,16 @@ fn validate_coverage(
 }
 
 fn validate_outline(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    inventory: &EvidenceInventory,
+) -> Result<(), String> {
+    validate_outline_articles(cwd, survey, outline, inventory)?;
+    validate_stages(outline, Some(survey))
+}
+
+fn validate_outline_articles(
     cwd: &Path,
     survey: &Survey,
     outline: &mut Outline,
@@ -2945,7 +2961,7 @@ fn validate_outline(
     if article_keys.len() < 2 || article_keys.len() > 24 {
         return Err("首版每本书需要 2–24 篇文章".into());
     }
-    validate_coverage(outline, survey.coverage_contract.is_some(), Some(survey))
+    validate_experiments(outline, survey.coverage_contract.is_some())
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
@@ -4048,8 +4064,11 @@ mod outline_repair_tests {
         let mut outline: Outline = serde_json::from_value(json!({"title":"小书","promise":"跟踪请求",
             "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[article("one"),article("two")]}]}]})).unwrap();
-        assert!(validate_coverage(&outline, false, None).is_ok());
-        assert!(validate_coverage(&outline, true, None).is_err());
+        let validate = |outline: &Outline, required| {
+            validate_experiments(outline, required).and_then(|_| validate_stages(outline, None))
+        };
+        assert!(validate(&outline, false).is_ok());
+        assert!(validate(&outline, true).is_err());
         let articles = &mut outline.parts[0].chapters[0].articles;
         articles[0].coverage = Some(Coverage {
             contrast: None,
@@ -4063,20 +4082,16 @@ mod outline_repair_tests {
             condition: "写入数据".into(),
             observe: "查看输出".into(),
         });
-        assert!(
-            validate_coverage(&outline, true, None)
-                .unwrap_err()
-                .contains("result")
-        );
+        assert!(validate(&outline, true).unwrap_err().contains("result"));
         outline.parts[0].chapters[0].articles[1]
             .coverage
             .as_mut()
             .unwrap()
             .stages
             .push("result".into());
-        assert!(validate_coverage(&outline, true, None).is_ok());
+        assert!(validate(&outline, true).is_ok());
         outline.parts[0].chapters[0].articles.reverse();
-        assert!(validate_coverage(&outline, true, None).is_err());
+        assert!(validate(&outline, true).is_err());
     }
 
     #[test]
