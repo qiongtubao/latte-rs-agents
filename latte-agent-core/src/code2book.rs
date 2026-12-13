@@ -12,7 +12,7 @@ use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 
 mod planning;
-pub(crate) use planning::gap_review;
+pub(crate) use planning::{gap_review, pending_gap_repair};
 
 const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;
@@ -1559,6 +1559,11 @@ impl OutlineReview {
         {
             return Err("补丁缺少待修文章".into());
         }
+        let changed = patches
+            .keys()
+            .cloned()
+            .chain(insertions.iter().map(|item| item.article.key.clone()))
+            .collect();
         let survey: Survey = decode(survey)?;
         let mut retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
         for article in outline
@@ -1636,8 +1641,8 @@ impl OutlineReview {
         };
         planning::insert(&mut outline, allowed, insertions)?;
         validate_outline(cwd, &survey, &mut outline, inventory)?;
-        if self.gap_repair.is_some() {
-            planning::check(&survey, &outline)?;
+        if let Some(gaps) = &self.gap_repair {
+            gaps.validate_progress(&survey, &outline, &changed)?;
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.

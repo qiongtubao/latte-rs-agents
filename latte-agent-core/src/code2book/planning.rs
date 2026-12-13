@@ -327,11 +327,22 @@ fn sources(article: &Article) -> impl Iterator<Item = &Source> {
     std::iter::once(&article.source).chain(&article.supporting_sources)
 }
 
+// Track identity separately from feedback text. Fixing one branch must
+// never conceal the loss of another one with the same caller.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    Experiment(String),
+    Definition(String),
+    Call(String, String),
+    Contrast(String, String),
+}
+
 // Rebuild authority from the pinned survey, never from model-supplied keys
 // or human-readable verdict text.
 #[derive(Default)]
 pub(super) struct Gaps {
     messages: Vec<String>,
+    issues: BTreeSet<Gap>,
     edits: BTreeSet<String>,
     missing: BTreeSet<String>,
 }
@@ -341,8 +352,51 @@ impl Gaps {
         if self.messages.is_empty() {
             Ok(())
         } else {
-            Err(format!("链路缺口\n{}", self.messages.join("\n")))
+            Err(format!(
+                "链路缺口\n剩余缺口数 {}\n{}",
+                self.issues.len(),
+                self.messages.join("\n")
+            ))
         }
+    }
+
+    // A partially corrected draft is only a checkpoint. CheckOutline and
+    // SaveOutline still require every issue to be resolved.
+    pub(super) fn validate_progress(
+        &self,
+        survey: &Survey,
+        outline: &Outline,
+        changed: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        // Removing the branch label would hide an experiment even though
+        // another article can still satisfy the book-wide branch requirement.
+        for article in outline_articles(outline).filter(|a| changed.contains(&a.key)) {
+            if self.issues.contains(&Gap::Experiment(article.key.clone()))
+                && !article
+                    .coverage
+                    .as_ref()
+                    .is_some_and(|c| c.stages.iter().any(|s| s == "branch") && c.contrast.is_some())
+            {
+                return Err(format!(
+                    "文章 {} 需保留 branch 并补全 contrast",
+                    article.key
+                ));
+            }
+        }
+        let next = gaps(survey, outline)?;
+        if next.issues.is_empty() {
+            return Ok(());
+        }
+        let improved = next.issues.len() < self.issues.len() && next.issues.is_subset(&self.issues);
+        let unfinished = outline_articles(outline)
+            .filter(|a| changed.contains(&a.key))
+            .any(|a| {
+                next.edits.contains(&a.key) || sources(a).any(|s| next.missing.contains(&s.symbol))
+            });
+        if !improved || unfinished {
+            return next.verdict();
+        }
+        Ok(())
     }
 
     pub(super) fn prompt(
@@ -385,7 +439,7 @@ impl Gaps {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -430,6 +484,7 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
             .as_ref()
             .is_some_and(|c| c.stages.iter().any(|s| s == "branch") && c.contrast.is_none())
         {
+            report.issues.insert(Gap::Experiment(a.key.clone()));
             report.edits.insert(a.key.clone());
             gaps.push(format!(
                 "{} 缺少 branch 的 contrast 对照条件与观察结果",
@@ -469,6 +524,7 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
             })
         });
         if !cited {
+            report.issues.insert(Gap::Definition((*name).to_owned()));
             report.missing.insert((*name).to_owned());
             for article in &articles {
                 if tokens(&article.title).contains(name)
@@ -522,6 +578,9 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
                 });
             if !accepted {
                 if !cited.is_empty() {
+                    report
+                        .issues
+                        .insert(Gap::Contrast(name.clone(), callee.clone()));
                     report.edits.extend(cited);
                     if reported_contrast {
                         continue;
@@ -529,6 +588,9 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
                     reported_contrast = true;
                     gaps.push(format!("{name} → {callee} 的 branch 篇需在同一篇给出匹配的两组条件和观察点（contrast）。{}",group.experiment.as_deref().unwrap_or_default()));
                 } else {
+                    report
+                        .issues
+                        .insert(Gap::Call(name.clone(), callee.clone()));
                     report.missing.insert(name.clone());
                     for article in articles.iter().take(if first { 1 } else { articles.len() }) {
                         if first || sources(article).any(|s| s.symbol == *name) {
@@ -552,12 +614,35 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
     Ok(report)
 }
 
+// A recorded loop metric means the engine already charged the rejection
+// and scheduled a repair. Never charge the same check twice on resume.
+pub(crate) fn pending_gap_repair(
+    completed: &[(String, Option<String>, String)],
+    metric: Option<i64>,
+    draft: &str,
+    survey: &str,
+) -> bool {
+    let Some((step, _, verdict)) = completed.last() else {
+        return false;
+    };
+    if step != "check" || metric.is_none() {
+        return false;
+    }
+    gap_review(draft, survey, verdict)
+        .and_then(|r| r.gap_repair)
+        .is_some_and(|report| Some(report.issues.len() as i64) == metric)
+}
+
 pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<OutlineReview> {
     let reason = verdict.strip_prefix("VERDICT: REJECT\n链路缺口\n")?;
     let outline: Outline = decode(draft).ok()?;
     let survey: Survey = decode(survey).ok()?;
     let report = gaps(&survey, &outline).ok()?;
-    if report.messages.is_empty() || reason != report.messages.join("\n") {
+    // Older checkpoints predate the numeric progress marker.
+    let body = report.messages.join("\n");
+    if report.messages.is_empty()
+        || (reason != body && reason != format!("剩余缺口数 {}\n{body}", report.issues.len()))
+    {
         return None;
     }
     Some(OutlineReview {
@@ -588,7 +673,7 @@ pub(super) struct Insertion {
     position: Position,
     #[serde(default)]
     prerequisite: bool,
-    article: Article,
+    pub(super) article: Article,
 }
 
 pub(super) fn insert(
@@ -757,6 +842,67 @@ mod tests {
         assert!(matches(&a));
         a["coverage"]["condition"] = json!("设置 tcache:false 并清空线程缓存");
         assert!(!matches(&a));
+    }
+
+    #[tokio::test]
+    async fn partial_repairs_shrink_scope_without_approving_an_incomplete_draft() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let first = article("open", 0, &["entry", "branch"]);
+        let next = article("dispatch", 1, &["branch", "state"]);
+        let last = article("finish", 9, &["result"]);
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 的流程","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[first,next,last]}]}]}).to_string();
+        let status = |raw: &str| verdict(check(&survey, &decode(raw).unwrap()));
+        let start = status(&draft);
+        assert!(start.contains("剩余缺口数 2"));
+        let legacy = start.replace("剩余缺口数 2\n", "");
+        assert!(gap_review(&draft, &raw, &legacy).is_some());
+        let patch = |base: &str, article: &Value| {
+            let review = gap_review(base, &raw, &status(base)).unwrap();
+            let update =
+                json!({"articles":[{"key":article["key"],"coverage":article["coverage"]}]});
+            review.apply(
+                cwd,
+                base,
+                &raw,
+                &update.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        let mut bad = first.clone();
+        bad["coverage"]["stages"] = json!(["entry"]);
+        assert!(patch(&draft, &bad).unwrap_err().contains("保留 branch"));
+        let mut fixed = first;
+        fixed["coverage"]["contrast"] = json!({"condition":"清空缓存后提交","observe":"读取后端"});
+        let partial = patch(&draft, &fixed).unwrap();
+        let remaining = status(&partial);
+        assert!(remaining.starts_with("VERDICT: REJECT") && remaining.contains("剩余缺口数 1"));
+        let mut history = vec![(
+            "check".to_string(),
+            Some("outline_check".to_string()),
+            remaining.clone(),
+        )];
+        assert!(pending_gap_repair(&history, Some(1), &partial, &raw));
+        assert!(!pending_gap_repair(&history, Some(2), &partial, &raw));
+        assert!(!pending_gap_repair(&history, None, &partial, &raw));
+        assert!(!pending_gap_repair(&history, Some(1), &draft, &raw));
+        history.push((
+            "draft".into(),
+            Some("outline_draft".into()),
+            partial.clone(),
+        ));
+        assert!(!pending_gap_repair(&history, Some(1), &partial, &raw));
+        assert!(!remaining.contains("open 缺少"));
+        assert!(gap_review(&partial, &raw, &start).is_none());
+        assert!(patch(&partial, &fixed).unwrap_err().contains("未经授权"));
+        let mut second = next;
+        second["coverage"]["contrast"] = json!({"condition":"重复投递","observe":"检查去重记录"});
+        let done = patch(&partial, &second).unwrap();
+        assert_eq!(status(&done), "VERDICT: PASS");
+        assert!(outline_review_targets(&done, None, None).is_none());
     }
 
     #[tokio::test]

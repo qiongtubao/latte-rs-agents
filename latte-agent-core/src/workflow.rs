@@ -15203,6 +15203,12 @@ async fn run_workflow_serial(
             last_output = output.clone();
         }
         if wf.name == "book_outline" {
+            if let Some((draft, survey)) = vars.get("outline_draft").zip(vars.get("survey")) {
+                let metric = state.loop_iters.get("check").and_then(|(_, metric)| *metric);
+                if crate::code2book::pending_gap_repair(&state.completed, metric, draft, survey) {
+                    done_steps.remove("draft");
+                }
+            }
             let review = vars.get("outline_draft").zip(vars.get("outline_review"))
                 .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review));
             if !review.as_ref().is_some_and(|review| review.approved()) {

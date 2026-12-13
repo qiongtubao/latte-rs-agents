@@ -41,6 +41,8 @@ loop_verdict_values = ["PASS", "REJECT"]
 loop_back_to = "draft"
 loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3
+loop_progress_marker = "剩余缺口数 "
+max_iterations_on_progress = 6
 
 [[steps]]
 id = "review_evidence"

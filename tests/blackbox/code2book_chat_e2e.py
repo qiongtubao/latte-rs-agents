@@ -73,6 +73,11 @@ def book_fixture(independent=False):
                    {"write_after": ["import-plan"]} if i == 3 else {}),
             )],
         ))
+    if independent:
+        chapters[3]["articles"][0]["coverage"].update(
+            stages=["branch", "result"],
+            contrast=dict(condition="保留当前运行标识", observe="当前结果能正常写入"),
+        )
     return {
         "title": TITLE,
         "promise": "跟一次真实操作理解项目入口：从 Web Chat 提交 /learn-plan，到确认导入、派发父子任务，最后看重做时如何忽略旧结果。",
@@ -194,15 +199,24 @@ class Mock(BaseHTTPRequestHandler):
             else:
                 content = "VERDICT: PASS\n入门读者能用示例独立解释分支与执行结果，注释与给定代码一致。"
         elif "仅修订链路缺口" in prompt:
-            assert "index 缺少 branch 的 contrast" in prompt
             self.counts["gap-patch"] += 1
-            article = book_fixture(independent=True)["parts"][1]["chapters"][0]["articles"][0]
-            assert LESSONS[0][3] not in prompt and LESSONS[3][3] not in prompt
-            patch = {key: article[key] for key in ("key", "coverage")}
-            if self.counts["gap-patch"] == 1:
-                patch["title"] = "不应越权改标题"
+            batch = self.counts["gap-patch"]
+            assert LESSONS[0][3] not in prompt
+            assert "readme 缺少 branch 的 contrast" in prompt
+            if batch <= 2:
+                assert "index 缺少 branch 的 contrast" in prompt
+                article = book_fixture(independent=True)["parts"][1]["chapters"][0]["articles"][0]
+                patch = {key: article[key] for key in ("key", "coverage")}
+                if batch == 1:
+                    patch["title"] = "不应越权改标题"
+                else:
+                    assert "本轮只允许修订 coverage" in prompt
             else:
-                assert "本轮只允许修订 coverage" in prompt
+                # The first valid batch is already checkpointed. Only the
+                # remaining article may be requested by the next repair.
+                assert "index 缺少" not in prompt and LESSONS[2][3] not in prompt
+                article = book_fixture(independent=True)["parts"][1]["chapters"][1]["articles"][0]
+                patch = {key: article[key] for key in ("key", "coverage")}
             content = json.dumps({"articles": [patch]}, ensure_ascii=False)
         elif "仅修订审阅点名的文章" in prompt:
             self.counts["outline-patch"] += 1
@@ -242,6 +256,7 @@ class Mock(BaseHTTPRequestHandler):
                 outline["promise"] = "读完能掌握各个模块、插件扩展和工作流执行全过程。"
             elif not self.server.fail_first_review:
                 del outline["parts"][1]["chapters"][0]["articles"][0]["coverage"]["contrast"]
+                del outline["parts"][1]["chapters"][1]["articles"][0]["coverage"]["contrast"]
             content = json.dumps(outline, ensure_ascii=False)
         elif "分析大纲审阅为何暂停" in prompt:
             assert "PASS 与 EVIDENCE 冲突" in prompt
@@ -824,7 +839,7 @@ tools = ["read"]
                     assert report["pages"] == expected
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
-            assert Mock.counts["gap-patch"] == (0 if args.web else 2), Mock.counts
+            assert Mock.counts["gap-patch"] == (0 if args.web else 3), Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
             assert Mock.counts["outline-patch"] == (4 if args.web else 2), Mock.counts
             assert Mock.counts["scoped-review"] == (6 if args.web else 2), Mock.counts
