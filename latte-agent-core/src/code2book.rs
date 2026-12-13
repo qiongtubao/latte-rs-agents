@@ -1146,6 +1146,60 @@ fn review_sources_for(
     Ok(sources)
 }
 
+// A changed title or narrower question need not discard verified excerpts.
+// For a moved range, require the same unique pinned definition (a matching
+// name alone could be a different call site or overload).
+fn same_review_target(
+    cwd: &Path,
+    revision: &str,
+    old: &Source,
+    new: &Source,
+) -> Result<bool, String> {
+    if old.path != new.path || old.symbol != new.symbol {
+        return Ok(false);
+    }
+    if old.start == new.start && old.end == new.end {
+        return Ok(true);
+    }
+    let raw = pinned_source_text(cwd, revision, &old.path, MAX_TARGET_SOURCE_BYTES)?;
+    let span = covering_definition(&raw, old)?;
+    Ok(span.is_some() && span == covering_definition(&raw, new)?)
+}
+
+// Rebuild visible snippets from Git, never from the writer's patch. The
+// previous verdict, pending requests and request history belong to the old draft.
+fn seed_revised_evidence(
+    cwd: &Path,
+    revision: &str,
+    draft: &str,
+    scope: &[String],
+    evidence: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let mut snippets = BTreeMap::<String, Vec<Value>>::new();
+    for (article, sources) in review_sources_for(cwd, revision, draft, None)? {
+        if !scope.contains(&article) {
+            continue;
+        }
+        for source in sources {
+            let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?;
+            let code = excerpt_from_text(&raw, &source)?;
+            let kind = evidence_kind(&raw, &source)?;
+            snippets
+                .entry(article.clone())
+                .or_default()
+                .push(json!({"source":source,"code":code,"kind":kind}));
+        }
+    }
+    if !snippets.is_empty() {
+        if compact(&snippets)?.len() > MAX_REVIEW_SOURCE_BYTES {
+            return Err("复用的补证超过审阅输入上限".into());
+        }
+        evidence.insert("$supplement_version".into(), json!(outline_version(draft)));
+        evidence.insert("$supplemental".into(), json!(snippets));
+    }
+    Ok(())
+}
+
 fn canonical_review_sources(
     outline: &Outline,
     sources: ReviewSources,
@@ -1410,6 +1464,8 @@ impl OutlineReview {
         if patches.len() != scope.len() {
             return Err("补丁缺少待修文章".into());
         }
+        let survey: Survey = decode(survey)?;
+        let mut retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
         for article in outline
             .parts
             .iter_mut()
@@ -1427,6 +1483,11 @@ impl OutlineReview {
                 {
                     return Err(format!("文章 {} 没有发生修订", article.key));
                 }
+                if retained.contains_key(&article.key)
+                    && !same_review_target(cwd, &survey.revision, &article.source, &edit.source)?
+                {
+                    retained.remove(&article.key);
+                }
                 article.title = edit.title;
                 article.question = edit.question;
                 article.source = edit.source;
@@ -1438,10 +1499,8 @@ impl OutlineReview {
         if !patches.is_empty() {
             return Err("待修文章在草稿中不存在".into());
         }
-        let survey: Survey = decode(survey)?;
         validate_outline(cwd, &survey, &mut outline, inventory)?;
-        let mut retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
-        retained.retain(|article, _| !scope.contains(article));
+        let retained = canonical_review_sources(&outline, retained)?;
         let snapshot = outline_snapshot(&outline, inventory, Some(scope))?;
         if retained.is_empty() {
             return Ok(snapshot);
@@ -3172,21 +3231,23 @@ pub(crate) async fn execute(
                 }
                 evidence.insert(article.key.clone(), entry);
             }
-            if let Some(record) = vars.get("outline_review") {
-                if let Some(review) =
-                    outline_review_for(draft, record).filter(OutlineReview::needs_evidence)
-                {
-                    supplement_review_evidence(
-                        cwd,
-                        draft,
-                        record,
-                        &review,
-                        &survey,
-                        vars.get("outline_evidence").map(String::as_str),
-                        &mut evidence,
-                    )
-                    .await?;
-                }
+            if let Some((record, review)) = vars.get("outline_review").and_then(|record| {
+                outline_review_for(draft, record)
+                    .filter(OutlineReview::needs_evidence)
+                    .map(|review| (record, review))
+            }) {
+                supplement_review_evidence(
+                    cwd,
+                    draft,
+                    record,
+                    &review,
+                    &survey,
+                    vars.get("outline_evidence").map(String::as_str),
+                    &mut evidence,
+                )
+                .await?;
+            } else if let Some(scope) = &revised {
+                seed_revised_evidence(cwd, &survey.revision, draft, scope, &mut evidence)?;
             }
             encode(&evidence)
         }
@@ -3707,6 +3768,67 @@ mod outline_repair_tests {
                 )
                 .is_err()
         );
+        // A scoped edit can reuse verified evidence independently of the
+        // repair inventory, including code outside the initial survey.
+        let revision = decode::<Survey>(&survey).unwrap().revision;
+        let evidence = json!({
+            "$supplement_version": outline_version(&draft),
+            "$supplement_unresolved": {"deliver":["obsolete"]},
+            "$supplemental": {"deliver":[{"source":{
+                "path":"src/controller.rs","symbol":"submit_input","start":1,"end":3,
+                "definition":{"start":1,"end":3}},
+                "code":["fn submit_input() {","    tx.send(message);","}"]}]}
+        });
+        let mut edit: Value = decode(&patch).unwrap();
+        edit["articles"][0]["supporting_sources"] = json!([]);
+        edit["articles"][0]["source"]["end"] = json!(2);
+        let revise = |change: &Value, prior: &Value| {
+            review.apply(
+                cwd,
+                &draft,
+                &survey,
+                &change.to_string(),
+                &inventory,
+                Some(&prior.to_string()),
+            )
+        };
+        let updated = revise(&edit, &evidence).unwrap();
+        let mut seeded = BTreeMap::new();
+        seed_revised_evidence(cwd, &revision, &updated, &["deliver".into()], &mut seeded).unwrap();
+        assert_eq!(
+            seeded["$supplement_version"],
+            json!(outline_version(&updated))
+        );
+        assert!(!seeded.contains_key("$supplement_unresolved"));
+        assert_eq!(
+            seeded["$supplemental"]["deliver"][0]["code"][1],
+            "    tx.send(message);"
+        );
+        let retained =
+            review_sources_for(cwd, &revision, &updated, Some(&encode(&seeded).unwrap())).unwrap();
+        let retained = canonical_review_sources(&decode(&updated).unwrap(), retained).unwrap();
+        assert_eq!(retained["deliver"].len(), 1);
+        let mut invalid = evidence.clone();
+        invalid["$supplemental"]["deliver"][0]["code"][1] = json!("changed();");
+        assert!(
+            revise(&edit, &invalid)
+                .unwrap_err()
+                .contains("与固定版本源码不一致")
+        );
+        invalid["$supplement_version"] = json!(outline_version("other"));
+        assert!(
+            !revise(&edit, &invalid)
+                .unwrap()
+                .contains(RETAINED_REVIEW_SOURCES)
+        );
+        edit["articles"][0]["source"] =
+            json!({"path":"src/api.rs","symbol":"request_status","start":4,"end":4});
+        assert!(
+            !revise(&edit, &evidence)
+                .unwrap()
+                .contains(RETAINED_REVIEW_SOURCES)
+        );
+
         let mut too_long: Value = decode(&patch).unwrap();
         too_long["articles"][0]["supporting_sources"][0]["end"] = json!(49);
         let error = review

@@ -4680,6 +4680,22 @@ fn is_book_article(task: &Task) -> bool {
     task.task_type.as_deref() == Some("code2book_article")
 }
 
+// Both dispatch checks must agree. Only a read/read overlap is harmless.
+// An article may never write another article's input or output.
+fn independent_book_articles(a: &Task, b: &Task) -> bool {
+    if !is_book_article(a) || !is_book_article(b) {
+        return false;
+    }
+    let (Some(left), Some(right)) = (&a.artifact_paths, &b.artifact_paths) else {
+        return false;
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && first_path_overlap(left, right).is_none()
+        && first_path_overlap(left, &b.paths).is_none()
+        && first_path_overlap(right, &a.paths).is_none()
+}
+
 fn task_writes_nothing(task: &Task) -> bool {
     const MARKERS: &[&str] = &["只读", "readonly", "read-only", "学习", "learning", "调研"];
     task.labels
@@ -4718,15 +4734,8 @@ fn family_running_conflict(store: &TaskStore, id: &str) -> Option<(String, Strin
             if task_writes_nothing(o) {
                 return None;
             }
-            if is_book_article(me) && is_book_article(o) {
-                let mine = me.artifact_paths.as_deref().unwrap_or_default();
-                let theirs = o.artifact_paths.as_deref().unwrap_or_default();
-                if !mine.is_empty()
-                    && !theirs.is_empty()
-                    && first_path_overlap(mine, theirs).is_none()
-                {
-                    return None;
-                }
+            if independent_book_articles(me, o) {
+                return None;
             }
             let mine_paths = task_conflict_paths(me);
             let other_paths = task_conflict_paths(o);
@@ -4822,6 +4831,9 @@ fn path_running_conflict(store: &TaskStore, id: &str) -> Option<(String, (String
     store.list().into_iter().find_map(|other| {
         let theirs = task_conflict_paths(&other);
         if other.id == id || other.state != "in_progress" || theirs.is_empty() {
+            return None;
+        }
+        if independent_book_articles(t, &other) {
             return None;
         }
         first_path_overlap(&mine, &theirs).map(|pair| (other.id.clone(), pair))
@@ -8130,6 +8142,35 @@ mod tests {
         assert!(paths_overlap(&a, &["src/foo".into()]));
         assert!(paths_overlap(&a, &["src/foo/bar.rs".into()]));
         assert_eq!(normalize_declared_path("./src//foo/"), "src/foo");
+    }
+
+    #[test]
+    fn book_articles_share_inputs_but_never_writes_in_either_conflict_check() {
+        let (_dir, mut store) = tmp_store();
+        let parent = make_task(&mut store, "章");
+        let a = make_child(&mut store, &parent, "分配");
+        let b = make_child(&mut store, &parent, "释放");
+        for (task, page) in [(&a, "alloc"), (&b, "free")] {
+            let item = store.get_mut(&task.id).unwrap();
+            item.task_type = Some("code2book_article".into());
+            item.paths = vec!["src/arena.c".into()];
+            item.artifact_paths = Some(vec![format!("docs/{page}.md"), format!("docs/{page}.html")]);
+        }
+        store.get_mut(&a.id).unwrap().set_state("in_progress", "user", None, now_ms());
+        let check = |store: &TaskStore, conflict: bool| {
+            assert_eq!(family_running_conflict(store, &b.id).is_some(), conflict);
+            assert_eq!(path_running_conflict(store, &b.id).is_some(), conflict);
+        };
+        check(&store, false);
+        for path in ["docs/alloc.html", "docs", "src/arena.c"] {
+            store.get_mut(&b.id).unwrap().artifact_paths = Some(vec![path.into()]);
+            check(&store, true);
+        }
+        store.get_mut(&b.id).unwrap().artifact_paths = None;
+        check(&store, true);
+        store.get_mut(&b.id).unwrap().artifact_paths = Some(vec!["docs/free.md".into()]);
+        store.get_mut(&b.id).unwrap().task_type = Some("feature".into());
+        check(&store, true);
     }
 
     #[test]

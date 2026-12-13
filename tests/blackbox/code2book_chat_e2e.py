@@ -61,7 +61,10 @@ def book_fixture(independent=False):
             key=chapter, title=CHAPTERS[i][0], goal=CHAPTERS[i][1], articles=[dict(
                 key=article, title=title, question=question, source=source(path, symbol, lines),
                 after=[LESSONS[i - 1][1]] if i else [],
-                **({"write_after": []} if independent else {}),
+                # The last two articles read the same source. Keep their reading
+                # order but let both start once the import article is complete.
+                **({"write_after": []} if independent else
+                   {"write_after": ["import-plan"]} if i == 3 else {}),
             )],
         ))
     return {
@@ -166,6 +169,8 @@ class Mock(BaseHTTPRequestHandler):
             lesson = next(item for item in LESSONS if item[5] in prompt)
             name = lesson[1]
             self.counts[name] += 1
+            if self.server.fail_first_review and name in ("index", "readme") and self.counts[name] == 1:
+                self.server.writers.wait(timeout=12)
             if name == "import-plan":
                 assert "/tasks/import" in prompt and "post(import_tasks)" in prompt, "reviewed route missing from article material"
             info = source(*lesson[4:])
@@ -396,7 +401,7 @@ def web_flow(binary, cwd, models, env, book_store):
     with log_path.open("w") as log:
         def start_server():
             return subprocess.Popen([binary,"ui","--port",str(port),"--static-dir",str(assets),"--models-config",str(models),"--agents-config",str(models.parent / "agents.toml"),"--model-id","deepseek-v4-flash"], cwd=cwd,
-                env=dict(env,LATTE_DISPATCH_MAX_CONCURRENT="1"),stdout=log,stderr=subprocess.STDOUT)
+                env=dict(env,LATTE_DISPATCH_MAX_CONCURRENT="2"),stdout=log,stderr=subprocess.STDOUT)
 
         process = start_server()
         sid = None
@@ -575,10 +580,11 @@ def web_flow(binary, cwd, models, env, book_store):
             assert all(t.get("doc_path") for t in rows), rows
             articles = [t for t in rows if t["task_type"] == "code2book_article"]
             assert len(articles) == len(LESSONS)
-            ordered = sorted(articles,key=lambda t:t["runs"][0]["started_at"])
-            assert all(lesson[1] in task["doc_path"] for task, lesson in zip(ordered, LESSONS))
-            for earlier, later in zip(ordered, ordered[1:]):
-                assert later["runs"][0]["started_at"] >= earlier["runs"][0]["ended_at"]
+            runs = [next(t for t in articles if lesson[1] in t["doc_path"])["runs"][0]
+                    for lesson in LESSONS]
+            assert runs[1]["started_at"] >= runs[0]["ended_at"], runs
+            assert min(r["started_at"] for r in runs[2:]) >= runs[1]["ended_at"], runs
+            assert max(r["started_at"] for r in runs[2:]) < min(r["ended_at"] for r in runs[2:]), runs
             for task in articles:
                 quoted = urllib.parse.urlencode({"path":task["doc_path"]})
                 with opener.open(prefix + "/api/doc?" + quoted) as response:
@@ -612,6 +618,7 @@ def main():
         ap.error("--web uses temporary board data")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
     server.fail_first_review = args.web
+    server.writers = threading.Barrier(2)
     server.timeout_first_patch = args.web
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
