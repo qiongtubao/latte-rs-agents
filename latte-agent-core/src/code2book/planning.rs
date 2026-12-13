@@ -16,14 +16,31 @@ struct Profile {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-struct Case {
+#[serde(untagged)]
+enum Cases {
+    Structured([ExperimentCase; 2]),
+    // Checkpoints carry their original survey and must stay reproducible.
+    Legacy([LegacyCase; 2]),
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct ExperimentCase {
+    case_id: String,
+    action: String,
+    expected: Expected,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct LegacyCase {
     condition_any: Vec<String>,
     observe_any: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_condition: Vec<String>,
 }
 
-impl Case {
+impl LegacyCase {
     fn matches(&self, condition: &str, observe: &str) -> bool {
         let contains = |text: &str, options: &[String]| {
             let words = tokens(text);
@@ -65,7 +82,7 @@ struct Group {
     #[serde(default)]
     experiment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cases: Option<[Case; 2]>,
+    cases: Option<Cases>,
     terms: Vec<String>,
     edges: Vec<[String; 2]>,
 }
@@ -80,6 +97,28 @@ pub(super) struct Route {
 }
 
 impl Route {
+    fn experiment_groups<'a>(&'a self, article: &Article) -> Vec<&'a Group> {
+        self.groups
+            .iter()
+            .filter(|group| {
+                matches!(group.cases, Some(Cases::Structured(_)))
+                    && group
+                        .compare
+                        .as_ref()
+                        .is_some_and(|name| sources(article).any(|s| s.symbol == *name))
+            })
+            .collect()
+    }
+
+    pub(super) fn review_cases(&self, article: &Article) -> Option<Value> {
+        let cases = self
+            .experiment_groups(article)
+            .into_iter()
+            .filter_map(|group| group.cases.as_ref())
+            .collect::<Vec<_>>();
+        (!cases.is_empty()).then(|| json!(cases))
+    }
+
     fn promised(&self, text: &str) -> Vec<&Group> {
         let words = tokens(text);
         let mentions = |s: &str| {
@@ -211,6 +250,20 @@ pub(super) fn discover(
         profile.markers.iter().all(|p| tracked.contains(p.as_str()))
     };
     if identified || markers_present {
+        for group in &profile.groups {
+            if let Some(Cases::Structured([a, b])) = &group.cases {
+                if group.compare.is_none()
+                    || a.case_id == b.case_id
+                    || [a, b].iter().any(|case| {
+                        !identifier(&case.case_id)
+                            || case.action.trim().is_empty()
+                            || !identifier(&case.expected.symbol)
+                    })
+                {
+                    return Err(format!("无效的实验对照配置 {:?}", group.compare));
+                }
+            }
+        }
         route.groups = profile.groups;
     }
     let mut queue = VecDeque::new();
@@ -315,24 +368,98 @@ pub(super) fn discover(
 }
 
 impl Group {
-    fn accepts_contrast(&self, article: &Article) -> bool {
-        let Some(c) = article
-            .coverage
-            .as_ref()
-            .filter(|c| c.stages.iter().any(|s| s == "branch"))
-        else {
-            return false;
+    // Only the pinned case contract defines the expected event. Prose is
+    // reviewed separately and is never evidence that an experiment ran.
+    fn check_contrast(&self, article: &Article) -> Result<(), Option<Value>> {
+        let cases = match &self.cases {
+            Some(Cases::Structured(cases)) => Some(cases),
+            _ => None,
         };
-        let Some(other) = &c.contrast else {
-            return false;
+        let error = |field: &str, code: &str, expected: Value, actual: Value| {
+            cases.map(|_| {
+                json!({"article":article.key,"field":field,"code":code,
+                "expected":expected,"actual":actual,"retryable":true})
+            })
         };
-        let Some([a, b]) = &self.cases else {
-            return true;
-        };
-        let paired = |x: &Case, y: &Case| {
-            x.matches(&c.condition, &c.observe) && y.matches(&other.condition, &other.observe)
-        };
-        paired(a, b) || paired(b, a)
+        let c = article.coverage.as_ref().ok_or(None)?;
+        if !c.stages.iter().any(|s| s == "branch") {
+            return Err(error(
+                "coverage.stages",
+                "MISSING_BRANCH",
+                json!("branch"),
+                json!(c.stages),
+            ));
+        }
+        let other = c.contrast.as_ref().ok_or_else(|| {
+            error(
+                "coverage.contrast",
+                "MISSING_CONTRAST",
+                json!("object"),
+                Value::Null,
+            )
+        })?;
+        match &self.cases {
+            None => Ok(()),
+            Some(Cases::Legacy([a, b])) => {
+                let paired = |x: &LegacyCase, y: &LegacyCase| {
+                    x.matches(&c.condition, &c.observe)
+                        && y.matches(&other.condition, &other.observe)
+                };
+                (paired(a, b) || paired(b, a)).then_some(()).ok_or(None)
+            }
+            Some(Cases::Structured([a, b])) => {
+                let (first, second) = match c.case_id.as_deref() {
+                    Some(id) if id == a.case_id => (a, b),
+                    Some(id) if id == b.case_id => (b, a),
+                    _ => {
+                        return Err(error(
+                            "coverage.case_id",
+                            "CASE_MISMATCH",
+                            json!([a.case_id, b.case_id]),
+                            json!(c.case_id),
+                        ));
+                    }
+                };
+                if other.case_id.as_ref() != Some(&second.case_id) {
+                    return Err(error(
+                        "coverage.contrast.case_id",
+                        "CASE_MISMATCH",
+                        json!([second.case_id]),
+                        json!(other.case_id),
+                    ));
+                }
+                for (field, case, actual) in [
+                    ("coverage.expected", first, &c.expected),
+                    ("coverage.contrast.expected", second, &other.expected),
+                ] {
+                    let Some(actual) = actual else {
+                        return Err(error(
+                            field,
+                            "MISSING_EXPECTED",
+                            json!(case.expected),
+                            Value::Null,
+                        ));
+                    };
+                    if actual.symbol != case.expected.symbol {
+                        return Err(error(
+                            &format!("{field}.symbol"),
+                            "SYMBOL_MISMATCH",
+                            json!(case.expected.symbol),
+                            json!(actual.symbol),
+                        ));
+                    }
+                    if actual.executed != case.expected.executed {
+                        return Err(error(
+                            &format!("{field}.executed"),
+                            "EXECUTION_MISMATCH",
+                            json!(case.expected.executed),
+                            json!(actual.executed),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -345,6 +472,7 @@ fn sources(article: &Article) -> impl Iterator<Item = &Source> {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
     EntryStage,
+    DeclaredCase(String),
     Experiment(String),
     Definition(String),
     Call(String, String),
@@ -494,7 +622,7 @@ impl Gaps {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 只写实际启用的配置和 condition_any 中的操作，不要抄写 exclude_condition 或列出未设置的选项，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id 和对应 expected 对象，按 action 写 condition，按 expected 写 observe。旧版无 case_id 时按 condition_any 和 observe_any 设计实验，避开 exclude_condition。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -619,6 +747,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
     }
     for group in route.promised(&text) {
         let mut reported_contrast = false;
+        let mut reported_fields = BTreeSet::new();
         for [name, callee] in &group.edges {
             let mut sites = Vec::new();
             for (path, d) in definitions.get(name.as_str()).into_iter().flatten() {
@@ -638,6 +767,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
             let first = group.entry.as_ref() == Some(name);
             let compare = group.compare.as_ref() == Some(name);
             let mut cited = Vec::new();
+            let mut errors = Vec::new();
             let accepted = articles
                 .iter()
                 .take(if first { 1 } else { articles.len() })
@@ -651,7 +781,15 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                         return false;
                     }
                     cited.push(a.key.clone());
-                    !compare || group.accepts_contrast(a)
+                    if compare {
+                        if let Err(issue) = group.check_contrast(a) {
+                            if let Some(issue) = issue {
+                                errors.push(issue);
+                            }
+                            return false;
+                        }
+                    }
+                    true
                 });
             // Once the first article owns the pinned entry call, inserting
             // another article ahead of it would reopen that call gap.
@@ -678,6 +816,12 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                         .issues
                         .insert(Gap::Contrast(name.clone(), callee.clone()));
                     report.edits.extend(cited);
+                    for issue in errors {
+                        let message = compact(&issue)?;
+                        if reported_fields.insert(message.clone()) {
+                            report.messages.push(message);
+                        }
+                    }
                     if reported_contrast {
                         continue;
                     }
@@ -706,6 +850,34 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                 }
             }
         }
+    }
+    // A valid citation in a different article may satisfy the edge, but
+    // must not hide a bogus case explicitly declared on this article.
+    for article in articles {
+        let Some(c) = &article.coverage else { continue };
+        let declared = c.case_id.is_some()
+            || c.expected.is_some()
+            || c.contrast
+                .as_ref()
+                .is_some_and(|other| other.case_id.is_some() || other.expected.is_some());
+        if !declared || report.edits.contains(&article.key) {
+            continue;
+        }
+        let groups = route.experiment_groups(article);
+        if groups.iter().any(|g| g.check_contrast(article).is_ok()) {
+            continue;
+        }
+        let issue = groups
+            .first()
+            .and_then(|g| g.check_contrast(article).err().flatten())
+            .unwrap_or_else(|| {
+                json!({"article":article.key,"field":"coverage.case_id",
+                "code":"UNEXPECTED_CASE","expected":null,"actual":c.case_id,"retryable":true,
+                "hint":"当前引文没有配置对照编号，请删除两侧 case_id 和 expected"})
+            });
+        report.messages.push(compact(&issue)?);
+        report.issues.insert(Gap::DeclaredCase(article.key.clone()));
+        report.edits.insert(article.key.clone());
     }
     Ok(report)
 }
@@ -921,17 +1093,34 @@ mod tests {
         let s: Survey = decode(&raw).unwrap();
         assert_eq!(s.files.len(), 1);
         let route = s.route.unwrap();
-        let group = route
-            .promised("malloc(64)")
-            .into_iter()
-            .find(|g| g.compare.as_deref() == Some("arena_malloc"))
-            .unwrap();
+        assert!(matches!(
+            route
+                .promised("malloc(64)")
+                .into_iter()
+                .find(|g| g.compare.as_deref() == Some("arena_malloc"))
+                .unwrap()
+                .cases,
+            Some(Cases::Structured(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_checkpoint_keeps_negated_cache_settings() {
+        let group: Group = serde_json::from_value(json!({
+            "terms":[],"edges":[],"cases":[
+                {"condition_any":["清空"],"exclude_condition":["tcache:false"],"observe_any":["arena_cache_bin_fill_small"]},
+                {"condition_any":["tcache:false"],"observe_any":["arena_malloc_small"]}
+            ]
+        })).unwrap();
         let mut a = article("check", 1, &["branch"]);
         a["coverage"]["condition"] = json!("先清空线程缓存再申请");
         a["coverage"]["observe"] = json!("进入 arena_malloc_small");
         a["coverage"]["contrast"] = json!({"condition":"设置 MALLOC_CONF=tcache:false 后启动","observe":"进入 arena_cache_bin_fill_small"});
-        let matches =
-            |a: &Value| group.accepts_contrast(&serde_json::from_value(a.clone()).unwrap());
+        let matches = |a: &Value| {
+            group
+                .check_contrast(&serde_json::from_value(a.clone()).unwrap())
+                .is_ok()
+        };
         assert!(!matches(&a));
         a["coverage"]["observe"] = json!("进入 arena_cache_bin_fill_small");
         a["coverage"]["contrast"]["observe"] = json!("进入 arena_malloc_small");
@@ -951,6 +1140,117 @@ mod tests {
         assert!(!matches(&a));
         a["coverage"]["condition"] = json!("设置 tcache:false 并清空线程缓存");
         assert!(!matches(&a));
+    }
+
+    #[test]
+    fn structured_cases_match_both_orders_and_report_the_exact_field() {
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let mut count = 0;
+        for group in &profile.groups {
+            let Some(Cases::Structured([a, b])) = &group.cases else {
+                continue;
+            };
+            count += 1;
+            for (first, second) in [(a, b), (b, a)] {
+                let mut raw = article("experiment", 1, &["branch"]);
+                let c = &mut raw["coverage"];
+                c["case_id"] = json!(first.case_id);
+                c["expected"] = json!(first.expected);
+                c["condition"] = json!("采用指定配置复现操作（未设置其他选项）");
+                c["contrast"] = json!({"condition":"按对照条件再运行一次","observe":"记录对照状态",
+                    "case_id":second.case_id,"expected":second.expected});
+                let check = |raw: &Value| {
+                    group.check_contrast(&serde_json::from_value(raw.clone()).unwrap())
+                };
+                check(&raw).unwrap();
+                for (path, wrong, code) in [
+                    ("case_id", json!("unknown"), "CASE_MISMATCH"),
+                    ("contrast/case_id", json!(first.case_id), "CASE_MISMATCH"),
+                    ("expected", Value::Null, "MISSING_EXPECTED"),
+                    ("expected/symbol", json!("wrong"), "SYMBOL_MISMATCH"),
+                    (
+                        "contrast/expected/executed",
+                        json!(!second.expected.executed),
+                        "EXECUTION_MISMATCH",
+                    ),
+                ] {
+                    let mut bad = raw.clone();
+                    *bad.pointer_mut(&format!("/coverage/{path}")).unwrap() = wrong.clone();
+                    let issue = check(&bad).unwrap_err().unwrap();
+                    assert_eq!(issue["article"], "experiment");
+                    assert_eq!(
+                        issue["field"],
+                        format!("coverage.{}", path.replace('/', "."))
+                    );
+                    assert_eq!(issue["code"], code);
+                    assert_eq!(issue["actual"], wrong);
+                    assert_eq!(issue["retryable"], true);
+                }
+            }
+        }
+        assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn wrong_execution_flag_is_locally_repairable_without_changing_prose() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(serde_json::from_value(json!({
+            "terms":["main"],"compare":"main","edges":[["main","step1"]],
+            "cases":[
+                {"case_id":"enabled","action":"开启","expected":{"symbol":"step1","executed":true}},
+                {"case_id":"disabled","action":"关闭","expected":{"symbol":"step1","executed":false}}
+            ]
+        })).unwrap());
+        let raw = compact(&s).unwrap();
+        let mut open = article("open", 0, &["entry", "branch"]);
+        open["coverage"]["case_id"] = json!("enabled");
+        open["coverage"]["expected"] = json!({"symbol":"step1","executed":true});
+        open["coverage"]["contrast"] = json!({"condition":"关闭开关后重试","observe":"断点未触发",
+            "case_id":"disabled","expected":{"symbol":"step1","executed":true}});
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 的流程","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[open,article("finish",9,&["state","result"])]}]}]}).to_string();
+        let status = verdict(check(&s, &decode(&draft).unwrap()));
+        assert!(status.contains("剩余缺口数 1"));
+        assert_eq!(status.matches("EXECUTION_MISMATCH").count(), 1);
+        let review = gap_review(&draft, &raw, &status).unwrap();
+        let inventory = Default::default();
+        let prompt = review
+            .repair_prompt(cwd, &draft, &raw, None, &inventory)
+            .unwrap()
+            .unwrap();
+        assert!(prompt.contains("coverage.contrast.expected.executed"));
+        assert!(prompt.contains(r#""expected":false"#));
+        let repair = |flag: Value| {
+            let mut patch = json!({"articles":[{"key":"open","coverage":open["coverage"]}]});
+            patch["articles"][0]["coverage"]["contrast"]["expected"]["executed"] = flag;
+            review.apply(cwd, &draft, &raw, &patch.to_string(), &inventory, None)
+        };
+        let invalid = repair(json!("false")).unwrap_err();
+        assert!(
+            invalid.contains("articles[0].coverage.contrast.expected.executed"),
+            "{invalid}"
+        );
+        let done = repair(json!(false)).unwrap();
+        let mut valid: Outline = decode(&done).unwrap();
+        check(&s, &valid).unwrap();
+        assert!(decode::<Outline>(&format!("{done} true")).is_err());
+        let articles = &mut valid.parts[0].chapters[0].articles;
+        let cases = s
+            .route
+            .as_ref()
+            .unwrap()
+            .review_cases(&articles[0])
+            .unwrap();
+        assert_eq!(cases[0][1]["expected"]["executed"], false);
+        let mut duplicate: Article = decode(&compact(&articles[0]).unwrap()).unwrap();
+        duplicate.key = "duplicate".into();
+        duplicate.coverage.as_mut().unwrap().case_id = Some("unknown".into());
+        articles.push(duplicate);
+        let gaps = gaps(&s, &valid).unwrap();
+        assert_eq!(gaps.edits, BTreeSet::from(["duplicate".into()]));
+        assert!(gaps.verdict().unwrap_err().contains("CASE_MISMATCH"));
     }
 
     #[tokio::test]

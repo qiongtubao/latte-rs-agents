@@ -7,8 +7,8 @@ terms = ["malloc", "je_malloc"]
 entry = "je_malloc"
 compare = "imalloc_fastpath"
 cases = [
- {condition_any = ["预热", "复用", "再次申请", "再次分配"], exclude_condition = ["tcache:false"], observe_any = ["fastpath_success_finish", "tcache_success"]},
- {condition_any = ["清空", "空缓存", "thread.tcache.flush"], exclude_condition = ["tcache:false"], observe_any = ["tcache_alloc_small_hard", "arena_cache_bin_fill_small", "fallback_alloc"]},
+ { case_id = "warm_cache_hit", action = "同线程预热并释放相同尺寸的小对象后再次申请", expected = { symbol = "fastpath_success_finish", executed = true } },
+ { case_id = "empty_cache_miss", action = "默认配置清空线程缓存后首次申请同尺寸对象", expected = { symbol = "fastpath_success_finish", executed = false } },
 ]
 experiment = "默认配置下同线程预热并复用同一尺寸，比较空缓存首次申请。记录快路径是否成功返回。"
 edges = [
@@ -23,8 +23,8 @@ terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_ma
 requires = "malloc"
 compare = "arena_malloc"
 cases = [
- {condition_any = ["清空", "空缓存", "thread.tcache.flush"], exclude_condition = ["tcache:false"], observe_any = ["tcache_alloc_small_hard", "arena_cache_bin_fill_small"]},
- {condition_any = ["tcache:false"], observe_any = ["arena_malloc_hard", "arena_malloc_small"]},
+ { case_id = "cache_refill", action = "默认配置清空线程缓存后申请小对象触发补货", expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
+ { case_id = "cache_bypass", action = "启动时设置 tcache:false 后申请小对象", expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
 experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。"
 edges = [
@@ -40,8 +40,8 @@ edges = [
 terms = ["free", "je_free"]
 compare = "je_free"
 cases = [
- {condition_any = ["默认", "开启缓存", "tcache:true"], exclude_condition = ["tcache:false"], observe_any = ["free_fastpath", "cache_bin_dalloc_easy"]},
- {condition_any = ["tcache:false"], observe_any = ["arena_dalloc_no_tcache", "arena_dalloc_small"]},
+ { case_id = "cached_free", action = "默认配置预热后向未满的线程缓存释放小对象", expected = { symbol = "cache_bin_dalloc_easy", executed = true } },
+ { case_id = "uncached_free", action = "启动时设置 tcache:false 后释放小对象", expected = { symbol = "arena_dalloc_no_tcache", executed = true } },
 ]
 experiment = "比较默认回填缓存和禁用缓存时的释放路径，检查是否实际进入 arena。"
 edges = [
@@ -53,8 +53,8 @@ edges = [
 terms = ["脏页", "dirty", "arena_decay"]
 compare = "pac_decay_stashed"
 cases = [
- {condition_any = ["muzzy_decay_ms", "try_muzzy"], exclude_condition = ["muzzy_decay_ms:0", "强制清理", "fully_decay"], observe_any = ["extent_purge_lazy_wrapper", "pmuzzy"]},
- {condition_any = ["fully_decay", "muzzy_decay_ms:0", "强制清理"], observe_any = ["extent_dalloc_wrapper"]},
+ { case_id = "lazy_purge", action = "允许 muzzy，对 dirty 页执行非强制清理且 try_muzzy 成立", expected = { symbol = "extent_purge_lazy_wrapper", executed = true } },
+ { case_id = "forced_purge", action = "禁用 muzzy 或强制清理 dirty 页", expected = { symbol = "extent_dalloc_wrapper", executed = true } },
 ]
 experiment = "区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
 edges = [

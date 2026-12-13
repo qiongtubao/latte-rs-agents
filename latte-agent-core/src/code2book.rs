@@ -133,7 +133,18 @@ struct Article {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Expected {
+    symbol: String,
+    executed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Contrast {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<Expected>,
     condition: String,
     observe: String,
 }
@@ -141,6 +152,10 @@ struct Contrast {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Coverage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<Expected>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contrast: Option<Contrast>,
     stages: Vec<String>,
@@ -2350,7 +2365,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         route:Some(route),
         prior_outline,
         project_intro,
-        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。"#.into()),
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。若 compare 配有 case_id，coverage 和 coverage.contrast 各填写一个不同的 case_id 及其原样的 expected 对象。"#.into()),
         files,
     };
     if auto_select {
@@ -2375,7 +2390,13 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
         .split_once("```json")
         .and_then(|(_, tail)| tail.split_once("```").map(|(body, _)| body))
         .unwrap_or(text);
-    serde_json::from_str(json).map_err(|e| format!("JSON 格式不符合要求: {e}"))
+    let mut decoder = serde_json::Deserializer::from_str(json);
+    let value = serde_path_to_error::deserialize(&mut decoder)
+        .map_err(|e| format!("JSON 格式不符合要求: {e}"))?;
+    decoder
+        .end()
+        .map_err(|e| format!("JSON 格式不符合要求: {e}"))?;
+    Ok(value)
 }
 
 fn content(s: &str) -> bool {
@@ -3208,6 +3229,8 @@ fn legacy_check(article: &Article) -> Option<Coverage> {
         return None;
     }
     Some(Coverage {
+        case_id: None,
+        expected: None,
         contrast: None,
         stages: vec![],
         condition: steps.into(),
@@ -3848,6 +3871,9 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
+                if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
+                    entry["experiment_cases"] = cases;
+                }
                 if let Some(calls) = hints.get(&article.source.symbol) {
                     entry["caller_hints"] = json!(calls);
                 }
@@ -4071,12 +4097,16 @@ mod outline_repair_tests {
         assert!(validate(&outline, true).is_err());
         let articles = &mut outline.parts[0].chapters[0].articles;
         articles[0].coverage = Some(Coverage {
+            case_id: None,
+            expected: None,
             contrast: None,
             stages: vec!["entry".into(), "branch".into()],
             condition: "发送请求".into(),
             observe: "比较缓存命中与未命中".into(),
         });
         articles[1].coverage = Some(Coverage {
+            case_id: None,
+            expected: None,
             contrast: None,
             stages: vec!["state".into()],
             condition: "写入数据".into(),

@@ -229,7 +229,9 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 新大纲的分支实验要在 `coverage.contrast` 中给出另一组触发条件和观察结果。检查和保存时，引擎会对照主题、书名与全书目标，检查调查中能定位的函数引文。识别到 jemalloc 后，还会按 [jemalloc 调用点规则](config/code2book/jemalloc.toml) 检查承诺范围内的入口和分支。规则随程序编译，源码行号在调查时确定。缓存未命中可能引发批量补货，禁用缓存则可能直接进入 arena，两种情况需要分开验证。
 
-指定 `paths=` 时，项目识别还会检查该版本的 Git 文件清单，源码读取仍限定在所选范围内。若主题已明确要求某条路径，调查却缺少对应调用点，引擎会在起草前提示调整范围。对于规则中带 `cases` 的分支，触发条件和观察点需与同一组规则匹配。文字匹配只能检查实验设计，不能证明实验已运行。
+指定 `paths=` 时，项目识别还会检查该版本的 Git 文件清单，源码读取仍限定在所选范围内。若主题已明确要求某条路径，调查却缺少对应调用点，引擎会在起草前提示调整范围。
+
+对于配置了 `case_id` 的分支，`coverage` 和 `coverage.contrast` 各选同组的一个不同编号，顺序不限。两侧都要填写对应的 `expected.symbol` 和布尔值 `expected.executed`。例如，`warm_cache_hit` 预期执行 `fastpath_success_finish`，`empty_cache_miss` 预期不执行它。校验器按固定版本调查中的规则比对这些字段，错误信息包含文章、字段路径、错误码、期望值和实际值。审阅者根据 `experiment_cases` 检查中文操作和观察描述。预期结果不能证明实验已经运行。旧检查点继续使用其调查中保存的文字规则。
 
 在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `bc03bc54` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 GCC 和 GDB，核对默认缓存、禁用缓存、允许与禁用 muzzy 页四组结果。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
 
