@@ -82,3 +82,15 @@ color = "#64748b"
 icon = "🔧"
 
 isolated = false
+[types.code2book_book]
+label = "写书"
+isolated = false
+
+[types.code2book_chapter]
+label = "写章节"
+isolated = false
+
+[types.code2book_article]
+label = "写文章"
+default_workflow = "code2book_write_article"
+isolated = false

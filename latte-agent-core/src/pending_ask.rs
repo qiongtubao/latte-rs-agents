@@ -34,6 +34,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepTimeoutRetry {
+    pub(crate) workflow: String,
+    pub(crate) step: String,
+    pub(crate) speaker: String,
+    pub(crate) budget_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeoutDecision {
     pub original_wf_id: String,
     pub can_resume: bool,
@@ -45,6 +53,8 @@ pub struct TimeoutDecision {
     pub command_review_step: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_retry: Option<StepTimeoutRetry>,
 }
 
 /// 一条落盘的挂起阻塞 ask。
@@ -186,6 +196,7 @@ pub(crate) fn persist_timeout(
     parallel_resume: bool,
     write_verification_step: Option<String>,
     command_review_step: Option<String>,
+    step_retry: Option<StepTimeoutRetry>,
     event: &crate::controller::ChatEvent,
 ) -> std::io::Result<()> {
     let crate::controller::ChatEvent::ChoiceRequested { choice_id, question, role_id, .. } = event else {
@@ -205,7 +216,7 @@ pub(crate) fn persist_timeout(
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
-        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, command_review_step, analysis: None }),
+        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, command_review_step, analysis: None, step_retry }),
     };
     write_record(&path, &record)
 }
@@ -614,7 +625,7 @@ mod tests {
             wait: true, multi: false, allow_upload: false, options: vec![],
             document_path: String::new(), document_markdown: String::new(), questions: vec![],
         };
-        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, None, &event).unwrap();
+        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, None, None, &event).unwrap();
         assert!(accept_answer(cwd, "timeout-wf-timeout", None, "continue").is_err());
         assert_eq!(load_for_session(cwd, "ui-timeout-test").len(), 1);
         let aborted = accept_answer(cwd, "timeout-wf-timeout", None, "abort").unwrap().unwrap();

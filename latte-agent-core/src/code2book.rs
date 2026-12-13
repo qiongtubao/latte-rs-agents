@@ -1,0 +1,3403 @@
+//! Versioned artifacts and deterministic steps used by the book workflows.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Component, Path};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::code_graph_symbols::{self as symbols, Kind};
+use crate::workflow::WorkflowRunContext;
+
+const SCHEMA: u32 = 1;
+const MAX_SOURCE_FILES: usize = 6;
+const MAX_SOURCE_BYTES: usize = 512 * 1024;
+const MAX_TARGET_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXCERPT: usize = 24;
+const MAX_REPAIR_SOURCE_BYTES: usize = 12 * 1024;
+const MAX_REPAIR_FUNCTION_LINES: usize = 120;
+const MAX_EVIDENCE_REQUESTS: usize = 6;
+const MAX_EVIDENCE_CANDIDATES: usize = 6;
+const MAX_SUPPORTING_SOURCES: usize = 3;
+const MAX_PROJECT_INTRO_CHARS: usize = 2_500;
+const DEFAULT_TOPIC: &str =
+    "面向刚开始读本项目源码的读者。选一条代表性的实际操作，从入口讲到可观察的结果和边界。";
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Survey,
+    CheckOutline,
+    OutlineEvidence,
+    SaveOutline,
+    OutlineReference,
+    Plan,
+    LoadArticle,
+    CheckArticle,
+    PublishArticle,
+    Export,
+}
+
+impl Action {
+    pub(crate) fn display_output(self, output: &str) -> &str {
+        match self {
+            Self::Survey => "已固定源码版本并收集大纲所需的证据。",
+            Self::OutlineEvidence => "已从固定版本提取大纲审阅所需的源码片段。",
+            Self::LoadArticle => "已加载文章目标及对应的固定版本源码。",
+            Self::Plan => "已生成书籍、章节和文章三级任务。",
+            _ => output,
+        }
+    }
+}
+
+pub(crate) fn dispatch_summary(workflow: &str, step: &str) -> Option<&'static str> {
+    match (workflow, step) {
+        ("book_outline", "draft") => Some("基于固定版本源码起草书籍大纲。"),
+        ("book_outline", "review") => Some("核查大纲顺序、学习目标和源码引证。"),
+        ("code2book_write_article", "write") => Some("根据固定版本源码撰写文章和逐行讲解。"),
+        ("code2book_write_article", "review") => Some("核查文章、示例和逐行讲解是否符合源码。"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    #[default]
+    Md,
+    Html,
+    Both,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Survey {
+    revision: String,
+    format: Format,
+    topic: String,
+    prior_outline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_intro: Option<String>,
+    files: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+struct Outline {
+    title: String,
+    promise: String,
+    parts: Vec<Part>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+struct Part {
+    title: String,
+    goal: String,
+    chapters: Vec<Chapter>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+struct Chapter {
+    key: String,
+    title: String,
+    goal: String,
+    articles: Vec<Article>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+struct Article {
+    key: String,
+    title: String,
+    question: String,
+    source: Source,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supporting_sources: Vec<Source>,
+    #[serde(default)]
+    after: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+struct Source {
+    path: String,
+    symbol: String,
+    start: usize,
+    end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition: Option<Definition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    start: usize,
+    end: usize,
+}
+
+const REVIEW_RECORD: &str = "BOOK_REVIEW ";
+const REVISED_ARTICLES: &str = "_book_revised_articles";
+const OUTLINE_EVIDENCE: &str = "_book_evidence";
+const RETAINED_REVIEW_SOURCES: &str = "_book_retained_review_sources";
+type ReviewSources = BTreeMap<String, Vec<Source>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceRequest {
+    article: String,
+    symbol: String,
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<Definition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct EvidenceInventory(BTreeMap<String, Vec<Source>>);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OutlineReview {
+    base: Vec<u8>,
+    approved: bool,
+    #[serde(default)]
+    evidence_only: bool,
+    /// None describes a whole-book review or a whole-book revision.
+    articles: Option<Vec<String>>,
+    #[serde(default)]
+    requests: Vec<EvidenceRequest>,
+    reason: String,
+}
+
+fn outline_version(draft: &str) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, draft.as_bytes())
+        .as_ref()
+        .to_vec()
+}
+
+fn outline_articles(outline: &Outline) -> impl Iterator<Item = &Article> {
+    outline
+        .parts
+        .iter()
+        .flat_map(|part| &part.chapters)
+        .flat_map(|chapter| &chapter.articles)
+}
+
+pub(crate) fn normalize_outline_draft(raw: &str, evidence: &EvidenceInventory) -> String {
+    decode::<Outline>(raw)
+        .and_then(|draft| outline_snapshot(&draft, evidence, None))
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+fn outline_snapshot(
+    outline: &Outline,
+    evidence: &EvidenceInventory,
+    revised: Option<&[String]>,
+) -> Result<String, String> {
+    let mut snapshot = serde_json::to_value(outline).map_err(|error| error.to_string())?;
+    if !evidence.0.is_empty() {
+        snapshot[OUTLINE_EVIDENCE] = json!(evidence);
+    }
+    if let Some(revised) = revised {
+        snapshot[REVISED_ARTICLES] = json!(revised);
+    }
+    encode(&snapshot)
+}
+
+fn outline_evidence_inventory(draft: &str) -> EvidenceInventory {
+    decode::<Value>(draft)
+        .ok()
+        .and_then(|value| serde_json::from_value(value[OUTLINE_EVIDENCE].clone()).ok())
+        .unwrap_or_default()
+}
+
+fn revised_articles(draft: &str) -> Option<Vec<String>> {
+    let value: Value = decode(draft).ok()?;
+    serde_json::from_value(value.get(REVISED_ARTICLES)?.clone()).ok()
+}
+
+pub(crate) fn outline_review_targets(
+    draft: &str,
+    prior: Option<&str>,
+    evidence: Option<&str>,
+) -> Option<Vec<String>> {
+    if let Some(review) = prior
+        .and_then(|record| outline_review_for(draft, record))
+        .filter(OutlineReview::needs_evidence)
+    {
+        let mut keys = review
+            .requests
+            .into_iter()
+            .map(|request| request.article)
+            .collect::<BTreeSet<_>>();
+        if let Some(evidence) = evidence.and_then(|raw| decode::<Value>(raw).ok()) {
+            if evidence["$supplement_version"] == json!(outline_version(draft)) {
+                if let Some(pending) = evidence["$supplement_unresolved"].as_object() {
+                    keys.extend(pending.keys().cloned());
+                }
+            }
+        }
+        return Some(keys.into_iter().collect());
+    }
+    revised_articles(draft)
+}
+
+pub(crate) fn outline_review_focus(targets: Option<&[String]>) -> String {
+    match targets {
+        Some(keys) => format!(
+            "复审文章 {}。其余文章沿用之前审阅结论；使用全书目录检查修订后的衔接。若发现必须改变书名、目标或结构，使用 revise 并将 scope 设为 all。",
+            keys.join(", ")
+        ),
+        None => "首次或全书结构修订，审读所有文章。".into(),
+    }
+}
+
+pub(crate) fn outline_for_review(raw: &str) -> String {
+    // The reviewer gets the selected pinned excerpts separately. Snapshot
+    // metadata authorizes their use internally and is not itself evidence.
+    decode::<Outline>(raw)
+        .and_then(|outline| compact(&outline))
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
+    decode::<BTreeMap<String, Value>>(raw)
+        .and_then(|mut evidence| {
+            evidence.remove("$supplement_version");
+            evidence.remove("$supplement_review");
+            evidence.remove("$supplement_unresolved");
+            if let Some(keys) = targets {
+                evidence.retain(|article, _| {
+                    matches!(article.as_str(), "$supplemental" | "$supplement_status")
+                        || keys.contains(article)
+                });
+                if let Some(supplemental) = evidence
+                    .get_mut("$supplemental")
+                    .and_then(Value::as_object_mut)
+                {
+                    supplemental.retain(|article, _| keys.contains(article));
+                }
+            }
+            compact(&evidence)
+        })
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum ReviewSubmission {
+    Pass {
+        reason: String,
+    },
+    NeedEvidence {
+        reason: String,
+        requests: Vec<EvidenceRequest>,
+    },
+    Revise {
+        reason: String,
+        scope: ReviewScope,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReviewScope {
+    All(String),
+    Articles(Vec<String>),
+}
+
+#[cfg(test)]
+fn bind_outline_review(raw: &str, draft: &str) -> Result<String, String> {
+    let targets = outline_review_targets(draft, None, None);
+    bind_outline_review_in_scope(raw, draft, targets.as_deref())
+}
+
+pub(crate) fn bind_outline_review_in_scope(
+    raw: &str,
+    draft: &str,
+    targets: Option<&[String]>,
+) -> Result<String, String> {
+    let raw = crate::controller::strip_think_blocks(raw);
+    let raw = raw.trim();
+    let (approved, evidence_only, articles, mut requests, reason) = if raw.starts_with("VERDICT:") {
+        legacy_review(raw)?
+    } else {
+        let body = raw
+            .strip_prefix("```json\n")
+            .and_then(|body| body.strip_suffix("\n```"))
+            .unwrap_or(raw);
+        let submission = serde_json::from_str::<ReviewSubmission>(body)
+            .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
+        match submission {
+            ReviewSubmission::Pass { reason } => (true, false, None, Vec::new(), reason),
+            ReviewSubmission::NeedEvidence { reason, requests } => {
+                if requests.is_empty() {
+                    return Err("need_evidence 必须提供至少一条待取证请求".into());
+                }
+                (false, true, None, requests, reason)
+            }
+            ReviewSubmission::Revise { reason, scope } => {
+                let articles = match scope {
+                    ReviewScope::All(scope) if scope == "all" => None,
+                    ReviewScope::Articles(articles) if !articles.is_empty() => Some(articles),
+                    _ => return Err("revise 的 scope 应为 all 或非空文章 key 数组".into()),
+                };
+                (false, false, articles, Vec::new(), reason)
+            }
+        }
+    };
+    let reason = reason.trim().to_owned();
+    if reason.is_empty() && !approved {
+        return Err("待补证或需修订时必须说明原因".into());
+    }
+    let outline: Option<Outline> = if articles.is_some() || !requests.is_empty() {
+        Some(decode(draft)?)
+    } else {
+        None
+    };
+    let known_article = |id: &str| {
+        outline
+            .as_ref()
+            .is_some_and(|outline| outline_articles(outline).any(|article| article.key == id))
+    };
+    let in_review =
+        |id: &str| known_article(id) && targets.is_none_or(|keys| keys.iter().any(|key| key == id));
+    if let Some(scope) = &articles {
+        let mut keys = HashSet::new();
+        if scope.iter().any(|id| !keys.insert(id) || !in_review(id)) {
+            return Err("审阅范围含无效、重复或本轮未复审的文章 key；全书问题使用 all".into());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    requests.retain(|request| seen.insert(request.clone()));
+    if requests.len() > MAX_EVIDENCE_REQUESTS {
+        return Err("单轮取证请求过多".into());
+    }
+    for request in &requests {
+        let valid_range = request.lines.as_ref().is_none_or(|lines| {
+            request.path.is_some()
+                && lines.start > 0
+                && lines.end >= lines.start
+                && lines.end - lines.start < MAX_EXCERPT
+        });
+        let valid_anchor = request.anchor.as_ref().is_none_or(|anchor| {
+            request.path.is_some()
+                && request.lines.is_none()
+                && (4..=160).contains(&anchor.trim().len())
+                && !anchor.contains(['\n', '\r'])
+        });
+        if !key(&request.article)
+            || !identifier(&request.symbol)
+            || request.path.as_ref().is_some_and(|path| !safe_path(path))
+            || !valid_range
+            || !valid_anchor
+            || (evidence_only && !in_review(&request.article))
+            || !known_article(&request.article)
+            || articles
+                .as_ref()
+                .is_some_and(|scope| !scope.contains(&request.article))
+        {
+            return Err("取证请求含无效文件、符号、行段或未获授权的文章".into());
+        }
+    }
+    let review = OutlineReview {
+        base: outline_version(draft),
+        approved,
+        evidence_only,
+        articles,
+        requests,
+        reason,
+    };
+    let verdict = if approved {
+        "PASS"
+    } else if evidence_only {
+        "NEED_EVIDENCE"
+    } else {
+        "REJECT"
+    };
+    // Structured workflows run only the bound verdict. Quote protocol-looking
+    // lines from the explanation so legacy loop parsers cannot read them.
+    let display = review
+        .reason
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "VERDICT: {verdict}\n{display}\n{REVIEW_RECORD}{}",
+        compact(&review)?
+    ))
+}
+
+type LegacyReview = (
+    bool,
+    bool,
+    Option<Vec<String>>,
+    Vec<EvidenceRequest>,
+    String,
+);
+
+fn legacy_review(raw: &str) -> Result<LegacyReview, String> {
+    let mut lines = raw.lines();
+    let verdict = lines.next().unwrap_or_default().trim();
+    let (approved, evidence_only) = match verdict {
+        "VERDICT: PASS" => (true, false),
+        "VERDICT: NEED_EVIDENCE" => (false, true),
+        "VERDICT: REJECT" => (false, false),
+        _ => return Err("无效审阅裁决，请按约定提交 JSON".into()),
+    };
+    let articles = if approved || evidence_only {
+        None
+    } else {
+        let scope = lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix("REVISE: "))
+            .ok_or("驳回时第二行应为 REVISE: ALL 或逗号分隔的文章 key")?;
+        (scope != "ALL").then(|| scope.split(',').map(str::trim).map(str::to_owned).collect())
+    };
+    let mut requests = Vec::new();
+    let mut notes = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.starts_with("VERDICT:") || line.starts_with("REVISE:") {
+            return Err("同一回执只能包含一个审阅裁决".into());
+        }
+        let Some(request) = line.strip_prefix("EVIDENCE:") else {
+            notes.push(line);
+            continue;
+        };
+        if approved {
+            return Err(
+                "PASS 与 EVIDENCE 冲突。证据足够时将建议写入 reason；必须补证时提交 need_evidence"
+                    .into(),
+            );
+        }
+        let parts = request.split_whitespace().collect::<Vec<_>>();
+        let [article, symbol, hint @ ..] = parts.as_slice() else {
+            return Err("EVIDENCE 应包含文章 key、符号和可选的文件路径".into());
+        };
+        if hint.len() > 1 {
+            return Err("EVIDENCE 只接受一个仓库相对路径".into());
+        }
+        requests.push(EvidenceRequest {
+            article: (*article).into(),
+            symbol: (*symbol).into(),
+            path: hint.first().map(|path| (*path).into()),
+            lines: None,
+            anchor: None,
+        });
+    }
+    if evidence_only && requests.is_empty() {
+        return Err("NEED_EVIDENCE 必须提供至少一条 EVIDENCE".into());
+    }
+    Ok((
+        approved,
+        evidence_only,
+        articles,
+        requests,
+        notes.join("\n"),
+    ))
+}
+
+fn anchor_lines(raw: &str, index: usize) -> Definition {
+    let line = index + 1;
+    Definition {
+        start: line.saturating_sub(2).max(1),
+        end: (line + 3).min(raw.lines().count()),
+    }
+}
+
+async fn pinned_matching_paths(
+    cwd: &Path,
+    revision: &str,
+    pattern: &str,
+    fixed: bool,
+    scope: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .args([
+            "grep",
+            "-l",
+            "-z",
+            if fixed { "-F" } else { "-E" },
+            "-e",
+            pattern,
+            revision,
+            "--",
+        ])
+        .args(scope);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .map_err(|_| "搜索固定版本源码超时")?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(format!(
+            "无法搜索固定版本源码：{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let names = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    Ok(names
+        .split('\0')
+        .filter_map(|path| path.strip_prefix(revision)?.strip_prefix(':'))
+        .filter(|path| safe_path(path) && syntax(path).is_some())
+        .map(str::to_owned)
+        .collect())
+}
+
+async fn resolve_review_anchor(
+    cwd: &Path,
+    revision: &str,
+    path: Option<&str>,
+    anchor: &str,
+    symbol: &str,
+) -> Result<(Source, Vec<String>), String> {
+    let anchor = anchor.trim();
+    let route = path.is_some_and(|path| path.ends_with(".rs"))
+        && (anchor == symbol || anchor.starts_with('/'));
+    let search = if route && anchor.starts_with("/api/") {
+        &anchor[4..]
+    } else {
+        anchor
+    };
+    let collect = |file: &str, raw: &str| {
+        let eligible =
+            |line: &str| line.contains(search) && crate::learn_cite::contains_word(line, symbol);
+        let contains_route = route
+            && raw
+                .lines()
+                .any(|line| eligible(line) && line.contains(".route("));
+        raw.lines()
+            .enumerate()
+            .filter(|(_, line)| eligible(line) && (!contains_route || line.contains(".route(")))
+            .filter_map(|(index, line)| {
+                let span = anchor_lines(raw, index);
+                let source = Source {
+                    path: file.to_owned(),
+                    symbol: symbol.to_owned(),
+                    start: span.start,
+                    end: span.end,
+                    definition: None,
+                };
+                let code = excerpt_from_text(raw, &source).ok()?;
+                let hint = format!(
+                    "{file}:{} {}",
+                    index + 1,
+                    line.trim().chars().take(100).collect::<String>()
+                );
+                Some((contains_route, source, code, hint))
+            })
+            .take(MAX_EVIDENCE_CANDIDATES + 1)
+            .collect::<Vec<_>>()
+    };
+    let unique = |mut matches: Vec<(bool, Source, Vec<String>, String)>| {
+        if matches.iter().any(|(route, ..)| *route) {
+            matches.retain(|(route, ..)| *route);
+        }
+        if matches.len() == 1 {
+            let (_, source, code, _) = matches.remove(0);
+            return Ok((source, code));
+        }
+        let locations = matches
+            .iter()
+            .take(MAX_EVIDENCE_CANDIDATES)
+            .map(|(_, _, _, hint)| hint.as_str())
+            .collect::<Vec<_>>()
+            .join("；");
+        Err(if locations.is_empty() {
+            "固定版本中找不到匹配原文和标识符的行段".into()
+        } else {
+            format!("原文匹配多处，可用更具体原文或行号：{locations}")
+        })
+    };
+    if let Some(path) = path {
+        if let Ok(raw) = pinned_source_text(cwd, revision, path, MAX_TARGET_SOURCE_BYTES) {
+            let matches = collect(path, &raw);
+            if !matches.is_empty() {
+                return unique(matches);
+            }
+        }
+    }
+    let parent = path.and_then(|path| path.rsplit_once('/').map(|(parent, _)| parent));
+    let scope = parent.map_or_else(
+        || vec!["*.rs", "*.ts", "*.tsx", "*.js", "*.jsx", "*.py", "*.go"],
+        |parent| vec![parent],
+    );
+    let paths = pinned_matching_paths(cwd, revision, search, true, &scope).await?;
+    if paths.len() > MAX_EVIDENCE_CANDIDATES {
+        return Err("固定源码搜索候选过多，请提供更具体原文或文件路径".into());
+    }
+    let mut matches = Vec::new();
+    for path in paths {
+        if let Ok(raw) = pinned_source_text(cwd, revision, &path, MAX_TARGET_SOURCE_BYTES) {
+            matches.extend(collect(&path, &raw));
+        }
+    }
+    unique(matches)
+}
+
+async fn fetch_review_evidence(
+    cwd: &Path,
+    revision: &str,
+    request: &EvidenceRequest,
+) -> Result<(Source, Vec<String>), String> {
+    if let Some(anchor) = &request.anchor {
+        return resolve_review_anchor(
+            cwd,
+            revision,
+            request.path.as_deref(),
+            anchor,
+            &request.symbol,
+        )
+        .await;
+    }
+    if let Some(lines) = &request.lines {
+        let path = request.path.as_ref().ok_or("补证行段缺少文件路径")?;
+        let raw = pinned_source_text(cwd, revision, path, MAX_TARGET_SOURCE_BYTES)?;
+        let mut source = Source {
+            path: path.clone(),
+            symbol: request.symbol.clone(),
+            start: lines.start,
+            end: lines.end,
+            definition: None,
+        };
+        source.definition = covering_definition(&raw, &source)?;
+
+        let code = excerpt_from_text(&raw, &source)?;
+        return Ok((source, code));
+    }
+    let mut source = match resolve_requested_definition(cwd, revision, request).await {
+        Ok(source) => source,
+        Err(error)
+            if request.path.as_deref().is_some_and(javascript_like)
+                || (request.path.is_none()
+                    && request.symbol.starts_with(char::is_uppercase)
+                    && error.contains("找到 0 个")) =>
+        {
+            let constructor = format!("new {}(", request.symbol);
+            return resolve_review_anchor(
+                cwd,
+                revision,
+                request.path.as_deref(),
+                &constructor,
+                &request.symbol,
+            )
+            .await
+            .map_err(|reference_error| format!("{error}。构造调用搜索：{reference_error}"));
+        }
+        Err(error) => return Err(error),
+    };
+    source.end = source.end.min(source.start + MAX_EXCERPT - 1);
+    let code = excerpt(cwd, revision, &source)?;
+    Ok((source, code))
+}
+
+// Keep each persisted excerpt independently verifiable. A reviewer asking for
+// a definition receives adjacent windows, not just its first 24 lines.
+fn review_windows(
+    cwd: &Path,
+    revision: &str,
+    request: &EvidenceRequest,
+    source: Source,
+    code: Vec<String>,
+) -> Result<(Vec<Value>, bool), String> {
+    let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?;
+    let mut end = source.end;
+    if request.lines.is_none() && request.anchor.is_none() {
+        if let Some(span) = &source.definition {
+            end = span.end
+        }
+    }
+    let limit = end.min(source.start + MAX_REPAIR_FUNCTION_LINES - 1);
+    let mut windows = vec![];
+    let mut part = source;
+    let mut lines = code;
+    loop {
+        let kind = evidence_kind(&raw, &part)?;
+        windows.push(json!({"source":part,"code":lines,"kind":kind}));
+        if part.end >= limit {
+            break;
+        }
+        part.start = part.end + 1;
+        part.end = limit.min(part.start + MAX_EXCERPT - 1);
+        lines = excerpt_from_text(&raw, &part)?;
+    }
+    Ok((windows, limit < end))
+}
+
+async fn supplement_review_evidence(
+    cwd: &Path,
+    draft: &str,
+    review_record: &str,
+    review: &OutlineReview,
+    survey: &Survey,
+    previous: Option<&str>,
+    evidence: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let version = json!(outline_version(draft));
+    let review_version = json!(outline_version(review_record));
+    let mut previous = previous
+        .and_then(|raw| decode::<BTreeMap<String, Value>>(raw).ok())
+        .filter(|data| data.get("$supplement_version") == Some(&version))
+        .unwrap_or_default();
+    if previous.get("$supplement_review") == Some(&review_version)
+        && previous.contains_key("$supplement_unresolved")
+    {
+        evidence.append(&mut previous);
+        return Ok(());
+    }
+
+    let mut unresolved: BTreeMap<String, Vec<String>> = previous
+        .remove("$supplement_unresolved")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    for request in &review.requests {
+        if let Some(symbols) = unresolved.get_mut(&request.article) {
+            symbols.retain(|symbol| symbol != &request.symbol);
+        }
+    }
+    unresolved.retain(|_, symbols| !symbols.is_empty());
+    let mut supplemental = previous
+        .remove("$supplemental")
+        .unwrap_or_else(|| json!({}));
+    let mut remaining = MAX_REPAIR_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
+    let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
+    let mut notes = Vec::new();
+
+    for request in &review.requests {
+        let fetched = fetch_review_evidence(cwd, &survey.revision, request)
+            .await
+            .and_then(|(source, code)| {
+                review_windows(cwd, &survey.revision, request, source, code)
+            });
+        match fetched {
+            Ok((windows, truncated)) => {
+                let article_snippets = snippets
+                    .entry(request.article.clone())
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or("补证行段格式不正确")?;
+                let mut added = false;
+                for snippet in windows {
+                    if article_snippets.iter().any(|existing| {
+                        existing["source"] == snippet["source"]
+                            && existing["code"] == snippet["code"]
+                    }) {
+                        continue;
+                    }
+                    let size = compact(&snippet)?.len();
+                    if size > remaining {
+                        notes.push(format!(
+                            "{} 的 {} 超出审阅输入上限，请指定所需行段或修订承诺。",
+                            request.article, request.symbol
+                        ));
+                        unresolved
+                            .entry(request.article.clone())
+                            .or_default()
+                            .push(request.symbol.clone());
+                        break;
+                    }
+                    remaining -= size;
+                    article_snippets.push(snippet);
+                    added = true;
+                }
+                if truncated {
+                    notes.push(format!("{} 的 {} 只展示前 {MAX_REPAIR_FUNCTION_LINES} 行，后续分支请用 lines 或 anchor 补取。",request.article,request.symbol));
+                } else if !added {
+                    notes.push(format!(
+                        "{} 的 {} 未新增行段，请指定仍缺的行段或修订承诺。",
+                        request.article, request.symbol
+                    ));
+                }
+            }
+            Err(error) => {
+                notes.push(format!(
+                    "{} 的 {} 无法取证：{error}。请校正路径或行段，或要求修订承诺。",
+                    request.article, request.symbol
+                ));
+                unresolved
+                    .entry(request.article.clone())
+                    .or_default()
+                    .push(request.symbol.clone());
+            }
+        }
+    }
+
+    evidence.insert("$supplement_unresolved".into(), json!(unresolved));
+    evidence.insert("$supplement_version".into(), version);
+    evidence.insert("$supplement_review".into(), review_version);
+    evidence.insert("$supplemental".into(), supplemental);
+    if !notes.is_empty() {
+        evidence.insert("$supplement_status".into(), json!(notes));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_outline_approval_evidence(
+    draft: &str,
+    approval: &str,
+    evidence: Option<&str>,
+) -> Result<(), String> {
+    if !outline_review_for(draft, approval).is_some_and(|review| review.approved()) {
+        return Ok(());
+    }
+    let Some(evidence) = evidence else {
+        return Ok(());
+    };
+    let evidence: Value = decode(evidence)?;
+    if evidence["$supplement_version"] != json!(outline_version(draft)) {
+        return Ok(());
+    }
+    let Some(pending) = evidence["$supplement_unresolved"]
+        .as_object()
+        .filter(|pending| !pending.is_empty())
+    else {
+        return Ok(());
+    };
+    let missing = pending
+        .iter()
+        .map(|(article, symbols)| format!("{article} {symbols}"))
+        .collect::<Vec<_>>()
+        .join("、");
+    Err(format!(
+        "当前草稿仍有阻断性补证未取得（{missing}），请选择 need_evidence 请求更准确的位置，或选择 revise 修订相应篇目"
+    ))
+}
+
+fn review_sources_for(
+    cwd: &Path,
+    revision: &str,
+    draft: &str,
+    evidence: Option<&str>,
+) -> Result<ReviewSources, String> {
+    let snapshot: Value = decode(draft)?;
+    let mut sources = snapshot
+        .get(RETAINED_REVIEW_SOURCES)
+        .cloned()
+        .map(serde_json::from_value::<ReviewSources>)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    if let Some(raw) = evidence {
+        let evidence: Value = decode(raw)?;
+        if evidence["$supplement_version"] == json!(outline_version(draft)) {
+            if let Some(entries) = evidence.get("$supplemental") {
+                let entries: BTreeMap<String, Vec<SupportingEvidence>> =
+                    serde_json::from_value(entries.clone()).map_err(|error| error.to_string())?;
+                for (article, snippets) in entries {
+                    for snippet in snippets {
+                        if excerpt(cwd, revision, &snippet.source)? != snippet.code {
+                            return Err(format!("文章 {article} 的审阅证据与固定版本源码不一致"));
+                        }
+                        sources
+                            .entry(article.clone())
+                            .or_default()
+                            .push(snippet.source);
+                    }
+                }
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn canonical_review_sources(
+    outline: &Outline,
+    sources: ReviewSources,
+) -> Result<ReviewSources, String> {
+    let articles: BTreeMap<_, _> = outline_articles(outline)
+        .map(|article| (&article.key, article))
+        .collect();
+    let mut canonical = BTreeMap::new();
+    for (key, references) in sources {
+        let article = articles
+            .get(&key)
+            .ok_or_else(|| format!("审阅证据引用了不存在的文章 {key}"))?;
+        let mut selected: Vec<Source> = Vec::new();
+        for reference in references {
+            let covers = |source: &Source| {
+                source.path == reference.path
+                    && source.symbol == reference.symbol
+                    && source.start <= reference.start
+                    && reference.end <= source.end
+            };
+            if covers(&article.source)
+                || article.supporting_sources.iter().any(covers)
+                || selected.iter().any(covers)
+            {
+                continue;
+            }
+            selected.push(reference);
+        }
+        if !selected.is_empty() {
+            canonical.insert(key, selected);
+        }
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
+    let review: OutlineReview =
+        serde_json::from_str(raw.lines().last()?.strip_prefix(REVIEW_RECORD)?).ok()?;
+    (review.base == outline_version(draft)).then_some(review)
+}
+
+pub(crate) fn display_outline_review(raw: &str) -> &str {
+    raw.rsplit_once("\nBOOK_REVIEW ")
+        .map_or(raw, |(display, _)| display.trim())
+}
+
+impl OutlineReview {
+    pub(crate) fn approved(&self) -> bool {
+        self.approved
+    }
+
+    pub(crate) fn needs_evidence(&self) -> bool {
+        self.evidence_only
+    }
+
+    pub(crate) fn feedback(&self) -> &str {
+        &self.reason
+    }
+
+    pub(crate) async fn collect_evidence(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &str,
+        review_evidence: Option<&str>,
+    ) -> Result<EvidenceInventory, String> {
+        let mut inventory = outline_evidence_inventory(draft);
+        if let Some(record) = review_evidence.and_then(|raw| decode::<Value>(raw).ok()) {
+            if record["$supplement_version"] == json!(outline_version(draft)) {
+                if let Ok(articles) = serde_json::from_value::<
+                    BTreeMap<String, Vec<SupportingEvidence>>,
+                >(record["$supplemental"].clone())
+                {
+                    for (key, snippets) in articles {
+                        let sources = inventory.0.entry(key).or_default();
+                        for snippet in snippets {
+                            if !sources.contains(&snippet.source) {
+                                sources.push(snippet.source);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.requests.is_empty() {
+            return Ok(inventory);
+        }
+        let survey: Survey = decode(survey)?;
+        let mut resolved = BTreeMap::new();
+        for request in &self.requests {
+            let key = (&request.symbol, &request.path);
+            let source = if let Some(source) = resolved.get(&key) {
+                Source::clone(source)
+            } else {
+                let source = resolve_requested_definition(cwd, &survey.revision, request).await?;
+                resolved.insert(key, source.clone());
+                source
+            };
+            let sources = inventory.0.entry(request.article.clone()).or_default();
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        Ok(inventory)
+    }
+
+    pub(crate) fn repair_prompt(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &str,
+        evidence: Option<&str>,
+        inventory: &EvidenceInventory,
+    ) -> Result<Option<String>, String> {
+        let Some(keys) = self.articles.as_ref().filter(|_| !self.approved) else {
+            return Ok(None);
+        };
+        let outline: Outline = decode(draft)?;
+        let survey: Survey = decode(survey)?;
+        let selected = outline_articles(&outline)
+            .filter(|article| keys.contains(&article.key))
+            .collect::<Vec<_>>();
+        let evidence = evidence
+            .and_then(|raw| decode::<BTreeMap<String, Value>>(raw).ok())
+            .unwrap_or_default();
+        let mut bodies = BTreeMap::new();
+        let mut complete = HashSet::new();
+        let mut remaining = MAX_REPAIR_SOURCE_BYTES;
+        for article in &selected {
+            let source = &article.source;
+            let Some(span) = indexed_definition(&survey, source) else {
+                continue;
+            };
+            let raw = source_text(cwd, &survey.revision, &source.path)?;
+            let line_count = span.end - span.start + 1;
+            let lines = raw.lines().skip(span.start - 1).take(line_count);
+            let context: Vec<_> = lines
+                .enumerate()
+                .filter(|(index, _)| {
+                    *index < MAX_REPAIR_FUNCTION_LINES / 2
+                        || (*index).saturating_add(MAX_REPAIR_FUNCTION_LINES / 2)
+                            > span.end - span.start
+                })
+                .map(|(index, line)| format!("{} {line}", span.start + index))
+                .take_while(|line| {
+                    if line.len() > remaining {
+                        return false;
+                    }
+                    remaining -= line.len();
+                    true
+                })
+                .collect();
+            if context.len() == line_count {
+                complete.insert(&article.key);
+            }
+            if !context.is_empty() {
+                bodies.insert(&article.key, context);
+            }
+        }
+        let snippets: BTreeMap<_, _> = evidence
+            .iter()
+            .filter(|(id, _)| keys.contains(id) && !complete.contains(id))
+            .collect();
+        let files: BTreeMap<_, _> = selected
+            .iter()
+            .filter(|article| !complete.contains(&article.key))
+            .filter_map(|article| {
+                survey
+                    .files
+                    .get(&article.source.path)
+                    .map(|file| (&article.source.path, file))
+            })
+            .collect();
+        let order = outline_articles(&outline)
+            .map(|article| (&article.key, &article.title))
+            .collect::<Vec<_>>();
+        Ok(Some(format!(
+            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。必须且只能包含待修文章，每篇一次。",
+            survey.topic,
+            compact(&order)?,
+            compact(&selected)?,
+            compact(&snippets)?,
+            compact(&bodies)?,
+            compact(&files)?,
+            inventory.prompt(cwd, &survey.revision, Some(keys))?,
+            self.reason
+        )))
+    }
+
+    pub(crate) fn apply(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &str,
+        patch: &str,
+        inventory: &EvidenceInventory,
+        review_evidence: Option<&str>,
+    ) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Patch {
+            articles: Vec<ArticlePatch>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ArticlePatch {
+            key: String,
+            title: String,
+            question: String,
+            source: Source,
+            supporting_sources: Option<Vec<Source>>,
+        }
+        let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
+        if self.approved || self.base != outline_version(draft) {
+            return Err("修订对应的草稿版本已变化".into());
+        }
+        let mut outline: Outline = decode(draft)?;
+        let mut patches = BTreeMap::new();
+        for edit in decode::<Patch>(patch)?.articles {
+            if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), edit).is_some() {
+                return Err("补丁包含未经授权或重复的文章".into());
+            }
+        }
+        if patches.len() != scope.len() {
+            return Err("补丁缺少待修文章".into());
+        }
+        for article in outline
+            .parts
+            .iter_mut()
+            .flat_map(|part| &mut part.chapters)
+            .flat_map(|chapter| &mut chapter.articles)
+        {
+            if let Some(edit) = patches.remove(&article.key) {
+                if article.title == edit.title
+                    && article.question == edit.question
+                    && article.source == edit.source
+                    && edit
+                        .supporting_sources
+                        .as_ref()
+                        .is_none_or(|sources| sources == &article.supporting_sources)
+                {
+                    return Err(format!("文章 {} 没有发生修订", article.key));
+                }
+                article.title = edit.title;
+                article.question = edit.question;
+                article.source = edit.source;
+                if let Some(sources) = edit.supporting_sources {
+                    article.supporting_sources = sources;
+                }
+            }
+        }
+        if !patches.is_empty() {
+            return Err("待修文章在草稿中不存在".into());
+        }
+        let survey: Survey = decode(survey)?;
+        validate_outline(cwd, &survey, &mut outline, inventory)?;
+        let mut retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
+        retained.retain(|article, _| !scope.contains(article));
+        let snapshot = outline_snapshot(&outline, inventory, Some(scope))?;
+        if retained.is_empty() {
+            return Ok(snapshot);
+        }
+        let mut snapshot: Value = decode(&snapshot)?;
+        snapshot[RETAINED_REVIEW_SOURCES] = json!(retained);
+        encode(&snapshot)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Book {
+    schema_version: u32,
+    revision: String,
+    format: Format,
+    outline: Outline,
+    /// None identifies books saved before the reviewed evidence was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_sources: Option<ReviewSources>,
+}
+
+impl Book {
+    fn review_sources_for(&self, article: &str) -> impl Iterator<Item = &Source> {
+        self.review_sources
+            .as_ref()
+            .and_then(|sources| sources.get(article))
+            .into_iter()
+            .flatten()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Material {
+    revision: String,
+    title: String,
+    question: String,
+    chapter_goal: String,
+    previous: Vec<String>,
+    code: Vec<String>,
+    start_line: usize,
+    source_path: String,
+    symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supporting_evidence: Vec<SupportingEvidence>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SupportingEvidence {
+    source: Source,
+    code: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Draft {
+    introduction: String,
+    terms: BTreeMap<String, String>,
+    explanation: String,
+    example_input: String,
+    example_result: String,
+    example_reason: String,
+    notes: BTreeMap<usize, String>,
+    recap: String,
+    self_check: String,
+    answer: String,
+}
+
+fn key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|n| n.is_ascii_lowercase() || n.is_ascii_digit() || matches!(n, b'-' | b'_'))
+}
+
+fn safe_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['\\', ':', '\n', '\r'])
+        && Path::new(s)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("启动 git 失败: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn source_text(cwd: &Path, revision: &str, path: &str) -> Result<String, String> {
+    pinned_source_text(cwd, revision, path, MAX_SOURCE_BYTES)
+}
+
+fn pinned_source_text(
+    cwd: &Path,
+    revision: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if !safe_path(path) || revision.len() < 40 || !revision.bytes().all(|n| n.is_ascii_hexdigit()) {
+        return Err(format!("无效源码引用 {revision}:{path}"));
+    }
+    let reference = format!("{revision}:{path}");
+    let size = git(cwd, &["cat-file", "-s", &reference])?;
+    if String::from_utf8_lossy(&size)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(usize::MAX)
+        > max_bytes
+    {
+        return Err(format!("源码文件超过取证上限: {path}"));
+    }
+    String::from_utf8(git(cwd, &["show", &reference])?).map_err(|e| format!("{path}: {e}"))
+}
+
+fn identifier(value: &str) -> bool {
+    value.len() <= 100
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn graph_language(path: &str) -> Result<&'static str, String> {
+    if path.ends_with(".tsx") {
+        return Ok("tsx");
+    }
+    syntax(path)
+        .map(|(lang, _)| lang)
+        .ok_or_else(|| format!("未支持的取证文件：{path}"))
+}
+
+async fn resolve_requested_definition(
+    cwd: &Path,
+    revision: &str,
+    request: &EvidenceRequest,
+) -> Result<Source, String> {
+    if !identifier(&request.symbol) || request.path.as_ref().is_some_and(|path| !safe_path(path)) {
+        return Err("取证请求含无效符号或路径".into());
+    }
+    let mut pending = VecDeque::new();
+    if let Some(path) = &request.path {
+        pending.push_back((path.clone(), request.symbol.clone()));
+    }
+    let mut visited = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut searched = false;
+    let mut remaining = 64 * 1024 * 1024usize;
+    loop {
+        let Some((path, symbol)) = pending.pop_front() else {
+            if searched || !candidates.is_empty() {
+                break;
+            }
+            searched = true;
+            // Word occurrences are only an accelerator. Never infer uniqueness
+            // from a truncated list of callers, prototypes or other references.
+            let pattern = format!(r"(^|[^[:alnum:]_]){}([^[:alnum:]_]|$)", request.symbol);
+            let paths = pinned_matching_paths(
+                cwd,
+                revision,
+                &pattern,
+                false,
+                &[
+                    "*.c", "*.h", "*.cpp", "*.cc", "*.hpp", "*.rs", "*.py", "*.go", "*.ts",
+                    "*.tsx", "*.js", "*.jsx",
+                ],
+            )
+            .await?;
+            pending.extend(paths.into_iter().map(|p| (p, request.symbol.clone())));
+            continue;
+        };
+        if !visited.insert((path.clone(), symbol.clone())) {
+            continue;
+        }
+        let lang = graph_language(&path)?;
+        let root = cwd.to_owned();
+        let rev = revision.to_owned();
+        let file = path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let text = pinned_source_text(&root, &rev, &file, MAX_TARGET_SOURCE_BYTES)?;
+            let sites = symbols::index(lang, &text)?;
+            Ok::<_, String>((text, sites))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let (text, sites) = match result {
+            Ok(pair) => pair,
+            Err(_)
+                if !searched
+                    && git(cwd, &["cat-file", "-e", &format!("{revision}:{path}")]).is_err() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("读取 {path} 失败：{e}")),
+        };
+        remaining = remaining.checked_sub(text.len()).ok_or_else(|| {
+            format!(
+                "{} 搜索超过 64 MiB 解析预算，无法确认唯一性，请指定实现文件",
+                request.symbol
+            )
+        })?;
+        let before = candidates.len();
+        for site in sites
+            .iter()
+            .filter(|s| s.kind == Kind::Definition && s.name == symbol)
+        {
+            candidates.push(Source {
+                path: path.clone(),
+                symbol: symbol.clone(),
+                start: site.start,
+                end: site.end,
+                definition: Some(Definition {
+                    start: site.start,
+                    end: site.end,
+                }),
+            });
+        }
+        if candidates.len() > MAX_EVIDENCE_CANDIDATES {
+            break;
+        }
+        if !searched && candidates.len() == before && javascript_like(&path) {
+            if let Some((module, imported)) = named_relative_import(&text, &symbol) {
+                if let Some(target) = pinned_module_path(cwd, revision, &path, &module)? {
+                    pending.push_back((target, imported));
+                }
+            }
+        }
+    }
+    match candidates.as_slice() {
+        [source] => Ok(source.clone()),
+        _ => {
+            let locations = candidates
+                .iter()
+                .map(|source| format!("{}:{}", source.path, source.start))
+                .collect::<Vec<_>>()
+                .join("、");
+            let detail = if locations.is_empty() {
+                String::new()
+            } else {
+                format!("（{locations}）")
+            };
+            Err(format!(
+                "文章 {} 的 {} 找到 {} 个匹配定义{detail}，需要唯一的实现位置",
+                request.article,
+                request.symbol,
+                candidates.len()
+            ))
+        }
+    }
+}
+
+fn named_relative_import(text: &str, symbol: &str) -> Option<(String, String)> {
+    let mut matches = Vec::new();
+    let lines: Vec<_> = text.lines().collect();
+    for (start, line) in lines.iter().enumerate() {
+        let Some(first) = line.trim_start().strip_prefix("import ") else {
+            continue;
+        };
+        if first.starts_with("type ") {
+            continue;
+        }
+        let mut statement = first.to_owned();
+        for line in lines.iter().skip(start + 1).take(16) {
+            if statement.contains(" from ")
+                || statement.ends_with(';')
+                || line.trim_start().starts_with("import ")
+            {
+                break;
+            }
+            statement.push(' ');
+            statement.push_str(line.trim());
+        }
+        let Some((binding, target)) = statement.split_once(" from ") else {
+            continue;
+        };
+        let Some((_, named)) = binding.split_once('{') else {
+            continue;
+        };
+        let Some((named, _)) = named.split_once('}') else {
+            continue;
+        };
+        let target = target.trim_start();
+        let Some(delimiter) = target.chars().next().filter(|ch| matches!(ch, '\'' | '"')) else {
+            continue;
+        };
+        let Some((module, _)) = target[1..].split_once(delimiter) else {
+            continue;
+        };
+        if !(module.starts_with("./") || module.starts_with("../")) {
+            continue;
+        }
+        for entry in named.split(',') {
+            let parts = entry.split_whitespace().collect::<Vec<_>>();
+            let imported = match parts.as_slice() {
+                [name] if *name == symbol => *name,
+                [name, "as", alias] if *alias == symbol => *name,
+                _ => continue,
+            };
+            if identifier(imported) {
+                matches.push((module.to_owned(), imported.to_owned()));
+            }
+        }
+    }
+    match matches.as_slice() {
+        [binding] => Some(binding.clone()),
+        _ => None,
+    }
+}
+
+fn pinned_module_path(
+    cwd: &Path,
+    revision: &str,
+    importer: &str,
+    module: &str,
+) -> Result<Option<String>, String> {
+    let mut path = Path::new(importer)
+        .parent()
+        .ok_or("导入文件没有父目录")?
+        .to_owned();
+    for component in Path::new(module).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => path.push(name),
+            Component::ParentDir if path.pop() => {}
+            _ => return Err("相对导入超出 Git 工作区".into()),
+        }
+    }
+    let mut options = vec![path.clone()];
+    if path.extension().is_none() {
+        for extension in ["ts", "tsx", "js", "jsx"] {
+            options.push(path.with_extension(extension));
+            options.push(path.join(format!("index.{extension}")));
+        }
+    } else if path.extension().is_some_and(|ext| ext == "js") {
+        options.push(path.with_extension("ts"));
+        options.push(path.with_extension("tsx"));
+    }
+    let existing: Vec<_> = options
+        .into_iter()
+        .filter_map(|path| {
+            let path = path.into_os_string().into_string().ok()?;
+            (safe_path(&path)
+                && javascript_like(&path)
+                && git(cwd, &["cat-file", "-e", &format!("{revision}:{path}")]).is_ok())
+            .then_some(path)
+        })
+        .collect();
+    match existing.as_slice() {
+        [] => Ok(None),
+        [path] => Ok(Some(path.clone())),
+        _ => Err(format!("相对导入 {module} 的固定版本路径不唯一")),
+    }
+}
+
+impl EvidenceInventory {
+    pub(crate) fn from_draft(draft: &str) -> Self {
+        outline_evidence_inventory(draft)
+    }
+
+    fn covers(&self, article: &str, source: &Source) -> bool {
+        let Some(sources) = self.0.get(article) else {
+            return false;
+        };
+        let mut next = source.start;
+        // A short citation may cross a window boundary, but never an unseen gap.
+        while next <= source.end {
+            let Some(end) = sources
+                .iter()
+                .filter(|s| {
+                    s.path == source.path
+                        && s.symbol == source.symbol
+                        && s.start <= next
+                        && next <= s.end
+                })
+                .map(|s| s.end)
+                .max()
+            else {
+                return false;
+            };
+            if end >= source.end {
+                return true;
+            }
+            next = end + 1;
+        }
+        false
+    }
+
+    fn prompt(
+        &self,
+        cwd: &Path,
+        revision: &str,
+        keys: Option<&[String]>,
+    ) -> Result<String, String> {
+        let mut result = BTreeMap::new();
+        let mut remaining = MAX_REPAIR_SOURCE_BYTES;
+        for (key, sources) in &self.0 {
+            if keys.is_some_and(|keys| !keys.contains(key)) {
+                continue;
+            }
+            let mut snippets = Vec::new();
+            for source in sources {
+                let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?;
+                let lines: Vec<_> = raw
+                    .lines()
+                    .skip(source.start - 1)
+                    .take(source.end - source.start + 1)
+                    .enumerate()
+                    .map(|(index, line)| format!("{} {line}", source.start + index))
+                    .take(MAX_REPAIR_FUNCTION_LINES)
+                    .take_while(|line| {
+                        if line.len() > remaining {
+                            return false;
+                        }
+                        remaining -= line.len();
+                        true
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    snippets.push(json!({"path":source.path,"symbol":source.symbol,"lines":lines}));
+                }
+            }
+            if !snippets.is_empty() {
+                result.insert(key, snippets);
+            }
+        }
+        compact(&result)
+    }
+
+    pub(crate) fn whole_outline_prompt(&self, cwd: &Path, survey: &str) -> Result<String, String> {
+        if self.0.is_empty() {
+            return Ok(String::new());
+        }
+        let survey: Survey = decode(survey)?;
+        Ok(format!(
+            "补充的固定版本证据按文章 key 授权，引用时保留对应 key。\n{}",
+            self.prompt(cwd, &survey.revision, None)?
+        ))
+    }
+}
+
+fn syntax(path: &str) -> Option<(&'static str, &'static str)> {
+    match Path::new(path).extension()?.to_str()? {
+        "rs" => Some(("rust", "//")),
+        "c" | "h" => Some(("c", "//")),
+        "cpp" | "cc" | "hpp" => Some(("cpp", "//")),
+        "go" => Some(("go", "//")),
+        "js" | "jsx" => Some(("javascript", "//")),
+        "ts" | "tsx" => Some(("typescript", "//")),
+        "py" => Some(("python", "#")),
+        _ => None,
+    }
+}
+
+fn topic_parts(topic: &str) -> Result<(Format, Vec<String>, Option<String>, String), String> {
+    let (mut format, mut paths, mut outline) = (Format::Md, Vec::new(), None);
+    let mut goal = topic.trim();
+    if ["paths=", "format=", "outline="]
+        .iter()
+        .any(|prefix| goal.starts_with(prefix))
+    {
+        let (header, body) = goal
+            .split_once(" -- ")
+            .or_else(|| goal.strip_suffix(" --").map(|header| (header, "")))
+            .unwrap_or((goal, ""));
+        for field in header.split_whitespace() {
+            let (name, value) = field
+                .split_once('=')
+                .filter(|(_, value)| !value.is_empty())
+                .ok_or_else(|| format!("无效选项: {field}。可用 -- 分隔选项与主题"))?;
+            match name {
+                "format" => {
+                    format = serde_json::from_value(json!(value))
+                        .map_err(|_| "format 必须为 md、html 或 both")?
+                }
+                "paths" => paths.extend(value.split(',').map(str::to_string)),
+                "outline" => outline = Some(value.to_string()),
+                _ => return Err(format!("无效选项: {name}")),
+            }
+        }
+        goal = body.trim();
+    }
+    if paths.len() > MAX_SOURCE_FILES || paths.iter().any(|p| !safe_path(p)) {
+        return Err("paths 最多支持 6 个项目相对源码文件".into());
+    }
+    if goal.is_empty() {
+        goal = DEFAULT_TOPIC;
+    }
+    Ok((format, paths, outline, goal.to_string()))
+}
+
+fn requested_symbols(goal: &str) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    goal.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|symbol| {
+            symbol.len() <= 100
+                && symbol
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+                && symbol
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && seen.insert(*symbol)
+        })
+        .take(8)
+        .collect()
+}
+
+async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
+    let (format, mut paths, outline, goal) = topic_parts(topic)?;
+    let revision = String::from_utf8_lossy(&git(cwd, &["rev-parse", "HEAD"])?)
+        .trim()
+        .to_string();
+    let auto_select = paths.is_empty();
+    let mut project_intro = None;
+    if auto_select {
+        let listing = git(cwd, &["ls-tree", "-r", "--name-only", "-z", &revision])?;
+        let listing = String::from_utf8_lossy(&listing);
+        project_intro = listing
+            .split('\0')
+            .find(|path| path.eq_ignore_ascii_case("README.md"))
+            .and_then(|path| source_text(cwd, &revision, path).ok())
+            .map(|readme| readme.chars().take(MAX_PROJECT_INTRO_CHARS).collect());
+        let goal_lower = goal.to_ascii_lowercase();
+        let mut candidates: Vec<_> = listing
+            .split('\0')
+            .filter(|path| {
+                safe_path(path)
+                    && syntax(path).is_some()
+                    && !path.split('/').any(|part| {
+                        part.starts_with('.') || matches!(part, "vendor" | "node_modules")
+                    })
+            })
+            .map(|path| {
+                let stem = Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let entry_score = match stem {
+                    "main" | "cli" | "app" => 6,
+                    "api" | "handlers" | "routes" | "router" | "commands" | "server" => 5,
+                    "chat" | "controller" | "tasks" | "worker" => 4,
+                    "lib" | "index" => 1,
+                    _ => 0,
+                };
+                let score =
+                    usize::from(stem.len() > 2 && goal_lower.contains(&stem.to_ascii_lowercase()))
+                        * 10
+                        + entry_score
+                        + usize::from(path.split('/').any(|part| part == "src"));
+                let support_file = path.split('/').any(|part| {
+                    matches!(
+                        part,
+                        "bindings" | "tests" | "fixtures" | "scripts" | "examples"
+                    )
+                });
+                (support_file, std::cmp::Reverse(score), path.to_string())
+            })
+            .collect();
+        candidates.sort();
+        paths.extend(candidates.into_iter().map(|(_, _, p)| p));
+    }
+    let prior_outline = outline
+        .map(|path| -> Result<String, String> {
+            if !path.ends_with(".md") {
+                return Err("outline 需要 Git 已跟踪的 Markdown 文件".into());
+            }
+            let text = source_text(cwd, &revision, &path)?;
+            if text.chars().count() > 6000 {
+                return Err("已有大纲超过 6000 字，请先限定范围".into());
+            }
+            Ok(text)
+        })
+        .transpose()?;
+    let named_symbols = requested_symbols(&goal);
+    let mut files = BTreeMap::new();
+    for path in paths {
+        if files.len() == MAX_SOURCE_FILES {
+            break;
+        }
+        if syntax(&path).is_none() {
+            return Err(format!("暂不支持该源码语言: {path}"));
+        }
+        let text = match source_text(cwd, &revision, &path) {
+            Ok(text) => text,
+            Err(_) if auto_select => continue,
+            Err(error) => return Err(error),
+        };
+        let lang = graph_language(&path)?;
+        let selected = named_symbols
+            .iter()
+            .copied()
+            .filter(|name| text.contains(name))
+            .collect::<Vec<_>>();
+        let mut result = symbols::functions(&path, lang, &text, &selected, false)?;
+        if !selected.is_empty() && result["shown"] == 0 {
+            result = symbols::functions(&path, lang, &text, &[], false)?;
+        }
+        let evidence = if result["shown"] == 0 {
+            json!({"backend":"git_ranged_read","reason":"AST 未返回可展示的函数定义，仅提供文件开头，不能据此推断实现","result":result,"lines":text.lines().take(55).enumerate().map(|(i,line)|format!("{} {line}",i+1)).collect::<Vec<_>>()})
+        } else {
+            json!({"backend":"code_graph","result":result})
+        };
+        files.insert(path, evidence);
+    }
+    if files.is_empty() {
+        return Err("该范围没有支持的源码".into());
+    }
+    encode(&Survey {
+        revision,
+        format,
+        topic: goal,
+        prior_outline,
+        project_intro,
+        files,
+    })
+}
+
+fn encode(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
+}
+
+fn compact(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|error| error.to_string())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let scrubbed = crate::controller::strip_think_blocks(raw);
+    let text = scrubbed.trim();
+    let json = text
+        .split_once("```json")
+        .and_then(|(_, tail)| tail.split_once("```").map(|(body, _)| body))
+        .unwrap_or(text);
+    serde_json::from_str(json).map_err(|e| format!("JSON 格式不符合要求: {e}"))
+}
+
+fn content(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && !s.contains(['\n', '\r', '<', '>', '`'])
+}
+
+const JS_MODIFIERS: &str =
+    "async|public|private|protected|static|abstract|override|readonly|export|default|get|set";
+
+fn javascript_like(path: &str) -> bool {
+    matches!(syntax(path), Some(("typescript" | "javascript", _)))
+}
+
+fn declared_symbol(path: &str, line: &str, symbol: &str) -> bool {
+    if matches!(graph_language(path), Ok("c" | "cpp")) {
+        return line.split_once('(').is_some_and(|(prefix, _)| {
+            prefix
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .find(|token| !token.is_empty())
+                == Some(symbol)
+        });
+    }
+    if javascript_like(path) {
+        let mut signature = line.trim_start();
+        while let Some((head, rest)) = signature.split_once(char::is_whitespace) {
+            if head != "function" && !JS_MODIFIERS.split('|').any(|modifier| modifier == head) {
+                break;
+            }
+            signature = rest.trim_start();
+        }
+        return signature
+            .strip_prefix(symbol)
+            .is_some_and(|tail| tail.trim_start().starts_with(['(', '<']));
+    }
+    let tokens: Vec<_> = line
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens
+        .windows(2)
+        .any(|pair| matches!(pair[0], "fn" | "def" | "function" | "func") && pair[1] == symbol)
+}
+
+fn graph_definitions(path: &str, symbol: &str, graph: &Value) -> Vec<Definition> {
+    if let Some(definitions) = graph["definitions"].as_array() {
+        return definitions
+            .iter()
+            .filter_map(|entry| {
+                if entry["path"].as_str() != Some(path) || entry["symbol"].as_str() != Some(symbol)
+                {
+                    return None;
+                }
+                let start = usize::try_from(entry["start"].as_u64()?).ok()?;
+                let end = usize::try_from(entry["end"].as_u64()?).ok()?;
+                (start > 0 && start <= end).then_some(Definition { start, end })
+            })
+            .collect();
+    }
+    let matches = graph["matches"].as_str().unwrap_or_default();
+    matches
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix(path)?.strip_prefix(':')?;
+            let (range, signature) = line.split_once(": ")?;
+            if !declared_symbol(path, signature, symbol) {
+                return None;
+            }
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let span = Definition {
+                start: start.parse().ok()?,
+                end: end.parse().ok()?,
+            };
+            (span.start > 0 && span.start <= span.end).then_some(span)
+        })
+        .collect()
+}
+
+fn indexed_definition(survey: &Survey, source: &Source) -> Option<Definition> {
+    // The index was built from the pinned Git object, independently of the citation.
+    let file = survey.files.get(&source.path)?;
+    let mut spans = graph_definitions(&source.path, &source.symbol, &file["result"])
+        .into_iter()
+        .filter(|span| span.start <= source.start && source.end <= span.end);
+    let span = spans.next()?;
+    spans.next().is_none().then_some(span)
+}
+
+fn checked_article_source(
+    cwd: &Path,
+    survey: &Survey,
+    inventory: &EvidenceInventory,
+    article: &str,
+    source: &mut Source,
+) -> Result<(Vec<String>, &'static str), String> {
+    validate_citation_range(source)?;
+    let targeted = inventory.covers(article, source);
+    let raw = if targeted {
+        pinned_source_text(cwd, &survey.revision, &source.path, MAX_TARGET_SOURCE_BYTES)?
+    } else if survey.files.contains_key(&source.path) {
+        source_text(cwd, &survey.revision, &source.path)?
+    } else {
+        return Err(format!(
+            "文章 {article} 的 {}:{}-{} {} 未在调查或定向取证中确认",
+            source.path, source.start, source.end, source.symbol
+        ));
+    };
+    // Never trust a definition range supplied by the writer or a stale checkpoint.
+    source.definition = covering_definition(&raw, source)?;
+    let code = excerpt_from_text(&raw, source)?;
+    let kind = evidence_kind(&raw, source)?;
+    if !targeted
+        && code
+            .iter()
+            .any(|line| crate::learn_cite::contains_word(line, &source.symbol))
+    {
+        source.definition = None;
+    }
+    Ok((code, kind))
+}
+
+fn evidence_kind(raw: &str, source: &Source) -> Result<&'static str, String> {
+    if let Some(span) = &source.definition {
+        return Ok(if span.start == source.start {
+            "definition"
+        } else {
+            "body_range"
+        });
+    }
+    let sites = symbols::index(graph_language(&source.path)?, raw)?;
+    let mut kinds = sites
+        .iter()
+        .filter(|s| s.name == source.symbol && source.start <= s.start && s.start <= source.end)
+        .map(|s| s.kind);
+    Ok(match kinds.next() {
+        Some(Kind::Call) if kinds.all(|k| k == Kind::Call) => "call",
+        Some(Kind::Declaration) if kinds.all(|k| k == Kind::Declaration) => "declaration",
+        _ => "reference",
+    })
+}
+
+fn excerpt(cwd: &Path, revision: &str, source: &Source) -> Result<Vec<String>, String> {
+    excerpt_from_text(
+        &pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?,
+        source,
+    )
+}
+
+fn covering_definition(raw: &str, source: &Source) -> Result<Option<Definition>, String> {
+    let sites = symbols::index(graph_language(&source.path)?, raw)?;
+    let mut matches = sites.iter().filter(|site| {
+        site.kind == Kind::Definition
+            && site.name == source.symbol
+            && site.start <= source.start
+            && source.end <= site.end
+    });
+    let span = matches.next().map(|s| Definition {
+        start: s.start,
+        end: s.end,
+    });
+    Ok(if matches.next().is_none() { span } else { None })
+}
+
+fn validate_citation_range(source: &Source) -> Result<(), String> {
+    if source.start == 0
+        || source.end < source.start
+        || source.end - source.start >= MAX_EXCERPT
+        || source.symbol.trim().is_empty()
+    {
+        return Err(format!(
+            "{}:{}-{} 符号 {}，提交 {} 行。需要非空符号和连续 1–{MAX_EXCERPT} 行（行号从 1 开始）。只修正该引用，选择能证明结论的分支，勿复制整段长函数。",
+            source.path,
+            source.start,
+            source.end,
+            source.symbol,
+            source
+                .end
+                .checked_sub(source.start)
+                .map_or(0, |n| n.saturating_add(1))
+        ));
+    }
+    Ok(())
+}
+
+fn excerpt_from_text(raw: &str, source: &Source) -> Result<Vec<String>, String> {
+    validate_citation_range(source)?;
+    let lines: Vec<_> = raw
+        .lines()
+        .skip(source.start - 1)
+        .take(source.end - source.start + 1)
+        .map(str::to_string)
+        .collect();
+    let has_definition =
+        source.definition.is_some() && covering_definition(raw, source)? == source.definition;
+    if lines.len() != source.end - source.start + 1
+        || !(has_definition
+            || lines
+                .iter()
+                .any(|l| crate::learn_cite::contains_word(l, &source.symbol)))
+    {
+        return Err(format!(
+            "{}:{}-{} 无法核实符号 {}",
+            source.path, source.start, source.end, source.symbol
+        ));
+    }
+    Ok(lines)
+}
+
+fn chapters(book: &Book) -> impl Iterator<Item = &Chapter> {
+    book.outline.parts.iter().flat_map(|p| &p.chapters)
+}
+
+fn validate_outline(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    inventory: &EvidenceInventory,
+) -> Result<(), String> {
+    if !content(&outline.title) || !content(&outline.promise) || outline.parts.is_empty() {
+        return Err("需要中文书名、全书学习结果和至少一编".into());
+    }
+    let mut chapter_keys = HashSet::new();
+    let mut article_keys = HashSet::new();
+    let mut questions = HashSet::new();
+    for part in &mut outline.parts {
+        if !content(&part.title) || !content(&part.goal) || part.chapters.is_empty() {
+            return Err("编需要标题、读者目标和实际章节".into());
+        }
+        for chapter in &mut part.chapters {
+            if !key(&chapter.key)
+                || !chapter_keys.insert(&chapter.key)
+                || !content(&chapter.title)
+                || !content(&chapter.goal)
+                || chapter.articles.is_empty()
+            {
+                return Err(format!("章 {} 需要唯一的 key、中文目标和文章", chapter.key));
+            }
+            for article in &mut chapter.articles {
+                if !key(&article.key) || article_keys.contains(&article.key) {
+                    return Err(format!(
+                        "文章 key {} 无效或重复，需要唯一的小写 ASCII key",
+                        article.key
+                    ));
+                }
+                if article.key.len() + article.title.chars().count() + 3 > 80 {
+                    return Err(format!(
+                        "文章 {} 的 key 加标题超过看板上限，请缩短 title",
+                        article.key
+                    ));
+                }
+                if !content(&article.title) || !content(&article.question) {
+                    return Err(format!(
+                        "文章 {} 的 title 和 question 需要单行中文，不可包含反引号或尖括号",
+                        article.key
+                    ));
+                }
+                if !questions.insert(&article.question) {
+                    return Err(format!("文章 {} 的 question 与其他文章重复", article.key));
+                }
+                if let Some(prior) = article
+                    .after
+                    .iter()
+                    .find(|prior| !article_keys.contains(*prior))
+                {
+                    return Err(format!(
+                        "文章 {} 依赖的 {} 必须在此前出现",
+                        article.key, prior
+                    ));
+                }
+                if article.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
+                    return Err(format!("文章 {} 的补充引文超过上限", article.key));
+                }
+                checked_article_source(cwd, survey, inventory, &article.key, &mut article.source)
+                    .map_err(|e| format!("文章 {} source：{e}", article.key))?;
+                let mut seen = HashSet::new();
+                for source in std::iter::once(&article.source).chain(&article.supporting_sources) {
+                    if !seen.insert((&source.path, source.start, source.end)) {
+                        return Err(format!("文章 {} 重复引用同一行段", article.key));
+                    }
+                }
+                for (i, source) in article.supporting_sources.iter_mut().enumerate() {
+                    checked_article_source(cwd, survey, inventory, &article.key, source).map_err(
+                        |e| format!("文章 {} supporting_sources[{i}]：{e}", article.key),
+                    )?;
+                }
+                article_keys.insert(&article.key);
+            }
+        }
+    }
+    if article_keys.len() < 2 || article_keys.len() > 24 {
+        return Err("首版每本书需要 2–24 篇文章".into());
+    }
+    Ok(())
+}
+
+fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
+    if !safe_path(relative) {
+        return Err("无效产物路径".into());
+    }
+    let target = root.join(relative);
+    let parent = target.parent().unwrap();
+    let mut directory = root.to_path_buf();
+    for part in Path::new(relative).parent().unwrap().components() {
+        directory.push(part);
+        match directory.symlink_metadata() {
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(format!("产物目录不可用: {}", directory.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    staged
+        .write_all(text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    staged.as_file().sync_all().map_err(|e| e.to_string())?;
+    staged
+        .persist(&target)
+        .map_err(|e| format!("写入 {relative}: {e}"))?;
+    Ok(())
+}
+
+fn outline_markdown(book: &Book) -> String {
+    let outline = &book.outline;
+    let mut out = format!("# {}\n\n{}\n", outline.title, outline.promise);
+    for part in &outline.parts {
+        let _ = write!(out, "\n## {}\n\n{}\n", part.title, part.goal);
+        for chapter in &part.chapters {
+            let _ = write!(out, "\n### {}\n\n{}\n", chapter.title, chapter.goal);
+            for article in &chapter.articles {
+                let _ = writeln!(
+                    out,
+                    "- {}。{} (`{}:{}–{}`)",
+                    article.title,
+                    article.question,
+                    article.source.path,
+                    article.source.start,
+                    article.source.end
+                );
+                for source in article
+                    .supporting_sources
+                    .iter()
+                    .chain(book.review_sources_for(&article.key))
+                {
+                    let _ = writeln!(
+                        out,
+                        "  - 补充证据：`{}:{}–{}` · `{}`",
+                        source.path, source.start, source.end, source.symbol
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn book_store(book_id: &str) -> String {
+    format!(".latte/code2book/{book_id}/outline.json")
+}
+
+fn load_book(cwd: &Path, book_id: &str) -> Result<Book, String> {
+    if !key(book_id) {
+        return Err("无效的大纲 ID".into());
+    }
+    let raw = std::fs::read_to_string(cwd.join(book_store(book_id)))
+        .map_err(|e| format!("读取大纲 {book_id}: {e}"))?;
+    let mut book: Book = decode(&raw)?;
+    if book.schema_version != SCHEMA {
+        return Err("不支持的大纲版本".into());
+    }
+    if book.review_sources.is_none() {
+        if let Some(sources) = recover_review_sources(cwd, book_id, &book)? {
+            book.review_sources = Some(sources);
+            validate_book_materials(cwd, &book)?;
+            // Legacy readers may race to migrate the same book. The verified
+            // checkpoint yields the same snapshot, and readers see one complete file.
+            atomic_write(cwd, &book_store(book_id), &encode(&book)?)?;
+        }
+    }
+    Ok(book)
+}
+
+fn recover_review_sources(
+    cwd: &Path,
+    book_id: &str,
+    book: &Book,
+) -> Result<Option<ReviewSources>, String> {
+    use crate::task_worktree::TaskWorktree;
+    let relative = format!(".latte/workflow-runs/{book_id}.jsonl");
+    let checkpoint_root = if cwd
+        .join(&relative)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        cwd.to_path_buf()
+    } else {
+        // A Web outline is saved in the project root even when its run used a linked worktree.
+        let found = TaskWorktree::list_task_ids(cwd)
+            .into_iter()
+            .map(|session| TaskWorktree::derive_root(cwd, &session))
+            .find(|root| root.join(&relative).is_file());
+        let Some(root) = found else {
+            return Ok(None);
+        };
+        root
+    };
+    let state = crate::workflow::load_checkpoint(&checkpoint_root, book_id)?;
+    let (Some(draft), Some(evidence)) = (
+        state.output("outline_draft"),
+        state.output("outline_evidence"),
+    ) else {
+        return Ok(None);
+    };
+    let recovered = review_sources_for(cwd, &book.revision, draft, Some(evidence))?;
+    if recovered.is_empty() {
+        return Ok(None);
+    }
+    let approval = state
+        .output("outline_review")
+        .ok_or("旧大纲的审阅回执缺失")?;
+    if !outline_review_for(draft, approval).is_some_and(|review| review.approved()) {
+        return Err("旧大纲的审阅回执与草稿不匹配".into());
+    }
+    validate_outline_approval_evidence(draft, approval, Some(evidence))?;
+    let survey: Survey = decode(state.output("survey").ok_or("旧大纲的源码快照缺失")?)?;
+    let mut outline = decode(draft)?;
+    if state.workflow_name != "book_outline"
+        || survey.revision != book.revision
+        || survey.format != book.format
+    {
+        return Err("旧大纲与原审阅的固定版本不匹配".into());
+    }
+    validate_outline(
+        cwd,
+        &survey,
+        &mut outline,
+        &outline_evidence_inventory(draft),
+    )?;
+    if outline != book.outline {
+        return Err("旧大纲内容与原审阅草稿不匹配".into());
+    }
+    Ok(Some(canonical_review_sources(&book.outline, recovered)?))
+}
+
+pub const ARTICLE_WORKFLOW: &str = "code2book_write_article";
+
+pub fn article_output_path(topic: &str) -> Option<String> {
+    let (book, chapter, article) = article_ref(topic).ok()?;
+    Some(paths(book, chapter, article).0)
+}
+
+fn paths(book: &str, chapter: &str, article: &str) -> (String, String) {
+    let dir = format!("docs/books/{book}/chapters/{chapter}");
+    let (md, html) = article_filenames(article);
+    (format!("{dir}/{md}"), format!("{dir}/{html}"))
+}
+
+fn article_filenames(article: &str) -> (String, String) {
+    // Article keys cannot contain dots. These suffixes also keep article pages
+    // separate from the chapter indexes on case-insensitive filesystems.
+    let md = if article == "readme" {
+        "readme.article"
+    } else {
+        article
+    };
+    let html = if article == "index" {
+        "index.article"
+    } else {
+        article
+    };
+    (format!("{md}.md"), format!("{html}.html"))
+}
+
+fn validate_book_materials(cwd: &Path, book: &Book) -> Result<(), String> {
+    for chapter in chapters(book) {
+        for article in &chapter.articles {
+            article_material(cwd, book, chapter, article)
+                .map_err(|error| format!("文章 {} 的写作材料不可用：{error}", article.key))?;
+        }
+    }
+    Ok(())
+}
+
+fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
+    validate_book_materials(cwd, book)?;
+    let mut titles = BTreeMap::new();
+    for chapter in chapters(book) {
+        for article in &chapter.articles {
+            titles.insert(&article.key, format!("[{}] {}", article.key, article.title));
+        }
+    }
+    let items = chapters(book).map(|chapter| {
+        let articles = chapter.articles.iter().map(|article| {
+            let (md, html) = paths(book_id, &chapter.key, &article.key);
+            let artifacts = if book.format == Format::Md { vec![md] } else { vec![md, html] };
+            json!({"title":titles[&article.key],"description":format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question),"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.after.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
+        }).collect::<Vec<_>>();
+        json!({"title":format!("[章 {}] {}",chapter.key,chapter.title),"description":format!("@book-index docs/books/{book_id}/chapters/{}/README.md\n{}", chapter.key, chapter.goal),"task_type":"code2book_chapter","subtasks":articles})
+    }).collect::<Vec<_>>();
+    Ok(format!(
+        "```json\n{}\n```",
+        encode(
+            &json!({"tasks":[{"title": book.outline.title, "description":format!("@book-index docs/books/{book_id}/README.md\n{}", book.outline.promise), "task_type":"code2book_book", "subtasks":items}]})
+        )?
+    ))
+}
+
+/// Reconstruct the approved tree from a book's stable outline reference.
+pub fn import_tree(cwd: &Path, outline_path: &str) -> Result<Value, String> {
+    let id = outline_path
+        .strip_prefix("docs/books/")
+        .and_then(|path| path.strip_suffix("/OUTLINE.md"))
+        .filter(|id| key(id))
+        .ok_or("无效书籍大纲路径")?;
+    decode(&tasks(cwd, id, &load_book(cwd, id)?)?)
+}
+
+fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {
+    let value = topic
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("描述：")
+                .unwrap_or(line)
+                .strip_prefix("@book-article ")
+        })
+        .unwrap_or_else(|| topic.trim());
+    let parts: Vec<_> = value.split('/').collect();
+    match parts.as_slice() {
+        [book, chapter, article] if parts.iter().all(|part| key(part)) => {
+            Ok((book, chapter, article))
+        }
+        _ => Err("预期文章引用：<大纲 ID>/<章节 key>/<文章 key>".into()),
+    }
+}
+
+fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
+    let (_, chapter_key, article_key) = article_ref(topic)?;
+    let chapter = chapters(book)
+        .find(|ch| ch.key == chapter_key)
+        .ok_or("找不到章节")?;
+    let article = chapter
+        .articles
+        .iter()
+        .find(|a| a.key == article_key)
+        .ok_or("找不到文章")?;
+    article_material(cwd, book, chapter, article)
+}
+
+fn article_material(
+    cwd: &Path,
+    book: &Book,
+    chapter: &Chapter,
+    article: &Article,
+) -> Result<Material, String> {
+    let previous = chapters(book)
+        .flat_map(|ch| &ch.articles)
+        .filter(|a| article.after.contains(&a.key))
+        .map(|a| a.title.clone())
+        .collect();
+    Ok(Material {
+        revision: book.revision.clone(),
+        title: article.title.clone(),
+        question: article.question.clone(),
+        chapter_goal: chapter.goal.clone(),
+        previous,
+        code: excerpt(cwd, &book.revision, &article.source)?,
+        start_line: article.source.start,
+        source_path: article.source.path.clone(),
+        symbol: article.source.symbol.clone(),
+        supporting_evidence: article
+            .supporting_sources
+            .iter()
+            .chain(book.review_sources_for(&article.key))
+            .map(|source| {
+                Ok(SupportingEvidence {
+                    source: source.clone(),
+                    code: excerpt(cwd, &book.revision, source)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    })
+}
+
+fn needs_note(line: &str) -> bool {
+    let line = line.trim();
+    !line.starts_with("//") && !line.starts_with("# ") && line.chars().any(|c| c.is_alphanumeric())
+}
+
+fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
+    let d: Draft = decode(text)?;
+    if [
+        &d.introduction,
+        &d.explanation,
+        &d.example_input,
+        &d.example_result,
+        &d.example_reason,
+        &d.recap,
+        &d.self_check,
+        &d.answer,
+    ]
+    .iter()
+    .any(|text| !content(text) || text.chars().count() < 8)
+    {
+        return Err("开场、讲解、例子的输入/结果/推演、小结和自检需要具体的中文段落".into());
+    }
+    if d.terms.is_empty()
+        || d.terms
+            .iter()
+            .any(|(term, meaning)| term.trim().is_empty() || !content(meaning))
+    {
+        return Err("请用日常语言解释在文章首次出现的术语".into());
+    }
+    for (offset, line) in material.code.iter().enumerate() {
+        let number = material.start_line + offset;
+        if needs_note(line) && !d.notes.get(&number).is_some_and(|note| content(note)) {
+            return Err(format!("源码第 {number} 行缺少中文讲解"));
+        }
+    }
+    Ok(d)
+}
+
+fn sections(d: &Draft) -> Vec<(&'static str, String)> {
+    vec![
+        ("先看一个具体问题", d.introduction.clone()),
+        (
+            "先认识这些词",
+            d.terms
+                .iter()
+                .map(|(term, meaning)| format!("{term}：{meaning}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        (
+            "用例子走一遍",
+            format!(
+                "输入：{}\n推演：{}\n结果：{}",
+                d.example_input, d.example_reason, d.example_result
+            ),
+        ),
+        ("实现为什么这样写", d.explanation.clone()),
+        (
+            "小结与自检",
+            format!("{}\n问题：{}\n答案：{}", d.recap, d.self_check, d.answer),
+        ),
+    ]
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{}</title><style>body{{font:17px/1.7 system-ui;max-width:76ch;margin:auto;padding:1.5rem}}pre{{background:#f2f4f8;padding:1rem;overflow:auto}}</style><main><h1>{}</h1>{body}</main></html>\n",
+        escape(title),
+        escape(title)
+    )
+}
+
+fn render_article(m: &Material, d: &Draft) -> (String, String) {
+    let (lang, marker) = syntax(&m.source_path).expect("source language validated in survey");
+    let mut code = String::new();
+    // Keep the copied source contiguous. Numbered annotations cannot change a
+    // raw string, continued expression, or existing comment in the excerpt.
+    for (line, note) in &d.notes {
+        if (m.start_line..m.start_line + m.code.len()).contains(line) {
+            let _ = writeln!(code, "{marker} L{line} {note}");
+        }
+    }
+    code.push('\n');
+    code.push_str(&m.code.join("\n"));
+    let source = format!(
+        "{}:{}–{} · {} · {}",
+        m.source_path,
+        m.start_line,
+        m.start_line + m.code.len() - 1,
+        m.symbol,
+        m.revision
+    );
+    let note_guide =
+        "注释中的 L 加数字表示文件中的原始行号。下面的源码从所标起始行开始，按原来的顺序排列。";
+    let mut md = format!(
+        "# {}\n\n[返回本章](README.md) · [总目录](../../README.md)\n\n{}\n",
+        m.title, m.question
+    );
+    let mut html = format!(
+        "<nav><a href=\"index.html\">返回本章</a> · <a href=\"../../index.html\">总目录</a></nav><p>{}</p>",
+        escape(&m.question)
+    );
+    for (heading, body) in sections(d) {
+        let _ = write!(md, "\n## {heading}\n\n{}\n", body.replace('\n', "\n\n"));
+        let _ = write!(
+            html,
+            "<h2>{heading}</h2><p>{}</p>",
+            escape(&body).replace('\n', "</p><p>")
+        );
+        if heading == "实现为什么这样写" {
+            let _ = write!(
+                md,
+                "\n## 源码与中文注释\n\n`{source}`\n\n{note_guide}\n\n````{lang}\n{code}\n````\n"
+            );
+            let _ = write!(
+                html,
+                "<h2>源码与中文注释</h2><p><code>{}</code></p><p>{note_guide}</p><pre><code>{}</code></pre>",
+                escape(&source),
+                escape(&code)
+            );
+            for evidence in &m.supporting_evidence {
+                let citation = format!(
+                    "{}:{}–{} · {} · {}",
+                    evidence.source.path,
+                    evidence.source.start,
+                    evidence.source.end,
+                    evidence.source.symbol,
+                    m.revision
+                );
+                let (language, _) =
+                    syntax(&evidence.source.path).expect("validated supporting source");
+                let original = evidence.code.join("\n");
+                let _ = write!(
+                    md,
+                    "\n### 补充源码\n\n`{citation}`\n\n````{language}\n{original}\n````\n"
+                );
+                let _ = write!(
+                    html,
+                    "<h3>补充源码</h3><p><code>{}</code></p><pre><code>{}</code></pre>",
+                    escape(&citation),
+                    escape(&original)
+                );
+            }
+        }
+    }
+    (md, page(&m.title, &html))
+}
+
+fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String> {
+    let book_dir = format!("docs/books/{book_id}");
+    let mut md = format!("# {}\n\n{}\n", book.outline.title, book.outline.promise);
+    let mut html = format!("<p>{}</p>", escape(&book.outline.promise));
+    for part in &book.outline.parts {
+        let _ = write!(md, "\n## {}\n\n{}\n\n", part.title, part.goal);
+        let _ = write!(
+            html,
+            "<h2>{}</h2><p>{}</p><ul>",
+            escape(&part.title),
+            escape(&part.goal)
+        );
+        for chapter in &part.chapters {
+            let dir = format!("chapters/{}", chapter.key);
+            let _ = writeln!(md, "- [{}]({dir}/README.md)", chapter.title);
+            let _ = write!(
+                html,
+                "<li><a href=\"{dir}/index.html\">{}</a></li>",
+                escape(&chapter.title)
+            );
+            let mut section_md = format!(
+                "# {}\n\n[目录](../../README.md)\n\n{}\n\n",
+                chapter.title, chapter.goal
+            );
+            let mut section_html = format!(
+                "<nav><a href=\"../../index.html\">目录</a></nav><p>{}</p><ul>",
+                escape(&chapter.goal)
+            );
+            let chapter_dir = cwd.join(&book_dir).join(&dir);
+            for article in &chapter.articles {
+                let (md_file, html_file) = article_filenames(&article.key);
+                if chapter_dir.join(&md_file).is_file() {
+                    let _ = writeln!(section_md, "- [{}]({md_file})", article.title);
+                } else {
+                    let _ = writeln!(section_md, "- {}（待发布）", article.title);
+                }
+                if chapter_dir.join(&html_file).is_file() {
+                    let _ = write!(
+                        section_html,
+                        "<li><a href=\"{html_file}\">{}</a></li>",
+                        escape(&article.title)
+                    );
+                } else {
+                    let _ = write!(
+                        section_html,
+                        "<li>{}（待发布）</li>",
+                        escape(&article.title)
+                    );
+                }
+            }
+            atomic_write(cwd, &format!("{book_dir}/{dir}/README.md"), &section_md)?;
+            if book.format != Format::Md {
+                section_html.push_str("</ul>");
+                atomic_write(
+                    cwd,
+                    &format!("{book_dir}/{dir}/index.html"),
+                    &page(&chapter.title, &section_html),
+                )?;
+            }
+        }
+        html.push_str("</ul>");
+    }
+    atomic_write(cwd, &format!("{book_dir}/README.md"), &md)?;
+    if book.format != Format::Md {
+        atomic_write(
+            cwd,
+            &format!("{book_dir}/index.html"),
+            &page(&book.outline.title, &html),
+        )?;
+    }
+    Ok(())
+}
+
+static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn published_draft(book: &str, chapter: &str, article: &str) -> String {
+    format!(".latte/code2book/{book}/published/{chapter}/{article}.json")
+}
+
+fn export(cwd: &Path, topic: &str) -> Result<String, String> {
+    let (book_id, format) = topic
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or("用法：/book-export <大纲 ID> md|html|both")?;
+    let format: Format =
+        serde_json::from_value(json!(format.trim())).map_err(|_| "格式应为 md、html 或 both")?;
+    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = load_book(cwd, book_id)?;
+    book.format = format;
+    let mut outputs = Vec::new();
+    for chapter in chapters(&book) {
+        for article in &chapter.articles {
+            let (md, html) = paths(book_id, &chapter.key, &article.key);
+            let raw = std::fs::read_to_string(cwd.join(published_draft(
+                book_id,
+                &chapter.key,
+                &article.key,
+            )))
+            .map_err(|e| format!("文章 {} 还没有可导出的审核稿：{e}", article.key))?;
+            let input = format!("{book_id}/{}/{}", chapter.key, article.key);
+            let material = material(cwd, &input, &book)?;
+            let draft = validate_draft(&raw, &material)?;
+            outputs.push((md, html, render_article(&material, &draft)));
+        }
+    }
+    for (md_path, html_path, (md, html)) in outputs {
+        if format != Format::Md {
+            atomic_write(cwd, &html_path, &html)?;
+        }
+        atomic_write(cwd, &md_path, &md)?;
+    }
+    refresh_indices(cwd, book_id, &book)?;
+    let name = if format == Format::Md {
+        "README.md"
+    } else {
+        "index.html"
+    };
+    Ok(format!("已导出 docs/books/{book_id}/{name}"))
+}
+
+fn verdict(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => "VERDICT: PASS".into(),
+        Err(e) => format!("VERDICT: REJECT\n{e}"),
+    }
+}
+
+pub(crate) async fn execute(
+    action: Action,
+    wf_id: &str,
+    topic: &str,
+    vars: &std::collections::HashMap<String, String>,
+    ctx: &WorkflowRunContext,
+) -> Result<String, String> {
+    let get = |name| {
+        vars.get(name)
+            .map(String::as_str)
+            .ok_or_else(|| format!("缺少步骤产物 {name}"))
+    };
+    // Web Chat may run in a linked worktree. Book artifacts are shared with
+    // the task board and document viewer, which read from the project root.
+    let project = crate::task_worktree::TaskWorktree::resolve_repo_root(&ctx.cwd)
+        .unwrap_or_else(|_| ctx.cwd.clone());
+    let cwd = project.as_path();
+    match action {
+        Action::Survey => survey(&ctx.cwd, topic).await,
+        Action::OutlineEvidence => {
+            let survey: Survey = decode(get("survey")?)?;
+            let draft = get("outline_draft")?;
+            let outline: Outline = decode(draft)?;
+            let revised = revised_articles(draft);
+            let inventory = outline_evidence_inventory(draft);
+            let mut evidence = BTreeMap::new();
+            for article in outline
+                .parts
+                .iter()
+                .flat_map(|part| &part.chapters)
+                .flat_map(|chapter| &chapter.articles)
+            {
+                if revised
+                    .as_ref()
+                    .is_some_and(|keys| !keys.contains(&article.key))
+                {
+                    continue;
+                }
+                let mut source = article.source.clone();
+                let (code, kind) =
+                    checked_article_source(cwd, &survey, &inventory, &article.key, &mut source)?;
+                let supporting = article
+                    .supporting_sources
+                    .iter()
+                    .map(|source| {
+                        let mut source = source.clone();
+                        let (code, kind) = checked_article_source(
+                            cwd,
+                            &survey,
+                            &inventory,
+                            &article.key,
+                            &mut source,
+                        )?;
+                        Ok(json!({"source":source,"code":code,"kind":kind}))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let mut entry = json!({"source": source, "code": code,"kind":kind});
+                if !supporting.is_empty() {
+                    entry["supporting_evidence"] = json!(supporting);
+                }
+                evidence.insert(article.key.clone(), entry);
+            }
+            if let Some(record) = vars.get("outline_review") {
+                if let Some(review) =
+                    outline_review_for(draft, record).filter(OutlineReview::needs_evidence)
+                {
+                    supplement_review_evidence(
+                        cwd,
+                        draft,
+                        record,
+                        &review,
+                        &survey,
+                        vars.get("outline_evidence").map(String::as_str),
+                        &mut evidence,
+                    )
+                    .await?;
+                }
+            }
+            encode(&evidence)
+        }
+        Action::Export => {
+            if ctx.artifact_paths.is_some() {
+                return Err("任务执行期间不能改用整书导出".into());
+            }
+            export(cwd, topic)
+        }
+        Action::CheckOutline | Action::SaveOutline => {
+            let survey: Survey = decode(get("survey")?)?;
+            let draft = get("outline_draft")?;
+            let inventory = outline_evidence_inventory(draft);
+            let checked = decode(draft).and_then(|mut outline| {
+                validate_outline(cwd, &survey, &mut outline, &inventory)?;
+                Ok(outline)
+            });
+            if matches!(action, Action::CheckOutline) {
+                return Ok(verdict(checked.map(|_| ())));
+            }
+            if !key(wf_id) || ctx.artifact_paths.is_some() {
+                return Err("该运行不能创建新书大纲".into());
+            }
+            if !outline_review_for(get("outline_draft")?, get("outline_review")?)
+                .is_some_and(|review| review.approved())
+            {
+                return Err("发布前需要通过当前草稿版本的审阅".into());
+            }
+            validate_outline_approval_evidence(
+                draft,
+                get("outline_review")?,
+                vars.get("outline_evidence").map(String::as_str),
+            )?;
+            let outline = checked?;
+            let sources = review_sources_for(
+                cwd,
+                &survey.revision,
+                draft,
+                vars.get("outline_evidence").map(String::as_str),
+            )?;
+            let review_sources = Some(canonical_review_sources(&outline, sources)?);
+            let book = Book {
+                schema_version: SCHEMA,
+                revision: survey.revision,
+                format: survey.format,
+                outline,
+                review_sources,
+            };
+            validate_book_materials(cwd, &book)?;
+            let rel = format!("docs/books/{wf_id}/OUTLINE.md");
+            atomic_write(cwd, &rel, &outline_markdown(&book))?;
+            refresh_indices(cwd, wf_id, &book)?;
+            atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
+            Ok(format!(
+                "已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\nBOOK_OUTLINE: {wf_id}"
+            ))
+        }
+        Action::OutlineReference => {
+            let id = get("outline_result")?
+                .lines()
+                .find_map(|line| line.strip_prefix("BOOK_OUTLINE: "))
+                .filter(|id| key(id))
+                .ok_or("大纲工作流未返回已保存的大纲 ID")?;
+            load_book(cwd, id)?;
+            Ok(id.to_string())
+        }
+        Action::Plan => tasks(cwd, topic.trim(), &load_book(cwd, topic.trim())?),
+        Action::LoadArticle | Action::CheckArticle | Action::PublishArticle => {
+            let (id, chapter, article) = article_ref(topic)?;
+            let book = load_book(cwd, id)?;
+            let material = material(cwd, topic, &book)?;
+            if matches!(action, Action::LoadArticle) {
+                return encode(&material);
+            }
+            let checked = validate_draft(get("article_draft")?, &material);
+            if matches!(action, Action::CheckArticle) {
+                return Ok(verdict(checked.map(|_| ())));
+            }
+            let draft = checked?;
+            let (md, html) = render_article(&material, &draft);
+            let (md_path, html_path) = paths(id, chapter, article);
+            if let Some(allowed) = ctx.artifact_paths.as_ref() {
+                if !allowed.contains(&md_path)
+                    || (book.format != Format::Md && !allowed.contains(&html_path))
+                {
+                    return Err("文章发布路径超出任务的写入范围".into());
+                }
+            }
+            let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+            use std::sync::atomic::Ordering;
+            if ctx.cancel_flag.load(Ordering::SeqCst)
+                || ctx
+                    .turn_cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+            {
+                return Err("运行已取消".into());
+            }
+            if book.format != Format::Md {
+                atomic_write(cwd, &html_path, &html)?;
+            }
+            atomic_write(cwd, &md_path, &md)?;
+            atomic_write(
+                cwd,
+                &published_draft(id, chapter, article),
+                &encode(&draft)?,
+            )?;
+            refresh_indices(cwd, id, &book)?;
+            Ok(format!(
+                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",
+                material.title
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod outline_repair_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn c_review_finds_the_pinned_definition_after_a_wrong_path_hint() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(
+            cwd.join("src/arena.c"),
+            "static int\nforward(void) {\n    return pac_purge();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join("src/pac.c"),
+            "int\npac_purge(void) {\n    release_pages();\n    return 17;\n}\n",
+        )
+        .unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                cwd.join(format!("src/caller{i}.c")),
+                "int caller(void){return pac_purge();}",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            cwd.join("src/long.c"),
+            format!(
+                "int run(void) {{\n{}  return 42;\n}}\n",
+                "  step();\n".repeat(34)
+            ),
+        )
+        .unwrap();
+        git(cwd, &["add", "src"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book Fixture",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Pin C definitions",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let revision = revision.trim();
+        std::fs::write(
+            cwd.join("src/pac.c"),
+            "int pac_purge(void) { return 200; }\n",
+        )
+        .unwrap();
+        for path in [Some("src/arena.c".to_owned()), None] {
+            let request = EvidenceRequest {
+                article: "purge".into(),
+                symbol: "pac_purge".into(),
+                path,
+                lines: None,
+                anchor: None,
+            };
+            let (source, code) = fetch_review_evidence(cwd, revision, &request)
+                .await
+                .unwrap();
+            assert_eq!(source.path, "src/pac.c");
+            assert!(code.iter().any(|line| line.contains("return 17")));
+        }
+        let request = EvidenceRequest {
+            article: "purge".into(),
+            symbol: "pac_purge".into(),
+            path: Some("src/pac.c".into()),
+            lines: Some(Definition { start: 3, end: 4 }),
+            anchor: None,
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &request)
+            .await
+            .unwrap();
+        assert_eq!(source.definition, Some(Definition { start: 1, end: 5 }));
+        assert_eq!(code, ["    release_pages();", "    return 17;"]);
+        let call = EvidenceRequest {
+            path: Some("src/arena.c".into()),
+            lines: Some(Definition { start: 3, end: 3 }),
+            ..request.clone()
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &call).await.unwrap();
+        assert_eq!(source.definition, None);
+        assert_eq!(
+            review_windows(cwd, revision, &call, source, code)
+                .unwrap()
+                .0[0]["kind"],
+            "call"
+        );
+        let long = EvidenceRequest {
+            path: None,
+            lines: None,
+            symbol: "run".into(),
+            ..request
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &long).await.unwrap();
+        let (parts, truncated) = review_windows(cwd, revision, &long, source, code).unwrap();
+        assert!(!truncated);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["code"][11], "  return 42;");
+        let mut inventory = EvidenceInventory::default();
+        inventory.0.insert(
+            "purge".into(),
+            parts
+                .iter()
+                .map(|p| serde_json::from_value(p["source"].clone()).unwrap())
+                .collect(),
+        );
+        let mut citation: Source = serde_json::from_value(parts[0]["source"].clone()).unwrap();
+        citation.start = 22;
+        citation.end = 27;
+        assert!(inventory.covers("purge", &citation));
+        inventory.0.get_mut("purge").unwrap()[1].start += 1;
+        assert!(!inventory.covers("purge", &citation));
+    }
+
+    #[tokio::test]
+    async fn review_resolves_misplaced_routes_and_proves_function_body_ranges() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/lib.rs"), "use handlers::{chat_send, events_sse};\nfn router() {\n    router.route(\"/chat/send\", post(chat_send))\n        .route(\"/events\", get(events_sse));\n}\n").unwrap();
+        std::fs::write(cwd.join("src/handlers.rs"), "pub fn events_sse() {\n    let stream = subscribe_session();\n    let replay = pending_events();\n    stream.chain(replay);\n}\nfn unrelated() {\n    do_other_work();\n}\n").unwrap();
+        std::fs::write(cwd.join("src/api.ts"), "export function subscribe() {}\n").unwrap();
+        std::fs::write(
+            cwd.join("src/transport.ts"),
+            "export function connect() {\n    return new EventSource(url);\n}\n",
+        )
+        .unwrap();
+        git(cwd, &["add", "src"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book Fixture",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Pin evidence",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let revision = revision.trim();
+        let (source, code) = resolve_review_anchor(
+            cwd,
+            revision,
+            Some("src/main.rs"),
+            "/api/chat/send",
+            "chat_send",
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.path, "src/lib.rs");
+        assert!(code.iter().any(|line| line.contains("post(chat_send)")));
+        let (_, code) = resolve_review_anchor(
+            cwd,
+            revision,
+            Some("src/lib.rs"),
+            "events_sse",
+            "events_sse",
+        )
+        .await
+        .unwrap();
+        assert!(code.iter().any(|line| line.contains("get(events_sse)")));
+        let (source, _) = resolve_review_anchor(
+            cwd,
+            revision,
+            Some("src/api.ts"),
+            "new EventSource",
+            "EventSource",
+        )
+        .await
+        .unwrap();
+        assert_eq!(source.path, "src/transport.ts");
+
+        let mut request = EvidenceRequest {
+            article: "sse".into(),
+            symbol: "events_sse".into(),
+            path: Some("src/handlers.rs".into()),
+            lines: Some(Definition { start: 2, end: 4 }),
+            anchor: None,
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &request)
+            .await
+            .unwrap();
+        assert_eq!(source.definition, Some(Definition { start: 1, end: 5 }));
+        assert!(
+            code.iter()
+                .any(|line| line.contains("stream.chain(replay)"))
+        );
+        let constructed = EvidenceRequest {
+            article: "sse".into(),
+            symbol: "EventSource".into(),
+            path: Some("src/transport.ts".into()),
+            lines: None,
+            anchor: None,
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &constructed)
+            .await
+            .unwrap();
+        assert_eq!(source.path, "src/transport.ts");
+        assert!(
+            code.iter()
+                .any(|line| line.contains("new EventSource(url)"))
+        );
+        request.lines = Some(Definition { start: 7, end: 7 });
+        assert!(
+            fetch_review_evidence(cwd, revision, &request)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_fetches_a_definition_outside_survey_at_the_pinned_revision() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(
+            cwd.join("src/api.rs"),
+            "fn chat_send() {\n    submit_input();\n}\nfn request_status() -> u16 { 202 }\n",
+        )
+        .unwrap();
+        let padding = format!("//{}\n", "x".repeat(600)).repeat(1_000);
+        std::fs::write(
+            cwd.join("src/controller.rs"),
+            format!("fn submit_input() {{\n    tx.send(message);\n}}\n{padding}"),
+        )
+        .unwrap();
+        git(cwd, &["add", "src"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book Fixture",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Pin book fixture",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+        std::fs::write(
+            cwd.join("src/controller.rs"),
+            "fn submit_input() {\n    wait_for_model();\n}\n",
+        )
+        .unwrap();
+        let survey = encode(&Survey {
+            revision,
+            format: Format::Md,
+            topic: "消息投递".into(),
+            prior_outline: None,
+            project_intro: None,
+            files: BTreeMap::from([("src/api.rs".into(), json!({}))]),
+        })
+        .unwrap();
+        assert!(
+            source_text(
+                cwd,
+                &decode::<Survey>(&survey).unwrap().revision,
+                "src/controller.rs"
+            )
+            .is_err()
+        );
+        let draft = json!({"title":"消息往返", "promise":"说明投递与受理",
+            "parts":[{"title":"入口", "goal":"分清请求与投递", "chapters":[{"key":"chat","title":"聊天","goal":"读懂一次消息","articles":[
+                {"key":"status","title":"受理状态","question":"返回哪种状态","source":{"path":"src/api.rs","symbol":"request_status","start":4,"end":4}},
+                {"key":"deliver","title":"提交消息","question":"把消息交给哪里","after":["status"],"source":{"path":"src/api.rs","symbol":"chat_send","start":1,"end":3}}
+            ]}]}]}).to_string();
+        let raw =
+            "VERDICT: REJECT\nREVISE: deliver\nEVIDENCE: deliver submit_input\n缺少发送实现。";
+        assert!(
+            bind_outline_review(
+                &raw.replace("deliver submit_input", "status submit_input"),
+                &draft
+            )
+            .is_err()
+        );
+        let record = bind_outline_review(raw, &draft).unwrap();
+        let review = outline_review_for(&draft, &record).unwrap();
+        let inventory = review
+            .collect_evidence(cwd, &draft, &survey, None)
+            .await
+            .unwrap();
+        let prompt = review
+            .repair_prompt(cwd, &draft, &survey, None, &inventory)
+            .unwrap()
+            .unwrap();
+        assert!(prompt.contains("tx.send(message)"), "{prompt}");
+        assert!(!prompt.contains("wait_for_model"), "{prompt}");
+        let patch = json!({"articles":[{"key":"deliver","title":"提交消息","question":"向哪个队列发送",
+            "source":{"path":"src/api.rs","symbol":"chat_send","start":1,"end":3},
+            "supporting_sources":[{"path":"src/controller.rs","symbol":"submit_input","start":2,"end":2}]
+        }]}).to_string();
+        assert!(
+            review
+                .apply(
+                    cwd,
+                    &draft,
+                    &survey,
+                    &patch,
+                    &EvidenceInventory::default(),
+                    None
+                )
+                .is_err()
+        );
+        let mut too_long: Value = decode(&patch).unwrap();
+        too_long["articles"][0]["supporting_sources"][0]["end"] = json!(49);
+        let error = review
+            .apply(
+                cwd,
+                &draft,
+                &survey,
+                &too_long.to_string(),
+                &inventory,
+                None,
+            )
+            .unwrap_err();
+        for token in [
+            "deliver",
+            "supporting_sources[0]",
+            "src/controller.rs:2-49",
+            "submit_input",
+            "48 行",
+            "1–24",
+        ] {
+            assert!(error.contains(token), "{error}");
+        }
+        let merged = review
+            .apply(cwd, &draft, &survey, &patch, &inventory, None)
+            .unwrap();
+        let before: Outline = decode(&draft).unwrap();
+        let after: Outline = decode(&merged).unwrap();
+        assert_eq!(
+            outline_articles(&before).next(),
+            outline_articles(&after).next()
+        );
+        let book = Book {
+            schema_version: SCHEMA,
+            revision: decode::<Survey>(&survey).unwrap().revision,
+            format: Format::Md,
+            outline: after,
+            review_sources: None,
+        };
+        let material = material(cwd, "fixture/chat/deliver", &book).unwrap();
+        assert_eq!(
+            material.supporting_evidence[0].code,
+            ["    tx.send(message);"]
+        );
+    }
+
+    #[test]
+    fn body_citations_require_a_pinned_definition_covering_the_range() {
+        let raw = "fn submit() {\n    prepare();\n    create_task();\n}\nfn unrelated() {\n    close_task();\n}\n";
+        let survey = Survey {
+            revision: "fixture".into(),
+            format: Format::Md,
+            topic: String::new(),
+            prior_outline: None,
+            project_intro: None,
+            files: BTreeMap::from([(
+                "src/lib.rs".into(),
+                json!({
+                    "result": {"matches": "src/lib.rs:1-4: fn submit()\nsrc/lib.rs:5-7: fn unrelated()"}
+                }),
+            )]),
+        };
+        let mut citation = Source {
+            path: "src/lib.rs".into(),
+            symbol: "submit".into(),
+            start: 3,
+            end: 3,
+            definition: None,
+        };
+        assert!(excerpt_from_text(raw, &citation).is_err());
+        citation.definition = indexed_definition(&survey, &citation);
+        assert_eq!(
+            excerpt_from_text(raw, &citation).unwrap(),
+            ["    create_task();"]
+        );
+        citation.start = 6;
+        citation.end = 6;
+        assert!(indexed_definition(&survey, &citation).is_none());
+        assert!(excerpt_from_text(raw, &citation).is_err());
+    }
+
+    #[test]
+    fn typescript_method_can_anchor_a_body_citation() {
+        let raw =
+            "class Transport {\n  public async subscribeEvents() {\n    onEvent(data);\n  }\n}\n";
+        let mut source = Source {
+            path: "src/transport.ts".into(),
+            symbol: "subscribeEvents".into(),
+            start: 3,
+            end: 3,
+            definition: None,
+        };
+        let matches = json!({"matches": "src/transport.ts:2-4: public async subscribeEvents()"});
+        source.definition = graph_definitions(&source.path, &source.symbol, &matches).pop();
+        assert_eq!(
+            excerpt_from_text(raw, &source).unwrap(),
+            ["    onEvent(data);"]
+        );
+    }
+
+    #[test]
+    fn named_typescript_import_follows_an_alias_and_refuses_ambiguous_names() {
+        let imports = "import type { Event } from './types';\nimport {\n  subscribeEvents as listen,\n  other,\n} from \"./api\";\n";
+        assert_eq!(
+            named_relative_import(imports, "listen"),
+            Some(("./api".into(), "subscribeEvents".into()))
+        );
+        assert!(named_relative_import(imports, "Event").is_none());
+        assert!(
+            named_relative_import(
+                &format!("{imports}import {{ listen }} from './other';"),
+                "listen"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn outline_review_contract_has_exclusive_dispositions() {
+        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"sse-frame",
+                "title":"回传","question":"如何回传？","source":{"path":"src/lib.rs","symbol":"events_sse","start":1,"end":2},"after":[]}]}]}]}).to_string();
+        let request = json!({"article":"sse-frame","symbol":"events_sse","path":"src/lib.rs","lines":{"start":2,"end":2}});
+        let accepted = bind_outline_review(
+            &json!({"status":"need_evidence","reason":"核实路由", "requests":[request]})
+                .to_string(),
+            &draft,
+        )
+        .unwrap();
+        let review = outline_review_for(&draft, &accepted).unwrap();
+        assert!(review.needs_evidence());
+        assert!(!review.approved());
+        assert_eq!(review.requests[0].lines.as_ref().unwrap().start, 2);
+        let invalid = [
+            json!({"status":"pass","reason":"通过","requests":[request]}).to_string(),
+            json!({"status":"revise","reason":"补证","scope":["sse-frame"],"requests":[request]}).to_string(),
+            json!({"status":"need_evidence","reason":"补证","requests":[]}).to_string(),
+            "VERDICT: PASS\nEVIDENCE: sse-frame events_sse src/lib.rs".into(),
+            "```json\n{\"status\":\"pass\",\"reason\":\"通过\"}\n```\nEVIDENCE: sse-frame events_sse src/lib.rs".into(),
+        ];
+        for receipt in invalid {
+            assert!(bind_outline_review(&receipt, &draft).is_err(), "{receipt}");
+        }
+    }
+
+    #[test]
+    fn outline_approval_is_bound_to_the_reviewed_version() {
+        let reviewed = "previous draft";
+        let record = bind_outline_review("VERDICT: PASS\n已核实", reviewed).unwrap();
+        assert!(outline_review_for(reviewed, &record).unwrap().approved());
+        assert!(outline_review_for("changed draft", &record).is_none());
+        let evidence = json!({
+            "$supplement_version": outline_version(reviewed),
+            "$supplement_unresolved": {"sse-frame": ["EventSource"]},
+        });
+        let error =
+            validate_outline_approval_evidence(reviewed, &record, Some(&evidence.to_string()))
+                .unwrap_err();
+        assert!(error.contains("sse-frame") && error.contains("EventSource"));
+        let cleared = json!({
+            "$supplement_version": outline_version(reviewed),
+            "$supplement_unresolved": {},
+        });
+        assert!(
+            validate_outline_approval_evidence(reviewed, &record, Some(&cleared.to_string()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn outline_repair_requires_an_explicit_scope_and_rejects_outdated_base() {
+        let draft = json!({
+            "title": "源码四讲", "promise": "读懂入口",
+            "parts": [{"title": "流程", "goal": "能说明入口", "chapters": [
+                {"key": "entry", "title": "入口", "goal": "识别入口", "articles": [{
+                    "key": "submit", "title": "提交入口", "question": "何时受理",
+                    "source": {"path": "src/lib.rs", "symbol": "submit", "start": 1, "end": 2}
+                }]}
+            ]}]
+        })
+        .to_string();
+        assert!(bind_outline_review("VERDICT: REJECT\n缺少证据", &draft).is_err());
+        assert!(bind_outline_review("VERDICT: REJECT\nREVISE: missing\n缺少证据", &draft).is_err());
+        assert!(
+            bind_outline_review("VERDICT: REJECT\nREVISE: submit,submit\n缺少证据", &draft)
+                .is_err()
+        );
+        let record =
+            bind_outline_review("VERDICT: REJECT\nREVISE: submit\n缺少证据", &draft).unwrap();
+        let review = outline_review_for(&draft, &record).unwrap();
+        let error = review
+            .apply(
+                Path::new("."),
+                "changed draft",
+                "",
+                "",
+                &EvidenceInventory::default(),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.contains("草稿版本已变化"), "{error}");
+    }
+}

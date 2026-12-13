@@ -1622,7 +1622,7 @@ impl ChatController {
                 } = ev
                 {
                     let mut slot = state_slot.write();
-                    if status == "ok" || status == crate::workflow::WORKFLOW_TIMEOUT_WAITING {
+                    if status == "ok" || crate::workflow::workflow_is_waiting_for_decision(&status) {
                         *slot = None;
                     } else if !wf_id.is_empty() {
                         use std::time::{SystemTime, UNIX_EPOCH};
@@ -2785,7 +2785,7 @@ async fn run_multi_role_loop(
                     let parts: Vec<&str> = line.splitn(2, ' ').collect();
                     let topic = parts.get(1).unwrap_or(&"").trim();
                     match run_workflow_command(
-                        cmd,
+                        parts[0],
                         topic,
                         &config,
                         &event_tx,
@@ -2796,19 +2796,8 @@ async fn run_multi_role_loop(
                     )
                     .await
                     {
-                        Ok(Some(summary)) => {
-                            let _ = event_tx.send(ChatEvent::Status {
-                                message: format!(
-                                    "Workflow '{cmd}' 完成。结果已交给 manager 处理。"
-                                ),
-                            });
-                            let inject_dir = worktree_root.join(".latte").join("inject");
-                            let _ = std::fs::create_dir_all(&inject_dir);
-                            let inject_path = inject_dir.join("manager.txt");
-                            let mgr_text = format!(
-                                "Workflow '{cmd}' 已完成。用户请求：{topic}\n\n结果：\n{summary}\n\n请根据结果给出结论或下一步。"
-                            );
-                            let _ = std::fs::write(&inject_path, &mgr_text);
+                        Ok(Some(message)) => {
+                            let _ = event_tx.send(ChatEvent::Status { message });
                             continue 'rounds;
                         }
                         Ok(None) => {
@@ -3687,35 +3676,17 @@ async fn run_single_role_loop(
                                             // topic 补记进 last_user_input，否则 advisor
                                             // 审查看到的「用户当前问题」是空串，会把正常的
                                             // workflow 启动误判成"无目标编排"。
-                                            if !topic.is_empty()
-                                                && crate::workflow::load_workflow_by_command(
+                                            if crate::workflow::load_workflow_by_command(
                                                     cmd,
                                                     &config.cwd,
                                                 )
                                                 .is_ok()
                                             {
-                                                *last_user_input.lock() = topic.to_string();
+                                                *last_user_input.lock() = if topic.is_empty() { cmd } else { topic }.to_string();
                                             }
                                             match run_workflow_command(cmd, topic, &config, &event_tx, cancel_flag.clone(), agent_pause_gate.clone(), turn_cancel_flag.clone(), advisor_pause.clone()).await {
-                                                Ok(Some(summary)) => {
-                                                    let _ = event_tx.send(ChatEvent::Status {
-                                                        message: format!("Workflow '{cmd}' 完成。\n{summary}"),
-                                                    });
-                                                    // slash 路径不经 manager 的 agent loop，没人会调
-                                                    // `plan` 工具——产出里带任务清单时代 manager 广播
-                                                    // PlanProposed，让「添加任务」弹窗与 manager 路径
-                                                    // 一致弹出（并挂上 plan 阶段门）。
-                                                    if propose_plan_from_summary(
-                                                        &event_tx,
-                                                        &plan_stage,
-                                                        &current_role,
-                                                        &summary,
-                                                        Some((&config.cwd, &config.session_id)),
-                                                    ) {
-                                                        let _ = event_tx.send(ChatEvent::Status {
-                                                            message: "检测到任务清单，已提交「添加任务」弹窗供勾选导入任务看板。".into(),
-                                                        });
-                                                    }
+                                                Ok(Some(message)) => {
+                                                    let _ = event_tx.send(ChatEvent::Status { message });
                                                 }
                                                 Ok(None) => {
                                                     let _ = event_tx.send(ChatEvent::Status {
@@ -5810,6 +5781,15 @@ fn code_graph_build_rule(lang: &str, node_kinds: &[&str], name: Option<&str>) ->
     out
 }
 
+// Match the declared function name. Limit the search to the top-level
+// declarator and skip parameter lists, so calls and callback parameters
+// cannot masquerade as the function being defined.
+fn code_graph_c_symbol_rule(symbol: &str) -> String {
+    format!(
+        "id: code_graph_symbol\nlanguage: c\nutils:\n  named:\n    kind: function_declarator\n    has:\n      field: declarator\n      kind: identifier\n      regex: '^{symbol}$'\nrule:\n  kind: function_definition\n  has:\n    field: declarator\n    any:\n    - matches: named\n    - has:\n        matches: named\n        stopBy:\n          kind: parameter_list\n"
+    )
+}
+
 /// 从一条 ast-grep JSON 匹配里提取"签名行"——匹配文本的第一行，
 /// 并把跨行的参数列表压平。这是 code_graph 省 token 的核心。
 ///
@@ -5964,7 +5944,7 @@ fn code_graph_decode_backend_output(
     Ok((parsed, diagnostic))
 }
 pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
-    use latte_rs_agent_tools::error::ToolError;
+    use latte_rs_agent_tools::error::{ToolError, ValidationIssue};
     use latte_rs_agent_tools::types::*;
     use std::sync::Arc;
 
@@ -6016,6 +5996,7 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let symbol = input.get("symbol").and_then(|value| value.as_str()).map(str::trim);
             let mode = input
                 .get("mode")
                 .and_then(|v| v.as_str())
@@ -6175,6 +6156,19 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                 }
             }
             let want_full = mode == "full";
+            if let Some(symbol) = symbol {
+                let mut bytes = symbol.bytes();
+                let valid = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                if !valid || symbol.len() > 100 || kind != Some("function")
+                    || name.is_some() || raw_pattern.is_some()
+                {
+                    return Err(ToolError::validation(
+                        "code_graph: symbol 需要合法标识符和 kind=function，且不能与 name/pattern 同时使用",
+                        vec![ValidationIssue { path: "symbol".into(), message: "无效的精确符号查询".into() }],
+                    ));
+                }
+            }
 
             // Language and semantic kind are deterministic input constraints,
             // so validate them before the index fast-path as well as before the
@@ -6193,9 +6187,9 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                     &validated_lang_owned
                 }
                 None => {
-                    let inferred = if std::path::Path::new(path).is_dir() {
+                    let inferred = if cg_cwd.join(path).is_dir() {
                         // 目录：按内容统计推断主导语言，免去显式传 lang。
-                        code_graph_infer_dir_lang(path).map(|(lang, others)| {
+                        code_graph_infer_dir_lang(&cg_cwd.join(path).to_string_lossy()).map(|(lang, others)| {
                             if !others.is_empty() {
                                 dir_lang_note = Some(format!(
                                     "lang 未指定，按目录内容自动推断为 '{lang}'；\
@@ -6226,6 +6220,28 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                     }
                 }
             };
+            if let Some(exact) = symbol {
+                let file = cg_cwd.join(path);
+                if file.is_file() {
+                    let relative = file.strip_prefix(&cg_cwd).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+                    let lang = if relative.ends_with(".tsx") { "tsx" } else { validated_lang }.to_owned();
+                    let exact = exact.to_owned();
+                    return tokio::task::spawn_blocking(move || {
+                        if file.metadata().map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024 {
+                            return Err("精确符号查询超过单文件 4 MiB 上限".to_owned());
+                        }
+                        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                        crate::code_graph_symbols::functions(&relative, &lang, &text, &[&exact], want_full)
+                    }).await.map_err(|e| ToolError::execution_str("code_graph", e.to_string()))?
+                        .map_err(|e| ToolError::execution_str("code_graph", e));
+                }
+            }
+            if symbol.is_some() && validated_lang != "c" {
+                return Err(ToolError::validation(
+                    "code_graph: 目录级 symbol 查询目前支持 C 函数，其他语言请指定文件",
+                    vec![ValidationIssue { path: "symbol".into(), message: "需要 lang=c".into() }],
+                ));
+            }
             if let Some(k) = kind {
                 if code_graph_node_kinds(validated_lang, k).is_empty() {
                     return Err(ToolError::validation(
@@ -6248,7 +6264,7 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
             // 列签名」（无裸 pattern、mode=signatures）且索引对该 path 新鲜时，
             // 直接读索引秒回，省掉一次 ast-grep 冷扫。索引不可用/不新鲜/是
             // call/import 这类非索引 kind → 返回 None，落到下面的实时 ast-grep。
-            if !want_full {
+            if !want_full && symbol.is_none() && name.is_none() {
                 if let Some(k) = kind {
                     const MAX_MATCHES: usize = 200;
                     const MAX_CHARS: usize = 12_000;
@@ -6314,7 +6330,7 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
             // 两条路径：语义 kind（走 scan --inline-rules，按节点类型匹配，
             // 召回可靠）与裸 pattern（走 run -p，逃生舱，交给模型自己写）。
             let mut cmd = tokio::process::Command::new(CODE_GRAPH_BACKEND);
-            cmd.current_dir(&cg_cwd);
+            cmd.current_dir(&cg_cwd).kill_on_drop(true);
             let rule_text;
             match (kind, raw_pattern) {
                 (Some(k), _) => {
@@ -6345,7 +6361,11 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                             }],
                         ));
                     }
-                    rule_text = code_graph_build_rule(lang, &node_kinds, name);
+                    rule_text = if let Some(symbol) = symbol {
+                        code_graph_c_symbol_rule(symbol)
+                    } else {
+                        code_graph_build_rule(lang, &node_kinds, name)
+                    };
                     cmd.args(["scan", "--inline-rules", &rule_text, path, "--json=compact"]);
                 }
                 (None, Some(p)) => {
@@ -6393,6 +6413,7 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
             let mut lines: Vec<String> = Vec::new();
             let mut chars = 0usize;
             let mut emitted = 0usize;
+            let mut definitions = Vec::new();
             // 输出路径归一化基准：实时 ast-grep 与预建索引均绑定到 agent
             // 的实际 cwd（隔离会话即其 linked worktree），因此两条路径返回
             // 同一套相对仓库根路径。
@@ -6441,6 +6462,11 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                 }
                 chars += entry.len();
                 emitted += 1;
+                if let Some(symbol) = symbol {
+                    definitions.push(serde_json::json!({
+                        "path": file, "symbol": symbol, "start": start_line, "end": end_line,
+                    }));
+                }
                 lines.push(entry);
             }
 
@@ -6455,6 +6481,9 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
                 "matches".into(),
                 serde_json::Value::String(lines.join("\n")),
             );
+            if symbol.is_some() {
+                result.insert("definitions".into(), serde_json::Value::Array(definitions));
+            }
             if emitted < total {
                 result.insert(
                     "note".into(),
@@ -6513,6 +6542,11 @@ pub fn code_graph_tool() -> latte_rs_agent_tools::types::Tool {
             "可选的二次收窄条件，必须和 kind（或 pattern）一起传——单独传 name、不传 kind/pattern 会报错。\
              按正则匹配已被 kind/pattern 选中的节点文本（如 kind=function 时传 name='^decay' 只留函数名以 decay 开头的结果）。\
              用它替代把整个目录同 kind 的匹配全拉回来",
+        ),
+        (
+            "symbol",
+            PropertyType::String,
+            "按 AST 声明名精确匹配函数定义。文件支持 C/C++、Rust、Go、Python、JS/TS，目录仅支持 C。与 kind=function 一起使用，返回结构化定义位置。",
         ),
         (
             "mode",
@@ -11203,7 +11237,7 @@ async fn register_workflow_tool(
 }
 
 /// Try to run a workflow by slash command (e.g. "/plan xxx").
-/// Returns `Ok(Some(summary))` if a workflow was found and ran,
+/// Returns `Ok(Some(message))` if a workflow was accepted for background execution,
 /// `Ok(None)` if no workflow matched the command (not an error),
 /// or `Err(msg)` if the workflow failed.
 async fn run_workflow_command(
@@ -20698,6 +20732,37 @@ require = ["永远不可能出现的验收字符串"]
         }
         // 语言应由 .c 扩展名自动推断。
         assert_eq!(out.get("lang").and_then(|v| v.as_str()), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn code_graph_c_symbol_matches_only_the_actual_definition() {
+        if !cg_have_ast_grep() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sample.c");
+        std::fs::write(&p, "\
+int target(void);
+static bool
+target(int input) {
+    return input == 0;
+}
+int other(int (*target)(void)) {
+    return target();
+}
+").unwrap();
+        let out = cg_call(serde_json::json!({
+            "path": p.to_str().unwrap(), "kind": "function", "symbol": "target"
+        })).await.unwrap();
+        assert_eq!(cg_total(&out), 1, "{out}");
+        assert_eq!(out["definitions"][0]["symbol"], "target");
+        assert_eq!(out["definitions"][0]["start"], 2);
+        assert_eq!(out["definitions"][0]["end"], 5);
+        let empty = cg_call(serde_json::json!({
+            "path": p.to_str().unwrap(), "kind": "function", "symbol": "missing"
+        })).await.unwrap();
+        assert_eq!(cg_total(&empty), 0);
+        assert_eq!(empty["definitions"], serde_json::json!([]));
     }
 
     #[tokio::test]

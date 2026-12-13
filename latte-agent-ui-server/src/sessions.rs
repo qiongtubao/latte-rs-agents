@@ -452,7 +452,7 @@ fn scan_resumable_workflows(
                     .and_then(|s| s.as_str())
                     .unwrap_or("")
                     .to_string();
-                if status == latte_agent_core::workflow::WORKFLOW_TIMEOUT_WAITING {
+                if latte_agent_core::workflow::workflow_is_waiting_for_decision(&status) {
                     superseded.insert(wf_id.to_string());
                     continue;
                 }

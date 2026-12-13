@@ -1,0 +1,63 @@
+name = "code2book_write_article"
+command = "/book-write"
+description = "基于固定版本源码写中文入门文章，经机械门与审读后发布"
+max_rounds = 1
+
+[[steps]]
+id = "evidence"
+book_action = "load_article"
+output_key = "material"
+
+[[steps]]
+id = "write"
+role = "tech_writer"
+no_advisor = true
+max_tool_calls = 0
+soft_timeout_secs = 90
+hard_timeout_secs = 300
+output_key = "article_draft"
+task = '''为只写过简单程序的读者写一篇文章，解释材料中的 question。从一个日常或可操作例子开场，先把会用到的专业词用白话解释，再用具体输入、输出和逐步状态变化解释代码。涉及异步、状态、分支时说明什么时候发生以及还未发生什么。源码由引擎保留原文；你只给每条有语义的原始代码行补中文讲解，notes 的数字键是从 start_line 算起的文件绝对行号。示例是可手工复现的教学推演，除非材料有实测记录，请勿声称实际运行。只解释证据支持的事实。
+
+优先从项目真实动作开场，带读者看这个动作交给当前源码的输入及界面能观察到的结果。有先修篇时指出本篇承接什么。日常类比只用来解释某个陌生词或机制，核心例子必须回到项目自身。
+
+固定源码与章节位置：{{material}}
+
+只输出 JSON，值为单行中文，字段如下：
+{"introduction":"开场","terms":{"术语":"白话释义"},"explanation":"串起源码与结论的讲解","example_input":"具体输入","example_result":"可观察结果","example_reason":"一步步推演","notes":{"1":"实际源码行的中文解释"},"recap":"小结","self_check":"换个输入以后会怎样","answer":"解释答案"}
+'''
+
+[[steps]]
+id = "check"
+book_action = "check_article"
+output_key = "article_check"
+loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
+loop_back_to = "write"
+loop_no_release_on = "VERDICT: REJECT"
+max_iterations = 3
+
+[[steps]]
+id = "review"
+role = "reviewer"
+no_advisor = true
+max_tool_calls = 0
+soft_timeout_secs = 90
+hard_timeout_secs = 300
+output_key = "article_review"
+loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
+loop_back_to = "write"
+loop_no_release_on = "VERDICT: REJECT"
+max_iterations = 3
+task = '''用只写过简单程序的读者视角审读。核查正文和每条中文注释是否符合固定源码，是否把准入、开始、完成混作一步，输入能否按文中规则得到所写输出。检查陌生词是否在需要前解释，例子是否够具体，和文章先修的难度顺序是否衔接。输出唯一一行 VERDICT: PASS 或 VERDICT: REJECT。需返工时给具体字段、代码行和建议。通过时说明一个你能用文章独立回答的问题。
+
+如果换个项目名文章仍然成立，或读者看完只记住类比、说不出本项目的操作与结果，要求返工并指出缺少的项目事实。
+
+源码证据：{{material}}
+正文与逐行注释：{{article_draft}}
+'''
+
+[[steps]]
+id = "publish"
+book_action = "publish_article"
+output_key = "published_article"

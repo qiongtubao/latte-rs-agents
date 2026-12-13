@@ -67,3 +67,6 @@ core.*
 core
 /.latte/test-home/
 /.latte/learn/
+
+# Generated book workflow state (published books remain in docs/books).
+/.latte/code2book/

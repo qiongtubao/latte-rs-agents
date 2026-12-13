@@ -1,19 +1,12 @@
 //! Prebuilt code-graph symbol index.
 //!
-//! latte 的 `code_graph` 工具本身是**无索引**的 ast-grep 实时扫描：每次
-//! 调用现场 spawn `ast-grep` 扫源码。对大仓库第一次「建
-//! 地图」要冷扫全仓，几百毫秒~数秒。本模块在 **UI 启动**以及**隔离
-//! worktree 创建后**后台预扫定义类符号（function/struct/class/type/enum/trait/interface），
-//! 把 `文件 → 符号签名 + 行号` 落盘成 `.latte/code_graph/index.json`，让
-//! 后续「先建地图」这类查询可以直接读索引、秒回，而不必冷扫。
+//! UI 启动和隔离 worktree 创建时预建签名索引。精确符号查询独立读取源码。
 //!
 //! 设计要点：
 //! - **只索引定义类符号**：call/import/decl 数量爆炸且不是「地图」需要的，
 //!   排除在外（工具仍可现场 ast-grep 查这些）。
-//! - **gitignore 感知**：直接用 `ast-grep` 自己的目录扫描（它遵守
-//!   .gitignore），不自己 walk 文件。
-//! - **增量**：记录上次构建时间 `built_at`；若仓库里所有源文件的 mtime
-//!   都不晚于 `built_at`，直接跳过重建（no-op）。
+//! - 扫描前记录遵循忽略规则的源码清单、文件长度和高精度修改时间。
+//!   无变化时跳过重建，新增、删除或修改时使对应范围失效。
 //! - **失败即降级**：没装 ast-grep 或扫描出错 → 不写索引、不报致命错，
 //!   工具照常走实时 ast-grep 路径。
 //!
@@ -140,6 +133,9 @@ pub struct FileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CodeGraphIndex {
     pub version: u32,
+    /// All visible source files, including those with no definitions yet.
+    #[serde(default)]
+    pub manifest: Option<BTreeMap<String, (u64, u64)>>,
     /// 构建完成时间（unix 秒）。
     pub built_at: u64,
     /// 出现过的语言 → 文件数，供快速概览。
@@ -183,9 +179,8 @@ fn worktree_index_suffix(cwd: &Path) -> Option<String> {
 }
 
 impl CodeGraphIndex {
-    /// v2 起每个 Symbol 带 `end_line`（定义体跨度）。v1 索引缺该字段，
-    /// 只能报起始行，所以升版本强制重建而不是将就着用。
-    pub const CURRENT_VERSION: u32 = 2;
+    /// v3 includes a high-resolution source manifest.
+    pub const CURRENT_VERSION: u32 = 3;
 
     /// 索引文件路径：`<cwd>/.latte/code_graph/index.json`。
     ///
@@ -255,23 +250,57 @@ fn normalize_scope(cwd: &Path, path: &str) -> Option<String> {
     }
 }
 
-/// 索引新鲜度判定：索引存在、版本匹配、且 `path` 覆盖到的文件都没在
-/// 索引构建后被改动过。用于工具 fast-path 决定「能否信任索引」。
-fn index_is_fresh_for(cwd: &Path, idx: &CodeGraphIndex, scope: &str) -> bool {
+fn stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = path.metadata().ok()?;
+    let time = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((time.as_nanos().try_into().ok()?, meta.len()))
+}
+
+fn manifest(cwd: &Path, scope: &str) -> Option<BTreeMap<String, (u64, u64)>> {
+    let mut files = BTreeMap::new();
+    for item in ignore::Walk::new(cwd.join(scope)) {
+        let item = item.ok()?;
+        if !item.file_type()?.is_file() {
+            continue;
+        }
+        let path = item.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if lang_from_ext(&ext.to_ascii_lowercase()).is_none() {
+            continue;
+        }
+        let rel = path.strip_prefix(cwd).ok()?.to_str()?.replace('\\', "/");
+        files.insert(rel, stamp(path)?);
+    }
+    Some(files)
+}
+
+pub(crate) fn index_is_fresh_for(cwd: &Path, idx: &CodeGraphIndex, scope: &str) -> bool {
     if idx.version != CodeGraphIndex::CURRENT_VERSION {
         return false;
     }
-    // 只校验落在 query scope 范围内的文件。scope="." 时校验全部。
-    for (rel, _entry) in &idx.files {
-        if scope != "." && !scope.is_empty() && !rel.starts_with(scope) {
-            continue;
-        }
-        let mt = mtime_unix(&cwd.join(rel));
-        if mt == 0 || mt > idx.built_at {
-            return false; // 文件消失或被改 → 索引对这个范围不新鲜
-        }
+    let Some(known) = &idx.manifest else {
+        return false;
+    };
+    if cwd.join(scope).is_file() {
+        return idx.files.contains_key(scope)
+            && known
+                .get(scope)
+                .is_some_and(|s| Some(*s) == stamp(&cwd.join(scope)));
     }
-    true
+    let Some(current) = manifest(cwd, scope) else {
+        return false;
+    };
+    let prefix = format!("{scope}/");
+    known
+        .iter()
+        .filter(|(p, _)| scope == "." || scope.is_empty() || p.starts_with(&prefix))
+        .eq(current.iter())
 }
 
 /// 工具 fast-path：从预建索引里查某个定义 kind 的签名清单。
@@ -492,7 +521,7 @@ fn index_is_usable(cwd: &Path) -> bool {
     std::fs::read_to_string(CodeGraphIndex::path(cwd))
         .ok()
         .and_then(|raw| serde_json::from_str::<CodeGraphIndex>(&raw).ok())
-        .is_some_and(|idx| idx.version == CodeGraphIndex::CURRENT_VERSION)
+        .is_some_and(|idx| index_is_fresh_for(cwd, &idx, "."))
 }
 
 /// 启动或加入一项后台构建。此函数从不等待，适合 UI 创建 worktree 后预热。
@@ -582,32 +611,6 @@ pub fn graph_readiness_timeout() -> Duration {
     Duration::from_millis(millis)
 }
 
-/// 判断是否需要重建：任一源文件 mtime 晚于 `built_at`，或索引缺失/版本旧。
-/// 用 ast-grep 的文件清单来枚举「源文件」，避免自己 walk + 处理 gitignore。
-async fn needs_rebuild(cwd: &Path, existing: &Option<CodeGraphIndex>) -> bool {
-    let idx = match existing {
-        Some(i) if i.version == CodeGraphIndex::CURRENT_VERSION => i,
-        _ => return true, // 无索引或版本不符 → 建
-    };
-    // 已知文件有任何一个 mtime 变新（或消失）→ 重建。
-    //
-    // 只看「索引里记录过的文件」，不做「全仓文件数对比」：后者需要重跑一次
-    // 全量 scan（等于把增量的意义抵消掉），而且「含函数的文件数」和「含任意
-    // 定义的文件数」基准不同，会导致每次都误判为需要重建。新增文件的收录
-    // 放宽到「下一次真实改动触发重建」或重启时兜底——单个 UI 会话期间仓库
-    // 凭空多出源文件的场景很少，代价可接受。
-    for (rel, _entry) in &idx.files {
-        let mt = mtime_unix(&cwd.join(rel));
-        if mt == 0 {
-            return true; // 文件消失
-        }
-        if mt > idx.built_at {
-            return true; // 被改动
-        }
-    }
-    false
-}
-
 /// 构建或增量更新索引。非致命：任何异常都返回 Ok 的降级 outcome / 保底不 panic。
 pub async fn build_or_update(cwd: &Path) -> BuildOutcome {
     if !ast_grep_available().await {
@@ -618,7 +621,14 @@ pub async fn build_or_update(cwd: &Path) -> BuildOutcome {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    if !needs_rebuild(cwd, &existing).await {
+    // Take the manifest before scanning. Edits during the scan invalidate
+    // this snapshot instead of being silently attributed to the old symbols.
+    let manifest = manifest(cwd, ".");
+    if manifest.is_some()
+        && existing
+            .as_ref()
+            .is_some_and(|i| i.version == CodeGraphIndex::CURRENT_VERSION && i.manifest == manifest)
+    {
         return BuildOutcome::UpToDate;
     }
 
@@ -681,6 +691,7 @@ pub async fn build_or_update(cwd: &Path) -> BuildOutcome {
     let index = CodeGraphIndex {
         version: CodeGraphIndex::CURRENT_VERSION,
         built_at: now_unix(),
+        manifest,
         lang_counts,
         files,
     };
@@ -1028,8 +1039,12 @@ mod tests {
         // 非索引 kind（call）→ 不命中索引，返回 None（工具会回退实时扫描）。
         assert!(query_signatures(dir.path(), ".", "call", None, 200, 12_000).is_none());
 
-        // 文件被改动后 → 索引对该范围不新鲜 → None（回退实时扫描）。
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let new_file = dir.path().join("new.c");
+        std::fs::write(&new_file, "int fresh(void){return 1;}").unwrap();
+        assert!(query_signatures(dir.path(), ".", "function", None, 200, 12000).is_none());
+        assert!(query_signatures(dir.path(), "new.c", "function", None, 200, 12000).is_none());
+        std::fs::remove_file(new_file).unwrap();
+        // No sleep: same-second changes must invalidate the cache too.
         std::fs::write(
             dir.path().join("m.c"),
             "int add(int a, int b) { return a+b; }\nint sub(int a, int b){return a-b;}\n",

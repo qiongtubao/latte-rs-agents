@@ -43,7 +43,7 @@ async fn load_index(cwd: &Path) -> Result<CodeGraphIndex, String> {
     let path = CodeGraphIndex::path(cwd);
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(idx) = serde_json::from_str::<CodeGraphIndex>(&raw) {
-            if idx.version == CodeGraphIndex::CURRENT_VERSION {
+            if crate::code_graph_index::index_is_fresh_for(cwd,&idx,".") {
                 return Ok(idx);
             }
         }
@@ -63,8 +63,8 @@ async fn load_index(cwd: &Path) -> Result<CodeGraphIndex, String> {
     let idx: CodeGraphIndex = serde_json::from_str(&raw).map_err(|e| {
         format!("代码索引损坏：{e}。删除 {} 后重试。", path.display())
     })?;
-    if idx.version != CodeGraphIndex::CURRENT_VERSION {
-        return Err("代码索引版本过旧且现场重建未生效，改用 search/read。".to_string());
+    if !crate::code_graph_index::index_is_fresh_for(cwd,&idx,".") {
+        return Err("代码索引已过期且现场重建未生效，改用 search/read。".to_string());
     }
     Ok(idx)
 }
@@ -427,7 +427,8 @@ mod tests {
     }
 
     const IDX: &str = r#"{
-        "version": 2,
+        "version": 3,
+        "manifest": {},
         "built_at": 9999999999,
         "lang_counts": {"rust": 1},
         "files": {
@@ -496,7 +497,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a.rs"), "fn alpha() {}\n").unwrap();
-        let stale = IDX.replace("\"version\": 2", "\"version\": 1");
+        let stale = IDX.replace("\"version\": 3", "\"version\": 1");
         write_index(dir.path(), &stale);
         match structure_mermaid(dir.path(), ".").await {
             Ok(g) => assert!(g.mermaid.starts_with("flowchart TD")),

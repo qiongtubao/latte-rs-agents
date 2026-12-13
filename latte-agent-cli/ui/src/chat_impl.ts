@@ -1039,7 +1039,9 @@ export function mountChat(opts: {
     title.className = "choice-modal__title";
     title.textContent = (entry.e.layout === "workflow-timeout" || entry.e.layout === "delegate-timeout")
       ? `${entry.e.role_id} · 超时处置`
-      : `❓ ${entry.e.role_id} 请你选择`;
+      : entry.e.layout === "workflow-review"
+        ? `${entry.e.role_id} · 审阅已暂停`
+        : `❓ ${entry.e.role_id} 请你选择`;
     head.appendChild(title);
     if (entry.e.wait) {
       const blocked = document.createElement("span");
@@ -1356,8 +1358,12 @@ export function mountChat(opts: {
     const entry: ChoiceEntry = { e: event, card, home, hint, answered: false, collapsed: false };
     hint.addEventListener("click", () => openChoiceModal(entry));
     const buttons: HTMLButtonElement[] = [];
+    const retryLabel = event.options.some((option) => option.label === "重试未完成步骤");
+    const continueLabel = event.layout === "workflow-review"
+      ? "继续审阅"
+      : retryLabel ? "重试未完成步骤" : "从断点继续";
     const choices = [
-      ["从断点继续", "continue"],
+      [continueLabel, "continue"],
       ["中止", "abort"],
       ["让 Advisor 分析", "advisor"],
       ["核实写入", "verify_write"],
@@ -1393,7 +1399,9 @@ export function mountChat(opts: {
             const proceed = actions.querySelector<HTMLButtonElement>("[data-timeout-continue]");
             if (proceed && result?.verified_writes) proceed.hidden = false;
           } else {
-            status.textContent = action === "continue" ? "已发起断点续跑" : "已中止";
+            status.textContent = action === "continue"
+              ? retryLabel ? "已发起步骤重试" : "已发起断点续跑"
+              : "已中止";
             actions.remove();
             settleChoice(entry);
           }
@@ -2044,7 +2052,9 @@ export function mountChat(opts: {
     const allRows: PlanRow[] = []; // 拍平的全部行，给「全选/全不选」用
     const list = document.createElement("div");
     list.className = "plan-import-list";
-    const addRow = (t: ImportTask, depth: number): PlanRow => {
+    const addRow = (t: ImportTask, depth: number, bookChild = false): PlanRow => {
+      const book = t.task_type === "code2book_book";
+      const fixed = book || bookChild;
       const row = document.createElement("div");
       row.className = "plan-import-row";
       if (depth > 0) row.style.marginLeft = `${depth * 20}px`;
@@ -2052,12 +2062,15 @@ export function mountChat(opts: {
       cb.type = "checkbox";
       cb.checked = true;
       cb.className = "plan-import-cb";
+      cb.disabled = bookChild;
       const titleInp = document.createElement("input");
       titleInp.type = "text";
       titleInp.value = t.title;
+      titleInp.readOnly = fixed;
       titleInp.className = "plan-import-title";
       const descInp = document.createElement("textarea");
       descInp.value = t.description ?? "";
+      descInp.readOnly = fixed;
       descInp.rows = 2;
       descInp.className = "plan-import-desc";
       descInp.placeholder = "描述 + 验收标准";
@@ -2087,7 +2100,7 @@ export function mountChat(opts: {
         rec.subRows.forEach(walk);
       });
       allRows.push(rec);
-      for (const s of t.subtasks ?? []) rec.subRows.push(addRow(s, depth + 1));
+      for (const s of t.subtasks ?? []) rec.subRows.push(addRow(s, depth + 1, fixed));
       return rec;
     };
     for (const t of tasks) rows.push(addRow(t, 0));
@@ -3002,8 +3015,7 @@ export function mountChat(opts: {
   // 终止」询问条到置顶容器里。分派自然结束（RoleFinished / Error /
   // DelegateFinished）时移除对应那条。
   //
-  // 后端已无硬超时（hard_timeout_secs=0）：不会强杀，全靠用户拍板或
-  // run_turn 内部的工具轮次上限兜底。
+  // hard_timeout_secs 为正时，分派仍受该硬上限约束。
 
   /** 询问条容器：按需创建并置顶插入。 */
   function ensureTimeoutStack(): HTMLElement {
@@ -3123,7 +3135,7 @@ export function mountChat(opts: {
       </div>
       <div class="timeout-prompt__body">
         超过设定的 ${ev.soft_timeout_secs}s 软超时${ev.hard_timeout_secs > 0 ? `（硬超时将在 ${ev.hard_timeout_secs}s 强制终止）` : "（无硬超时，不会被强杀；可继续等待或手动终止）"}。
-        是否继续等待？
+        继续等待会保留当前请求和原有计时。
       </div>
       <div class="timeout-prompt__actions">
         <button class="timeout-prompt__btn timeout-prompt__btn--continue" data-act="continue">继续等待</button>
@@ -3627,19 +3639,21 @@ export function mountChat(opts: {
       case "WorkflowFinished": {
         noteWorkflowClosed(e.wf_id);
         const waitingOnTimeout = e.status === "awaiting_timeout_decision";
-        const isFail = e.status !== "ok" && !waitingOnTimeout;
+        const waitingOnReview = e.status === "awaiting_review_decision";
+        const waitingLabel = waitingOnReview ? "等待审阅处置" : waitingOnTimeout ? "等待超时处置" : "";
+        const isFail = e.status !== "ok" && !waitingLabel;
         // JoinSet::abort_all can drop sibling step futures before they emit
         // DelegateFinished. The workflow terminal is authoritative for all
         // remaining delegates owned by this wf_id.
-        retireWorkflowDelegates(e.wf_id, waitingOnTimeout ? "等待超时处置" : isFail ? e.status : "工作流已结束");
+        retireWorkflowDelegates(e.wf_id, waitingLabel || (isFail ? e.status : "工作流已结束"));
         const stateEl = workflowStates.get(e.wf_id);
         if (stateEl) {
-          stateEl.textContent = waitingOnTimeout ? "⏸ 等待超时处置" : isFail ? `❌ ${e.status}` : "✅ 完成";
+          stateEl.textContent = waitingLabel ? `⏸ ${waitingLabel}` : isFail ? `❌ ${e.status}` : "✅ 完成";
           stateEl.className = `delegate-state ${isFail ? "failed" : "done"}`;
           workflowStates.delete(e.wf_id);
         }
-        if (waitingOnTimeout) {
-          setFooter("工作流暂停，等待超时处置");
+        if (waitingLabel) {
+          setFooter(`工作流暂停，${waitingLabel}`);
           resetWaitTimer();
           break;
         }
@@ -3684,7 +3698,8 @@ export function mountChat(opts: {
         }
         // plan 类 workflow 完成后：扫描 transcript 里的任务 JSON，
         // 给「导入任务看板」按钮（与 workflows 面板同一提取逻辑）。
-        if (!isFail) {
+        // 书籍提案已通过 PlanProposed 提交，导入要保留它的 plan_id。
+        if (!isFail && e.name !== "code2book_plan") {
           const transcript = workflowTranscripts.get(e.wf_id) ?? "";
           const found = extractImportableTasks(transcript);
           if (found) {
@@ -3860,12 +3875,13 @@ export function mountChat(opts: {
         // 去重：同一 choice_id 可能同时经 history 重放和挂起弹框补拉
         // 到达（SSE 新连接的 replay 前缀 + GET pending-prompts）。
         if (shouldSkipPrompt(e.choice_id)) break;
-        if (e.layout === "workflow-timeout" || e.layout === "delegate-timeout") {
-          const msg = addMessage({ kind: "system", content: `⏸ ${e.role_id} 等待超时处置` });
+        if (e.layout === "workflow-timeout" || e.layout === "delegate-timeout" || e.layout === "workflow-review") {
+          const waiting = e.layout === "workflow-review" ? "等待审阅处置" : "等待超时处置";
+          const msg = addMessage({ kind: "system", content: `⏸ ${e.role_id} ${waiting}` });
           registerPromptRow(e.choice_id, msg);
           renderTimeoutDecision(promptHost(msg, e.choice_id), e, replaying);
-          if (e.layout === "workflow-timeout") {
-            setFooter("工作流暂停，等待超时处置");
+          if (e.layout !== "delegate-timeout") {
+            setFooter(`工作流暂停，${waiting}`);
           } else if (!replaying) {
             setFooter("委派暂停，等待处理");
           }
@@ -3905,10 +3921,7 @@ export function mountChat(opts: {
         break;
       }
       case "TimeoutWarning": {
-        // 后端报告：当前 turn 跑过 soft timeout 但仍在跑。后端
-        // 不会自动终止 —— 弹出「继续等待 / 终止…」让用户决定。
-        // 后端 hard_timeout_secs 现在是 0（无硬超时，不强杀），改由
-        // 每个 soft 周期复发提醒。
+        // 当前分派仍在运行。软超时提示可收起，硬上限继续生效。
         //
         // 按 sub_id 维度各挂一条：DAG 并行波（req_review ‖ code_review）
         // 会同时超时，同一条复发则原地更新秒数而不堆叠。

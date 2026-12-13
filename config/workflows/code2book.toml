@@ -1,0 +1,23 @@
+name = "code2book"
+command = "/code2book"
+description = "从当前项目源码生成并审阅书籍大纲，提交整本书的看板任务"
+max_rounds = 1
+
+[[steps]]
+id = "outline"
+description = "调查固定版本的源码并审阅书籍大纲"
+workflow = "book_outline"
+output_key = "outline_result"
+
+[[steps]]
+id = "reference"
+description = "取已保存的大纲 ID"
+book_action = "outline_reference"
+output_key = "book_id"
+
+[[steps]]
+id = "propose"
+description = "提交书、章节、文章三层任务，等待确认导入"
+workflow = "code2book_plan"
+task = "{{book_id}}"
+output_key = "book_plan"

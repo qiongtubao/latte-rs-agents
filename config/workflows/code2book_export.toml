@@ -1,0 +1,9 @@
+name = "code2book_export"
+command = "/book-export"
+description = "从已经通过验收的文章重导 Markdown 或 HTML，零模型请求"
+max_rounds = 1
+
+[[steps]]
+id = "export"
+book_action = "export"
+output_key = "export_link"

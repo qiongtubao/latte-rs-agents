@@ -787,7 +787,11 @@ async fn advise_on_timeout(
         return Ok(analysis);
     }
     let checkpoint = load_checkpoint(cwd, &record.wf_id).map_err(ApiError::not_found)?;
-    let request = "诊断这次工作流超时。指出日志能支持的触发原因、仍需核实的操作，以及何时可以安全续跑。只提供分析和建议，不执行操作。";
+    let request = if record.choice_id.starts_with("book-review-") {
+        "分析大纲审阅为何暂停。区分回执格式冲突与证据缺口，根据检查点说明能否只续审、还需核实哪些内容。只提供分析和建议。"
+    } else {
+        "诊断这次工作流超时。指出日志能支持的触发原因、仍需核实的操作，以及何时可以安全续跑。只提供分析和建议，不执行操作。"
+    };
     let digest = format!("检查点 {}\n工作流 {}\n{}", record.wf_id, checkpoint.workflow_name, record.question);
     let analysis = run_timeout_advisor(backend, cwd, request, &digest, "workflow_timeout_decision").await?;
     latte_agent_core::pending_ask::save_timeout_analysis(cwd, &record.choice_id, &analysis)
@@ -5491,7 +5495,7 @@ mod workflow_resume_tests {
         pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string());
         let mut record = pending_ask::load(dir.path(), choice_id).unwrap();
         record.timeout = Some(pending_ask::TimeoutDecision {
-            original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, command_review_step: None, analysis: None,
+            original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, command_review_step: None, analysis: None, step_retry: None,
         });
         std::fs::write(dir.path().join(format!(".latte/pending-asks/{choice_id}.json")),
             serde_json::to_vec(&record).unwrap()).unwrap();

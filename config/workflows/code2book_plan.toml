@@ -1,0 +1,13 @@
+name = "code2book_plan"
+command = "/book-plan"
+description = "从已审阅的大纲 ID 生成写书、写章节、写文章三层看板提案"
+max_rounds = 1
+
+[[steps]]
+id = "assemble"
+book_action = "plan"
+output_key = "tasks"
+
+[[steps]]
+id = "submit"
+submit_plan_from = "tasks"

@@ -13,7 +13,7 @@ export interface CmdHint {
   desc: string;
 }
 
-/** 内建命令的固定提示（运行时内建，不来自 workflow 配置）。 */
+/** 固定命令提示，包括随程序内置的书籍 workflow。 */
 export const BUILTIN_CMD_HINTS: CmdHint[] = [
   { cmd: "/plan", icon: "📋", desc: "运行任务规划 workflow" },
   { cmd: "/clear", icon: "🗑️", desc: "清除对话历史" },
@@ -21,6 +21,11 @@ export const BUILTIN_CMD_HINTS: CmdHint[] = [
   { cmd: "/pause", icon: "⏸️", desc: "暂停当前 agent" },
   { cmd: "/help", icon: "❓", desc: "显示帮助信息" },
   { cmd: "/compact", icon: "📦", desc: "压缩历史（节省 tokens）" },
+  { cmd: "/code2book", icon: "📖", desc: "从当前项目源码生成大纲与整书任务" },
+  { cmd: "/book-outline", icon: "📖", desc: "从当前项目源码提炼书籍大纲" },
+  { cmd: "/book-plan", icon: "📖", desc: "从已审核的大纲生成写书任务" },
+  { cmd: "/book-write", icon: "📖", desc: "按大纲写一篇文章" },
+  { cmd: "/book-export", icon: "📖", desc: "导出已完成的书籍" },
 ];
 
 /** workflow 命令提示的默认图标，与内建的中性视觉区分。 */

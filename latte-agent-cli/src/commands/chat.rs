@@ -376,6 +376,11 @@ impl ChatCmd {
             let mut input = String::new();
             io::stdin().read_line(&mut input)?;
             let input = input.trim_end_matches(['\n', '\r']);
+            let command = input.split_whitespace().next().unwrap_or_default();
+            if command == "/wf-resume" || book_workflow_command(command).is_some() {
+                session.handle_command(input).await?;
+                return Ok(());
+            }
             if !input.is_empty() {
                 // 与交互式 REPL 一致：先把用户输入记进 advisor 宿主的
                 // last_input——审查 prompt 的「主诉求」基准。此前这里漏记，
@@ -1032,6 +1037,24 @@ impl ChatSession {
                 }
             }
             // ── workflow 操作面（对齐 UI 的 /api/workflows/*）──
+            command if book_workflow_command(command).is_some() => {
+                let name = book_workflow_command(command).expect("matched book command");
+                let topic = rest.join(" ");
+                if topic.is_empty() && name != "code2book" {
+                    ui_println!("{cmd} 需要目标或已审核的大纲引用");
+                    return Ok(false);
+                }
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                cmd_run_workflow(
+                    &self.merged,
+                    &self.resolver,
+                    &self.default_params,
+                    &cwd,
+                    name,
+                    &topic,
+                )
+                .await;
+            }
             "/wf" => {
                 let Some(name) = rest.first() else {
                     ui_println!("usage: /wf <name> <topic…>");
@@ -3426,6 +3449,12 @@ fn print_help() {
          /fork [file]         Export a resumable snapshot (forks the session)\n\
          /tasks               List the task board\n\
          /planmode [on|off]   Toggle plan mode (read-only planning; output via plan approval)\n\
+         /code2book <topic>    Generate a reviewed outline and propose book tasks\n\
+         /book-outline <topic> Produce a reviewed code-to-book outline\n\
+         /book-plan <id>       Propose board tasks for a reviewed outline\n\
+         /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
+         /book-write <id>/<chapter>/<article> Write and review one article\n\
+         /book-export <id> <md|html|both> Export reviewed articles\n\
          /wf <name> <topic>   Run a named workflow directly\n\
          /wf-runs             List resumable workflow checkpoints\n\
          /wf-resume <wf_id>   Resume a failed workflow from its checkpoint\n\
@@ -3742,6 +3771,18 @@ fn cli_stream_mode() -> Arc<std::sync::atomic::AtomicBool> {
         .clone()
 }
 
+fn book_workflow_command(command: &str) -> Option<&'static str> {
+    match command {
+        "/code2book" => Some("code2book"),
+        "/book-outline" => Some("book_outline"),
+        "/book-plan" => Some("code2book_plan"),
+        "/book-write" => Some("code2book_write_article"),
+        "/book-export" => Some("code2book_export"),
+        "/learn-plan" => Some("learn_plan"),
+        _ => None,
+    }
+}
+
 /// 这一行是不是本 REPL 认得的斜杠命令（含带参数的形式）。
 ///
 /// 用于 ask 拒收误输入：只认**已知命令**，避免把以 `/` 开头的合法答案
@@ -3767,6 +3808,12 @@ fn is_known_command(line: &str) -> bool {
         "/stream",
         "/fork",
         "/tasks",
+        "/code2book",
+        "/book-outline",
+        "/book-plan",
+        "/book-write",
+        "/book-export",
+        "/learn-plan",
         "/wf",
         "/wf-runs",
         "/wf-resume",
@@ -3932,11 +3979,24 @@ async fn cmd_run_workflow(
             return;
         }
     };
-    let ctx = cli_workflow_ctx(
+    // A user-selected local plan/export has no manager dispatch to review.
+    // Keep terminal events (including choices), without sending the command
+    // to the session's routing advisor. Custom model steps retain that review.
+    let events = if matches!(name, "code2book_plan" | "code2book_export")
+        && wf.steps.iter().all(|step| step.book_action.is_some() || step.submit_plan_from.is_some())
+    {
+        let (tx, rx) = tokio::sync::broadcast::channel(256);
+        spawn_cli_workflow_event_consumer_with(rx, terminal_ask_answerer());
+        tx
+    } else {
+        cli_session_event_tx().clone()
+    };
+    let ctx = cli_workflow_ctx_on(
         Arc::new(merged.clone()),
         Arc::new(resolver.clone()),
         default_params.clone(),
         cwd.to_path_buf(),
+        events,
     );
     ui_out(&format!("▶ 运行 workflow '{name}'…（Ctrl-C 可中止）"));
     match run_cancellable(latte_agent_core::workflow::run_workflow(&wf, topic, &ctx)).await {

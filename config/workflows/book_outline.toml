@@ -1,0 +1,84 @@
+name = "book_outline"
+command = "/book-outline"
+description = "从固定版本源码或已有大纲提炼中文书目录，审核通过后保存大纲"
+max_rounds = 1
+
+[[steps]]
+id = "survey"
+book_action = "survey"
+output_key = "survey"
+
+[[steps]]
+id = "draft"
+role = "tech_writer"
+no_advisor = true
+max_tool_calls = 0
+soft_timeout_secs = 90
+hard_timeout_secs = 300
+max_retries = 1
+output_key = "outline_draft"
+task = '''你为初学者规划一本中文代码书。把一个真实操作从入口讲到可观察的结果，再解释关键选择和失败情形。每编有读者能力目标，每章回答一个机制问题，每篇有一个可以用例子验证的问题。先学会用，再读主要流程，最后解释边界。已有大纲中的意图尽量保留，使用调查材料内真实的路径和符号。只有两至四篇文章时仍要有清楚的进阶关系。务必依据下方快照，不从当前工作目录重读未固定版本。
+
+书名和学习目标要与读者实际走过的项目功能一致。第一篇从项目真实的命令、界面操作或入口开始，之后沿同一操作串起各篇，指出本篇接住了上一阶段的哪个结果。抽象类比只能辅助解释；题目、输入、状态变化和结果优先使用该项目真实的名称。如果证据只覆盖部分机制，收窄书名和承诺。
+
+调查材料中的项目简介只用于选择读者可以尝试的操作。文章的路径、符号与行号都要来自 files；默认选一条证据最完整的操作，安排两至四篇。
+
+确定链路时对齐入口、队列或转发点、接收端与回传端点。普通聊天与工作流事件流各有自己的路径。跨函数的结论需要绑定调用点与实现，跨路由的结论需要绑定实际订阅入口。存在未取证环节时，把文章问题限定在当前片段可证明的范围。
+
+调查材料：
+{{survey}}
+
+仅输出 JSON，格式如下。所有描述字段用单行中文，不要嵌套 Markdown、反引号或尖括号。key 用小写 ASCII，文章 key 与标题总计最多 77 个字符。source.start/end 是包含起止行的行号，范围最多 24 行并包含该符号。图谱中的定义跨度供定位使用。长函数只引用其中能证明本篇问题的连续片段，不能照抄整个跨度。after 只引用此前出现的文章 key，第一篇为空。
+{"title":"书名","promise":"读完可验证的能力","parts":[{"title":"编标题","goal":"读者目标","chapters":[{"key":"chapter-key","title":"章标题","goal":"章目标","articles":[{"key":"article-key","title":"文章标题","question":"可验证的问题","source":{"path":"src/file.rs","symbol":"function_name","start":10,"end":15},"after":[]}]}]}]}
+'''
+
+[[steps]]
+id = "check"
+book_action = "check_outline"
+output_key = "outline_check"
+loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "REJECT"]
+loop_back_to = "draft"
+loop_no_release_on = "VERDICT: REJECT"
+max_iterations = 3
+
+[[steps]]
+id = "review_evidence"
+book_action = "outline_evidence"
+output_key = "outline_evidence"
+
+[[steps]]
+id = "review"
+role = "reviewer"
+no_advisor = true
+max_tool_calls = 0
+soft_timeout_secs = 90
+hard_timeout_secs = 300
+output_key = "outline_review"
+loop_until = "VERDICT: PASS"
+loop_verdict_values = ["PASS", "NEED_EVIDENCE", "REJECT"]
+loop_back_to = "draft"
+loop_back_routes = { "VERDICT: NEED_EVIDENCE" = "review_evidence" }
+loop_no_release_on = "VERDICT: REJECT"
+max_iterations = 3
+task = '''审读中文编程书大纲。站在只写过小程序的读者位置，从第一篇走到最后，核实是否先给可观察的问题、随后走通生命周期、最后再解释内部机制和边界。排查术语跳步、重复主题、混淆异步启动与真正完成、错误或倒置的先修。只使用随大纲提供的固定版本片段。只认影响阅读或源码真实性的问题。
+
+只输出一个 JSON 对象，三种回执互斥。reason 是给读者看的简短说明。
+- {"status":"pass","reason":"证据已覆盖本轮承诺。可选建议写在这里。"}。通过时引擎会保存当前草稿；先前要求的阻断性补证仍未取得时不能通过。本状态不携带补证请求。
+- {"status":"need_evidence","reason":"说明哪一跳还缺固定版本证据","requests":[{"article":"文章key","symbol":"符号名","path":"src/file.rs","lines":{"start":10,"end":16}}]}。必须补证才能判断时用此状态。path 可省略以搜索函数定义；查路由注册或函数体中的转发点时，用 path 加 lines（最多 24 行），或用 path 加 anchor（一个能唯一匹配该文件的原文片段，如路由注册里的 URL 字面量）。symbol 填片段中的标识符，或经源码定义确认包含该行段的函数名。引擎只补证并复审请求中点名的文章，其余文章沿用本轮结论。只有其他文章已通过时才提交此状态。已给出的行段不再请求。
+- {"status":"revise","reason":"指出阻断问题及可验证的修订条件","scope":["文章key"]}。确需修改书名、全书目标、结构或先修顺序时用 "scope":"all"。证据足以表明当前承诺不成立时用此状态。
+
+证据 kind 为 definition 表示定义起始片段，body_range 表示同一实现内的片段，call 是调用，declaration 是声明，reference 是其他引用。相邻行段可合并阅读，不能把调用或声明当作实现。若长函数被截断，按需指定缺失的行段。核对跨边界时，确认调用的实现、事件类型、实际订阅端点属于同一条链路。调用方写出函数名只证明交接。文章若承诺写入队列、实际订阅或回调执行，必须核对执行该行为的实现片段；缺实现时先请求补证。只在引文能回答时承诺重连、补齐和去重，证据只能说明正常链路时要求缩小范围。复审只处理指定文章及其与全书承诺的衔接。
+
+若书名承诺讲项目主流程，但大纲只列几个通用概念或内部函数，要求返工。逐篇核对引用的函数是否承担文章承诺的行为，功能相近或同文件都不足以证明关系。片段可以短于完整函数，只需能证明本文的结论。建议的单个行段仍须符合 24 行上限及用户所设的更短限制。
+
+主题与范围：{{topic}}
+本轮审阅范围：{{outline_review_focus}}
+大纲：{{outline_draft}}
+引证片段（按文章 key，来自固定 Git 版本）：{{outline_evidence}}
+'''
+
+[[steps]]
+id = "save"
+book_action = "save_outline"
+output_key = "outline_link"

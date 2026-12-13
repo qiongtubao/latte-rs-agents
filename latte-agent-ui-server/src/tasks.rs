@@ -1805,6 +1805,30 @@ fn import_one(
         }
         store.persist(&task.id)?;
     }
+    if is_book_container(&task) {
+        if let Some(path) = item
+            .description
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("@book-index "))
+        {
+            let rel = Path::new(path);
+            if !path.starts_with("docs/books/")
+                || rel
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+                || !cwd.join(rel).is_file()
+            {
+                return Err(format!("找不到有效的书籍索引 {path}"));
+            }
+            let entry = store.get_mut(&task.id).expect("刚创建");
+            entry.doc_path = Some(path.to_string());
+            if task.task_type.as_deref() == Some("code2book_book") {
+                entry.outline_path = book_outline_path(item);
+            }
+            store.persist(&task.id)?;
+        }
+    }
     if !item.paths.is_empty() {
         store.get_mut(&task.id).expect("刚创建").paths = normalize_paths(item.paths.clone());
         store.persist(&task.id)?;
@@ -1829,6 +1853,47 @@ fn import_one(
     Ok(())
 }
 
+fn book_outline_path(item: &ImportTask) -> Option<String> {
+    let path = item.description.lines().next()?.strip_prefix("@book-index ")?;
+    let directory = path.strip_suffix("/README.md")?;
+    Some(format!("{directory}/OUTLINE.md"))
+}
+
+fn validate_book_import(store: &TaskStore, cwd: &Path, req: &ImportTasksRequest) -> Result<(), String> {
+    fn matches_tree(actual: &ImportTask, expected: &ImportTask) -> bool {
+        actual.task_type == expected.task_type
+            && actual.title == expected.title
+            && actual.description.lines().next() == expected.description.lines().next()
+            && actual.workflow == expected.workflow
+            && actual.paths == expected.paths
+            && actual.artifact_paths == expected.artifact_paths
+            && actual.depends_on == expected.depends_on
+            && actual.subtasks.len() == expected.subtasks.len()
+            && actual.subtasks.iter().zip(&expected.subtasks)
+                .all(|(item, reference)| matches_tree(item, reference))
+    }
+    let mut books = std::collections::HashSet::new();
+    for item in &req.tasks {
+        if item.task_type.as_deref() != Some("code2book_book") {
+            continue;
+        }
+        let path = book_outline_path(item).ok_or("书籍任务需要已确认的大纲路径")?;
+        if !books.insert(path.clone()) || store.tasks.values().any(|task| {
+            task.task_type.as_deref() == Some("code2book_book")
+                && task.outline_path.as_deref() == Some(path.as_str())
+        }) {
+            return Err(format!("大纲 {path} 已经导入"));
+        }
+        let plan = latte_agent_core::code2book::import_tree(cwd, &path)?;
+        let expected: ImportTask =
+            serde_json::from_value(plan["tasks"][0].clone()).map_err(|e| e.to_string())?;
+        if !matches_tree(item, &expected) {
+            return Err("导入需要完整书籍任务树，且文章边界和依赖需与已确认大纲一致".into());
+        }
+    }
+    Ok(())
+}
+
 /// 批量导入的内部两趟实现。调用方必须通过 [`run_import_transaction`]
 /// 包裹，不能直接暴露部分写入。
 fn import_tasks_into_inner(
@@ -1838,6 +1903,7 @@ fn import_tasks_into_inner(
 ) -> Result<Vec<String>, String> {
     // 在分配 id / 写任务文件前完成整批字段与依赖图 preflight。
     // 悬空、歧义、自依赖、父子依赖和环都必须保持零副作用。
+    validate_book_import(store, cwd, req)?;
     preflight_import_dependencies(store, cwd, req)?;
     let mut created: Vec<String> = Vec::new();
     // 第一趟：建全部任务（含任意深度 subtasks），记录 id → 声明的依赖
@@ -3760,7 +3826,12 @@ pub async fn dispatch_task(
     } else {
         crate::task_types::effective_workflow(task_type.as_deref(), workflow.as_deref(), &reg)
     };
-    let (wf_name, msg) = if mode == "rework" {
+    let (wf_name, msg) = if task_type.as_deref() == Some("code2book_article") {
+        (
+            latte_agent_core::code2book::ARTICLE_WORKFLOW.to_string(),
+            base_msg,
+        )
+    } else if mode == "rework" {
         // 强制返工流：即使 task_type=learn 也走 rework.toml，带审查反馈
         let feedback = if recent_notes.is_empty() {
             String::new()
@@ -3989,7 +4060,10 @@ pub async fn dispatch_task(
             // 里，拿主仓去看 `git status` 永远是干净的 → 自动代码审查会被
             // 静默跳过（隔离任务从此再没有审查环节）。
             let changed = workspace_has_reviewable_changes(&run_cwd);
-            let chain_review = result.is_ok() && wf.name != "code_review" && changed != Some(false);
+            let chain_review = result.is_ok()
+                && wf.name != "code_review"
+                && wf.name != latte_agent_core::code2book::ARTICLE_WORKFLOW
+                && changed != Some(false);
             let dev_summary = result.as_ref().ok().cloned().unwrap_or_default();
             finish_workflow_run(&b2, &task_id, result, &cancel, &session_id);
             if chain_review {
@@ -4041,6 +4115,28 @@ pub async fn dispatch_task(
 ///
 /// 幂等：父任务已 `in_progress` 时只补派 `todo` 子任务，不重复迁移状态。
 async fn dispatch_container(b: &UiBackend, id: &str, actor: &str) -> Result<TaskView, ApiError> {
+    {
+        let mut store = b.tasks.write();
+        if store.get(id).is_some_and(is_book_container) {
+            let now = now_ms();
+            let mut ids = vec![id.to_string()];
+            ids.extend(store.descendants_of(id));
+            for id in ids {
+                let Some(task) = store.get_mut(&id) else {
+                    continue;
+                };
+                if matches!(task.state.as_str(), "todo" | "rework") {
+                    if is_book_container(task) {
+                        task.set_state("in_progress", actor, Some("等待文章通过验收".into()), now);
+                    } else if is_book_article(task) {
+                        task.dispatch_pending = true;
+                    }
+                    store.persist(&id).map_err(ApiError::internal)?;
+                }
+            }
+            return Ok(store.view(store.get(id).expect("book task exists")));
+        }
+    }
     // 1. 父任务迁 in_progress（容器标记）。仅当当前是 todo/rework 时迁移。
     let now = now_ms();
     let child_ids: Vec<String> = {
@@ -4294,7 +4390,7 @@ pub async fn dispatch_ready(
             .read()
             .list()
             .iter()
-            .filter(|t| t.state == "in_progress")
+            .filter(|t| t.state == "in_progress" && !is_book_container(t))
             .count();
         if running >= max {
             resp.skipped.push((
@@ -4573,6 +4669,17 @@ fn task_conflict_paths(task: &Task) -> Vec<String> {
 /// 反向依赖 ui-server，两处各写一份，注释互相指认）：只读 label、
 /// `artifact_paths: []`、或只读 task_type。只读语义的正确载体是「没有写
 /// 能力」，而不是「声明了写边界却要求它别撞车」。
+fn is_book_container(task: &Task) -> bool {
+    matches!(
+        task.task_type.as_deref(),
+        Some("code2book_book" | "code2book_chapter")
+    )
+}
+
+fn is_book_article(task: &Task) -> bool {
+    task.task_type.as_deref() == Some("code2book_article")
+}
+
 fn task_writes_nothing(task: &Task) -> bool {
     const MARKERS: &[&str] = &["只读", "readonly", "read-only", "学习", "learning", "调研"];
     task.labels
@@ -4600,7 +4707,7 @@ fn family_running_conflict(store: &TaskStore, id: &str) -> Option<(String, Strin
         .filter(|oid| oid != id)
         .find_map(|oid| {
             let o = store.get(&oid)?;
-            if o.state != "in_progress" {
+            if o.state != "in_progress" || is_book_container(o) {
                 return None;
             }
             // 容器祖先在跑只是聚合标记，不阻塞后代派发。
@@ -4610,6 +4717,16 @@ fn family_running_conflict(store: &TaskStore, id: &str) -> Option<(String, Strin
             // 对方不写项目文件 → 同样无可覆盖。
             if task_writes_nothing(o) {
                 return None;
+            }
+            if is_book_article(me) && is_book_article(o) {
+                let mine = me.artifact_paths.as_deref().unwrap_or_default();
+                let theirs = o.artifact_paths.as_deref().unwrap_or_default();
+                if !mine.is_empty()
+                    && !theirs.is_empty()
+                    && first_path_overlap(mine, theirs).is_none()
+                {
+                    return None;
+                }
             }
             let mine_paths = task_conflict_paths(me);
             let other_paths = task_conflict_paths(o);
@@ -4836,12 +4953,49 @@ fn finish_workflow_run(
             store.register_workflow_cancel(id, flag);
         }
     }
+    let mut result = result;
+    let mut book_path = None;
+    if let Some(task) = store.get(id).filter(|task| is_book_article(task)) {
+        if !cancelled
+            && task
+                .runs
+                .last()
+                .is_some_and(|run| run.ended_at.is_none() && run.session_id == session_id)
+        {
+            if let Ok(output) = &result {
+                let path = latte_agent_core::code2book::article_output_path(&task.description);
+                book_path = path.filter(|path| {
+                    output
+                        .lines()
+                        .any(|line| line.strip_prefix("BOOK_ARTICLE: ") == Some(path.as_str()))
+                        && b.cwd.join(path).is_file()
+                });
+                if book_path.is_none() {
+                    result = Err("文章未通过发布文件校验".into());
+                }
+            }
+        }
+    }
     if let Err(e) = apply_workflow_finish(&mut store, id, result, cancelled, now_ms(), session_id) {
         eprintln!("[tasks] workflow finish {id}: {e}");
         return;
     }
+    let done_article = book_path.and_then(|path| {
+        let task = store.get_mut(id)?;
+        task.doc_path = Some(path);
+        task.set_state(
+            "done",
+            "workflow",
+            Some("文章经过机械检查和初学者审读，已发布".into()),
+            now_ms(),
+        );
+        Some(task.clone())
+    });
     if let Err(e) = store.persist(id) {
         eprintln!("[tasks] persist {id} after workflow finish: {e}");
+    }
+    if let Some(article) = done_article {
+        maybe_complete_parent(&mut store, &article, now_ms());
     }
 }
 
@@ -5420,7 +5574,7 @@ pub async fn delete_task(b: &UiBackend, id: &str) -> Result<(), ApiError> {
 pub async fn reclaim_orphan_worktrees(b: &UiBackend) {
     use latte_agent_core::task_worktree::TaskWorktree;
 
-    let live: std::collections::HashSet<String> = b
+    let mut live: std::collections::HashSet<String> = b
         .tasks
         .read()
         .list()
@@ -5428,11 +5582,28 @@ pub async fn reclaim_orphan_worktrees(b: &UiBackend) {
         .filter(|t| t.worktree.is_some())
         .map(|t| t.id)
         .collect();
+    let session_roots: Vec<_> = b.sessions.read().values()
+        .map(|session| (session.session_id.clone(), session.agent_cwd()))
+        .collect();
     let cwd = b.cwd.clone();
     let report = tokio::task::spawn_blocking(move || {
         let Ok(repo_root) = TaskWorktree::resolve_repo_root(&cwd) else {
             return Vec::new(); // 非 git 仓库：没有任务树可回收
         };
+        for (session_id, root) in session_roots {
+            if root != TaskWorktree::derive_root(&repo_root, &session_id) {
+                continue;
+            }
+            // Pending workflow decisions and their checkpoints live in the
+            // session worktree. Keep it until the decision is fully recovered.
+            let has_recovery = latte_agent_core::pending_ask::load_for_session(&root, &session_id)
+                .into_iter()
+                .chain(latte_agent_core::pending_ask::answered_for_session(&root, &session_id))
+                .any(|record| record.timeout.is_some());
+            if has_recovery {
+                live.insert(session_id);
+            }
+        }
         let mut out: Vec<(String, Result<bool, String>)> = Vec::new();
         for task_id in TaskWorktree::list_task_ids(&repo_root) {
             if live.contains(&task_id) {
@@ -5595,7 +5766,7 @@ async fn scan_and_dispatch(b: &std::sync::Arc<UiBackend>) {
             .read()
             .list()
             .iter()
-            .filter(|t| t.state == "in_progress")
+            .filter(|t| t.state == "in_progress" && !is_book_container(t))
             .count();
         if running >= dispatch_max_concurrent_from_env() {
             break;

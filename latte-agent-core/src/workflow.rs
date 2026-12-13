@@ -1734,7 +1734,12 @@ async fn contract_last_resort_review(
 /// jemalloc 会话同一目标整条重跑 3 次、architect 独自烧掉 6.74M 输入 token。
 fn rework_target_id<'a>(step: &'a WorkflowStepDef, output: &str) -> &'a str {
     for (marker, target) in &step.loop_back_routes {
-        if !marker.is_empty() && output.contains(marker.as_str()) {
+        let matches = if marker.starts_with("VERDICT:") {
+            output.lines().next().is_some_and(|line| line.trim() == marker)
+        } else {
+            !marker.is_empty() && output.contains(marker.as_str())
+        };
+        if matches {
             return target.as_str();
         }
     }
@@ -3071,6 +3076,8 @@ fn default_collect_id() -> String {
 pub struct WorkflowStepDef {
     pub id: String,
     #[serde(default)]
+    pub book_action: Option<crate::code2book::Action>,
+    #[serde(default)]
     pub description: String,
     /// New single-role task form. `speakers` remains accepted for legacy workflows.
     #[serde(default)]
@@ -3144,6 +3151,9 @@ pub struct WorkflowStepDef {
     /// 模型/工具 future；未配置时保持全局 specialist timeout 行为。
     #[serde(default)]
     pub hard_timeout_secs: Option<u64>,
+    /// 单个 speaker 分派的进度提醒间隔（秒）；提醒本身不改变执行或硬上限。
+    #[serde(default)]
+    pub soft_timeout_secs: Option<u64>,
     /// 单个 speaker turn 最多允许启动的模型工具调用数。`0` 表示禁止
     /// 工具执行；检查发生在整批调用 spawn/execute 之前。
     #[serde(default)]
@@ -3754,6 +3764,20 @@ impl WorkflowDef {
         let step_ids: std::collections::HashSet<&str> =
             self.steps.iter().map(|s| s.id.as_str()).collect();
         for step in &self.steps {
+            if step.book_action.is_some()
+                && (uses_dag
+                    || !step.declared_roles().is_empty()
+                    || step.workflow.is_some()
+                    || step.submit_plan_from.is_some()
+                    || step.gate_from.is_some()
+                    || step.collect_plan_tasks.is_some()
+                    || step.output_key.is_none())
+            {
+                return Err(format!(
+                    "step '{}': book_action 需要串行机械步骤和 output_key",
+                    step.id
+                ));
+            }
             if let Some(tier) = &step.budget {
                 if step_budget_tier(tier).is_none() {
                     return Err(format!(
@@ -3770,11 +3794,16 @@ impl WorkflowDef {
             if step.hard_timeout_secs == Some(0) {
                 return Err(format!("step '{}': hard_timeout_secs 必须大于 0", step.id));
             }
-            if (step.hard_timeout_secs.is_some() || step.max_tool_calls.is_some())
+            if let Some(soft) = step.soft_timeout_secs {
+                if soft == 0 || step.hard_timeout_secs.is_some_and(|hard| soft >= hard) {
+                    return Err(format!("step '{}': soft_timeout_secs 必须大于 0 且早于硬超时", step.id));
+                }
+            }
+            if (step.hard_timeout_secs.is_some() || step.soft_timeout_secs.is_some() || step.max_tool_calls.is_some())
                 && step.declared_roles().is_empty()
             {
                 return Err(format!(
-                    "step '{}': hard_timeout_secs/max_tool_calls 只对有 speaker 的模型步骤生效",
+                    "step '{}': hard_timeout_secs/soft_timeout_secs/max_tool_calls 只对有 speaker 的模型步骤生效",
                     step.id
                 ));
             }
@@ -4738,6 +4767,39 @@ fn workflows_dirs(project_cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+const BOOK_WORKFLOWS: &[(&str, &str)] = &[
+    (
+        "code2book",
+        include_str!("../../config/workflows/code2book.toml"),
+    ),
+    (
+        "book_outline",
+        include_str!("../../config/workflows/book_outline.toml"),
+    ),
+    (
+        "code2book_plan",
+        include_str!("../../config/workflows/code2book_plan.toml"),
+    ),
+    (
+        "code2book_write_article",
+        include_str!("../../config/workflows/code2book_write_article.toml"),
+    ),
+    (
+        "code2book_export",
+        include_str!("../../config/workflows/code2book_export.toml"),
+    ),
+];
+
+pub fn has_builtin_workflow(name: &str) -> bool {
+    BOOK_WORKFLOWS.iter().any(|(id, _)| *id == name)
+}
+
+fn embedded_book_workflow(raw: &str) -> Result<WorkflowDef, String> {
+    let wf: WorkflowDef = toml::from_str(raw).map_err(|e| e.to_string())?;
+    wf.validate()?;
+    Ok(wf)
+}
+
 /// Load a workflow by name from the project `.latte/workflows.d/`
 /// (preferred) or the global `$LATTE_HOME/workflows.d/`.
 pub fn load_workflow(name: &str, project_cwd: &Path) -> Result<WorkflowDef, String> {
@@ -4746,6 +4808,9 @@ pub fn load_workflow(name: &str, project_cwd: &Path) -> Result<WorkflowDef, Stri
         if path.exists() {
             return read_workflow_file(&path);
         }
+    }
+    if let Some((_, raw)) = BOOK_WORKFLOWS.iter().find(|(id, _)| *id == name) {
+        return embedded_book_workflow(raw);
     }
     Err(format!(
         "workflow '{name}' not found in {}",
@@ -4804,6 +4869,13 @@ pub fn list_workflows(project_cwd: &Path) -> Vec<(String, String)> {
             out.push((name, desc));
         }
     }
+    for (name, raw) in BOOK_WORKFLOWS {
+        if !out.iter().any(|(id, _)| id == name) {
+            if let Ok(wf) = embedded_book_workflow(raw) {
+                out.push((name.to_string(), wf.description));
+            }
+        }
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -4841,6 +4913,15 @@ pub fn list_workflow_commands(project_cwd: &Path) -> Vec<(String, String)> {
             }
         }
     }
+    for (name, raw) in BOOK_WORKFLOWS {
+        if !out.iter().any(|(_, id)| id == name) {
+            if let Ok(wf) = embedded_book_workflow(raw) {
+                if let Some(command) = wf.command {
+                    out.push((command, name.to_string()));
+                }
+            }
+        }
+    }
     out.sort();
     out
 }
@@ -4871,6 +4952,14 @@ pub fn load_workflow_by_command(cmd: &str, project_cwd: &Path) -> Result<Workflo
                     return Err(format!("workflow '{}' (cmd {cmd}) has no steps", wf.name));
                 }
                 return Ok(wf);
+            }
+        }
+    }
+    for (name, raw) in BOOK_WORKFLOWS {
+        if embedded_book_workflow(raw)?.matches_command(cmd) {
+            let workflow = load_workflow(name, project_cwd)?;
+            if workflow.matches_command(cmd) {
+                return Ok(workflow);
             }
         }
     }
@@ -5194,7 +5283,15 @@ fn run_nested_workflow(
                     Ok(state) if state.workflow_name == name => Some(old_id),
                     _ => None,
                 })
-                .or_else(|| find_incomplete_nested_run(&ctx.cwd, ctx.session_id.as_deref(), &name))
+                .or_else(|| {
+                    // A fresh book run may use a different topic or outline.
+                    // Resume its children only through the parent checkpoint.
+                    if has_builtin_workflow(&name) {
+                        None
+                    } else {
+                        find_incomplete_nested_run(&ctx.cwd, ctx.session_id.as_deref(), &name)
+                    }
+                })
         } else {
             // 返工轮：不吃旧 checkpoint，也不留 carry 链接，让子流程从头跑。
             let _ = crate::step_journal::take_carried_nested(&ctx.cwd, &root_wf_id, &link);
@@ -5261,12 +5358,28 @@ pub fn is_cancelled_by_user(msg: &str) -> bool {
 }
 
 pub const WORKFLOW_TIMEOUT_WAITING: &str = "awaiting_timeout_decision";
+pub const WORKFLOW_REVIEW_WAITING: &str = "awaiting_review_decision";
+
+pub fn workflow_is_waiting_for_decision(status: &str) -> bool {
+    matches!(status, WORKFLOW_TIMEOUT_WAITING | WORKFLOW_REVIEW_WAITING)
+}
 
 #[derive(Clone)]
 struct WorkflowTimeout {
     reason: String,
     can_resume: bool,
     write_verification_step: Option<String>,
+    step_retry: Option<crate::pending_ask::StepTimeoutRetry>,
+}
+
+const BOOK_RETRY_MAX_SECS: u64 = 1200;
+
+fn book_retry_workflow(name: &str) -> bool {
+    matches!(name, "book_outline" | "code2book_write_article")
+}
+
+fn next_book_retry_budget(current: u64) -> u64 {
+    current.saturating_mul(2).min(BOOK_RETRY_MAX_SECS).max(current)
 }
 
 fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume: bool) {
@@ -5275,6 +5388,7 @@ fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume:
         can_resume: error.can_resume && independent_resume,
         reason: error.reason,
         write_verification_step: error.write_verification_step.filter(|_| independent_resume),
+        step_retry: error.step_retry.filter(|_| independent_resume),
     });
 }
 
@@ -5489,7 +5603,10 @@ fn validate_reconciled_command(
 }
 
 fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize, command_review: bool) -> ChatEvent {
-    let extra = if timeout.can_resume {
+    let retry_book_step = timeout.can_resume && (name == "code2book" || book_retry_workflow(name));
+    let extra = if retry_book_step {
+        "当前请求已结束。是否重试未完成步骤？重试会重新请求模型，复用检查点中已保存的草稿、证据或其他步骤结果。"
+    } else if timeout.can_resume {
         "可从检查点继续，已完成的步骤会保留。"
     } else if timeout.write_verification_step.is_some() {
         "可先核实写入，再决定是否继续。"
@@ -5498,9 +5615,15 @@ fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed:
     } else {
         "执行结果需要核实，当前暂停续跑。可请 Advisor 分析或中止。"
     };
+    let retry_budget = timeout.step_retry.as_ref().filter(|_| retry_book_step)
+        .map(|retry| format!("本步骤下次有效工作上限为 {} 秒。", retry.budget_secs))
+        .unwrap_or_default();
     let mut options = vec![ChoiceOption { label: "让 Advisor 分析".into(), ..Default::default() }];
     if timeout.can_resume {
-        options.push(ChoiceOption { label: "从断点继续".into(), ..Default::default() });
+        options.push(ChoiceOption {
+            label: if retry_book_step { "重试未完成步骤" } else { "从断点继续" }.into(),
+            ..Default::default()
+        });
     }
     if timeout.write_verification_step.is_some() {
         options.push(ChoiceOption { label: "核实写入".into(), ..Default::default() });
@@ -5512,7 +5635,7 @@ fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed:
     ChatEvent::ChoiceRequested {
         role_id: name.to_string(),
         choice_id: format!("timeout-{wf_id}"),
-        question: format!("工作流「{name}」已暂停。{}。已完成 {completed} 步。{extra}", timeout.reason),
+        question: format!("工作流「{name}」已暂停。{}。已完成 {completed} 步。{extra}{retry_budget}", timeout.reason),
         multi: false,
         layout: "workflow-timeout".into(),
         allow_upload: false,
@@ -5530,6 +5653,7 @@ struct WfFailure {
     reason: String,
     step_id: Option<String>,
     role: Option<String>,
+    review_pause: bool,
 }
 
 enum WfOutcome {
@@ -5542,11 +5666,21 @@ enum WfOutcome {
 }
 
 impl WfOutcome {
+    fn review_paused(reason: impl Into<String>) -> Self {
+        Self::Failed(WfFailure {
+            reason: reason.into(),
+            step_id: Some("review".into()),
+            role: Some("reviewer".into()),
+            review_pause: true,
+        })
+    }
+
     fn failed(reason: impl Into<String>) -> Self {
         Self::Failed(WfFailure {
             reason: reason.into(),
             step_id: None,
             role: None,
+            review_pause: false,
         })
     }
 
@@ -5555,6 +5689,7 @@ impl WfOutcome {
             reason: reason.into(),
             step_id: Some(step_id.into()),
             role: None,
+            review_pause: false,
         })
     }
 
@@ -5567,6 +5702,7 @@ impl WfOutcome {
             reason: reason.into(),
             step_id: Some(step_id.into()),
             role: Some(role.into()),
+            review_pause: false,
         })
     }
 }
@@ -5806,6 +5942,12 @@ pub struct CheckpointState {
 }
 
 impl CheckpointState {
+    pub(crate) fn output(&self, key: &str) -> Option<&str> {
+        self.completed.iter().rev()
+            .find(|(_, output_key, _)| output_key.as_deref() == Some(key))
+            .map(|(_, _, output)| output.as_str())
+    }
+
     /// 这个问题在本 checkpoint 里是否已有答案。
     ///
     /// 挂起 ask 的落盘记录用它做"已答"判定：一旦答案进了 checkpoint
@@ -6180,6 +6322,9 @@ pub struct AnswerLog {
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
+    step_retry: Arc<parking_lot::Mutex<Option<crate::pending_ask::StepTimeoutRetry>>>,
+    resumed: bool,
+    review_pause: Arc<parking_lot::Mutex<Option<String>>>,
     reconciled_command_step: Option<String>,
     verified_write_steps: std::collections::HashSet<String>,
     running_speakers: tokio_util::task::TaskTracker,
@@ -6217,6 +6362,9 @@ impl AnswerLog {
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
+            step_retry: Default::default(),
+            resumed: false,
+            review_pause: Default::default(),
             reconciled_command_step: None,
             verified_write_steps: Default::default(),
             running_speakers: tokio_util::task::TaskTracker::new(),
@@ -11806,6 +11954,14 @@ pub async fn run_workflow(
     topic: &str,
     ctx: &WorkflowRunContext,
 ) -> Result<String, String> {
+    if wf.name == "learn_plan" {
+        if let Some(outline_id) = topic.trim().strip_prefix("outline:") {
+            let book = load_workflow("code2book_plan", &ctx.cwd)?;
+            return run_workflow_inner(&book, outline_id.trim(), ctx, None, None, None)
+                .await
+                .map(|(out, _)| out);
+        }
+    }
     run_workflow_inner(wf, topic, ctx, None, None, None)
         .await
         .map(|(out, _)| out)
@@ -12261,12 +12417,20 @@ async fn run_workflow_inner(
         ctx.root_wf_id.clone(),
         preloaded,
     );
+    answer_log.resumed = resume_wf_id.is_some();
     if let Some(parent) = parent_answers {
+        answer_log.step_retry = parent.step_retry.clone();
         answer_log.ask_wait = parent.ask_wait.clone();
         answer_log.timeout = parent.timeout.clone();
+        answer_log.review_pause = parent.review_pause.clone();
         answer_log.running_speakers = parent.running_speakers.clone();
     } else {
         answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
+        *answer_log.step_retry.lock() = choice_recoveries.iter()
+            .filter(|record| record.answer.as_deref() == Some("continue"))
+            .filter_map(|record| Some((record, record.timeout.as_ref()?.step_retry.as_ref()?)))
+            .max_by_key(|(record, _)| (record.created_at, &record.choice_id))
+            .map(|(_, retry)| retry.clone());
     }
     answer_log.reconciled_command_step = reconciled_command_step;
     answer_log.verified_write_steps = verified_write_steps;
@@ -12362,11 +12526,55 @@ async fn run_workflow_inner(
             Err(summary)
         }
         WfOutcome::Failed(failure) => {
+            if failure.review_pause {
+                answer_log.review_pause.lock().get_or_insert_with(|| failure.reason.clone());
+            }
+            let review_pause = answer_log.review_pause.lock().clone();
+            if let (Some(reason), Some(session_id)) = (
+                review_pause,
+                ctx.session_id.as_deref().filter(|id| id.starts_with("ui-")),
+            ) {
+                if ctx.root_wf_id.is_some() {
+                    let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                        name, wf_id: wf_id.clone(), status: WORKFLOW_REVIEW_WAITING.into(),
+                        summary: reason.clone(),
+                    });
+                    return Err(reason);
+                }
+                let prompt = ChatEvent::ChoiceRequested {
+                    role_id: name.clone(),
+                    choice_id: format!("book-review-{wf_id}"),
+                    question: format!("大纲审阅已暂停。{}。草稿和已有证据已保留，可继续审阅或请 Advisor 分析。", reason),
+                    multi: false,
+                    layout: "workflow-review".into(),
+                    allow_upload: false,
+                    wait: true,
+                    options: ["继续审阅", "让 Advisor 分析", "中止"].into_iter()
+                        .map(|label| ChoiceOption { label: label.into(), ..Default::default() }).collect(),
+                    document_path: String::new(),
+                    document_markdown: String::new(),
+                    questions: Vec::new(),
+                };
+                match crate::pending_ask::persist_timeout(
+                    &ctx.cwd, session_id, &wf_id, true, false, None, None, None, &prompt,
+                ) {
+                    Ok(()) => {
+                        let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                            name, wf_id: wf_id.clone(), status: WORKFLOW_REVIEW_WAITING.into(),
+                            summary: reason.clone(),
+                        });
+                        let _ = ctx.event_tx.send(prompt);
+                        finish_choice_recoveries(ctx, &wf_id);
+                        return Err(reason);
+                    }
+                    Err(error) => tracing::error!(%wf_id, %error, "could not persist workflow review decision"),
+                }
+            }
             let timeout = answer_log.timeout.lock().clone();
             if let Some(st) = &created_staging {
                 let _ = ctx.event_tx.send(ChatEvent::Status {
                     message: format!(
-                        "📦 workflow 停止：{} 个暂存文档未提升，保留在 {}（可人工检查后 rm -rf 清理；resume 续跑用新暂存区）",
+                        "📦 workflow 停止：{} 个暂存文档待验收，保留在 {}",
                         st.pending_count(),
                         st.root().display()
                     ),
@@ -12424,7 +12632,8 @@ async fn run_workflow_inner(
                 let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed(), command_review_step.is_some());
                 let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
                     &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume,
-                    timeout.write_verification_step.clone(), command_review_step, &prompt,
+                    timeout.write_verification_step.clone(), command_review_step,
+                    timeout.step_retry.clone().filter(|_| timeout.can_resume), &prompt,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -13018,6 +13227,7 @@ async fn build_role_runner(
     token_budget: Option<Arc<crate::agent::SharedTokenBudget>>,
     token_budget_ceiling: Option<u64>,
     step_tools: &[String],
+    max_tool_calls: Option<usize>,
     read_path_allowlist: &[String],
     write_path_allowlist: &[String],
     task_artifact_paths: Option<&[String]>,
@@ -13062,7 +13272,11 @@ async fn build_role_runner(
     let role_responsibilities = role.system_prompt.clone();
     // step 级工具过滤：非空时收紧到 role.allowed_tools ∩ step_tools。
     // 请求了角色没有的工具名 → warning（多为笔误），不静默吞。
-    let (effective_tools, ignored) = effective_step_tools(&role.allowed_tools, step_tools);
+    let (effective_tools, ignored) = if max_tool_calls == Some(0) {
+        (Vec::new(), Vec::new())
+    } else {
+        effective_step_tools(&role.allowed_tools, step_tools)
+    };
     if !ignored.is_empty() {
         eprintln!(
             "[workflow] step 请求了角色 '{role_id}' 没有的工具，已忽略：{}（角色可用：{}）",
@@ -13789,10 +14003,13 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     if let Some(id) = &sub_id {
         // from_role 统一归 manager：workflow 默认由 manager 出面执行，
         // wf_id 标记「流程内分派」，UI 渲染为 manager 气泡 + 工作流徽章。
+        let task = crate::code2book::dispatch_summary(
+            crate::step_journal::workflow_name_of(&inp.wf_id), &inp.step_id,
+        ).unwrap_or(&inp.prompt);
         let _ = inp.event_tx.send(ChatEvent::DelegateStarted {
             from_role: "manager".into(),
             to_role: speaker.clone(),
-            task: inp.prompt.clone(),
+            task: task.to_string(),
             sub_id: id.clone(),
             wf_id: Some(inp.wf_id.clone()),
         });
@@ -13898,9 +14115,28 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     // 探针随旧 sink 一起留着，心跳继续累计）。用于「无进展」判定——
     // 3h 墙钟只知道跑了多久，不知道它还在不在动。
     let mut step_probe: Option<Arc<crate::activity::ActivityProbe>> = None;
-    let step_timeout_s = inp
-        .hard_timeout_secs
-        .unwrap_or_else(crate::controller::specialist_timeout_secs);
+    let base_timeout = inp.hard_timeout_secs.unwrap_or_else(crate::controller::specialist_timeout_secs);
+    let workflow_name = crate::step_journal::workflow_name_of(&inp.wf_id);
+    let retry_enabled = book_retry_workflow(workflow_name) && inp.max_tool_calls == Some(0);
+    let retry = if retry_enabled && inp.answer_log.resumed {
+        let mut pending = inp.answer_log.step_retry.lock();
+        if pending.as_ref().is_some_and(|retry| retry.workflow == workflow_name
+            && retry.step == inp.step_id && retry.speaker == speaker)
+        {
+            pending.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let step_timeout_s = retry.map_or(base_timeout, |retry| retry.budget_secs.min(BOOK_RETRY_MAX_SECS).max(base_timeout));
+    let next_step_retry = || retry_enabled.then(|| crate::pending_ask::StepTimeoutRetry {
+        workflow: workflow_name.to_string(),
+        step: inp.step_id.clone(),
+        speaker: speaker.clone(),
+        budget_secs: next_book_retry_budget(step_timeout_s),
+    });
     let step_budget = std::time::Duration::from_secs(step_timeout_s);
     let timeout_can_resume = inp.max_tool_calls == Some(0)
         || (!inp.step_tools.is_empty() && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep")));
@@ -13927,6 +14163,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     inp.token_budget.clone(),
                     inp.token_budget_ceiling,
                     &inp.step_tools,
+                    inp.max_tool_calls,
                     &inp.read_path_allowlist,
                     &inp.write_path_allowlist,
                     inp.artifact_paths.as_deref(),
@@ -14066,10 +14303,12 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // TimeoutWarning 的复发周期（只提醒用户、不杀），与硬墙钟分开。
         // 显式 hard timeout 时提前到一半提醒，避免 warning 与 hard abort
         // 同时到达；未配置时保持全局 15 分钟节奏。
-        let timeout_s = inp
-            .hard_timeout_secs
-            .map(|hard| crate::controller::specialist_warn_secs().min((hard / 2).max(1)))
-            .unwrap_or_else(crate::controller::specialist_warn_secs);
+        let timeout_s = match inp.gate_step.as_ref().and_then(|step| step.soft_timeout_secs) {
+            Some(soft) => soft.min(step_timeout_s.saturating_sub(1).max(1)),
+            None => inp.hard_timeout_secs
+                .map(|hard| crate::controller::specialist_warn_secs().min((hard / 2).max(1)))
+                .unwrap_or_else(crate::controller::specialist_warn_secs),
+        };
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_s));
         tokio::pin!(timeout);
         let hard_timeout = attempt_clock.wait_for_active_budget(Some(step_budget));
@@ -14278,6 +14517,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     reason: format!("workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"),
                                     can_resume: timeout_can_resume,
                                     write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
+                                    step_retry: if attempt_clock.active_elapsed() >= step_budget {
+                                        next_step_retry()
+                                    } else {
+                                        None
+                                    },
                                 }));
                                 break;
                             }
@@ -14291,6 +14535,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     reason: e.to_string(),
                                     can_resume: timeout_can_resume,
                                     write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
+                                    step_retry: if matches!(&e, crate::error::AgentError::DispatchTimeBudget { .. }) {
+                                        next_step_retry()
+                                    } else {
+                                        None
+                                    },
                                 }));
                                 break;
                             }
@@ -14327,6 +14576,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     );
                     attempt = Err(StepFail::TimedOut(WorkflowTimeout { reason: summary, can_resume: timeout_can_resume,
                         write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
+                        step_retry: next_step_retry(),
                     }));
                     break;
                 }
@@ -14394,6 +14644,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
                                 can_resume: timeout_can_resume,
                                 write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
+                                step_retry: None,
                             }));
                             break;
                         }
@@ -14790,6 +15041,25 @@ async fn run_workflow_serial(
             }
             last_output = output.clone();
         }
+        if wf.name == "book_outline" {
+            let review = vars.get("outline_draft").zip(vars.get("outline_review"))
+                .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review));
+            if !review.as_ref().is_some_and(|review| review.approved()) {
+                done_steps.remove("review_evidence");
+                done_steps.remove("save");
+            }
+            if review.as_ref().is_some_and(|review| !review.approved() && !review.needs_evidence()) {
+                let review_step = wf.steps.iter().find(|step| step.id == "review");
+                if review_step.is_some_and(|step| {
+                    state.loop_iters.get("review").is_some_and(|(count, _)| {
+                        *count >= step.max_iterations.unwrap_or(3).min(10) as u64
+                    })
+                }) {
+                    return WfOutcome::step_failed("review", "大纲未通过审阅，返工次数已用完");
+                }
+                done_steps.remove("draft");
+            }
+        }
     }
 
     // learn_loop：本次学习独占的主题，持有到整个 run 结束。
@@ -15043,6 +15313,67 @@ async fn run_workflow_serial(
                 role_id: first_role,
                 task: step.task_text().to_string(),
             });
+            if let Some(action) = step.book_action {
+                let output = match crate::code2book::execute(action, wf_id, topic, &vars, ctx).await
+                {
+                    Ok(output) => output,
+                    Err(e) => return WfOutcome::step_failed(&step.id, e),
+                };
+                if let Some(key) = &step.output_key {
+                    vars.insert(key.clone(), output.clone());
+                    keyed.insert(key.clone(), output.clone());
+                }
+                if wf.name == "book_outline" && step.id == "review_evidence" {
+                    if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &output, true) {
+                        return WfOutcome::step_failed(&step.id, format!("审阅证据未能写入检查点：{error}"));
+                    }
+                } else {
+                    ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                }
+                let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                    wf_id: wf_id.to_string(),
+                    step_id: step.id.clone(),
+                    role_id: format!("workflow:{}", wf.name),
+                    content: action.display_output(&output).to_string(),
+                    round,
+                });
+                last_output = output;
+                match serial_loop_decision(
+                    wf,
+                    step,
+                    idx,
+                    &last_output,
+                    &mut loop_iters,
+                    &mut loop_metrics,
+                    &vars,
+                    &review_engine,
+                    ctx,
+                    topic,
+                )
+                .await
+                {
+                    Ok(SerialLoopNav::Advance) => idx += 1,
+                    Ok(SerialLoopNav::Rework(target)) => {
+                        pending_feedback = Some(rework_feedback(
+                            step,
+                            idx,
+                            &last_output,
+                            &mut feedback_history,
+                        ));
+                        ckpt.record_loop_iter(
+                            &step.id,
+                            loop_iters.get(&idx).copied().unwrap_or(0),
+                            loop_metrics.get(&idx).copied(),
+                        );
+                        for entry in &wf.steps[target..=idx] {
+                            done_steps.remove(entry.id.as_str());
+                        }
+                        idx = target;
+                    }
+                    Err(e) => return WfOutcome::step_failed(&step.id, e),
+                }
+                continue;
+            }
             let mut step_transcript = String::new();
             // 机械终审门（gate_from）：零模型调用——按上游结构化裁决里
             // 「存在 blocking 即驳回」推导放行，再走与模型步同一套
@@ -15361,12 +15692,17 @@ async fn run_workflow_serial(
                 let plan_stage: crate::controller::SharedPlanStage = Arc::new(
                     parking_lot::RwLock::new(crate::controller::PlanStage::Normal),
                 );
+                let plan_origin = if wf.name == "code2book_plan" {
+                    // Book plans are importable after the server restarts. A
+                    // process-local proposal sequence alone can reuse an old ID.
+                    format!("workflow:{}:{}", wf.name, topic.trim())
+                } else {
+                    format!("workflow:{}", wf.name)
+                };
                 let result = find_tasks_fence(&src).and_then(|(_, tasks)| {
                     crate::controller::submit_plan_proposal(
                         &serde_json::json!({ "tasks": tasks }),
-                        // 本步没有 speaker；role_id 只用于 plan_id 与
-                        // 前端展示，用 workflow 名标识来源。
-                        &format!("workflow:{}", wf.name),
+                        &plan_origin,
                         &plan_stage,
                         &ctx.cwd,
                         ctx.session_id.as_deref().unwrap_or(""),
@@ -15564,7 +15900,9 @@ async fn run_workflow_serial(
                     learn_lock.as_ref().map(|l| l.slug.as_str()),
                 )
             });
-            let checkpoint_before_publish = supports_verified_write_resume(wf) && ledger_guard.is_none();
+            let outline_checkpoint = wf.name == "book_outline" && matches!(step.id.as_str(), "draft" | "review");
+            let checkpoint_before_publish = (supports_verified_write_resume(wf) || outline_checkpoint)
+                && ledger_guard.is_none();
             if let Some(slug) = ledger_guard
                 .as_ref()
                 .and_then(|g| g.locked_slug_for_topic(topic))
@@ -15655,7 +15993,65 @@ async fn run_workflow_serial(
                 let mut step_vars = vars.clone();
                 step_vars.insert("step_id".into(), step.id.clone());
                 step_vars.insert("speaker".into(), speaker.clone());
+                let book_draft = wf.name == "book_outline" && step.id == "draft";
+                let book_review = wf.name == "book_outline" && step.id == "review";
+                let prior_outline = vars.get("outline_draft");
+                let outline_review = if book_draft {
+                    prior_outline.zip(vars.get("outline_review"))
+                        .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review))
+                        .filter(|review| !review.approved() && !review.needs_evidence())
+                } else {
+                    None
+                };
+                let book_evidence = if let (Some(review), Some(draft), Some(survey)) =
+                    (outline_review.as_ref(), prior_outline, vars.get("survey"))
+                {
+                    match review.collect_evidence(&ctx.cwd, draft, survey, vars.get("outline_evidence").map(String::as_str)).await {
+                        Ok(evidence) => evidence,
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    }
+                } else {
+                    prior_outline.map_or_else(Default::default, |draft| crate::code2book::EvidenceInventory::from_draft(draft))
+                };
+                let scoped_prompt = if let (Some(review), Some(draft), Some(survey)) =
+                    (outline_review.as_ref(), prior_outline, vars.get("survey"))
+                {
+                    match review.repair_prompt(&ctx.cwd, draft, survey, vars.get("outline_evidence").map(String::as_str), &book_evidence) {
+                        Ok(prompt) => prompt,
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    }
+                } else {
+                    None
+                };
+                let review_targets = if book_review {
+                    let targets = prior_outline.and_then(|draft| crate::code2book::outline_review_targets(
+                        draft, vars.get("outline_review").map(String::as_str),
+                        vars.get("outline_evidence").map(String::as_str),
+                    ));
+                    if let Some(draft) = prior_outline {
+                        step_vars.insert("outline_draft".into(), crate::code2book::outline_for_review(draft));
+                    }
+                    if let Some(evidence) = vars.get("outline_evidence") {
+                        step_vars.insert("outline_evidence".into(), crate::code2book::evidence_for_review(evidence, targets.as_deref()));
+                    }
+                    step_vars.insert("outline_review_focus".into(), crate::code2book::outline_review_focus(targets.as_deref()));
+                    targets
+                } else {
+                    None
+                };
+                let scoped_outline_repair = scoped_prompt.is_some();
                 let mut clean_prompt = wf.render_task(step, &step_vars);
+                if let Some(scoped_prompt) = scoped_prompt {
+                    clean_prompt = scoped_prompt;
+                } else if book_draft && outline_review.is_some() {
+                    if let Some(survey) = vars.get("survey") {
+                        match book_evidence.whole_outline_prompt(&ctx.cwd, survey) {
+                            Ok(evidence) if !evidence.is_empty() => clean_prompt.push_str(&format!("\n\n{evidence}")),
+                            Ok(_) => {}
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        }
+                    }
+                }
                 if let Some(pin) = &slug_pin {
                     clean_prompt = format!(
                         "{clean_prompt}\n\n{}",
@@ -15684,7 +16080,7 @@ async fn run_workflow_serial(
                             clean_prompt =
                                 format!("{clean_prompt}\n\n{}", resume_failure_feedback(&failure));
                         }
-                    } else {
+                    } else if !scoped_outline_repair {
                         clean_prompt =
                             format!("{clean_prompt}\n\n{}", resume_failure_feedback(&failure));
                     }
@@ -15692,12 +16088,15 @@ async fn run_workflow_serial(
                 let mut base_prompt = clean_prompt.clone();
                 // A loop-back carries reviewer feedback into a fresh attempt.
                 // Treat it like validation repair for shared-budget admission.
-                let loop_repair =
-                    targeted_resume || (step_transcript.is_empty() && pending_feedback.is_some());
+                let loop_repair = targeted_resume || outline_review.is_some()
+                    || (step_transcript.is_empty() && pending_feedback.is_some());
                 // 循环返工批注：跳回目标 step 的第一个 speaker 的 prompt
                 // = 渲染后的 task + 上轮审查反馈（loop step 的产出）。
                 if step_transcript.is_empty() {
-                    if let Some(feedback) = pending_feedback.take() {
+                    let feedback = pending_feedback.take();
+                    if let Some(review) = outline_review.as_ref().filter(|_| !scoped_outline_repair) {
+                        base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{}", review.feedback());
+                    } else if let Some(feedback) = feedback.filter(|_| !scoped_outline_repair) {
                         base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{feedback}");
                     }
                 }
@@ -15712,6 +16111,7 @@ async fn run_workflow_serial(
                 // step_transcript，让同 step 的后续 speaker 看到返工。
                 let mut prompt = full_prompt.clone();
                 let mut attempt: u32 = 0;
+                let mut corrected_review_receipt = false;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -15740,7 +16140,7 @@ async fn run_workflow_serial(
                     );
                     dispatch.token_budget_ceiling = dispatch.token_budget.as_ref().map(|budget| {
                         budget.attempt_ceiling(
-                            loop_repair || attempt > 0,
+                            loop_repair || attempt > 0 || corrected_review_receipt,
                             workflow_repair_reserve_ratio(),
                         )
                     });
@@ -16469,6 +16869,43 @@ async fn run_workflow_serial(
                             }
                         }
                     }
+                    if scoped_outline_repair {
+                        let repair = outline_review.as_ref().expect("scoped outline review");
+                        let draft = prior_outline.expect("scoped outline draft");
+                        let survey = vars.get("survey").expect("scoped outline survey");
+                        match repair.apply(&ctx.cwd, draft, survey, &response, &book_evidence, vars.get("outline_evidence").map(String::as_str)) {
+                            Ok(merged) => response = merged,
+                            Err(error) if attempt < step.max_retries => {
+                                attempt += 1;
+                                prompt = format!("{full_prompt}\n\n补丁未通过校验：{error}。请修正后重新提交局部补丁。");
+                                continue;
+                            }
+                            Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
+                        }
+                    } else if book_draft {
+                        response = crate::code2book::normalize_outline_draft(&response, &book_evidence);
+                    }
+                    if book_review {
+                        let Some(draft) = prior_outline else {
+                            return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
+                        };
+                        let bound = crate::code2book::bind_outline_review_in_scope(&response, draft, review_targets.as_deref())
+                            .and_then(|bound| {
+                                crate::code2book::validate_outline_approval_evidence(
+                                    draft, &bound, vars.get("outline_evidence").map(String::as_str),
+                                )?;
+                                Ok(bound)
+                            });
+                        match bound {
+                            Ok(bound) => response = bound,
+                            Err(error) if !corrected_review_receipt => {
+                                corrected_review_receipt = true;
+                                prompt = format!("{full_prompt}\n\n上次审阅回执未通过校验：{error}。请用已有大纲和证据重新提交一个 JSON 审阅回执，只选择 pass、need_evidence 或 revise。");
+                                continue;
+                            }
+                            Err(error) => return WfOutcome::review_paused(error),
+                        }
+                    }
                     // A single writer's accepted result is published after its checkpoint.
                     if !checkpoint_before_publish {
                         let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
@@ -16532,16 +16969,44 @@ async fn run_workflow_serial(
                     return WfOutcome::step_failed(&step.id, format!("步骤结果未能写入检查点：{error}"));
                 }
                 if let Some((speaker, response)) = speaker_outputs.first() {
+                    let display = if outline_checkpoint && step.id == "review" {
+                        crate::code2book::display_outline_review(response)
+                    } else {
+                        response
+                    };
                     let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
                         wf_id: wf_id.to_string(),
                         step_id: step.id.clone(),
                         role_id: speaker.clone(),
-                        content: response.clone(),
+                        content: display.to_owned(),
                         round,
                     });
                 }
             } else {
                 ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+            }
+            if wf.name == "book_outline" && step.id == "review"
+                && vars.get("outline_draft").and_then(|draft| crate::code2book::outline_review_for(draft, &last_output))
+                    .is_some_and(|review| review.needs_evidence())
+            {
+                let target_id = rework_target_id(step, &last_output);
+                let Some(target) = wf.steps[..idx].iter().position(|candidate| candidate.id == target_id && candidate.id == "review_evidence") else {
+                    return WfOutcome::step_failed(&step.id, "待补证裁决缺少 review_evidence 路由");
+                };
+                let count = loop_iters.entry(target).or_insert(0);
+                if *count >= step.max_iterations.unwrap_or(3).min(10) {
+                    return WfOutcome::review_paused("已达到自动补证次数上限，仍有证据待核实");
+                }
+                *count += 1;
+                if let Err(error) = write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::LoopIter {
+                    wf_id: wf_id.to_string(), step_id: target_id.to_string(),
+                    iters: *count as u64, metric: None,
+                }, true) {
+                    return WfOutcome::step_failed(&step.id, format!("补证进度未能写入检查点：{error}"));
+                }
+                done_steps.remove(target_id);
+                idx = target;
+                continue;
             }
             // 跨 step 循环：产出不含 loop_until 子串 → 跳回 loop_back_to
             // （缺省 = 自己）重做，本 step 产出作为批注预置进目标 prompt；
@@ -22485,6 +22950,7 @@ min_chars = 10
             None,
             None,
             &[],
+            None,
             &[],
             &[],
             None,
@@ -22528,6 +22994,7 @@ min_chars = 10
             None,
             None,
             &[],
+            None,
             &[],
             &[],
             None,
@@ -22607,6 +23074,7 @@ min_chars = 10
             None,
             None,
             &[],
+            None,
             &[],
             &[],
             None,
@@ -27436,6 +27904,16 @@ hard_timeout_secs = 1
     /// run_step_speaker → build_role_runner → AskBlocking 六层。
     /// 任何一层传成 `None`，单元测试全绿而线上照样让用户重答 —— 本轮
     /// 早前就踩过同型的坑（`dataset.wfId` 从未被赋值，判断恒 false）。
+    #[test]
+    fn book_timeout_retry_doubles_up_to_the_cap() {
+        let retries: Vec<_> = std::iter::successors(Some(300), |seconds| {
+            Some(next_book_retry_budget(*seconds))
+        }).take(5).collect();
+        assert_eq!(retries, [300, 600, 1200, 1200, 1200]);
+        assert_eq!(next_book_retry_budget(1500), 1500);
+        assert!(!book_retry_workflow("code2book_plan"));
+    }
+
     #[tokio::test]
     async fn ask_answer_lands_in_run_checkpoint_end_to_end() {
         fn tool_call_body(args: &str) -> String {

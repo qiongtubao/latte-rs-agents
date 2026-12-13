@@ -78,12 +78,12 @@ function mount() {
  *  再喂 WorkflowTurn（带 ```json 任务块），
  *  最后 WorkflowFinished（ok）。这样能命中「成功结束 → 扫描 → 装按钮」
  *  那一支。 */
-function pushFinishedWithTasks(wfId: string, taskCount: number): ChatEvent[] {
+function pushFinishedWithTasks(wfId: string, taskCount: number, name = "learn_plan"): ChatEvent[] {
   const tasks = Array.from({ length: taskCount }, (_, i) => ({
     title: `任务 ${i + 1}`,
   }));
   return [
-    { type: "WorkflowStarted", name: "learn_plan", wf_id: wfId, topic: "t" },
+    { type: "WorkflowStarted", name, wf_id: wfId, topic: "t" },
     {
       type: "WorkflowTurn",
       wf_id: wfId,
@@ -94,7 +94,7 @@ function pushFinishedWithTasks(wfId: string, taskCount: number): ChatEvent[] {
     },
     {
       type: "WorkflowFinished",
-      name: "learn_plan",
+      name,
       wf_id: wfId,
       status: "ok",
       summary: "done",
@@ -227,6 +227,27 @@ describe("WorkflowFinished → 检测到任务 → 走勾选弹窗（同 PlanPro
       summary: "done",
     });
     expect(document.querySelectorAll(".workflow-import-btn")).toHaveLength(0);
+  });
+
+  it("整书计划完成后保留正式提案的导入身份", () => {
+    vi.useFakeTimers();
+    const chat = mount();
+    const [start, turn, finish] = pushFinishedWithTasks("wf-code2book_plan-123", 1, "code2book_plan");
+    const planId = "plan-workflow:code2book_plan:book-123";
+    chat.handleEvent(start);
+    chat.handleEvent(turn);
+    chat.handleEvent({
+      type: "PlanProposed",
+      role_id: "workflow:code2book_plan:book-123",
+      plan_id: planId,
+      tasks: [{ title: "写书", task_type: "code2book_book" }],
+    });
+    chat.handleEvent(finish);
+    vi.advanceTimersByTime(1500);
+
+    expect(document.querySelectorAll(".workflow-import-btn")).toHaveLength(1);
+    const planMeta = document.querySelector("#plan-import-modal meta[data-plan-id]");
+    expect(planMeta?.getAttribute("data-plan-id")).toBe(planId);
   });
 
   it("失败的 workflow 不渲染按钮（isFail 短路）", () => {

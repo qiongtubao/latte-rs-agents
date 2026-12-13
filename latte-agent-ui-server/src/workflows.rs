@@ -60,6 +60,8 @@ pub struct StepForm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_token_budget: Option<usize>,
@@ -149,6 +151,7 @@ pub fn exists(cwd: &Path, name: &str) -> bool {
     search_dirs(cwd)
         .iter()
         .any(|(dir, _)| dir.join(format!("{name}.toml")).exists())
+        || latte_agent_core::workflow::has_builtin_workflow(name)
 }
 
 // ─── Form <-> Def mapping ─────────────────────────────────────────
@@ -248,6 +251,7 @@ fn step_to_form(s: &WorkflowStepDef) -> StepForm {
         prompt: s.task_text().to_string(),
         output_key: s.output_key.clone(),
         hard_timeout_secs: s.hard_timeout_secs,
+        soft_timeout_secs: s.soft_timeout_secs,
         max_tool_calls: s.max_tool_calls,
         prompt_token_budget: s.prompt_token_budget,
         prompt_token_ratio: s.prompt_token_ratio,
@@ -282,6 +286,7 @@ pub fn def_from_form(form: &WorkflowForm) -> WorkflowDef {
             .steps
             .iter()
             .map(|s| WorkflowStepDef {
+                book_action: None,
                 id: s.id.clone(),
                 description: s.description.clone(),
                 role: None,
@@ -295,6 +300,7 @@ pub fn def_from_form(form: &WorkflowForm) -> WorkflowDef {
                 budget: None,
                 max_requests: None,
                 hard_timeout_secs: s.hard_timeout_secs,
+                soft_timeout_secs: s.soft_timeout_secs,
                 max_tool_calls: s.max_tool_calls,
                 context_overflow_restart: s.context_overflow_restart,
                 context_overflow_max_restarts: 2,
@@ -837,6 +843,7 @@ mod tests {
                 prompt: prompt.into(),
                 output_key: None,
                 hard_timeout_secs: None,
+                soft_timeout_secs: None,
                 max_tool_calls: None,
                 prompt_token_budget: None,
                 prompt_token_ratio: None,
@@ -905,6 +912,7 @@ mod tests {
                     prompt: "draft {{topic}}".into(),
                     output_key: Some("draft".into()),
                     hard_timeout_secs: None,
+                    soft_timeout_secs: None,
                     max_tool_calls: None,
                     gates: Vec::new(),
                     prompt_token_budget: None,
@@ -918,6 +926,7 @@ mod tests {
                     prompt: "refine {{draft}} with {{missing}}".into(),
                     output_key: Some("draft".into()),
                     hard_timeout_secs: None,
+                    soft_timeout_secs: None,
                     max_tool_calls: None,
                     gates: Vec::new(),
                     prompt_token_budget: None,

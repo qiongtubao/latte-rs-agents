@@ -576,6 +576,17 @@ export function mountTaskBoard(opts: {
     if (task.labels.length > 0) {
       propSec.appendChild(kv("标签", task.labels.join(", ")));
     }
+    if (task.doc_path) {
+      const row = el("div", "tb-kv");
+      row.appendChild(el("span", "tb-k", "任务文档"));
+      const value = el("span", "tb-v");
+      const link = el("a", "doc-link", "打开文档 ↗") as HTMLAnchorElement;
+      link.href = "#";
+      link.dataset.docPath = task.doc_path;
+      value.appendChild(link);
+      row.appendChild(value);
+      propSec.appendChild(row);
+    }
     if (task.effective_outline_path) {
       const row = el("div", "tb-kv");
       row.appendChild(el("span", "tb-k", "任务大纲"));
