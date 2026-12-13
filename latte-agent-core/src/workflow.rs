@@ -14422,6 +14422,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             }
         };
         let mut sampled = tokio::time::Instant::now();
+        let mut last_notice = None;
         let mut attempt: Result<(String, usize, String), StepFail>;
         loop {
             tokio::select! {
@@ -14751,6 +14752,17 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         sampled = tokio::time::Instant::now();
                         if let Some(snapshot) = transport.snapshot() {
                             record_progress("sample", &snapshot);
+                            // The agent emits the first notice. Follow up only on long
+                            // requests, without resetting the dispatch activity clock.
+                            let elapsed = snapshot.elapsed_ms / 1000;
+                            let interval = elapsed.saturating_sub(crate::agent::slow_model_call_notice().as_secs()) / 60;
+                            if interval > 0 && last_notice != Some((snapshot.request, interval)) {
+                                last_notice = Some((snapshot.request, interval));
+                                let _ = inp.event_tx.send(ChatEvent::Status {
+                                    message: format!("⏳ {speaker} 的模型请求（{}）已运行 {elapsed}s，{}",
+                                        snapshot.model_id, crate::controller::model_progress_detail(&snapshot)),
+                                });
+                            }
                         }
                     }
                     // 无进展判定：暂停中 / 等用户答题都不算停滞（那段时间
@@ -14856,21 +14868,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         if let Err(StepFail::TimedOut(timeout)) = &mut attempt {
             if let Some(snapshot) = transport.snapshot() {
                 record_progress("timeout", &snapshot);
-                let phase = match snapshot.phase.as_str() {
-                    "waiting_headers" => "尚未收到响应头",
-                    "waiting_output" => "已收到响应头，尚未收到有效输出",
-                    "reasoning" => "最近收到推理片段",
-                    "content" => "最近收到正文片段",
-                    "tool_call" => "最近收到工具调用片段",
-                    "waiting_end" => "已收到结束原因，等待流关闭",
-                    _ => "阶段未知",
-                };
-                let idle = snapshot.last_progress_ms.map(|last| {
-                    format!("，距上次有效输出 {}ms", snapshot.elapsed_ms.saturating_sub(last))
-                }).unwrap_or_default();
                 timeout.reason.push_str(&format!(
-                    "。最近模型请求 {}（第 {} 次）{phase}{idle}，已收到推理 {} 字节、正文 {} 字节",
-                    snapshot.model_id, snapshot.request, snapshot.reasoning_bytes, snapshot.content_bytes
+                    "。最近模型请求 {}（第 {} 次）{}",
+                    snapshot.model_id, snapshot.request, crate::controller::model_progress_detail(&snapshot)
                 ));
             }
         }

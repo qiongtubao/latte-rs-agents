@@ -229,8 +229,9 @@ pub trait ChatRenderer: Send + Sync {
                 tasks,
             } => {
                 self.on_status(&format!(
-                    "📋 {role_id} 提交 {} 个任务候选（{plan_id}），请在 UI 弹窗勾选导入任务看板",
-                    tasks.len()
+                    "📋 {role_id} 提交 {}（{plan_id}），请在 UI 弹窗勾选导入任务看板",
+                    crate::controller::book_plan_summary(&tasks)
+                        .unwrap_or_else(|| format!("{} 个任务候选", tasks.len()))
                 ))
                 .await;
             }

@@ -2013,6 +2013,14 @@ export function mountChat(opts: {
 
     bubble.appendChild(card);
   }
+  function bookPlanSummary(tasks: ImportTask[]): string | undefined {
+    if (!tasks.length || !tasks.every(t => t.task_type === "code2book_book")) return;
+    const chapters = tasks.flatMap(t => t.subtasks ?? []).filter(t => t.task_type === "code2book_chapter");
+    const articles = chapters.flatMap(t => t.subtasks ?? []).filter(t => t.task_type === "code2book_article");
+    const edges = articles.reduce((n, t) => n + (t.depends_on?.length ?? 0), 0);
+    return `${tasks.length} 本书 · ${chapters.length} 章 · ${articles.length} 篇文章 · ${edges} 条写作依赖`;
+  }
+
   // ── plan 导入弹窗 ──
   // PlanProposed 事件触发（主路径）或右键「导入任务看板」（补救路径）
   // 勾选 + 可编辑 title/description/priority 后调 importTasks 进 todo。
@@ -2035,7 +2043,7 @@ export function mountChat(opts: {
     box.className = "plan-import-box";
     const header = document.createElement("div");
     header.className = "plan-import-header";
-    header.textContent = `导入任务看板 · ${tasks.length} 个候选${planId ? `（${planId}）` : ""}${refineParent ? `（作为 ${refineParent} 的子任务）` : ""}`;
+    header.textContent = `导入任务看板 · ${bookPlanSummary(tasks) ?? `${tasks.length} 个候选`}${planId ? `（${planId}）` : ""}${refineParent ? `（作为 ${refineParent} 的子任务）` : ""}`;
     box.appendChild(header);
     // 跨 tab 关闭 / 同步用：另一 tab 经 BroadcastChannel 通知「plan
     // dismissed」时，removePrompt 据此判断元素归属。
@@ -3793,10 +3801,11 @@ export function mountChat(opts: {
         //
         // 去重：同一 plan_id 可能同时经 history 重放和挂起弹框补拉到达。
         if (shouldSkipPrompt(e.plan_id)) break;
-        const n = e.tasks.length;
+        const book = bookPlanSummary(e.tasks);
+        const summary = book ?? `${e.tasks.length} 个任务候选`;
         const msg = addMessage({
           kind: "system",
-          content: `📋 ${e.role_id} 提交了 ${n} 个任务候选（${e.plan_id}），请在弹窗勾选导入任务看板`,
+          content: `📋 ${e.role_id} 提交了 ${summary}（${e.plan_id}），请在弹窗勾选导入任务看板`,
           planTasks: e.tasks,
           planId: e.plan_id,
         });
@@ -3804,7 +3813,7 @@ export function mountChat(opts: {
         // 气泡内附「导入任务看板」按钮，作为弹窗入口。
         const btn = document.createElement("button");
         btn.className = "workflow-import-btn";
-        btn.textContent = `📥 导入任务看板（${n} 个）`;
+        btn.textContent = `📥 导入任务看板（${book ?? `${e.tasks.length} 个`}）`;
         btn.addEventListener("click", () => openPlanImportModal(e.tasks, e.plan_id));
         // 同上：system 消息没有 .msg-bubble，按钮必须挂到真实的
         // .content 容器（下面的 1.5s 防抖自动开弹窗只是巧合掩盖了
@@ -3812,7 +3821,7 @@ export function mountChat(opts: {
         const sysContent = msg.querySelector<HTMLElement>(".message.system > .content");
         if (sysContent) sysContent.appendChild(btn);
         else msg.appendChild(btn);
-        setFooter(`${e.role_id} 提交 ${n} 个任务候选`);
+        setFooter(`${e.role_id} 提交 ${summary}`);
         resetWaitTimer();
         // 重放的历史 plan 不自动弹窗：它可能早就导入过 / 用户已经放弃，
         // 每次刷新都糊一个旧清单的模态框上来纯属骚扰。真正还没处理的

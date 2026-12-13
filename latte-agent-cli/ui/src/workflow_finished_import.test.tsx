@@ -120,6 +120,23 @@ describe("WorkflowFinished → 检测到任务 → 走勾选弹窗（同 PlanPro
     document.getElementById("plan-import-modal")?.remove();
   });
 
+  it("书籍提案显示章节、文章和写作依赖数量", () => {
+    const chat = mount();
+    chat.handleEvent({ type: "PlanProposed", role_id: "planner", plan_id: "book-plan",
+      tasks: [{ title: "书", task_type: "code2book_book", subtasks: [
+        { title: "章", task_type: "code2book_chapter", subtasks: [
+          { title: "分配", task_type: "code2book_article" },
+          { title: "释放", task_type: "code2book_article", depends_on: ["分配"] },
+        ] },
+      ] }],
+    });
+    const text = "1 本书 · 1 章 · 2 篇文章 · 1 条写作依赖";
+    const button = document.querySelector<HTMLButtonElement>(".workflow-import-btn")!;
+    expect(button.textContent).toContain(text);
+    button.click();
+    expect(document.querySelector(".plan-import-header")?.textContent).toContain(text);
+  });
+
   it("transcript 里含 26 个任务，按钮真的进 DOM（rocksdb 现场复现）", () => {
     const chat = mount();
     for (const ev of pushFinishedWithTasks("wf-rocksdb-26", 26)) chat.handleEvent(ev);

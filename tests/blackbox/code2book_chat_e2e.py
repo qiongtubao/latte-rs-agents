@@ -54,13 +54,14 @@ def import_implementation():
     return dict(path=SOURCE_B, symbol="import_tasks", start=call, end=call + 2), dict(start=definition, end=end)
 
 
-def book_fixture():
+def book_fixture(independent=False):
     chapters = []
     for i, (chapter, article, title, question, path, symbol, lines) in enumerate(LESSONS):
         chapters.append(dict(
             key=chapter, title=CHAPTERS[i][0], goal=CHAPTERS[i][1], articles=[dict(
                 key=article, title=title, question=question, source=source(path, symbol, lines),
                 after=[LESSONS[i - 1][1]] if i else [],
+                **({"write_after": []} if independent else {}),
             )],
         ))
     return {
@@ -208,7 +209,7 @@ class Mock(BaseHTTPRequestHandler):
                 self.counts["graph"] += 1
             if EXISTING_OUTLINE_TITLE in prompt:
                 self.counts["existing-outline"] += 1
-            outline = book_fixture()
+            outline = book_fixture(independent=not self.server.fail_first_review)
             if self.counts["outline"] == 1:
                 outline["parts"].reverse()
             elif self.counts["outline"] == 2:
@@ -298,7 +299,7 @@ def verify(book, web):
     positions = [outline.index(lesson[2]) for lesson in LESSONS]
     assert positions == sorted(positions)
     persisted = json.loads((book.parents[2] / ".latte/code2book" / book.name / "outline.json").read_text())
-    expected = book_fixture()
+    expected = book_fixture(independent=not web)
     revised = expected["parts"][0]["chapters"][1]["articles"][0]
     revised["question"] = "确认后的请求交给哪个函数，后端又在哪一行把清单写成看板任务？"
     supporting, definition = import_implementation()
@@ -668,6 +669,7 @@ tools = ["read"]
                 assert len(created) == 1, chat[-6500:]
                 book_id = created.pop().parent.name
                 assert f"plan-workflow:code2book_plan:{book_id}" in chat, chat[-3000:]
+                assert "1 本书 · 4 章 · 4 篇文章 · 0 条写作依赖" in chat, chat[-3000:]
                 if not args.current_project:
                     (cwd / ".latte/workflow-runs" / f"{book_id}.jsonl").unlink()
                     snapshot = book_store / book_id / "outline.json"
@@ -680,7 +682,7 @@ tools = ["read"]
                         call_chat(args.bin.resolve(), cwd, models, env, f"/book-plan {book_id}")
                     except AssertionError as error:
                         assert "文章 import-plan 的写作材料不可用" in str(error), error
-                        assert "已提交 1 个任务候选" not in str(error), error
+                        assert "plan-workflow:code2book_plan:" not in str(error), error
                     else:
                         raise AssertionError("a book plan was issued with unavailable reviewed evidence")
                     finally:

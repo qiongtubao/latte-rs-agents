@@ -6065,6 +6065,7 @@ impl AgentRunner {
                                                     meta: meta.refreshed(),
                                                     model_id: self.agent.served_model_id(),
                                                     elapsed_secs: slow_model_call_notice().as_secs(),
+                                                    snapshot: latte_ai::stream_probe::StreamProbe::current_snapshot(),
                                                 });
                                             }
                                         }
@@ -9591,7 +9592,8 @@ mod tests {
         let sink = Arc::new(LocalVecSink(parking_lot::Mutex::new(vec![])));
         let mut runner = AgentRunner::new(agent).with_sink(sink.clone() as Arc<dyn TraceSink>);
 
-        let out = runner.run_turn(&[Message::user("hi")], None).await.unwrap();
+        let probe = latte_ai::stream_probe::StreamProbe::default();
+        let out = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
         std::env::remove_var("LATTE_AGENT_SLOW_CALL_NOTICE_SECS");
         drop(_guard);
 
@@ -9601,6 +9603,10 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, TraceEvent::ModelCallSlow { .. }))
             .count();
+        assert!(events.iter().any(|e| matches!(e, TraceEvent::ModelCallSlow {
+            snapshot: Some(snapshot), ..
+        } if snapshot.phase == "waiting_headers" && snapshot.first_progress_ms.is_none())));
+        assert!(probe.snapshot().is_none(), "完成后不应保留上一次调用");
         assert_eq!(slows, 1, "应恰好发一次慢调用提示，events: {}", events.len());
     }
 

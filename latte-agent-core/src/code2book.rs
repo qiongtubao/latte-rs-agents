@@ -117,6 +117,15 @@ struct Article {
     supporting_sources: Vec<Source>,
     #[serde(default)]
     after: Vec<String>,
+    // Absence preserves scheduling for older snapshots. [] opts into independent writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_after: Option<Vec<String>>,
+}
+
+impl Article {
+    fn writing_dependencies(&self) -> &[String] {
+        self.write_after.as_deref().unwrap_or(&self.after)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -158,6 +167,16 @@ struct EvidenceRequest {
 pub(crate) struct EvidenceInventory(BTreeMap<String, Vec<Source>>);
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdrawal {
+    article: String,
+    symbol: String,
+    reason: String,
+}
+
+type PendingEvidence = BTreeMap<String, Vec<String>>;
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
     base: Vec<u8>,
     approved: bool,
@@ -167,6 +186,8 @@ pub(crate) struct OutlineReview {
     articles: Option<Vec<String>>,
     #[serde(default)]
     requests: Vec<EvidenceRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    withdraw: Vec<Withdrawal>,
     reason: String,
 }
 
@@ -246,7 +267,7 @@ pub(crate) fn outline_review_targets(
 pub(crate) fn outline_review_focus(targets: Option<&[String]>) -> String {
     match targets {
         Some(keys) => format!(
-            "复审文章 {}。其余文章沿用之前审阅结论；使用全书目录检查修订后的衔接。若发现必须改变书名、目标或结构，使用 revise 并将 scope 设为 all。",
+            r#"复审文章 {}。其余文章沿用之前审阅结论；使用全书目录检查修订后的衔接。若发现必须改变书名、目标或结构，使用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 "withdraw":[{{"article":"文章key","symbol":"原符号","reason":"说明为何不再需要"}}]。仅在 reason 中说明不会撤销。仍需证明的承诺不得撤销。"#,
             keys.join(", ")
         ),
         None => "首次或全书结构修订，审读所有文章。".into(),
@@ -266,6 +287,7 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
         .and_then(|mut evidence| {
             evidence.remove("$supplement_version");
             evidence.remove("$supplement_review");
+            evidence.remove("$supplement_requests");
             evidence.remove("$neighbor_bytes");
             if evidence
                 .get("$supplement_unresolved")
@@ -298,10 +320,14 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
 enum ReviewSubmission {
     Pass {
         reason: String,
+        #[serde(default)]
+        withdraw: Vec<Withdrawal>,
     },
     NeedEvidence {
         reason: String,
         requests: Vec<EvidenceRequest>,
+        #[serde(default)]
+        withdraw: Vec<Withdrawal>,
     },
     Revise {
         reason: String,
@@ -331,6 +357,7 @@ pub(crate) fn bind_outline_review_in_scope(
 ) -> Result<String, String> {
     let raw = crate::controller::strip_think_blocks(raw);
     let raw = raw.trim();
+    let mut withdraw = Vec::new();
     let (approved, evidence_only, mut articles, mut requests, reason) =
         if raw.starts_with("VERDICT:") {
             legacy_review(raw)?
@@ -342,8 +369,19 @@ pub(crate) fn bind_outline_review_in_scope(
             let submission = serde_json::from_str::<ReviewSubmission>(body)
                 .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
             match submission {
-                ReviewSubmission::Pass { reason } => (true, false, None, Vec::new(), reason),
-                ReviewSubmission::NeedEvidence { reason, requests } => {
+                ReviewSubmission::Pass {
+                    reason,
+                    withdraw: items,
+                } => {
+                    withdraw = items;
+                    (true, false, None, Vec::new(), reason)
+                }
+                ReviewSubmission::NeedEvidence {
+                    reason,
+                    requests,
+                    withdraw: items,
+                } => {
+                    withdraw = items;
                     if requests.is_empty() {
                         return Err("need_evidence 必须提供至少一条待取证请求".into());
                     }
@@ -375,11 +413,12 @@ pub(crate) fn bind_outline_review_in_scope(
     if reason.is_empty() && !approved {
         return Err("待补证或需修订时必须说明原因".into());
     }
-    let outline: Option<Outline> = if articles.is_some() || !requests.is_empty() {
-        Some(decode(draft)?)
-    } else {
-        None
-    };
+    let outline: Option<Outline> =
+        if articles.is_some() || !requests.is_empty() || !withdraw.is_empty() {
+            Some(decode(draft)?)
+        } else {
+            None
+        };
     let known_article = |id: &str| {
         outline
             .as_ref()
@@ -433,12 +472,28 @@ pub(crate) fn bind_outline_review_in_scope(
             return Err("取证请求含无效文件、符号、行段或未获授权的文章".into());
         }
     }
+    let mut withdrawn = BTreeSet::new();
+    for item in &withdraw {
+        if !in_review(&item.article)
+            || !identifier(&item.symbol)
+            || item.reason.trim().is_empty()
+            || !withdrawn.insert((&item.article, &item.symbol))
+            || requests
+                .iter()
+                .any(|r| r.article == item.article && r.symbol == item.symbol)
+        {
+            return Err(
+                "withdraw 必须逐项说明撤销理由，不能重复、超出范围或同时请求同一符号".into(),
+            );
+        }
+    }
     let review = OutlineReview {
         base: outline_version(draft),
         approved,
         evidence_only,
         articles,
         requests,
+        withdraw,
         reason,
     };
     let verdict = if approved {
@@ -864,12 +919,24 @@ async fn supplement_review_evidence(
         return Ok(());
     }
 
-    let mut unresolved: BTreeMap<String, Vec<String>> = previous
+    let mut history: BTreeSet<EvidenceRequest> = previous
+        .remove("$supplement_requests")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    history.extend(review.requests.iter().cloned());
+    let mut unresolved: PendingEvidence = previous
         .remove("$supplement_unresolved")
         .map(serde_json::from_value)
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
+    // A checkpoint can replay the very same receipt after its withdrawals
+    // have already been applied. Do not remove any other pending symbol.
+    if previous.get("$supplement_review") != Some(&review_version) {
+        review.apply_withdrawals(&mut unresolved)?;
+    }
     for request in &review.requests {
         if let Some(symbols) = unresolved.get_mut(&request.article) {
             symbols.retain(|symbol| symbol != &request.symbol);
@@ -982,6 +1049,7 @@ async fn supplement_review_evidence(
         "$neighbor_bytes".into(),
         json!(used.saturating_add(budget - available)),
     );
+    evidence.insert("$supplement_requests".into(), json!(history));
     evidence.insert("$supplement_unresolved".into(), json!(unresolved));
     evidence.insert("$supplement_version".into(), version);
     evidence.insert("$supplement_review".into(), review_version);
@@ -997,25 +1065,43 @@ pub(crate) fn validate_outline_approval_evidence(
     approval: &str,
     evidence: Option<&str>,
 ) -> Result<(), String> {
-    if !outline_review_for(draft, approval).is_some_and(|review| review.approved()) {
-        return Ok(());
-    }
-    let Some(evidence) = evidence else {
+    let Some(review) = outline_review_for(draft, approval) else {
         return Ok(());
     };
-    let evidence: Value = decode(evidence)?;
-    if evidence["$supplement_version"] != json!(outline_version(draft)) {
+    let evidence = evidence
+        .map(decode::<Value>)
+        .transpose()?
+        .filter(|value| value["$supplement_version"] == json!(outline_version(draft)))
+        .unwrap_or_default();
+    let mut pending: PendingEvidence = evidence
+        .get("$supplement_unresolved")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    review.apply_withdrawals(&mut pending)?;
+    if review.needs_evidence() && review.withdraw.is_empty() {
+        let history: BTreeSet<EvidenceRequest> = evidence
+            .get("$supplement_requests")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        if !review.requests.is_empty() && review.requests.iter().all(|r| history.contains(r)) {
+            return Err(
+                "本轮补证请求全部重复。请使用已有证据，改用更准确的行段或原文，或要求修订承诺"
+                    .into(),
+            );
+        }
+    }
+    if !review.approved() || pending.is_empty() {
         return Ok(());
     }
-    let Some(pending) = evidence["$supplement_unresolved"]
-        .as_object()
-        .filter(|pending| !pending.is_empty())
-    else {
-        return Ok(());
-    };
     let missing = pending
         .iter()
-        .map(|(article, symbols)| format!("{article} {symbols}"))
+        .map(|(article, symbols)| format!("{article} {symbols:?}"))
         .collect::<Vec<_>>()
         .join("、");
     Err(format!(
@@ -1126,6 +1212,25 @@ pub(crate) fn display_outline_review(raw: &str) -> &str {
 }
 
 impl OutlineReview {
+    fn apply_withdrawals(&self, pending: &mut PendingEvidence) -> Result<(), String> {
+        for item in &self.withdraw {
+            let symbols = pending
+                .get_mut(&item.article)
+                .filter(|symbols| symbols.contains(&item.symbol))
+                .ok_or_else(|| {
+                    format!(
+                        "{} 的 {} 不在当前草稿待补证清单中",
+                        item.article, item.symbol
+                    )
+                })?;
+            symbols.retain(|symbol| symbol != &item.symbol);
+            if symbols.is_empty() {
+                pending.remove(&item.article);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn approved(&self) -> bool {
         self.approved
     }
@@ -1874,6 +1979,9 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
             .and_then(|path| source_text(cwd, &revision, path).ok())
             .map(|readme| readme.chars().take(MAX_PROJECT_INTRO_CHARS).collect());
         let goal_lower = goal.to_ascii_lowercase();
+        let project_name = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+            .unwrap_or_else(|_| cwd.to_owned());
+        let project_stem = project_name.file_name().and_then(|n| n.to_str());
         let mut candidates: Vec<_> = listing
             .split('\0')
             .filter(|path| {
@@ -1890,6 +1998,8 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
                     .unwrap_or_default();
                 let entry_score = match stem {
                     "main" | "cli" | "app" => 6,
+                    name if Some(name) == project_stem => 6,
+                    name if path.ends_with(".h") && name.contains("_inlines") => 2,
                     "api" | "handlers" | "routes" | "router" | "commands" | "server" => 5,
                     "chat" | "controller" | "tasks" | "worker" => 4,
                     "lib" | "index" => 1,
@@ -1910,7 +2020,15 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
             })
             .collect();
         candidates.sort();
-        paths.extend(candidates.into_iter().map(|(_, _, p)| p));
+        // Keep room for implementation files in projects with many inline headers.
+        let mut inline_headers = 0;
+        paths.extend(candidates.into_iter().map(|(_, _, p)| p).filter(|path| {
+            if path.ends_with(".h") && path.contains("_inlines") {
+                inline_headers += 1;
+                return inline_headers <= 2;
+            }
+            true
+        }));
     }
     let prior_outline = outline
         .map(|path| -> Result<String, String> {
@@ -2196,6 +2314,132 @@ fn chapters(book: &Book) -> impl Iterator<Item = &Chapter> {
     book.outline.parts.iter().flat_map(|p| &p.chapters)
 }
 
+/// Reverse call sites are navigation hints only. Symbol spelling alone cannot
+/// establish runtime dispatch. Never promote them to approved citations.
+async fn caller_hints(
+    cwd: &Path,
+    revision: &str,
+    roots: &[String],
+) -> BTreeMap<String, Vec<Value>> {
+    let mut hints = BTreeMap::<String, Vec<Value>>::new();
+    let mut frontier = BTreeMap::<String, BTreeSet<String>>::new();
+    for root in roots.iter().filter(|s| identifier(s)) {
+        frontier
+            .entry(root.clone())
+            .or_default()
+            .insert(root.clone());
+    }
+    let mut budget = 4800usize;
+    for _ in 0..2 {
+        if frontier.is_empty() || budget < 100 {
+            break;
+        }
+        let pattern = format!(
+            r"(^|[^[:alnum:]_])({})[[:space:]]*\(",
+            frontier.keys().cloned().collect::<Vec<_>>().join("|")
+        );
+        let Ok(mut files) = pinned_matching_paths(cwd, revision, &pattern, false, &[]).await else {
+            break;
+        };
+        files.retain(|p| {
+            !p.split('/')
+                .any(|s| matches!(s, "vendor" | "node_modules" | "tests" | "fixtures"))
+        });
+        files.sort_by_key(|p| {
+            (
+                !p.starts_with("include/") && !p.starts_with("src/"),
+                p.len(),
+            )
+        });
+        let mut next = BTreeMap::<String, BTreeSet<String>>::new();
+        for path in files.into_iter().take(12) {
+            let Ok(raw) = source_text(cwd, revision, &path) else {
+                continue;
+            };
+            let Ok(lang) = graph_language(&path) else {
+                continue;
+            };
+            let Ok(sites) = symbols::index(lang, &raw) else {
+                continue;
+            };
+            let defs = sites
+                .iter()
+                .filter(|s| s.kind == Kind::Definition)
+                .collect::<Vec<_>>();
+            for call in sites
+                .iter()
+                .filter(|s| s.kind == Kind::Call && frontier.contains_key(&s.name))
+                .take(48)
+            {
+                let Some(caller) = defs
+                    .iter()
+                    .filter(|d| d.start <= call.start && d.end >= call.end)
+                    .min_by_key(|d| d.end - d.start)
+                else {
+                    continue;
+                };
+                if caller.name == call.name || !identifier(&caller.name) {
+                    continue;
+                }
+                for root in &frontier[&call.name] {
+                    let entries = hints.entry(root.clone()).or_default();
+                    if entries.len() >= 5
+                        || entries
+                            .iter()
+                            .any(|e| e["caller"] == caller.name && e["path"] == path)
+                    {
+                        continue;
+                    }
+                    // Sibling calls may reveal a cache hit, early return or other bypass.
+                    let siblings = sites
+                        .iter()
+                        .filter(|s| {
+                            s.kind == Kind::Call
+                                && s.start >= caller.start
+                                && s.end <= caller.end
+                                && s.name != call.name
+                                && !matches!(s.name.as_str(), "assert" | "likely" | "unlikely")
+                        })
+                        .take(8)
+                        .map(|s| format!("{}@{}", s.name, s.start))
+                        .collect::<Vec<_>>();
+                    let hint = json!({"path":path,"caller":caller.name,"callee":call.name,
+                        "line":call.start,"other_calls":siblings});
+                    let size = hint.to_string().len();
+                    if size > budget {
+                        continue;
+                    }
+                    budget -= size;
+                    entries.push(hint);
+                    next.entry(caller.name.clone())
+                        .or_default()
+                        .insert(root.clone());
+                }
+            }
+        }
+        frontier = next;
+    }
+    hints
+}
+
+fn check_article_plan(article: &Article, earlier: &HashSet<&String>) -> Result<(), String> {
+    for (field, deps) in [
+        ("after", article.after.as_slice()),
+        ("write_after", article.writing_dependencies()),
+    ] {
+        let mut seen = HashSet::new();
+        for prior in deps {
+            if !earlier.contains(prior) || !seen.insert(prior) {
+                return Err(format!(
+                    "文章 {} 的 {field} 依赖 {prior} 必须在此前出现且不能重复",
+                    article.key
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_outline(
     cwd: &Path,
     survey: &Survey,
@@ -2243,16 +2487,7 @@ fn validate_outline(
                 if !questions.insert(&article.question) {
                     return Err(format!("文章 {} 的 question 与其他文章重复", article.key));
                 }
-                if let Some(prior) = article
-                    .after
-                    .iter()
-                    .find(|prior| !article_keys.contains(*prior))
-                {
-                    return Err(format!(
-                        "文章 {} 依赖的 {} 必须在此前出现",
-                        article.key, prior
-                    ));
-                }
+                check_article_plan(article, &article_keys)?;
                 if article.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
                     return Err(format!("文章 {} 的补充引文超过上限", article.key));
                 }
@@ -2474,8 +2709,11 @@ fn validate_book_materials(cwd: &Path, book: &Book) -> Result<(), String> {
 fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
     validate_book_materials(cwd, book)?;
     let mut titles = BTreeMap::new();
+    let mut earlier = HashSet::new();
     for chapter in chapters(book) {
         for article in &chapter.articles {
+            check_article_plan(article, &earlier)?;
+            earlier.insert(&article.key);
             titles.insert(&article.key, format!("[{}] {}", article.key, article.title));
         }
     }
@@ -2483,7 +2721,7 @@ fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
         let articles = chapter.articles.iter().map(|article| {
             let (md, html) = paths(book_id, &chapter.key, &article.key);
             let artifacts = if book.format == Format::Md { vec![md] } else { vec![md, html] };
-            json!({"title":titles[&article.key],"description":format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question),"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.after.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
+            json!({"title":titles[&article.key],"description":format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question),"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.writing_dependencies().iter().map(|id| &titles[id]).collect::<Vec<_>>()})
         }).collect::<Vec<_>>();
         json!({"title":format!("[章 {}] {}",chapter.key,chapter.title),"description":format!("@book-index docs/books/{book_id}/chapters/{}/README.md\n{}", chapter.key, chapter.goal),"task_type":"code2book_chapter","subtasks":articles})
     }).collect::<Vec<_>>();
@@ -2880,6 +3118,11 @@ pub(crate) async fn execute(
             let revised = revised_articles(draft);
             let inventory = outline_evidence_inventory(draft);
             let mut evidence = BTreeMap::new();
+            let roots = outline_articles(&outline)
+                .filter(|a| revised.as_ref().is_none_or(|keys| keys.contains(&a.key)))
+                .map(|a| a.source.symbol.clone())
+                .collect::<Vec<_>>();
+            let mut hints = caller_hints(cwd, &survey.revision, &roots).await;
             for article in outline
                 .parts
                 .iter()
@@ -2911,6 +3154,19 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
+                if let Some(calls) = hints.remove(&article.source.symbol) {
+                    entry["caller_hints"] = json!(calls);
+                }
+                let mut risks = Vec::new();
+                if article.question.matches(['？', '?']).count() > 1 {
+                    risks.push("含多个问题，核对是否需要拆成独立文章");
+                }
+                if kind != "definition" && kind != "body_range" {
+                    risks.push("主引文未覆盖实现，检查文章是否承诺解释内部行为");
+                }
+                if !risks.is_empty() {
+                    entry["review_checks"] = json!(risks);
+                }
                 if !supporting.is_empty() {
                     entry["supporting_evidence"] = json!(supporting);
                 }
@@ -3051,6 +3307,26 @@ pub(crate) async fn execute(
 mod outline_repair_tests {
     use super::*;
 
+    #[test]
+    fn reading_order_and_writing_order_are_independent() {
+        let mut article: Article = serde_json::from_value(json!({
+            "key":"free","title":"释放","question":"何时释放？","after":["alloc"],
+            "source":{"path":"arena.c","symbol":"release","start":1,"end":2}
+        }))
+        .unwrap();
+        let alloc = "alloc".to_string();
+        let earlier = HashSet::from([&alloc]);
+        assert_eq!(article.writing_dependencies(), ["alloc"]);
+        article.write_after = Some(vec![]);
+        assert!(article.writing_dependencies().is_empty());
+        assert_eq!(article.after, ["alloc"]);
+        assert!(check_article_plan(&article, &earlier).is_ok());
+        article.write_after = Some(vec!["later".into()]);
+        assert!(check_article_plan(&article, &earlier).is_err());
+        article.write_after = Some(vec![alloc.clone(), alloc.clone()]);
+        assert!(check_article_plan(&article, &earlier).is_err());
+    }
+
     #[tokio::test]
     async fn c_review_expands_two_pinned_hops_and_respects_budget() {
         let repo = tempfile::tempdir().unwrap();
@@ -3076,6 +3352,10 @@ mod outline_repair_tests {
         .unwrap();
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         std::fs::write(file, "void decay(void) { changed(); }").unwrap();
+        let hints = caller_hints(cwd, revision.trim(), &["leaf".into()]).await;
+        assert_eq!(hints["leaf"].len(), 2);
+        assert_eq!(hints["leaf"][0]["caller"], "middle");
+        assert_eq!(hints["leaf"][1]["caller"], "decay");
         let request = EvidenceRequest {
             article: "stats".into(),
             symbol: "decay".into(),
@@ -3599,6 +3879,91 @@ mod outline_repair_tests {
         for receipt in invalid {
             assert!(bind_outline_review(&receipt, &draft).is_err(), "{receipt}");
         }
+    }
+
+    #[tokio::test]
+    async fn review_withdrawals_are_explicit_scoped_and_replayable() {
+        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"arena-decay",
+                "title":"回收","question":"何时回收？","source":{"path":"src/arena.c","symbol":"arena_decay","start":1,"end":2},"after":[]}]}]}]}).to_string();
+        let pending = json!({
+            "$supplement_version": outline_version(&draft),
+            "$supplement_unresolved": {"arena-decay":["arena_malloc_slow", "arena_decay"]}
+        });
+        let item = json!({"article":"arena-decay","symbol":"arena_malloc_slow","reason":"误提，当前目标不涉及分配慢路径"});
+        let other =
+            json!({"article":"arena-decay","symbol":"arena_decay","reason":"已有固定版本片段"});
+        let pass = |items: Value| {
+            json!({"status":"pass","reason":"核实完成","withdraw":items}).to_string()
+        };
+        let validate = |raw: &str, evidence: &Value| {
+            let record = bind_outline_review(raw, &draft)?;
+            validate_outline_approval_evidence(&draft, &record, Some(&evidence.to_string()))?;
+            Ok::<_, String>(record)
+        };
+        assert!(
+            validate(&pass(json!([item])), &pending)
+                .unwrap_err()
+                .contains("arena_decay")
+        );
+        assert!(validate(&pass(json!([item, other])), &pending).is_ok());
+        assert!(validate(&pass(json!([item])), &json!({})).is_err());
+        assert!(validate(&pass(json!([item, item])), &pending).is_err());
+        assert!(
+            validate(
+                &pass(
+                    json!([{"article":"arena-decay","symbol":"arena_malloc_slow","reason":" "} ])
+                ),
+                &pending
+            )
+            .is_err()
+        );
+        assert!(bind_outline_review_in_scope(&pass(json!([item])), &draft, Some(&[])).is_err());
+        let request = json!({"article":"arena-decay","symbol":"arena_decay","path":"src/arena.c","lines":{"start":1,"end":2}});
+        let mut receipt = json!({"status":"need_evidence","reason":"核实触发路径","withdraw":[other],"requests":[request]});
+        assert!(validate(&receipt.to_string(), &pending).is_err());
+        receipt["withdraw"] = json!([item]);
+        let record = validate(&receipt.to_string(), &pending).unwrap();
+        let review = outline_review_for(&draft, &record).unwrap();
+        let survey = Survey {
+            revision: "missing".into(),
+            format: Format::Md,
+            topic: String::new(),
+            prior_outline: None,
+            project_intro: None,
+            files: BTreeMap::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut evidence = pending;
+        for _ in 0..2 {
+            let mut out = BTreeMap::new();
+            supplement_review_evidence(
+                dir.path(),
+                &draft,
+                &record,
+                &review,
+                &survey,
+                Some(&evidence.to_string()),
+                &mut out,
+            )
+            .await
+            .unwrap();
+            evidence = json!(out);
+            assert_eq!(
+                evidence["$supplement_unresolved"],
+                json!({"arena-decay":["arena_decay"]})
+            );
+        }
+        receipt["withdraw"] = json!([]);
+        receipt["reason"] = json!("另一种措辞");
+        assert!(
+            validate(&receipt.to_string(), &evidence)
+                .unwrap_err()
+                .contains("重复")
+        );
+        receipt["requests"][0]["lines"]["end"] = json!(3);
+        assert!(validate(&receipt.to_string(), &evidence).is_ok());
+        assert!(!evidence_for_review(&evidence.to_string(), None).contains("$supplement_requests"));
     }
 
     #[test]

@@ -383,6 +383,8 @@ pub enum TraceEvent {
         meta: TraceMeta,
         model_id: String,
         elapsed_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<latte_ai::stream_probe::StreamSnapshot>,
     },
     ParseToolCalls {
         meta: TraceMeta,

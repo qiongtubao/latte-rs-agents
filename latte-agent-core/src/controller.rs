@@ -144,6 +144,22 @@ fn error_event(e: &AgentError, prefix: &str, sub_id: Option<String>) -> ChatEven
         sub_id,
     }
 }
+pub(crate) fn model_progress_detail(snapshot: &latte_ai::stream_probe::StreamSnapshot) -> String {
+    let phase = match snapshot.phase.as_str() {
+        "waiting_headers" => "尚未收到响应头",
+        "waiting_output" => "已收到响应头，尚未收到有效输出",
+        "reasoning" => "最近收到推理片段",
+        "content" => "最近收到正文片段",
+        "tool_call" => "最近收到工具调用片段",
+        "waiting_end" => "已收到结束原因，等待流关闭",
+        _ => "阶段未知",
+    };
+    let idle = snapshot.last_progress_ms.map(|last| {
+        format!("，距上次有效输出 {}ms", snapshot.elapsed_ms.saturating_sub(last))
+    }).unwrap_or_default();
+    format!("{phase}{idle}，已收到推理 {} 字节、正文 {} 字节", snapshot.reasoning_bytes, snapshot.content_bytes)
+}
+
 fn truncate_event_text(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -358,11 +374,15 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
                 meta,
                 model_id,
                 elapsed_secs,
+                snapshot,
             } => {
+                let detail = snapshot.as_ref().map(model_progress_detail)
+                    .unwrap_or_else(|| "调用尚未结束".into());
+                let model = snapshot.as_ref().map_or(model_id.as_str(), |s| s.model_id.as_str());
                 let _ = self.event_tx.send(ChatEvent::Status {
                     message: format!(
-                        "⏳ {} 的模型调用（{}）已超过 {}s 未返回，仍在等待模型响应",
-                        meta.role, model_id, elapsed_secs
+                        "⏳ {} 的模型调用（{}）已运行 {}s，{}",
+                        meta.role, model, elapsed_secs, detail
                     ),
                 });
             }
@@ -7229,6 +7249,20 @@ fn plan_task_count(tasks: &[PlanTask]) -> usize {
     count
 }
 
+pub(crate) fn book_plan_summary(tasks: &[PlanTask]) -> Option<String> {
+    if tasks.is_empty() || !tasks.iter().all(|t| t.task_type.as_deref() == Some("code2book_book")) {
+        return None;
+    }
+    let (mut chapters, mut articles) = (0, 0);
+    walk_plan_tasks(tasks, &mut |t| match t.task_type.as_deref() {
+        Some("code2book_chapter") => chapters += 1,
+        Some("code2book_article") => articles += 1,
+        _ => {}
+    });
+    Some(format!("{} 本书 · {chapters} 章 · {articles} 篇文章 · {} 条写作依赖",
+        tasks.len(), plan_dependency_edge_count(tasks)))
+}
+
 fn plan_dependency_edge_count(tasks: &[PlanTask]) -> usize {
     let mut count = 0;
     walk_plan_tasks(tasks, &mut |task| {
@@ -8131,6 +8165,9 @@ pub(crate) fn submit_plan_proposal(
     let n = tasks.len();
     let total_tasks = plan_task_count(&tasks);
     let dependency_edges = plan_dependency_edge_count(&tasks);
+    let book_summary = book_plan_summary(&tasks);
+    let book_plan = book_summary.is_some();
+    let candidate_summary = book_summary.unwrap_or_else(|| format!("{n} 个任务候选"));
     let proposed = ChatEvent::PlanProposed {
         role_id: role_id.to_string(),
         plan_id: plan_id.clone(),
@@ -8154,14 +8191,14 @@ pub(crate) fn submit_plan_proposal(
     *plan_stage.write() = PlanStage::PendingApproval {
         plan_id: plan_id.clone(),
     };
-    let dependency_note = if dependency_edges == 0 && total_tasks > 1 {
+    let dependency_note = if book_plan { String::new() } else if dependency_edges == 0 && total_tasks > 1 {
         "⚠️ 本清单声明 0 条依赖边，同层任务默认可并行；若存在先修顺序，请补 depends_on 后重新提交。"
             .to_string()
     } else {
         format!("本清单声明 {dependency_edges} 条依赖边。")
     };
     Ok(format!(
-        "已提交 {n} 个任务候选给用户选择（plan_id={plan_id}）。{dependency_note}请在弹窗中勾选要导入任务看板的项；若弹窗已关闭，可右键本条消息选「导入任务看板」补救。{dropped_note}"
+        "已提交 {candidate_summary}给用户选择（plan_id={plan_id}）。{dependency_note}请在弹窗中勾选要导入任务看板的项；若弹窗已关闭，可右键本条消息选「导入任务看板」补救。{dropped_note}"
     ))
 }
 
