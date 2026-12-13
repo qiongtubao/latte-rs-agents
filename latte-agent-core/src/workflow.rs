@@ -17087,7 +17087,7 @@ async fn run_workflow_serial(
                             Ok(merged) => response = merged,
                             Err(error) if attempt < step.max_retries => {
                                 attempt += 1;
-                                prompt = format!("{full_prompt}\n\n补丁未通过校验：{error}。请修正后重新提交局部补丁。");
+                                prompt = format!("{full_prompt}\n\n补丁未通过校验：{error}。上次补丁整批未写入，仍以原草稿为准。请保留上次有效的修改和引文，连同修正后的内容一起重新提交局部补丁。");
                                 continue;
                             }
                             Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),

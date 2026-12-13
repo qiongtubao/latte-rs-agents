@@ -28,7 +28,20 @@ impl Case {
         let contains = |text: &str, options: &[String]| {
             let words = tokens(text);
             options.iter().any(|term| {
-                if identifier(term) {
+                if term == "tcache:false" {
+                    // A default-cache experiment may explicitly rule out
+                    // this flag. Check each mention so a later setting counts.
+                    text.match_indices(term.as_str()).any(|(i, _)| {
+                        let prefix = text[..i].trim_end();
+                        let prefix = prefix
+                            .strip_suffix("MALLOC_CONF=")
+                            .unwrap_or(prefix)
+                            .trim_end();
+                        !["非", "不设", "未设", "不设置", "未设置", "不使用", "未使用"]
+                            .iter()
+                            .any(|marker| prefix.ends_with(marker))
+                    })
+                } else if identifier(term) {
                     words.contains(term.as_str())
                 } else {
                     text.contains(term)
@@ -481,7 +494,7 @@ impl Gaps {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 只写实际启用的配置和 condition_any 中的操作，不要抄写 exclude_condition 或列出未设置的选项，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -923,6 +936,19 @@ mod tests {
         a["coverage"]["observe"] = json!("进入 arena_cache_bin_fill_small");
         a["coverage"]["contrast"]["observe"] = json!("进入 arena_malloc_small");
         assert!(matches(&a));
+        for condition in [
+            "默认配置（非 tcache:false），清空缓存",
+            "清空缓存，不设 tcache:false",
+            "未设置 MALLOC_CONF=tcache:false，清空缓存",
+        ] {
+            a["coverage"]["condition"] = json!(condition);
+            assert!(matches(&a), "{condition}");
+        }
+        a["coverage"]["contrast"]["condition"] = json!("不设 tcache:false");
+        assert!(!matches(&a));
+        a["coverage"]["contrast"]["condition"] = json!("设置 MALLOC_CONF=tcache:false 后启动");
+        a["coverage"]["condition"] = json!("先不设 tcache:false，再设置 tcache:false 并清空缓存");
+        assert!(!matches(&a));
         a["coverage"]["condition"] = json!("设置 tcache:false 并清空线程缓存");
         assert!(!matches(&a));
     }
