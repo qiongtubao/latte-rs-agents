@@ -169,7 +169,7 @@ impl Article {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 struct Source {
     path: String,
     symbol: String,
@@ -1536,6 +1536,45 @@ impl OutlineReview {
         inventory: &EvidenceInventory,
         review_evidence: Option<&str>,
     ) -> Result<String, String> {
+        if self.articles.is_none() {
+            return Err("缺少局部修订范围".into());
+        }
+        if self.approved || self.base != outline_version(draft) {
+            return Err("修订对应的草稿版本已变化".into());
+        }
+        let survey: Survey = decode(survey)?;
+        let retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
+        let mut sources = CheckedCitations::default();
+        let mut apply = |raw: &str| {
+            self.apply_batch(
+                cwd,
+                draft,
+                &survey,
+                raw,
+                inventory,
+                retained.clone(),
+                &mut sources,
+            )
+        };
+        match (apply(patch), &self.gap_repair) {
+            (Err(error), Some(gaps)) => {
+                planning::recover_batch(patch, draft, gaps, &survey, apply).ok_or(error)
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn apply_batch(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &Survey,
+        patch: &str,
+        inventory: &EvidenceInventory,
+        mut retained: ReviewSources,
+        sources: &mut CheckedCitations,
+    ) -> Result<String, String> {
+        let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Patch {
@@ -1552,10 +1591,6 @@ impl OutlineReview {
             source: Option<Source>,
             supporting_sources: Option<Vec<Source>>,
             coverage: Option<Coverage>,
-        }
-        let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
-        if self.approved || self.base != outline_version(draft) {
-            return Err("修订对应的草稿版本已变化".into());
         }
         let mut outline: Outline = decode(draft)?;
         let mut patches = BTreeMap::new();
@@ -1579,8 +1614,6 @@ impl OutlineReview {
             .cloned()
             .chain(insertions.iter().map(|item| item.article.key.clone()))
             .collect();
-        let survey: Survey = decode(survey)?;
-        let mut retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
         for article in outline
             .parts
             .iter_mut()
@@ -1656,10 +1689,10 @@ impl OutlineReview {
         };
         planning::insert(&mut outline, allowed, insertions)?;
         if let Some(gaps) = &self.gap_repair {
-            validate_outline_articles(cwd, &survey, &mut outline, inventory)?;
-            gaps.validate_progress(&survey, &outline, draft, &changed)?;
+            validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;
+            gaps.validate_progress(survey, &outline, draft, &changed)?;
         } else {
-            validate_outline(cwd, &survey, &mut outline, inventory)?;
+            validate_outline(cwd, survey, &mut outline, inventory)?;
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.
@@ -2907,16 +2940,37 @@ fn validate_outline(
     outline: &mut Outline,
     inventory: &EvidenceInventory,
 ) -> Result<(), String> {
-    validate_outline_articles(cwd, survey, outline, inventory)?;
+    validate_outline_articles(
+        cwd,
+        survey,
+        outline,
+        inventory,
+        &mut CheckedCitations::default(),
+    )?;
     validate_stages(outline, Some(survey))
 }
+
+// Local to one patch and its fallback candidates. Include the article key
+// because targeted evidence grants are article-specific.
+type CheckedCitations = BTreeMap<(String, Source), Source>;
 
 fn validate_outline_articles(
     cwd: &Path,
     survey: &Survey,
     outline: &mut Outline,
     inventory: &EvidenceInventory,
+    checked: &mut CheckedCitations,
 ) -> Result<(), String> {
+    let mut verify = |article: &str, source: &mut Source| -> Result<(), String> {
+        let key = (article.to_owned(), source.clone());
+        if let Some(verified) = checked.get(&key) {
+            *source = verified.clone();
+        } else {
+            checked_article_source(cwd, survey, inventory, article, source)?;
+            checked.insert(key, source.clone());
+        }
+        Ok(())
+    };
     if !content(&outline.title) || !content(&outline.promise) || outline.parts.is_empty() {
         return Err("需要中文书名、全书学习结果和至少一编".into());
     }
@@ -2962,7 +3016,7 @@ fn validate_outline_articles(
                 if article.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
                     return Err(format!("文章 {} 的补充引文超过上限", article.key));
                 }
-                checked_article_source(cwd, survey, inventory, &article.key, &mut article.source)
+                verify(&article.key, &mut article.source)
                     .map_err(|e| format!("文章 {} source：{e}", article.key))?;
                 let mut seen = HashSet::new();
                 for source in std::iter::once(&article.source).chain(&article.supporting_sources) {
@@ -2971,9 +3025,9 @@ fn validate_outline_articles(
                     }
                 }
                 for (i, source) in article.supporting_sources.iter_mut().enumerate() {
-                    checked_article_source(cwd, survey, inventory, &article.key, source).map_err(
-                        |e| format!("文章 {} supporting_sources[{i}]：{e}", article.key),
-                    )?;
+                    verify(&article.key, source).map_err(|e| {
+                        format!("文章 {} supporting_sources[{i}]：{e}", article.key)
+                    })?;
                 }
                 article_keys.insert(&article.key);
             }

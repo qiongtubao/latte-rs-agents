@@ -944,6 +944,116 @@ pub(super) struct Insertion {
     pub(super) article: Article,
 }
 
+// A failed batch may contain independent, complete fixes. Keep the original
+// order and validate every candidate against the same draft and permissions.
+// Only the last accepted snapshot leaves this function.
+pub(super) fn recover_batch(
+    raw: &str,
+    draft: &str,
+    permissions: &Gaps,
+    survey: &Survey,
+    mut apply: impl FnMut(&str) -> Result<String, String>,
+) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        articles: Vec<Value>,
+        #[serde(default)]
+        insertions: Vec<Value>,
+    }
+    let batch: Batch = decode(raw).ok()?;
+    let count = batch.articles.len() + batch.insertions.len();
+    if !(2..=24).contains(&count) {
+        return None;
+    }
+    let original: Outline = decode(draft).ok()?;
+    let existing: BTreeSet<_> = outline_articles(&original)
+        .map(|a| a.key.as_str())
+        .collect();
+    let mut keys = BTreeMap::new();
+    for (i, edit) in batch.articles.iter().enumerate() {
+        let key = edit["key"].as_str()?;
+        // An ambiguous or unauthorized batch is rejected as a whole.
+        if !permissions.edits.contains(key)
+            || keys.insert(key, i).is_some()
+            || (permissions.coverage_only(key)
+                && edit
+                    .as_object()?
+                    .keys()
+                    .any(|k| k != "key" && k != "coverage"))
+        {
+            return None;
+        }
+    }
+    let offset = batch.articles.len();
+    for (i, item) in batch.insertions.iter().enumerate() {
+        let key = item["article"]["key"].as_str()?;
+        if existing.contains(key) || keys.insert(key, offset + i).is_some() {
+            return None;
+        }
+    }
+
+    // Treat connected edits as a unit, including an edited anchor whose
+    // reading prerequisites would change. Neighbours alone are independent.
+    let mut groups: Vec<_> = (0..count).collect();
+    for (i, item) in batch.insertions.iter().enumerate() {
+        let article = &item["article"];
+        let mut connect = |key: &str| {
+            if let Some(&j) = keys.get(key) {
+                let (from, to) = (groups[offset + i], groups[j]);
+                for group in &mut groups {
+                    if *group == from {
+                        *group = to;
+                    }
+                }
+            }
+        };
+        for field in ["after", "write_after"] {
+            for dep in article[field].as_array().into_iter().flatten() {
+                connect(dep.as_str()?);
+            }
+        }
+        if item["prerequisite"] == true {
+            connect(item["anchor"].as_str()?);
+        }
+    }
+    let mut tried = BTreeSet::new();
+    let mut accepted = BTreeSet::new();
+    let mut snapshot = None;
+    for &group in &groups {
+        if !tried.insert(group) {
+            continue;
+        }
+        let keep = |i: usize| groups[i] == group || accepted.contains(&groups[i]);
+        let articles: Vec<_> = batch
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| keep(i).then_some(a))
+            .collect();
+        let insertions: Vec<_> = batch
+            .insertions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| keep(offset + i).then_some(a))
+            .collect();
+        if articles.len() + insertions.len() == count {
+            // The complete batch already failed.
+            continue;
+        }
+        let candidate = compact(&json!({"articles":articles,"insertions":insertions})).ok()?;
+        if let Ok(merged) = apply(&candidate) {
+            accepted.insert(group);
+            snapshot = Some(merged);
+        }
+    }
+    // Recovery may checkpoint progress but must never silently approve a
+    // batch that also tried to add redundant or unrelated material.
+    let snapshot = snapshot?;
+    let remaining = gaps(survey, &decode(&snapshot).ok()?).ok()?;
+    (!remaining.issues.is_empty()).then_some(snapshot)
+}
+
 pub(super) fn insert(
     outline: &mut Outline,
     scope: &[String],
@@ -1490,6 +1600,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_insertions_keep_only_independent_repairs() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let mut open = article("open", 0, &["entry", "branch"]);
+        open["coverage"]["contrast"] = json!({"condition":"清空缓存","observe":"读取后端"});
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 到 step2、step3、step4、step8 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[open,article("finish",9,&["state","result"])]}]}]}).to_string();
+        let status = verdict(check(&survey, &decode(&draft).unwrap()));
+        let review = gap_review(&draft, &raw, &status).unwrap();
+        let insert = |i| json!({"anchor":"finish","position":"before","article":article(&format!("add-{i}"),i,&["state"])});
+        let apply = |items: Value| {
+            review.apply(
+                cwd,
+                &draft,
+                &raw,
+                &json!({"articles":[],"insertions":items}).to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        for field in ["after", "write_after"] {
+            let mut bad = insert(3);
+            bad["article"][field] = json!(["add-2"]);
+            bad["article"]["source"]["start"] = json!(0);
+            let mut dependent = insert(4);
+            dependent["article"][field] = json!(["add-3"]);
+            let partial = apply(json!([insert(2), bad, dependent, insert(8)])).unwrap();
+            let outline: Outline = decode(&partial).unwrap();
+            assert_eq!(
+                outline_articles(&outline)
+                    .map(|a| a.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["open", "add-8", "finish"]
+            );
+            assert_eq!(
+                gaps(&survey, &outline).unwrap().missing,
+                BTreeSet::from(["step2".into(), "step3".into(), "step4".into()])
+            );
+            assert!(apply(json!([insert(2), bad, dependent])).is_err());
+            bad["article"]["source"]["start"] = json!(1);
+            let partial=apply(json!([insert(2),bad,dependent,{"anchor":"finish","position":"before","article":{"key":"invalid"}}])).unwrap();
+            let outline: Outline = decode(&partial).unwrap();
+            assert_eq!(
+                outline_articles(&outline)
+                    .map(|a| a.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["open", "add-2", "add-3", "add-4", "finish"]
+            );
+        }
+        assert!(apply(json!([insert(2), insert(2), insert(8)])).is_err());
+    }
+
+    #[tokio::test]
     async fn partial_repairs_shrink_scope_without_approving_an_incomplete_draft() {
         let dir = fixture();
         let cwd = dir.path();
@@ -1523,6 +1689,25 @@ mod tests {
         let mut fixed = first;
         fixed["coverage"]["contrast"] = json!({"condition":"清空缓存后提交","observe":"读取后端"});
         let partial = patch(&draft, &fixed).unwrap();
+        let review = gap_review(&draft, &raw, &start).unwrap();
+        let valid = json!({"key":"open","coverage":fixed["coverage"]});
+        let mut invalid = json!({"key":"dispatch","coverage":next["coverage"]});
+        invalid["coverage"]["contrast"] = json!({"condition":"不完整的实验","observe":""});
+        let mixed = |items: Value| {
+            review.apply(
+                cwd,
+                &draft,
+                &raw,
+                &json!({"articles":items}).to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        assert_eq!(mixed(json!([valid, invalid])).unwrap(), partial);
+        invalid["coverage"]["contrast"]["observe"] = json!(false);
+        assert_eq!(mixed(json!([invalid, valid])).unwrap(), partial);
+        assert!(mixed(json!([valid, valid, invalid])).is_err());
+        assert!(mixed(json!([valid,{"key":"finish","coverage":null}])).is_err());
         let remaining = status(&partial);
         assert!(remaining.starts_with("VERDICT: REJECT") && remaining.contains("剩余缺口数 1"));
         let mut history = vec![(

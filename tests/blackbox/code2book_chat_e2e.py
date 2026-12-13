@@ -217,7 +217,13 @@ class Mock(BaseHTTPRequestHandler):
                 assert "index 缺少" not in prompt and LESSONS[2][3] not in prompt
                 article = book_fixture(independent=True)["parts"][1]["chapters"][1]["articles"][0]
                 patch = {key: article[key] for key in ("key", "coverage")}
-            content = json.dumps({"articles": [patch]}, ensure_ascii=False)
+            edits = [patch]
+            if batch == 2:
+                # The broken sibling must not discard the correct index edit.
+                broken = book_fixture(independent=True)["parts"][1]["chapters"][1]["articles"][0]
+                broken["coverage"]["contrast"]["observe"] = ""
+                edits.append({key: broken[key] for key in ("key", "coverage")})
+            content = json.dumps({"articles": edits}, ensure_ascii=False)
         elif "仅修订审阅点名的文章" in prompt:
             self.counts["outline-patch"] += 1
             lesson = LESSONS[1]
