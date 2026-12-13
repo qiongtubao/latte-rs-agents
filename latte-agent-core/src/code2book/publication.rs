@@ -1,5 +1,7 @@
 //! Assemble an offline edition exclusively from reviewed drafts.
 use super::*;
+mod assets;
+mod rollback;
 use ring::digest::{SHA256, digest};
 
 // Hold the open descriptor across the entire read/modify/write sequence.
@@ -20,6 +22,7 @@ pub(super) fn lock(cwd: &Path, id: &str) -> Result<std::fs::File, String> {
         .open(path)
         .map_err(|e| format!("打开书籍发布锁失败：{e}"))?;
     file.lock().map_err(|e| format!("锁定书籍失败：{e}"))?;
+    rollback::recover(cwd, id)?;
     Ok(file)
 }
 
@@ -153,7 +156,15 @@ fn commit(
         return Err("未完成发布所属书籍不匹配".into());
     }
     let (md_path, html_path) = paths(id, chapter, article);
-    let (md, html) = render_article(m, draft);
+    let (mut md, mut html) = render_article(m, draft);
+    Edition::default().attach(
+        cwd,
+        &pending.topic,
+        &book.revision,
+        &mut md,
+        &mut html,
+        true,
+    )?;
     let indexes = index_pages(cwd, id, book, |path| {
         path == md_path || (book.format != Format::Md && path == html_path)
     });
@@ -320,7 +331,11 @@ fn check_html(path: &str, text: &str, pages: &BTreeSet<String>) -> Result<(), St
     {
         return Err(format!("{path} HTML 或内嵌样式不完整"));
     }
-    for rest in text.split("<a href=\"").skip(1) {
+    for rest in text
+        .split("<a href=\"")
+        .skip(1)
+        .chain(text.split("<img src=\"").skip(1))
+    {
         let (url, _) = rest
             .split_once('"')
             .ok_or_else(|| format!("{path} 链接不完整"))?;
@@ -331,6 +346,7 @@ fn check_html(path: &str, text: &str, pages: &BTreeSet<String>) -> Result<(), St
 
 #[derive(Default)]
 struct Edition {
+    assets: BTreeMap<String, Vec<u8>>,
     pages: Vec<(String, String)>,
     resources: BTreeMap<String, String>,
     articles: BTreeMap<String, String>,
@@ -350,7 +366,7 @@ impl Edition {
                 )))
                 .map_err(|e| format!("文章 {input} 还没有可导出的审核稿：{e}"))?;
                 let (draft, signature) = approved(&input, &mut material, &raw)?;
-                edition.articles.insert(input, signature);
+                edition.articles.insert(input.clone(), signature);
                 let mut sources = Vec::new();
                 let mut source = |path: &str, start: usize, code: &[String]| {
                     let text = code.join("\n");
@@ -364,7 +380,8 @@ impl Edition {
                 for extra in &material.supporting_evidence {
                     source(&extra.source.path, extra.source.start, &extra.code);
                 }
-                let (md, html) = render_article(&material, &draft);
+                let (mut md, mut html) = render_article(&material, &draft);
+                edition.attach(cwd, &input, &book.revision, &mut md, &mut html, false)?;
                 let (md_path, html_path) = paths(id, &chapter.key, &article.key);
                 let mut rendered =
                     BTreeMap::from([("md", (md_path, md)), ("html", (html_path, html))]);
@@ -393,12 +410,13 @@ impl Edition {
                     .extension()
                     .is_some_and(|e| e == exporter.extension)
             });
-            let names: BTreeSet<_> = pages.clone().map(|(p, _)| p.clone()).collect();
+            let mut names: BTreeSet<_> = pages.clone().map(|(p, _)| p.clone()).collect();
             if !names.contains(&format!("{root}/{}", exporter.index))
                 || names.len() != pages.clone().count()
             {
                 return Err(format!("{} 缺少首页或存在重复路径", exporter.extension));
             }
+            names.extend(self.assets.keys().cloned());
             for (name, body) in pages {
                 (exporter.check)(name, body, &names)?;
                 count += 1;
@@ -429,12 +447,20 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
     let mut record =
         json!({"schema_version":SCHEMA,"book":id,"format":format,"retry":retry,"status":"running"});
     let result = (|| -> Result<(), String> {
+        atomic_write(cwd, &status, &encode(&record)?)?;
         let mut book = load_locked(cwd, id)?;
         recover(cwd, id, &book)?;
         book.format = format;
         record["revision"] = json!(book.revision);
         let edition = Edition::assemble(cwd, id, &book)?;
         edition.validate(&root, format)?;
+        record["assets"] = json!(
+            edition
+                .assets
+                .iter()
+                .map(|(p, b)| (p, sha256(b)))
+                .collect::<BTreeMap<_, _>>()
+        );
         record["articles"] = json!(edition.articles);
         record["embedded_sources"] = json!(edition.resources);
         record["pages"] = json!(
@@ -444,10 +470,13 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
                 .map(|(p, s)| (p, sha256(s.as_bytes())))
                 .collect::<BTreeMap<_, _>>()
         );
-        atomic_write(cwd, &status, &encode(&record)?)?;
-        install(cwd, stage_all(cwd, edition.pages)?)?;
+        let mut staged = Vec::new();
+        for (path, bytes) in edition.assets {
+            staged.push((path.clone(), stage_bytes(cwd, &path, &bytes)?));
+        }
+        staged.extend(stage_all(cwd, edition.pages)?);
         record["status"] = json!("completed");
-        atomic_write(cwd, &status, &encode(&record)?)
+        rollback::publish(cwd, id, name, staged, &encode(&record)?)
     })();
     if let Err(error) = result {
         record["status"] = json!("failed");

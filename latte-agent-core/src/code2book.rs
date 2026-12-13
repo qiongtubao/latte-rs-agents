@@ -2850,15 +2850,17 @@ fn output_target(root: &Path, relative: &str) -> Result<std::path::PathBuf, Stri
 }
 
 fn stage_page(root: &Path, relative: &str, text: &str) -> Result<tempfile::TempPath, String> {
+    stage_bytes(root, relative, text.as_bytes())
+}
+
+fn stage_bytes(root: &Path, relative: &str, bytes: &[u8]) -> Result<tempfile::TempPath, String> {
     let target = output_target(root, relative)?;
     let parent = target.parent().unwrap();
     if target.is_dir() {
         return Err(format!("文件路径被目录占用: {relative}"));
     }
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    staged
-        .write_all(text.as_bytes())
-        .map_err(|e| e.to_string())?;
+    staged.write_all(bytes).map_err(|e| e.to_string())?;
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
     Ok(staged.into_temp_path())
 }
@@ -3142,13 +3144,64 @@ pub fn refresh_pending_book(cwd: &Path, event: &mut Value) -> Result<(), String>
     Ok(())
 }
 
-/// Reconstruct the approved tree from a book's stable outline reference.
-pub fn import_tree(cwd: &Path, outline_path: &str) -> Result<Value, String> {
-    let id = outline_path
+fn board_book_id(outline: &str) -> Result<&str, String> {
+    outline
         .strip_prefix("docs/books/")
         .and_then(|path| path.strip_suffix("/OUTLINE.md"))
         .filter(|id| key(id))
-        .ok_or("无效书籍大纲路径")?;
+        .ok_or_else(|| "无效书籍大纲路径".into())
+}
+
+/// Board commands accept only the task's stored outline and a known format.
+/// Never run the textual retry command stored in a previous report.
+pub fn export_board_book(cwd: &Path, outline: &str, format: &str) -> Result<String, String> {
+    let id = board_book_id(outline)?;
+    if !matches!(format, "md" | "html" | "both") {
+        return Err("格式应为 md、html 或 both".into());
+    }
+    publication::export(cwd, &format!("{id} {format}"))
+}
+
+pub fn board_book_exports(cwd: &Path, outline: &str) -> Result<Value, String> {
+    let id = board_book_id(outline)?;
+    let dir = cwd.join(format!(".latte/code2book/{id}"));
+    let interrupted = std::fs::read(dir.join("export-rollback/undo.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let mut reports = Vec::new();
+    for format in ["md", "html", "both"] {
+        let path = dir.join(format!("exports/{format}.json"));
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let report: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if report["book"] != id || report["format"] != format {
+            return Err("导出记录与书籍不匹配".into());
+        }
+        let mut state = report["status"].as_str().unwrap_or("failed");
+        if state == "running"
+            || (state == "completed"
+                && interrupted
+                    .as_ref()
+                    .is_some_and(|undo| undo["format"] == format))
+        {
+            let busy = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("publication.lock"))
+                .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            state = if busy { "running" } else { "interrupted" };
+        }
+        reports.push(json!({"format":format,"status":state,"error":report["error"],"pages":report["pages"].as_object().map_or(0,|p|p.len()),"assets":report["assets"].as_object().map_or(0,|p|p.len())}));
+    }
+    Ok(json!(reports))
+}
+
+/// Reconstruct the approved tree from a book's stable outline reference.
+pub fn import_tree(cwd: &Path, outline_path: &str) -> Result<Value, String> {
+    let id = board_book_id(outline_path)?;
     decode(&tasks(cwd, id, &load_book(cwd, id)?)?)
 }
 

@@ -774,6 +774,7 @@ fn build_router(state: AppState) -> Router {
         .route("/tasks/:id/resume", post(resume_task))
         .route("/tasks/:id/report", post(report_task))
         .route("/tasks/:id/worktree-diff", get(task_worktree_diff))
+        .route("/tasks/:id/book-exports", get(book_exports).post(export_book))
         .route("/tasks/:id/workflow-runs", get(task_workflow_runs))
         .route(
             "/tasks/:id/workflow-runs/:wf_id",

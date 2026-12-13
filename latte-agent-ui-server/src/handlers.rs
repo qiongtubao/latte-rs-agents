@@ -1392,6 +1392,47 @@ pub(crate) async fn task_worktree_diff(
         .map_err(Into::into)
 }
 
+fn board_book_outline(state: &AppState, id: &str) -> Result<String, (StatusCode, String)> {
+    let task = crate::tasks::get_task(&state.backend, id)
+        .map_err(<(StatusCode, String)>::from)?.task;
+    if task.task_type.as_deref() != Some("code2book_book") {
+        return Err((StatusCode::BAD_REQUEST, "请选择书籍根任务".into()));
+    }
+    task.outline_path.ok_or((StatusCode::BAD_REQUEST, "书籍缺少大纲".into()))
+}
+
+pub(crate) async fn book_exports(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let outline = board_book_outline(&state, &id)?;
+    latte_agent_core::code2book::board_book_exports(&state.backend.cwd, &outline)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BookExportRequest {
+    format: String,
+}
+
+pub(crate) async fn export_book(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+    Json(req): Json<BookExportRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let outline = board_book_outline(&state, &id)?;
+    let cwd = state.backend.cwd.clone();
+    tokio::task::spawn_blocking(move || {
+        latte_agent_core::code2book::export_board_book(&cwd, &outline, &req.format)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(|message| Json(serde_json::json!({"message":message})))
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 /// `GET /api/tasks/:id/workflow-runs` —— 该任务关联的所有 workflow run
 /// （learn_loop / code_review / merge 等 lifecycle hook 与派发 workflow
 /// 都算；按 session_id 关联）。

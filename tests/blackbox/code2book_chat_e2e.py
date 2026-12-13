@@ -2,6 +2,7 @@
 """Run the actual CLI Chat, and optionally the Web board, against a local model fixture."""
 
 import argparse
+import base64
 import collections
 import hashlib
 from html import unescape
@@ -598,6 +599,25 @@ def web_flow(binary, cwd, models, env, book_store):
                 quoted = urllib.parse.urlencode({"path":task["doc_path"]})
                 with opener.open(prefix + "/api/doc?" + quoted) as response:
                     assert "源码与中文注释" in response.read().decode()
+            root_id = next(t["id"] for t in rows if t["task_type"] == "code2book_book")
+            exports = f"/api/tasks/{root_id}/book-exports"
+            assert api(exports) == []
+            before = Mock.counts.copy()
+            index = cwd / "docs/books" / book_id / "index.html"
+            expected = index.read_bytes()
+            index.unlink()
+            index.mkdir()
+            try:
+                api(exports, {"format": "both"})
+            except AssertionError as error:
+                assert "文件路径被目录占用" in str(error), error
+            else:
+                raise AssertionError("export succeeded with an occupied target")
+            assert api(exports)[0]["status"] == "failed"
+            index.rmdir()
+            assert "已导出" in api(exports, {"format": "both"})["message"]
+            assert api(exports)[0]["status"] == "completed" and index.read_bytes() == expected
+            assert Mock.counts == before
             return cwd / "docs/books" / book_id
         except Exception:
             if sid:
@@ -807,6 +827,32 @@ tools = ["read"]
                 previous = Mock.counts.copy()
                 call_chat(args.bin.resolve(), cwd, models, env, f"/book-write --force {reference}")
                 assert Mock.counts - previous == {"receive-command": 1, "article-review": 1}, Mock.counts
+                image = tmp / "diagram.png"
+                image.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="))
+                note = tmp / "note.txt"
+                note.write_text("离线附件")
+                for source_path, caption in [(image, "流程图"), (note, "实验说明")]:
+                    subprocess.run(["python3", str(ROOT / "scripts/book-asset.py"), reference,
+                                    str(source_path), "--label", caption], cwd=cwd, check=True)
+                previous = Mock.counts.copy()
+                call_chat(args.bin.resolve(), cwd, models, env, f"/book-export {book.name} both")
+                exported = json.loads((store / "exports/both.json").read_text())
+                assert len(exported["assets"]) == 2 and Mock.counts == previous
+                for path, digest in exported["assets"].items():
+                    assert hashlib.sha256((cwd / path).read_bytes()).hexdigest() == digest
+                    target = "../../assets/" + Path(path).name
+                    assert target in page.read_text() and target in page.with_suffix(".md").read_text()
+                assert "<img src=" in page.read_text() and "![流程图]" in page.with_suffix(".md").read_text()
+                original_page = page.read_bytes()
+                call_chat(args.bin.resolve(), cwd, models, env, f"/book-write --incremental {book.name}")
+                assert page.read_bytes() == original_page and Mock.counts == previous
+                next((store / "assets").rglob("*.png")).write_bytes(b"corrupt")
+                try:
+                    call_chat(args.bin.resolve(), cwd, models, env, f"/book-export {book.name} both")
+                except AssertionError as error:
+                    assert "摘要或格式不符" in str(error), error
+                assert json.loads((store / "exports/both.json").read_text())["status"] == "failed"
+                assert page.read_bytes() == original_page
             print(f"PASS {book} {dict(Mock.counts)}")
     finally:
         server.shutdown()

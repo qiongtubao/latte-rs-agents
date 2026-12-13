@@ -921,6 +921,14 @@ step 续跑（`run_workflow_resume`）；经典 chat 任务恢复 controller/gat
 
 **响应 `200`：** `TaskView`
 
+### `GET /api/tasks/<id>/book-exports`
+
+查询书籍根任务最近的整书导出记录。响应为数组，未导出时返回 `[]`。每项包含 `format`、`status`、`pages`、`assets`、`error`。状态可为 `running`、`completed`、`failed` 或 `interrupted`。页数包含实际导出的两种格式页面，资源数按打包后的文件计。
+
+### `POST /api/tasks/<id>/book-exports`
+
+提交 `{"format":"both"}` 发起整书导出或重试，格式可为 `md`、`html` 或 `both`。服务端从任务保存的大纲路径定位书籍，使用已验收稿生成成品，不调用模型。成功返回包含 `message` 的对象。任务不存在返回 `404`，任务类型、格式不符或导出失败返回 `400`。
+
 ### `GET /api/tasks/<id>/workflow-runs`
 
 列出该任务关联的所有 workflow run（`learn_loop` / `code_review` / `merge` 等

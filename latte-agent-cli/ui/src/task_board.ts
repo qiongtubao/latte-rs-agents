@@ -15,6 +15,7 @@ import {
 } from "./api";
 import type { TaskView, TaskState, WorkflowSummary, TaskTypeEntry, DispatchReadyResponse, WorktreeDiff, TaskWorkflowRunSummary, TaskWorkflowRunDetail } from "./api";
 import { exportOutlineHtml } from "./markdown";
+import { bookExports } from "./book_exports";
 
 // ─── 看板任务快照（供看板外的展示层联动消费）─────────────────────
 // refresh() 每次轮询成功后发布一份快照；chat_impl 的 todo dock 据此
@@ -609,6 +610,9 @@ export function mountTaskBoard(opts: {
     }
     propSec.appendChild(kv("需再拆", task.needs_split ? "是" : "否（叶子）"));
     body.appendChild(propSec);
+    if (task.task_type === "code2book_book" && task.outline_path) {
+      body.appendChild(bookExports(task.id, toast));
+    }
 
     // 隔离工作树的改动预览：批准 = 合并回 base，批之前得先看得见改的是什么。
     // 异步拉取（git diff 是阻塞调用，不能挡住抽屉渲染），拉到再就地替换。
