@@ -12037,6 +12037,22 @@ pub async fn run_workflow(
     topic: &str,
     ctx: &WorkflowRunContext,
 ) -> Result<String, String> {
+    if wf.name == crate::code2book::ARTICLE_WORKFLOW {
+        if let Some(id) = topic.trim().strip_prefix("--incremental ") {
+            if ctx.artifact_paths.is_some() {
+                return Err("单篇看板任务不能切换到整书重跑".into());
+            }
+            let articles = crate::code2book::incremental_articles(&ctx.cwd, id.trim())?;
+            let mut reports = Vec::new();
+            for article in articles {
+                let (out, _) = run_workflow_inner(wf, &article, ctx, None, None, None)
+                    .await
+                    .map_err(|error| format!("{article}：{error}"))?;
+                reports.push(out);
+            }
+            return Ok(reports.join("\n"));
+        }
+    }
     if wf.name == "learn_plan" {
         if let Some(outline_id) = topic.trim().strip_prefix("outline:") {
             let book = load_workflow("code2book_plan", &ctx.cwd)?;
@@ -15486,11 +15502,25 @@ async fn run_workflow_serial(
                 task: step.task_text().to_string(),
             });
             if let Some(action) = step.book_action {
-                let output = match crate::code2book::execute(action, wf_id, topic, &vars, ctx).await
+                let output = match crate::code2book::execute(action, wf_id, topic, &vars, ctx, wf).await
                 {
                     Ok(output) => output,
                     Err(e) => return WfOutcome::step_failed(&step.id, e),
                 };
+                // Only the deterministic material loader can return a verified
+                // publication here. A model response never enters this branch.
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                    && matches!(action, crate::code2book::Action::LoadArticle)
+                    && output.starts_with("BOOK_ARTICLE: ")
+                {
+                    ckpt.record_step("publish", Some("published_article"), &output);
+                    keyed.insert("published_article".into(), output.clone());
+                    let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                        wf_id: wf_id.to_string(), step_id: "publish".into(),
+                        role_id: format!("workflow:{}", wf.name), content: output.clone(), round,
+                    });
+                    return WfOutcome::Ok(output, keyed);
+                }
                 if let Some(key) = &step.output_key {
                     vars.insert(key.clone(), output.clone());
                     keyed.insert(key.clone(), output.clone());

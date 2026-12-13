@@ -3453,7 +3453,8 @@ fn print_help() {
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
-         /book-write <id>/<chapter>/<article> Write and review one article\n\
+         /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\
+         /book-write --incremental <id> Recheck articles in book order\n\
          /book-export <id> <md|html|both> Export reviewed articles\n\
          /wf <name> <topic>   Run a named workflow directly\n\
          /wf-runs             List resumable workflow checkpoints\n\
@@ -3982,8 +3983,11 @@ async fn cmd_run_workflow(
     // A user-selected local plan/export has no manager dispatch to review.
     // Keep terminal events (including choices), without sending the command
     // to the session's routing advisor. Custom model steps retain that review.
-    let events = if matches!(name, "code2book_plan" | "code2book_export")
-        && wf.steps.iter().all(|step| step.book_action.is_some() || step.submit_plan_from.is_some())
+    let local_article = name == latte_agent_core::code2book::ARTICLE_WORKFLOW
+        && wf.steps.iter().all(|step| step.book_action.is_some()
+            || (step.no_advisor && step.max_tool_calls == Some(0)));
+    let events = if local_article || (matches!(name, "code2book_plan" | "code2book_export")
+        && wf.steps.iter().all(|step| step.book_action.is_some() || step.submit_plan_from.is_some()))
     {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
         spawn_cli_workflow_event_consumer_with(rx, terminal_ask_answerer());

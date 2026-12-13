@@ -301,6 +301,8 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
             evidence.remove("$supplement_review");
             evidence.remove("$supplement_requests");
             evidence.remove("$neighbor_bytes");
+            evidence.remove("$graph");
+            evidence.remove("$reused_requests");
             if evidence
                 .get("$supplement_unresolved")
                 .and_then(Value::as_object)
@@ -905,6 +907,28 @@ fn review_neighbors(
     Ok(())
 }
 
+fn covered_request(request: &EvidenceRequest, snippets: &Value) -> bool {
+    let (Some(path), Some(lines)) = (&request.path, &request.lines) else {
+        return false;
+    };
+    snippets
+        .get(&request.article)
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                let source = &entry["source"];
+                source["path"] == *path
+                    && source["symbol"] == request.symbol
+                    && source["start"]
+                        .as_u64()
+                        .is_some_and(|start| start <= lines.start as u64)
+                    && source["end"]
+                        .as_u64()
+                        .is_some_and(|end| end >= lines.end as u64)
+            })
+        })
+}
+
 async fn supplement_review_evidence(
     cwd: &Path,
     draft: &str,
@@ -927,6 +951,7 @@ async fn supplement_review_evidence(
             .is_some_and(|m| m.is_empty())
         && previous.contains_key("$neighbor_bytes")
     {
+        previous.remove("$graph");
         evidence.append(&mut previous);
         return Ok(());
     }
@@ -937,13 +962,14 @@ async fn supplement_review_evidence(
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    history.extend(review.requests.iter().cloned());
+
     let mut unresolved: PendingEvidence = previous
         .remove("$supplement_unresolved")
         .map(serde_json::from_value)
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
+    let previous_pending = unresolved.clone();
     // A checkpoint can replay the very same receipt after its withdrawals
     // have already been applied. Do not remove any other pending symbol.
     if previous.get("$supplement_review") != Some(&review_version) {
@@ -960,10 +986,28 @@ async fn supplement_review_evidence(
         .unwrap_or_else(|| json!({}));
     let mut remaining = MAX_REVIEW_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
     let mut roots = Vec::new();
-    let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
     let mut notes = Vec::new();
-
+    let mut reused = 0;
     for request in &review.requests {
+        let repeated = !history.insert(request.clone());
+        let previously_failed = previous_pending
+            .get(&request.article)
+            .is_some_and(|set| set.contains(&request.symbol));
+        if covered_request(request, &supplemental)
+            || (repeated
+                && !previously_failed
+                && supplemental[&request.article]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["source"]["symbol"] == request.symbol)
+                    }))
+        {
+            reused += 1;
+            continue;
+        }
+        let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
         let fetched = fetch_review_evidence(cwd, &survey.revision, request)
             .await
             .and_then(|(source, code)| {
@@ -1052,6 +1096,8 @@ async fn supplement_review_evidence(
         .saturating_sub(used)
         .min(remaining);
     let mut available = budget;
+    evidence.insert("$reused_requests".into(), json!(reused));
+    let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
     for (article, root) in roots {
         if let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) {
             let _ = review_neighbors(cwd, &survey.revision, &root, entries, &mut available);
@@ -1101,7 +1147,12 @@ pub(crate) fn validate_outline_approval_evidence(
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        if !review.requests.is_empty() && review.requests.iter().all(|r| history.contains(r)) {
+        if !review.requests.is_empty()
+            && review
+                .requests
+                .iter()
+                .all(|r| history.contains(r) || covered_request(r, &evidence["$supplemental"]))
+        {
             return Err(
                 "本轮补证请求全部重复。请使用已有证据，改用更准确的行段或原文，或要求修订承诺"
                     .into(),
@@ -2443,12 +2494,60 @@ fn chapters(book: &Book) -> impl Iterator<Item = &Chapter> {
     book.outline.parts.iter().flat_map(|p| &p.chapters)
 }
 
+// Keep cache metadata in the checkpoint, outside the reviewer's token budget.
+// Reuse hints only for the same pinned revision and identical set of roots:
+// limits are shared across roots, so a subset deserves a fresh search.
+async fn review_graph(
+    cwd: &Path,
+    revision: &str,
+    roots: Vec<String>,
+    previous: Option<&str>,
+) -> (BTreeMap<String, Vec<Value>>, Value) {
+    let roots = roots
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let key = json!({"version":1,"revision":revision,"roots":roots});
+    if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
+        let mut report = prior["$graph"].clone();
+        if report["key"] == key && report["retry"].as_bool() == Some(false) {
+            let mut hints = BTreeMap::<String, Vec<Value>>::new();
+            for entry in prior.as_object().into_iter().flat_map(|m| m.values()) {
+                if let (Some(symbol), Some(calls)) = (
+                    entry["source"]["symbol"].as_str(),
+                    entry["caller_hints"].as_array(),
+                ) {
+                    hints.insert(symbol.into(), calls.clone());
+                }
+            }
+            if report["covered"] == hints.len() {
+                report["cached"] = json!(true);
+                return (hints, report);
+            }
+        }
+    }
+    let mut limits = BTreeSet::new();
+    let mut hints = caller_hints(cwd, revision, &roots, &mut limits).await;
+    hints.retain(|_, calls| !calls.is_empty());
+    let missing = roots
+        .iter()
+        .filter(|r| !hints.contains_key(*r))
+        .collect::<Vec<_>>();
+    let retry = limits.contains("query_error") || limits.contains("source_error");
+    let report = json!({"key":key,"cached":false,"covered":hints.len(),"total":roots.len(),"missing":missing,
+        "max_depth":hints.values().flatten().filter_map(|h|h["depth"].as_u64()).max().unwrap_or(0),
+        "limits":limits,"retry":retry});
+    (hints, report)
+}
+
 /// Reverse call sites are navigation hints only. Symbol spelling alone cannot
 /// establish runtime dispatch. Never promote them to approved citations.
 async fn caller_hints(
     cwd: &Path,
     revision: &str,
     roots: &[String],
+    limits: &mut BTreeSet<&'static str>,
 ) -> BTreeMap<String, Vec<Value>> {
     let mut hints = BTreeMap::<String, Vec<Value>>::new();
     let mut frontier = BTreeMap::<String, BTreeSet<String>>::new();
@@ -2465,6 +2564,9 @@ async fn caller_hints(
             origins.retain(|root| visited.insert((root.clone(), name.clone())));
             !origins.is_empty()
         });
+        if !frontier.is_empty() && budget < 100 {
+            limits.insert("bytes");
+        }
         if frontier.is_empty() || budget < 100 {
             break;
         }
@@ -2473,6 +2575,7 @@ async fn caller_hints(
             frontier.keys().cloned().collect::<Vec<_>>().join("|")
         );
         let Ok(mut files) = pinned_matching_paths(cwd, revision, &pattern, false, &[]).await else {
+            limits.insert("query_error");
             break;
         };
         files.retain(|p| {
@@ -2486,25 +2589,34 @@ async fn caller_hints(
             )
         });
         let mut next = BTreeMap::<String, BTreeSet<String>>::new();
+        if files.len() > 12 {
+            limits.insert("files");
+        }
         for path in files.into_iter().take(12) {
             let Ok(raw) = source_text(cwd, revision, &path) else {
+                limits.insert("source_error");
                 continue;
             };
             let Ok(lang) = graph_language(&path) else {
                 continue;
             };
             let Ok(sites) = symbols::index(lang, &raw) else {
+                limits.insert("source_error");
                 continue;
             };
             let defs = sites
                 .iter()
                 .filter(|s| s.kind == Kind::Definition)
                 .collect::<Vec<_>>();
-            for call in sites
+            for (i, call) in sites
                 .iter()
                 .filter(|s| s.kind == Kind::Call && frontier.contains_key(&s.name))
-                .take(48)
+                .enumerate()
             {
+                if i == 48 {
+                    limits.insert("calls_per_file");
+                    break;
+                }
                 let Some(caller) = defs
                     .iter()
                     .filter(|d| d.start <= call.start && d.end >= call.end)
@@ -2517,9 +2629,13 @@ async fn caller_hints(
                 }
                 for root in &frontier[&call.name] {
                     let entries = hints.entry(root.clone()).or_default();
-                    if caller.name == *root
-                        || entries.len() >= 10
+                    if entries.len() >= 10
                         || entries.iter().filter(|e| e["depth"] == depth).count() >= 3
+                    {
+                        limits.insert("fanout");
+                        continue;
+                    }
+                    if caller.name == *root
                         || entries
                             .iter()
                             .any(|e| e["caller"] == caller.name && e["path"] == path)
@@ -2543,6 +2659,7 @@ async fn caller_hints(
                         "line":call.start,"other_calls":siblings});
                     let size = hint.to_string().len();
                     if size > budget {
+                        limits.insert("bytes");
                         continue;
                     }
                     budget -= size;
@@ -2552,6 +2669,9 @@ async fn caller_hints(
                         .insert(root.clone());
                 }
             }
+        }
+        if depth == 5 && !next.is_empty() {
+            limits.insert("depth");
         }
         frontier = next;
     }
@@ -2707,12 +2827,11 @@ fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
         .map_err(|e| format!("写入 {relative}: {e}"))
 }
 
-fn stage_page(root: &Path, relative: &str, text: &str) -> Result<tempfile::TempPath, String> {
+fn output_target(root: &Path, relative: &str) -> Result<std::path::PathBuf, String> {
     if !safe_path(relative) {
         return Err("无效产物路径".into());
     }
     let target = root.join(relative);
-    let parent = target.parent().unwrap();
     let mut directory = root.to_path_buf();
     for part in Path::new(relative).parent().unwrap().components() {
         directory.push(part);
@@ -2727,6 +2846,12 @@ fn stage_page(root: &Path, relative: &str, text: &str) -> Result<tempfile::TempP
             Err(e) => return Err(e.to_string()),
         }
     }
+    Ok(target)
+}
+
+fn stage_page(root: &Path, relative: &str, text: &str) -> Result<tempfile::TempPath, String> {
+    let target = output_target(root, relative)?;
+    let parent = target.parent().unwrap();
     if target.is_dir() {
         return Err(format!("文件路径被目录占用: {relative}"));
     }
@@ -2784,21 +2909,29 @@ fn book_store(book_id: &str) -> String {
 }
 
 fn load_book(cwd: &Path, book_id: &str) -> Result<Book, String> {
+    let _lock = publication::lock(cwd, book_id)?;
+    load_locked(cwd, book_id)
+}
+
+fn snapshot(cwd: &Path, book_id: &str) -> Result<Book, String> {
     if !key(book_id) {
         return Err("无效的大纲 ID".into());
     }
     let raw = std::fs::read_to_string(cwd.join(book_store(book_id)))
         .map_err(|e| format!("读取大纲 {book_id}: {e}"))?;
-    let mut book: Book = decode(&raw)?;
+    let book: Book = decode(&raw)?;
     if book.schema_version != SCHEMA {
         return Err("不支持的大纲版本".into());
     }
+    Ok(book)
+}
+
+fn load_locked(cwd: &Path, book_id: &str) -> Result<Book, String> {
+    let mut book = snapshot(cwd, book_id)?;
     if book.review_sources.is_none() {
         if let Some(sources) = recover_review_sources(cwd, book_id, &book)? {
             book.review_sources = Some(sources);
             validate_book_materials(cwd, &book)?;
-            // Legacy readers may race to migrate the same book. The verified
-            // checkpoint yields the same snapshot, and readers see one complete file.
             atomic_write(cwd, &book_store(book_id), &encode(&book)?)?;
         }
     }
@@ -2906,8 +3039,35 @@ fn validate_book_materials(cwd: &Path, book: &Book) -> Result<(), String> {
     Ok(())
 }
 
+// Older reviewed outlines embedded a self-contained verification procedure
+// in the question. Keep it as such; do not invent reviewed stage labels.
+fn legacy_check(article: &Article) -> Option<Coverage> {
+    if article.coverage.is_some() || article.write_after.is_some() {
+        return None;
+    }
+    let (question, steps) = article.question.split_once("验证：")?;
+    let (question, steps) = (question.trim(), steps.trim());
+    if !content(question)
+        || !content(steps)
+        || ["上一篇", "上一章", "前一篇", "前文", "上篇", "前篇"]
+            .iter()
+            .any(|s| article.question.contains(s))
+    {
+        return None;
+    }
+    Some(Coverage {
+        stages: vec![],
+        condition: steps.into(),
+        observe: question.into(),
+    })
+}
+
 fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
     validate_book_materials(cwd, book)?;
+    plan_tasks(book_id, book, true)
+}
+
+fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, String> {
     let mut titles = BTreeMap::new();
     let mut earlier = HashSet::new();
     for chapter in chapters(book) {
@@ -2921,11 +3081,16 @@ fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
         let articles = chapter.articles.iter().map(|article| {
             let (md, html) = paths(book_id, &chapter.key, &article.key);
             let artifacts = if book.format == Format::Md { vec![md] } else { vec![md, html] };
-            let mut description = format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question);
-            if let Some(c) = &article.coverage {
+            let legacy = if upgrade { legacy_check(article) } else { None };
+            let mut description = format!("@book-article {book_id}/{}/{}",chapter.key,article.key);
+            if legacy.is_none() {
+                let _ = write!(description, "\n{}", article.question);
+            }
+            let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
+            if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {
                 let _ = write!(description, "\n验证条件为{}。观察目标为{}。", c.condition, c.observe);
             }
-            json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.writing_dependencies().iter().map(|id| &titles[id]).collect::<Vec<_>>()})
+            json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":deps.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
         }).collect::<Vec<_>>();
         json!({"title":format!("[章 {}] {}",chapter.key,chapter.title),"description":format!("@book-index docs/books/{book_id}/chapters/{}/README.md\n{}", chapter.key, chapter.goal),"task_type":"code2book_chapter","subtasks":articles})
     }).collect::<Vec<_>>();
@@ -2935,6 +3100,46 @@ fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
             &json!({"tasks":[{"title": book.outline.title, "description":format!("@book-index docs/books/{book_id}/README.md\n{}", book.outline.promise), "task_type":"code2book_book", "subtasks":items}]})
         )?
     ))
+}
+
+/// Refresh only a pending proposal that exactly matches the old generated
+/// tree. Never turn arbitrary submitted dependencies into an approved plan.
+pub fn refresh_pending_book(cwd: &Path, event: &mut Value) -> Result<(), String> {
+    if event["type"] != "PlanProposed" {
+        return Ok(());
+    }
+    let Some(id) = event["role_id"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("workflow:code2book_plan:"))
+        .filter(|id| key(id))
+    else {
+        return Ok(());
+    };
+    let book = snapshot(cwd, id)?;
+    if !outline_articles(&book.outline).any(|a| legacy_check(a).is_some()) {
+        return Ok(());
+    }
+    let old: Value = decode(&plan_tasks(id, &book, false)?)?;
+    // The event serializer may omit empty dependency lists.
+    let mut actual = event["tasks"].clone();
+    if let Some(chapters) = actual
+        .pointer_mut("/0/subtasks")
+        .and_then(Value::as_array_mut)
+    {
+        for chapter in chapters {
+            if let Some(articles) = chapter.get_mut("subtasks").and_then(Value::as_array_mut) {
+                for article in articles {
+                    if let Some(fields) = article.as_object_mut() {
+                        fields.entry("depends_on").or_insert_with(|| json!([]));
+                    }
+                }
+            }
+        }
+    }
+    if actual == old["tasks"] {
+        event["tasks"] = decode::<Value>(&plan_tasks(id, &book, true)?)?["tasks"].take();
+    }
+    Ok(())
 }
 
 /// Reconstruct the approved tree from a book's stable outline reference.
@@ -2947,7 +3152,30 @@ pub fn import_tree(cwd: &Path, outline_path: &str) -> Result<Value, String> {
     decode(&tasks(cwd, id, &load_book(cwd, id)?)?)
 }
 
+// A validated outline is already topologically ordered. Always recheck the
+// current receipt after processing its predecessors, including on retries.
+pub(crate) fn incremental_articles(cwd: &Path, id: &str) -> Result<Vec<String>, String> {
+    let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let book = load_book(&project, id)?;
+    let mut earlier = HashSet::new();
+    let mut topics = Vec::new();
+    for chapter in chapters(&book) {
+        for article in &chapter.articles {
+            check_article_plan(article, &earlier)?;
+            let topic = format!("{id}/{}/{}", chapter.key, article.key);
+            article_ref(&topic)?;
+            if !earlier.insert(&article.key) {
+                return Err("大纲中存在重复文章".into());
+            }
+            topics.push(topic);
+        }
+    }
+    Ok(topics)
+}
+
 fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {
+    let topic = topic.trim().strip_prefix("--force ").unwrap_or(topic);
     let value = topic
         .lines()
         .find_map(|line| {
@@ -3214,7 +3442,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
 mod publication;
 
 fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String> {
-    for (path, text) in index_pages(cwd, book_id, book, false) {
+    for (path, text) in index_pages(cwd, book_id, book, |_| false) {
         atomic_write(cwd, &path, &text)?;
     }
     Ok(())
@@ -3222,7 +3450,12 @@ fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String>
 
 // An explicit export has already loaded every approved article. Its navigation
 // must not depend on which files survived a previous export.
-fn index_pages(cwd: &Path, book_id: &str, book: &Book, complete: bool) -> Vec<(String, String)> {
+fn index_pages(
+    cwd: &Path,
+    book_id: &str,
+    book: &Book,
+    included: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
     let mut pages = Vec::new();
     let book_dir = format!("docs/books/{book_id}");
     let mut md = format!("# {}\n\n{}\n", book.outline.title, book.outline.promise);
@@ -3254,12 +3487,16 @@ fn index_pages(cwd: &Path, book_id: &str, book: &Book, complete: bool) -> Vec<(S
             let chapter_dir = cwd.join(&book_dir).join(&dir);
             for article in &chapter.articles {
                 let (md_file, html_file) = article_filenames(&article.key);
-                if complete || chapter_dir.join(&md_file).is_file() {
+                if included(&format!("{book_dir}/{dir}/{md_file}"))
+                    || chapter_dir.join(&md_file).is_file()
+                {
                     let _ = writeln!(section_md, "- [{}]({md_file})", article.title);
                 } else {
                     let _ = writeln!(section_md, "- {}（待发布）", article.title);
                 }
-                if complete || chapter_dir.join(&html_file).is_file() {
+                if included(&format!("{book_dir}/{dir}/{html_file}"))
+                    || chapter_dir.join(&html_file).is_file()
+                {
                     let _ = write!(
                         section_html,
                         "<li><a href=\"{html_file}\">{}</a></li>",
@@ -3294,8 +3531,6 @@ fn index_pages(cwd: &Path, book_id: &str, book: &Book, complete: bool) -> Vec<(S
     pages
 }
 
-static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn published_draft(book: &str, chapter: &str, article: &str) -> String {
     format!(".latte/code2book/{book}/published/{chapter}/{article}.json")
 }
@@ -3307,12 +3542,42 @@ fn verdict(result: Result<(), String>) -> String {
     }
 }
 
+// The operator opts in outside the checkout. The model supplies neither an
+// executable nor its arguments. Never hold the book lock during compilation.
+async fn configured_experiment(cwd: &Path, reference: &str) -> Result<(), String> {
+    let Some(config) = std::env::var_os("LATTE_BOOK_EXPERIMENT_CONFIG") else {
+        return Ok(());
+    };
+    let result = tokio::process::Command::new("python3")
+        .current_dir(cwd)
+        .args([
+            "-I",
+            "-c",
+            include_str!("../../scripts/book-experiment.py"),
+            reference,
+            "--auto",
+        ])
+        .arg(config)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("启动配置的实验失败：{e}"))?;
+    if !result.status.success() {
+        let details = String::from_utf8_lossy(&result.stderr);
+        let start = details.char_indices().rev().nth(800).map_or(0, |(i, _)| i);
+        return Err(format!("文章 {reference} 实验失败：{}", &details[start..]));
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute(
     action: Action,
     wf_id: &str,
     topic: &str,
     vars: &std::collections::HashMap<String, String>,
     ctx: &WorkflowRunContext,
+    workflow: &crate::workflow::WorkflowDef,
 ) -> Result<String, String> {
     let get = |name| {
         vars.get(name)
@@ -3337,7 +3602,14 @@ pub(crate) async fn execute(
                 .filter(|a| revised.as_ref().is_none_or(|keys| keys.contains(&a.key)))
                 .map(|a| a.source.symbol.clone())
                 .collect::<Vec<_>>();
-            let mut hints = caller_hints(cwd, &survey.revision, &roots).await;
+            let (hints, report) = review_graph(
+                cwd,
+                &survey.revision,
+                roots,
+                vars.get("outline_evidence").map(String::as_str),
+            )
+            .await;
+            evidence.insert("$graph".into(), report);
             for article in outline
                 .parts
                 .iter()
@@ -3369,7 +3641,7 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
-                if let Some(calls) = hints.remove(&article.source.symbol) {
+                if let Some(calls) = hints.get(&article.source.symbol) {
                     entry["caller_hints"] = json!(calls);
                 }
                 let mut risks = Vec::new();
@@ -3453,6 +3725,7 @@ pub(crate) async fn execute(
                 review_sources,
             };
             validate_book_materials(cwd, &book)?;
+            let _guard = publication::lock(cwd, wf_id)?;
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             atomic_write(cwd, &rel, &outline_markdown(&book))?;
             refresh_indices(cwd, wf_id, &book)?;
@@ -3473,22 +3746,12 @@ pub(crate) async fn execute(
         Action::Plan => tasks(cwd, topic.trim(), &load_book(cwd, topic.trim())?),
         Action::LoadArticle | Action::CheckArticle | Action::PublishArticle => {
             let (id, chapter, article) = article_ref(topic)?;
-            let book = load_book(cwd, id)?;
-            let mut material = material(cwd, topic, &book)?;
-            if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
-                let reference = format!("{id}/{chapter}/{article}");
-                material.experiment =
-                    Experiment::load(Path::new(&dir), &reference, &book.revision)?;
-            }
+            let reference = format!("{id}/{chapter}/{article}");
             if matches!(action, Action::LoadArticle) {
-                return encode(&material);
+                configured_experiment(cwd, &reference).await?;
             }
-            let checked = validate_draft(get("article_draft")?, &material);
-            if matches!(action, Action::CheckArticle) {
-                return Ok(verdict(checked.map(|_| ())));
-            }
-            let draft = checked?;
-            let (md, html) = render_article(&material, &draft);
+            let _guard = publication::lock(cwd, id)?;
+            let book = load_locked(cwd, id)?;
             let (md_path, html_path) = paths(id, chapter, article);
             if let Some(allowed) = ctx.artifact_paths.as_ref() {
                 if !allowed.contains(&md_path)
@@ -3497,7 +3760,6 @@ pub(crate) async fn execute(
                     return Err("文章发布路径超出任务的写入范围".into());
                 }
             }
-            let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
             use std::sync::atomic::Ordering;
             if ctx.cancel_flag.load(Ordering::SeqCst)
                 || ctx
@@ -3507,21 +3769,53 @@ pub(crate) async fn execute(
             {
                 return Err("运行已取消".into());
             }
-            if book.format != Format::Md {
-                atomic_write(cwd, &html_path, &html)?;
+            if !matches!(action, Action::CheckArticle) {
+                publication::recover(cwd, id, &book)?;
             }
-            atomic_write(cwd, &md_path, &md)?;
-            let mut published = json!(draft);
-            published["_approval_sha256"] = json!(publication::approval(&material, &draft)?);
-            if let Some(record) = &material.experiment {
-                published["_verified_experiment"] = json!(record);
+            let mut material = material(cwd, topic, &book)?;
+            if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
+                material.experiment =
+                    Experiment::load(Path::new(&dir), &reference, &book.revision)?;
             }
-            atomic_write(
-                cwd,
-                &published_draft(id, chapter, article),
-                &encode(&published)?,
-            )?;
-            refresh_indices(cwd, id, &book)?;
+            let policy = format!("{:?}", workflow.steps);
+            let inputs = publication::write_inputs(cwd, id, &book, article, &material, &policy)?;
+            if matches!(action, Action::LoadArticle) {
+                if workflow.name == ARTICLE_WORKFLOW
+                    && matches!(
+                        workflow.steps.last().and_then(|step| step.book_action),
+                        Some(Action::PublishArticle)
+                    )
+                    && !topic.trim().starts_with("--force ")
+                    && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs)?
+                {
+                    return Ok(format!(
+                        "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path})",
+                        material.title
+                    ));
+                }
+                if material.coverage.is_none() {
+                    material.coverage = outline_articles(&book.outline)
+                        .find(|a| a.key == article)
+                        .and_then(legacy_check);
+                }
+                let mut payload = json!(material);
+                payload["_write_inputs"] = json!(inputs);
+                return encode(&payload);
+            }
+            if let Some(raw) = vars.get("material") {
+                if decode::<Value>(raw)?
+                    .get("_write_inputs")
+                    .is_some_and(|expected| expected != &inputs)
+                {
+                    return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
+                }
+            }
+            let checked = validate_draft(get("article_draft")?, &material);
+            if matches!(action, Action::CheckArticle) {
+                return Ok(verdict(checked.map(|_| ())));
+            }
+            let draft = checked?;
+            publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs)?;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",
                 material.title
@@ -3533,6 +3827,25 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod outline_repair_tests {
     use super::*;
+
+    #[test]
+    fn request_reuse_needs_exact_article_symbol_path_and_contained_range() {
+        let snippets =
+            json!({"alloc":[{"source":{"path":"a.c","symbol":"alloc","start":4,"end":10}}]});
+        let mut r: EvidenceRequest = serde_json::from_value(
+            json!({"article":"alloc","symbol":"alloc","path":"a.c","lines":{"start":5,"end":10}}),
+        )
+        .unwrap();
+        assert!(covered_request(&r, &snippets));
+        r.lines.as_mut().unwrap().end = 11;
+        assert!(!covered_request(&r, &snippets));
+        r.lines.as_mut().unwrap().end = 9;
+        r.path = Some("b.c".into());
+        assert!(!covered_request(&r, &snippets));
+        r.path = Some("a.c".into());
+        r.article = "different".into();
+        assert!(!covered_request(&r, &snippets));
+    }
 
     #[test]
     fn coverage_requires_entry_branches_state_and_observable_results() {
@@ -3598,6 +3911,40 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn legacy_preview_only_updates_an_unchanged_generated_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let article = |id: &str, after: Vec<&str>| {
+            json!({"key":id,"title":"入口","question":"返回多少？验证：读取返回值",
+            "source":{"path":"src/a.c","symbol":"entry","start":1,"end":2},"after":after})
+        };
+        let book:Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":"abc","format":"both","review_sources":{},
+            "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("one",vec![]),article("two",vec!["one"])]}]}]}})).unwrap();
+        atomic_write(cwd, &book_store("book"), &encode(&book).unwrap()).unwrap();
+        let old: Value = decode(&plan_tasks("book", &book, false).unwrap()).unwrap();
+        let mut event = json!({"type":"PlanProposed","role_id":"workflow:code2book_plan:book","tasks":old["tasks"]});
+        let articles = &mut event["tasks"][0]["subtasks"][0]["subtasks"];
+        articles[0].as_object_mut().unwrap().remove("depends_on");
+        assert_eq!(articles[1]["depends_on"].as_array().unwrap().len(), 1);
+        let mut edited = event.clone();
+        edited["tasks"][0]["title"] = json!("手动修改");
+        let before = edited.clone();
+        refresh_pending_book(cwd, &mut edited).unwrap();
+        assert_eq!(edited, before);
+        refresh_pending_book(cwd, &mut event).unwrap();
+        let second = &event["tasks"][0]["subtasks"][0]["subtasks"][1];
+        assert_eq!(second["depends_on"], json!([]));
+        assert!(
+            second["description"]
+                .as_str()
+                .unwrap()
+                .contains("观察目标为返回多少")
+        );
+        assert_eq!(snapshot(cwd, "book").unwrap().outline, book.outline);
+    }
+
+    #[test]
     fn reading_order_and_writing_order_are_independent() {
         let mut article: Article = serde_json::from_value(json!({
             "key":"free","title":"释放","question":"何时释放？","after":["alloc"],
@@ -3607,6 +3954,13 @@ mod outline_repair_tests {
         let alloc = "alloc".to_string();
         let earlier = HashSet::from([&alloc]);
         assert_eq!(article.writing_dependencies(), ["alloc"]);
+        assert!(legacy_check(&article).is_none());
+        article.question = "何时释放？验证：沿用上一篇的指针".into();
+        assert!(legacy_check(&article).is_none());
+        article.question = "何时释放？验证：独立申请一块内存并释放".into();
+        assert_eq!(legacy_check(&article).unwrap().observe, "何时释放？");
+        article.write_after = Some(vec![alloc.clone()]);
+        assert!(legacy_check(&article).is_none());
         article.write_after = Some(vec![]);
         assert!(article.writing_dependencies().is_empty());
         assert_eq!(article.after, ["alloc"]);
@@ -3642,7 +3996,20 @@ mod outline_repair_tests {
         .unwrap();
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         std::fs::write(file, "void decay(void) { changed(); }").unwrap();
-        let hints = caller_hints(cwd, revision.trim(), &["leaf".into()]).await;
+        let roots = vec!["leaf".to_string(), "leaf".to_string()];
+        let (hints, report) = review_graph(cwd, revision.trim(), roots.clone(), None).await;
+        assert_eq!(report["covered"], 1);
+        assert_eq!(report["total"], 1);
+        assert_eq!(report["max_depth"], 5);
+        assert_eq!(report["limits"], json!(["depth"]));
+        let checkpoint=json!({"$graph":report,"entry":{"source":{"symbol":"leaf"},"caller_hints":hints["leaf"]}}).to_string();
+        let (from_cache, hit) =
+            review_graph(cwd, revision.trim(), roots.clone(), Some(&checkpoint)).await;
+        assert_eq!(from_cache, hints);
+        assert_eq!(hit["cached"], true);
+        assert!(!evidence_for_review(&checkpoint, None).contains("$graph"));
+        let (_, miss) = review_graph(cwd, "unavailable", roots, Some(&checkpoint)).await;
+        assert_eq!(miss["cached"], false);
         assert_eq!(hints["leaf"].len(), 5);
         assert_eq!(hints["leaf"][4]["caller"], "entry");
         assert_eq!(hints["leaf"][4]["depth"], 5);

@@ -655,6 +655,7 @@ tools = ["read"]
 ''')
             (tmp / "agents.toml").write_text("\n".join(roles))
             env = dict(os.environ, LATTE_HOME=str(home))
+            env.pop("LATTE_BOOK_EXPERIMENT_CONFIG", None)
             env.pop("LATTE_BOOK_EXPERIMENT_DIR", None)
             cwd = ROOT if args.current_project else tmp / "checkout"
             if cwd != ROOT:
@@ -710,13 +711,32 @@ tools = ["read"]
                     probe = tmp / "probe"
                     probe.write_text("#!/bin/sh\nread name\ngrep -q \"fn $name(\" " + SOURCE_A + " && echo found\n")
                     probe.chmod(0o700)
-                    subprocess.run(["python3", str(ROOT / "scripts/book-experiment.py"),
-                        f"{book_id}/chat-entry/receive-command", "--probe", str(probe),
-                        "--input", "chat_command", "--expect", "found"], cwd=cwd, env=env, check=True)
+                    reference = f"{book_id}/chat-entry/receive-command"
+                    probe_config = tmp / "experiments.json"
+                    probe_config.write_text(json.dumps({reference: dict(
+                        repo=str(cwd.resolve()), revision=json.loads(saved_snapshot)["revision"],
+                        probe=str(probe), probe_sha256=hashlib.sha256(probe.read_bytes()).hexdigest(),
+                        input="chat_command", expect="found")}))
+                    env["LATTE_BOOK_EXPERIMENT_CONFIG"] = str(probe_config)
                 for chapter, article, *_ in LESSONS:
                     call_chat(args.bin.resolve(), cwd, models, env, f"/book-write {book_id}/{chapter}/{article}")
                 book = cwd / "docs/books" / book_id
             verify(book, args.web, measured=not (args.web or args.current_project))
+            if not (args.web or args.current_project):
+                receipt = tmp / "receipts" / f"{reference}.json"
+                measured_at = receipt.stat().st_mtime_ns
+                before_reuse = Mock.counts.copy()
+                page = book / "chapters/chat-entry/receive-command.html"
+                expected_page = page.read_bytes()
+                page.unlink()
+                reuse_log = call_chat(args.bin.resolve(), cwd, models, env, f"/book-write {reference}")
+                assert "已复用验收稿" in reuse_log and page.read_bytes() == expected_page, reuse_log[-1800:]
+                pages_before = {p: p.stat().st_mtime_ns for p in book.rglob("*") if p.is_file()}
+                batch = call_chat(args.bin.resolve(), cwd, models, env, f"/book-write --incremental {book.name}")
+                assert batch.count("已复用验收稿") >= len(LESSONS), batch[-1800:]
+                assert all(p.stat().st_mtime_ns == old for p, old in pages_before.items())
+                assert receipt.stat().st_mtime_ns == measured_at and Mock.counts == before_reuse, Mock.counts
+            env.pop("LATTE_BOOK_EXPERIMENT_CONFIG", None)
             env.pop("LATTE_BOOK_EXPERIMENT_DIR", None)
             before_export = {k: v for k, v in Mock.counts.items() if k != "other"}
             article_html = book / "chapters/dispatch-work/index.article.html"
@@ -773,6 +793,20 @@ tools = ["read"]
             assert Mock.counts["outline-patch"] == (4 if args.web else 2), Mock.counts
             assert Mock.counts["scoped-review"] == (6 if args.web else 2), Mock.counts
             assert [Mock.counts[lesson[1]] for lesson in LESSONS] == [2, 1, 1, 2], Mock.counts
+            if not (args.web or args.current_project):
+                # Changing one approved probe must invalidate only its article.
+                env["LATTE_BOOK_EXPERIMENT_DIR"] = str(tmp / "receipts")
+                env["LATTE_BOOK_EXPERIMENT_CONFIG"] = str(probe_config)
+                probe.write_text(probe.read_text() + "# revised implementation\n")
+                policy = json.loads(probe_config.read_text())
+                policy[reference]["probe_sha256"] = hashlib.sha256(probe.read_bytes()).hexdigest()
+                probe_config.write_text(json.dumps(policy))
+                previous = Mock.counts.copy()
+                call_chat(args.bin.resolve(), cwd, models, env, f"/book-write --incremental {book.name}")
+                assert Mock.counts - previous == {"receive-command": 1, "article-review": 1}, Mock.counts
+                previous = Mock.counts.copy()
+                call_chat(args.bin.resolve(), cwd, models, env, f"/book-write --force {reference}")
+                assert Mock.counts - previous == {"receive-command": 1, "article-review": 1}, Mock.counts
             print(f"PASS {book} {dict(Mock.counts)}")
     finally:
         server.shutdown()

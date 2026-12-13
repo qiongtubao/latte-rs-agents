@@ -2,6 +2,216 @@
 use super::*;
 use ring::digest::{SHA256, digest};
 
+// Hold the open descriptor across the entire read/modify/write sequence.
+// The file is never unlinked: all CLI and Web processes lock the same inode.
+pub(super) fn lock(cwd: &Path, id: &str) -> Result<std::fs::File, String> {
+    if !key(id) {
+        return Err("无效的大纲 ID".into());
+    }
+    let path = output_target(cwd, &format!(".latte/code2book/{id}/publication.lock"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("打开书籍发布锁失败：{e}"))?;
+    file.lock().map_err(|e| format!("锁定书籍失败：{e}"))?;
+    Ok(file)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    topic: String,
+    receipt: Value,
+}
+
+fn journal(id: &str) -> String {
+    format!(".latte/code2book/{id}/pending-publication.json")
+}
+
+// Bind reuse to the writer/reviewer policy and the actual upstream receipts.
+// Reading prerequisites only supply titles (already captured in Material).
+pub(super) fn write_inputs(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    key: &str,
+    m: &Material,
+    policy: &str,
+) -> Result<String, String> {
+    let article = outline_articles(&book.outline)
+        .find(|a| a.key == key)
+        .ok_or("找不到文章")?;
+    let mut dependencies = BTreeMap::new();
+    if legacy_check(article).is_none() {
+        for dep in article.writing_dependencies() {
+            let chapter = chapters(book)
+                .find(|c| c.articles.iter().any(|a| a.key == *dep))
+                .ok_or_else(|| format!("缺少写作依赖 {dep}"))?;
+            let path = published_draft(id, &chapter.key, dep);
+            let digest = match std::fs::read(cwd.join(&path)) {
+                Ok(bytes) => Some(sha256(&bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("读取写作依赖 {path} 失败：{e}")),
+            };
+            dependencies.insert(dep, digest);
+        }
+    }
+    Ok(sha256(
+        compact(&(id, key, m, dependencies, sha256(policy.as_bytes())))?.as_bytes(),
+    ))
+}
+
+pub(super) fn reuse(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    chapter: &str,
+    article: &str,
+    m: &Material,
+    inputs: &str,
+) -> Result<bool, String> {
+    let path = published_draft(id, chapter, article);
+    let raw = match std::fs::read_to_string(cwd.join(&path)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("读取验收稿 {path} 失败：{e}")),
+    };
+    let receipt: Value = decode(&raw)?;
+    if receipt["_write_inputs"] != inputs {
+        return Ok(false);
+    }
+    let draft = validate_draft(&raw, m)?;
+    if receipt["_approval_sha256"] != approval(m, &draft)?
+        || receipt["_verified_experiment"] != json!(m.experiment)
+    {
+        return Err("验收稿与摘要不符，请检查后使用 /book-write --force 重写".into());
+    }
+    let pending = Pending {
+        topic: format!("{id}/{chapter}/{article}"),
+        receipt,
+    };
+    commit(cwd, id, book, &pending, m, &draft)?;
+    Ok(true)
+}
+
+pub(super) fn publish(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    chapter: &str,
+    article: &str,
+    material: &Material,
+    draft: &Draft,
+    inputs: &str,
+) -> Result<(), String> {
+    let mut receipt = json!(draft);
+    receipt["_write_inputs"] = json!(inputs);
+    receipt["_approval_sha256"] = json!(approval(material, draft)?);
+    if let Some(record) = &material.experiment {
+        receipt["_verified_experiment"] = json!(record);
+    }
+    let pending = Pending {
+        topic: format!("{id}/{chapter}/{article}"),
+        receipt,
+    };
+    commit(cwd, id, book, &pending, material, draft)
+}
+
+// The journal is the commit decision. Rebuild paths from validated keys and
+// regenerate the indexes, never replay arbitrary paths from the filesystem.
+pub(super) fn recover(cwd: &Path, id: &str, book: &Book) -> Result<(), String> {
+    let raw = match std::fs::read(cwd.join(journal(id))) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let pending: Pending =
+        serde_json::from_slice(&raw).map_err(|e| format!("读取未完成发布失败：{e}"))?;
+    let mut m = material(cwd, &pending.topic, book)?;
+    let (draft, signature) = approved(&pending.topic, &mut m, &encode(&pending.receipt)?)?;
+    if pending.receipt["_approval_sha256"] != signature {
+        return Err("未完成发布缺少验收摘要".into());
+    }
+    commit(cwd, id, book, &pending, &m, &draft)
+}
+
+fn commit(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    pending: &Pending,
+    m: &Material,
+    draft: &Draft,
+) -> Result<(), String> {
+    let (owner, chapter, article) = article_ref(&pending.topic)?;
+    if owner != id {
+        return Err("未完成发布所属书籍不匹配".into());
+    }
+    let (md_path, html_path) = paths(id, chapter, article);
+    let (md, html) = render_article(m, draft);
+    let indexes = index_pages(cwd, id, book, |path| {
+        path == md_path || (book.format != Format::Md && path == html_path)
+    });
+    let mut pages = vec![
+        (
+            published_draft(id, chapter, article),
+            encode(&pending.receipt)?,
+        ),
+        (md_path, md),
+    ];
+    if book.format != Format::Md {
+        pages.push((html_path, html));
+    }
+    pages.extend(indexes);
+    // Keep unchanged pages and approval receipts stable on incremental runs.
+    // Check ancestors before reading so a symlink cannot bypass staging.
+    let mut changed = Vec::new();
+    for (path, body) in pages {
+        let target = output_target(cwd, &path)?;
+        if target
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == body.len() as u64)
+            && std::fs::read(&target).is_ok_and(|old| old == body.as_bytes())
+        {
+            continue;
+        }
+        changed.push((path, body));
+    }
+    if changed.is_empty() && !cwd.join(journal(id)).exists() {
+        return Ok(());
+    }
+    let staged = stage_all(cwd, changed)?;
+    let marker = journal(id);
+    atomic_write(cwd, &marker, &encode(pending)?)?;
+    install(cwd, staged)?;
+    std::fs::remove_file(cwd.join(marker)).map_err(|e| format!("清理发布记录失败：{e}"))
+}
+
+type Staged = Vec<(String, tempfile::TempPath)>;
+
+fn stage_all(cwd: &Path, pages: Vec<(String, String)>) -> Result<Staged, String> {
+    pages
+        .into_iter()
+        .map(|(path, body)| {
+            let file = stage_page(cwd, &path, &body).map_err(|e| format!("{path}：{e}"))?;
+            Ok((path, file))
+        })
+        .collect()
+}
+
+fn install(cwd: &Path, staged: Staged) -> Result<(), String> {
+    for (path, file) in staged {
+        file.persist(cwd.join(&path))
+            .map_err(|e| format!("发布 {path}：{e}"))?;
+    }
+    Ok(())
+}
+
 fn sha256(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
         .as_ref()
@@ -12,6 +222,26 @@ fn sha256(bytes: &[u8]) -> String {
 
 pub(super) fn approval(material: &Material, draft: &Draft) -> Result<String, String> {
     Ok(sha256(compact(&(material, draft))?.as_bytes()))
+}
+
+fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, String), String> {
+    let saved: Value = decode(raw)?;
+    if let Some(record) = saved.get("_verified_experiment") {
+        let record: Experiment =
+            serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
+        record.check(input, &material.revision)?;
+        material.experiment = Some(record);
+    }
+    let draft = validate_draft(raw, material).map_err(|e| format!("{input}：{e}"))?;
+    let signature = approval(material, &draft)?;
+    // Legacy drafts predate the digest and still pass the full draft checks.
+    if saved
+        .get("_approval_sha256")
+        .is_some_and(|s| s != &signature)
+    {
+        return Err(format!("{input} 的材料或正文与验收版本不符，请重新审阅"));
+    }
+    Ok((draft, signature))
 }
 
 struct Exporter {
@@ -119,22 +349,7 @@ impl Edition {
                     &article.key,
                 )))
                 .map_err(|e| format!("文章 {input} 还没有可导出的审核稿：{e}"))?;
-                let saved: Value = decode(&raw)?;
-                if let Some(record) = saved.get("_verified_experiment") {
-                    let record: Experiment =
-                        serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
-                    record.check(&input, &book.revision)?;
-                    material.experiment = Some(record);
-                }
-                let draft = validate_draft(&raw, &material).map_err(|e| format!("{input}：{e}"))?;
-                let signature = approval(&material, &draft)?;
-                // Legacy drafts predate the digest and still pass the full draft checks.
-                if saved
-                    .get("_approval_sha256")
-                    .is_some_and(|s| s != &signature)
-                {
-                    return Err(format!("{input} 的材料或正文与验收版本不符，请重新审阅"));
-                }
+                let (draft, signature) = approved(&input, &mut material, &raw)?;
                 edition.articles.insert(input, signature);
                 let mut sources = Vec::new();
                 let mut source = |path: &str, start: usize, code: &[String]| {
@@ -166,7 +381,7 @@ impl Edition {
                 }
             }
         }
-        edition.pages.extend(index_pages(cwd, id, book, true));
+        edition.pages.extend(index_pages(cwd, id, book, |_| true));
         Ok(edition)
     }
 
@@ -207,14 +422,15 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
     let name = name.trim();
     let format: Format =
         serde_json::from_value(json!(name)).map_err(|_| "格式应为 md、html 或 both")?;
-    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock(cwd, id)?;
     let retry = format!("/book-export {id} {name}");
     let status = format!(".latte/code2book/{id}/exports/{name}.json");
     let root = format!("docs/books/{id}");
     let mut record =
         json!({"schema_version":SCHEMA,"book":id,"format":format,"retry":retry,"status":"running"});
     let result = (|| -> Result<(), String> {
-        let mut book = load_book(cwd, id)?;
+        let mut book = load_locked(cwd, id)?;
+        recover(cwd, id, &book)?;
         book.format = format;
         record["revision"] = json!(book.revision);
         let edition = Edition::assemble(cwd, id, &book)?;
@@ -229,16 +445,7 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
                 .collect::<BTreeMap<_, _>>()
         );
         atomic_write(cwd, &status, &encode(&record)?)?;
-        // Close staging handles before the next page, even for large books.
-        let mut staged = Vec::new();
-        for (path, body) in edition.pages {
-            let file = stage_page(cwd, &path, &body).map_err(|e| format!("{path}：{e}"))?;
-            staged.push((path, file));
-        }
-        for (path, file) in staged {
-            file.persist(cwd.join(&path))
-                .map_err(|e| format!("发布 {path}：{e}"))?;
-        }
+        install(cwd, stage_all(cwd, edition.pages)?)?;
         record["status"] = json!("completed");
         atomic_write(cwd, &status, &encode(&record)?)
     })();
@@ -258,6 +465,119 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_lock_excludes_another_process_but_not_another_book() {
+        const CHILD: &str = "LATTE_TEST_PUBLICATION_LOCK_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let cwd = Path::new(&dir);
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(cwd.join(".latte/code2book/sample/publication.lock"))
+                .unwrap();
+            assert!(matches!(
+                f.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let _other = lock(cwd, "other").unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path(), "sample").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::book_lock_excludes_another_process_but_not_another_book",
+                    module_path!().split_once("::").unwrap().1
+                ),
+            ])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        drop(held);
+        let _again = lock(dir.path(), "sample").unwrap();
+    }
+
+    #[test]
+    fn article_preflight_and_interrupted_publication_are_recoverable() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::write(cwd.join("a.c"), "int alloc(void) { return 64; }\n").unwrap();
+        git(cwd, &["add", "a.c"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "test",
+            ],
+        )
+        .unwrap();
+        let rev = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let book:Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":rev.trim(),"format":"both","review_sources":{},
+            "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[{"key":"alloc","title":"分配","question":"返回多少？验证：读取返回值","source":{"path":"a.c","symbol":"alloc","start":1,"end":1}}]}]}]}})).unwrap();
+        let topic = "book/sample/alloc";
+        let m = material(cwd, topic, &book).unwrap();
+        let text = "核对源码与返回的结果是否一致";
+        let draft=validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"1":text},"introduction":text,"explanation":text,
+            "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text}).to_string(),&m).unwrap();
+        let receipt = cwd.join(published_draft("book", "sample", "alloc"));
+        let (md, html) = paths("book", "sample", "alloc");
+        let index = cwd.join("docs/books/book/index.html");
+        std::fs::create_dir_all(&index).unwrap();
+        assert!(publish(cwd, "book", &book, "sample", "alloc", &m, &draft, "test").is_err());
+        assert!(!receipt.exists() && !cwd.join(&md).exists() && !cwd.join(&html).exists());
+        std::fs::remove_dir(&index).unwrap();
+        let mut saved = json!(draft);
+        saved["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        let marker = journal("book");
+        let pending = Pending {
+            topic: topic.into(),
+            receipt: saved,
+        };
+        atomic_write(cwd, &marker, &encode(&pending).unwrap()).unwrap();
+        atomic_write(cwd, &md, "interrupted").unwrap();
+        recover(cwd, "book", &book).unwrap();
+        assert!(receipt.is_file() && index.is_file() && !cwd.join(marker).exists());
+        let (expected_md, expected_html) = render_article(&m, &draft);
+        assert_eq!(std::fs::read_to_string(cwd.join(md)).unwrap(), expected_md);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(html)).unwrap(),
+            expected_html
+        );
+        recover(cwd, "book", &book).unwrap();
+    }
+
+    #[test]
+    fn incremental_writing_tracks_explicit_dependencies_and_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let article = |key: &str, deps: Vec<&str>| json!({"key":key,"title":"示例","question":"验证什么","write_after":deps,"source":{"path":"a.c","symbol":"alloc","start":1,"end":1}});
+        let book:Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":"abc","format":"md","review_sources":{},
+            "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("first",vec![]),article("second",vec!["first"]),article("third",vec![])]}]}]}})).unwrap();
+        let mut m:Material=serde_json::from_value(json!({"revision":"abc","title":"分配","question":"分配多少",
+            "chapter_goal":"观察","previous":[],"code":["alloc()"],"start_line":1,"source_path":"a.c","symbol":"alloc"})).unwrap();
+        let signature =
+            |key, policy, m: &Material| write_inputs(cwd, "book", &book, key, m, policy).unwrap();
+        let downstream = signature("second", "v1", &m);
+        let independent = signature("third", "v1", &m);
+        atomic_write(cwd, &published_draft("book", "sample", "first"), "changed").unwrap();
+        assert_ne!(downstream, signature("second", "v1", &m));
+        assert_eq!(independent, signature("third", "v1", &m));
+        assert_ne!(independent, signature("third", "v2", &m));
+        m.code.push("return 1;".into());
+        assert_ne!(independent, signature("third", "v1", &m));
+    }
 
     #[test]
     fn offline_navigation_ignores_code_and_rejects_missing_or_cross_format_links() {

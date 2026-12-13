@@ -750,6 +750,11 @@ pub async fn pending_dialog_events_json(
             }
         }
     }
+    for event in &mut out {
+        if let Err(error) = latte_agent_core::code2book::refresh_pending_book(&b.cwd, event) {
+            eprintln!("[book-plan] unable to refresh pending preview: {error}");
+        }
+    }
     Ok(out)
 }
 
