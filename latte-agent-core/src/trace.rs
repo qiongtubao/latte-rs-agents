@@ -361,6 +361,12 @@ pub enum TraceEvent {
         #[serde(default)]
         usage: CallUsage,
     },
+    /// Measured transport metadata only. Bytes are not provider token usage.
+    ModelProgress {
+        meta: TraceMeta,
+        event: String,
+        snapshot: latte_ai::stream_probe::StreamSnapshot,
+    },
     ModelRawOut {
         meta: TraceMeta,
         raw_content: String,
@@ -892,6 +898,7 @@ impl TraceEvent {
             | TraceEvent::ModelCall { meta, .. }
             | TraceEvent::ModelRawOut { meta, .. }
             | TraceEvent::ModelDelta { meta, .. }
+            | TraceEvent::ModelProgress { meta, .. }
             | TraceEvent::ModelCallSlow { meta, .. }
             | TraceEvent::ParseToolCalls { meta, .. }
             | TraceEvent::ToolExec { meta, .. }
@@ -922,6 +929,7 @@ impl TraceEvent {
             TraceEvent::ModelCall { .. } => "ModelCall",
             TraceEvent::ModelRawOut { .. } => "ModelRawOut",
             TraceEvent::ModelDelta { .. } => "ModelDelta",
+            TraceEvent::ModelProgress { .. } => "ModelProgress",
             TraceEvent::ModelCallSlow { .. } => "ModelCallSlow",
             TraceEvent::ParseToolCalls { .. } => "ParseToolCalls",
             TraceEvent::ToolExec { .. } => "ToolExec",
@@ -986,6 +994,9 @@ impl TraceEvent {
                 usage.input_tokens,
                 usage.output_tokens,
                 usage.cache_read_tokens
+            ),
+            TraceEvent::ModelProgress { event, snapshot, .. } => format!(
+                "{} {} {} {}ms", snapshot.model_id, event, snapshot.phase, snapshot.elapsed_ms
             ),
             TraceEvent::ModelRawOut { raw_content, .. } => format!("{}", raw_content),
             TraceEvent::ModelDelta { delta, .. } => format!("delta: {}", delta),
@@ -1293,6 +1304,18 @@ impl TraceEvent {
                 tokens_out: None,
                 tokens_think: None,
                 detail: String::new(),
+            },
+            TraceEvent::ModelProgress { event, snapshot, .. } => IndexLine {
+                turn: meta.turn,
+                ts: meta.ts.clone(),
+                role: meta.role.clone(),
+                kind: "ModelProgress".into(),
+                model_id: Some(snapshot.model_id.clone()),
+                latency_ms: Some(snapshot.elapsed_ms),
+                tokens_in: None,
+                tokens_out: None,
+                tokens_think: None,
+                detail: format!("{event} {}", snapshot.phase),
             },
             TraceEvent::ModelCallSlow {
                 model_id,
@@ -1866,6 +1889,7 @@ impl TraceSink for ScopedSink {
             | TraceEvent::ModelCall { meta, .. }
             | TraceEvent::ModelRawOut { meta, .. }
             | TraceEvent::ModelDelta { meta, .. }
+            | TraceEvent::ModelProgress { meta, .. }
             | TraceEvent::ModelCallSlow { meta, .. }
             | TraceEvent::ParseToolCalls { meta, .. }
             | TraceEvent::ToolExec { meta, .. }

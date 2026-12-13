@@ -6110,6 +6110,13 @@ impl AgentRunner {
                     }
                 }
             };
+            if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::finish_current() {
+                self.sink.emit(TraceEvent::ModelProgress {
+                    meta: meta.refreshed(),
+                    event: "completed".into(),
+                    snapshot,
+                });
+            }
             drop(model_io);
             let latency_ms = chat_start.elapsed().as_millis() as u64;
 

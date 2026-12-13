@@ -250,7 +250,11 @@ class Mock(BaseHTTPRequestHandler):
                     assert "PASS 与 EVIDENCE 冲突" in prompt
                 content = f"VERDICT: PASS\nEVIDENCE: import-plan import_tasks {SOURCE_B}"
             elif "读完能掌握各个模块、插件扩展和工作流执行全过程" in prompt:
-                content = "VERDICT: REJECT\nREVISE: ALL\n书名和目标承诺覆盖整个项目，证据只支持一次看板任务。改成从 Chat 到看板，并保留四篇的具体操作。"
+                # GLM sometimes returns both a singleton "all" list and revision
+                # conditions. Accept these locally without spending a correction call.
+                content = json.dumps(dict(status="revise", scope=["all"],
+                    reason="书名和目标承诺覆盖整个项目，证据只支持一次看板任务。",
+                    conditions=["改成从 Chat 到看板，并保留四篇的具体操作。"]), ensure_ascii=False)
             else:
                 content = f"VERDICT: REJECT\nREVISE: import-plan\nEVIDENCE: import-plan import_tasks {SOURCE_B}\nscope fixture：导入篇应补齐处理器调用之后写入看板的关键行。"
         else:
@@ -278,6 +282,7 @@ base_url = "http://127.0.0.1:{port}"
 api_key = "local-fixture"
 context_window = 64000
 max_tokens = 4096
+timeout_secs = 300
 ''')
     return "\n".join(blocks) + '''\n[models.tiers]
 premium = "deepseek-v4-flash"
@@ -459,6 +464,14 @@ def web_flow(binary, cwd, models, env, book_store):
                 and "执行超时" in event.get("summary", "")
             ), None), "local repair did not reach its timeout")
             assert not list(book_store.glob("*/outline.json")), "a timed-out repair must not publish"
+            assert "尚未收到响应头" in repair_timeout["summary"], repair_timeout
+            timeout_id = next(event["sub_id"] for event in api(history_url)
+                              if event["type"] == "RoleFinished" and event["status"] == "timeout")
+            trace = (session_log.with_suffix("") / f"{timeout_id}.jsonl").read_text().splitlines()
+            snapshot = next(event["ModelProgress"]["snapshot"] for event in map(json.loads, trace)
+                            if event.get("ModelProgress", {}).get("event") == "timeout")
+            assert snapshot["phase"] == "waiting_headers" and snapshot["first_progress_ms"] is None
+            assert snapshot["model_id"] == "deepseek-v4-flash" and snapshot["request"] == 1
             assert any(event["type"] == "TimeoutWarning" and event["role_id"] == "tech_writer"
                        and event["soft_timeout_secs"] == 2 and event["hard_timeout_secs"] == 3
                        for event in api(history_url)), "custom soft warning was not delivered before the hard stop"
@@ -502,6 +515,14 @@ def web_flow(binary, cwd, models, env, book_store):
             plan = wait(lambda: next((p for p in api(f"/api/chat/pending-prompts?id={sid}") if p["type"] == "PlanProposed"), None), "Chat did not submit plan")
             assert book_id in plan["plan_id"], plan["plan_id"]
             history = api(history_url)
+            review_limits = [event["detail"] for event in history
+                             if event["type"] == "RoleStarted" and event["role_id"] == "reviewer"]
+            assert review_limits and all("hard_timeout_secs=900" in detail for detail in review_limits)
+            # Both the resumed patch and its corrective call must get the grant.
+            assert sum(event["type"] == "RoleStarted" and event["role_id"] == "tech_writer"
+                       and "hard_timeout_secs=12)" in event["detail"] for event in history) == 2
+            assert any(event["type"] == "Status" and "模型链最长等待窗口为 300 秒" in event["message"]
+                       for event in history)
             outline_runs = {
                 event["wf_id"] for event in history
                 if event["type"] == "WorkflowStarted" and event["name"] == "book_outline"
@@ -601,7 +622,7 @@ def main():
             if args.web:
                 outline = (ROOT / "config/workflows/book_outline.toml").read_text()
                 (home / "workflows.d" / "book_outline.toml").write_text(
-                    outline.replace("soft_timeout_secs = 120\nhard_timeout_secs = 300", "soft_timeout_secs = 2\nhard_timeout_secs = 3", 1)
+                    outline.replace('id = "draft"', 'id = "draft"\nsoft_timeout_secs = 2\nhard_timeout_secs = 3', 1)
                 )
             models = tmp / "models.toml"
             models.write_text(config(server.server_port))

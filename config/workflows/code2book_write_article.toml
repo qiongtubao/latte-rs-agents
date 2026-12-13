@@ -13,8 +13,6 @@ id = "write"
 role = "tech_writer"
 no_advisor = true
 max_tool_calls = 0
-soft_timeout_secs = 90
-hard_timeout_secs = 300
 output_key = "article_draft"
 task = '''为只写过简单程序的读者写一篇文章，解释材料中的 question。从一个日常或可操作例子开场，先把会用到的专业词用白话解释，再用具体输入、输出和逐步状态变化解释代码。涉及异步、状态、分支时说明什么时候发生以及还未发生什么。源码由引擎保留原文；你只给每条有语义的原始代码行补中文讲解，notes 的数字键是从 start_line 算起的文件绝对行号。示例是可手工复现的教学推演，除非材料有实测记录，请勿声称实际运行。只解释证据支持的事实。
 
@@ -41,8 +39,6 @@ id = "review"
 role = "reviewer"
 no_advisor = true
 max_tool_calls = 0
-soft_timeout_secs = 90
-hard_timeout_secs = 300
 output_key = "article_review"
 loop_until = "VERDICT: PASS"
 loop_verdict_values = ["PASS", "REJECT"]

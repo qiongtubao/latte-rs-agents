@@ -1001,10 +1001,21 @@ pub async fn deliver_session_choice_answer(
             };
         }
         if is_timeout && record.answer.is_none() && matches!(answer.as_str(), "continue" | "verify_write" | "confirm_command") {
-            let active = resolve_session(b, Some(&record.session_id)).ok()
-                .and_then(|session| session.try_controller())
-                .is_some_and(|controller| controller.has_active_workflow());
-            if active || b.session_workflows.read().contains_key(&record.session_id) {
+            let busy = || {
+                resolve_session(b, Some(&record.session_id)).ok()
+                    .and_then(|session| session.try_controller())
+                    .is_some_and(|controller| controller.has_active_workflow())
+                    || b.session_workflows.read().contains_key(&record.session_id)
+            };
+            // A persisted decision can become visible just before the previous
+            // run drops its lease. Do not accept the answer while it is active.
+            if answer == "continue" && choice_id.starts_with("book-review-") {
+                for _ in 0..10 {
+                    if !busy() { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            if busy() {
                 return ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, message: "工作流正在收尾，请重试".into() });
             }
         }

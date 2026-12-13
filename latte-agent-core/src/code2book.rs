@@ -306,6 +306,8 @@ enum ReviewSubmission {
     Revise {
         reason: String,
         scope: ReviewScope,
+        #[serde(default)]
+        conditions: Vec<String>,
     },
 }
 
@@ -329,33 +331,46 @@ pub(crate) fn bind_outline_review_in_scope(
 ) -> Result<String, String> {
     let raw = crate::controller::strip_think_blocks(raw);
     let raw = raw.trim();
-    let (approved, evidence_only, articles, mut requests, reason) = if raw.starts_with("VERDICT:") {
-        legacy_review(raw)?
-    } else {
-        let body = raw
-            .strip_prefix("```json\n")
-            .and_then(|body| body.strip_suffix("\n```"))
-            .unwrap_or(raw);
-        let submission = serde_json::from_str::<ReviewSubmission>(body)
-            .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
-        match submission {
-            ReviewSubmission::Pass { reason } => (true, false, None, Vec::new(), reason),
-            ReviewSubmission::NeedEvidence { reason, requests } => {
-                if requests.is_empty() {
-                    return Err("need_evidence 必须提供至少一条待取证请求".into());
+    let (approved, evidence_only, mut articles, mut requests, reason) =
+        if raw.starts_with("VERDICT:") {
+            legacy_review(raw)?
+        } else {
+            let body = raw
+                .strip_prefix("```json\n")
+                .and_then(|body| body.strip_suffix("\n```"))
+                .unwrap_or(raw);
+            let submission = serde_json::from_str::<ReviewSubmission>(body)
+                .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
+            match submission {
+                ReviewSubmission::Pass { reason } => (true, false, None, Vec::new(), reason),
+                ReviewSubmission::NeedEvidence { reason, requests } => {
+                    if requests.is_empty() {
+                        return Err("need_evidence 必须提供至少一条待取证请求".into());
+                    }
+                    (false, true, None, requests, reason)
                 }
-                (false, true, None, requests, reason)
+                ReviewSubmission::Revise {
+                    mut reason,
+                    scope,
+                    conditions,
+                } => {
+                    if reason.trim().is_empty() {
+                        return Err("需修订时必须说明原因".into());
+                    }
+                    for condition in conditions {
+                        if !condition.trim().is_empty() {
+                            write!(reason, "\n- {}", condition.trim()).unwrap();
+                        }
+                    }
+                    let articles = match scope {
+                        ReviewScope::All(scope) if scope == "all" => None,
+                        ReviewScope::Articles(articles) if !articles.is_empty() => Some(articles),
+                        _ => return Err("revise 的 scope 应为 all 或非空文章 key 数组".into()),
+                    };
+                    (false, false, articles, Vec::new(), reason)
+                }
             }
-            ReviewSubmission::Revise { reason, scope } => {
-                let articles = match scope {
-                    ReviewScope::All(scope) if scope == "all" => None,
-                    ReviewScope::Articles(articles) if !articles.is_empty() => Some(articles),
-                    _ => return Err("revise 的 scope 应为 all 或非空文章 key 数组".into()),
-                };
-                (false, false, articles, Vec::new(), reason)
-            }
-        }
-    };
+        };
     let reason = reason.trim().to_owned();
     if reason.is_empty() && !approved {
         return Err("待补证或需修订时必须说明原因".into());
@@ -370,6 +385,14 @@ pub(crate) fn bind_outline_review_in_scope(
             .as_ref()
             .is_some_and(|outline| outline_articles(outline).any(|article| article.key == id))
     };
+    // A real article named "all" must retain its scope, even when it is
+    // outside this round. Never widen a mixed or ambiguous list.
+    if !raw.starts_with("VERDICT:")
+        && articles.as_deref().is_some_and(|ids| ids == ["all"])
+        && !known_article("all")
+    {
+        articles = None;
+    }
     let in_review =
         |id: &str| known_article(id) && targets.is_none_or(|keys| keys.iter().any(|key| key == id));
     if let Some(scope) = &articles {
@@ -674,8 +697,18 @@ async fn fetch_review_evidence(
             end: lines.end,
             definition: None,
         };
-        source.definition = covering_definition(&raw, &source)?;
-
+        // Only trim the tail of a bounded request whose first line is
+        // inside a unique definition of the named symbol. Calls outside a
+        // definition still need an exact symbol match in the requested text.
+        validate_citation_range(&source)?;
+        let first = Source {
+            end: source.start,
+            ..source.clone()
+        };
+        source.definition = covering_definition(&raw, &first)?;
+        if let Some(span) = &source.definition {
+            source.end = source.end.min(span.end);
+        }
         let code = excerpt_from_text(&raw, &source)?;
         return Ok((source, code));
     }
@@ -821,7 +854,10 @@ async fn supplement_review_evidence(
         .filter(|data| data.get("$supplement_version") == Some(&version))
         .unwrap_or_default();
     if previous.get("$supplement_review") == Some(&review_version)
-        && previous.contains_key("$supplement_unresolved")
+        && previous
+            .get("$supplement_unresolved")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.is_empty())
         && previous.contains_key("$neighbor_bytes")
     {
         evidence.append(&mut previous);
@@ -852,6 +888,19 @@ async fn supplement_review_evidence(
         let fetched = fetch_review_evidence(cwd, &survey.revision, request)
             .await
             .and_then(|(source, code)| {
+                if let Some(lines) = &request.lines {
+                    if source.end < lines.end {
+                        notes.push(format!(
+                            "{} 的 {} 请求 {}–{} 行，按固定版本函数边界裁剪至 {}–{} 行。",
+                            request.article,
+                            request.symbol,
+                            lines.start,
+                            lines.end,
+                            source.start,
+                            source.end
+                        ));
+                    }
+                }
                 review_windows(cwd, &survey.revision, request, source, code)
             });
         match fetched {
@@ -3262,6 +3311,13 @@ mod outline_repair_tests {
             code.iter()
                 .any(|line| line.contains("new EventSource(url)"))
         );
+        request.lines = Some(Definition { start: 3, end: 26 });
+        let (trimmed, code) = fetch_review_evidence(cwd, revision, &request)
+            .await
+            .unwrap();
+        assert_eq!((trimmed.start, trimmed.end), (3, 5));
+        assert_eq!(code.len(), 3);
+        assert!(code.iter().all(|line| !line.contains("unrelated")));
         request.lines = Some(Definition { start: 7, end: 7 });
         assert!(
             fetch_review_evidence(cwd, revision, &request)
@@ -3508,7 +3564,32 @@ mod outline_repair_tests {
         assert_eq!(evidence_passes_requested(&steps), 4);
         assert!(!review.approved());
         assert_eq!(review.requests[0].lines.as_ref().unwrap().start, 2);
+        for scope in [json!("all"), json!(["all"])] {
+            let raw = json!({"status":"revise","reason":"链路错误","scope":scope,
+                "conditions":["区分两条路径","核实分配入口"]})
+            .to_string();
+            let bound = bind_outline_review(&raw, &draft).unwrap();
+            let review = outline_review_for(&draft, &bound).unwrap();
+            assert!(!review.approved() && !review.needs_evidence());
+            assert!(review.articles.is_none());
+            assert!(
+                review.reason.contains("区分两条路径") && review.reason.contains("核实分配入口")
+            );
+        }
+        let named = draft.replace("sse-frame", "all");
+        let raw = json!({"status":"revise","reason":"修订一篇","scope":["all"]}).to_string();
+        let scoped = bind_outline_review(&raw, &named).unwrap();
+        assert_eq!(
+            outline_review_for(&named, &scoped)
+                .unwrap()
+                .articles
+                .unwrap(),
+            ["all"]
+        );
+        assert!(bind_outline_review_in_scope(&raw, &named, Some(&[])).is_err());
         let invalid = [
+            json!({"status":"revise","reason":"修订","scope":["all","sse-frame"]}).to_string(),
+            json!({"status":"pass","reason":"通过","conditions":["未解决"]}).to_string(),
             json!({"status":"pass","reason":"通过","requests":[request]}).to_string(),
             json!({"status":"revise","reason":"补证","scope":["sse-frame"],"requests":[request]}).to_string(),
             json!({"status":"need_evidence","reason":"补证","requests":[]}).to_string(),

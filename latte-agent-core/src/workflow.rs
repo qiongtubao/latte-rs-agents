@@ -5411,6 +5411,59 @@ fn next_book_retry_budget(current: u64) -> u64 {
     current.saturating_mul(2).min(BOOK_RETRY_MAX_SECS).max(current)
 }
 
+// Keep the transport's own defaults in latte-ai. Only explicitly configured
+// windows can require extending the book floor; the model overrides both envs.
+fn configured_stream_window(models: impl Iterator<Item = Option<u64>>) -> u64 {
+    let env_window = ["LATTE_AI_FIRST_EVENT_TIMEOUT_SECS", "LATTE_AI_IDLE_TIMEOUT_SECS"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    largest_stream_window(models, env_window)
+}
+
+fn largest_stream_window(models: impl Iterator<Item = Option<u64>>, env_window: u64) -> u64 {
+    models.map(|value| value.filter(|v| *v > 0).unwrap_or(env_window))
+        .max().unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StepTimeouts {
+    hard: u64,
+    warn: u64,
+    window: u64,
+    retry_cap: u64,
+}
+
+impl StepTimeouts {
+    fn resolve(
+        book: bool, window: u64, hard: Option<u64>, soft: Option<u64>,
+        retry: Option<u64>, global: u64, warn: u64,
+    ) -> Self {
+        // Allow time for first output and continued generation. Silence is
+        // still enforced separately by the provider's first-event/idle clocks.
+        let auto_book = book && hard.is_none();
+        let base = hard.unwrap_or_else(|| {
+            if book { window.saturating_mul(3).max(300).min(global) } else { global }
+        });
+        let retry_cap = if auto_book { BOOK_RETRY_MAX_SECS.min(global) } else { BOOK_RETRY_MAX_SECS };
+        let total = if book { base.max(retry.unwrap_or(0).min(retry_cap)) } else { base };
+        let interval = soft.unwrap_or_else(|| {
+            if book || hard.is_some() { warn.min(total / 2) } else { warn }
+        });
+        Self {
+            hard: total,
+            warn: interval.min(total.saturating_sub(1)).max(1),
+            window,
+            retry_cap,
+        }
+    }
+
+    fn next_retry(self) -> u64 {
+        next_book_retry_budget(self.hard).min(self.retry_cap).max(self.hard)
+    }
+}
+
 fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume: bool) {
     let mut slot = log.timeout.lock();
     slot.get_or_insert_with(|| WorkflowTimeout {
@@ -14145,29 +14198,18 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     // 探针随旧 sink 一起留着，心跳继续累计）。用于「无进展」判定——
     // 3h 墙钟只知道跑了多久，不知道它还在不在动。
     let mut step_probe: Option<Arc<crate::activity::ActivityProbe>> = None;
-    let base_timeout = inp.hard_timeout_secs.unwrap_or_else(crate::controller::specialist_timeout_secs);
     let workflow_name = crate::step_journal::workflow_name_of(&inp.wf_id);
     let retry_enabled = book_retry_workflow(workflow_name) && inp.max_tool_calls == Some(0);
-    let retry = if retry_enabled && inp.answer_log.resumed {
-        let mut pending = inp.answer_log.step_retry.lock();
-        if pending.as_ref().is_some_and(|retry| retry.workflow == workflow_name
-            && retry.step == inp.step_id && retry.speaker == speaker)
-        {
-            pending.take()
-        } else {
-            None
-        }
+    // The grant belongs to the resumed step, including receipt correction and
+    // subsequent passes in this run. Other workflows, steps and roles cannot use it.
+    let retry_secs = if retry_enabled && inp.answer_log.resumed {
+        inp.answer_log.step_retry.lock().as_ref()
+            .filter(|r| r.workflow == workflow_name && r.step == inp.step_id && r.speaker == speaker)
+            .map(|r| r.budget_secs)
     } else {
         None
     };
-    let step_timeout_s = retry.map_or(base_timeout, |retry| retry.budget_secs.min(BOOK_RETRY_MAX_SECS).max(base_timeout));
-    let next_step_retry = || retry_enabled.then(|| crate::pending_ask::StepTimeoutRetry {
-        workflow: workflow_name.to_string(),
-        step: inp.step_id.clone(),
-        speaker: speaker.clone(),
-        budget_secs: next_book_retry_budget(step_timeout_s),
-    });
-    let step_budget = std::time::Duration::from_secs(step_timeout_s);
+    let mut timeouts = None;
     let timeout_can_resume = inp.max_tool_calls == Some(0)
         || (!inp.step_tools.is_empty() && inp.step_tools.iter().all(|tool| matches!(tool.as_str(), "read" | "find" | "grep")));
     let verify_local_write = inp.staging.is_none()
@@ -14287,9 +14329,38 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                 ),
             });
         }
+        // Resolve once after role/model selection. A held-runner redo shares
+        // both the original active clock and its deadline.
+        let policy = *timeouts.get_or_insert_with(|| {
+            let window = configured_stream_window(
+                runner.agent().model_chain.iter().map(|mc| mc.model.timeout_secs),
+            );
+            StepTimeouts::resolve(
+                retry_enabled, window, inp.hard_timeout_secs,
+                inp.gate_step.as_ref().and_then(|step| step.soft_timeout_secs),
+                retry_secs, crate::controller::specialist_timeout_secs(),
+                crate::controller::specialist_warn_secs(),
+            )
+        });
+        let step_timeout_s = policy.hard;
+        let step_budget = std::time::Duration::from_secs(step_timeout_s);
+        let next_step_retry = || retry_enabled.then(|| crate::pending_ask::StepTimeoutRetry {
+            workflow: workflow_name.to_string(),
+            step: inp.step_id.clone(),
+            speaker: speaker.clone(),
+            budget_secs: policy.next_retry(),
+        });
+        if dispatch_clock.is_none() && policy.window >= step_timeout_s {
+            let _ = inp.event_tx.send(ChatEvent::Status {
+                message: format!(
+                    "步骤 {} 的总时限为 {step_timeout_s} 秒，模型链最长等待窗口为 {} 秒。总时限可能先到，届时即使模型仍在输出也会停止。请检查步骤或全局时限配置。",
+                    inp.step_id, policy.window
+                ),
+            });
+        }
         let _ = inp.event_tx.send(ChatEvent::RoleStarted {
             role_id: speaker.clone(),
-            detail: format!("workflow step '{}'", inp.step_id),
+            detail: format!("workflow step '{}' (hard_timeout_secs={step_timeout_s})", inp.step_id),
             sub_id: sub_id.clone(),
         });
 
@@ -14310,8 +14381,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         runner.stop_on_workflow_timeout();
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
+        let transport = latte_ai::stream_probe::StreamProbe::default();
+        let scoped = transport.clone();
         let mut run_handle = inp.answer_log.running_speakers.spawn(async move {
-            let result = runner.run_turn_gated(&[Message::user(prompt)], None).await;
+            let result = scoped.scope(runner.run_turn_gated(&[Message::user(prompt)], None)).await;
             let tool_count = runner.last_turn_tool_count;
             let tool_summary = runner.take_last_turn_tool_summary();
             // 失败路径也带出 tool_count / summary：死循环熔断的降级采纳
@@ -14330,22 +14403,26 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // 轮询分支重建的 sleep 永远不响，必须在循环外 pin 住）。
         // 超时走 StepFail::Failed → 引擎按 max_retries 重试/失败冒泡，
         // 而不是无限挂起（实测事故：estimate 步挂 24min）。
-        // TimeoutWarning 的复发周期（只提醒用户、不杀），与硬墙钟分开。
-        // 显式 hard timeout 时提前到一半提醒，避免 warning 与 hard abort
-        // 同时到达；未配置时保持全局 15 分钟节奏。
-        let timeout_s = match inp.gate_step.as_ref().and_then(|step| step.soft_timeout_secs) {
-            Some(soft) => soft.min(step_timeout_s.saturating_sub(1).max(1)),
-            None => inp.hard_timeout_secs
-                .map(|hard| crate::controller::specialist_warn_secs().min((hard / 2).max(1)))
-                .unwrap_or_else(crate::controller::specialist_warn_secs),
-        };
+        let timeout_s = policy.warn;
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_s));
         tokio::pin!(timeout);
         let hard_timeout = attempt_clock.wait_for_active_budget(Some(step_budget));
         tokio::pin!(hard_timeout);
         // step 实际起跑时刻：TimeoutWarning 复发时据此报真实已跑秒数
         // （而不是每次都报一个 soft_timeout_secs 的固定值）。
-        let attempt: Result<(String, usize, String), StepFail>;
+        // Observe independently of ActivityProbe: diagnostics must not reset
+        // a stall timer, change request deadlines, or emit generated content.
+        let record_progress = |event: &str, snap: &latte_ai::stream_probe::StreamSnapshot| {
+            if let Some(sink) = &sub_sink {
+                sink.emit(crate::trace::TraceEvent::ModelProgress {
+                    meta: crate::trace::TraceMeta::now(0, &speaker, inp.session_id.as_deref().unwrap_or_default()),
+                    event: event.into(),
+                    snapshot: snap.clone(),
+                });
+            }
+        };
+        let mut sampled = tokio::time::Instant::now();
+        let mut attempt: Result<(String, usize, String), StepFail>;
         loop {
             tokio::select! {
                 r = &mut run_handle => {
@@ -14670,6 +14747,12 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     );
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    if sampled.elapsed() >= std::time::Duration::from_secs(30) {
+                        sampled = tokio::time::Instant::now();
+                        if let Some(snapshot) = transport.snapshot() {
+                            record_progress("sample", &snapshot);
+                        }
+                    }
                     // 无进展判定：暂停中 / 等用户答题都不算停滞（那段时间
                     // 本来就没有事件），心跳推后、恢复后重新给满一份额度。
                     // 其余情况下超过阈值没有任何 trace 事件 → 判失败交回引擎，
@@ -14767,6 +14850,28 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         return Err(StepFail::Cancelled);
                     }
                 }
+            }
+        }
+
+        if let Err(StepFail::TimedOut(timeout)) = &mut attempt {
+            if let Some(snapshot) = transport.snapshot() {
+                record_progress("timeout", &snapshot);
+                let phase = match snapshot.phase.as_str() {
+                    "waiting_headers" => "尚未收到响应头",
+                    "waiting_output" => "已收到响应头，尚未收到有效输出",
+                    "reasoning" => "最近收到推理片段",
+                    "content" => "最近收到正文片段",
+                    "tool_call" => "最近收到工具调用片段",
+                    "waiting_end" => "已收到结束原因，等待流关闭",
+                    _ => "阶段未知",
+                };
+                let idle = snapshot.last_progress_ms.map(|last| {
+                    format!("，距上次有效输出 {}ms", snapshot.elapsed_ms.saturating_sub(last))
+                }).unwrap_or_default();
+                timeout.reason.push_str(&format!(
+                    "。最近模型请求 {}（第 {} 次）{phase}{idle}，已收到推理 {} 字节、正文 {} 字节",
+                    snapshot.model_id, snapshot.request, snapshot.reasoning_bytes, snapshot.content_bytes
+                ));
             }
         }
 
@@ -19044,6 +19149,26 @@ mod tests {
         assert_eq!(outline_evidence_budget(3, 3, 9, None), (9, 11));
         assert_eq!(outline_evidence_budget(3, 9, 9, Some(2)), (9, 11));
         assert_eq!(outline_evidence_budget(3, 11, 12, Some(0)), (12, 14));
+    }
+
+    #[test]
+    fn book_step_timeouts_follow_model_windows_and_preserve_explicit_limits() {
+        let window = largest_stream_window([Some(300), None, Some(20)].into_iter(), 100);
+        assert_eq!(window, 300);
+        assert_eq!(largest_stream_window([Some(20)].into_iter(), 800), 20);
+        assert_eq!(largest_stream_window([Some(0)].into_iter(), 800), 800);
+        let resolve = |book, window, hard, retry, global| {
+            StepTimeouts::resolve(book, window, hard, None, retry, global, 900)
+        };
+        let auto = resolve(true, window, None, None, 10800);
+        assert_eq!((auto.hard, auto.warn, auto.next_retry()), (900, 450, 1200));
+        assert_eq!(resolve(true, 0, None, None, 10800).hard, 300);
+        assert_eq!(resolve(true, window, None, Some(600), 10800).hard, 900);
+        assert_eq!(resolve(true, window, Some(300), None, 10800).hard, 300);
+        assert_eq!(resolve(true, window, Some(300), Some(600), 10800).hard, 600);
+        let capped = resolve(true, u64::MAX, None, Some(1200), 400);
+        assert_eq!((capped.hard, capped.next_retry()), (400, 400));
+        assert_eq!(resolve(false, window, None, None, 10800).hard, 10800);
     }
 
     #[test]

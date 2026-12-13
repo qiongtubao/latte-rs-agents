@@ -140,18 +140,31 @@ skills = []  # 可添加 screenshot_skill 等
 `manager` 角色通过 `delegate` 工具派发任务给专业角色——
 programmer、architect、reviewer、tester、security、devops、designer、tech_writer、pm。
 
+### Code2book 的超时设置
+
+通常只需在模型配置（例如 `~/.latte/models.d/glm.toml`）的对应 `[[models]]` 条目中设置 `timeout_secs = 300`。这个值控制等待首次有效响应和两次有效输出之间的最长间隔。持续收到正文、推理或工具调用增量会刷新空闲计时。
+
+`book_outline` 和 `code2book_write_article` 的无工具模型步骤共用以下规则。
+
+- 未指定步骤硬上限时，取该角色模型链中最长的显式等待窗口乘以 3，至少 300 秒，再受 `LATTE_AGENT_DELEGATE_TIMEOUT_SECS` 限制。模型没设正数时，参考下表两个流式超时环境变量。均未设置时，步骤默认 300 秒，传输层使用各自默认值。
+- 例如，最长等待窗口为 300 秒时，一次分派最多运行 900 秒。120 秒的慢调用提示不会终止请求。即使仍在生成，达到总时限也会停止。
+- 工作流显式指定的 `hard_timeout_secs` 优先。分派前若发现总时限小于或等于显式等待窗口，界面会提示冲突。旧工作流副本可删除 `soft_timeout_secs` 和 `hard_timeout_secs` 两行以使用自动设置。
+- 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
+- 在会话日志里查看 `RoleStarted.detail` 中的 `hard_timeout_secs`。错误 `model/first_event` 表示首事件等待超时，`model/stream_idle` 表示输出中断过久，`workflow/dispatch_budget` 表示分派总预算不足。
+- 中断时输入和输出 token 均为 0 也可能只是缺少用量统计。查看角色日志的 `ModelProgress.snapshot`，用 `phase` 判断请求阶段。`headers_ms`、`first_progress_ms` 和 `last_progress_ms` 分别记录从请求开始到响应头、首次有效增量和最近一次有效增量的毫秒数。`reasoning_bytes` 和 `content_bytes` 是已收到的推理和正文字节数，不能换算成准确的计费 token 数。
+
 ### 运行参数（环境变量）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LATTE_AGENT_DELEGATE_TIMEOUT_SECS` | 10800（3h） | specialist（delegate / workflow step）的墙钟**兜底**，只防真正的失控。常规的「这一步该收手了」由下面的**请求次数预算**判定；后端挂死由流式首 token / 空闲超时秒级发现。**暂停期间不计时**（模型全链不可用自动暂停 / 用户 ⏸），暂停中到期顺延到恢复——实测 ui-1339475 两轮委派各被判「10800s 未返回」而实际 97% 的时间是在等人。此前它是 900s 且是唯一判据：慢模型（glm-5.3 单次调用 455s）两三轮就撞线，正在干活的 step 被砍、重试、再被砍（实测 LAT-110 annotate 三次全部超时）。模型目录里的 per-model `timeout_secs` 是**流式超时**，不参与这条——此前 delegate 路径把它复用成总时长，已拆开 |
+| `LATTE_AGENT_DELEGATE_TIMEOUT_SECS` | 10800（3h） | specialist（delegate / workflow step）的墙钟**兜底**，只防真正的失控。常规的「这一步该收手了」由下面的**请求次数预算**判定；后端挂死由流式首 token / 空闲超时秒级发现。**暂停期间不计时**（模型全链不可用自动暂停 / 用户 ⏸），暂停中到期顺延到恢复——实测 ui-1339475 两轮委派各被判「10800s 未返回」而实际 97% 的时间是在等人。此前它是 900s 且是唯一判据：慢模型（glm-5.3 单次调用 455s）两三轮就撞线，正在干活的 step 被砍、重试、再被砍（实测 LAT-110 annotate 三次全部超时）。模型目录里的 per-model `timeout_secs` 是**流式超时**，普通 delegate 单独计算总时长，Code2book 自动预算见上节 |
 | `LATTE_AGENT_STALL_TIMEOUT_SECS` | 1800（30min） | **无进展**看门狗：specialist（delegate / workflow step）超过该时长没有产生任何 trace 事件（模型调用、工具执行、慢调用提示……）就判 stall 并中止交回 manager，而不是让 3h 墙钟独自兜着一个已经不动了的分派。暂停中、`ask` 弹窗等待中不算停滞（心跳顺延）。`0` = 关闭。实测 ui-1339475：第二轮 tech_writer 在入口就 park、零模型调用，仍被记满 3h |
 | `LATTE_AGENT_STEP_WARN_SECS` | 900 | workflow step 的 `TimeoutWarning` 复发周期：只提醒「这一步跑了很久」，不杀，不超过上面的兜底 |
 | `LATTE_AGENT_REQUEST_BUDGET_SCALE` | 1.0 | **请求次数预算**的全局缩放（钳 `0..=10`，`0` = 关闭）。workflow step 按档位给软预算：`small` 30 / `default` 80（缺省）/ `large` 200，step 上写 `budget = "small"` 或精确的 `max_requests = N`（`0` = 不设）；delegate 按 `large`。到软预算时引擎注入「立即落盘收尾」，到 1.5 倍仍未收尾就强停并降级采纳已有产出。按次数而不是墙钟（对齐 oh-my-pi 的 `SOFT_REQUEST_BUDGET`）：慢但在干活的不误杀，「一直读、从不写」的原地打转被次数抓住 |
 | `LATTE_AGENT_SLOW_CALL_NOTICE_SECS` | 120 | 单次模型调用慢提示阈值（仅提示，不中断） |
 | `LATTE_AGENT_FORCE_REQUIRED_TOOL` | 关 | workflow step 声明了 `require_tools` / `require_tools_any`、模型却只回文字收尾时，runner 会在**同一对话里**提醒它补调用（保留刚才的回复 + 已完成的工具往返，最多 2 次），而不是让引擎新开子代理从头重做。本开关在第 2 次提醒时把该请求的 `tool_choice` 强制成缺失的工具（OpenAI 传 function 对象、Anthropic 传 `{"type":"tool"}`）。默认**关**：智谱 GLM 等 OpenAI 兼容端点只认 `tool_choice: "auto"`，下发 function 对象会 400 并触发整条模型链 fallback。确认端点支持后再开 |
 | `LATTE_AI_FIRST_EVENT_TIMEOUT_SECS` | 100 | 首 token（TTFB）超时。reasoning 模型思考久，窗口给得宽。模型目录里的 `timeout_secs` **精确覆盖**它（既能放宽也能收紧，用于给已知秒回的模型配快速失败） |
-| `LATTE_AI_IDLE_TIMEOUT_SECS` | 120 | 两个 SSE chunk 之间的最大间隔。只要 token 在流动就不触发，总生成时间无上限。同样被 per-model `timeout_secs` 精确覆盖 |
+| `LATTE_AI_IDLE_TIMEOUT_SECS` | 120 | 两次有效流式输出之间的最大间隔。单独的保活心跳不刷新 OpenAI 兼容接口的空闲计时，工作流总时限独立生效。同样被 per-model `timeout_secs` 精确覆盖 |
 | `LATTE_AGENT_AUTO_PAUSE_MAX_RETRIES` | 5 | 模型全链不可用时自动暂停后的退避重试次数上限，用尽转人工（0 = 不自动重试，立刻等人点 ▶）。全链失败**全是确定性 4xx**（请求被上游拒绝：payload 字段 / 工具 schema / 模型 id 不被接受）时**不退避重试**——原样重发结果不会变，退避只会把真正的原因埋进「模型不可用」；暂停原因会点名每个模型被拒的原始报错。注意 4xx 仍然会给该模型一个冷却，目的是让 fallback 链继续走（下一个模型的校验松紧可能完全不同），不是许可重试 |
 | `LATTE_AI_BILLING_RECHECK_SECS` | 1800 | 模型账户**余额不足 / 配额耗尽**（402、`insufficient_quota`、「余额不足」，以及 429 里「用量上限 + 请升级/购买/充值」这类账户级上限——实测 MiniMax `已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。`；TPM/RPM 那种每分钟配额不算）后摘除多久再放行一次探测（钳 `60..=86400`）。按账户（provider + base_url + key）进程级登记：同一 key 下的模型一起摘除，所有会话、delegate、workflow step、advisor 审查的模型链都直接跳过、不再发请求，首次摘除时发一条 💳 状态消息。全链只剩这类失败时**不退避重试**，直接暂停并点明哪些账户要充值；用户手动 ▶ 继续（或 `/resume`）时立即放行重测 |
 | `LATTE_AGENT_AUTO_REMEDIATE_MAX` | 2 | 单 session 累计 **workflow 失败自动善后**次数上限。workflow 失败后引擎会合成一条 `[自动善后 N/M]` 输入喂回 manager 让它自救（resume 或换路径）；额度用尽后**不再自动重跑**，停下来发一条带可执行选项的提示等用户拍板。`0` = 失败即刻转人工。实测事故：此前这个外层环没有计数，同一个目标反复整条重跑了 3 次（其中一条 3.56M 输入 token 完全打水漂），而 UI 上只显示"又一条 workflow 开始跑" |
