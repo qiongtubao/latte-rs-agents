@@ -1592,7 +1592,7 @@ impl OutlineReview {
                     && self
                         .gap_repair
                         .as_ref()
-                        .is_some_and(planning::Gaps::coverage_only)
+                        .is_some_and(|gaps| gaps.coverage_only(&article.key))
                 {
                     return Err("本轮只允许修订 coverage 实验条件与观察点".into());
                 }
@@ -1642,7 +1642,7 @@ impl OutlineReview {
         planning::insert(&mut outline, allowed, insertions)?;
         validate_outline(cwd, &survey, &mut outline, inventory)?;
         if let Some(gaps) = &self.gap_repair {
-            gaps.validate_progress(&survey, &outline, &changed)?;
+            gaps.validate_progress(&survey, &outline, draft, &changed)?;
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.
@@ -2790,14 +2790,32 @@ fn check_article_plan(article: &Article, earlier: &HashSet<&String>) -> Result<(
 
 // Enforce structure independently of the reviewer. Whether each cited
 // implementation actually supports a claim still needs semantic review.
-fn validate_coverage(outline: &Outline, required: bool) -> Result<(), String> {
+const COVERAGE_STAGES: [&str; 4] = ["entry", "branch", "state", "result"];
+
+fn missing_stages(outline: &Outline) -> BTreeSet<&'static str> {
+    let mut missing = BTreeSet::from(COVERAGE_STAGES);
+    for (index, article) in outline_articles(outline).enumerate() {
+        if let Some(coverage) = &article.coverage {
+            for stage in &coverage.stages {
+                if stage != "entry" || index == 0 {
+                    missing.remove(stage.as_str());
+                }
+            }
+        }
+    }
+    missing
+}
+
+fn validate_coverage(
+    outline: &Outline,
+    required: bool,
+    survey: Option<&Survey>,
+) -> Result<(), String> {
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
-    let stages = ["entry", "branch", "state", "result"];
-    let mut missing = BTreeSet::from(stages);
     let mut experiments = HashSet::new();
-    for (index, article) in outline_articles(outline).enumerate() {
+    for article in outline_articles(outline) {
         let c = article
             .coverage
             .as_ref()
@@ -2806,15 +2824,12 @@ fn validate_coverage(outline: &Outline, required: bool) -> Result<(), String> {
         if !(1..=2).contains(&c.stages.len())
             || c.stages
                 .iter()
-                .any(|s| !stages.contains(&s.as_str()) || !seen.insert(s))
+                .any(|s| !COVERAGE_STAGES.contains(&s.as_str()) || !seen.insert(s))
         {
             return Err(format!(
                 "文章 {} 的 stages 需要 1–2 个不同的 entry、branch、state 或 result",
                 article.key
             ));
-        }
-        if index == 0 && !c.stages.iter().any(|s| s == "entry") {
-            return Err("第一篇必须覆盖操作入口 entry".into());
         }
         if !content(&c.condition)
             || !content(&c.observe)
@@ -2840,11 +2855,17 @@ fn validate_coverage(outline: &Outline, required: bool) -> Result<(), String> {
                 ));
             }
         }
-        for stage in &c.stages {
-            missing.remove(stage.as_str());
-        }
     }
+    let missing = missing_stages(outline);
     if !missing.is_empty() {
+        // A missing entry article can also account for a missing stage.
+        // Prefer actionable citation gaps, but never accept a missing stage.
+        if let Some(survey) = survey {
+            planning::check_source_gaps(survey, outline)?;
+        }
+        if missing.contains("entry") {
+            return Err("第一篇必须覆盖操作入口 entry".into());
+        }
         return Err(format!(
             "大纲缺少流程环节 {}，请补充对应引文和可验证问题",
             missing.into_iter().collect::<Vec<_>>().join("、")
@@ -2924,7 +2945,7 @@ fn validate_outline(
     if article_keys.len() < 2 || article_keys.len() > 24 {
         return Err("首版每本书需要 2–24 篇文章".into());
     }
-    validate_coverage(outline, survey.coverage_contract.is_some())
+    validate_coverage(outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
@@ -4027,8 +4048,8 @@ mod outline_repair_tests {
         let mut outline: Outline = serde_json::from_value(json!({"title":"小书","promise":"跟踪请求",
             "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[article("one"),article("two")]}]}]})).unwrap();
-        assert!(validate_coverage(&outline, false).is_ok());
-        assert!(validate_coverage(&outline, true).is_err());
+        assert!(validate_coverage(&outline, false, None).is_ok());
+        assert!(validate_coverage(&outline, true, None).is_err());
         let articles = &mut outline.parts[0].chapters[0].articles;
         articles[0].coverage = Some(Coverage {
             contrast: None,
@@ -4043,7 +4064,7 @@ mod outline_repair_tests {
             observe: "查看输出".into(),
         });
         assert!(
-            validate_coverage(&outline, true)
+            validate_coverage(&outline, true, None)
                 .unwrap_err()
                 .contains("result")
         );
@@ -4053,9 +4074,9 @@ mod outline_repair_tests {
             .unwrap()
             .stages
             .push("result".into());
-        assert!(validate_coverage(&outline, true).is_ok());
+        assert!(validate_coverage(&outline, true, None).is_ok());
         outline.parts[0].chapters[0].articles.reverse();
-        assert!(validate_coverage(&outline, true).is_err());
+        assert!(validate_coverage(&outline, true, None).is_err());
     }
 
     #[test]

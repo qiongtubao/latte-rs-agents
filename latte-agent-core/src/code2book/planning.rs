@@ -344,6 +344,7 @@ pub(super) struct Gaps {
     messages: Vec<String>,
     issues: BTreeSet<Gap>,
     edits: BTreeSet<String>,
+    source_edits: BTreeSet<String>,
     missing: BTreeSet<String>,
 }
 
@@ -366,6 +367,7 @@ impl Gaps {
         &self,
         survey: &Survey,
         outline: &Outline,
+        original_draft: &str,
         changed: &BTreeSet<String>,
     ) -> Result<(), String> {
         // Removing the branch label would hide an experiment even though
@@ -384,9 +386,6 @@ impl Gaps {
             }
         }
         let next = gaps(survey, outline)?;
-        if next.issues.is_empty() {
-            return Ok(());
-        }
         let improved = next.issues.len() < self.issues.len() && next.issues.is_subset(&self.issues);
         let unfinished = outline_articles(outline)
             .filter(|a| changed.contains(&a.key))
@@ -395,6 +394,28 @@ impl Gaps {
             });
         if !improved || unfinished {
             return next.verdict();
+        }
+        // A batch can close a gap while slipping in a redundant article. Undo
+        // each change in isolation: at least one resolved gap must reopen.
+        // This only scans the in-memory survey (at most 24 articles).
+        if changed.len() > 1 {
+            let original: Outline = decode(original_draft)?;
+            for key in changed {
+                let prior = outline_articles(&original).find(|a| a.key == *key);
+                let reverted = outline_articles(outline)
+                    .filter_map(|a| if a.key == *key { prior } else { Some(a) })
+                    .collect();
+                let without = gaps_for(survey, outline, reverted)?;
+                if !self
+                    .issues
+                    .difference(&next.issues)
+                    .any(|issue| without.issues.contains(issue))
+                {
+                    return Err(format!(
+                        "文章 {key} 的变动未独立解决本轮缺口，请移除重复补篇或无关修改"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -433,24 +454,44 @@ impl Gaps {
             .flat_map(|r| &r.groups)
             .filter(|g| g.compare.as_ref().is_some_and(|n| names.contains(n)))
             .collect::<Vec<_>>();
-        let insert = if self.coverage_only() {
+        let missing = missing_stages(outline);
+        let stage_hint = if missing.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "本批需同时补齐阶段 {}。entry 必须在第一篇。",
+                missing.into_iter().collect::<Vec<_>>().join("、")
+            )
+        };
+        let insert = if self.missing.is_empty() {
             "本轮只修订实验，articles 每项只填 key 和完整 coverage，不得插入新篇或改动原篇内容。"
         } else {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。若有 cases，coverage 与 contrast 各对应一个不同的 case。condition 写明 condition_any 中的操作并避开 exclude_condition，observe 写明同一 case 的 observe_any 中的具体观察点和结果。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
             compact(&selected)?,
+            compact(
+                &self
+                    .edits
+                    .difference(&self.source_edits)
+                    .collect::<Vec<_>>()
+            )?,
             compact(&self.missing)?,
             compact(&(definitions, groups))?
         ))
     }
 
-    pub(super) fn coverage_only(&self) -> bool {
-        self.missing.is_empty()
+    pub(super) fn coverage_only(&self, key: &str) -> bool {
+        !self.source_edits.contains(key)
+    }
+
+    fn allow_source_edit(&mut self, article: &Article) {
+        self.edits.insert(article.key.clone());
+        self.source_edits.insert(article.key.clone());
     }
 
     pub(super) fn validate_insertions(&self, items: &[Insertion]) -> Result<(), String> {
@@ -466,19 +507,30 @@ impl Gaps {
     }
 }
 
+pub(super) fn check_source_gaps(survey: &Survey, outline: &Outline) -> Result<(), String> {
+    let report = gaps(survey, outline)?;
+    if report.missing.is_empty() {
+        return Ok(());
+    }
+    report.verdict()
+}
+
 pub(super) fn check(survey: &Survey, outline: &Outline) -> Result<(), String> {
     gaps(survey, outline)?.verdict()
 }
 
 fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
+    gaps_for(survey, outline, outline_articles(outline).collect())
+}
+
+fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Result<Gaps, String> {
     let mut report = Gaps::default();
     let Some(route) = &survey.route else {
         return Ok(report);
     };
     let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
     let words = tokens(&text);
-    let articles: Vec<_> = outline_articles(outline).collect();
-    let gaps = &mut report.messages;
+
     for a in &articles {
         if a.coverage
             .as_ref()
@@ -486,7 +538,7 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
         {
             report.issues.insert(Gap::Experiment(a.key.clone()));
             report.edits.insert(a.key.clone());
-            gaps.push(format!(
+            report.messages.push(format!(
                 "{} 缺少 branch 的 contrast 对照条件与观察结果",
                 a.key
             ));
@@ -531,10 +583,10 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
                     || tokens(&article.question).contains(name)
                     || sources(article).any(|s| s.symbol == **name)
                 {
-                    report.edits.insert(article.key.clone());
+                    report.allow_source_edit(article);
                 }
             }
-            gaps.push(format!(
+            report.messages.push(format!(
                 "全书承诺的 {name} 缺引文，候选定义 {}",
                 candidates.join("、")
             ));
@@ -586,7 +638,7 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
                         continue;
                     }
                     reported_contrast = true;
-                    gaps.push(format!("{name} → {callee} 的 branch 篇需在同一篇给出匹配的两组条件和观察点（contrast）。{}",group.experiment.as_deref().unwrap_or_default()));
+                    report.messages.push(format!("{name} → {callee} 的 branch 篇需在同一篇给出匹配的两组条件和观察点（contrast）。{}",group.experiment.as_deref().unwrap_or_default()));
                 } else {
                     report
                         .issues
@@ -594,10 +646,10 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
                     report.missing.insert(name.clone());
                     for article in articles.iter().take(if first { 1 } else { articles.len() }) {
                         if first || sources(article).any(|s| s.symbol == *name) {
-                            report.edits.insert(article.key.clone());
+                            report.allow_source_edit(article);
                         }
                     }
-                    gaps.push(format!(
+                    report.messages.push(format!(
                         "{}需引用 {name} → {callee} 的调用点 {path}:{line}",
                         if first {
                             "第一篇"
@@ -842,6 +894,106 @@ mod tests {
         assert!(matches(&a));
         a["coverage"]["condition"] = json!("设置 tcache:false 并清空线程缓存");
         assert!(!matches(&a));
+    }
+
+    #[tokio::test]
+    async fn missing_entry_can_be_inserted_before_an_otherwise_valid_outline() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let s: Survey = decode(&raw).unwrap();
+        let mut branch = article("dispatch", 1, &["branch"]);
+        branch["coverage"]["contrast"] = json!({"condition":"清空缓存","observe":"读取后端"});
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[branch,article("finish",9,&["state","result"])]}]}]}).to_string();
+        let mut outline: Outline = decode(&draft).unwrap();
+        let checked = verdict(validate_outline(cwd, &s, &mut outline, &Default::default()));
+        let review = gap_review(&draft, &raw, &checked).expect("missing entry needs scoped repair");
+        assert!(
+            review
+                .repair_prompt(cwd, &draft, &raw, None, &Default::default())
+                .unwrap()
+                .unwrap()
+                .contains("同时补齐阶段 entry")
+        );
+        let apply = |stage: &str| {
+            let patch = json!({"articles":[],"insertions":[{"anchor":"dispatch","position":"before","prerequisite":true,"article":article("open",0,&[stage])}]});
+            review.apply(
+                cwd,
+                &draft,
+                &raw,
+                &patch.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        assert!(apply("state").unwrap_err().contains("第一篇"));
+        let repaired: Outline = decode(&apply("entry").unwrap()).unwrap();
+        check(&s, &repaired).unwrap();
+        assert_eq!(outline_articles(&repaired).nth(1).unwrap().after, ["open"]);
+        outline.parts[0].chapters[0].articles[0]
+            .coverage
+            .as_mut()
+            .unwrap()
+            .condition
+            .clear();
+        let invalid = verdict(validate_outline(cwd, &s, &mut outline, &Default::default()));
+        assert!(gap_review(&draft, &raw, &invalid).is_none());
+    }
+
+    #[tokio::test]
+    async fn mixed_repairs_keep_experiment_edits_local_and_reject_redundant_insertions() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let s: Survey = decode(&raw).unwrap();
+        let open = article("open", 0, &["entry", "branch"]);
+        let finish = article("finish", 9, &["state", "result"]);
+        let draft=json!({"title":"跟踪请求","promise":"跟踪 main 到 step8 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[open,finish]}]}]}).to_string();
+        let review =
+            gap_review(&draft, &raw, &verdict(check(&s, &decode(&draft).unwrap()))).unwrap();
+        let apply = |patch: &Value| {
+            review.apply(
+                cwd,
+                &draft,
+                &raw,
+                &patch.to_string(),
+                &Default::default(),
+                None,
+            )
+        };
+        let mut coverage = open["coverage"].clone();
+        coverage["contrast"] = json!({"condition":"清空缓存后提交","observe":"读取后端"});
+        let mut patch = json!({"articles":[{"key":"open","coverage":coverage}],
+            "insertions":[{"anchor":"finish","position":"before","article":article("step-eight",8,&["state"])}]});
+        let mut extra = article("copy", 8, &["state"]);
+        extra["question"] = json!("第八步重复观察什么？");
+        extra["coverage"]["observe"] = json!("查看第八步的值");
+        patch["insertions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"anchor":"finish","position":"before","article":extra}));
+        let redundant = apply(&patch);
+        patch["insertions"].as_array_mut().unwrap().pop();
+        patch["articles"][0]["title"] = json!("擅自改动标题");
+        let unauthorized = apply(&patch);
+        assert!(
+            redundant.is_err() && unauthorized.is_err(),
+            "redundant accepted={}, unauthorized accepted={}",
+            redundant.is_ok(),
+            unauthorized.is_ok()
+        );
+        patch["articles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        let result = apply(&patch).unwrap();
+        let done: Outline = decode(&result).unwrap();
+        assert_eq!(outline_articles(&done).count(), 3);
+        check(&s, &done).unwrap();
     }
 
     #[tokio::test]
