@@ -26,8 +26,8 @@ task = '''你为初学者规划一本中文代码书。把一个真实操作从�
 调查材料：
 {{survey}}
 
-仅输出 JSON，格式如下。所有描述字段用单行中文，不要嵌套 Markdown、反引号或尖括号。key 用小写 ASCII，文章 key 与标题总计最多 77 个字符。source.start/end 是包含起止行的行号，范围最多 24 行并包含该符号。图谱中的定义跨度供定位使用。长函数只引用其中能证明本篇问题的连续片段，不能照抄整个跨度。after 表示阅读先修。write_after 表示写作时必须等待完成的文章，能依据固定材料独立写作时填空数组，勿复制阅读顺序。两者都只引用此前文章的 key，第一篇均为空。
-{"title":"书名","promise":"读完可验证的能力","parts":[{"title":"编标题","goal":"读者目标","chapters":[{"key":"chapter-key","title":"章标题","goal":"章目标","articles":[{"key":"article-key","title":"文章标题","question":"可验证的问题","source":{"path":"src/file.rs","symbol":"function_name","start":10,"end":15},"after":[],"write_after":[]}]}]}]}
+遵守调查材料的 coverage_contract，逐篇写清 coverage 中的触发条件和可观察结果。仅输出 JSON，格式如下。所有描述字段用单行中文，不要嵌套 Markdown、反引号或尖括号。key 用小写 ASCII，文章 key 与标题总计最多 77 个字符。source.start/end 是包含起止行的行号，范围最多 24 行并包含该符号。图谱中的定义跨度供定位使用。长函数只引用其中能证明本篇问题的连续片段，不能照抄整个跨度。after 表示阅读先修。write_after 表示写作时必须等待完成的文章，能依据固定材料独立写作时填空数组，勿复制阅读顺序。两者都只引用此前文章的 key，第一篇均为空。
+{"title":"书名","promise":"读完可验证的能力","parts":[{"title":"编标题","goal":"读者目标","chapters":[{"key":"chapter-key","title":"章标题","goal":"章目标","articles":[{"key":"article-key","title":"文章标题","question":"可验证的问题","source":{"path":"src/file.rs","symbol":"function_name","start":10,"end":15},"after":[],"write_after":[],"coverage":{"stages":["entry"],"condition":"提交待处理请求","observe":"核对返回的受理状态码"}}]}]}]}
 '''
 
 [[steps]]
@@ -59,7 +59,7 @@ loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3
 task = '''审读中文编程书大纲。站在只写过小程序的读者位置，从第一篇走到最后，核实是否先给可观察的问题、随后走通生命周期、最后再解释内部机制和边界。排查术语跳步、重复主题、混淆异步启动与真正完成、错误或倒置的先修。只使用随大纲提供的固定版本片段。只认影响阅读或源码真实性的问题。
 
-全书审阅先检查从读者操作到可观察结果的覆盖。沿 caller_hints 中的调用点和其他分支核实入口、默认路径是否绕过断点、触发前提、状态变化和最终结果。它们是固定版本的静态同名调用线索，不足以证明运行路径，缺关键条件时用 need_evidence 请求对应文件和行段。核对 review_checks，分清一个问题的验证步骤和多个独立学习目标。缺少必要先修、需要拆篇或调整 after / write_after 时要求 revise 且 scope 为 all。只核实书名和学习目标所承诺的范围。局部复审只检查变更及衔接。
+逐篇核对 coverage 是否与引文相符，确认 condition 真的能触发所述分支，observe 能区分预期状态与失败情形。全书审阅先检查从读者操作到可观察结果的覆盖。沿 caller_hints 中的调用点和其他分支核实入口、默认路径是否绕过断点、触发前提、状态变化和最终结果。它们是固定版本的静态同名调用线索，不足以证明运行路径，缺关键条件时用 need_evidence 请求对应文件和行段。核对 review_checks，分清一个问题的验证步骤和多个独立学习目标。缺少必要先修、需要拆篇或调整 after / write_after 时要求 revise 且 scope 为 all。只核实书名和学习目标所承诺的范围。局部复审只检查变更及衔接。
 
 若有 $supplement_unresolved，须一次列齐尚未解决的阻断项。误提的符号按本轮审阅范围中的 withdraw 格式逐项撤销，遗漏的项仍会阻止通过。遇到片段容量不足时优先指定精确行段，仍无法证明时要求收窄承诺，避免重复请求同一实现。只输出一个 JSON 对象，三种回执互斥。reason 是给读者看的简短说明。
 - {"status":"pass","reason":"证据已覆盖本轮承诺。可选建议写在这里。"}。通过时引擎会保存当前草稿；先前要求的阻断性补证仍未取得时不能通过。本状态不携带补证请求。

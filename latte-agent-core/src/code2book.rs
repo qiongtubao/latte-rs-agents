@@ -82,6 +82,8 @@ struct Survey {
     prior_outline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_intro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage_contract: Option<String>,
     files: BTreeMap<String, Value>,
 }
 
@@ -120,6 +122,16 @@ struct Article {
     // Absence preserves scheduling for older snapshots. [] opts into independent writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_after: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Coverage {
+    stages: Vec<String>,
+    condition: String,
+    observe: String,
 }
 
 impl Article {
@@ -1415,7 +1427,7 @@ impl OutlineReview {
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
         Ok(Some(format!(
-            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。必须且只能包含待修文章，每篇一次。",
+            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。触发条件或观察点改变时同步提交更新后的 coverage 对象。必须且只能包含待修文章，每篇一次。",
             survey.topic,
             compact(&order)?,
             compact(&selected)?,
@@ -1449,6 +1461,7 @@ impl OutlineReview {
             question: String,
             source: Source,
             supporting_sources: Option<Vec<Source>>,
+            coverage: Option<Coverage>,
         }
         let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
         if self.approved || self.base != outline_version(draft) {
@@ -1477,6 +1490,10 @@ impl OutlineReview {
                     && article.question == edit.question
                     && article.source == edit.source
                     && edit
+                        .coverage
+                        .as_ref()
+                        .is_none_or(|c| article.coverage.as_ref() == Some(c))
+                    && edit
                         .supporting_sources
                         .as_ref()
                         .is_none_or(|sources| sources == &article.supporting_sources)
@@ -1491,6 +1508,9 @@ impl OutlineReview {
                 article.title = edit.title;
                 article.question = edit.question;
                 article.source = edit.source;
+                if let Some(coverage) = edit.coverage {
+                    article.coverage = Some(coverage);
+                }
                 if let Some(sources) = edit.supporting_sources {
                     article.supporting_sources = sources;
                 }
@@ -1532,12 +1552,61 @@ impl Book {
     }
 }
 
+/// Only the operator's external receipt store can supply a new measurement.
+/// Never deserialize this field from a model response.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Experiment {
+    article: String,
+    revision: String,
+    probe_sha256: String,
+    input: String,
+    result: String,
+}
+
+impl Experiment {
+    fn check(&self, article: &str, revision: &str) -> Result<(), String> {
+        if self.article != article
+            || self.revision != revision
+            || self.probe_sha256.len() != 64
+            || !self.probe_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || [&self.input, &self.result].iter().any(|s| {
+                s.trim().is_empty() || s.len() > 1024 || s.contains(['\n', '\r', '<', '>', '`'])
+            })
+        {
+            return Err("实验记录与当前文章、固定版本不符或记录格式错误".into());
+        }
+        Ok(())
+    }
+
+    fn load(dir: &Path, article: &str, revision: &str) -> Result<Option<Self>, String> {
+        if !dir.is_absolute() {
+            return Err("LATTE_BOOK_EXPERIMENT_DIR 必须是绝对路径".into());
+        }
+        let (book, chapter, key) = article_ref(article)?;
+        let path = dir.join(book).join(chapter).join(format!("{key}.json"));
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("读取实验记录失败：{e}")),
+        };
+        let record: Self =
+            serde_json::from_slice(&raw).map_err(|e| format!("实验记录格式错误：{e}"))?;
+        record.check(article, revision)?;
+        Ok(Some(record))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct Material {
     revision: String,
     title: String,
     question: String,
     chapter_goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<Experiment>,
     previous: Vec<String>,
     code: Vec<String>,
     start_line: usize,
@@ -2141,6 +2210,7 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
         topic: goal,
         prior_outline,
         project_intro,
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。"#.into()),
         files,
     })
 }
@@ -2388,8 +2458,13 @@ async fn caller_hints(
             .or_default()
             .insert(root.clone());
     }
-    let mut budget = 4800usize;
-    for _ in 0..2 {
+    let mut budget = 8192usize;
+    let mut visited = HashSet::new();
+    for depth in 1..=5 {
+        frontier.retain(|name, origins| {
+            origins.retain(|root| visited.insert((root.clone(), name.clone())));
+            !origins.is_empty()
+        });
         if frontier.is_empty() || budget < 100 {
             break;
         }
@@ -2442,7 +2517,9 @@ async fn caller_hints(
                 }
                 for root in &frontier[&call.name] {
                     let entries = hints.entry(root.clone()).or_default();
-                    if entries.len() >= 5
+                    if caller.name == *root
+                        || entries.len() >= 10
+                        || entries.iter().filter(|e| e["depth"] == depth).count() >= 3
                         || entries
                             .iter()
                             .any(|e| e["caller"] == caller.name && e["path"] == path)
@@ -2459,10 +2536,10 @@ async fn caller_hints(
                                 && s.name != call.name
                                 && !matches!(s.name.as_str(), "assert" | "likely" | "unlikely")
                         })
-                        .take(8)
+                        .take(if depth <= 2 { 8 } else { 3 })
                         .map(|s| format!("{}@{}", s.name, s.start))
                         .collect::<Vec<_>>();
-                    let hint = json!({"path":path,"caller":caller.name,"callee":call.name,
+                    let hint = json!({"depth":depth,"path":path,"caller":caller.name,"callee":call.name,
                         "line":call.start,"other_calls":siblings});
                     let size = hint.to_string().len();
                     if size > budget {
@@ -2495,6 +2572,57 @@ fn check_article_plan(article: &Article, earlier: &HashSet<&String>) -> Result<(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+// Enforce structure independently of the reviewer. Whether each cited
+// implementation actually supports a claim still needs semantic review.
+fn validate_coverage(outline: &Outline, required: bool) -> Result<(), String> {
+    if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
+        return Ok(());
+    }
+    let stages = ["entry", "branch", "state", "result"];
+    let mut missing = BTreeSet::from(stages);
+    let mut experiments = HashSet::new();
+    for (index, article) in outline_articles(outline).enumerate() {
+        let c = article
+            .coverage
+            .as_ref()
+            .ok_or_else(|| format!("文章 {} 缺少 coverage", article.key))?;
+        let mut seen = HashSet::new();
+        if !(1..=2).contains(&c.stages.len())
+            || c.stages
+                .iter()
+                .any(|s| !stages.contains(&s.as_str()) || !seen.insert(s))
+        {
+            return Err(format!(
+                "文章 {} 的 stages 需要 1–2 个不同的 entry、branch、state 或 result",
+                article.key
+            ));
+        }
+        if index == 0 && !c.stages.iter().any(|s| s == "entry") {
+            return Err("第一篇必须覆盖操作入口 entry".into());
+        }
+        if !content(&c.condition)
+            || !content(&c.observe)
+            || c.condition.trim() == c.observe.trim()
+            || !experiments.insert((c.condition.trim(), c.observe.trim()))
+        {
+            return Err(format!(
+                "文章 {} 需要独立的中文触发条件和可观察结果，不能重复其他篇的验证步骤",
+                article.key
+            ));
+        }
+        for stage in &c.stages {
+            missing.remove(stage.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "大纲缺少流程环节 {}，请补充对应引文和可验证问题",
+            missing.into_iter().collect::<Vec<_>>().join("、")
+        ));
     }
     Ok(())
 }
@@ -2570,7 +2698,7 @@ fn validate_outline(
     if article_keys.len() < 2 || article_keys.len() > 24 {
         return Err("首版每本书需要 2–24 篇文章".into());
     }
-    Ok(())
+    validate_coverage(outline, survey.coverage_contract.is_some())
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
@@ -2621,6 +2749,13 @@ fn outline_markdown(book: &Book) -> String {
                     article.source.start,
                     article.source.end
                 );
+                if let Some(c) = &article.coverage {
+                    let _ = writeln!(
+                        out,
+                        "  - 验证条件为{}。观察目标为{}。",
+                        c.condition, c.observe
+                    );
+                }
                 for source in article
                     .supporting_sources
                     .iter()
@@ -2780,7 +2915,11 @@ fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
         let articles = chapter.articles.iter().map(|article| {
             let (md, html) = paths(book_id, &chapter.key, &article.key);
             let artifacts = if book.format == Format::Md { vec![md] } else { vec![md, html] };
-            json!({"title":titles[&article.key],"description":format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question),"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.writing_dependencies().iter().map(|id| &titles[id]).collect::<Vec<_>>()})
+            let mut description = format!("@book-article {book_id}/{}/{}\n{}",chapter.key,article.key,article.question);
+            if let Some(c) = &article.coverage {
+                let _ = write!(description, "\n验证条件为{}。观察目标为{}。", c.condition, c.observe);
+            }
+            json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":article.writing_dependencies().iter().map(|id| &titles[id]).collect::<Vec<_>>()})
         }).collect::<Vec<_>>();
         json!({"title":format!("[章 {}] {}",chapter.key,chapter.title),"description":format!("@book-index docs/books/{book_id}/chapters/{}/README.md\n{}", chapter.key, chapter.goal),"task_type":"code2book_chapter","subtasks":articles})
     }).collect::<Vec<_>>();
@@ -2850,6 +2989,8 @@ fn article_material(
         title: article.title.clone(),
         question: article.question.clone(),
         chapter_goal: chapter.goal.clone(),
+        coverage: article.coverage.clone(),
+        experiment: None,
         previous,
         code: excerpt(cwd, &book.revision, &article.source)?,
         start_line: article.source.start,
@@ -2876,11 +3017,45 @@ fn needs_note(line: &str) -> bool {
 
 fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
     let d: Draft = decode(text)?;
+    if let Some(record) = &material.experiment {
+        if d.example_input != record.input || d.example_result != record.result {
+            return Err(
+                "example_input 和 example_result 必须原样复制 experiment 中的 input 和 result"
+                    .into(),
+            );
+        }
+    } else {
+        if [
+            &d.example_input,
+            &d.example_result,
+            &d.example_reason,
+            &d.explanation,
+            &d.introduction,
+            &d.recap,
+            &d.answer,
+        ]
+        .iter()
+        .any(|s| {
+            let claim = s
+                .replace("未实测", "")
+                .replace("没有实测", "")
+                .replace("未经实测", "");
+            ["实测", "亲测", "实际运行结果", "运行验证通过"]
+                .iter()
+                .any(|mark| claim.contains(mark))
+        }) {
+            return Err("缺少本篇固定版本的实验记录，示例只能描述预期结果，不能声称实测".into());
+        }
+        if [&d.example_input, &d.example_result]
+            .iter()
+            .any(|s| !content(s) || s.chars().count() < 8)
+        {
+            return Err("示例输入和预期结果需要具体的中文段落".into());
+        }
+    }
     if [
         &d.introduction,
         &d.explanation,
-        &d.example_input,
-        &d.example_result,
         &d.example_reason,
         &d.recap,
         &d.self_check,
@@ -2907,7 +3082,7 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
     Ok(d)
 }
 
-fn sections(d: &Draft) -> Vec<(&'static str, String)> {
+fn sections(d: &Draft, experiment: Option<&Experiment>) -> Vec<(&'static str, String)> {
     vec![
         ("先看一个具体问题", d.introduction.clone()),
         (
@@ -2920,10 +3095,16 @@ fn sections(d: &Draft) -> Vec<(&'static str, String)> {
         ),
         (
             "用例子走一遍",
-            format!(
-                "输入：{}\n推演：{}\n结果：{}",
-                d.example_input, d.example_reason, d.example_result
-            ),
+            match experiment {
+                Some(record) => format!(
+                    "固定版本实测（仅核对输入与标准输出）\n输入：{}\n输出：{}\n解释：{}\n验证程序 SHA-256：{}",
+                    record.input, record.result, d.example_reason, record.probe_sha256
+                ),
+                None => format!(
+                    "教学推演（未运行）\n输入：{}\n推演：{}\n预期结果：{}",
+                    d.example_input, d.example_reason, d.example_result
+                ),
+            },
         ),
         ("实现为什么这样写", d.explanation.clone()),
         (
@@ -2978,7 +3159,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         "<nav><a href=\"index.html\">返回本章</a> · <a href=\"../../index.html\">总目录</a></nav><p>{}</p>",
         escape(&m.question)
     );
-    for (heading, body) in sections(d) {
+    for (heading, body) in sections(d, m.experiment.as_ref()) {
         let _ = write!(md, "\n## {heading}\n\n{}\n", body.replace('\n', "\n\n"));
         let _ = write!(
             html,
@@ -3124,7 +3305,14 @@ fn export(cwd: &Path, topic: &str) -> Result<String, String> {
             )))
             .map_err(|e| format!("文章 {} 还没有可导出的审核稿：{e}", article.key))?;
             let input = format!("{book_id}/{}/{}", chapter.key, article.key);
-            let material = material(cwd, &input, &book)?;
+            let mut material = material(cwd, &input, &book)?;
+            // Export uses the receipt saved at publication, never a later run.
+            if let Some(saved) = decode::<Value>(&raw)?.get("_verified_experiment") {
+                let record: Experiment =
+                    serde_json::from_value(saved.clone()).map_err(|e| e.to_string())?;
+                record.check(&input, &book.revision)?;
+                material.experiment = Some(record);
+            }
             let draft = validate_draft(&raw, &material)?;
             outputs.push((md, html, render_article(&material, &draft)));
         }
@@ -3318,7 +3506,12 @@ pub(crate) async fn execute(
         Action::LoadArticle | Action::CheckArticle | Action::PublishArticle => {
             let (id, chapter, article) = article_ref(topic)?;
             let book = load_book(cwd, id)?;
-            let material = material(cwd, topic, &book)?;
+            let mut material = material(cwd, topic, &book)?;
+            if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
+                let reference = format!("{id}/{chapter}/{article}");
+                material.experiment =
+                    Experiment::load(Path::new(&dir), &reference, &book.revision)?;
+            }
             if matches!(action, Action::LoadArticle) {
                 return encode(&material);
             }
@@ -3350,10 +3543,14 @@ pub(crate) async fn execute(
                 atomic_write(cwd, &html_path, &html)?;
             }
             atomic_write(cwd, &md_path, &md)?;
+            let mut published = json!(draft);
+            if let Some(record) = &material.experiment {
+                published["_verified_experiment"] = json!(record);
+            }
             atomic_write(
                 cwd,
                 &published_draft(id, chapter, article),
-                &encode(&draft)?,
+                &encode(&published)?,
             )?;
             refresh_indices(cwd, id, &book)?;
             Ok(format!(
@@ -3367,6 +3564,69 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod outline_repair_tests {
     use super::*;
+
+    #[test]
+    fn coverage_requires_entry_branches_state_and_observable_results() {
+        let article = |id: &str| {
+            json!({"key":id,"title":"入口","question":"如何运行？",
+            "source":{"path":"src/a.c","symbol":"entry","start":1,"end":2}})
+        };
+        let mut outline: Outline = serde_json::from_value(json!({"title":"小书","promise":"跟踪请求",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("one"),article("two")]}]}]})).unwrap();
+        assert!(validate_coverage(&outline, false).is_ok());
+        assert!(validate_coverage(&outline, true).is_err());
+        let articles = &mut outline.parts[0].chapters[0].articles;
+        articles[0].coverage = Some(Coverage {
+            stages: vec!["entry".into(), "branch".into()],
+            condition: "发送请求".into(),
+            observe: "比较缓存命中与未命中".into(),
+        });
+        articles[1].coverage = Some(Coverage {
+            stages: vec!["state".into()],
+            condition: "写入数据".into(),
+            observe: "查看输出".into(),
+        });
+        assert!(
+            validate_coverage(&outline, true)
+                .unwrap_err()
+                .contains("result")
+        );
+        outline.parts[0].chapters[0].articles[1]
+            .coverage
+            .as_mut()
+            .unwrap()
+            .stages
+            .push("result".into());
+        assert!(validate_coverage(&outline, true).is_ok());
+        outline.parts[0].chapters[0].articles.reverse();
+        assert!(validate_coverage(&outline, true).is_err());
+    }
+
+    #[test]
+    fn experiment_records_are_scoped_and_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "book/ch/alloc";
+        std::fs::create_dir_all(dir.path().join("book/ch")).unwrap();
+        let record = json!({"article":id,"revision":"abc","probe_sha256":"a".repeat(64),"input":"64","result":"64"});
+        std::fs::write(dir.path().join("book/ch/alloc.json"), record.to_string()).unwrap();
+        assert!(Experiment::load(dir.path(), id, "old").is_err());
+        let experiment = Experiment::load(dir.path(), id, "abc").unwrap().unwrap();
+        assert!(experiment.check("book/other/alloc", "abc").is_err());
+        let mut material:Material = serde_json::from_value(json!({"revision":"abc","title":"分配","question":"分配多少",
+            "chapter_goal":"观察","previous":[],"code":[],"start_line":1,"source_path":"a.c","symbol":"alloc"})).unwrap();
+        let text = "核对源码与返回的结果是否一致";
+        let mut draft = json!({"terms":{"术语":"解释"},"notes":{},"introduction":text,"explanation":text,
+            "example_input":"64","example_result":"64","example_reason":text,"recap":text,"self_check":text,"answer":text,
+            "_verified_experiment":record});
+        assert!(validate_draft(&draft.to_string(), &material).is_err());
+        material.experiment = Some(experiment);
+        let checked = validate_draft(&draft.to_string(), &material).unwrap();
+        let (md, html) = render_article(&material, &checked);
+        assert!(md.contains("固定版本实测") && html.contains("固定版本实测"));
+        draft["example_result"] = json!("65");
+        assert!(validate_draft(&draft.to_string(), &material).is_err());
+    }
 
     #[test]
     fn reading_order_and_writing_order_are_independent() {
@@ -3394,7 +3654,7 @@ mod outline_repair_tests {
         let cwd = repo.path();
         git(cwd, &["init", "-q"]).unwrap();
         let file = cwd.join("decay.c");
-        std::fs::write(&file, "void deep(void) {}\nvoid leaf(void) { deep(); }\nvoid middle(void) { leaf(); }\nvoid decay(void) { middle(); middle(); }\n").unwrap();
+        std::fs::write(&file, "void deep(void) {}\nvoid leaf(void) { deep(); }\nvoid middle(void) { leaf(); }\nvoid decay(void) { middle(); middle(); }\nvoid outer(void) { decay(); }\nvoid top(void) { outer(); }\nvoid entry(void) { top(); }\nvoid beyond(void) { entry(); }\n").unwrap();
         git(cwd, &["add", "decay.c"]).unwrap();
         git(
             cwd,
@@ -3414,7 +3674,9 @@ mod outline_repair_tests {
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         std::fs::write(file, "void decay(void) { changed(); }").unwrap();
         let hints = caller_hints(cwd, revision.trim(), &["leaf".into()]).await;
-        assert_eq!(hints["leaf"].len(), 2);
+        assert_eq!(hints["leaf"].len(), 5);
+        assert_eq!(hints["leaf"][4]["caller"], "entry");
+        assert_eq!(hints["leaf"][4]["depth"], 5);
         assert_eq!(hints["leaf"][0]["caller"], "middle");
         assert_eq!(hints["leaf"][1]["caller"], "decay");
         let request = EvidenceRequest {
@@ -3715,6 +3977,7 @@ mod outline_repair_tests {
             topic: "消息投递".into(),
             prior_outline: None,
             project_intro: None,
+            coverage_contract: None,
             files: BTreeMap::from([("src/api.rs".into(), json!({}))]),
         })
         .unwrap();
@@ -3883,6 +4146,7 @@ mod outline_repair_tests {
             topic: String::new(),
             prior_outline: None,
             project_intro: None,
+            coverage_contract: None,
             files: BTreeMap::from([(
                 "src/lib.rs".into(),
                 json!({
@@ -4053,6 +4317,7 @@ mod outline_repair_tests {
             topic: String::new(),
             prior_outline: None,
             project_intro: None,
+            coverage_contract: None,
             files: BTreeMap::new(),
         };
         let dir = tempfile::tempdir().unwrap();

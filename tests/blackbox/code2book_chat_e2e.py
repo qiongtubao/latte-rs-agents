@@ -61,6 +61,8 @@ def book_fixture(independent=False):
             key=chapter, title=CHAPTERS[i][0], goal=CHAPTERS[i][1], articles=[dict(
                 key=article, title=title, question=question, source=source(path, symbol, lines),
                 after=[LESSONS[i - 1][1]] if i else [],
+                coverage=dict(stages=[("entry", "state", "branch", "result")[i]],
+                              condition=title, observe=CHAPTERS[i][1]),
                 # The last two articles read the same source. Keep their reading
                 # order but let both start once the import article is complete.
                 **({"write_after": []} if independent else
@@ -175,6 +177,9 @@ class Mock(BaseHTTPRequestHandler):
                 assert "/tasks/import" in prompt and "post(import_tasks)" in prompt, "reviewed route missing from article material"
             info = source(*lesson[4:])
             response = draft_fixture(info, revised=self.counts[name] > 1)
+            if "probe_sha256" in prompt:
+                assert name == "receive-command"
+                response.update(example_input="chat_command", example_result="found")
             if info["symbol"] == "apply_workflow_finish" and self.counts[name] == 1:
                 response["notes"].pop(info["start"])
             content = json.dumps(response, ensure_ascii=False)
@@ -297,10 +302,11 @@ budget = "deepseek-v4-flash"
 '''
 
 
-def verify(book, web):
+def verify(book, web, measured=False):
     assert (book / "OUTLINE.md").is_file()
     outline = (book / "OUTLINE.md").read_text()
     assert outline.startswith(f"# {TITLE}\n")
+    assert "验证条件为" in outline and "观察目标为" in outline
     positions = [outline.index(lesson[2]) for lesson in LESSONS]
     assert positions == sorted(positions)
     persisted = json.loads((book.parents[2] / ".latte/code2book" / book.name / "outline.json").read_text())
@@ -325,6 +331,8 @@ def verify(book, web):
         md = (root / md_name).read_text()
         html = (root / html_name).read_text()
         assert "先认识这些词" in md and "用例子走一遍" in md and "// L" in md
+        label = "固定版本实测" if measured and article == "receive-command" else "教学推演（未运行）"
+        assert label in md and label in html
         citation = next(line.strip("`") for line in md.splitlines() if line.startswith("`latte-agent-ui-server/"))
         location, _, revision = citation.split(" · ")
         path, span = location.rsplit(":", 1)
@@ -646,6 +654,7 @@ tools = ["read"]
 ''')
             (tmp / "agents.toml").write_text("\n".join(roles))
             env = dict(os.environ, LATTE_HOME=str(home))
+            env.pop("LATTE_BOOK_EXPERIMENT_DIR", None)
             cwd = ROOT if args.current_project else tmp / "checkout"
             if cwd != ROOT:
                 subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(cwd)], check=True)
@@ -695,10 +704,19 @@ tools = ["read"]
                     finally:
                         snapshot.write_bytes(saved_snapshot)
                     assert before_rejection == Mock.counts, Mock.counts
+                if not args.current_project:
+                    env["LATTE_BOOK_EXPERIMENT_DIR"] = str(tmp / "receipts")
+                    probe = tmp / "probe"
+                    probe.write_text("#!/bin/sh\nread name\ngrep -q \"fn $name(\" " + SOURCE_A + " && echo found\n")
+                    probe.chmod(0o700)
+                    subprocess.run(["python3", str(ROOT / "scripts/book-experiment.py"),
+                        f"{book_id}/chat-entry/receive-command", "--probe", str(probe),
+                        "--input", "chat_command", "--expect", "found"], cwd=cwd, env=env, check=True)
                 for chapter, article, *_ in LESSONS:
                     call_chat(args.bin.resolve(), cwd, models, env, f"/book-write {book_id}/{chapter}/{article}")
                 book = cwd / "docs/books" / book_id
-            verify(book, args.web)
+            verify(book, args.web, measured=not (args.web or args.current_project))
+            env.pop("LATTE_BOOK_EXPERIMENT_DIR", None)
             before_export = {k: v for k, v in Mock.counts.items() if k != "other"}
             article_html = book / "chapters/dispatch-work/index.article.html"
             article_md = book / "chapters/handling-retries/readme.article.md"
@@ -710,6 +728,8 @@ tools = ["read"]
             export_log = call_chat(args.bin.resolve(), cwd, models, env, f"/book-export {book.name} html")
             assert "已导出" in export_log and article_html.read_bytes() == expected_html, export_log[-3000:]
             assert article_md.read_bytes() == expected_md
+            if not (args.web or args.current_project):
+                assert "固定版本实测" in (book / "chapters/chat-entry/receive-command.html").read_text()
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts

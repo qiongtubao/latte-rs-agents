@@ -1010,8 +1010,8 @@ pub async fn deliver_session_choice_answer(
             // A persisted decision can become visible just before the previous
             // run drops its lease. Do not accept the answer while it is active.
             if answer == "continue" && choice_id.starts_with("book-review-") {
-                for _ in 0..10 {
-                    if !busy() { break; }
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while busy() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
             }
