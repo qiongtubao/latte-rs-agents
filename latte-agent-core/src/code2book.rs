@@ -2702,6 +2702,12 @@ fn validate_outline(
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
+    stage_page(root, relative, text)?
+        .persist(root.join(relative))
+        .map_err(|e| format!("写入 {relative}: {e}"))
+}
+
+fn stage_page(root: &Path, relative: &str, text: &str) -> Result<tempfile::TempPath, String> {
     if !safe_path(relative) {
         return Err("无效产物路径".into());
     }
@@ -2721,15 +2727,15 @@ fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
+    if target.is_dir() {
+        return Err(format!("文件路径被目录占用: {relative}"));
+    }
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     staged
         .write_all(text.as_bytes())
         .map_err(|e| e.to_string())?;
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
-    staged
-        .persist(&target)
-        .map_err(|e| format!("写入 {relative}: {e}"))?;
-    Ok(())
+    Ok(staged.into_temp_path())
 }
 
 fn outline_markdown(book: &Book) -> String {
@@ -3205,7 +3211,19 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
     (md, page(&m.title, &html))
 }
 
+mod publication;
+
 fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String> {
+    for (path, text) in index_pages(cwd, book_id, book, false) {
+        atomic_write(cwd, &path, &text)?;
+    }
+    Ok(())
+}
+
+// An explicit export has already loaded every approved article. Its navigation
+// must not depend on which files survived a previous export.
+fn index_pages(cwd: &Path, book_id: &str, book: &Book, complete: bool) -> Vec<(String, String)> {
+    let mut pages = Vec::new();
     let book_dir = format!("docs/books/{book_id}");
     let mut md = format!("# {}\n\n{}\n", book.outline.title, book.outline.promise);
     let mut html = format!("<p>{}</p>", escape(&book.outline.promise));
@@ -3236,12 +3254,12 @@ fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String>
             let chapter_dir = cwd.join(&book_dir).join(&dir);
             for article in &chapter.articles {
                 let (md_file, html_file) = article_filenames(&article.key);
-                if chapter_dir.join(&md_file).is_file() {
+                if complete || chapter_dir.join(&md_file).is_file() {
                     let _ = writeln!(section_md, "- [{}]({md_file})", article.title);
                 } else {
                     let _ = writeln!(section_md, "- {}（待发布）", article.title);
                 }
-                if chapter_dir.join(&html_file).is_file() {
+                if complete || chapter_dir.join(&html_file).is_file() {
                     let _ = write!(
                         section_html,
                         "<li><a href=\"{html_file}\">{}</a></li>",
@@ -3255,81 +3273,31 @@ fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String>
                     );
                 }
             }
-            atomic_write(cwd, &format!("{book_dir}/{dir}/README.md"), &section_md)?;
+            pages.push((format!("{book_dir}/{dir}/README.md"), section_md));
             if book.format != Format::Md {
                 section_html.push_str("</ul>");
-                atomic_write(
-                    cwd,
-                    &format!("{book_dir}/{dir}/index.html"),
-                    &page(&chapter.title, &section_html),
-                )?;
+                pages.push((
+                    format!("{book_dir}/{dir}/index.html"),
+                    page(&chapter.title, &section_html),
+                ));
             }
         }
         html.push_str("</ul>");
     }
-    atomic_write(cwd, &format!("{book_dir}/README.md"), &md)?;
+    pages.push((format!("{book_dir}/README.md"), md));
     if book.format != Format::Md {
-        atomic_write(
-            cwd,
-            &format!("{book_dir}/index.html"),
-            &page(&book.outline.title, &html),
-        )?;
+        pages.push((
+            format!("{book_dir}/index.html"),
+            page(&book.outline.title, &html),
+        ));
     }
-    Ok(())
+    pages
 }
 
 static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn published_draft(book: &str, chapter: &str, article: &str) -> String {
     format!(".latte/code2book/{book}/published/{chapter}/{article}.json")
-}
-
-fn export(cwd: &Path, topic: &str) -> Result<String, String> {
-    let (book_id, format) = topic
-        .trim()
-        .split_once(char::is_whitespace)
-        .ok_or("用法：/book-export <大纲 ID> md|html|both")?;
-    let format: Format =
-        serde_json::from_value(json!(format.trim())).map_err(|_| "格式应为 md、html 或 both")?;
-    let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
-    let mut book = load_book(cwd, book_id)?;
-    book.format = format;
-    let mut outputs = Vec::new();
-    for chapter in chapters(&book) {
-        for article in &chapter.articles {
-            let (md, html) = paths(book_id, &chapter.key, &article.key);
-            let raw = std::fs::read_to_string(cwd.join(published_draft(
-                book_id,
-                &chapter.key,
-                &article.key,
-            )))
-            .map_err(|e| format!("文章 {} 还没有可导出的审核稿：{e}", article.key))?;
-            let input = format!("{book_id}/{}/{}", chapter.key, article.key);
-            let mut material = material(cwd, &input, &book)?;
-            // Export uses the receipt saved at publication, never a later run.
-            if let Some(saved) = decode::<Value>(&raw)?.get("_verified_experiment") {
-                let record: Experiment =
-                    serde_json::from_value(saved.clone()).map_err(|e| e.to_string())?;
-                record.check(&input, &book.revision)?;
-                material.experiment = Some(record);
-            }
-            let draft = validate_draft(&raw, &material)?;
-            outputs.push((md, html, render_article(&material, &draft)));
-        }
-    }
-    for (md_path, html_path, (md, html)) in outputs {
-        if format != Format::Md {
-            atomic_write(cwd, &html_path, &html)?;
-        }
-        atomic_write(cwd, &md_path, &md)?;
-    }
-    refresh_indices(cwd, book_id, &book)?;
-    let name = if format == Format::Md {
-        "README.md"
-    } else {
-        "index.html"
-    };
-    Ok(format!("已导出 docs/books/{book_id}/{name}"))
 }
 
 fn verdict(result: Result<(), String>) -> String {
@@ -3443,7 +3411,7 @@ pub(crate) async fn execute(
             if ctx.artifact_paths.is_some() {
                 return Err("任务执行期间不能改用整书导出".into());
             }
-            export(cwd, topic)
+            publication::export(cwd, topic)
         }
         Action::CheckOutline | Action::SaveOutline => {
             let survey: Survey = decode(get("survey")?)?;
@@ -3544,6 +3512,7 @@ pub(crate) async fn execute(
             }
             atomic_write(cwd, &md_path, &md)?;
             let mut published = json!(draft);
+            published["_approval_sha256"] = json!(publication::approval(&material, &draft)?);
             if let Some(record) = &material.experiment {
                 published["_verified_experiment"] = json!(record);
             }

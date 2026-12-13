@@ -3,6 +3,7 @@
 
 import argparse
 import collections
+import hashlib
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -725,11 +726,47 @@ tools = ["read"]
             if not args.current_project:
                 article_html.unlink()
                 article_md.unlink()
+            store = cwd / ".latte/code2book" / book.name
+            status = store / "exports/html.json"
+            if not (args.web or args.current_project):
+                def failed_export(reason):
+                    command = f"/book-export {book.name} html"
+                    try:
+                        call_chat(args.bin.resolve(), cwd, models, env, command)
+                    except AssertionError as error:
+                        assert reason in str(error), error
+                    failure = json.loads(status.read_text())
+                    assert failure["status"] == "failed" and failure["retry"] == command, failure
+                    assert reason in failure["error"], failure
+                    assert not article_html.exists(), "an earlier page was published before preflight finished"
+
+                draft_path = store / "published/chat-entry/receive-command.json"
+                approved = draft_path.read_bytes()
+                draft = json.loads(approved)
+                draft["introduction"] += "这句话在验收后被修改。"
+                draft_path.write_text(json.dumps(draft, ensure_ascii=False))
+                failed_export("与验收版本不符")
+                draft_path.write_bytes(approved)
+                article_md.mkdir()
+                failed_export("文件路径被目录占用")
+                article_md.rmdir()
             export_log = call_chat(args.bin.resolve(), cwd, models, env, f"/book-export {book.name} html")
             assert "已导出" in export_log and article_html.read_bytes() == expected_html, export_log[-3000:]
             assert article_md.read_bytes() == expected_md
             if not (args.web or args.current_project):
                 assert "固定版本实测" in (book / "chapters/chat-entry/receive-command.html").read_text()
+            delivery = json.loads(status.read_text())
+            assert delivery["status"] == "completed" and len(delivery["articles"]) == len(LESSONS)
+            assert delivery["embedded_sources"] and delivery["revision"] == json.loads((store / "outline.json").read_text())["revision"]
+            for filename, digest in delivery["pages"].items():
+                assert hashlib.sha256((cwd / filename).read_bytes()).hexdigest() == digest, filename
+            if not (args.web or args.current_project):
+                for fmt in ("md", "both"):
+                    call_chat(args.bin.resolve(), cwd, models, env, f"/book-export {book.name} {fmt}")
+                    report = json.loads((store / f"exports/{fmt}.json").read_text())
+                    assert report["status"] == "completed" and report["articles"] == delivery["articles"]
+                    expected = {p: d for p, d in delivery["pages"].items() if fmt == "both" or p.endswith(".md")}
+                    assert report["pages"] == expected
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
