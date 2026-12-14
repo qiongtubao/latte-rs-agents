@@ -232,7 +232,21 @@ class Mock(BaseHTTPRequestHandler):
             assert LESSONS[3][3] not in prompt
             assert 'import_tasks_as_todo_into(&mut store' in prompt
             if getattr(self.server, "timeout_first_patch", False):
-                assert "原片段：{}" in prompt and "相关源码索引：{}" in prompt
+                # A complete body replaces just the duplicate excerpt. Metadata
+                # and secondary evidence still belong to the selected article.
+                texts = []
+                for message in request["messages"]:
+                    body = message.get("content")
+                    if isinstance(body, str):
+                        texts.append(body)
+                    elif isinstance(body, list):
+                        texts.extend(part.get("text", "") for part in body)
+                task = next(text for text in texts if "原片段：" in text)
+                snippets = json.loads(task.split("原片段：", 1)[1].splitlines()[0])
+                assert set(snippets) == {lesson[1]}, snippets
+                assert "code" not in snippets[lesson[1]] and "definition_context" not in snippets[lesson[1]]
+                assert snippets[lesson[1]]["source"]["symbol"] == "import_tasks"
+                assert "相关源码索引：{}" in prompt
                 assert "带绝对行号的固定版本函数体" in prompt and "async fn import_tasks(" in prompt
             if getattr(self.server, "timeout_first_patch", False):
                 if self.counts["outline-patch"] == 4:
