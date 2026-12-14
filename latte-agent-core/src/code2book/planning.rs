@@ -1258,6 +1258,18 @@ mod tests {
         assert!(check.contains("supporting_sources[0]"), "{check}");
         assert!(citation_review(cwd, &draft, &raw, &check.replace("next", "open")).is_none());
         std::fs::write(cwd.join("f1.rs"), "fn uncommitted() {}").unwrap();
+        let body = Source {
+            path: "f1.rs".into(), symbol: "step1".into(), start: 2, end: 2,
+            definition: Some(Definition {start: 1, end: 3}),
+        };
+        let mut bytes = 1024;
+        let header = experiment_header(cwd, &survey.revision, &body, &mut bytes).unwrap();
+        assert_eq!(header["code"], json!(["fn step1() {"]));
+        assert_eq!(header["source"]["end"], 1);
+        assert!(bytes < 1024);
+        let mut tiny = 1;
+        assert!(experiment_header(cwd, &survey.revision, &body, &mut tiny).is_none());
+        assert_eq!(tiny, 1);
         let repair = citation_review(cwd, &draft, &raw, &check).unwrap();
         let inventory = EvidenceInventory::default();
         let prompt = repair.repair_prompt(cwd, &draft, &raw, None, &inventory).unwrap().unwrap();
@@ -1502,6 +1514,19 @@ mod tests {
             .repair_prompt(cwd, &draft, &raw, None, &inventory)
             .unwrap()
             .unwrap();
+        let record = bind_outline_review("VERDICT: REJECT\nREVISE: open\n补充实验操作。", &draft).unwrap();
+        let scoped = outline_review_for(&draft, &record).unwrap();
+        let evidence = json!({
+            "open": {"code":["DUPLICATE_BODY"],"caller_hints":["KEEP_CALLER"],
+                     "supporting_evidence":["KEEP_SUPPORT"],"experiment_cases":["STALE_CASE"]},
+            "finish":{"code":["OUT_OF_SCOPE"]}
+        }).to_string();
+        let context = scoped.repair_prompt(cwd, &draft, &raw, Some(&evidence), &inventory)
+            .unwrap().unwrap();
+        assert!(context.contains(r#""action":"开启""#) && context.contains(r#""action":"关闭""#));
+        assert!(context.contains("KEEP_CALLER") && context.contains("KEEP_SUPPORT"));
+        assert!(!context.contains("STALE_CASE") && !context.contains("OUT_OF_SCOPE"));
+        assert!(!context.contains("DUPLICATE_BODY"), "{context}");
         assert!(prompt.contains("coverage.contrast.expected.executed"));
         assert!(prompt.contains(r#""expected":false"#));
         let repair = |flag: Value| {

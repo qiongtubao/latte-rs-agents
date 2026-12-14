@@ -1866,10 +1866,25 @@ impl OutlineReview {
                 bodies.insert(&article.key, context);
             }
         }
-        let snippets: BTreeMap<_, _> = evidence
-            .iter()
-            .filter(|(id, _)| keys.contains(id) && !complete.contains(id))
-            .collect();
+        // A complete function only duplicates the main excerpt. Keep callers,
+        // supporting citations and the exact experiment contract even when
+        // the reviewer suggests an alternative operation.
+        let mut snippets = BTreeMap::new();
+        for article in &selected {
+            let mut entry = evidence.get(&article.key)
+                .and_then(Value::as_object).cloned().unwrap_or_default();
+            if complete.contains(&article.key) {
+                entry.remove("code");
+                entry.remove("definition_context");
+            }
+            entry.remove("experiment_cases");
+            if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
+                entry.insert("experiment_cases".into(), cases);
+            }
+            if !entry.is_empty() {
+                snippets.insert(&article.key, entry);
+            }
+        }
         let files: BTreeMap<_, _> = selected
             .iter()
             .filter(|article| !complete.contains(&article.key))
@@ -1884,7 +1899,7 @@ impl OutlineReview {
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
         Ok(Some(format!(
-            "仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             compact(&selected)?,
@@ -3088,6 +3103,27 @@ fn excerpt_from_text(raw: &str, source: &Source) -> Result<Vec<String>, String> 
     Ok(lines)
 }
 
+// A body slice may show a condition without its initialization or the
+// binding of a callback. Include only the pinned prefix, never extending
+// the approved citation or granting the writer an additional source.
+fn experiment_header(cwd: &Path, revision: &str, source: &Source, remaining: &mut usize) -> Option<Value> {
+    let span = source.definition.as_ref()?;
+    if *remaining == 0 || span.start >= source.start {
+        return None;
+    }
+    let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
+    let header = Source {
+        start: span.start,
+        end: (source.start - 1).min(span.start + MAX_EXCERPT - 1),
+        definition: None,
+        ..source.clone()
+    };
+    let code = excerpt_from_text(&raw, &header).ok()?;
+    let value = json!({"source":header,"code":code});
+    *remaining = remaining.checked_sub(compact(&value).ok()?.len())?;
+    Some(value)
+}
+
 fn chapters(book: &Book) -> impl Iterator<Item = &Chapter> {
     book.outline.parts.iter().flat_map(|p| &p.chapters)
 }
@@ -3106,7 +3142,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":1,"revision":revision,"roots":roots});
+    let key = json!({"version":2,"revision":revision,"roots":roots});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -3253,8 +3289,20 @@ async fn caller_hints(
                         .take(if depth <= 2 { 8 } else { 3 })
                         .map(|s| format!("{}@{}", s.name, s.start))
                         .collect::<Vec<_>>();
-                    let hint = json!({"depth":depth,"path":path,"caller":caller.name,"callee":call.name,
+                    let mut hint = json!({"depth":depth,"path":path,"caller":caller.name,"callee":call.name,
                         "line":call.start,"other_calls":siblings});
+                    // Preserve direct arguments such as callback bindings. A
+                    // parameter name need not be a searchable definition.
+                    if depth == 1 {
+                        if let Some(line) = raw.lines().nth(call.start.saturating_sub(1))
+                            .map(str::trim).filter(|line| line.len() <= 240)
+                        {
+                            hint["callsite"] = json!(line);
+                            if hint.to_string().len() > budget {
+                                hint.as_object_mut().unwrap().remove("callsite");
+                            }
+                        }
+                    }
                     let size = hint.to_string().len();
                     if size > budget {
                         limits.insert("bytes");
@@ -4363,6 +4411,7 @@ pub(crate) async fn execute(
             )
             .await;
             evidence.insert("$graph".into(), report);
+            let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
             for article in outline
                 .parts
                 .iter()
@@ -4396,6 +4445,9 @@ pub(crate) async fn execute(
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
                 if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
                     entry["experiment_cases"] = cases;
+                    if let Some(header) = experiment_header(cwd, &survey.revision, &source, &mut context_remaining) {
+                        entry["definition_context"] = header;
+                    }
                 }
                 if let Some(calls) = hints.get(&article.source.symbol) {
                     entry["caller_hints"] = json!(calls);
@@ -4765,6 +4817,8 @@ mod outline_repair_tests {
         assert_eq!(report["covered"], 1);
         assert_eq!(report["total"], 1);
         assert_eq!(report["max_depth"], 5);
+        assert!(hints["leaf"][0]["callsite"].as_str().unwrap().contains("leaf("));
+        assert!(hints["leaf"][1].get("callsite").is_none());
         assert_eq!(report["limits"], json!(["depth"]));
         let checkpoint=json!({"$graph":report,"entry":{"source":{"symbol":"leaf"},"caller_hints":hints["leaf"]}}).to_string();
         let (from_cache, hit) =
