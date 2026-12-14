@@ -115,7 +115,17 @@ pub(super) async fn loop_decision(
         .as_deref()
         .and_then(|m| parse_progress_metric(last_output, m));
     let metric_prev = previous.metric;
-    let next = previous.rejected(metric_now);
+    let narrowed = wf.name == "book_outline"
+        && step.id == "review"
+        && vars
+            .get("outline_draft")
+            .is_some_and(|draft| crate::code2book::review_narrowed(draft, last_output));
+    let next = if narrowed {
+        previous.passed()
+    } else {
+        previous
+    }
+    .rejected(metric_now);
     ckpt.save_progress(&step.id, next)?;
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);

@@ -12114,6 +12114,11 @@ async fn run_workflow_inner(
             state.fan_out.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
             state.fan_out_inputs.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
         }
+        if wf.name == "book_outline" {
+            if let Some(progress) = state.loop_iters.get_mut("review") {
+                progress.iters = crate::code2book::review_streak(&state.completed, progress.iters);
+            }
+        }
         if wf.name == "book_outline" && state.completed.last().is_some_and(|(id, _, _)| id == "check") {
             if let Some(draft) = crate::code2book::recover_rejected_draft(&ctx.cwd, &state) {
                 // Append only to the new run. Its check step still validates

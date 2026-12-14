@@ -1696,6 +1696,45 @@ fn canonical_review_sources(
     Ok(canonical)
 }
 
+// Only a version-bound verdict on a repaired batch can retire earlier
+// blockers. Counting keys alone would reward swapping one issue for another.
+pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
+    let Some(review) = outline_review_for(draft, verdict) else { return false };
+    let Some(pending) = review.articles.filter(|_| !review.approved && !review.evidence_only)
+        else { return false };
+    let Some(previous) = revised_articles(draft) else { return false };
+    let previous: BTreeSet<_> = previous.into_iter().collect();
+    let pending: BTreeSet<_> = pending.into_iter().collect();
+    !pending.is_empty() && pending.len() < previous.len() && pending.is_subset(&previous)
+}
+
+// Migrate pre-scope checkpoints conservatively. Only shorten a recorded
+// streak on proof of progress within that streak. Evidence isn't a verdict.
+pub(crate) fn review_streak(steps: &[(String, Option<String>, String)], recorded: usize) -> usize {
+    let mut draft = None;
+    let mut streak: Option<usize> = None;
+    for (id, _, output) in steps {
+        if id == "draft" {
+            draft = Some(output.as_str());
+        } else if id == "review" {
+            let Some(current) = draft else { continue };
+            match outline_review_for(current, output) {
+                Some(review) if review.needs_evidence() => continue,
+                Some(review) if !review.approved() => {
+                    if review_narrowed(current, output) {
+                        streak = Some(1);
+                    } else if let Some(count) = &mut streak {
+                        *count += 1;
+                    }
+                    draft = None;
+                }
+                _ => streak = None,
+            }
+        }
+    }
+    recorded.min(streak.unwrap_or(recorded))
+}
+
 pub(crate) fn evidence_passes_requested(steps: &[(String, Option<String>, String)]) -> usize {
     let mut draft = None;
     let mut requested = 0;
@@ -5422,6 +5461,39 @@ mod outline_repair_tests {
         ReviewRetry::from_response("invalid", draft)
             .check(draft, &pass)
             .unwrap();
+    }
+
+    #[test]
+    fn only_a_strictly_smaller_verified_scope_starts_a_new_streak() {
+        let draft = |keys: &[&str]| json!({(REVISED_ARTICLES): keys}).to_string();
+        let receipt = |base: &str, keys: &[&str], pending: bool| {
+            let record = json!({"base":outline_version(base),"approved":false,
+                "articles":keys,"reason":"核实条件","evidence_only":pending});
+            format!("{REVIEW_RECORD}{record}")
+        };
+        let batch = draft(&["a", "b", "c"]);
+        let single = draft(&["a"]);
+        let narrowed = receipt(&batch, &["a"], false);
+        assert!(review_narrowed(&batch, &narrowed));
+        assert!(!review_narrowed(&single, &narrowed));
+        assert!(!review_narrowed(&batch, &receipt(&batch, &["d"], false)));
+        assert!(!review_narrowed(&batch, &receipt(&batch, &["a"], true)));
+        assert!(!review_narrowed(&batch, &receipt(&batch, &[], false)));
+        let same = receipt(&single, &["a"], false);
+        assert!(!review_narrowed(&single, &same));
+        let mut history = vec![
+            ("draft".into(), None, batch.clone()),
+            ("review".into(), None, receipt(&batch, &[], true)),
+            ("review".into(), None, narrowed),
+            ("draft".into(), None, single.clone()),
+            ("review".into(), None, same.clone()),
+        ];
+        assert_eq!(review_streak(&history, 3), 2);
+        assert_eq!(review_streak(&history, 2), 2);
+        assert_eq!(review_streak(&history, 0), 0);
+        history.push(("draft".into(), None, single));
+        history.push(("review".into(), None, same));
+        assert_eq!(review_streak(&history, 3), 3);
     }
 
     fn line_review_draft() -> String {
