@@ -15178,8 +15178,15 @@ async fn run_workflow_serial(
         }
         if wf.name == "book_outline" {
             if let Some((draft, survey)) = vars.get("outline_draft").zip(vars.get("survey")) {
-                let metric = state.loop_iters.get("check").and_then(|p| p.metric);
-                if crate::code2book::pending_gap_repair(&state.completed, metric, draft, survey) {
+                let check = state.loop_iters.get("check");
+                let metric = check.and_then(|p| p.metric);
+                let citation_pending = check.is_some_and(|p| p.iters > 0)
+                    && state.completed.last().is_some_and(|(id, _, verdict)| {
+                        id == "check" && crate::code2book::citation_review(
+                            &ctx.cwd, draft, survey, verdict,
+                        ).is_some()
+                    });
+                if citation_pending || crate::code2book::pending_gap_repair(&state.completed, metric, draft, survey) {
                     done_steps.remove("draft");
                 }
             }
@@ -16089,7 +16096,10 @@ async fn run_workflow_serial(
                 let prior_outline = vars.get("outline_draft");
                 let outline_review = if book_draft {
                     prior_outline.zip(vars.get("outline_check")).zip(vars.get("survey"))
-                        .and_then(|((draft, check), survey)| crate::code2book::gap_review(draft, survey, check))
+                        .and_then(|((draft, check), survey)| {
+                            crate::code2book::gap_review(draft, survey, check).or_else(||
+                                crate::code2book::citation_review(&ctx.cwd, draft, survey, check))
+                        })
                         .or_else(|| prior_outline.zip(vars.get("outline_review"))
                             .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review))
                             .filter(|review| !review.approved() && !review.needs_evidence()))

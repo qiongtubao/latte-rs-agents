@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 
+mod citation_repair;
+pub(crate) use citation_repair::citation_review;
 mod planning;
 pub(crate) use planning::{gap_review, pending_gap_repair};
 
@@ -221,6 +223,8 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 pub(crate) struct OutlineReview {
     #[serde(skip)]
     gap_repair: Option<planning::Gaps>,
+    #[serde(skip)]
+    citation_repair: Option<citation_repair::CitationRepair>,
     base: Vec<u8>,
     approved: bool,
     #[serde(default)]
@@ -892,6 +896,7 @@ pub(crate) fn bind_outline_review_in_scope(
     }
     let review = OutlineReview {
         gap_repair: None,
+        citation_repair: None,
         base: outline_version(draft),
         approved,
         evidence_only,
@@ -1816,6 +1821,9 @@ impl OutlineReview {
         let selected = outline_articles(&outline)
             .filter(|article| keys.contains(&article.key))
             .collect::<Vec<_>>();
+        if let Some(repair) = &self.citation_repair {
+            return repair.prompt(&selected, &survey).map(Some);
+        }
         if let Some(gaps) = &self.gap_repair {
             let mut prompt = gaps.prompt(&survey, &outline, &selected)?;
             planning::append_repair_feedback(draft, &mut prompt);
@@ -1969,7 +1977,7 @@ impl OutlineReview {
             coverage: Option<Value>,
         }
         let mut outline: Outline = decode(draft)?;
-        let findings = if self.gap_repair.is_none() {
+        let findings = if self.gap_repair.is_none() && self.citation_repair.is_none() {
             line_findings(&outline, &self.reason, Some(scope))?
         } else {
             Vec::new()
@@ -1980,6 +1988,9 @@ impl OutlineReview {
             insertions,
         } = decode::<Patch>(patch)?;
         let structural = !insertions.is_empty();
+        if structural && self.citation_repair.is_some() {
+            return Err("引用修复不能插入文章".into());
+        }
         for (index, edit) in articles.into_iter().enumerate() {
             if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), (index, edit)).is_some() {
                 return Err("补丁包含未经授权或重复的文章".into());
@@ -2016,6 +2027,15 @@ impl OutlineReview {
                             article.key
                         ));
                     }
+                }
+                if let Some(repair) = &self.citation_repair {
+                    if edit.title.as_ref().is_some_and(|t| t != &article.title)
+                        || edit.question.as_ref().is_some_and(|q| q != &article.question)
+                        || edit.coverage.is_some() || !edit.add_sources.is_empty()
+                    {
+                        return Err("引用修复只能修改指定的源码引用".into());
+                    }
+                    repair.verify(article, edit.source.as_ref(), edit.supporting_sources.as_deref())?;
                 }
                 let coverage = edit.coverage.take().map(|changes| {
                     crate::workflow::revision::merge_fields(article.coverage.as_ref(), changes)
@@ -2100,6 +2120,10 @@ impl OutlineReview {
         if let Some(gaps) = &self.gap_repair {
             validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;
             gaps.validate_progress(survey, &outline, draft, &changed)?;
+        } else if self.citation_repair.is_some() {
+            // The original check stopped at the first invalid citation. The
+            // next CheckOutline handles any previously unreachable route gaps.
+            validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;
         } else {
             validate_outline(cwd, survey, &mut outline, inventory)?;
             // A review is issued only after CheckOutline. Never publish a
@@ -2108,7 +2132,8 @@ impl OutlineReview {
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.
-        let revised = (!structural && self.gap_repair.is_none()).then_some(scope.as_slice());
+        let revised = (!structural && self.gap_repair.is_none() && self.citation_repair.is_none())
+            .then_some(scope.as_slice());
         let snapshot = outline_snapshot(&outline, inventory, revised)?;
         if retained.is_empty() {
             return Ok(snapshot);

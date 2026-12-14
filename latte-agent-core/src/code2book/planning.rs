@@ -922,6 +922,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         withdraw: vec![],
         reason: reason.into(),
         gap_repair: Some(report),
+        citation_repair: None,
     })
 }
 
@@ -1231,6 +1232,50 @@ mod tests {
         json!({"key":key,"title":format!("检查第{i}步"),"question":format!("第{i}步如何运行？"),
             "source":{"path":format!("f{i}.rs"),"symbol":name,"start":1,"end":1},
             "after":[],"write_after":[],"coverage":{"stages":stages,"condition":format!("触发第{i}步"),"observe":format!("记录第{i}步的状态")}})
+    }
+
+    #[tokio::test]
+    async fn citation_repair_is_pinned_and_cannot_rewrite_other_fields() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let mut wrong = article("next", 8, &["state"]);
+        wrong["supporting_sources"] = json!([
+            {"path":"f1.rs","symbol":"step1","start":4,"end":5},
+            {"path":"f0.rs","symbol":"main","start":1,"end":1}
+        ]);
+        let last = article("last", 1, &["result"]);
+        let draft = json!({"title":"跟踪请求","promise":"跟踪 main 的流程","parts":[
+            {"title":"开始","goal":"运行","chapters":[
+                {"key":"chapter-1","title":"第一章","goal":"复现","articles":[first,wrong,last]}
+            ]}
+        ]}).to_string();
+        let mut outline: Outline = decode(&draft).unwrap();
+        let check = verdict(validate_outline(cwd, &survey, &mut outline, &Default::default()));
+        assert!(check.contains("supporting_sources[0]"), "{check}");
+        assert!(citation_review(cwd, &draft, &raw, &check.replace("next", "open")).is_none());
+        std::fs::write(cwd.join("f1.rs"), "fn uncommitted() {}").unwrap();
+        let repair = citation_review(cwd, &draft, &raw, &check).unwrap();
+        let inventory = EvidenceInventory::default();
+        let prompt = repair.repair_prompt(cwd, &draft, &raw, None, &inventory).unwrap().unwrap();
+        assert!(prompt.contains("fn step1()") && !prompt.contains("uncommitted"));
+        let apply = |edit: &Value| repair.apply(cwd, &draft, &raw,
+            &json!({"articles":[edit]}).to_string(), &inventory, None);
+        let mut edit = json!({"key":"next","supporting_sources":[
+            {"path":"f1.rs","symbol":"step1","start":1,"end":3},
+            {"path":"f0.rs","symbol":"main","start":1,"end":1}
+        ]});
+        let fixed: Outline = decode(&apply(&edit).unwrap()).unwrap();
+        assert_eq!(fixed.parts[0].chapters[0].articles[1].supporting_sources[0].start, 1);
+        assert_eq!(fixed.parts[0].chapters[0].articles[0], outline.parts[0].chapters[0].articles[0]);
+        edit["title"] = json!("擅自改名");
+        assert!(apply(&edit).is_err());
+        edit.as_object_mut().unwrap().remove("title");
+        edit["supporting_sources"][1]["symbol"] = json!("step1");
+        assert!(apply(&edit).is_err());
     }
 
     #[tokio::test]
