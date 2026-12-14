@@ -1014,7 +1014,12 @@ pub async fn deliver_session_choice_answer(
             };
             // A persisted decision can become visible just before the previous
             // run drops its lease. Do not accept the answer while it is active.
-            if answer == "continue" && choice_id.starts_with("book-review-") {
+            if answer == "continue"
+                && (choice_id.starts_with("book-review-")
+                    || record.wf_id.starts_with("wf-book_outline-")
+                    // Nested outline timeouts are persisted by the root workflow.
+                    || record.wf_id.starts_with("wf-code2book-"))
+            {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 while busy() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;

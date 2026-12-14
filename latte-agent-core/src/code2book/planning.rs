@@ -944,6 +944,27 @@ pub(super) struct Insertion {
     pub(super) article: Article,
 }
 
+const REPAIR_FEEDBACK: &str = "_book_repair_feedback";
+const MAX_FEEDBACK_BYTES: usize = 8192;
+
+// Snapshot-only diagnostics. Never use these to grant edit permissions,
+// count gaps or bind a verdict. The next outline_snapshot drops them.
+pub(super) fn append_repair_feedback(draft: &str, prompt: &mut String) {
+    let Ok(snapshot) = decode::<Value>(draft) else {
+        return;
+    };
+    let Some(notes) = snapshot.get(REPAIR_FEEDBACK).and_then(Value::as_array) else {
+        return;
+    };
+    if let Ok(text) = compact(notes) {
+        if text.len() <= MAX_FEEDBACK_BYTES {
+            prompt
+                .push_str("\n上批未写入的修改及校验原因（下标对应上批候选补丁，仅修复当前缺口）\n");
+            prompt.push_str(&text);
+        }
+    }
+}
+
 // A failed batch may contain independent, complete fixes. Keep the original
 // order and validate every candidate against the same draft and permissions.
 // Only the last accepted snapshot leaves this function.
@@ -952,6 +973,7 @@ pub(super) fn recover_batch(
     draft: &str,
     permissions: &Gaps,
     survey: &Survey,
+    batch_error: &str,
     mut apply: impl FnMut(&str) -> Result<String, String>,
 ) -> Option<String> {
     #[derive(Deserialize)]
@@ -1019,6 +1041,7 @@ pub(super) fn recover_batch(
     }
     let mut tried = BTreeSet::new();
     let mut accepted = BTreeSet::new();
+    let mut rejected = Vec::new();
     let mut snapshot = None;
     for &group in &groups {
         if !tried.insert(group) {
@@ -1037,21 +1060,72 @@ pub(super) fn recover_batch(
             .enumerate()
             .filter_map(|(i, a)| keep(offset + i).then_some(a))
             .collect();
-        if articles.len() + insertions.len() == count {
-            // The complete batch already failed.
-            continue;
-        }
-        let candidate = compact(&json!({"articles":articles,"insertions":insertions})).ok()?;
-        if let Ok(merged) = apply(&candidate) {
-            accepted.insert(group);
-            snapshot = Some(merged);
+        let result = if articles.len() + insertions.len() == count {
+            // The complete batch already failed. Reuse its diagnostic.
+            Err(batch_error.to_owned())
+        } else {
+            let candidate = compact(&json!({"articles":articles,"insertions":insertions})).ok()?;
+            apply(&candidate)
+        };
+        match result {
+            Ok(merged) => {
+                accepted.insert(group);
+                snapshot = Some(merged);
+            }
+            Err(error) => rejected.push((group, error)),
         }
     }
     // Recovery may checkpoint progress but must never silently approve a
     // batch that also tried to add redundant or unrelated material.
     let snapshot = snapshot?;
     let remaining = gaps(survey, &decode(&snapshot).ok()?).ok()?;
-    (!remaining.issues.is_empty()).then_some(snapshot)
+    if remaining.issues.is_empty() {
+        return None;
+    }
+    let mut notes = Vec::new();
+    let mut budget = MAX_FEEDBACK_BYTES - 2;
+    for (group, error) in rejected {
+        let failed = keys
+            .iter()
+            .filter_map(|(&name, &i)| {
+                (groups[i] == group
+                    && (remaining.edits.contains(name)
+                        || (i >= offset && !remaining.missing.is_empty() && key(name))))
+                .then_some(name)
+            })
+            .collect::<Vec<_>>();
+        if failed.is_empty() {
+            continue;
+        }
+        // A verdict can also list unrelated gaps which later groups fixed.
+        // Keep only field diagnostics for this group, never the rejected patch.
+        let reason = if error.starts_with("链路缺口\n") {
+            error
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|issue| {
+                    issue["article"]
+                        .as_str()
+                        .is_some_and(|k| failed.contains(&k))
+                })
+        } else {
+            Some(Value::String(error.chars().take(512).collect()))
+        };
+        let Some(reason) = reason else { continue };
+        let note = json!({"articles":failed, "error":reason});
+        let size = compact(&note).ok()?.len() + 1;
+        if size > budget {
+            continue;
+        }
+        budget -= size;
+        notes.push(note);
+    }
+    if notes.is_empty() {
+        return Some(snapshot);
+    }
+    let mut saved: Value = decode(&snapshot).ok()?;
+    saved[REPAIR_FEEDBACK] = Value::Array(notes);
+    encode(&saved).ok()
 }
 
 pub(super) fn insert(
@@ -1157,6 +1231,59 @@ mod tests {
         json!({"key":key,"title":format!("检查第{i}步"),"question":format!("第{i}步如何运行？"),
             "source":{"path":format!("f{i}.rs"),"symbol":name,"start":1,"end":1},
             "after":[],"write_after":[],"coverage":{"stages":stages,"condition":format!("触发第{i}步"),"observe":format!("记录第{i}步的状态")}})
+    }
+
+    #[tokio::test]
+    async fn draft_normalization_repairs_missing_keys_and_preserves_cited_calls() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = survey(cwd, "").await.unwrap();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let mut wrong = article("next", 8, &["state"]);
+        wrong["source"]["path"] = json!("f7.rs");
+        let mut call = article("last", 1, &["result"]);
+        call["source"]["path"] = json!("f0.rs");
+        let input = json!({"title":"跟踪请求","promise":"跟踪 main 的流程","parts":[{"title":"开始","goal":"运行","chapters":[
+            {"title":"第一章","goal":"复现","articles":[first,wrong]},
+            {"key":"chapter-1","title":"第二章","goal":"观察","articles":[call]}
+        ]}]});
+        let normalize = |text: &str, survey: &str| {
+            normalize_outline_draft(cwd, text, survey, &Default::default())
+        };
+        let draft = normalize(&input.to_string(), &raw);
+        assert_eq!(normalize(&draft, &raw), draft);
+        let mut output: Outline = decode(&draft).unwrap();
+        let chapters = &output.parts[0].chapters;
+        assert_eq!(chapters[0].key, "chapter-2");
+        assert_eq!(chapters[1].key, "chapter-1");
+        assert!(
+            chapters[0].articles[0]
+                .coverage
+                .as_ref()
+                .unwrap()
+                .contrast
+                .is_some()
+        );
+        assert_eq!(chapters[0].articles[1].source.path, "f8.rs");
+        assert_eq!(chapters[1].articles[0].source.path, "f0.rs");
+        let mut s: Survey = decode(&raw).unwrap();
+        validate_outline(cwd, &s, &mut output, &Default::default()).unwrap();
+        s.files.get_mut("f6.rs").unwrap()["result"]["definitions"] =
+            json!([{"path":"f6.rs","symbol":"step8","start":1,"end":3}]);
+        let ambiguous: Outline =
+            decode(&normalize(&input.to_string(), &compact(&s).unwrap())).unwrap();
+        assert_eq!(
+            ambiguous.parts[0].chapters[0].articles[1].source.path,
+            "f7.rs"
+        );
+        for bad in [
+            "null",
+            r#"{"parts":[0]}"#,
+            r#"{"parts":[{"chapters":[1]}]}"#,
+        ] {
+            assert_eq!(normalize(bad, &raw), bad);
+        }
     }
 
     #[tokio::test]
@@ -1341,6 +1468,32 @@ mod tests {
         assert!(
             invalid.contains("articles[0].coverage.contrast.expected.executed"),
             "{invalid}"
+        );
+        // A rejected attempt can fail on a different field from the
+        // checkpoint. Keep both pieces of information without changing scope.
+        let mut mixed: Value = decode(&draft).unwrap();
+        mixed["parts"][0]["chapters"][0]["articles"][1]["coverage"]["stages"] =
+            json!(["branch", "result"]);
+        mixed["parts"][0]["chapters"][0]["articles"][0]["coverage"]["stages"] =
+            json!(["entry", "state"]);
+        let mixed = compact(&mixed).unwrap();
+        let status = verdict(check(&s, &decode(&mixed).unwrap()));
+        let mut fixed = article("finish", 9, &["branch", "result"]);
+        fixed["coverage"]["contrast"] = json!({"condition":"关闭日志","observe":"跳过写入"});
+        let patch = json!({"articles":[{"key":"open","coverage":open["coverage"]},
+            {"key":"finish","coverage":fixed["coverage"]}]});
+        let recovered = gap_review(&mixed, &raw, &status)
+            .unwrap()
+            .apply(cwd, &mixed, &raw, &patch.to_string(), &inventory, None)
+            .unwrap();
+        let snapshot: Value = decode(&recovered).unwrap();
+        let note = &snapshot[REPAIR_FEEDBACK][0];
+        assert_eq!(note["articles"], json!(["open"]));
+        assert_eq!(note["error"]["code"], "EXECUTION_MISMATCH");
+        assert_eq!(note["error"]["expected"], false);
+        assert_eq!(note["error"]["actual"], true);
+        assert!(
+            !normalize_outline_draft(cwd, &recovered, &raw, &inventory).contains(REPAIR_FEEDBACK)
         );
         let done = repair(json!(false)).unwrap();
         let mut valid: Outline = decode(&done).unwrap();
@@ -1703,11 +1856,31 @@ mod tests {
                 None,
             )
         };
-        assert_eq!(mixed(json!([valid, invalid])).unwrap(), partial);
+        let recovered = mixed(json!([valid, invalid])).unwrap();
+        let retry = |snapshot: &str| {
+            assert_eq!(
+                decode::<Outline>(snapshot).unwrap(),
+                decode::<Outline>(&partial).unwrap()
+            );
+            let check = status(snapshot);
+            assert_eq!(check, status(&partial));
+            let review = gap_review(snapshot, &raw, &check).unwrap();
+            assert_eq!(review.articles.as_deref().unwrap(), ["dispatch"]);
+            review
+                .repair_prompt(cwd, snapshot, &raw, None, &Default::default())
+                .unwrap()
+                .unwrap()
+        };
+        let prompt = retry(&recovered);
+        assert!(prompt.contains("coverage.contrast.observe"));
+        assert!(!prompt.contains("不完整的实验"));
         invalid["coverage"]["contrast"]["observe"] = json!(false);
-        assert_eq!(mixed(json!([invalid, valid])).unwrap(), partial);
+        let malformed = mixed(json!([invalid, valid])).unwrap();
+        assert!(retry(&malformed).contains("articles[0].coverage.contrast.observe"));
+        assert!(!retry(&partial).contains("coverage.contrast.observe"));
         assert!(mixed(json!([valid, valid, invalid])).is_err());
         assert!(mixed(json!([valid,{"key":"finish","coverage":null}])).is_err());
+        let partial = recovered;
         let remaining = status(&partial);
         assert!(remaining.starts_with("VERDICT: REJECT") && remaining.contains("剩余缺口数 1"));
         let mut history = vec![(
@@ -1732,6 +1905,7 @@ mod tests {
         second["coverage"]["contrast"] = json!({"condition":"重复投递","observe":"检查去重记录"});
         let done = patch(&partial, &second).unwrap();
         assert_eq!(status(&done), "VERDICT: PASS");
+        assert!(!done.contains("coverage.contrast.observe"));
         assert!(outline_review_targets(&done, None, None).is_none());
     }
 

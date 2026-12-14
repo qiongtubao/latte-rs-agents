@@ -215,6 +215,7 @@ class Mock(BaseHTTPRequestHandler):
                 # The first valid batch is already checkpointed. Only the
                 # remaining article may be requested by the next repair.
                 assert "index 缺少" not in prompt and LESSONS[2][3] not in prompt
+                assert "coverage.contrast.observe" in prompt
                 article = book_fixture(independent=True)["parts"][1]["chapters"][1]["articles"][0]
                 patch = {key: article[key] for key in ("key", "coverage")}
             edits = [patch]

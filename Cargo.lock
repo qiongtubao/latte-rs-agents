@@ -1217,6 +1217,7 @@ dependencies = [
  "latte-rs-agent-tools",
  "libc",
  "parking_lot",
+ "regex",
  "reqwest",
  "ring",
  "serde",

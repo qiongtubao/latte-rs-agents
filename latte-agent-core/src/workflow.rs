@@ -16321,7 +16321,7 @@ async fn run_workflow_serial(
                 // step_transcript，让同 step 的后续 speaker 看到返工。
                 let mut prompt = full_prompt.clone();
                 let mut attempt: u32 = 0;
-                let mut corrected_review_receipt = false;
+                let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -16350,7 +16350,7 @@ async fn run_workflow_serial(
                     );
                     dispatch.token_budget_ceiling = dispatch.token_budget.as_ref().map(|budget| {
                         budget.attempt_ceiling(
-                            loop_repair || attempt > 0 || corrected_review_receipt,
+                            loop_repair || attempt > 0 || receipt_retry.is_some(),
                             workflow_repair_reserve_ratio(),
                         )
                     });
@@ -17093,7 +17093,7 @@ async fn run_workflow_serial(
                             Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
                         }
                     } else if book_draft {
-                        response = crate::code2book::normalize_outline_draft(&response, &book_evidence);
+                        response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if book_review {
                         let Some(draft) = prior_outline else {
@@ -17101,6 +17101,9 @@ async fn run_workflow_serial(
                         };
                         let bound = crate::code2book::bind_outline_review_in_scope(&response, draft, review_targets.as_deref())
                             .and_then(|bound| {
+                                if let Some(retry) = &receipt_retry {
+                                    retry.check(draft, &bound)?;
+                                }
                                 crate::code2book::validate_outline_approval_evidence(
                                     draft, &bound, vars.get("outline_evidence").map(String::as_str),
                                 )?;
@@ -17108,9 +17111,9 @@ async fn run_workflow_serial(
                             });
                         match bound {
                             Ok(bound) => response = bound,
-                            Err(error) if !corrected_review_receipt => {
-                                corrected_review_receipt = true;
-                                prompt = format!("{full_prompt}\n\n上次审阅回执未通过校验：{error}。请用已有大纲和证据重新提交一个 JSON 审阅回执，只选择 pass、need_evidence 或 revise。");
+                            Err(error) if receipt_retry.is_none() => {
+                                receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
+                                prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
                                 continue;
                             }
                             Err(error) => return WfOutcome::review_paused(error),
