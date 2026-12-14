@@ -1810,6 +1810,7 @@ pub struct AgentRunner {
     resume_step: Option<crate::step_journal::SavedStep>,
     pub(crate) delegate_parent_turn: Option<String>,
     pub(crate) tool_free_recovery: bool,
+    pub(crate) workflow_output: Option<crate::workflow::submission::Session>,
     // 强制 native function-calling：tool schema 经 GenerateParams.tools
     // 下发，模型返回结构化 `completion.tool_calls`。文本 `<tool_call>`
     // 协议已移除，不再有降级路径——provider 必须支持 OpenAI/Anthropic
@@ -3758,6 +3759,7 @@ impl AgentRunner {
             step_journal: None,
             delegate_parent_turn: None,
             tool_free_recovery: false,
+            workflow_output: None,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3818,6 +3820,7 @@ impl AgentRunner {
             step_journal: None,
             delegate_parent_turn: None,
             tool_free_recovery: false,
+            workflow_output: None,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -3870,6 +3873,7 @@ impl AgentRunner {
             step_journal: None,
             delegate_parent_turn: None,
             tool_free_recovery: false,
+            workflow_output: None,
             resume_step: None,
             deadline: None,
             dispatch_deadline: None,
@@ -5769,6 +5773,28 @@ impl AgentRunner {
                         p.parallel_tool_calls = parallel_tool_calls_pref();
                     }
                 }
+                // This is a return channel, never an executable workspace tool.
+                // Tool-free steps use the same validator on the final message.
+                if let Some(output) = &self.workflow_output {
+                    if p.tools.iter().any(|t| t.name == crate::workflow::submission::NAME) {
+                        return Err(AgentError::Config("structured_output 是工作流保留的结果名称".into()));
+                    }
+                    if !self.tool_free_recovery && self.max_tool_calls != Some(0)
+                        && !matches!(p.tool_choice, latte_ai::models::ToolChoice::None)
+                    {
+                        // One parameter set can be reused across fallback models.
+                        let strict = !self.agent.model_chain.is_empty()
+                            && self.agent.model_chain.iter().all(|entry| {
+                                entry.model.provider == "openai"
+                                    && entry.model.base_url.starts_with("https://api.openai.com/")
+                            });
+                        let tool = output.tool(strict);
+                        if tool.strict == Some(true) {
+                            p.parallel_tool_calls = Some(false);
+                        }
+                        p.tools.push(tool);
+                    }
+                }
                 // 缓存亲和键 = session id。
                 //
                 // 供应商靠它把同一会话的请求路由到持有那份 KV cache 的机器
@@ -6243,6 +6269,39 @@ impl AgentRunner {
                 },
             });
 
+            // A submission must be the only call. Never execute a sibling
+            // operation on a turn whose result might be rejected or replayed.
+            let submitting = self.workflow_output.is_some()
+                && parsed_calls.iter().any(|c| c.name == crate::workflow::submission::NAME);
+            if submitting {
+                if output_truncated || !chat_params.as_ref().is_some_and(|p| p.tools.iter().any(|t| t.name == crate::workflow::submission::NAME)) {
+                    return Err(AgentError::InvalidParam("本轮不接受工具提交或结果已截断".into()));
+                }
+                let session = self.workflow_output.as_mut().unwrap();
+                let result = match parsed_calls.as_slice() {
+                    [call] => session.submit(&call.args, true),
+                    _ => Err("structured_output 必须单独调用，本批工具均未执行".into()),
+                };
+                match result {
+                    Ok(text) => {
+                        final_response = text;
+                        tool_calls.clear();
+                    }
+                    Err(error) => {
+                        let Some(feedback) = session.retry(&error) else {
+                            return Err(AgentError::InvalidParam(error));
+                        };
+                        messages.push(Message::assistant_with_tool_calls(final_response.clone(),tool_calls));
+                        for call in &parsed_calls {
+                            messages.push(Message::tool_result(call.id.clone(),feedback.clone()));
+                        }
+                        final_response.clear();
+                        continuation_prefix.clear();
+                        continue;
+                    }
+                }
+            }
+
             if tool_calls.is_empty() {
                 // 产出被长度上限截断、且这一轮**没有工具调用**——也就是
                 // 这半截正文就要作为最终答复返回了。
@@ -6428,6 +6487,31 @@ impl AgentRunner {
                     }
                     messages.push(Message::user(reminder));
                     continue;
+                }
+                if !submitting && !output_truncated {
+                    if let Some(session) = self.workflow_output.as_mut() {
+                        match session.submit(&final_response, false) {
+                            Ok(text) => final_response = text,
+                            Err(error) => {
+                                // On exhaustion retain existing step-specific
+                                // final diagnostics and review/approval gates.
+                                if let Some(feedback) = session.retry(&error) {
+                                    messages.push(Message::assistant(if final_response.is_empty() {
+                                        "（空结果）".into()
+                                    } else { final_response.clone() }));
+                                    messages.push(Message::user(feedback));
+                                    final_response.clear();
+                                    continuation_prefix.clear();
+                                    length_continued = 0;
+                                    length_discarded = 0;
+                                    continue;
+                                }
+                                if session.strict() || final_response.contains("\"$workflow_update\"") {
+                                    return Err(AgentError::InvalidParam(error));
+                                }
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -8814,7 +8898,13 @@ mod tests {
             )
             .mount(&ok)
             .await;
-        let chain = || vec![model_at(&broke, "broke-a"), model_at(&ok, "ok-b")];
+        // Wiremock recycles server addresses. Give this process-wide billing
+        // block its own credential so unrelated workflow mocks stay healthy.
+        let depleted = |id: &str| Model {
+            api_key: "billing-depleted".into(),
+            ..model_at(&broke, id)
+        };
+        let chain = || vec![depleted("broke-a"), model_at(&ok, "ok-b")];
         let mk = |models| {
             Agent::new_with_chain("t".into(), test_role(), models, GenerateParams::default())
                 .unwrap()
@@ -8843,7 +8933,7 @@ mod tests {
             "第二个 Agent 不得再请求余额不足的账户（进程级摘除没生效）"
         );
         // 同账户（同 base_url + key）的另一个模型也被摘除。
-        let err = mk(vec![model_at(&broke, "broke-c")])
+        let err = mk(vec![depleted("broke-c")])
             .chat(&msgs, None, WaitPolicy::WaitAndRetry)
             .await
             .unwrap_err();
@@ -9674,7 +9764,7 @@ mod tests {
         let agent = Agent::new_with_chain(
             "error".into(),
             test_role(),
-            vec![model_at(&server, "stub")],
+            vec![Model { api_key: "turn-input-rejected".into(), ..model_at(&server, "stub") }],
             GenerateParams::default(),
         )
         .unwrap();
@@ -10067,7 +10157,7 @@ mod tests {
         let agent = Agent::new_with_chain(
             "a".into(),
             test_role(),
-            vec![model_at(&s1, "m1"), model_at(&s2, "m2")],
+            vec![Model { api_key: "fallback-rejected".into(), ..model_at(&s1, "m1") }, model_at(&s2, "m2")],
             GenerateParams::default(),
         )
         .unwrap();
@@ -10083,7 +10173,7 @@ mod tests {
         let fresh_agent = Agent::new_with_chain(
             "fresh".into(),
             test_role(),
-            vec![model_at(&s1, "m1"), model_at(&s2, "m2")],
+            vec![Model { api_key: "fallback-rejected".into(), ..model_at(&s1, "m1") }, model_at(&s2, "m2")],
             GenerateParams::default(),
         )
         .unwrap();
@@ -15381,11 +15471,11 @@ tools = ["read", "write"]
 
         let reqs = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
-        let description = body["tools"][0]["function"]["description"]
-            .as_str()
-            .expect("tool description on wire");
-        assert_eq!(description, SENTINEL);
-        let paths = &body["tools"][0]["function"]["parameters"]["properties"]["paths"];
+        let read = body["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["function"]["name"] == "read")
+            .expect("read tool on wire");
+        assert_eq!(read["function"]["description"], SENTINEL);
+        let paths = &read["function"]["parameters"]["properties"]["paths"];
         assert_eq!(paths["type"], "array");
         assert_eq!(paths["description"], PATHS_DESCRIPTION);
         assert_eq!(paths["minItems"], 1);
@@ -15643,21 +15733,23 @@ tools = ["read", "write"]
             );
         }
 
-        /// Anthropic 的 wire 转换（`latte-ai::client.rs`）只是把 tool
-        /// 定义的字段名从 `parameters` 改成 `input_schema`，逐字节透传
-        /// 原始 schema（`input_schema: t.parameters.clone()`）——没有任何
-        /// 剥离 `minItems`/`maxItems`/`minLength` 等约束关键字的逻辑，
-        /// 也没找到实测证据支持"Anthropic 拒绝这些关键字"这个假设
-        /// （Anthropic tool `input_schema` 就是标准 JSON Schema，这些都
-        /// 是合法关键字）。
-        ///
-        /// 这个函数曾经断言这些字段应该被剥离转成 description 文案，
-        /// 但代码库里从未实现过对应的剥离逻辑（`f8daaf1` 只加了测试，
-        /// 没有配套实现），断言的是一个从未存在过的功能——因此改成验证
-        /// 真实行为：Anthropic 与 standard 走同一份 schema，逐字节相同。
+        // latte-ai normalizes the Anthropic wire only. Unsupported bounds
+        // move into descriptions, including on nested properties.
         fn assert_anthropic_schema(schema: &serde_json::Value) {
             assert_structure(schema);
-            assert_standard_schema(schema);
+            let queries = &schema["properties"]["queries"];
+            let props = &queries["items"]["properties"];
+            for (node, keys) in [
+                (queries, ["minItems", "maxItems"]),
+                (&props["pattern"], ["minLength", "maxLength"]),
+                (&props["limit"], ["minimum", "maximum"]),
+                (&props["metadata"]["additionalProperties"], ["minLength", "maxLength"]),
+            ] {
+                for key in keys {
+                    assert!(node.get(key).is_none());
+                    assert!(node["description"].as_str().unwrap().contains(key), "{node}");
+                }
+            }
         }
 
         let (openai_first, openai) = capture(

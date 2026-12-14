@@ -617,12 +617,12 @@ impl Gaps {
             )
         };
         let insert = if self.missing.is_empty() {
-            "本轮只修订实验，articles 每项只填 key 和完整 coverage，不得插入新篇或改动原篇内容。"
+            "本轮只修订实验，articles 每项只填 key 和 coverage 中要修改的字段，不得插入新篇或改动原篇内容。"
         } else {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id 和对应 expected 对象，按 action 写 condition，按 expected 写 observe。旧版无 case_id 时按 condition_any 和 observe_any 设计实验，避开 exclude_condition。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。coverage 逐字段合并，追加引文用 add_sources，supporting_sources 将替换全部辅助引文。合计不超过 {MAX_SUPPORTING_SOURCES} 处。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id 和对应 expected 对象，按 action 写 condition，按 expected 写 observe。旧版无 case_id 时按 condition_any 和 observe_any 设计实验，避开 exclude_condition。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -1496,6 +1496,24 @@ mod tests {
             !normalize_outline_draft(cwd, &recovered, &raw, &inventory).contains(REPAIR_FEEDBACK)
         );
         let done = repair(json!(false)).unwrap();
+        // A later editorial change must preserve the program-verified case
+        // and flags, even when the model emits only a nested observation.
+        let record = bind_outline_review(
+            r#"{"status":"revise","reason":"补充对照观察","scope":["open"]}"#, &done
+        ).unwrap();
+        let revision = outline_review_for(&done,&record).unwrap();
+        let revise = |delta:Value| revision.apply(cwd, &done, &raw,
+            &json!({"articles":[{"key":"open","coverage":delta}]}).to_string(),
+            &inventory,None);
+        let updated = revise(json!({"contrast":{"observe":"关闭时未触发断点"}})).unwrap();
+        let mut expected:Outline = decode(&done).unwrap();
+        expected.parts[0].chapters[0].articles[0].coverage.as_mut().unwrap()
+            .contrast.as_mut().unwrap().observe = "关闭时未触发断点".into();
+        assert_eq!(decode::<Outline>(&updated).unwrap(),expected);
+        let regressed=revise(json!({"contrast":{"expected":{"executed":true}}})).unwrap_err();
+        assert!(regressed.contains("EXECUTION_MISMATCH"),"{regressed}");
+        assert!(revise(json!({"case_id":"unknown"})).unwrap_err().contains("CASE_MISMATCH"));
+        check(&s,&decode(&done).unwrap()).unwrap();
         let mut valid: Outline = decode(&done).unwrap();
         check(&s, &valid).unwrap();
         assert!(decode::<Outline>(&format!("{done} true")).is_err());

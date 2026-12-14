@@ -161,6 +161,9 @@ pub fn exists(cwd: &Path, name: &str) -> bool {
 fn step_gate_summary(s: &WorkflowStepDef) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let c = &s.output_contract;
+    if c.schema.is_some() {
+        out.push("结果必须符合 JSON Schema".into());
+    }
     if let Some(n) = c.min_chars {
         out.push(format!("产出至少 {n} 字符"));
     }

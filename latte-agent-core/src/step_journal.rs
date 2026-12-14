@@ -119,7 +119,7 @@ fn file(cwd: &Path, root_wf_id: &str, kind: &str, key: &str) -> PathBuf {
 }
 
 /// 原子写：先写临时文件再 rename，进程在任意时刻被杀都不会留下半截 JSON。
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().expect("journal file has a parent");
     std::fs::create_dir_all(dir)?;

@@ -235,12 +235,24 @@ class Mock(BaseHTTPRequestHandler):
                 assert "原片段：{}" in prompt and "相关源码索引：{}" in prompt
                 assert "带绝对行号的固定版本函数体" in prompt and "async fn import_tasks(" in prompt
             if getattr(self.server, "timeout_first_patch", False):
+                if self.counts["outline-patch"] == 4:
+                    assert "未经授权或重复的文章" in prompt
+                    assert any(m["role"] == "assistant" and "未授权变动" in json.dumps(m["content"], ensure_ascii=False)
+                               for m in request["messages"])
                 delay = {1: 3.5, 2: 6.5, 3: 3.5}.get(self.counts["outline-patch"], 0)
                 time.sleep(delay)
             repair = dict(key=lesson[1], title=lesson[2],
                           question="确认后的请求交给哪个函数，后端又在哪一行把清单写成看板任务？",
                           source=source(*lesson[4:]),
                           supporting_sources=[import_implementation()[0]])
+            # The writer may repeat unchanged dependencies from the draft.
+            original = book_fixture(independent=not self.server.fail_first_review)["parts"][0]["chapters"][1]["articles"][0]
+            repair.update(after=original["after"], write_after=original.get("write_after", original["after"]))
+            if self.server.fail_dependency_edit:
+                if self.counts["outline-patch"] == 2:
+                    repair["after"] = []
+                elif self.counts["outline-patch"] == 3:
+                    assert "上次局部修订未完成" in prompt and "after 为只读依赖" in prompt
             # Report a broader patch once and require the engine to reject it.
             if self.counts["outline-patch"] == (3 if getattr(self.server, "timeout_first_patch", False) else 1):
                 extra = LESSONS[0]
@@ -394,10 +406,12 @@ def verify(book, web, measured=False):
     assert (book / "index.html").is_file()
 
 
-def call_chat(binary, cwd, models, env, command):
+def call_chat(binary, cwd, models, env, command, *, expect_failure=False):
     run = subprocess.run([binary, "chat", "--agents-config", str(models.parent / "agents.toml"), "--models-config", str(models), "--model-id", "deepseek-v4-flash", "--no-session-index"],
         cwd=cwd, env=env, input=f"{command}\n/quit\n", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
-    if run.returncode or "失败：" in run.stdout:
+    if expect_failure:
+        assert run.returncode != 0, run.stdout[-2000:]
+    elif run.returncode or "失败：" in run.stdout:
         raise AssertionError(run.stdout[-6500:])
     return run.stdout
 
@@ -571,9 +585,12 @@ def web_flow(binary, cwd, models, env, book_store):
             review_limits = [event["detail"] for event in history
                              if event["type"] == "RoleStarted" and event["role_id"] == "reviewer"]
             assert review_limits and all("hard_timeout_secs=900" in detail for detail in review_limits)
-            # Both the resumed patch and its corrective call must get the grant.
-            assert sum(event["type"] == "RoleStarted" and event["role_id"] == "tech_writer"
-                       and "hard_timeout_secs=12)" in event["detail"] for event in history) == 2
+            # Both model calls share a single resumed dispatch and its deadline.
+            resumed, = [event for event in history
+                        if event["type"] == "RoleStarted" and event["role_id"] == "tech_writer"
+                        and "hard_timeout_secs=12)" in event["detail"]]
+            trace = session_log.with_suffix("") / f"{resumed['sub_id']}.jsonl"
+            assert sum("ModelRawOut" in json.loads(line) for line in trace.read_text().splitlines()) == 2
             assert any(event["type"] == "Status" and "模型链最长等待窗口为 300 秒" in event["message"]
                        for event in history)
             outline_runs = {
@@ -683,6 +700,7 @@ def main():
     if args.web and args.current_project:
         ap.error("--web uses temporary board data")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    server.fail_dependency_edit = not (args.web or args.current_project)
     server.fail_first_review = args.web
     server.writers = threading.Barrier(2)
     server.timeout_first_patch = args.web
@@ -735,11 +753,20 @@ tools = ["read"]
             else:
                 # A mistyped checkpoint is a local error even when stdin is piped.
                 before_resume = Mock.counts.copy()
-                missing = call_chat(args.bin.resolve(), cwd, models, env, "/wf-resume wf-book_outline-missing")
+                missing = call_chat(args.bin.resolve(), cwd, models, env, "/wf-resume wf-book_outline-missing", expect_failure=True)
                 assert "读不到 checkpoint" in missing, missing[-1500:]
                 assert Mock.counts == before_resume, Mock.counts
                 before = set(book_store.glob("*/outline.json"))
-                chat = call_chat(args.bin.resolve(), cwd, models, env, BOOK_CMD.split(" -- ", 1)[0])
+                command = BOOK_CMD.split(" -- ", 1)[0]
+                if server.fail_dependency_edit:
+                    # Exhaust the retry, then resume the root from its nested
+                    # failure, as opposed to a non-terminal timeout decision.
+                    failed = call_chat(args.bin.resolve(), cwd, models, env, command, expect_failure=True)
+                    assert "after 为只读依赖" in failed, failed[-2000:]
+                    assert set(book_store.glob("*/outline.json")) == before
+                    root, = (cwd / ".latte/workflow-runs").glob("wf-code2book-*.jsonl")
+                    command = f"/wf-resume {root.stem}"
+                chat = call_chat(args.bin.resolve(), cwd, models, env, command)
                 created = set(book_store.glob("*/outline.json")) - before
                 assert len(created) == 1, chat[-6500:]
                 book_id = created.pop().parent.name
@@ -848,7 +875,7 @@ tools = ["read"]
             assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
             assert Mock.counts["gap-patch"] == (0 if args.web else 3), Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
-            assert Mock.counts["outline-patch"] == (4 if args.web else 2), Mock.counts
+            assert Mock.counts["outline-patch"] == (4 if args.web else 2 + int(server.fail_dependency_edit)), Mock.counts
             assert Mock.counts["scoped-review"] == (6 if args.web else 2), Mock.counts
             assert [Mock.counts[lesson[1]] for lesson in LESSONS] == [2, 1, 1, 2], Mock.counts
             if not (args.web or args.current_project):

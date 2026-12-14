@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 /// Acknowledged draft writes become eligible for a publication plan only
 /// after the workflow accepts its final output.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ManifestEntry {
     /// 归一化后的绝对目标路径（promote 的目的地）。
     dest_abs: String,
@@ -41,6 +41,34 @@ struct ManifestEntry {
     staged: String,
     role: String,
     digest: Vec<u8>,
+    base: DraftBase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DraftBase {
+    resolved_destination: PathBuf,
+    digest: Option<Vec<u8>>,
+}
+
+impl DraftBase {
+    fn capture(destination: &Path) -> io::Result<Self> {
+        Ok(Self {
+            resolved_destination: resolved_destination(destination)?,
+            digest: file_digest(destination)?,
+        })
+    }
+
+    fn verify(&self, destination: &Path) -> io::Result<()> {
+        if self.resolved_destination != resolved_destination(destination)?
+            || self.digest != file_digest(destination)?
+        {
+            return Err(io::Error::other(format!(
+                "草稿对应的工作区目标已变化：{}",
+                destination.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub struct Staging {
@@ -115,11 +143,22 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn save_publication(path: &Path, publication: &Publication) -> io::Result<()> {
-    let parent = path.parent().expect("publication directory");
+fn sync_draft_parents(draft: &Path, cwd: &Path) -> io::Result<()> {
+    for path in draft
+        .ancestors()
+        .skip(1)
+        .take_while(|path| path.starts_with(cwd))
+    {
+        sync_directory(path)?;
+    }
+    Ok(())
+}
+
+fn save_staging_record(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let parent = path.parent().expect("staging record directory");
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temp, publication)?;
+    serde_json::to_writer(&mut temp, record)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
@@ -182,7 +221,7 @@ impl Publication {
                         sync_directory(parent)?;
                     }
                     self.entries[index].published = true;
-                    save_publication(&plan_path, self)?;
+                    save_staging_record(&plan_path, self)?;
                 }
                 continue;
             }
@@ -222,15 +261,16 @@ impl Publication {
             temp.persist(&entry.destination)?;
             sync_directory(parent)?;
             self.entries[index].published = true;
-            save_publication(&plan_path, self)?;
+            save_staging_record(&plan_path, self)?;
         }
         self.completed = true;
-        save_publication(&plan_path, self)?;
+        save_staging_record(&plan_path, self)?;
         if let Err(error) = std::fs::remove_dir_all(&root) {
             if error.kind() != io::ErrorKind::NotFound {
                 tracing::warn!(%wf_id, %error, "could not remove published staging drafts");
             }
         }
+        let _ = std::fs::remove_file(Staging::manifest_path(cwd, wf_id));
         Ok(self.entries.len())
     }
 }
@@ -248,6 +288,9 @@ impl Staging {
     }
 
     pub(crate) fn has_unapproved_drafts(cwd: &Path, wf_id: &str) -> io::Result<bool> {
+        if Self::manifest_path(cwd, wf_id).try_exists()? {
+            return Ok(true);
+        }
         match std::fs::read_dir(cwd.join(".latte/staging").join(wf_id)) {
             Ok(mut entries) => entries.next().transpose().map(|entry| entry.is_some()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -257,6 +300,88 @@ impl Staging {
 
     pub(crate) fn remove_publication(cwd: &Path, wf_id: &str) {
         let _ = std::fs::remove_file(Publication::path(cwd, wf_id));
+        let _ = std::fs::remove_file(Self::manifest_path(cwd, wf_id));
+    }
+
+    fn manifest_path(cwd: &Path, wf_id: &str) -> PathBuf {
+        cwd.join(".latte/workflow-runs")
+            .join(format!("{wf_id}.drafts.json"))
+    }
+
+    /// Only drafts explicitly confirmed by the writer are eligible for carry.
+    pub(crate) fn load_drafts(cwd: &Path, wf_id: &str) -> io::Result<Arc<Self>> {
+        let root = cwd.join(".latte/staging").join(wf_id);
+        let entries: Vec<ManifestEntry> =
+            serde_json::from_slice(&std::fs::read(Self::manifest_path(cwd, wf_id))?)?;
+        if entries.is_empty() {
+            return Err(io::Error::other("暂存草稿缺少写入清单"));
+        }
+        let staging = Arc::new(Self {
+            root,
+            cwd: cwd.to_owned(),
+            workflow_id: wf_id.into(),
+            entries: parking_lot::Mutex::new(entries),
+        });
+        let receipts = crate::tool_effects::checkpointed_staged_digests(cwd, wf_id)?;
+        let root = staging.root.canonicalize()?;
+        for entry in staging.entries.lock().iter() {
+            let destination = Path::new(&entry.dest_abs);
+            let draft = Path::new(&entry.staged);
+            if !destination.is_absolute()
+                || destination
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                || draft != staging.staged_path(destination)
+                || !draft.canonicalize()?.starts_with(&root)
+                || file_digest(draft)?.as_ref() != Some(&entry.digest)
+            {
+                return Err(io::Error::other(format!(
+                    "暂存草稿缺失或已变化：{}",
+                    draft.display()
+                )));
+            }
+            let relative = destination.strip_prefix(cwd).map_err(io::Error::other)?;
+            let digest: String = entry
+                .digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if !receipts.contains(&(relative.to_owned(), digest)) {
+                return Err(io::Error::other("暂存草稿没有进入检查点的写入回执"));
+            }
+            entry.base.verify(destination)?;
+        }
+        Ok(staging)
+    }
+
+    pub(crate) fn carry_drafts(&self, wf_id: &str) -> io::Result<Arc<Self>> {
+        let next = Self::new(&self.cwd, wf_id);
+        let mut entries = Vec::new();
+        for entry in self.entries.lock().iter() {
+            let draft = next.staged_path(Path::new(&entry.dest_abs));
+            let parent = draft
+                .parent()
+                .ok_or_else(|| io::Error::other("草稿缺少父目录"))?;
+            std::fs::create_dir_all(parent)?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut source = File::open(&entry.staged)?;
+            std::io::copy(&mut source, &mut temp)?;
+            temp.as_file()
+                .set_permissions(source.metadata()?.permissions())?;
+            temp.as_file().sync_all()?;
+            if file_digest(temp.path())?.as_ref() != Some(&entry.digest) {
+                return Err(io::Error::other("暂存草稿在复制期间已变化"));
+            }
+            temp.persist_noclobber(&draft)?;
+            sync_draft_parents(&draft, &self.cwd)?;
+            entries.push(ManifestEntry {
+                staged: draft.to_string_lossy().into_owned(),
+                ..entry.clone()
+            });
+        }
+        save_staging_record(&Self::manifest_path(&next.cwd, wf_id), &entries)?;
+        *next.entries.lock() = entries;
+        Ok(next)
     }
 
     pub fn root(&self) -> &Path {
@@ -314,6 +439,26 @@ impl Staging {
                         return Err(ToolError::other("暂存写入路径不能包含 .."));
                     }
                     let staged = st.staged_path(&dest_abs);
+                    let prior_base = st
+                        .entries
+                        .lock()
+                        .iter()
+                        .find(|entry| Path::new(&entry.dest_abs) == dest_abs)
+                        .map(|entry| entry.base.clone());
+                    let base = match prior_base {
+                        Some(base) => base,
+                        None => {
+                            let destination = dest_abs.clone();
+                            tokio::task::spawn_blocking(move || DraftBase::capture(&destination))
+                                .await
+                                .map_err(|error| {
+                                    ToolError::execution_str("write", error.to_string())
+                                })?
+                                .map_err(|error| {
+                                    ToolError::execution_str("write", error.to_string())
+                                })?
+                        }
+                    };
                     let mut rewritten = input.clone();
                     rewritten["path"] = serde_json::json!(staged.to_string_lossy());
                     let mut out = (orig_handler)(rewritten, ctx).await?;
@@ -321,14 +466,37 @@ impl Staging {
                         .get("content")
                         .and_then(|value| value.as_str())
                         .ok_or_else(|| ToolError::other("content is required"))?;
-                    st.entries.lock().push(ManifestEntry {
+                    if out["success"] != true {
+                        return Ok(out);
+                    }
+                    let staged_to_sync = staged.clone();
+                    let cwd = st.cwd.clone();
+                    tokio::task::spawn_blocking(move || {
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&staged_to_sync)?
+                            .sync_all()?;
+                        sync_draft_parents(&staged_to_sync, &cwd)
+                    })
+                    .await
+                    .map_err(|error| ToolError::execution_str("write", error.to_string()))?
+                    .map_err(|error| ToolError::execution_str("write", error.to_string()))?;
+                    let entry = ManifestEntry {
                         dest_abs: dest_abs.to_string_lossy().into_owned(),
                         staged: staged.to_string_lossy().into_owned(),
                         role,
                         digest: ring::digest::digest(&ring::digest::SHA256, content.as_bytes())
                             .as_ref()
                             .to_vec(),
-                    });
+                        base,
+                    };
+                    let mut entries = st.entries.lock();
+                    let mut updated = entries.clone();
+                    updated.retain(|prior| prior.dest_abs != entry.dest_abs);
+                    updated.push(entry);
+                    save_staging_record(&Self::manifest_path(&st.cwd, &st.workflow_id), &updated)
+                        .map_err(|error| ToolError::execution_str("write", error.to_string()))?;
+                    *entries = updated;
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("path".into(), serde_json::json!(path));
                         obj.insert(
@@ -558,13 +726,13 @@ impl Staging {
                         draft.display()
                     )));
                 }
-                let previous_digest = file_digest(&destination)?;
+                entry.base.verify(&destination)?;
                 Ok(PublishEntry {
-                    resolved_destination: resolved_destination(&destination)?,
+                    resolved_destination: entry.base.resolved_destination,
                     destination,
                     draft,
                     digest,
-                    previous_digest,
+                    previous_digest: entry.base.digest,
                     published: false,
                 })
             })
@@ -575,7 +743,7 @@ impl Staging {
             keyed_outputs,
             completed: false,
         };
-        save_publication(
+        save_staging_record(
             &Publication::path(&self.cwd, &self.workflow_id),
             &publication,
         )?;

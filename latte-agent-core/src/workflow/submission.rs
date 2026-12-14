@@ -1,0 +1,652 @@
+//! One result channel per workflow speaker, shared by serial and DAG dispatch.
+//! Rejected drafts can survive an interrupted turn. Publication and effect checks remain
+//! the responsibility of the workflow, after this channel returns.
+use super::*;
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicU32;
+
+pub(crate) const NAME: &str = "structured_output";
+pub(super) type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+// Capture only the upstream values actually used by mechanical checks.
+pub(super) fn upstream_check(
+    step: &WorkflowStepDef,
+    vars: &HashMap<String, String>,
+    cwd: &Path,
+) -> Option<Check> {
+    let patch = step
+        .patch_from
+        .as_ref()
+        .map(|k| vars.get(k).cloned().unwrap_or_default());
+    let outline = step
+        .require_outline_against_plan
+        .then(|| vars.get("draft").cloned().unwrap_or_default());
+    let book = step
+        .require_learn_book
+        .then(|| vars.get("plan").cloned().unwrap_or_default());
+    if patch.is_none() && outline.is_none() && book.is_none() {
+        return None;
+    }
+    let cwd = cwd.to_path_buf();
+    Some(Arc::new(move |text| {
+        if let Some(draft) = &patch {
+            apply_task_patch(draft, text, &cwd)?;
+        }
+        if let Some(plan) = &outline {
+            check_outline_against_plan(plan, text)?;
+        }
+        if let Some(plan) = &book {
+            check_learn_book_against_breakdown(text, plan)?;
+        }
+        Ok(())
+    }))
+}
+
+pub(super) fn schema(schema: &Value) -> Result<jsonschema::Validator, String> {
+    if schema["type"] != "object" {
+        return Err("output_contract.schema 顶层必须声明 type = object".into());
+    }
+    // jsonschema's network and filesystem resolvers are disabled in Cargo.
+    jsonschema::validator_for(schema).map_err(|e| format!("output_contract.schema 无效：{e}"))
+}
+
+fn object(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    let body = text
+        .strip_prefix("```json")
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(text);
+    serde_json::from_str(body).map_err(|e| format!("需要完整 JSON 对象：{e}"))
+}
+
+fn validate(validator: &jsonschema::Validator, value: &Value) -> Result<(), String> {
+    let errors: Vec<_> = validator
+        .iter_errors(value)
+        .take(32)
+        .map(|e| {
+            format!(
+                "{}: {}",
+                e.instance_path,
+                output_excerpt(&e.to_string(), 240)
+            )
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+pub(super) fn verify(schema_value: &Value, text: &str) -> Result<(), String> {
+    validate(&schema(schema_value)?, &object(text)?)
+}
+
+// Conservative subset for providers that accept strict function parameters.
+// More expressive JSON Schema contracts still run locally.
+fn strict_shape(v: &Value, depth: usize) -> bool {
+    let Some(map) = v.as_object() else {
+        return false;
+    };
+    if depth > 5
+        || map.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "type"
+                    | "description"
+                    | "properties"
+                    | "additionalProperties"
+                    | "required"
+                    | "items"
+            )
+        })
+    {
+        return false;
+    }
+    match v["type"].as_str() {
+        Some("object") => {
+            let (Some(props), Some(required)) =
+                (v["properties"].as_object(), v["required"].as_array())
+            else {
+                return false;
+            };
+            v["additionalProperties"] == false
+                && props.len() == required.len()
+                && props.iter().all(|(name, item)| {
+                    required.iter().any(|r| r == name) && strict_shape(item, depth + 1)
+                })
+        }
+        Some("array") => strict_shape(&v["items"], depth + 1),
+        Some("boolean" | "string" | "number" | "integer") => true,
+        _ => false,
+    }
+}
+
+pub(crate) struct Session {
+    step: Arc<WorkflowStepDef>,
+    cwd: PathBuf,
+    validator: Option<jsonschema::Validator>,
+    extra: Option<Check>,
+    used: Arc<AtomicU32>,
+    limit: u32,
+    candidate: super::revision::Candidate,
+    journal: Option<PathBuf>,
+    scope: Option<(String, String)>,
+}
+
+const MAX_DRAFT: usize = 64 * 1024;
+
+#[derive(serde::Serialize, Deserialize)]
+struct Draft {
+    revision: u32,
+    text: String,
+}
+
+impl Session {
+    pub(super) fn new(
+        step: Arc<WorkflowStepDef>,
+        cwd: PathBuf,
+        extra: Option<Check>,
+        used: Arc<AtomicU32>,
+        attempt: u32,
+    ) -> Result<Self, String> {
+        let validator = step
+            .output_contract
+            .schema
+            .as_ref()
+            .map(schema)
+            .transpose()?;
+        let limit = step.max_retries.saturating_sub(attempt);
+        Ok(Self {
+            step,
+            cwd,
+            validator,
+            extra,
+            used,
+            limit,
+            candidate: Default::default(),
+            journal: None,
+            scope: None,
+        })
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        root: &str,
+        key: &str,
+        prompt: &str,
+        scope: (String, String),
+    ) -> Option<String> {
+        self.scope = Some(scope);
+        // Only a carried file can seed a fresh runner. A normal retry in the
+        // same run must never silently import another speaker's draft.
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(format!("{key:?}|{:?}|", self.step).as_bytes());
+        hash.update(prompt.as_bytes());
+        let id: String = hash
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = crate::step_journal::inflight_dir(&self.cwd, root);
+        let path = dir.join(format!("carry-result.{id}.json"));
+        self.journal = Some(dir.join(format!("live-result.{id}.json")));
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_DRAFT as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let draft: Draft = serde_json::from_slice(&bytes).ok()?;
+        if draft.revision == 0 || draft.revision == u32::MAX {
+            return None;
+        }
+        // Reconstruct from the original output, never trust saved validation
+        // or use restored text as a successful response.
+        let error = self.evaluate(&draft.text, false).err()?;
+        self.candidate.revision = draft.revision;
+        if crate::step_journal::write_atomic(self.journal.as_ref()?, &bytes).is_ok() {
+            let _ = std::fs::remove_file(path);
+        }
+        let mut note = json!({"status":"needs_correction","errors":output_excerpt(&error,2000),"draft":output_excerpt(&draft.text,8000)});
+        if self.candidate.value.is_some() {
+            note["revision"] = json!(self.candidate.revision);
+            note["update_example"] = json!({"$workflow_update":{"revision":self.candidate.revision,"replace":{"/field":"修订值"}}});
+        }
+        Some(format!("\n以下是上次未通过校验的候选数据，可能已截短。请重新提交完整结果或以正文 JSON 替换已有字段。不要重复已完成的操作。\n{note}"))
+    }
+
+    // Mixed markdown + one official JSON fence stays byte-compatible with
+    // downstream parsers. Never treat a task proposal as an actual plan call.
+    fn payload_field(&self) -> Option<&'static str> {
+        match (
+            self.validator.is_some(),
+            self.step.require_plan_tasks,
+            self.step.require_verdict_json,
+        ) {
+            (false, false, false) if self.step.patch_from.is_some() => Some("ops"),
+            (false, true, false) => Some("tasks"),
+            (false, false, true) => Some("issues"),
+            _ => None,
+        }
+    }
+
+    fn parameters(&self) -> Value {
+        if let Some(schema) = &self.step.output_contract.schema {
+            return schema.clone();
+        }
+        let Some(field) = self.payload_field() else {
+            return json!({"type":"object","properties":{"output":{"type":"string","description":"按本步指定格式提交的完整结果，包括所需的 Markdown 和裁决标记。"}},"required":["output"],"additionalProperties":false});
+        };
+        let mut params = if field == "tasks" {
+            let mut p =
+                serde_json::to_value(crate::controller::plan_input_schema()).expect("plan schema");
+            p["properties"]["tasks"]["description"] =
+                json!("完整任务树，仅供本步骤验收，不会创建任务。");
+            if self.step.require_needs_split {
+                p["$defs"]["planTask"]["required"] = json!(["title", "needs_split"]);
+            }
+            p
+        } else if field == "ops" {
+            json!({"type":"object","required":["ops"],"properties":{"ops":{"type":"array","items":{
+                "type":"object","required":["task","field","set"],"additionalProperties":false,
+                "properties":{"task":{"type":"string"},"field":{"type":"string","enum":["title","description","priority","labels","task_type","workflow","paths","artifact_paths"]},
+                "set":{"description":"该字段的新值，类型必须与字段一致"}}
+            }}}})
+        } else {
+            json!({"type":"object","required":["issues"],"properties":{"issues":{"type":"array","items":{
+                "type":"object","required":["id","summary","severity"],"properties":{
+                    "id":{"type":"string"},"summary":{"type":"string"},"severity":{"type":"string","enum":VERDICT_SEVERITIES},
+                    "evidence":{"type":"string","description":"blocking 必填"},"fix":{"type":"string"},
+                    "rework":{"type":"string"},"targets":{"type":"array","items":{"type":"string"}}
+                }
+            }}}})
+        };
+        params["additionalProperties"] = json!(false);
+        params["properties"]["before"] =
+            json!({"type":"string","description":"正式 JSON 代码块前的正文，不含该代码块"});
+        params["properties"]["after"] =
+            json!({"type":"string","description":"正式 JSON 代码块后的正文，保留要求的裁决标记"});
+        params
+    }
+
+    fn decode(&self, raw: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            output: String,
+        }
+        if let Ok(e) = serde_json::from_str::<Envelope>(raw) {
+            return Ok(e.output);
+        }
+        let field = self.payload_field().ok_or("请只提交字符串字段 output")?;
+        let mut data: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let map = data.as_object_mut().ok_or("需要 JSON 对象")?;
+        let mut take = |key: &str| -> Result<String, String> {
+            match map.remove(key) {
+                Some(Value::String(s)) => Ok(s),
+                None => Ok(String::new()),
+                _ => Err(format!("{key} 必须是字符串")),
+            }
+        };
+        let before = take("before")?;
+        let after = take("after")?;
+        if map.len() != 1 || !map.contains_key(field) {
+            return Err(format!("只允许 {field} 和可选的 before、after 字段"));
+        }
+        Ok([before, format!("```json\n{data}\n```"), after]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    pub(crate) fn tool(&self, strict_supported: bool) -> latte_ai::models::Tool {
+        let parameters = self.parameters();
+        let strict = (strict_supported && strict_shape(&parameters, 0)).then_some(true);
+        latte_ai::models::Tool {
+            name: NAME.into(), parameters, strict,
+            description:Some("提交本步最终结果。完成所有必需操作后单独调用，不能代替写入、确认或 plan。失败时按反馈修订。".into())
+        }
+    }
+
+    fn check(&self, text: &str) -> Result<(), String> {
+        let step = &self.step;
+        let mut errors = Vec::new();
+        let mut add = |result: Result<(), String>| {
+            if let Err(e) = result {
+                errors.push(e);
+            }
+        };
+        add(check_output_contract(&step.output_contract, text));
+        if step.require_plan_tasks {
+            add(check_plan_tasks_output(
+                text,
+                &self.cwd,
+                step.require_learn_chapters,
+            ));
+        }
+        if step.require_needs_split {
+            add(check_plan_task_shape(text));
+        }
+        if step.require_verdict_json {
+            add(parse_verdict_issues(text).map(|_| ()));
+        }
+        if step.require_learn_book {
+            add(check_learn_book_output(text, &self.cwd));
+        }
+        if let Some((session, speaker)) = &self.scope {
+            if step.require_symbols_resolvable {
+                add(check_symbols_output(
+                    text,
+                    &self.cwd,
+                    &format!("{session}\0{speaker}"),
+                ));
+            }
+            if step.require_citations_observed {
+                let scope = crate::edit_anchor::Scope::new(session, speaker);
+                add(crate::citation_check::check_citations_observed(
+                    text, &scope, &self.cwd,
+                ));
+            }
+        }
+        if let Some(check) = &self.extra {
+            add(check(text));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
+    pub(crate) fn submit(&mut self, raw: &str, native: bool) -> Result<String, String> {
+        let before = self.candidate.revision;
+        let result = self.evaluate(raw, native);
+        if let Some(path) = &self.journal {
+            match &result {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(_) if self.candidate.revision != before => {
+                    let text = self
+                        .candidate
+                        .render(self.candidate.value.as_ref().expect("staged candidate"));
+                    let draft = Draft {
+                        revision: self.candidate.revision,
+                        text,
+                    };
+                    match serde_json::to_vec(&draft) {
+                        Ok(bytes) if bytes.len() <= MAX_DRAFT => {
+                            if let Err(e) = crate::step_journal::write_atomic(path, &bytes) {
+                                tracing::warn!(%e,"could not save rejected workflow draft");
+                            }
+                        }
+                        _ => {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn evaluate(&mut self, raw: &str, native: bool) -> Result<String, String> {
+        let mut text = if native && self.validator.is_none() {
+            self.decode(raw)?
+        } else {
+            raw.to_owned()
+        };
+        text = crate::controller::strip_think_blocks(&text);
+        let mut value = None;
+        let mut surrounding = None;
+        let update = (!native && text.contains("$workflow_update"))
+            .then(|| object(&text).ok())
+            .flatten()
+            .filter(|o| {
+                o.get("$workflow_update").is_some() && o.as_object().is_some_and(|o| o.len() == 1)
+            });
+        if let Some(update) = update {
+            let replaced = self.candidate.replace(&update["$workflow_update"])?;
+            surrounding = self.candidate.surrounding.clone();
+            text = self.candidate.render(&replaced);
+            value = Some(replaced);
+        } else if self.validator.is_some() {
+            value = Some(object(&text)?);
+        } else if let Some(field) = self.payload_field() {
+            // Keep the surrounding prose and control markers of legacy workflows.
+            let mut candidates =
+                fenced_code_blocks(&text)
+                    .into_iter()
+                    .filter_map(|(range, _, content)| {
+                        let v = parse_fence_json(&content)?;
+                        v.get(field)?;
+                        let start = range.start + text.get(range)?.find(content.as_str())?;
+                        Some((v, start, start + content.len()))
+                    });
+            if let (Some((v, start, end)), None) = (candidates.next(), candidates.next()) {
+                surrounding = Some((text[..start].to_owned(), format!("\n{}", &text[end..])));
+                value = Some(v);
+            }
+        }
+        if value.is_none()
+            && (text.trim_start().starts_with('{') || text.trim_start().starts_with("```json"))
+        {
+            value = object(&text).ok().filter(Value::is_object);
+        }
+        if let Some(value) = value {
+            self.candidate.stage(value, surrounding)?;
+            if let Some(validator) = &self.validator {
+                let value = self.candidate.value.as_ref().expect("just staged");
+                validate(validator, value)?;
+                text = value.to_string();
+            }
+        }
+        self.check(&text)?;
+        Ok(text)
+    }
+
+    pub(crate) fn strict(&self) -> bool {
+        self.validator.is_some()
+    }
+
+    pub(crate) fn retry(&self, error: &str) -> Option<String> {
+        let used = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.limit).then(|| n + 1)
+            })
+            .ok()?;
+        let diagnostics = output_excerpt(error, 4000);
+        let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":self.limit-used});
+        if self.candidate.value.is_some() {
+            feedback["revision"] = json!(self.candidate.revision);
+            feedback["update_example"] = json!({"$workflow_update":{"revision":self.candidate.revision,"replace":{"/field":"修订值"}}});
+        }
+        Some(format!(
+            "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有候选版本时直接以正文 JSON 按示例替换已有字段（JSON Pointer）。\n{feedback}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(def: &str) -> Session {
+        let step = toml::from_str::<WorkflowStepDef>(&format!(
+            "id='result'\nrole='worker'\nmax_retries=1\n{def}"
+        ))
+        .unwrap();
+        Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn correction_is_atomic_and_bound_to_one_candidate() {
+        let mut output = session(
+            "[output_contract.schema]\ntype='object'\nrequired=['a']\nproperties.a.type='integer'",
+        );
+        let error = output
+            .submit(r#"{"a":"bad","b":"keep"}"#, true)
+            .unwrap_err();
+        assert!(output.retry(&error).unwrap().contains("/a"));
+        assert!(output.retry(&error).is_none());
+        for command in [
+            r#"{"$workflow_update":{"revision":0,"replace":{"/a":1}}}"#,
+            r#"{"$workflow_update":{"revision":1,"replace":{"/a":1,"/z":1}}}"#,
+        ] {
+            assert!(output.submit(command, false).is_err());
+            assert_eq!(output.candidate.value.as_ref().unwrap()["a"], "bad");
+        }
+        let result = output
+            .submit(
+                r#"{"$workflow_update":{"revision":1,"replace":{"/a":1}}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(object(&result).unwrap(), json!({"a":1,"b":"keep"}));
+    }
+
+    #[test]
+    fn verdict_update_keeps_prose_and_terminal_marker() {
+        let mut output = session("require_verdict_json=true");
+        let body = "核查结果\n```json\n{\"issues\":42}\n```\nVERDICT: PASS";
+        assert!(output.submit(body, false).is_err());
+        let next = output
+            .submit(
+                r#"{"$workflow_update":{"revision":1,"replace":{"/issues":[]}}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(next, body.replace("42", "[]"));
+    }
+
+    #[test]
+    fn invalid_contracts_and_unknown_envelope_fields_fail_closed() {
+        assert!(schema(&json!({"type":"object","properties":{"a":{"type":"typo"}}})).is_err());
+        let mut output = session("");
+        assert!(output
+            .submit(r#"{"output":"ok","approved":true}"#, true)
+            .is_err());
+        assert_eq!(output.submit(r#"{"output":"ok"}"#, true).unwrap(), "ok");
+    }
+
+    #[test]
+    fn catalog_has_valid_result_channels() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/workflows");
+        let (mut files, mut roles, mut steps) = (0, 0, 0);
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
+            }
+            let def: WorkflowDef =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            def.validate().unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            files += 1;
+            for step in def.steps {
+                steps += 1;
+                for _speaker in step.declared_roles() {
+                    let channel = Session::new(
+                        Arc::new(step.clone()),
+                        PathBuf::new(),
+                        None,
+                        Default::default(),
+                        0,
+                    )
+                    .unwrap();
+                    schema(&channel.tool(false).parameters).unwrap();
+                    roles += 1;
+                }
+            }
+        }
+        eprintln!("checked {files} workflows, {steps} steps, {roles} speaker bindings");
+        assert!(files >= 34 && roles > 0);
+    }
+
+    #[test]
+    fn native_channels_preserve_control_markers_and_validate_contents() {
+        let mut verdict = session("require_verdict_json=true");
+        assert!(verdict
+            .submit(
+                r#"{"issues":[{"severity":"blocking","id":"a","summary":"bad"}]}"#,
+                true
+            )
+            .is_err());
+        let reply = verdict
+            .submit(
+                r#"{"issues":[],"before":"summary","after":"VERDICT: PASS"}"#,
+                true,
+            )
+            .unwrap();
+        assert!(reply.starts_with("summary\n") && reply.ends_with("VERDICT: PASS"));
+        assert!(parse_verdict_issues(&reply).unwrap().is_empty());
+        let mut patch = session("patch_from='draft'");
+        patch.extra = upstream_check(
+            &patch.step,
+            &HashMap::from([("draft".into(), "draft text".into())]),
+            Path::new("."),
+        );
+        assert!(patch
+            .submit(r#"{"ops":[{"field":"bad","task":"x","set":1}]}"#, true)
+            .is_err());
+        assert!(patch
+            .submit(
+                r#"{"$workflow_update":{"revision":1,"replace":{"/ops":[]}}}"#,
+                false
+            )
+            .is_ok());
+        let mut plan = session("require_plan_tasks=true\nrequire_needs_split=true");
+        assert!(plan.submit(r#"{"tasks":[{"title":"t"}]}"#, true).is_err());
+        let tasks = json!({"tasks":[{"title":"t","needs_split":false}]});
+        assert!(schema(&plan.tool(false).parameters)
+            .unwrap()
+            .is_valid(&tasks));
+        assert!(plan
+            .submit(&tasks.to_string(), true)
+            .unwrap()
+            .contains("needs_split"));
+        assert_eq!(session("").tool(true).strict, Some(true));
+        assert_eq!(session("").tool(false).strict, None);
+        assert!(plan.tool(true).strict.is_none());
+    }
+
+    #[test]
+    fn resume_only_reuses_rejected_result_for_matching_input_and_speaker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let create = || {
+            let mut s =
+                session("[output_contract.schema]\ntype='object'\nproperties.count.type='integer'");
+            s.cwd = tmp.path().into();
+            s
+        };
+        let mut first = create();
+        first.bind("old", "a", "prompt", Default::default());
+        assert!(first
+            .submit(r#"{"count":"bad","rest":"keep"}"#, false)
+            .is_err());
+        crate::step_journal::adopt(tmp.path(), "old", "new");
+        let mut next = create();
+        assert!(next
+            .bind("new", "a", "different", Default::default())
+            .is_none());
+        assert!(next
+            .bind("new", "b", "prompt", Default::default())
+            .is_none());
+        let note = next.bind("new", "a", "prompt", Default::default()).unwrap();
+        assert!(note.contains("revision") && note.contains("/count"));
+        let answer = next
+            .submit(
+                r#"{"$workflow_update":{"revision":1,"replace":{"/count":7}}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(object(&answer).unwrap(), json!({"count":7,"rest":"keep"}));
+        crate::step_journal::adopt(tmp.path(), "new", "last");
+        assert!(create()
+            .bind("last", "a", "prompt", Default::default())
+            .is_none());
+    }
+}

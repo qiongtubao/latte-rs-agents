@@ -7956,7 +7956,7 @@ fn plan_task_input_property() -> latte_rs_agent_tools::types::ToolInputProperty 
 /// `$defs.planTask` 里放一份，`tasks` 数组元素与每层 `subtasks` 元素
 /// 都用 `$ref` 指过去——自递归一份定义，任意深度（serde 侧的
 /// [`PlanTask`] 本身就是递归类型，两层本就同构）。
-fn plan_input_schema() -> latte_rs_agent_tools::types::ToolInputSchema {
+pub(crate) fn plan_input_schema() -> latte_rs_agent_tools::types::ToolInputSchema {
     use latte_rs_agent_tools::types::{PropertyType, SchemaType, ToolInputSchema};
     ToolInputSchema {
         schema_type: SchemaType,

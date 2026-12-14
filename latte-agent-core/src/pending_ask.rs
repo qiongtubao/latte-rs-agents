@@ -38,6 +38,8 @@ pub struct StepTimeoutRetry {
     pub(crate) workflow: String,
     pub(crate) step: String,
     pub(crate) speaker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) item: Option<String>,
     pub(crate) budget_secs: u64,
 }
 

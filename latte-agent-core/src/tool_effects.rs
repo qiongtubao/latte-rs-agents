@@ -549,6 +549,21 @@ pub(crate) fn acknowledged_write_steps(cwd: &Path, root: &str) -> io::Result<Vec
         .collect())
 }
 
+pub(crate) fn checkpointed_staged_digests(
+    cwd: &Path,
+    root: &str,
+) -> io::Result<std::collections::HashSet<(PathBuf, String)>> {
+    Ok(records(cwd, root)?.into_iter().filter_map(|(_, receipt)| {
+        if receipt.is_write() && receipt.staged && receipt.checkpointed
+            && receipt.outcome == Outcome::Acknowledged
+        {
+            receipt.requested_path.zip(receipt.expected)
+        } else {
+            None
+        }
+    }).collect())
+}
+
 /// Verify files first. If the batch snapshot is missing its replies, repair it
 /// using the original call IDs and the exact acknowledgements. Never run tools here.
 pub(crate) fn verify_writes_for_resume(cwd: &Path, root: &str, step: &str) -> io::Result<usize> {

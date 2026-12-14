@@ -377,7 +377,7 @@ impl ChatCmd {
             io::stdin().read_line(&mut input)?;
             let input = input.trim_end_matches(['\n', '\r']);
             let command = input.split_whitespace().next().unwrap_or_default();
-            if command == "/wf-resume" || book_workflow_command(command).is_some() {
+            if matches!(command, "/wf" | "/wf-resume") || book_workflow_command(command).is_some() {
                 session.handle_command(input).await?;
                 return Ok(());
             }
@@ -1041,7 +1041,7 @@ impl ChatSession {
                 let name = book_workflow_command(command).expect("matched book command");
                 let topic = rest.join(" ");
                 if topic.is_empty() && name != "code2book" {
-                    ui_println!("{cmd} 需要目标或已审核的大纲引用");
+                    workflow_error(format!("{cmd} 需要目标或已审核的大纲引用"))?;
                     return Ok(false);
                 }
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1053,16 +1053,16 @@ impl ChatSession {
                     name,
                     &topic,
                 )
-                .await;
+                .await?;
             }
             "/wf" => {
                 let Some(name) = rest.first() else {
-                    ui_println!("usage: /wf <name> <topic…>");
+                    workflow_error(format!("usage: /wf <name> <topic…>"))?;
                     return Ok(false);
                 };
                 let topic = rest[1..].join(" ");
                 if topic.trim().is_empty() {
-                    ui_println!("usage: /wf <name> <topic…>（topic 不能为空）");
+                    workflow_error(format!("usage: /wf <name> <topic…>（topic 不能为空）"))?;
                     return Ok(false);
                 }
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1074,7 +1074,7 @@ impl ChatSession {
                     name,
                     &topic,
                 )
-                .await;
+                .await?;
             }
             "/wf-runs" => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1082,7 +1082,7 @@ impl ChatSession {
             }
             "/wf-resume" => {
                 let Some(wf_id) = rest.first() else {
-                    ui_println!("usage: /wf-resume <wf_id>（用 /wf-runs 列出）");
+                    workflow_error(format!("usage: /wf-resume <wf_id>（用 /wf-runs 列出）"))?;
                     return Ok(false);
                 };
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1093,7 +1093,7 @@ impl ChatSession {
                     &cwd,
                     wf_id,
                 )
-                .await;
+                .await?;
             }
             "/roles" => {
                 let mut ids: Vec<&String> = self.merged.roles.keys().collect();
@@ -3956,6 +3956,17 @@ where
     out
 }
 
+// A failed local command keeps the REPL alive, but a piped invocation
+// must report failure even when no manager turn ran.
+fn workflow_error(message: String) -> AnyResult {
+    if io::stdout().is_terminal() {
+        ui_out(&message);
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
 /// 直接跑一个命名 workflow（`/wf <name> <topic>`）。
 ///
 /// 对齐 UI 的 `POST /api/workflows/run`。原来 chat 里只能靠 manager
@@ -3967,7 +3978,7 @@ async fn cmd_run_workflow(
     cwd: &Path,
     name: &str,
     topic: &str,
-) {
+) -> AnyResult {
     let wf = match latte_agent_core::workflow::load_workflow(name, cwd) {
         Ok(wf) => wf,
         Err(e) => {
@@ -3976,8 +3987,7 @@ async fn cmd_run_workflow(
                 .map(|(n, _)| n.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
-            ui_out(&format!("{e}\n可用 workflow: {avail}"));
-            return;
+            return workflow_error(format!("{e}\n可用 workflow: {avail}"));
         }
     };
     // A user-selected local plan/export has no manager dispatch to review.
@@ -4004,11 +4014,11 @@ async fn cmd_run_workflow(
     );
     ui_out(&format!("▶ 运行 workflow '{name}'…（Ctrl-C 可中止）"));
     match run_cancellable(latte_agent_core::workflow::run_workflow(&wf, topic, &ctx)).await {
-        Some(Ok(out)) => ui_out(&out),
-        Some(Err(e)) => ui_out(&format!("workflow '{name}' 失败：{e}")),
+        Some(Ok(out)) => { ui_out(&out); Ok(()) },
+        Some(Err(e)) => workflow_error(format!("workflow '{name}' 失败：{e}")),
         None => {
-            ui_emit("⛔ workflow 已中止（Ctrl-C）；用 /wf-runs 查看可续跑的 checkpoint");
             ui_set_activity(None);
+            workflow_error("⛔ workflow 已中止（Ctrl-C）；用 /wf-runs 查看可续跑的 checkpoint".into())
         }
     }
 }
@@ -4028,22 +4038,20 @@ async fn cmd_resume_workflow(
     default_params: &GenerateParams,
     cwd: &Path,
     wf_id: &str,
-) {
+) -> AnyResult {
     let ckpt = match latte_agent_core::workflow::load_checkpoint(cwd, wf_id) {
         Ok(c) => c,
         Err(e) => {
-            ui_out(&format!("读不到 checkpoint '{wf_id}'：{e}"));
-            return;
+            return workflow_error(format!("读不到 checkpoint '{wf_id}'：{e}"));
         }
     };
     let wf = match latte_agent_core::workflow::load_workflow(&ckpt.workflow_name, cwd) {
         Ok(wf) => wf,
         Err(e) => {
-            ui_out(&format!(
+            return workflow_error(format!(
                 "checkpoint 指向的 workflow '{}' 加载失败：{e}",
                 ckpt.workflow_name
             ));
-            return;
         }
     };
     let ctx = cli_workflow_ctx(
@@ -4062,11 +4070,11 @@ async fn cmd_resume_workflow(
     ))
     .await
     {
-        Some(Ok(out)) => ui_out(&out),
-        Some(Err(e)) => ui_out(&format!("续跑失败：{e}")),
+        Some(Ok(out)) => { ui_out(&out); Ok(()) },
+        Some(Err(e)) => workflow_error(format!("续跑失败：{e}")),
         None => {
-            ui_emit("⛔ 续跑已中止（Ctrl-C）；checkpoint 仍在，可再次 /wf-resume");
             ui_set_activity(None);
+            workflow_error("⛔ 续跑已中止（Ctrl-C）；checkpoint 仍在，可再次 /wf-resume".into())
         }
     }
 }

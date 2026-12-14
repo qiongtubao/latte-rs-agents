@@ -567,27 +567,94 @@ impl ReviewRetry {
     }
 }
 
-// Detect explicit line substitutions, not a mention of two lines or a
-// generic suggestion. Never use reviewer prose to rewrite source locations.
+impl Article {
+    fn review_fields(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let coverage = self.coverage.as_ref();
+        let contrast = coverage.and_then(|c| c.contrast.as_ref());
+        [
+            ("title", Some(&self.title)),
+            ("question", Some(&self.question)),
+            ("coverage.condition", coverage.map(|c| &c.condition)),
+            ("coverage.observe", coverage.map(|c| &c.observe)),
+            (
+                "coverage.contrast.condition",
+                contrast.map(|c| &c.condition),
+            ),
+            ("coverage.contrast.observe", contrast.map(|c| &c.observe)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?.as_str())))
+    }
+}
+
+fn mentions_line(text: &str, number: &str) -> bool {
+    static LINE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"([0-9]+)\s*行").unwrap());
+    LINE.captures_iter(text).any(|n| &n[1] == number)
+}
+
+struct LineFinding {
+    key: String,
+    field: &'static str,
+    wrong: String,
+    right: String,
+    original: String,
+}
+
+impl LineFinding {
+    fn check_patch(&self, outline: &Outline) -> Result<(), String> {
+        let Some((_, text)) = outline_articles(outline)
+            .find(|a| a.key == self.key)
+            .and_then(|a| a.review_fields().find(|(name, _)| *name == self.field))
+        else {
+            // Structural and required-field checks belong to validate_outline.
+            return Ok(());
+        };
+        // A rewritten explanation may legitimately compare both lines.
+        if mentions_line(text, &self.wrong)
+            && (text == self.original || !mentions_line(text, &self.right))
+        {
+            return Err(format!(
+                "文章 {} 的 {} 仍引用第 {} 行。请核对固定版本第 {} 行并修订该字段，或删除无法证实的行号。",
+                self.key, self.field, self.wrong, self.right
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn disputed_lines(draft: &str, reason: &str) -> Result<Vec<String>, String> {
-    use std::sync::LazyLock;
-    static PAIR: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"(?:第\s*)?([0-9]+)\s*行\s*",
-            r"(而非|而不是|应为|应改为|改为|应是|应该是)",
-            r"\s*(?:第\s*)?([0-9]+)\s*行"
-        ))
-        .unwrap()
-    });
-    static LINE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"([0-9]+)\s*行").unwrap());
-    if !PAIR.is_match(reason) {
+    if !LINE_PAIR.is_match(reason) {
         return Ok(vec![]);
     }
     let outline: Outline = decode(draft)?;
-    let mut keys = BTreeSet::new();
+    Ok(line_findings(&outline, reason, None)?
+        .into_iter()
+        .map(|f| f.key)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+static LINE_PAIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?:第\s*)?([0-9]+)\s*行\s*",
+        r"(而非|而不是|应为|应改为|改为|应是|应该是)",
+        r"\s*(?:第\s*)?([0-9]+)\s*行"
+    ))
+    .unwrap()
+});
+
+// On approval, require an explicit article key. A scoped repair already
+// carries its targets, so an unambiguous single target also suffices.
+fn line_findings(
+    outline: &Outline,
+    reason: &str,
+    scope: Option<&[String]>,
+) -> Result<Vec<LineFinding>, String> {
+    let mut findings = Vec::new();
     for sentence in reason.split(['。', '！', '？', '\n']) {
-        for pair in PAIR.captures_iter(sentence) {
+        for pair in LINE_PAIR.captures_iter(sentence) {
             let (wrong, right) = if matches!(&pair[2], "而非" | "而不是") {
                 (&pair[3], &pair[1])
             } else {
@@ -596,43 +663,68 @@ fn disputed_lines(draft: &str, reason: &str) -> Result<Vec<String>, String> {
             if wrong == right {
                 continue;
             }
-            let mut candidates = Vec::new();
-            for a in outline_articles(&outline) {
-                let mut fields = vec![a.title.as_str(), a.question.as_str()];
-                if let Some(c) = &a.coverage {
-                    fields.extend([c.condition.as_str(), c.observe.as_str()]);
-                    if let Some(other) = &c.contrast {
-                        fields.extend([other.condition.as_str(), other.observe.as_str()]);
-                    }
-                }
-                if fields
-                    .iter()
-                    .any(|text| LINE.captures_iter(text).any(|n| &n[1] == wrong))
-                {
-                    candidates.push(a.key.as_str());
-                }
-            }
+            let named = outline_articles(outline)
+                .filter(|a| {
+                    sentence
+                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                        .any(|word| word == a.key)
+                })
+                .collect::<Vec<_>>();
+            let candidates = outline_articles(outline)
+                .filter(|a| scope.is_none_or(|keys| keys.contains(&a.key)))
+                .filter(|a| named.is_empty() || named.iter().any(|n| n.key == a.key))
+                .filter(|a| {
+                    a.review_fields()
+                        .any(|(_, text)| mentions_line(text, wrong))
+                })
+                .collect::<Vec<_>>();
             if candidates.is_empty() {
                 continue;
             }
-            let named: Vec<_> = candidates
-                .iter()
-                .filter(|key| {
-                    sentence
-                        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-                        .any(|word| word == **key)
-                })
-                .collect();
-            if let [key] = named.as_slice() {
-                keys.insert(key.to_string());
-            } else {
+            // Ambiguity must be resolved by a reviewer, never by the writer.
+            if candidates.len() != 1 && scope.is_some() {
+                continue;
+            }
+            if candidates.len() != 1 || (named.is_empty() && scope.is_none()) {
                 return Err(format!(
                     "审阅指出第 {wrong} 行应改为第 {right} 行，请用 revise 明确受影响文章的 scope"
                 ));
             }
+            let article = candidates[0];
+            let fields = article
+                .review_fields()
+                .filter(|(_, text)| mentions_line(text, wrong))
+                .collect::<Vec<_>>();
+            // The same line can be a valid reference in a different field.
+            let specified = |name: &str| {
+                sentence
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_'))
+                    .any(|token| {
+                        !token.is_empty()
+                            && (token == name
+                                || name.strip_suffix(token).is_some_and(|p| p.ends_with('.')))
+                    })
+            };
+            let has_field = fields.iter().any(|(name, _)| specified(name));
+            for (field, text) in fields {
+                if has_field && !specified(field) {
+                    continue;
+                }
+                findings.push(LineFinding {
+                    key: article.key.clone(),
+                    field,
+                    wrong: wrong.into(),
+                    right: right.into(),
+                    original: text.into(),
+                });
+            }
         }
     }
-    Ok(keys.into_iter().collect())
+    Ok(findings)
+}
+
+pub(crate) fn review_constraints() -> String {
+    format!("\n每轮 need_evidence 最多 {MAX_EVIDENCE_REQUESTS} 条去重请求，每段最多 {MAX_EXCERPT} 行。按阻断程度排序，不能仅为满足数量限制而撤销未核实的问题。")
 }
 
 pub(crate) fn review_correction_prompt(prompt: &str, response: &str, error: &str) -> String {
@@ -754,7 +846,7 @@ pub(crate) fn bind_outline_review_in_scope(
     let mut seen = BTreeSet::new();
     requests.retain(|request| seen.insert(request.clone()));
     if requests.len() > MAX_EVIDENCE_REQUESTS {
-        return Err("单轮取证请求过多".into());
+        return Err(format!("单轮取证请求过多，去重后有 {} 条，最多 {MAX_EVIDENCE_REQUESTS} 条。请优先提交阻断结论的请求", requests.len()));
     }
     for request in &requests {
         let valid_range = request.lines.as_ref().is_none_or(|lines| {
@@ -1536,12 +1628,12 @@ fn seed_revised_evidence(
     cwd: &Path,
     revision: &str,
     draft: &str,
-    scope: &[String],
+    scope: Option<&[String]>,
     evidence: &mut BTreeMap<String, Value>,
 ) -> Result<(), String> {
     let mut snippets = BTreeMap::<String, Vec<Value>>::new();
     for (article, sources) in review_sources_for(cwd, revision, draft, None)? {
-        if !scope.contains(&article) {
+        if scope.is_some_and(|keys| !keys.contains(&article)) {
             continue;
         }
         for source in sources {
@@ -1784,7 +1876,7 @@ impl OutlineReview {
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
         Ok(Some(format!(
-            "仅修订审阅点名的文章。保留全书结构和先修关系。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}},\"supporting_sources\":[]}}]}}。跨文件结论可在 supporting_sources 增加至多三处同格式引文。触发条件或观察点改变时同步提交更新后的 coverage 对象。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             compact(&selected)?,
@@ -1846,6 +1938,13 @@ impl OutlineReview {
         sources: &mut CheckedCitations,
     ) -> Result<String, String> {
         let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
+        // A writer may echo the selected article, including its read-only
+        // dependencies. Explicit null is not an omitted array.
+        fn echoed_dependencies<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<String>>, D::Error> {
+            Vec::<String>::deserialize(deserializer).map(Some)
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Patch {
@@ -1857,21 +1956,32 @@ impl OutlineReview {
         #[serde(deny_unknown_fields)]
         struct ArticlePatch {
             key: String,
+            #[serde(default, deserialize_with = "echoed_dependencies")]
+            after: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "echoed_dependencies")]
+            write_after: Option<Vec<String>>,
             title: Option<String>,
             question: Option<String>,
             source: Option<Source>,
             supporting_sources: Option<Vec<Source>>,
-            coverage: Option<Coverage>,
+            #[serde(default)]
+            add_sources: Vec<Source>,
+            coverage: Option<Value>,
         }
         let mut outline: Outline = decode(draft)?;
+        let findings = if self.gap_repair.is_none() {
+            line_findings(&outline, &self.reason, Some(scope))?
+        } else {
+            Vec::new()
+        };
         let mut patches = BTreeMap::new();
         let Patch {
             articles,
             insertions,
         } = decode::<Patch>(patch)?;
         let structural = !insertions.is_empty();
-        for edit in articles {
-            if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), edit).is_some() {
+        for (index, edit) in articles.into_iter().enumerate() {
+            if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), (index, edit)).is_some() {
                 return Err("补丁包含未经授权或重复的文章".into());
             }
         }
@@ -1891,11 +2001,38 @@ impl OutlineReview {
             .flat_map(|part| &mut part.chapters)
             .flat_map(|chapter| &mut chapter.articles)
         {
-            if let Some(edit) = patches.remove(&article.key) {
-                if self.gap_repair.is_none()
-                    && (edit.title.is_none() || edit.question.is_none() || edit.source.is_none())
-                {
-                    return Err("审阅补丁需要完整的 title、question 和 source".into());
+            if let Some((index, mut edit)) = patches.remove(&article.key) {
+                for (field, echoed, original) in [
+                    ("after", edit.after.as_deref(), article.after.as_slice()),
+                    (
+                        "write_after",
+                        edit.write_after.as_deref(),
+                        article.writing_dependencies(),
+                    ),
+                ] {
+                    if echoed.is_some_and(|value| value != original) {
+                        return Err(format!(
+                            "文章 {} 的 {field} 为只读依赖，不能修改。请从原篇补丁中省略该字段",
+                            article.key
+                        ));
+                    }
+                }
+                let coverage = edit.coverage.take().map(|changes| {
+                    crate::workflow::revision::merge_fields(article.coverage.as_ref(), changes)
+                        .map_err(|error|format!("articles[{index}].coverage.{error}（文章 {}）", article.key))
+                }).transpose()?;
+                if !edit.add_sources.is_empty() {
+                    if edit.supporting_sources.is_some() {
+                        return Err("add_sources 与 supporting_sources 不能同时使用".into());
+                    }
+                    let mut sources = article.supporting_sources.clone();
+                    for source in edit.add_sources {
+                        if !sources.iter().any(|old| old.path==source.path && old.symbol==source.symbol
+                            && old.start==source.start && old.end==source.end) {
+                            sources.push(source);
+                        }
+                    }
+                    edit.supporting_sources = Some(sources);
                 }
                 let changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
                     || edit
@@ -1916,9 +2053,7 @@ impl OutlineReview {
                     return Err("本轮只允许修订 coverage 实验条件与观察点".into());
                 }
                 if !changes_content
-                    && edit
-                        .coverage
-                        .as_ref()
+                    && coverage.as_ref()
                         .is_none_or(|c| article.coverage.as_ref() == Some(c))
                 {
                     return Err(format!("文章 {} 没有发生修订", article.key));
@@ -1937,7 +2072,7 @@ impl OutlineReview {
                 if let Some(question) = edit.question {
                     article.question = question;
                 }
-                if let Some(coverage) = edit.coverage {
+                if let Some(coverage) = coverage {
                     article.coverage = Some(coverage);
                 }
                 if let Some(sources) = edit.supporting_sources {
@@ -1947,6 +2082,9 @@ impl OutlineReview {
         }
         if !patches.is_empty() {
             return Err("待修文章在草稿中不存在".into());
+        }
+        for finding in findings {
+            finding.check_patch(&outline)?;
         }
         let anchors;
         let allowed = if let Some(gaps) = &self.gap_repair {
@@ -1964,6 +2102,9 @@ impl OutlineReview {
             gaps.validate_progress(survey, &outline, draft, &changed)?;
         } else {
             validate_outline(cwd, survey, &mut outline, inventory)?;
+            // A review is issued only after CheckOutline. Never publish a
+            // revision that would lose a previously verified edge or case.
+            planning::check(survey, &outline)?;
         }
         let retained = canonical_review_sources(&outline, retained)?;
         // A changed reading order or a pre-review repair requires a full review.
@@ -2703,9 +2844,22 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     Ok(value)
 }
 
+fn content_error(s: &str) -> Option<&'static str> {
+    if s.contains(['<', '>']) {
+        Some("不能包含尖括号，请用中文表述比较或指针访问")
+    } else if s.contains('`') {
+        Some("不能包含反引号，请直接写符号名")
+    } else if s.contains(['\n', '\r']) {
+        Some("不能换行，请合并为单行中文")
+    } else if !s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        Some("需要非空中文描述")
+    } else {
+        None
+    }
+}
+
 fn content(s: &str) -> bool {
-    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-        && !s.contains(['\n', '\r', '<', '>', '`'])
+    content_error(s).is_none()
 }
 
 const JS_MODIFIERS: &str =
@@ -3156,15 +3310,14 @@ fn validate_experiments<'a>(outline: &'a Outline, required: bool) -> Result<(), 
         }
         let mut validate =
             |field: &str, condition: &'a str, observe: &'a str| -> Result<(), String> {
-                if !content(condition) {
-                    return Err(format!(
-                        "文章 {} 的 {field}.condition 需要单行中文触发条件",
-                        article.key
-                    ));
+                for (name, value) in [("condition", condition), ("observe", observe)] {
+                    if let Some(error) = content_error(value) {
+                        return Err(format!("文章 {} 的 {field}.{name} {error}", article.key));
+                    }
                 }
-                if !content(observe) || condition.trim() == observe.trim() {
+                if condition.trim() == observe.trim() {
                     return Err(format!(
-                        "文章 {} 的 {field}.observe 需要与触发条件不同的单行中文观察结果",
+                        "文章 {} 的 {field}.observe 不能与触发条件相同",
                         article.key
                     ));
                 }
@@ -3259,6 +3412,15 @@ fn validate_outline_articles(
     if !content(&outline.title) || !content(&outline.promise) || outline.parts.is_empty() {
         return Err("需要中文书名、全书学习结果和至少一编".into());
     }
+    let over_limit = outline_articles(outline)
+        .filter(|article| article.supporting_sources.len() > MAX_SUPPORTING_SOURCES)
+        .map(|article| format!(
+            "文章 {} 的 supporting_sources 有 {} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇",
+            article.key, article.supporting_sources.len()
+        )).collect::<Vec<_>>();
+    if !over_limit.is_empty() {
+        return Err(over_limit.join("\n"));
+    }
     let mut chapter_keys = HashSet::new();
     let mut article_keys = HashSet::new();
     let mut questions = HashSet::new();
@@ -3298,13 +3460,6 @@ fn validate_outline_articles(
                     return Err(format!("文章 {} 的 question 与其他文章重复", article.key));
                 }
                 check_article_plan(article, &article_keys)?;
-                if article.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
-                    return Err(format!(
-                        "文章 {} 的 supporting_sources 有 {} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇",
-                        article.key,
-                        article.supporting_sources.len()
-                    ));
-                }
                 verify(&article.key, &mut article.source)
                     .map_err(|e| format!("文章 {} source：{e}", article.key))?;
                 let mut seen = HashSet::new();
@@ -4250,8 +4405,10 @@ pub(crate) async fn execute(
                     &mut evidence,
                 )
                 .await?;
-            } else if let Some(scope) = &revised {
-                seed_revised_evidence(cwd, &survey.revision, draft, scope, &mut evidence)?;
+            } else {
+                // A full review widens the audience for pinned citations. It
+                // invalidates prior verdicts, not the underlying source ranges.
+                seed_revised_evidence(cwd, &survey.revision, draft, revised.as_deref(), &mut evidence)?;
             }
             encode(&evidence)
         }
@@ -4975,13 +5132,37 @@ mod outline_repair_tests {
             )
         };
         let updated = revise(&edit, &evidence).unwrap();
+        // A whole-article echo is common after a retry. Preserve inherited
+        // write dependencies without materializing them in the snapshot.
+        let mut echoed = edit.clone();
+        echoed["articles"][0]["after"] = json!(["status"]);
+        echoed["articles"][0]["write_after"] = json!(["status"]);
+        assert_eq!(revise(&echoed, &evidence).unwrap(), updated);
+        for field in ["after", "write_after"] {
+            for invalid in [json!([]), json!(["unknown"]), Value::Null] {
+                let mut bad = echoed.clone();
+                bad["articles"][0][field] = invalid;
+                let err = revise(&bad, &evidence).unwrap_err();
+                assert!(err.contains(field), "{err}");
+            }
+        }
+        echoed["articles"][0]["unexpected"] = json!([]);
+        assert!(
+            revise(&echoed, &evidence)
+                .unwrap_err()
+                .contains("unexpected")
+        );
         let mut seeded = BTreeMap::new();
-        seed_revised_evidence(cwd, &revision, &updated, &["deliver".into()], &mut seeded).unwrap();
+        seed_revised_evidence(cwd, &revision, &updated, Some(&["deliver".into()]), &mut seeded).unwrap();
         assert_eq!(
             seeded["$supplement_version"],
             json!(outline_version(&updated))
         );
         assert!(!seeded.contains_key("$supplement_unresolved"));
+        let mut full = BTreeMap::new();
+        seed_revised_evidence(cwd, &revision, &updated, None, &mut full).unwrap();
+        assert_eq!(full,seeded);
+        assert!(evidence_for_review(&encode(&full).unwrap(),None).contains("tx.send(message)"));
         assert_eq!(
             seeded["$supplemental"]["deliver"][0]["code"][1],
             "    tx.send(message);"
@@ -5164,12 +5345,112 @@ mod outline_repair_tests {
             .unwrap();
     }
 
-    #[test]
-    fn explicit_line_errors_block_approval_only_while_present() {
-        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+    fn line_review_draft() -> String {
+        json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
             "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"arena-dalloc-entry",
                 "title":"分流","question":"何时分流？","source":{"path":"arena.h","symbol":"arena_dalloc","start":507,"end":530},"after":[],
-                "coverage":{"stages":["state"],"condition":"关闭缓存","observe":"确认 510 行判明无 tcache 后，514 行转入后端"}}]}]}]}).to_string();
+                "coverage":{"stages":["state"],"condition":"关闭缓存","observe":"确认 510 行判明无 tcache 后，514 行转入后端"}}]}]}]}).to_string()
+    }
+
+    #[test]
+    fn coverage_diagnostics_identify_disallowed_source_syntax() {
+        for (text, hint) in [
+            ("检查 size<=MAX 与 tcache->bins", "尖括号"),
+            ("查看 `cache_bin`", "反引号"),
+            ("读取\n状态", "换行"),
+            ("fastpath", "中文"),
+        ] {
+            let mut outline: Outline = decode(&line_review_draft()).unwrap();
+            outline.parts[0].chapters[0].articles[0]
+                .coverage
+                .as_mut()
+                .unwrap()
+                .observe = text.into();
+            let error = validate_experiments(&outline, true).unwrap_err();
+            assert!(
+                error.contains("coverage.observe") && error.contains(hint),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_repairs_must_address_the_disputed_field() {
+        let draft = line_review_draft();
+        let reason = "arena-dalloc-entry 的 observe 在 513 行而非 510 行";
+        let record = bind_outline_review(
+            &json!({"status":"pass","reason":reason}).to_string(),
+            &draft,
+        )
+        .unwrap();
+        let review = outline_review_for(&draft, &record).unwrap();
+        let survey = encode(&Survey {
+            revision: "a".repeat(40),
+            format: Format::Md,
+            topic: "分流".into(),
+            prior_outline: None,
+            project_intro: None,
+            coverage_contract: None,
+            route: None,
+            files: BTreeMap::new(),
+        })
+        .unwrap();
+        let patch = json!({"articles":[{"key":"arena-dalloc-entry","title":"只修改标题","question":"何时分流？",
+            "source":{"path":"arena.h","symbol":"arena_dalloc","start":507,"end":530}}]});
+        let err = review
+            .apply(
+                Path::new("."),
+                &draft,
+                &survey,
+                &patch.to_string(),
+                &EvidenceInventory::default(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("coverage.observe") && err.contains("510") && err.contains("513"),
+            "{err}"
+        );
+
+        let mut outline: Outline = decode(&draft).unwrap();
+        outline.parts[0].chapters[0].articles[0].question = "510 行的断言检查什么？".into();
+        let findings = line_findings(&outline, reason, review.articles.as_deref()).unwrap();
+        assert_eq!(findings.len(), 1);
+        for (text, ok) in [
+            ("第510行判明无缓存", false),
+            ("513 行分流", true),
+            ("510 行断言，513 行分流", true),
+            ("无缓存时转入后端", true),
+        ] {
+            outline.parts[0].chapters[0].articles[0]
+                .coverage
+                .as_mut()
+                .unwrap()
+                .observe = text.into();
+            assert_eq!(findings[0].check_patch(&outline).is_ok(), ok, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_corrected_article_does_not_invalidate_another_file_at_the_same_line() {
+        let mut outline: Outline = decode(&line_review_draft()).unwrap();
+        let articles = &mut outline.parts[0].chapters[0].articles;
+        let mut other: Article = decode(&encode(&articles[0]).unwrap()).unwrap();
+        other.key = "other-entry".into();
+        other.source.path = "other.h".into();
+        articles.push(other);
+        articles[0].coverage.as_mut().unwrap().observe = "513 行分流".into();
+        let reason = "arena-dalloc-entry 的分支在 513 行而非 510 行";
+        assert!(
+            disputed_lines(&encode(&outline).unwrap(), reason)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn explicit_line_errors_block_approval_only_while_present() {
+        let draft = line_review_draft();
         let reason = "可选建议：arena-dalloc-entry 的分支在 513 行而非 510 行（514 行正确）";
         let raw = json!({"status":"pass","reason":reason}).to_string();
         for response in [
@@ -5380,6 +5661,20 @@ mod outline_repair_tests {
             validate_outline_approval_evidence(reviewed, &record, Some(&cleared.to_string()))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn evidence_limit_is_visible_before_and_after_a_rejected_receipt() {
+        let draft = line_review_draft();
+        let outline: Outline = decode(&draft).unwrap();
+        let key = &outline_articles(&outline).next().unwrap().key;
+        let requests: Vec<_> = (0..=MAX_EVIDENCE_REQUESTS)
+            .map(|i|json!({"article":key,"symbol":format!("fn_{i}")})).collect();
+        let raw = json!({"status":"need_evidence","reason":"核对调用链","requests":requests});
+        let error = bind_outline_review(&raw.to_string(), &draft).unwrap_err();
+        let limit = format!("最多 {MAX_EVIDENCE_REQUESTS} 条");
+        assert!(review_constraints().contains(&limit));
+        assert!(error.contains(&limit) && error.contains(&format!("有 {} 条",requests.len())), "{error}");
     }
 
     #[test]

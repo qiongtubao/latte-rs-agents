@@ -140,6 +140,48 @@ skills = []  # 可添加 screenshot_skill 等
 `manager` 角色通过 `delegate` 工具派发任务给专业角色——
 programmer、architect、reviewer、tester、security、devops、designer、tech_writer、pm。
 
+### 工作流结果提交与纠错
+
+串行、依赖图并行、扇出和嵌套工作流中的模型步骤共用结果通道。每名发言者独立提交，原有的多人汇总格式保持不变。机械步骤直接使用程序结果，人工确认、真实工具调用和写入检查仍由各自的门禁负责。
+
+允许工具调用时，模型可单独调用 `structured_output` 提交结果。普通文本步骤提交 `{"output":"完整正文"}`，也可以直接回复正文。设置 `max_tool_calls = 0` 的步骤只通过正文返回结果。任务清单、审阅问题和任务补丁分别使用 `tasks`、`issues`、`ops` 数组，可用 `before` 和 `after` 保留正式 JSON 代码块前后的说明和裁决标记。原有的正文格式仍可用。
+
+声明了 `output_contract.schema` 时，直接提交符合 Schema 的 JSON 对象，工具参数和正文使用相同的本地校验。仅当整个模型链使用 OpenAI 官方接口且参数符合受支持的简单封闭对象结构时，工具调用还会启用 `strict`。示例配置如下。
+
+```toml
+[[steps]]
+id = "classify"
+role = "reviewer"
+task = "给出结论和依据"
+output_key = "decision"
+max_retries = 2
+
+[steps.output_contract.schema]
+type = "object"
+required = ["status", "reasons"]
+additionalProperties = false
+
+[steps.output_contract.schema.properties.status]
+type = "string"
+enum = ["pass", "revise"]
+
+[steps.output_contract.schema.properties.reasons]
+type = "array"
+items = { type = "string" }
+minItems = 1
+maxItems = 3
+```
+
+校验失败且仍有重试额度时，模型会在本轮对话中看到上一份提交和错误信息。一次最多列出 32 项 Schema 错误，反馈正文限制在 4000 字符内。模型可以重新提交，也可以按反馈中的候选版本用正文替换已有字段，例如 `{"$workflow_update":{"revision":1,"replace":{"/reasons/0":"修订后的依据"}}}`。程序在副本上修改，再校验整个结果。任务清单、裁决的 JSON 代码块和大纲局部补丁也支持按字段纠错。未通过校验且能解析的结构化候选会随步骤检查点保存，序列化后超过 64 KiB 的候选仅在内存中保留。续跑只读取工作流、步骤、角色、扇出项、步骤配置和提示词均匹配的记录，重新校验后仍需模型提交。提示中最多展示 8000 字符的候选内容。
+
+纠错沿用步骤的 `max_retries`，未配置时默认为 0。同轮纠错继续消耗原有请求、时间和 token 预算。最终入库前仍检查实际操作和业务条件。模型提交的文本不能代替用户批准或工具执行回执。
+
+串行与 DAG 工作流按步骤分别保存连续拒绝次数、累计拒绝次数和上一次收敛指标。通过检查后，下一次拒绝从第 1 次开始计算。跨轮累计达到 10 次拒绝时停止自动返工。续跑继承这些记录，旧检查点缺少累计次数时按已记录的次数恢复。Code2book 请求补证单独计数，不消耗审阅拒绝额度。
+
+Code2book 大纲修订只需提交文章 `key` 和要改的字段。`coverage` 按对象字段合并，数组整体替换。追加引文用 `add_sources`，替换整组引文用 `supporting_sources`，两者不能同时提交。审阅后的补丁在写入前会重新检查调用链和实验用例，避免修订引入新的缺口。
+
+所有模型步骤共用超时策略，由 `LATTE_AGENT_STEP_WARN_SECS`（900 秒）和 `LATTE_AGENT_DELEGATE_TIMEOUT_SECS`（10800 秒）控制提醒与总时限。步骤可配置 `soft_timeout_secs`、`hard_timeout_secs`。模型首响应和相邻有效输出间隔另行计时。可安全续跑的步骤按模型等待窗口计算时限，手动重试时可扩额。
+
 ### Code2book 任务拆分
 
 书和章是看板容器。每篇文章对应一个写作任务，围绕一个可验证的问题组织。阅读先修 `after` 用于说明本篇承接哪些知识。写作依赖 `write_after` 决定哪些文章必须先完成，两者只能引用前文的文章 key。
@@ -245,7 +287,11 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 插入项设置 `position="before"` 和 `prerequisite=true` 时，原篇会把新篇加入阅读先修 `after`。原有的写作依赖保持不变，包括未显式填写 `write_after` 的旧草稿。仅调整阅读顺序时可以省略 `prerequisite`。
 
-### Code2book 大纲补证
+### Code2book 大纲审阅与补证
+
+审阅模型提交 `revise` 却漏填 `scope` 时，引擎会要求补全回执。补交时改判 `pass` 会暂停审阅。若 `pass` 的理由明确指出某篇文章“第 510 行应为第 513 行”，且草稿仍引用第 510 行，引擎会要求局部修订。无法确定文章时，审阅模型需要明确修订范围。
+
+局部补丁必须处理被指出的行号。例如，错误在 `coverage.observe` 中时，仅改标题会收到包含字段名和行号的重试提示。可以核实后修正行号、删去无法证实的行号，或在同一字段解释两行各自的作用。引擎只检查明确的行号纠错表达，改写后的事实仍需结合固定版本源码复审。
 
 局部修订后，若主引用未变，或新旧行段可定位到同一版本的同一函数定义，复审会从固定版本重新读取该篇已核实的补证。更换主引用目标时清除该篇原有补证。复用源码片段不会自动通过复审。
 
@@ -253,18 +299,18 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 若先前误提了符号，审阅器可在 `pass` 或 `need_evidence` 回执中附加 `"withdraw":[{"article":"arena-decay","symbol":"arena_malloc_slow","reason":"误提，当前目标不涉及分配慢路径"}]`。引擎只接受当前审阅范围内、仍在待补证清单中的条目。只在说明中撤销或省略旧项，均不会解除阻断。
 
-### Code2book 的超时设置
+### 工作流的超时设置
 
 通常只需在模型配置（例如 `~/.latte/models.d/glm.toml`）的对应 `[[models]]` 条目中设置 `timeout_secs = 300`。这个值控制等待首次有效响应和两次有效输出之间的最长间隔。持续收到正文、推理或工具调用增量会刷新空闲计时。
 
 默认运行 120 秒后会出现慢调用提示。工作流会显示最近一次收到的片段类型、距上次有效输出的时间和累计字节数，长请求约每分钟更新一次。提示不会中断请求。
 
-`book_outline` 和 `code2book_write_article` 的无工具模型步骤共用以下规则。
+所有工作流中，设置 `max_tool_calls = 0` 或明确把工具限制在 `read`、`find`、`grep` 范围内的模型步骤共用以下规则。未声明工具列表时会继承角色权限，不能据此认定为只读。其他步骤沿用显式或全局时限，写入和命令的续跑仍受执行记录与核实流程约束。
 
 - 未指定步骤硬上限时，取该角色模型链中最长的显式等待窗口乘以 3，至少 300 秒，再受 `LATTE_AGENT_DELEGATE_TIMEOUT_SECS` 限制。模型没设正数时，参考下表两个流式超时环境变量。均未设置时，步骤默认 300 秒，传输层使用各自默认值。
 - 例如，最长等待窗口为 300 秒时，一次分派最多运行 900 秒。120 秒的慢调用提示不会终止请求。即使仍在生成，达到总时限也会停止。
 - 工作流显式指定的 `hard_timeout_secs` 优先。分派前若发现总时限小于或等于显式等待窗口，界面会提示冲突。旧工作流副本可删除 `soft_timeout_secs` 和 `hard_timeout_secs` 两行以使用自动设置。
-- 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
+- 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色、同一扇出项的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
 - 在会话日志里查看 `RoleStarted.detail` 中的 `hard_timeout_secs`。错误 `model/first_event` 表示首事件等待超时，`model/stream_idle` 表示输出中断过久，`workflow/dispatch_budget` 表示分派总预算不足。
 - 中断时输入和输出 token 均为 0 也可能只是缺少用量统计。查看角色日志的 `ModelProgress.snapshot`，用 `phase` 判断请求阶段。`headers_ms`、`first_progress_ms` 和 `last_progress_ms` 分别记录从请求开始到响应头、首次有效增量和最近一次有效增量的毫秒数。`reasoning_bytes` 和 `content_bytes` 是已收到的推理和正文字节数，不能换算成准确的计费 token 数。
 
