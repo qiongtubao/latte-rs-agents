@@ -60,8 +60,8 @@ edges = [
 terms = ["立即清理", "释放时清理", "arena_handle_deferred_work", "decay_immediately"]
 compare = "arena_handle_deferred_work"
 cases = [
- { case_id = "immediate_decay", action = "新建独立 arena，申请前核实 dirty_decay_ms=0、muzzy_decay_ms=0。绕过线程缓存申请并释放一个 64 字节对象，使 slab 变空，全程不修改参数", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0", observe = "仅在本次释放期间跟踪 arena_handle_deferred_work，预期 decay_immediately 为真并调用 arena_decay_dirty" }, expected = { symbol = "arena_decay_dirty", executed = true } },
- { case_id = "disabled_decay", action = "新建独立 arena，申请前核实 dirty_decay_ms=-1、muzzy_decay_ms=0。绕过线程缓存申请并释放一个 64 字节对象，使 slab 变空，全程不修改参数", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:0", observe = "仅在本次释放期间跟踪 arena_handle_deferred_work，预期 decay_immediately 为假且不调用 arena_decay_dirty" }, expected = { symbol = "arena_decay_dirty", executed = false } },
+ { case_id = "immediate_decay", review_hint = "arenas.create 后只用 mallocx(64, MALLOCX_ARENA(arena) | MALLOCX_TCACHE_NONE) 分配一次，再用 dallocx(p, MALLOCX_TCACHE_NONE) 释放。nregs 表示容量，核实 nfree 从 nregs-1 恢复到 nregs。", action = "新建独立 arena，申请前核实 dirty_decay_ms=0、muzzy_decay_ms=0。绕过线程缓存申请并释放一个 64 字节对象，使 slab 变空，全程不修改参数", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0", observe = "仅在本次释放期间跟踪 arena_handle_deferred_work，预期 decay_immediately 为真并调用 arena_decay_dirty" }, expected = { symbol = "arena_decay_dirty", executed = true } },
+ { case_id = "disabled_decay", review_hint = "arenas.create 后只用 mallocx(64, MALLOCX_ARENA(arena) | MALLOCX_TCACHE_NONE) 分配一次，再用 dallocx(p, MALLOCX_TCACHE_NONE) 释放。nregs 表示容量，核实 nfree 从 nregs-1 恢复到 nregs。", action = "新建独立 arena，申请前核实 dirty_decay_ms=-1、muzzy_decay_ms=0。绕过线程缓存申请并释放一个 64 字节对象，使 slab 变空，全程不修改参数", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:0", observe = "仅在本次释放期间跟踪 arena_handle_deferred_work，预期 decay_immediately 为假且不调用 arena_decay_dirty" }, expected = { symbol = "arena_decay_dirty", executed = false } },
 ]
 experiment = "验证释放当时是否触发立即清理。与释放后通过 mallctl 触发的 pac_decay_stashed 对照分篇验证，不能用后者证明前者。"
 edges = [

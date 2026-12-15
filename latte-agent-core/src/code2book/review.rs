@@ -55,6 +55,9 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
     let mut covered = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for issue in &review.issues {
+        if issue.target.ends_with(".coverage") || issue.target.ends_with(".coverage.contrast") {
+            return Err(format!("{} 是对象，须指定具体可写字段，如 .condition 或 .observe，固定实验除外", issue.target));
+        }
         if !known.contains_key(&issue.target) || issue.requirement.trim().is_empty()
             || !seen.insert((&issue.target, issue.requirement.trim()))
         {
@@ -77,6 +80,8 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
 }
 
 pub(crate) struct ReviewRound {
+    fixed: BTreeSet<String>,
+    retained: Vec<Issue>,
     issues: IssueLedger,
     ledger: Ledger,
     base: Vec<u8>,
@@ -99,8 +104,25 @@ fn versions(outline: &Outline) -> Result<Versions, String> {
 }
 
 impl ReviewRound {
+    #[cfg(test)]
     pub(crate) fn new(draft: &str, prior: Option<&str>) -> Result<Self, String> {
+        Self::for_survey(draft, prior, None)
+    }
+
+    pub(crate) fn for_survey(draft: &str, prior: Option<&str>, survey: Option<&str>) -> Result<Self, String> {
         let outline: Outline = decode(draft)?;
+        let mut fixed = BTreeSet::new();
+        if let Some(route) = survey.map(decode::<Survey>).transpose()?.and_then(|s| s.route) {
+            for article in outline_articles(&outline) {
+                for (prefix, recipe) in ["coverage", "coverage.contrast"].into_iter().zip(route.fixed_experiments(article)) {
+                    if recipe.is_some() {
+                        for field in ["condition", "observe"] {
+                            fixed.insert(format!("articles.{}.{prefix}.{field}", article.key));
+                        }
+                    }
+                }
+            }
+        }
         let base = outline_version(draft);
         let metadata: Value = decode(draft)?;
         let revised = revised_articles(draft);
@@ -123,7 +145,15 @@ impl ReviewRound {
         if targets.is_empty() {
             return Err("当前审阅范围为空".into());
         }
+        // Older checkpoints could send a writer edits that normalization
+        // always overwrote. Keep the independent findings on the same draft.
+        let mut retained = Vec::new();
+        if let Some(r) = prior.as_ref().filter(|r| r.base == base && !r.approved && !r.needs_evidence()) {
+            retained.extend(r.issues.iter().filter(|i| !fixed.contains(&i.target)).cloned());
+        }
         Ok(Self {
+            fixed,
+            retained,
             issues: issue_ledger(draft)?,
             ledger,
             targets,
@@ -131,10 +161,21 @@ impl ReviewRound {
         })
     }
 
+    pub(crate) fn conflicts(&self, review: &OutlineReview) -> bool {
+        review.issues.iter().any(|issue| self.fixed.contains(&issue.target))
+    }
+
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
         let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
         focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。");
+        if !self.fixed.is_empty() {
+            focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
+                self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
+        }
+        if !self.retained.is_empty() {
+            focus.push_str(&format!("\n旧回执包含不可写目标，草稿未改。必须 revise 并原样保留以下可写问题 {}。", json!(self.retained)));
+        }
         if !self.issues.is_empty() {
             focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.issues)));
         }
@@ -149,6 +190,14 @@ impl ReviewRound {
         let structured_revision = !review.approved && !review.evidence_only
             && review.issues.is_empty() && decode::<Value>(raw).is_ok_and(|v| v["status"] == "revise");
         validate_issues(&review, draft, structured_revision)?;
+        if self.conflicts(&review) {
+            return Err("固定实验的 condition 和 observe 由配置生成，无法单独修改。请核对实验初始状态和选例，保留其他有效问题。".into());
+        }
+        for issue in &self.retained {
+            if !review.issues.iter().any(|i| i.target == issue.target && i.requirement == issue.requirement) {
+                return Err(format!("草稿尚未修改，必须原样保留可写问题 {}", json!(issue)));
+            }
+        }
         if review.approved {
             self.issues.verify(&review.resolutions)?;
         } else if !review.resolutions.is_empty() {

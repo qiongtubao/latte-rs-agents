@@ -4750,7 +4750,7 @@ pub(crate) async fn execute(
             let survey: Survey = decode(get("survey")?)?;
             let draft = get("outline_draft")?;
             let outline: Outline = decode(draft)?;
-            let round = ReviewRound::new(draft, vars.get("outline_review").map(String::as_str))?;
+            let round = ReviewRound::for_survey(draft, vars.get("outline_review").map(String::as_str), Some(get("survey")?))?;
             let targets = round.targets;
             let inventory = outline_evidence_inventory(draft);
             let mut evidence = BTreeMap::new();

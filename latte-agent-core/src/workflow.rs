@@ -15261,7 +15261,22 @@ async fn run_workflow_serial(
                 }) {
                     return WfOutcome::step_failed("review", "大纲未通过审阅，返工次数已用完");
                 }
-                done_steps.remove("draft");
+                // Re-review a legacy, unwriteable receipt before dispatching a writer.
+                let conflict = if let (Some(draft), Some(survey), Some(receipt)) =
+                    (vars.get("outline_draft"), vars.get("survey"), review.as_ref())
+                {
+                    match crate::code2book::ReviewRound::for_survey(draft, None, Some(survey)) {
+                        Ok(round) => round.conflicts(receipt),
+                        Err(error) => return WfOutcome::step_failed("review", error),
+                    }
+                } else {
+                    false
+                };
+                if conflict {
+                    done_steps.insert("draft");
+                } else {
+                    done_steps.remove("draft");
+                }
             }
         }
     }
@@ -16182,8 +16197,8 @@ async fn run_workflow_serial(
                     let Some(draft) = prior_outline else {
                         return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
                     };
-                    let round = match crate::code2book::ReviewRound::new(
-                        draft, vars.get("outline_review").map(String::as_str),
+                    let round = match crate::code2book::ReviewRound::for_survey(
+                        draft, vars.get("outline_review").map(String::as_str), vars.get("survey").map(String::as_str),
                     ) {
                         Ok(round) => round,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),

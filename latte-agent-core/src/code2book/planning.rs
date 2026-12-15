@@ -30,6 +30,8 @@ enum Cases {
 #[serde(deny_unknown_fields)]
 struct ExperimentCase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed: Option<FixedExperiment>,
     case_id: String,
     action: String,
@@ -142,12 +144,17 @@ fn restore_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, 
         else {
             continue;
         };
-        for case in cases.iter_mut().filter(|case| case.fixed.is_none()) {
+        for case in cases.iter_mut() {
             if let Some(template) = known.iter().find(|t| {
                 t.fixed.is_some() && t.case_id == case.case_id && t.expected == case.expected
             }) {
-                case.action.clone_from(&template.action);
-                case.fixed.clone_from(&template.fixed);
+                if case.fixed.is_none() {
+                    case.action.clone_from(&template.action);
+                    case.fixed.clone_from(&template.fixed);
+                }
+                if case.review_hint.is_none() && case.fixed_text() == template.fixed_text() {
+                    case.review_hint.clone_from(&template.review_hint);
+                }
             }
         }
     }
@@ -253,39 +260,44 @@ impl Route {
     // Bind before hashing the draft. A model selects the case and expected
     // event, while the profile owns the reproducible steps for fixed cases.
     pub(super) fn bind_experiment(&self, article: &mut Article) {
-        let groups = self.experiment_groups(article);
+        let fixed = self.fixed_experiments(article);
         let Some(c) = article.coverage.as_mut() else {
             return;
         };
         let Some(other) = c.contrast.as_mut() else {
             return;
         };
-        for group in groups {
+        for ((condition, observe), recipe) in [
+            (&mut c.condition, &mut c.observe),
+            (&mut other.condition, &mut other.observe),
+        ].into_iter().zip(fixed) {
+            if let Some((action, result)) = recipe {
+                *condition = action;
+                result.clone_into(observe);
+            }
+        }
+    }
+
+    pub(super) fn fixed_experiments(&self, article: &Article) -> [Option<(String, &str)>; 2] {
+        let mut fixed = [None, None];
+        let Some(c) = article.coverage.as_ref() else { return fixed };
+        let Some(other) = c.contrast.as_ref() else { return fixed };
+        for group in self.experiment_groups(article) {
             let Some(Cases::Structured(cases)) = &group.cases else {
                 continue;
             };
-            for (id, expected, condition, observe) in [
-                (&c.case_id, &c.expected, &mut c.condition, &mut c.observe),
-                (
-                    &other.case_id,
-                    &other.expected,
-                    &mut other.condition,
-                    &mut other.observe,
-                ),
-            ] {
-                if let Some((action, result)) = cases
-                    .iter()
-                    .find(|case| {
-                        id.as_ref() == Some(&case.case_id)
-                            && expected.as_ref() == Some(&case.expected)
-                    })
-                    .and_then(ExperimentCase::fixed_text)
-                {
-                    *condition = action;
-                    result.clone_into(observe);
+            for (slot, (id, expected)) in fixed.iter_mut().zip([
+                (&c.case_id, &c.expected),
+                (&other.case_id, &other.expected),
+            ]) {
+                if let Some(recipe) = cases.iter().find(|case| {
+                    id.as_ref() == Some(&case.case_id) && expected.as_ref() == Some(&case.expected)
+                }).and_then(ExperimentCase::fixed_text) {
+                    *slot = Some(recipe);
                 }
             }
         }
+        fixed
     }
 
     fn experiment_groups<'a>(&'a self, article: &Article) -> Vec<&'a Group> {
@@ -2147,6 +2159,38 @@ mod tests {
         assert_eq!(error["code"], "MISSING_EXPECTED");
         patch["contrast"]["unexpected"] = json!(true);
         assert!(entry.merge_coverage(patch, Some(route)).is_err());
+    }
+
+    #[tokio::test]
+    async fn review_blocks_fixed_recipe_edits_and_recovers_legacy_findings() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        s.route.as_mut().unwrap().groups = profile.groups;
+        let survey_text = compact(&s).unwrap();
+        let mut a = article("cache", 0, &["entry", "branch"]);
+        a["supporting_sources"] =
+            json!([{"path":"cache.h","symbol":"imalloc_fastpath","start":1,"end":2}]);
+        a["coverage"] = json!({"stages":["entry","branch"],"case_id":"empty_cache_miss",
+            "contrast":{"case_id":"warm_cache_hit"}});
+        let input = json!({"title":"跟踪请求","promise":"跟踪分配","parts":[{"title":"开始","goal":"运行",
+            "chapters":[{"title":"第一章","goal":"复现","articles":[a,article("free",1,&["state"])]}]}]});
+        let draft = normalize_outline_draft(cwd, &input.to_string(), &survey_text, &Default::default());
+        let round = ReviewRound::for_survey(&draft, None, Some(&survey_text)).unwrap();
+        let mut revise = json!({"status":"revise","reason":"修订实验","scope":["cache","free"],
+            "issues":[{"target":"articles.cache.coverage.contrast.observe","requirement":"说明命中"},
+                {"target":"articles.free.coverage.condition","requirement":"明确前提"}]});
+        assert!(round.bind(&revise.to_string(), &draft).unwrap_err().contains("固定实验"));
+        let legacy = ReviewRound::new(&draft, None).unwrap().bind(&revise.to_string(), &draft).unwrap();
+        assert!(round.conflicts(&outline_review_for(&draft, &legacy).unwrap()));
+        let resumed = ReviewRound::for_survey(&draft, Some(&legacy), Some(&survey_text)).unwrap();
+        let pass = json!({"status":"pass","reason":"已核对","approved_articles":["cache","free"]});
+        assert!(resumed.bind(&pass.to_string(), &draft).is_err());
+        revise["scope"] = json!(["free"]);
+        revise["issues"].as_array_mut().unwrap().remove(0);
+        resumed.bind(&revise.to_string(), &draft).unwrap();
     }
 
     #[tokio::test]
