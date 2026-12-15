@@ -140,6 +140,9 @@ pub(super) struct Decision {
     pub policy: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) files: Vec<RejectedFile>,
+    // Repeated targets must escalate even when no file existed to remove.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) gate_targets: Vec<String>,
 }
 
 // This identifies candidate DAGs only. Inherited grants are resolved and
@@ -308,6 +311,7 @@ pub(super) struct SavedRoute {
     pub record: usize,
     pub target: String,
     pub policy: Option<Vec<u8>>,
+    pub gate_targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -547,6 +551,7 @@ impl CheckpointLog {
                 progress: next,
                 rework_to: target.map(str::to_owned),
                 rework_policy,
+                gate_targets: Vec::new(),
             },
             true,
         )
@@ -596,6 +601,7 @@ impl CheckpointLog {
             target: None,
             policy: None,
             files: Vec::new(),
+            gate_targets: Vec::new(),
         };
         self.store_verdict(step, output, decision)?;
         Ok(available)
@@ -630,12 +636,14 @@ pub(super) async fn loop_decision(
         if !atomic {
             return ckpt.save_decision(&step.id, progress, target, None);
         }
-        let files = match step.gate_invalidate.as_ref().zip(target) {
+        let (gate_targets, files) = match step.gate_invalidate.as_ref().zip(target) {
             Some((rule, to)) if rule.rework == to => {
                 let targets = vars.get(&gate_targets_key(&step.id)).map_or("", String::as_str);
-                rejected_files(&ckpt.cwd, &rule.path, vars, targets.split(',').filter(|id| !id.is_empty()))?
+                let ids: BTreeSet<_> = targets.split(',').filter(|id| !id.is_empty()).collect();
+                let files = rejected_files(&ckpt.cwd, &rule.path, vars, ids.iter().copied())?;
+                (ids.into_iter().map(str::to_owned).collect(), files)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
         ckpt.store_verdict(
             step,
@@ -646,6 +654,7 @@ pub(super) async fn loop_decision(
                 target: target.map(str::to_owned),
                 policy: target.map(|_| loop_policy(wf)),
                 files: files.clone(),
+                gate_targets,
             },
         )?;
         if let Some(to) = target {

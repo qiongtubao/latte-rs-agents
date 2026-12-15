@@ -5928,6 +5928,8 @@ enum CheckpointRecord {
         rework_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rework_policy: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gate_targets: Vec<String>,
     },
     /// A repair is pending work, never a successful assembly Step.
     AssemblyRepair {
@@ -6374,6 +6376,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                     if let Some(target) = decision.target {
                         rework_routes.insert(step_id.clone(), rework::SavedRoute {
                             record: completed.len(), target, policy: decision.policy,
+                            gate_targets: decision.gate_targets,
                         });
                     }
                     if let Some(reserved) = decision.evidence {
@@ -6436,12 +6439,12 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                     tokens_used,
                 });
             }
-            CheckpointRecord::LoopIter { step_id, mut progress, rework_to, rework_policy, .. } => {
+            CheckpointRecord::LoopIter { step_id, mut progress, rework_to, rework_policy, gate_targets, .. } => {
                 rework_routes.remove(&step_id);
                 if let Some(target) = rework_to {
                     if let Some(index) = completed.iter().rposition(|(id, _, _)| id == &step_id) {
                         rework_routes.insert(step_id.clone(), rework::SavedRoute {
-                            record: index, target, policy: rework_policy,
+                            record: index, target, policy: rework_policy, gate_targets,
                         });
                     }
                 }
@@ -15562,6 +15565,15 @@ async fn run_workflow_serial(
                 keyed.insert(key.clone(), output.clone());
             }
             last_output = output.clone();
+        }
+        // A cleanup receipt clears the pending files, not the last round's
+        // targets. Restore these only for the matching targeted route.
+        for step in &wf.steps {
+            let Some(rule) = &step.gate_invalidate else { continue };
+            let Some(route) = state.rework_routes.get(&step.id) else { continue };
+            if route.target == rule.rework && !route.gate_targets.is_empty() {
+                vars.insert(gate_targets_key(&step.id), route.gate_targets.join(","));
+            }
         }
         if wf.name == "book_outline" {
             if let Some((draft, survey)) = vars.get("outline_draft").zip(vars.get("survey")) {
@@ -38881,7 +38893,7 @@ mod gate_rework_skip_regression_tests {
 
     #[tokio::test]
     async fn mechanical_gate_invalidates_only_reserved_targeted_repairs() {
-        for (limit, mixed, should_remove) in [(1, false, false), (2, true, false), (2, false, true)] {
+        for (limit, mixed, should_remove) in [(1, false, false), (2, true, false), (3, false, true)] {
             let wf: WorkflowDef = toml::from_str(r#"
 name = "gate_invalidation_probe"
 [[steps]]
@@ -38916,7 +38928,7 @@ max_iterations = LIMIT
             let saved = dir.path().join("before");
             std::fs::hard_link(&file, &saved).unwrap();
             let mut issues = vec![serde_json::json!({"id":"B1","severity":"blocking",
-                "rework":"detail","targets":["ch01"],"summary":"bad","evidence":"one","fix":"rewrite"})];
+                "rework":"detail","targets":["ch01","ch02"],"summary":"bad","evidence":"one","fix":"rewrite"})];
             if mixed {
                 issues.push(serde_json::json!({"id":"B2","severity":"blocking","rework":"all",
                     "summary":"structural","evidence":"two","fix":"rebuild"}));
@@ -38943,18 +38955,33 @@ max_iterations = LIMIT
                 let prefix: String = raw.lines().take_while(|line| {
                     serde_json::from_str::<serde_json::Value>(line).unwrap()["type"] != "invalidation"
                 }).map(|line| format!("{line}\n")).collect();
+                // ch02 never had a file. Its history also survives a completed cleanup.
+                let receipt = raw[prefix.len()..].lines().next().unwrap();
+                std::fs::write(&path, format!("{prefix}{receipt}\n")).unwrap();
+                let cleaned = load_checkpoint(dir.path(), &id).unwrap();
+                assert!(cleaned.pending_invalidation.is_empty());
+                assert_eq!(cleaned.rework_routes["gate"].gate_targets, ["ch01", "ch02"]);
                 std::fs::write(&path, prefix).unwrap();
                 std::fs::hard_link(&saved, &file).unwrap();
                 let state = load_checkpoint(dir.path(), &id).unwrap();
                 assert!(state.pending_invalidation.contains_key("gate"));
+                // Interrupt the resume too. Another rejection of the same chapter
+                // must escalate to FULL even after copying the checkpoint.
+                CheckpointLog::resume_for_test(dir.path(), "wf-gate-copy", &state);
                 server.reset().await;
+                Mock::given(method("POST")).and(wiremock::matchers::body_string_contains("REVIEW"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(
+                        &format!("```json\n{}\n```", serde_json::json!({"issues":issues}))
+                    ))).up_to_n_times(1).mount(&server).await;
                 Mock::given(method("POST"))
                     .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(
                         "```json\n{\"issues\":[]}\n```"
                     ))).mount(&server).await;
-                run_workflow_resume(&wf, "", &ctx, &id).await.unwrap();
+                run_workflow_resume(&wf, "", &ctx, "wf-gate-copy").await.unwrap();
                 assert!(!file.exists());
-                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+                let calls = server.received_requests().await.unwrap();
+                assert_eq!(calls.len(), 5, "expected DETAIL, REVIEW, FULL, DETAIL, REVIEW");
+                assert!(String::from_utf8_lossy(&calls[2].body).contains("FULL"));
             }
         }
     }

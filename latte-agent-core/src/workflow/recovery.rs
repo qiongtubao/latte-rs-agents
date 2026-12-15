@@ -74,6 +74,7 @@ impl CheckpointLog {
                     progress: *progress,
                     rework_to: route.map(|r| r.target.clone()),
                     rework_policy: route.and_then(|r| r.policy.clone()),
+                    gate_targets: route.map(|r| r.gate_targets.clone()).unwrap_or_default(),
                 })?;
             }
             for (step_id, files) in &state.pending_invalidation {
