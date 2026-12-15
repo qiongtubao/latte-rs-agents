@@ -595,13 +595,17 @@ fn check_plan_tasks_output(
     cwd: &std::path::Path,
     learn_chapters: bool,
 ) -> Result<(), String> {
-    let (_, tasks) = find_tasks_fence(output)?;
-    let parsed = crate::controller::parse_and_validate_plan_tasks(&tasks, cwd)
-        .map_err(|e| format!("任务清单未通过机械校验：{e}"))?;
+    let parsed = validated_plan_output(output, cwd)?;
     if learn_chapters {
         check_learn_chapters(&parsed).map_err(|e| format!("任务清单未通过机械校验：{e}"))?;
     }
     Ok(())
+}
+
+fn validated_plan_output(output: &str, cwd: &Path) -> Result<Vec<crate::controller::PlanTask>, String> {
+    let (_, tasks) = find_tasks_fence(output)?;
+    crate::controller::parse_and_validate_plan_tasks(&tasks, cwd)
+        .map_err(|e| format!("任务清单未通过机械校验：{e}"))
 }
 
 /// 清单里一个任务在**原始 JSON** 里的样子——只留对账要用的几样东西。
@@ -2355,8 +2359,17 @@ fn looks_like_board_task_id(s: &str) -> bool {
 
 /// `require_learn_chapters` 的机械校验（见字段文档）。错误一次列全（上限 25 条）。
 fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), String> {
+    validate_chapter_chain(tasks).map_err(|(message, _)| message)
+}
+
+// Only description errors can be fixed in individual task files. Keep the
+// owning top-level index, including for errors inside nested subtasks.
+fn validate_chapter_chain(
+    tasks: &[crate::controller::PlanTask],
+) -> Result<(), (String, BTreeSet<usize>)> {
     use std::collections::{BTreeMap, BTreeSet, HashMap as Map};
     struct Node<'a> {
+        owner: usize,
         id: Vec<u32>,
         task: &'a crate::controller::PlanTask,
     }
@@ -2366,10 +2379,12 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
     fn walk<'a>(
         list: &'a [crate::controller::PlanTask],
         parent: Option<&[u32]>,
+        owner: Option<usize>,
         nodes: &mut Vec<Node<'a>>,
         errs: &mut Vec<String>,
     ) {
-        for t in list {
+        for (index, t) in list.iter().enumerate() {
+            let owner = owner.unwrap_or(index);
             let title = t.title.trim();
             let Some(id) = parse_chapter_id(title) else {
                 errs.push(match parent {
@@ -2403,13 +2418,14 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
                 continue;
             }
             nodes.push(Node {
+                owner,
                 id: id.clone(),
                 task: t,
             });
-            walk(&t.subtasks, Some(&id), nodes, errs);
+            walk(&t.subtasks, Some(&id), Some(owner), nodes, errs);
         }
     }
-    walk(tasks, None, &mut nodes, &mut errs);
+    walk(tasks, None, None, &mut nodes, &mut errs);
 
     // 章节号唯一 + 顶层连续递增（章节号顺序 = 阅读顺序）。
     let mut by_id: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
@@ -2495,12 +2511,15 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
         seen
     };
 
+    let structure_valid = errs.is_empty();
+    let mut owners = BTreeSet::new();
     // description 里的跨章引用：必须写 chNN、只能指向先修闭包里的前序章。
     let mut closures: Map<u32, BTreeSet<u32>> = Map::new();
     for n in &nodes {
         let me = fmt_chapter(&n.id);
         let desc = &n.task.description;
         if let Some(found) = has_relative_chapter_ref(desc) {
+            owners.insert(n.owner);
             errs.push(format!(
                 "{me} 的 description 用了「{found}」式章号：跨章引用一律写全局章号 chNN（编内章号与全局章号并存会指错章）"
             ));
@@ -2518,6 +2537,7 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
             .or_insert_with(|| closure(mine))
             .clone();
         for m in refs {
+            let before = errs.len();
             let rid = fmt_chapter(&[m]);
             if !known_majors.contains(&m) {
                 errs.push(format!("{me} 的 description 引用了不存在的 {rid}"));
@@ -2531,11 +2551,17 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
                     "{me} 的 description 引用了 {rid}，但 {rid} 不在 {me} 的先修链（depends_on 闭包）里：补 depends_on 或去掉引用"
                 ));
             }
+            if errs.len() != before {
+                owners.insert(n.owner);
+            }
         }
     }
 
     if errs.is_empty() {
         return Ok(());
+    }
+    if !structure_valid {
+        owners.clear();
     }
     let total = errs.len();
     errs.truncate(25);
@@ -2544,10 +2570,10 @@ fn check_learn_chapters(tasks: &[crate::controller::PlanTask]) -> Result<(), Str
     } else {
         String::new()
     };
-    Err(format!(
+    Err((format!(
         "章节号/先修链机械校验未通过（共 {total} 处）：\n- {}{more}",
         errs.join("\n- ")
-    ))
+    ), owners))
 }
 
 /// 返工环耗尽前的最后一道 advisor 语义复核。
@@ -2904,28 +2930,18 @@ pub struct CollectOnFail {
     pub global_rework: Option<String>,
 }
 
-/// 从装配校验错误里取病灶章：每条 `- ` 开头的错误行取第一个 `chNN`
-/// （错误文案以「chNN 的 …」/「缺章 chNN：…」开头）。去重、保持出现顺序。
-fn collect_fail_targets(err: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in err.lines() {
-        let body = line.trim_start();
-        let body = body.strip_prefix("- ").unwrap_or(body);
-        // 共享锚点是一条跨章错误，括号里列出的每个 owner 都是病灶章；
-        // 普通依赖错误仍只取行首第一个 chNN，避免把“ch32 引用了 ch31”里的
-        // 被引用章 ch31 一并删掉。
-        let refs = body
-            .split_once("章当锚点（")
-            .map(|(_, owners)| chapter_refs_in(owners))
-            .unwrap_or_else(|| chapter_refs_in(body).into_iter().take(1).collect());
-        for chapter in refs {
-            let id = fmt_chapter(&[chapter]);
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        }
+/// Only IDs supplied by the manifest may authorize targeted invalidation.
+/// Structural failures have no individual repair targets.
+#[derive(Debug)]
+struct CollectFailure {
+    message: String,
+    targets: Vec<String>,
+}
+
+impl From<String> for CollectFailure {
+    fn from(message: String) -> Self {
+        Self { message, targets: Vec::new() }
     }
-    out
 }
 
 fn default_collect_items() -> String {
@@ -16073,7 +16089,7 @@ async fn run_workflow_serial(
                         idx += 1;
                         continue;
                     }
-                    Err(e) => {
+                    Err(CollectFailure { message: e, targets }) => {
                         // 分两路，按**归因**选路：
                         //   ① 错误能点名章（单章 paths 幻觉、description 引用）
                         //      → 删该章产物、带错误跳回 on_fail.rework 只重做它；
@@ -16084,16 +16100,14 @@ async fn run_workflow_serial(
                         let step_idx_of = |id: &str| wf.steps.iter().position(|s| s.id == id);
                         let routed = cp.on_fail.as_ref().and_then(|of| {
                             let max = of.max_attempts.unwrap_or(2).min(5);
-                            let targets = collect_fail_targets(&e);
                             let used = *collect_fail_iters.entry(idx).or_insert(0);
                             if used >= max {
                                 return None;
                             }
-                            if !targets.is_empty() {
+                            if !targets.is_empty() && targets.iter().all(|id| is_safe_target_id(id)) {
                                 let t = step_idx_of(&of.rework)?;
                                 let paths: Vec<String> = targets
                                     .iter()
-                                    .filter(|t| is_safe_target_id(t))
                                     .map(|t| render_workflow_template(&of.invalidate, &vars, Some(("target", t))))
                                     .collect();
                                 let (removed, failed) = remove_cwd_files(&ctx.cwd, &paths);
@@ -16120,7 +16134,7 @@ async fn run_workflow_serial(
                             let t = step_idx_of(&to)?;
                             let _ = ctx.event_tx.send(ChatEvent::Status {
                                 message: format!(
-                                    "↩ step '{}' 装配校验失败且错误点不出章号（跨任务判据）：第 {}/{max} 次跳回 '{to}' 全量返工，不失效任何章产物",
+                                    "↩ step '{}' 装配校验失败，无法安全定向返工：第 {}/{max} 次跳回 '{to}' 全量返工，不失效任何章产物",
                                     step.id,
                                     used + 1
                                 ),
@@ -17606,6 +17620,31 @@ fn parse_topic_kv(topic: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// A replacement task cannot fix values overwritten during assembly. Check
+// these fields in isolation, using the same read-only path rules as the plan.
+fn check_plan_overrides(
+    cwd: &Path,
+    id: &str,
+    elem: &serde_json::Value,
+    task: &serde_json::Value,
+) -> Result<(), String> {
+    let mut fields = serde_json::json!({ "title": id });
+    for key in ["title", "depends_on", "paths"] {
+        if let Some(value) = elem.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    let mut skeleton: crate::controller::PlanTask = serde_json::from_value(fields)
+        .map_err(|error| error.to_string())?;
+    if skeleton.title.trim().is_empty() {
+        return Err("title 不能为空".into());
+    }
+    skeleton.task_type = task["task_type"].as_str().map(str::to_owned);
+    skeleton.labels = task["labels"].as_array().into_iter().flatten()
+        .filter_map(|label| label.as_str().map(str::to_owned)).collect();
+    crate::controller::validate_plan_paths(cwd, &[skeleton])
+}
+
 /// `collect_plan_tasks` 的机械实现：读顺序文件 → 逐章读单任务对象 →
 /// 拼成 `{"tasks":[...]}` 的 ```json fence → 跑 plan 工具的机械校验。
 /// 全程零模型调用、逐字搬运。
@@ -17615,7 +17654,7 @@ fn collect_plan_tasks_mechanical(
     cwd: &Path,
     learn_chapters: bool,
     learn_book: bool,
-) -> Result<String, String> {
+) -> Result<String, CollectFailure> {
     // 1) 读顺序文件，取有序 id 列表。
     let order_path = cwd.join(render_workflow_template(&cp.order_file, vars, None));
     let order_text = std::fs::read_to_string(&order_path)
@@ -17626,42 +17665,25 @@ fn collect_plan_tasks_mechanical(
         .get(&cp.order_items)
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("{} 缺少数组字段 `{}`", order_path.display(), cp.order_items))?;
-    // 保留整个元素（不只是 id）：title / depends_on 以骨架为准，详情文件
-    // 只供 description 等"肉"，从而让章号/先修链一致性由构造保证——扇出的
-    // 各章在不同 subsession 生成，个别会不听话改标题（实测 41 章漂 2 个），
-    // 机械步直接用骨架的权威值覆盖，这类结构漂移不再可能触发校验失败。
-    let elems: Vec<&serde_json::Value> = arr.iter().collect();
-    let ids: Vec<String> = elems
-        .iter()
-        .map(|it| {
-            it.get(&cp.order_id)
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| format!("元素缺少字符串字段 `{}`", cp.order_id))
-        })
-        .collect::<Result<_, _>>()?;
-    if ids.is_empty() {
-        return Err(format!(
-            "{} 的 `{}` 是空数组，无可装配的任务",
-            order_path.display(),
-            cp.order_items
-        ));
-    }
-    // 2) 逐章读单任务对象；title / depends_on 用骨架权威值覆盖。
-    let mut tasks: Vec<serde_json::Value> = Vec::with_capacity(ids.len());
-    for (id, elem) in ids.iter().zip(elems.iter()) {
+    let ids = manifest_ids(arr, &cp.order_id, true)?;
+    let mut tasks = Vec::with_capacity(ids.len());
+    let mut messages = Vec::new();
+    let mut targets = Vec::new();
+    for (id, elem) in ids.iter().zip(arr) {
         let task_path = cwd.join(render_workflow_template(&cp.task_file, vars, Some(("id", id))));
-        let text = std::fs::read_to_string(&task_path).map_err(|e| {
-            format!(
-                "缺章 {id}：读 {} 失败（{e}）——该章扇出可能未成功落盘",
-                task_path.display()
-            )
-        })?;
-        let mut val: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("章 {id} 的 {} 不是合法 JSON：{e}", task_path.display()))?;
-        let obj = val
-            .as_object_mut()
-            .ok_or_else(|| format!("章 {id} 的 {} 顶层必须是单个任务对象", task_path.display()))?;
+        let mut val = match read_plan_item(&task_path, id) {
+            Ok(value) => value,
+            Err(error) => {
+                targets.push(id.clone());
+                messages.push(error);
+                continue;
+            }
+        };
+        let Some(obj) = val.as_object_mut() else {
+            targets.push(id.clone());
+            messages.push(format!("章 {id} 的 {} 顶层必须是单个任务对象", task_path.display()));
+            continue;
+        };
         // 骨架权威字段覆盖（存在才覆盖），消除扇出子会话的结构漂移。
         if let Some(t) = elem.get("title") {
             obj.insert("title".into(), t.clone());
@@ -17706,38 +17728,34 @@ fn collect_plan_tasks_mechanical(
             labels.push(serde_json::Value::String(layer.to_string()));
             obj.insert("labels".into(), serde_json::Value::Array(labels));
         }
+        if let Err(error) = crate::controller::validate_single_plan_task(cwd, &val) {
+            check_plan_overrides(cwd, id, elem, &val)
+                .map_err(|reason| format!("骨架章 {id} 的覆盖字段校验失败：{reason}"))?;
+            targets.push(id.clone());
+            messages.push(format!("章 {id}：{error}"));
+        }
         tasks.push(val);
     }
-    // 3) 拼成唯一 tasks fence（紧凑 JSON）。
+    if !targets.is_empty() {
+        return Err(CollectFailure {
+            message: format!("装配后校验未通过：任务清单未通过机械校验：\n- {}", messages.join("\n- ")),
+            targets,
+        });
+    }
     let body = serde_json::to_string(&serde_json::json!({ "tasks": tasks }))
         .map_err(|e| format!("序列化 tasks 失败：{e}"))?;
     let fence = format!("```json\n{body}\n```");
-    // 4) 逐章先把**可归因**的机械错误标上章号再报：`collect_plan_tasks.on_fail`
-    // 只能按报错里的 chNN 定向返工到 rechapter（见 `collect_fail_targets`），
-    // 而 paths 存在性报错带的是清单下标 `tasks[N]`，带不出章号（装配步按章读
-    // 条目，只有这里知道下标↔章号的对应）。点不出章 → 整单判死。
-    // 实测 2026-11-15 linux 会话：ch08 把不存在的 `kernel/locking/seqlock.c`
-    // 写进 paths，23 章扇出 ~107 万 token 后 assemble 直接 failed，on_fail 的
-    // 定向返工一次都没用上——而它正是为这种「单章路径幻觉」设计的。
-    // 单任务校验的判据（paths 存在性 / workflow 名 / task_type 名）恰好都是
-    // 逐任务的；跨任务判据（paths 重叠、章号链、书结构）留给下面的全局校验。
-    let mut per_chapter: Vec<String> = Vec::new();
-    for (id, task) in ids.iter().zip(tasks.iter()) {
-        if let Err(e) = crate::controller::validate_single_plan_task(cwd, task) {
-            per_chapter.push(format!("章 {id}：{e}"));
-        }
-    }
-    if !per_chapter.is_empty() {
-        return Err(format!(
-            "装配后校验未通过：任务清单未通过机械校验：\n- {}",
-            per_chapter.join("\n- ")
-        ));
-    }
-    // 5) 跑与模型步同一套机械校验：基础任务/章节约束之后，按配置继续跑
+    // 跑与模型步同一套机械校验：基础任务/章节约束之后，按配置继续跑
     // 学习书全局约束。机械装配不能静默跳过 `require_learn_book`，否则共享
     // 锚点、层级、体量等问题只会在旧的模型装配路径里被发现。
-    check_plan_tasks_output(&fence, cwd, learn_chapters)
+    let parsed = validated_plan_output(&fence, cwd)
         .map_err(|e| format!("装配后校验未通过：{e}"))?;
+    if learn_chapters {
+        validate_chapter_chain(&parsed).map_err(|(error, owners)| CollectFailure {
+            message: format!("装配后校验未通过：任务清单未通过机械校验：{error}"),
+            targets: owners.into_iter().map(|index| ids[index].clone()).collect(),
+        })?;
+    }
     if learn_book {
         check_learn_book_output(&fence, cwd)
             .and_then(|()| {
@@ -17749,6 +17767,35 @@ fn collect_plan_tasks_mechanical(
             .map_err(|e| format!("装配后校验未通过：{e}"))?;
     }
     Ok(fence)
+}
+
+fn read_plan_item(path: &Path, id: &str) -> Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("缺章 {id}：读 {} 失败（{e}）——该章扇出可能未成功落盘", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("章 {id} 的 {} 不是合法 JSON：{e}", path.display()))
+}
+
+fn manifest_ids(
+    items: &[serde_json::Value],
+    key: &str,
+    file_backed: bool,
+) -> Result<Vec<String>, String> {
+    if items.is_empty() {
+        return Err(format!("清单是空数组，缺少字段 `{key}` 对应的任务"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    items.iter().map(|item| {
+        let id = item.get(key).and_then(|v| v.as_str())
+            .ok_or_else(|| format!("元素缺少字符串字段 `{key}`"))?;
+        if id.trim().is_empty() || !seen.insert(id) {
+            return Err(format!("清单元素字段 `{key}` 不能为空或重复：{id:?}"));
+        }
+        if file_backed && (matches!(id, "." | "..") || id.contains(['/', '\\', '\0'])) {
+            return Err(format!("清单元素字段 `{key}` 不能作为文件名：{id:?}"));
+        }
+        Ok(id.to_owned())
+    }).collect()
 }
 
 /// Only skip dispatch when the same read supplies a usable aggregate entry.
@@ -17804,6 +17851,7 @@ fn load_fan_out_items(
             fo.max_items
         ));
     }
+    let ids = manifest_ids(arr, &fo.id_key, fo.skip_fresh.is_some() || fo.require_learn_chapters)?;
     // 扇出前骨架校验：坏骨架在派发任何子会话之前就失败。
     if fo.require_learn_chapters {
         validate_learn_chapters_skeleton(arr, cwd).map_err(|e| {
@@ -17813,21 +17861,7 @@ fn load_fan_out_items(
             )
         })?;
     }
-    let mut seen = std::collections::HashSet::new();
-    arr.iter()
-        .map(|it| {
-            let id = it
-                .get(&fo.id_key)
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| format!("元素缺少字符串字段 `{}`", fo.id_key))?;
-            if id.trim().is_empty() || !seen.insert(id.clone()) {
-                return Err(format!("扇出元素字段 `{}` 不能为空或重复：{id:?}", fo.id_key));
-            }
-            let elem_json = serde_json::to_string(it).unwrap_or_else(|_| "{}".to_string());
-            Ok((id, elem_json))
-        })
-        .collect()
+    Ok(ids.into_iter().zip(arr).map(|(id, item)| (id, item.to_string())).collect())
 }
 
 /// `require_learn_skeleton`：读本步写出的骨架文件（`{"chapters":[...]}`），
@@ -17850,6 +17884,7 @@ fn check_learn_skeleton_file(
     if arr.is_empty() {
         return Err(format!("骨架文件 {p} 的 chapters 为空"));
     }
+    manifest_ids(arr, "id", true)?;
     validate_learn_chapters_skeleton(arr, cwd)
 }
 
@@ -26906,7 +26941,7 @@ max_items = 2
     /// 装配失败必须能定向返工（回归 2026-11-15 linux 会话）：ch02 的 paths 写了
     /// 不存在的文件 → assemble 的报错带「章 ch02」→ on_fail 删掉该章产物、带着
     /// 原始错误跳回生成步，而不是整单判死。此前 paths 存在性报错只报路径、不带
-    /// 章号，`collect_fail_targets` 抽不出目标 → 整条 workflow failed。
+    /// 章号，无法确定返工目标 → 整条 workflow failed。
     #[tokio::test]
     async fn assemble_failure_reworks_named_chapter_only() {
         let wf: WorkflowDef = toml::from_str(
@@ -37884,19 +37919,20 @@ mod learn_plan_gate_tests {
         );
     }
 
-    /// 装配失败的病灶章提取：取每条错误行的首个 chNN，去重保序。
     #[test]
-    fn collect_fail_targets_extracts_named_chapters() {
-        let err = "装配后校验未通过：任务清单未通过机械校验：章节号/先修链机械校验未通过（共 3 处）：\n\
-                   - ch32 的 description 引用了 ch31，但 ch31 不在 ch32 的先修链（depends_on 闭包）里：补 depends_on 或去掉引用\n\
-                   - ch07 的 description 引用了后面的 ch09\n\
-                   - ch32 的 description 用了「第9章」式章号";
-        assert_eq!(collect_fail_targets(err), vec!["ch32", "ch07"]);
-        assert_eq!(
-            collect_fail_targets("缺章 ch05：读 /x/tasks/ch05.json 失败（No such file）"),
-            vec!["ch05"]
-        );
-        assert!(collect_fail_targets("顺序文件 x 不是合法 JSON").is_empty());
+    fn chapter_description_repairs_target_owners_not_referenced_chapters() {
+        let mut plan = base();
+        plan[0]["subtasks"] = serde_json::json!([
+            {"title":"ch01.1 开始","description":"参见 ch02 和 ch03"}
+        ]);
+        plan[2]["description"] = "不应使用第2章这样的编号".into();
+        let (_, owners) = validate_chapter_chain(&tasks(plan.clone())).unwrap_err();
+        assert_eq!(owners, BTreeSet::from([0, 2]));
+
+        // The authoritative chapter order needs repair first.
+        plan[2]["title"] = "ch05 分配主线".into();
+        let (_, owners) = validate_chapter_chain(&tasks(plan)).unwrap_err();
+        assert!(owners.is_empty());
     }
 
     /// on_fail 配置校验：rework 必须是更早的 step，invalidate 必须带 {{target}}。
@@ -37996,6 +38032,36 @@ collect_plan_tasks = {{ order_file = "c.json", task_file = "t/{{{{id}}}}.json", 
     }
 
     #[test]
+    fn collect_plan_tasks_checks_manifest_before_files_and_reports_all_bad_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let cp: CollectPlanTasks = toml::from_str(r#"
+order_file = "ch09.json"
+order_id = "key"
+task_file = "ch09/{{id}}.json"
+"#).unwrap();
+        let collect = || collect_plan_tasks_mechanical(&cp, &HashMap::new(), cwd, false, false)
+            .unwrap_err();
+        for bad in ["ch01", "", "  ", "../ch02"] {
+            std::fs::write(cwd.join("ch09.json"), serde_json::json!({
+                "chapters": [{"key":"ch01"}, {"key":bad}]
+            }).to_string()).unwrap();
+            let CollectFailure { message: err, targets } = collect();
+            assert!(targets.is_empty());
+            assert!(err.contains("key") && !err.contains("缺章"), "{err}");
+        }
+        std::fs::create_dir(cwd.join("ch09")).unwrap();
+        std::fs::write(cwd.join("ch09/ch02.json"), "{").unwrap();
+        std::fs::write(cwd.join("ch09/ch03.json"), "[]").unwrap();
+        std::fs::write(cwd.join("ch09.json"), r#"{"chapters":[
+            {"key":"appendix"},{"key":"ch02"},{"key":"ch03"}
+        ]}"#).unwrap();
+        let CollectFailure { message: err, targets } = collect();
+        assert_eq!(targets, ["appendix", "ch02", "ch03"]);
+        assert!(err.contains("缺章 appendix") && err.contains("章 ch02") && err.contains("章 ch03"), "{err}");
+    }
+
+    #[test]
     fn collect_plan_tasks_overrides_skeleton_and_reports_missing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -38071,7 +38137,8 @@ collect_plan_tasks = {{ order_file = "c.json", task_file = "t/{{{{id}}}}.json", 
         std::fs::remove_file(base.join("tasks/ch02.json")).unwrap();
         let err =
             collect_plan_tasks_mechanical(&cp, &vars, root, true, false).unwrap_err();
-        assert!(err.contains("缺章 ch02"), "{err}");
+        assert_eq!(err.targets, ["ch02"]);
+        assert!(err.message.contains("缺章 ch02"), "{err:?}");
     }
 
     /// 层级标签以骨架为准归一：detail 把「层-树干」抄成「层-主干」这类
@@ -38203,13 +38270,21 @@ collect_plan_tasks = {{ order_file = "c.json", task_file = "t/{{{{id}}}}.json", 
         };
         let err =
             collect_plan_tasks_mechanical(&cp, &HashMap::new(), root, true, false).unwrap_err();
+        assert_eq!(err.targets, ["ch02"]);
+        let err = err.message;
         assert!(err.contains("章 ch02"), "{err}");
         assert!(err.contains("kernel/locking/seqlock.c"), "{err}");
         // 报错的措辞必须与事实相符：目录存在、文件不存在。
         assert!(err.contains("必须整条存在"), "{err}");
         assert!(!err.contains("第一级目录不存在"), "{err}");
-        // 且必须能被 on_fail 解析成可定向返工的章号。
-        assert_eq!(collect_fail_targets(&err), vec!["ch02"]);
+
+        std::fs::write(base.join("chapters.json"), serde_json::json!({"chapters":[
+            {"id":"ch01","title":"ch01 锁","depends_on":[]},
+            {"id":"ch02","title":"ch02 调度","depends_on":[],"paths":["kernel/locking/seqlock.c"]}
+        ]}).to_string()).unwrap();
+        let err = collect_plan_tasks_mechanical(&cp, &HashMap::new(), root, true, false).unwrap_err();
+        assert!(err.message.contains("骨架章 ch02"), "{err:?}");
+        assert!(err.targets.is_empty());
     }
 
     #[test]
@@ -39435,7 +39510,7 @@ max_iterations = 3
     /// `on_fail.global_rework`（这里是 `pages`）而不是判死整单。
     ///
     /// 回归 2026-11-22 linux 学习书：15 章共用 `artifact_paths: ["docs/learn"]`
-    /// 被判 86 处写冲突，错误里一个 `chNN` 都没有 → `collect_fail_targets`
+    /// 被判 86 处写冲突，错误里一个 `chNN` 都没有 → 旧的文本匹配
     /// 返回空 → 旧代码直接 `step_failed`，`on_fail.max_attempts` 一次没用上。
     ///
     /// 这里用「书结构校验」制造同类错误：`chapters.json` 里所有章都标

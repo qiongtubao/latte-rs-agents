@@ -7338,7 +7338,7 @@ fn plan_tasks_dep_linked(a: &PlanTask, b: &PlanTask) -> bool {
     refers_to(a, b) || refers_to(b, a)
 }
 
-fn validate_plan_paths(cwd: &std::path::Path, tasks: &[PlanTask]) -> Result<(), String> {
+pub(crate) fn validate_plan_paths(cwd: &std::path::Path, tasks: &[PlanTask]) -> Result<(), String> {
     validate_plan_paths_impl(cwd, tasks, true)
 }
 
