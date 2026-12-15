@@ -289,6 +289,10 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 ### Code2book 大纲审阅与补证
 
+每份 `BOOK_REVIEW` 检查点的 `ledger` 按文章 key 记录内容摘要、已提交的结论次数和状态。状态有待审（`pending`）、待补证（`needs_evidence`）、待修订（`needs_revision`）和已通过（`approved`）。续跑可复用明确通过且内容未变的文章。旧回执没有逐篇记录时，保留草稿和可复用的证据，重新审阅。
+
+审阅模型在 `approved_articles` 中明确列出本轮通过的文章。例如 `{"status":"need_evidence","approved_articles":["entry"],"requests":[{"article":"release","symbol":"free_fastpath"}],"reason":"核实释放分支"}` 只批准 `entry`。未提及的文章仍需审阅。最终 `pass` 必须列齐本轮所有待审 key。重复、越界或与补证、修订请求冲突的结论会整批退回。旧文本格式可单独写一行 `APPROVED: entry,release`。只有逐篇记录与当前大纲完全匹配且全部通过，才能保存新大纲。
+
 审阅模型提交 `revise` 却漏填 `scope` 时，引擎会要求补全回执。补交时改判 `pass` 会暂停审阅。若 `pass` 的理由明确指出某篇文章“第 510 行应为第 513 行”，且草稿仍引用第 510 行，引擎会要求局部修订。无法确定文章时，审阅模型需要明确修订范围。
 
 局部补丁必须处理被指出的行号。例如，错误在 `coverage.observe` 中时，仅改标题会收到包含字段名和行号的重试提示。可以核实后修正行号、删去无法证实的行号，或在同一字段解释两行各自的作用。引擎只检查明确的行号纠错表达，改写后的事实仍需结合固定版本源码复审。

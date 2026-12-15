@@ -914,6 +914,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         return None;
     }
     Some(OutlineReview {
+        ledger: None,
         base: outline_version(draft),
         approved: false,
         evidence_only: false,
@@ -1994,7 +1995,7 @@ mod tests {
         let done = patch(&partial, &second).unwrap();
         assert_eq!(status(&done), "VERDICT: PASS");
         assert!(!done.contains("coverage.contrast.observe"));
-        assert!(outline_review_targets(&done, None, None).is_none());
+        assert!(revised_articles(&done).is_none());
     }
 
     #[tokio::test]

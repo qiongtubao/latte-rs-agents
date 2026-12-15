@@ -63,6 +63,7 @@ pub(crate) fn citation_review(
         return None;
     }
     Some(OutlineReview {
+        ledger: None,
         base: outline_version(draft),
         approved: false,
         evidence_only: false,

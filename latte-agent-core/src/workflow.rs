@@ -14,6 +14,7 @@
 pub(crate) mod submission;
 mod rework;
 pub(crate) mod revision;
+pub(crate) mod review;
 use rework::{Progress as LoopProgress, loop_decision};
 
 use serde::{Deserialize, Serialize};
@@ -15197,7 +15198,14 @@ async fn run_workflow_serial(
             }
             let review = vars.get("outline_draft").zip(vars.get("outline_review"))
                 .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review));
-            if !review.as_ref().is_some_and(|review| review.approved()) {
+            // A legacy PASS may have reviewed only one article. Only reuse
+            // an explicit, complete ledger when resuming publication.
+            if done_steps.contains("review_evidence")
+                && vars.get("outline_draft").zip(review.as_ref())
+                    .is_some_and(|(draft, review)| review.complete_for(draft))
+            {
+                done_steps.insert("review");
+            } else {
                 done_steps.remove("review_evidence");
                 done_steps.remove("save");
             }
@@ -16132,19 +16140,23 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
-                let review_targets = if book_review {
-                    let targets = prior_outline.and_then(|draft| crate::code2book::outline_review_targets(
+                let review_round = if book_review {
+                    let Some(draft) = prior_outline else {
+                        return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
+                    };
+                    let round = match crate::code2book::ReviewRound::new(
                         draft, vars.get("outline_review").map(String::as_str),
-                        vars.get("outline_evidence").map(String::as_str),
-                    ));
-                    if let Some(draft) = prior_outline {
-                        step_vars.insert("outline_draft".into(), crate::code2book::outline_for_review(draft));
-                    }
+                    ) {
+                        Ok(round) => round,
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    };
+                    step_vars.insert("outline_draft".into(), crate::code2book::outline_for_review(draft));
                     if let Some(evidence) = vars.get("outline_evidence") {
-                        step_vars.insert("outline_evidence".into(), crate::code2book::evidence_for_review(evidence, targets.as_deref()));
+                        step_vars.insert("outline_evidence".into(),
+                            crate::code2book::evidence_for_review(evidence, Some(&round.targets)));
                     }
-                    step_vars.insert("outline_review_focus".into(), crate::code2book::outline_review_focus(targets.as_deref()));
-                    targets
+                    step_vars.insert("outline_review_focus".into(), round.focus());
+                    Some(round)
                 } else {
                     None
                 };
@@ -17028,11 +17040,8 @@ async fn run_workflow_serial(
                     } else if book_draft {
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
-                    if book_review {
-                        let Some(draft) = prior_outline else {
-                            return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
-                        };
-                        let bound = crate::code2book::bind_outline_review_in_scope(&response, draft, review_targets.as_deref())
+                    if let (Some(round), Some(draft)) = (&review_round, prior_outline) {
+                        let bound = round.bind(&response, draft)
                             .and_then(|bound| {
                                 if let Some(retry) = &receipt_retry {
                                     retry.check(draft, &bound)?;

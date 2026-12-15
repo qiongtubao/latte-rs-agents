@@ -299,7 +299,7 @@ class Mock(BaseHTTPRequestHandler):
             self.counts["outline-review"] += 1
             if request.get("tools"):
                 content = "审阅请求必须包含固定源码片段，并且不提供文件读取工具。"
-            elif "复审文章 import-plan" in prompt:
+            elif "复审文章 import-plan。" in prompt:
                 self.counts["scoped-review"] += 1
                 assert "async fn import_tasks(" in prompt and "async fn chat_command(" not in prompt
                 assert "import_tasks_as_todo_into(&mut store" in prompt
@@ -318,7 +318,7 @@ class Mock(BaseHTTPRequestHandler):
                                        path=SOURCE_B, lines=dict(start=line, end=line))]), ensure_ascii=False)
                 else:
                     assert "supplemental" in prompt and "/tasks/import" in prompt and "post(import_tasks)" in prompt
-                    content = json.dumps(dict(status="pass", reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
+                    content = json.dumps(dict(status="pass", approved_articles=["import-plan"], reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
             elif "pub(crate) async fn chat_command(" not in prompt:
                 content = "审阅请求必须包含固定源码片段。"
             elif getattr(self.server, "fail_first_review", False) and self.counts["outline-review"] <= 2:
@@ -332,7 +332,7 @@ class Mock(BaseHTTPRequestHandler):
                     reason="书名和目标承诺覆盖整个项目，证据只支持一次看板任务。",
                     conditions=["改成从 Chat 到看板，并保留四篇的具体操作。"]), ensure_ascii=False)
             else:
-                content = f"VERDICT: REJECT\nREVISE: import-plan\nEVIDENCE: import-plan import_tasks {SOURCE_B}\nscope fixture：导入篇应补齐处理器调用之后写入看板的关键行。"
+                content = f"VERDICT: REJECT\nREVISE: import-plan\nAPPROVED: receive-command,index,readme\nEVIDENCE: import-plan import_tasks {SOURCE_B}\nscope fixture：导入篇应补齐处理器调用之后写入看板的关键行。"
         else:
             self.counts["other"] += 1
             content = "可以继续使用围绕源码证据的学习和写作工作流。"
@@ -787,7 +787,15 @@ tools = ["read"]
                 assert f"plan-workflow:code2book_plan:{book_id}" in chat, chat[-3000:]
                 assert "1 本书 · 4 章 · 4 篇文章 · 0 条写作依赖" in chat, chat[-3000:]
                 if not args.current_project:
-                    (cwd / ".latte/workflow-runs" / f"{book_id}.jsonl").unlink()
+                    checkpoint = cwd / ".latte/workflow-runs" / f"{book_id}.jsonl"
+                    records = [json.loads(line) for line in checkpoint.read_text().splitlines()]
+                    ledgers = [json.loads(row["output"].split("BOOK_REVIEW ")[-1])["ledger"]
+                               for row in records if row.get("output_key") == "outline_review"]
+                    assert set(ledgers[-1]) == {lesson[1] for lesson in LESSONS}
+                    assert all(item["status"] == "approved" for item in ledgers[-1].values())
+                    assert ledgers[-2]["import-plan"]["status"] == "needs_evidence"
+                    assert ledgers[-2]["receive-command"] == ledgers[-1]["receive-command"]
+                    checkpoint.unlink()
                     snapshot = book_store / book_id / "outline.json"
                     saved_snapshot = snapshot.read_bytes()
                     damaged = json.loads(saved_snapshot)

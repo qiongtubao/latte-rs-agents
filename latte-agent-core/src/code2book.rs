@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 
+mod review;
+pub(crate) use review::ReviewRound;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
@@ -189,6 +191,7 @@ struct Definition {
 }
 
 const REVIEW_RECORD: &str = "BOOK_REVIEW ";
+const REVIEW_PARENT: &str = "_book_review_parent";
 const REVISED_ARTICLES: &str = "_book_revised_articles";
 const OUTLINE_EVIDENCE: &str = "_book_evidence";
 const RETAINED_REVIEW_SOURCES: &str = "_book_retained_review_sources";
@@ -221,6 +224,8 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ledger: Option<crate::workflow::review::Ledger>,
     #[serde(skip)]
     gap_repair: Option<planning::Gaps>,
     #[serde(skip)]
@@ -416,42 +421,6 @@ fn revised_articles(draft: &str) -> Option<Vec<String>> {
     serde_json::from_value(value.get(REVISED_ARTICLES)?.clone()).ok()
 }
 
-pub(crate) fn outline_review_targets(
-    draft: &str,
-    prior: Option<&str>,
-    evidence: Option<&str>,
-) -> Option<Vec<String>> {
-    if let Some(review) = prior
-        .and_then(|record| outline_review_for(draft, record))
-        .filter(OutlineReview::needs_evidence)
-    {
-        let mut keys = review
-            .requests
-            .into_iter()
-            .map(|request| request.article)
-            .collect::<BTreeSet<_>>();
-        if let Some(evidence) = evidence.and_then(|raw| decode::<Value>(raw).ok()) {
-            if evidence["$supplement_version"] == json!(outline_version(draft)) {
-                if let Some(pending) = evidence["$supplement_unresolved"].as_object() {
-                    keys.extend(pending.keys().cloned());
-                }
-            }
-        }
-        return Some(keys.into_iter().collect());
-    }
-    revised_articles(draft)
-}
-
-pub(crate) fn outline_review_focus(targets: Option<&[String]>) -> String {
-    match targets {
-        Some(keys) => format!(
-            r#"复审文章 {}。其余文章沿用之前审阅结论；使用全书目录检查修订后的衔接。若发现必须改变书名、目标或结构，使用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 "withdraw":[{{"article":"文章key","symbol":"原符号","reason":"说明为何不再需要"}}]。仅在 reason 中说明不会撤销。仍需证明的承诺不得撤销。"#,
-            keys.join(", ")
-        ),
-        None => "首次或全书结构修订，审读所有文章。".into(),
-    }
-}
-
 pub(crate) fn outline_for_review(raw: &str) -> String {
     // The reviewer gets the selected pinned excerpts separately. Snapshot
     // metadata authorizes their use internally and is not itself evidence.
@@ -499,17 +468,23 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum ReviewSubmission {
     Pass {
+        #[serde(default)]
+        approved_articles: Vec<String>,
         reason: String,
         #[serde(default)]
         withdraw: Vec<Withdrawal>,
     },
     NeedEvidence {
+        #[serde(default)]
+        approved_articles: Vec<String>,
         reason: String,
         requests: Vec<EvidenceRequest>,
         #[serde(default)]
         withdraw: Vec<Withdrawal>,
     },
     Revise {
+        #[serde(default)]
+        approved_articles: Vec<String>,
         reason: String,
         scope: ReviewScope,
         #[serde(default)]
@@ -526,7 +501,7 @@ enum ReviewScope {
 
 #[cfg(test)]
 fn bind_outline_review(raw: &str, draft: &str) -> Result<String, String> {
-    let targets = outline_review_targets(draft, None, None);
+    let targets = revised_articles(draft);
     bind_outline_review_in_scope(raw, draft, targets.as_deref())
 }
 
@@ -746,17 +721,28 @@ pub(crate) fn review_correction_prompt(prompt: &str, response: &str, error: &str
     )
 }
 
-pub(crate) fn bind_outline_review_in_scope(
+#[cfg(test)]
+fn bind_outline_review_in_scope(
     raw: &str,
     draft: &str,
     targets: Option<&[String]>,
 ) -> Result<String, String> {
+    let (review, _) = parse_review(raw, draft, targets)?;
+    render_review(&review)
+}
+
+fn parse_review(
+    raw: &str,
+    draft: &str,
+    targets: Option<&[String]>,
+) -> Result<(OutlineReview, Vec<String>), String> {
     let raw = crate::controller::strip_think_blocks(raw);
     let raw = raw.trim();
     let mut withdraw = Vec::new();
+    let mut approved_articles = Vec::new();
     let (mut approved, evidence_only, mut articles, mut requests, reason) =
         if raw.starts_with("VERDICT:") {
-            legacy_review(raw)?
+            legacy_review(raw, &mut approved_articles)?
         } else {
             let body = raw
                 .strip_prefix("```json\n")
@@ -766,17 +752,21 @@ pub(crate) fn bind_outline_review_in_scope(
                 .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
             match submission {
                 ReviewSubmission::Pass {
+                    approved_articles: ids,
                     reason,
                     withdraw: items,
                 } => {
+                    approved_articles = ids;
                     withdraw = items;
                     (true, false, None, Vec::new(), reason)
                 }
                 ReviewSubmission::NeedEvidence {
+                    approved_articles: ids,
                     reason,
                     requests,
                     withdraw: items,
                 } => {
+                    approved_articles = ids;
                     withdraw = items;
                     if requests.is_empty() {
                         return Err("need_evidence 必须提供至少一条待取证请求".into());
@@ -784,10 +774,12 @@ pub(crate) fn bind_outline_review_in_scope(
                     (false, true, None, requests, reason)
                 }
                 ReviewSubmission::Revise {
+                    approved_articles: ids,
                     mut reason,
                     scope,
                     conditions,
                 } => {
+                    approved_articles = ids;
                     if reason.trim().is_empty() {
                         return Err("需修订时必须说明原因".into());
                     }
@@ -813,6 +805,7 @@ pub(crate) fn bind_outline_review_in_scope(
                 return Err("行号修订不能同时撤销补证请求，请提交 revise 回执".into());
             }
             approved = false;
+            approved_articles.clear();
             articles = Some(disputed);
             reason = format!("必须根据固定版本修正下述行号并复审。原审阅意见：{reason}");
         }
@@ -895,6 +888,7 @@ pub(crate) fn bind_outline_review_in_scope(
         }
     }
     let review = OutlineReview {
+        ledger: None,
         gap_repair: None,
         citation_repair: None,
         base: outline_version(draft),
@@ -905,9 +899,13 @@ pub(crate) fn bind_outline_review_in_scope(
         withdraw,
         reason,
     };
-    let verdict = if approved {
+    Ok((review, approved_articles))
+}
+
+fn render_review(review: &OutlineReview) -> Result<String, String> {
+    let verdict = if review.approved {
         "PASS"
-    } else if evidence_only {
+    } else if review.evidence_only {
         "NEED_EVIDENCE"
     } else {
         "REJECT"
@@ -934,7 +932,7 @@ type LegacyReview = (
     String,
 );
 
-fn legacy_review(raw: &str) -> Result<LegacyReview, String> {
+fn legacy_review(raw: &str, approved_articles: &mut Vec<String>) -> Result<LegacyReview, String> {
     let mut lines = raw.lines();
     let verdict = lines.next().unwrap_or_default().trim();
     let (approved, evidence_only) = match verdict {
@@ -958,6 +956,10 @@ fn legacy_review(raw: &str) -> Result<LegacyReview, String> {
         let line = line.trim();
         if line.starts_with("VERDICT:") || line.starts_with("REVISE:") {
             return Err("同一回执只能包含一个审阅裁决".into());
+        }
+        if let Some(keys) = line.strip_prefix("APPROVED:") {
+            approved_articles.extend(keys.split(',').map(|key| key.trim().to_owned()));
+            continue;
         }
         let Some(request) = line.strip_prefix("EVIDENCE:") else {
             notes.push(line);
@@ -1537,6 +1539,11 @@ pub(crate) fn validate_outline_approval_evidence(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     review.apply_withdrawals(&mut pending)?;
+    if let Some(ledger) = &review.ledger {
+        if let Some(key) = pending.keys().find(|key| ledger.approved(key)) {
+            return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过"));
+        }
+    }
     if review.needs_evidence() && review.withdraw.is_empty() {
         let history: BTreeSet<EvidenceRequest> = evidence
             .get("$supplement_requests")
@@ -1700,8 +1707,10 @@ fn canonical_review_sources(
 // blockers. Counting keys alone would reward swapping one issue for another.
 pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
     let Some(review) = outline_review_for(draft, verdict) else { return false };
-    let Some(pending) = review.articles.filter(|_| !review.approved && !review.evidence_only)
+    let Some(scope) = review.articles.filter(|_| !review.approved && !review.evidence_only)
         else { return false };
+    // Omitted decisions remain open even if the requested patch is smaller.
+    let pending = review.ledger.map_or(scope, |ledger| ledger.open());
     let Some(previous) = revised_articles(draft) else { return false };
     let previous: BTreeSet<_> = previous.into_iter().collect();
     let pending: BTreeSet<_> = pending.into_iter().collect();
@@ -1755,8 +1764,7 @@ pub(crate) fn evidence_passes_requested(steps: &[(String, Option<String>, String
 }
 
 pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
-    let review: OutlineReview =
-        serde_json::from_str(raw.lines().last()?.strip_prefix(REVIEW_RECORD)?).ok()?;
+    let review = review::parse_record(raw)?;
     (review.base == outline_version(draft)).then_some(review)
 }
 
@@ -1787,6 +1795,11 @@ impl OutlineReview {
 
     pub(crate) fn approved(&self) -> bool {
         self.approved
+    }
+
+    pub(crate) fn complete_for(&self, draft: &str) -> bool {
+        self.approved && self.base == outline_version(draft)
+            && decode(draft).and_then(|outline| review::require_complete(&outline, self)).is_ok()
     }
 
     pub(crate) fn needs_evidence(&self) -> bool {
@@ -2189,11 +2202,16 @@ impl OutlineReview {
         let revised = (!structural && self.gap_repair.is_none() && self.citation_repair.is_none())
             .then_some(scope.as_slice());
         let snapshot = outline_snapshot(&outline, inventory, revised)?;
-        if retained.is_empty() {
+        if retained.is_empty() && revised.is_none() {
             return Ok(snapshot);
         }
         let mut snapshot: Value = decode(&snapshot)?;
-        snapshot[RETAINED_REVIEW_SOURCES] = json!(retained);
+        if revised.is_some() {
+            snapshot[REVIEW_PARENT] = json!(self.base);
+        }
+        if !retained.is_empty() {
+            snapshot[RETAINED_REVIEW_SOURCES] = json!(retained);
+        }
         encode(&snapshot)
     }
 }
@@ -4435,11 +4453,12 @@ pub(crate) async fn execute(
             let survey: Survey = decode(get("survey")?)?;
             let draft = get("outline_draft")?;
             let outline: Outline = decode(draft)?;
-            let revised = revised_articles(draft);
+            let round = ReviewRound::new(draft, vars.get("outline_review").map(String::as_str))?;
+            let targets = round.targets;
             let inventory = outline_evidence_inventory(draft);
             let mut evidence = BTreeMap::new();
             let roots = outline_articles(&outline)
-                .filter(|a| revised.as_ref().is_none_or(|keys| keys.contains(&a.key)))
+                .filter(|a| targets.contains(&a.key))
                 .map(|a| a.source.symbol.clone())
                 .collect::<Vec<_>>();
             let (hints, report) = review_graph(
@@ -4457,10 +4476,7 @@ pub(crate) async fn execute(
                 .flat_map(|part| &part.chapters)
                 .flat_map(|chapter| &chapter.articles)
             {
-                if revised
-                    .as_ref()
-                    .is_some_and(|keys| !keys.contains(&article.key))
-                {
+                if !targets.contains(&article.key) {
                     continue;
                 }
                 let mut source = article.source.clone();
@@ -4524,7 +4540,7 @@ pub(crate) async fn execute(
             } else {
                 // A full review widens the audience for pinned citations. It
                 // invalidates prior verdicts, not the underlying source ranges.
-                seed_revised_evidence(cwd, &survey.revision, draft, revised.as_deref(), &mut evidence)?;
+                seed_revised_evidence(cwd, &survey.revision, draft, Some(&targets), &mut evidence)?;
             }
             encode(&evidence)
         }
@@ -4549,11 +4565,9 @@ pub(crate) async fn execute(
             if !key(wf_id) || ctx.artifact_paths.is_some() {
                 return Err("该运行不能创建新书大纲".into());
             }
-            if !outline_review_for(get("outline_draft")?, get("outline_review")?)
-                .is_some_and(|review| review.approved())
-            {
-                return Err("发布前需要通过当前草稿版本的审阅".into());
-            }
+            let approval = outline_review_for(draft, get("outline_review")?)
+                .ok_or("发布前需要通过当前草稿版本的审阅")?;
+            review::require_complete(&decode(draft)?, &approval)?;
             validate_outline_approval_evidence(
                 draft,
                 get("outline_review")?,
