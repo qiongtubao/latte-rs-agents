@@ -5506,7 +5506,7 @@ pub fn validate_parallel_launch(
     {
         return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
     }
-    if rework::loop_dag_shape(wf) && modern {
+    if rework::repair_dag_shape(wf) && modern {
         // Check completed peers too: a later rejection can invalidate them.
         for (step, role, tools) in rework::dag_tools(wf, config) {
             if state.parallel_role_tools.is_none()
@@ -5541,7 +5541,7 @@ pub fn validate_parallel_launch(
 }
 
 fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
-    if rework::loop_dag_shape(wf) {
+    if rework::repair_dag_shape(wf) {
         return rework::loop_policy(wf);
     }
     let steps: Vec<_> = wf.steps.iter().map(|step| serde_json::json!({
@@ -5569,7 +5569,7 @@ fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
 }
 
 fn parallel_role_tools(wf: &WorkflowDef, config: &AgentConfig) -> Vec<u8> {
-    if rework::loop_dag_shape(wf) {
+    if rework::repair_dag_shape(wf) {
         // An empty grants vector preserves the previous no-tool fingerprint.
         let bytes = serde_json::to_vec(&rework::dag_tools(wf, config)).expect("serializable tool grants");
         return ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().to_vec();
@@ -5613,7 +5613,10 @@ fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::coll
             }
         }
     }
-    if rework::loop_dag_shape(wf) {
+    if rework::repair_dag_shape(wf) {
+        // Rebuild partial aggregates and their consumers, retaining successful siblings.
+        invalid.extend(state.failed_fan_out.iter()
+            .filter(|(_, items)| !items.is_empty()).map(|(step, _)| step.clone()));
         for route in state.rework_routes.values() {
             let affected = dag_descendants(wf, std::collections::HashSet::from([route.target.clone()]));
             for id in affected {
@@ -5892,6 +5895,8 @@ enum CheckpointRecord {
         step_id: String,
         item_id: String,
         output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed: Option<bool>,
         finished_at: u64,
     },
     /// 一个 `loop_until` step 的返工迭代计数与收敛度量，**每轮判定后落盘**。
@@ -6046,6 +6051,7 @@ pub struct CheckpointState {
     parallel_policy: Option<Vec<u8>>,
     parallel_role_tools: Option<Vec<u8>>,
     fan_out_inputs: HashMap<String, Vec<u8>>,
+    failed_fan_out: HashMap<String, std::collections::HashSet<String>>,
     // Number of completed Steps preceding the latest result for each item.
     fan_out_positions: HashMap<String, HashMap<String, usize>>,
     /// Last terminal failure, if the run reached a structured failure path.
@@ -6273,6 +6279,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut parallel_policy = None;
     let mut parallel_role_tools = None;
     let mut fan_out_inputs = HashMap::new();
+    let mut failed_fan_out = HashMap::<String, std::collections::HashSet<String>>::new();
     let mut fan_out_positions = HashMap::<String, HashMap<String, usize>>::new();
     let mut lines = raw.split(|byte| *byte == b'\n').enumerate().peekable();
     while let Some((lineno, line)) = lines.next() {
@@ -6393,8 +6400,21 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 step_id,
                 item_id,
                 output,
+                failed,
                 ..
             } => {
+                // Older checkpoints encoded failure only in the rendered output.
+                // A failed replacement must also supersede an earlier success.
+                if failed.unwrap_or_else(|| output.starts_with(&format!("{FAN_OUT_ITEM_FAILED} {item_id}: "))) {
+                    if let Some(items) = fan_out.get_mut(&step_id) {
+                        items.retain(|(id, _)| id != &item_id);
+                    }
+                    failed_fan_out.entry(step_id).or_default().insert(item_id);
+                    continue;
+                }
+                if let Some(failed) = failed_fan_out.get_mut(&step_id) {
+                    failed.remove(&item_id);
+                }
                 fan_out_positions.entry(step_id.clone()).or_default()
                     .insert(item_id.clone(), completed.len());
                 let slot = fan_out.entry(step_id).or_default();
@@ -6420,6 +6440,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         parallel_policy,
         parallel_role_tools,
         fan_out_inputs,
+        failed_fan_out,
         fan_out_positions,
         last_failure,
         session_id,
@@ -6797,7 +6818,7 @@ impl CheckpointLog {
 
     /// 已完成的不同 step 数（返工重跑不重复计）。
     /// 扇出元素单独落盘，不计入「已完成 step」——step 仍等整波收齐。
-    fn record_fan_out_item(&self, step_id: &str, item_id: &str, output: &str) {
+    fn record_fan_out_item(&self, step_id: &str, item_id: &str, output: &str, failed: bool) {
         append_checkpoint(
             &self.cwd,
             &self.wf_id,
@@ -6808,6 +6829,7 @@ impl CheckpointLog {
                 step_id: step_id.to_string(),
                 item_id: item_id.to_string(),
                 output: output.to_string(),
+                failed: Some(failed),
                 finished_at: now_secs(),
             },
         );
@@ -12398,7 +12420,7 @@ async fn run_workflow_inner(
             let mut invalid = dag_invalidated_steps(wf, &state);
             let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
             // Retain rejected gates as feedback receipts, never as completed work.
-            if rework::loop_dag_shape(wf) {
+            if rework::repair_dag_shape(wf) {
                 rework::prune_fan_out(wf, &mut state, &invalid);
                 for gate in state.rework_routes.keys() {
                     invalid.remove(gate);
@@ -18573,8 +18595,8 @@ async fn run_workflow_dag(
         Err(e) => return WfOutcome::failed(e),
     };
     let parallel_recovery = ctx.root_wf_id.is_none() && generic_parallel_recovery(wf);
-    let loop_dag = rework::loop_dag_shape(wf);
-    let verify_inputs = parallel_recovery || loop_dag;
+    let repair_dag = rework::repair_dag_shape(wf);
+    let verify_inputs = parallel_recovery || repair_dag;
     let input_root = if parallel_recovery { answer_log.resume_wf_id() } else { wf_id };
     // Each carried snapshot belongs only to the first attempt, never a later jump.
     let mut replayed = std::collections::HashSet::new();
@@ -18646,7 +18668,7 @@ async fn run_workflow_dag(
     let mut resume_failure = resume.and_then(|state| state.last_failure.clone());
 
     for round in 0..wf.effective_max_rounds() {
-        let mut pending_feedback = resume.filter(|_| round == 0 && rework::loop_dag_shape(wf))
+        let mut pending_feedback = resume.filter(|_| round == 0 && rework::repair_dag_shape(wf))
             .map(|state| rework::dag_feedback(wf, state)).unwrap_or_default();
         let mut settled = std::collections::HashSet::new();
         let mut wave_idx = 0;
@@ -18664,7 +18686,7 @@ async fn run_workflow_dag(
                         let step = &wf.steps[idx];
                         let previous = state.fan_out_inputs.get(&step.id);
                         let has_items = state.fan_out.get(&step.id).is_some_and(|items| !items.is_empty());
-                        if (!loop_dag && done_steps.contains(step.id.as_str())) || (previous.is_none() && !has_items) {
+                        if (!repair_dag && done_steps.contains(step.id.as_str())) || (previous.is_none() && !has_items) {
                             continue;
                         }
                         let Some(fan_out) = &step.fan_out else { continue };
@@ -18691,11 +18713,13 @@ async fn run_workflow_dag(
                 String,
                 std::collections::BTreeMap<String, String>,
                 String,
+                bool, // tolerated item failure
             );
             let mut set: JoinSet<Result<DagStepOk, (String, StepFail)>> = JoinSet::new();
             let mut carried_fan_out: Vec<(usize, Option<String>, String)> = Vec::new();
             // fan_out step 下标 → 派发的元素个数；全部完成才记一次 checkpoint。
             let mut fan_out_expected: HashMap<usize, usize> = HashMap::new();
+            let mut fan_out_failures = HashMap::<usize, usize>::new();
             let mut fan_out_got: HashMap<usize, Vec<(String, String)>> = HashMap::new();
             let mut fan_out_order: HashMap<usize, HashMap<String, usize>> = HashMap::new();
             let mut completed_branches = Vec::new();
@@ -19077,9 +19101,10 @@ async fn run_workflow_dag(
                                 format!("{FAN_OUT_ITEM_FAILED} {item_label}: {msg}"),
                                 std::collections::BTreeMap::new(),
                                 item_label,
+                                true,
                             )),
                             Ok((step_idx, step_id, output_key, out, exported)) => {
-                                Ok((step_idx, step_id, output_key, out, exported, item_label))
+                                Ok((step_idx, step_id, output_key, out, exported, item_label, false))
                             }
                             Err(err) => Err((step_id, err)),
                         }
@@ -19097,23 +19122,22 @@ async fn run_workflow_dag(
             let mut wave_failure = None;
             while let Some(joined) = set.join_next().await {
                 match joined {
-                    Ok(Ok((step_idx, step_id, output_key, out, exported, item_label))) => {
+                    Ok(Ok((step_idx, step_id, output_key, out, exported, item_label, failed))) => {
                         if let Some(&expected) = fan_out_expected.get(&step_idx) {
                             if !item_label.is_empty() {
-                                ckpt.record_fan_out_item(&step_id, &item_label, &out);
-                                completed_branches.push((step_id.clone(), Some(item_label.clone())));
+                                ckpt.record_fan_out_item(&step_id, &item_label, &out, failed);
+                                if failed {
+                                    *fan_out_failures.entry(step_idx).or_default() += 1;
+                                } else {
+                                    completed_branches.push((step_id.clone(), Some(item_label.clone())));
+                                }
                             }
                             let got = fan_out_got.entry(step_idx).or_default();
                             got.push((item_label, out));
                             if got.len() < expected {
                                 continue;
                             }
-                            if wf.steps[step_idx]
-                                .fan_out
-                                .as_ref()
-                                .is_some_and(|f| f.tolerate_failures)
-                                && got.iter().all(|(_, output)| output.starts_with(FAN_OUT_ITEM_FAILED))
-                            {
+                            if fan_out_failures.get(&step_idx) == Some(&expected) {
                                 if wave_timeout.is_some() {
                                     continue;
                                 }
@@ -27047,6 +27071,108 @@ skip_fresh = "tasks/{{item_id}}.json"
         assert_eq!(n, 1 + 3, "骨架变新后 3 章全部重做");
     }
 
+    #[test]
+    fn legacy_fan_out_failure_supersedes_success_until_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let id = "wf-legacy_items-1";
+        let log = CheckpointLog::new(cwd, id, "legacy_items", "topic", vec![], None);
+        log.record_fan_out_item("parts", "a", "initial", false);
+        let marker = "FAN_OUT_ITEM_FAILED a: failed";
+        write_checkpoint_line(cwd, id, &CheckpointRecord::FanOutItem {
+            wf_id: id.into(),
+            workflow_name: "legacy_items".into(),
+            topic: "topic".into(),
+            step_id: "parts".into(),
+            item_id: "a".into(),
+            output: marker.into(),
+            failed: None,
+            finished_at: now_secs(),
+        }, true).unwrap();
+        let state = load_checkpoint(cwd, id).unwrap();
+        assert!(state.fan_out["parts"].is_empty());
+        assert!(state.failed_fan_out["parts"].contains("a"));
+
+        log.record_fan_out_item("parts", "a", marker, false);
+        let state = load_checkpoint(cwd, id).unwrap();
+        assert_eq!(state.fan_out["parts"][0].1, marker);
+        assert!(state.failed_fan_out["parts"].is_empty());
+    }
+
+    #[tokio::test]
+    async fn tolerant_fan_out_resume_retries_only_failed_items_and_rebuilds_consumers() {
+        use wiremock::matchers::body_string_contains;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "retry_items"
+[[steps]]
+id = "each"
+role = "worker"
+max_tool_calls = 0
+task = "MAKE_{{item_id}}"
+output_key = "draft"
+[steps.output_contract]
+require = ["GOOD"]
+[steps.fan_out]
+file = "items.json"
+tolerate_failures = true
+[[steps]]
+id = "summary"
+role = "worker"
+max_tool_calls = 0
+task = "CHECK {{draft}}"
+output_key = "summary"
+depends_on = ["each"]
+[[steps]]
+id = "final"
+role = "worker"
+max_tool_calls = 0
+task = "FINAL {{summary}}"
+depends_on = ["summary"]
+[steps.output_contract]
+require = ["DONE"]
+"#).unwrap();
+        wf.validate().unwrap();
+        for all_failed in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path();
+            let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+            std::fs::write(cwd.join("items.json"), r#"{"knowledge_points":[{"id":"a"},{"id":"b"}]}"#).unwrap();
+            // The first successful response deliberately looks like an old failure marker.
+            let good = "FAN_OUT_ITEM_FAILED a: GOOD";
+            for (marker, reply) in [
+                ("MAKE_a", if all_failed { "bad" } else { good }),
+                ("MAKE_b", "bad"), ("CHECK ", "partial"), ("FINAL ", "bad"),
+            ] {
+                Mock::given(method("POST")).and(body_string_contains(marker))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
+                    .mount(&server).await;
+            }
+            run_workflow(&wf, "topic", &ctx).await.unwrap_err();
+            let path = std::fs::read_dir(checkpoint_dir(cwd)).unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            let state = load_checkpoint(cwd, id).unwrap();
+            assert_eq!(state.fan_out.get("each").map_or(0, Vec::len), usize::from(!all_failed));
+            assert_eq!(state.completed.iter().any(|(id, _, _)| id == "summary"), !all_failed);
+            server.reset().await;
+            for (marker, reply, count) in [
+                ("MAKE_a", good, u64::from(all_failed)), ("MAKE_b", "GOOD_b", 1),
+                ("CHECK ", "updated", 1), ("FINAL updated", "DONE", 1),
+            ] {
+                Mock::given(method("POST")).and(body_string_contains(marker))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
+                    .expect(count).mount(&server).await;
+            }
+            assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "DONE");
+            let requests = server.received_requests().await.unwrap();
+            let check = requests.iter().map(|req| String::from_utf8_lossy(&req.body))
+                .find(|body| body.contains("CHECK ")).unwrap();
+            assert!(check.contains(good) && check.contains("GOOD_b") && !check.contains("FAILED b:"), "{check}");
+        }
+    }
+
     /// tolerate_failures：一章契约耗尽失败，其余章节照常完成，下游仍运行并能看到失败标记；
     /// 不容忍时同样的失败使整个 workflow 失败。
     #[tokio::test]
@@ -27383,14 +27509,14 @@ max_iterations = 3
             wf_id: id.into(), step_id: "parts".into(),
             digest: crate::step_journal::parallel_input_digest(&items),
         }, true).unwrap();
-        log.record_fan_out_item("parts", "a", "old-a");
-        log.record_fan_out_item("parts", "b", "old-b");
+        log.record_fan_out_item("parts", "a", "old-a", false);
+        log.record_fan_out_item("parts", "b", "old-b", false);
         log.record_step("parts", Some("draft"), "old-a\n\nold-b");
         loop_decision(
             &wf, &wf.steps[1], "VERDICT: REJECT\nfirst-fix", &log,
             &HashMap::new(), &None, &ctx, "topic", None,
         ).await.unwrap();
-        log.record_fan_out_item("parts", "a", "second-a");
+        log.record_fan_out_item("parts", "a", "second-a", false);
 
         // A crash leaves a mix of old and new results for the same item IDs.
         std::fs::write(&file, original.replace(r#""a""#, r#""a","value":2"#)).unwrap();
@@ -27622,7 +27748,7 @@ depends_on = ["first", "second", "peer"]
         let mut tool_using = wf.clone();
         tool_using.steps[0].max_tool_calls = Some(1);
         tool_using.steps[0].tools = vec!["write".into()];
-        assert!(!rework::loop_dag_shape(&tool_using));
+        assert!(!rework::repair_dag_shape(&tool_using));
         assert!(run_workflow_resume(&tool_using, "", &ctx, id).await.is_err());
         let mut changed = wf.clone();
         changed.steps[2].loop_until = Some("different".into());

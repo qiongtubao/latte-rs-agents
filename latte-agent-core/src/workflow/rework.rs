@@ -51,14 +51,16 @@ pub(super) struct Decision {
 
 // This identifies candidate DAGs only. Inherited grants are resolved and
 // checked against the saved tool policy before any branch can resume.
-pub(super) fn loop_dag_shape(wf: &WorkflowDef) -> bool {
+pub(super) fn repair_dag_shape(wf: &WorkflowDef) -> bool {
     generic_parallel_recovery(wf)
         && !wf.staging
-        && wf.steps.iter().any(|s| s.loop_until.is_some())
+        && wf.steps.iter().any(|s| {
+            s.loop_until.is_some() || s.fan_out.as_ref().is_some_and(|fan| fan.tolerate_failures)
+        })
         && wf.steps.iter().all(|s| {
             (s.max_tool_calls == Some(0) || s.tools.iter().all(|tool| parallel_read_tool(tool)))
                 && s.fan_out.as_ref().is_none_or(|fan| {
-                    s.loop_until.is_none() && !fan.tolerate_failures && fan.skip_fresh.is_none()
+                    s.loop_until.is_none() && fan.skip_fresh.is_none()
                 })
                 && s.book_action.is_none()
                 && s.export.is_empty()
@@ -206,7 +208,7 @@ pub(super) fn dag_feedback(wf: &WorkflowDef, state: &CheckpointState) -> HashMap
 }
 
 pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
-    step.loop_until.is_some() && (!wf.uses_dependency_dag() || loop_dag_shape(wf))
+    step.loop_until.is_some() && (!wf.uses_dependency_dag() || repair_dag_shape(wf))
 }
 
 pub(super) struct SavedRoute {
@@ -252,7 +254,7 @@ pub(super) fn validate_resume(
     state: &CheckpointState,
     topic: &str,
 ) -> Result<(), String> {
-    if loop_dag_shape(wf) && topic != state.topic {
+    if repair_dag_shape(wf) && topic != state.topic {
         return Err("并行返工的任务主题已变化，无法安全续跑".into());
     }
     if !uses_saved_route(wf, state) {

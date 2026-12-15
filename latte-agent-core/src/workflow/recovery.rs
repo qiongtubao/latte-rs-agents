@@ -97,6 +97,7 @@ impl CheckpointLog {
                         topic: self.topic.clone(),
                         step_id: step_id.clone(),
                         item_id: item_id.clone(),
+                        failed: Some(false),
                         output: output.clone(),
                         finished_at: now_secs(),
                     })?;
