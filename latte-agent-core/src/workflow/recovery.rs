@@ -89,19 +89,25 @@ impl CheckpointLog {
                     digest: digest.clone(),
                 })?;
             }
-            for (step_id, items) in &state.fan_out {
-                for (item_id, output) in items {
-                    append(CheckpointRecord::FanOutItem {
-                        wf_id: id.clone(),
-                        workflow_name: self.workflow_name.clone(),
-                        topic: self.topic.clone(),
-                        step_id: step_id.clone(),
-                        item_id: item_id.clone(),
-                        failed: Some(false),
-                        output: output.clone(),
-                        finished_at: now_secs(),
-                    })?;
-                }
+            // Retain negative results too. Otherwise another interruption
+            // could let skip_fresh accept a file left by a failed writer.
+            let successes = state.fan_out.iter().flat_map(|(step, items)| {
+                items.iter().map(move |(id, output)| (step, id, output, false))
+            });
+            let failures = state.failed_fan_out.iter().flat_map(|(step, items)| {
+                items.iter().map(move |(id, output)| (step, id, output, true))
+            });
+            for (step, item, output, failed) in successes.chain(failures) {
+                append(CheckpointRecord::FanOutItem {
+                    wf_id: id.clone(),
+                    workflow_name: self.workflow_name.clone(),
+                    topic: self.topic.clone(),
+                    step_id: step.clone(),
+                    item_id: item.clone(),
+                    failed: Some(failed),
+                    output: output.clone(),
+                    finished_at: now_secs(),
+                })?;
             }
             Ok(())
         })

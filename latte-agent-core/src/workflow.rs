@@ -2826,7 +2826,7 @@ pub struct FanOut {
     #[serde(default)]
     pub require_learn_chapters: bool,
     /// 增量扇出：元素产物文件模板（含 `{{item_id}}`，可含其他 `{{var}}`）。
-    /// 若该文件已存在且修改时间**不早于**扇出数据文件（`file`），视为本元素
+    /// 若该文件可读非空、未记录失败且修改时间**不早于**数据文件（`file`），视为本元素
     /// 已有新鲜产出，跳过不派发。
     ///
     /// 用途：① 断点续扇——中途失败重跑只补缺失元素；② 定向返工——机械门
@@ -6051,7 +6051,7 @@ pub struct CheckpointState {
     parallel_policy: Option<Vec<u8>>,
     parallel_role_tools: Option<Vec<u8>>,
     fan_out_inputs: HashMap<String, Vec<u8>>,
-    failed_fan_out: HashMap<String, std::collections::HashSet<String>>,
+    failed_fan_out: HashMap<String, HashMap<String, String>>,
     // Number of completed Steps preceding the latest result for each item.
     fan_out_positions: HashMap<String, HashMap<String, usize>>,
     /// Last terminal failure, if the run reached a structured failure path.
@@ -6279,7 +6279,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut parallel_policy = None;
     let mut parallel_role_tools = None;
     let mut fan_out_inputs = HashMap::new();
-    let mut failed_fan_out = HashMap::<String, std::collections::HashSet<String>>::new();
+    let mut failed_fan_out = HashMap::<String, HashMap<String, String>>::new();
     let mut fan_out_positions = HashMap::<String, HashMap<String, usize>>::new();
     let mut lines = raw.split(|byte| *byte == b'\n').enumerate().peekable();
     while let Some((lineno, line)) = lines.next() {
@@ -6409,7 +6409,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                     if let Some(items) = fan_out.get_mut(&step_id) {
                         items.retain(|(id, _)| id != &item_id);
                     }
-                    failed_fan_out.entry(step_id).or_default().insert(item_id);
+                    failed_fan_out.entry(step_id).or_default().insert(item_id, output);
                     continue;
                 }
                 if let Some(failed) = failed_fan_out.get_mut(&step_id) {
@@ -17728,16 +17728,14 @@ fn collect_plan_tasks_mechanical(
     Ok(fence)
 }
 
-/// `fan_out.skip_fresh`：元素产物已存在且不早于数据文件 → 返回 true（跳过）。
-fn fan_out_item_is_fresh(
+/// Only skip dispatch when the same read supplies a usable aggregate entry.
+fn fresh_fan_out_output(
     fo: &FanOut,
     vars: &HashMap<String, String>,
     cwd: &Path,
     item_id: &str,
-) -> bool {
-    let Some(tpl) = &fo.skip_fresh else {
-        return false;
-    };
+) -> Option<String> {
+    let tpl = fo.skip_fresh.as_ref()?;
     let render = |t: &str| -> String {
         let mut s = t.replace("{{item_id}}", item_id);
         for (k, v) in vars {
@@ -17747,11 +17745,18 @@ fn fan_out_item_is_fresh(
     };
     let artifact = cwd.join(render(tpl));
     let source = cwd.join(render(&fo.file));
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    match (mtime(&artifact), mtime(&source)) {
-        (Some(a), Some(s)) => a >= s,
-        _ => false,
+    let meta = std::fs::metadata(&artifact).ok()?;
+    if !meta.is_file() || meta.modified().ok()? < std::fs::metadata(source).ok()?.modified().ok()? {
+        return None;
     }
+    let text = std::fs::read_to_string(&artifact).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    if artifact.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    }
+    Some(text)
 }
 
 /// 读取 `fan_out` 的元素：返回 `(id, 元素紧凑 JSON)` 列表（保持文件顺序）。
@@ -18600,6 +18605,13 @@ async fn run_workflow_dag(
     let input_root = if parallel_recovery { answer_log.resume_wf_id() } else { wf_id };
     // Each carried snapshot belongs only to the first attempt, never a later jump.
     let mut replayed = std::collections::HashSet::new();
+    // Update on every join so a later jump sees this attempt's verdict.
+    let mut rejected_files = HashMap::<usize, std::collections::HashSet<String>>::new();
+    for (idx, step) in wf.steps.iter().enumerate() {
+        if let Some(items) = resume.and_then(|state| state.failed_fan_out.get(&step.id)) {
+            rejected_files.insert(idx, items.keys().cloned().collect());
+        }
+    }
     let wf_arc = Arc::new(wf.clone());
     let total = wf.steps.len();
     let sem = Arc::new(Semaphore::new(workflow_concurrency()));
@@ -18782,19 +18794,12 @@ async fn run_workflow_dag(
                     }
                 }
                 // 动态扇出：每个元素一个任务，共用同一个信号量（对象池）。
-                // 已完成的元素：两个来源都要看。
-                //
-                // 1. `resume.fan_out`——上一轮 checkpoint 里记过的元素结果。
-                // 2. **`skip_fresh` 命中的产物文件**（下面在 `items` 过滤前补入）
-                //    ——续跑换了新 `wf_id`，旧 run 的 fan_out 记录不在本 run 的
-                //    checkpoint 里，于是 `prior_items` 为空、`item_vars` 又因
-                //    `skip_fresh` 被全部过滤成空。两头都空 → 引擎记了
-                //    `fan_out_expected=20` 却永远收不到 join，最终
-                //    「扇出 0 个任务」+ 子流程 ok，但 `output_key` 从未写入。
-                //    实测 2026-11-23：20 章证据全部落盘后，外层报
-                //    「没有 output_key 'audit' 的产出（可用：manifest）」。
+                // With skip_fresh the file is authoritative. A previous success
+                // cannot substitute for an invalidated or deleted artifact.
                 let mut prior_items: Vec<(String, String)> =
-                    if wf.steps[idx].fan_out.is_some() && !replayed.contains(&idx) {
+                    if wf.steps[idx].fan_out.as_ref().is_some_and(|fo| fo.skip_fresh.is_none())
+                        && !replayed.contains(&idx)
+                    {
                         resume
                             .and_then(|s| s.fan_out.get(wf.steps[idx].id.as_str()))
                             .cloned()
@@ -18842,26 +18847,13 @@ async fn run_workflow_dag(
                                 &ctx.cwd,
                                 &vars,
                             );
-                            // 先把「已有新鲜产物」的元素单独收出来，补进
-                            // `prior_items`——它们不会被派发，但结果必须计入
-                            // 扇出产出（否则 `output_key` 永不写入）。
-                            //
-                            // 必须在下面的 `filter` **之前**做：那个 filter 会把
-                            // 新鲜元素直接从 `items` 里删掉，之后再也拿不到它们的 id。
-                            if let Some(tpl) = &fo.skip_fresh {
+                            if fo.skip_fresh.is_some() {
+                                let failed = rejected_files.get(&idx);
                                 for (id, _) in &items {
-                                    if prior_items.iter().any(|(done, _)| done == id) {
+                                    if failed.is_some_and(|items| items.contains(id)) {
                                         continue;
                                     }
-                                    if !fan_out_item_is_fresh(fo, &vars, &ctx.cwd, id) {
-                                        continue;
-                                    }
-                                    let mut rel = tpl.clone();
-                                    for (k, v) in &vars {
-                                        rel = rel.replace(&format!("{{{{{k}}}}}"), v);
-                                    }
-                                    let rel = rel.replace("{{item_id}}", id);
-                                    if let Ok(text) = std::fs::read_to_string(ctx.cwd.join(&rel)) {
+                                    if let Some(text) = fresh_fan_out_output(fo, &vars, &ctx.cwd, id) {
                                         prior_items.push((id.clone(), text));
                                     }
                                 }
@@ -18884,11 +18876,6 @@ async fn run_workflow_dag(
                                         &vars,
                                         id,
                                     )
-                                })
-                                // 增量扇出：已有新鲜产物的元素不再派发（断点续扇 /
-                                // 定向返工只重做被点名的那几章）。
-                                .filter(|(_, (id, _))| {
-                                    !fan_out_item_is_fresh(fo, &vars, &ctx.cwd, id)
                                 })
                                 .map(|(n, (id, ej))| Some((n + 1, id, ej)))
                                 .collect();
@@ -19127,8 +19114,12 @@ async fn run_workflow_dag(
                             if !item_label.is_empty() {
                                 ckpt.record_fan_out_item(&step_id, &item_label, &out, failed);
                                 if failed {
+                                    rejected_files.entry(step_idx).or_default().insert(item_label.clone());
                                     *fan_out_failures.entry(step_idx).or_default() += 1;
                                 } else {
+                                    if let Some(items) = rejected_files.get_mut(&step_idx) {
+                                        items.remove(&item_label);
+                                    }
                                     completed_branches.push((step_id.clone(), Some(item_label.clone())));
                                 }
                             }
@@ -26981,6 +26972,57 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
         );
     }
 
+    #[tokio::test]
+    async fn skip_fresh_resume_rechecks_files_and_preserves_failures_across_snapshots() {
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "learn_book_pages"
+[[steps]]
+id = "seed"
+role = "worker"
+task = "seed"
+[[steps]]
+id = "detail"
+role = "worker"
+depends_on = ["seed"]
+task = "DETAIL={{item_id}}"
+output_key = "collected"
+[steps.fan_out]
+file = "items.json"
+skip_fresh = "out/{{item_id}}.txt"
+tolerate_failures = true
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        std::fs::write(cwd.join("items.json"),
+            r#"{"knowledge_points":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"}]}"#).unwrap();
+        std::fs::write(cwd.join("out/a.txt"), "valid").unwrap();
+        std::fs::write(cwd.join("out/b.txt"), "rejected").unwrap();
+        std::fs::write(cwd.join("out/c.txt"), "  \n").unwrap();
+        std::fs::write(cwd.join("out/d.txt"), [0xff]).unwrap();
+        let log = CheckpointLog::new(cwd, "wf-original", &wf.name, "topic", vec![], None);
+        log.record_step("seed", None, "seeded");
+        log.record_fan_out_item("detail", "b", "failure", true);
+        log.record_fan_out_item("detail", "e", "deleted", false);
+        let state = load_checkpoint(cwd, "wf-original").unwrap();
+        CheckpointLog::resume_for_test(cwd, "wf-copy", &state);
+
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("fixed")))
+            .mount(&server).await;
+        let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+        let (_, outputs) = run_workflow_inner(&wf, "topic", &ctx, Some("wf-copy"), None, None)
+            .await.unwrap();
+        assert_eq!(outputs["collected"], "valid\n\nfixed\n\nfixed\n\nfixed\n\nfixed");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for id in ["b", "c", "d", "e"] {
+            assert!(requests.iter().any(|req| String::from_utf8_lossy(&req.body)
+                .contains(&format!("DETAIL={id}"))));
+        }
+    }
+
     /// 定向返工（2026-10-31）：rechapter 模式下 breakdown 被 unless_any 跳过，
     /// 增量扇出只重做产物缺失/过期的元素；首轮正向（全部新鲜）零派发。
     #[tokio::test]
@@ -27027,6 +27069,10 @@ skip_fresh = "tasks/{{item_id}}.json"
             .mount(&server)
             .await;
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), root.to_path_buf());
+
+        let fan = wf.steps[1].fan_out.as_ref().unwrap();
+        std::fs::write(root.join("tasks/broken.json"), r#"{"partial":"#).unwrap();
+        assert!(fresh_fan_out_output(fan, &HashMap::new(), root, "broken").is_none());
 
         // ① 首轮正向经过 rechapter：breakdown 跳过 + 全部新鲜 → 零模型调用。
         run_workflow(&wf, "[[learn_plan:rechapter]]\n学 X", &ctx)
@@ -27091,7 +27137,7 @@ skip_fresh = "tasks/{{item_id}}.json"
         }, true).unwrap();
         let state = load_checkpoint(cwd, id).unwrap();
         assert!(state.fan_out["parts"].is_empty());
-        assert!(state.failed_fan_out["parts"].contains("a"));
+        assert!(state.failed_fan_out["parts"].contains_key("a"));
 
         log.record_fan_out_item("parts", "a", marker, false);
         let state = load_checkpoint(cwd, id).unwrap();
@@ -38680,7 +38726,7 @@ skip_fresh = "out/{{item_id}}.txt"
         )
         .unwrap();
         // 两个元素产物都「新鲜」——续跑时会被 skip_fresh 全部跳过。
-        // 必须让产物 mtime 严格晚于数据文件（`fan_out_item_is_fresh` 比的是
+        // 必须让产物 mtime 严格晚于数据文件（`fresh_fan_out_output` 比的是
         // `a >= s`，同一毫秒内写入会得到不确定结果）。
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(root.join("out/a.txt"), "A 的证据").unwrap();
