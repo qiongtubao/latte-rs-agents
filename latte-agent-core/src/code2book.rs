@@ -439,6 +439,26 @@ pub(crate) fn outline_for_review(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
+// Number only the model-facing copy. Checkpoints retain exact source text so
+// byte comparisons, supplement reuse and publication keep working.
+fn number_excerpts(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(number_excerpts),
+        Value::Object(fields) => {
+            let start = fields.get("source").and_then(|s| s.get("start")).and_then(Value::as_u64);
+            if let (Some(first), Some(Value::Array(lines))) = (start, fields.get_mut("code")) {
+                for (offset, line) in lines.iter_mut().enumerate() {
+                    if let Value::String(text) = line {
+                        *text = format!("{} {text}", first.saturating_add(offset as u64));
+                    }
+                }
+            }
+            fields.values_mut().for_each(number_excerpts);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
     decode::<BTreeMap<String, Value>>(raw)
         .and_then(|mut evidence| {
@@ -470,6 +490,7 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
                     supplemental.retain(|article, _| keys.contains(article));
                 }
             }
+            evidence.values_mut().for_each(number_excerpts);
             compact(&evidence)
         })
         .unwrap_or_else(|_| raw.to_owned())
@@ -1949,7 +1970,9 @@ impl OutlineReview {
                 entry.insert("experiment_cases".into(), cases);
             }
             if !entry.is_empty() {
-                snippets.insert(&article.key, entry);
+                let mut snippet = Value::Object(entry);
+                number_excerpts(&mut snippet);
+                snippets.insert(&article.key, snippet);
             }
         }
         let files: BTreeMap<_, _> = selected
@@ -2068,7 +2091,7 @@ impl OutlineReview {
         let Patch {
             articles,
             insertions,
-        } = decode::<Patch>(patch)?;
+        } = decode_patch::<Patch>(patch)?;
         let structural = !insertions.is_empty();
         if structural && self.citation_repair.is_some() {
             return Err("引用修复不能插入文章".into());
@@ -2947,6 +2970,55 @@ fn encode(value: &impl Serialize) -> Result<String, String> {
 
 fn compact(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
+}
+
+// Accept only a redundant object closer just after a completed item in a
+// top-level patch array. Never complete truncated input or repair verdicts.
+// A valid typed patch still has to pass scope, source and experiment checks.
+fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let error = match decode(raw) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let mut stack = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut fixed = String::new();
+    for (i, b) in raw.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => quoted = true,
+            b'{' | b'[' if stack.len() < 128 => stack.push(b),
+            b'}' if stack == b"{[" && raw[..i].ends_with('}')
+                && raw[i + 1..].trim_start().starts_with([',', ']']) =>
+            {
+                fixed.push_str(&raw[start..i]);
+                start = i + 1;
+            }
+            b'}' | b']' => {
+                if stack.pop() != Some(if b == b'}' { b'{' } else { b'[' }) {
+                    return Err(error);
+                }
+            }
+            b'{' | b'[' => return Err(error),
+            _ => {}
+        }
+    }
+    if start == 0 || !stack.is_empty() || quoted {
+        return Err(error);
+    }
+    fixed.push_str(&raw[start..]);
+    decode(&fixed)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -4729,6 +4801,35 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod outline_repair_tests {
     use super::*;
+
+    #[test]
+    fn repair_only_extra_patch_item_closers_and_preserve_quoted_text() {
+        let raw = r#"{"articles":[{"key":"一","coverage":{"observe":"包含 \"}}, 文本"}}},{"key":"二"}},{"key":"三"}]}"#;
+        assert!(decode::<Value>(raw).is_err());
+        let patch = decode_patch::<Value>(raw).unwrap();
+        assert_eq!(patch["articles"][0]["coverage"]["observe"], "包含 \"}}, 文本");
+        assert_eq!(patch["articles"][2]["key"], "三");
+        for bad in [
+            r#"{"articles":[{"key":"a"}"#,
+            r#"{"articles":[{"key":"a"}}],}"#,
+            r#"{"articles":[{"key":"a"}]}}"#,
+            r#"{"articles":[{"key":"a"}}]} {}"#,
+        ] {
+            assert!(decode_patch::<Value>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn review_numbers_main_supporting_and_supplemental_lines_without_mutating_sources() {
+        let snippet = json!({"source":{"start":1649},"code":["", "  /* 注释 */","  alloc();"]});
+        let raw = json!({"a":{"source":{"start":1},"code":["main"],"supporting_evidence":[snippet]},
+            "$supplemental":{"a":[snippet]}}).to_string();
+        let view: Value = decode(&evidence_for_review(&raw, None)).unwrap();
+        assert_eq!(view["a"]["code"][0], "1 main");
+        assert_eq!(view["a"]["supporting_evidence"][0]["code"][2], "1651   alloc();");
+        assert_eq!(view["$supplemental"]["a"][0]["code"][0], "1649 ");
+        assert_eq!(decode::<Value>(&raw).unwrap()["$supplemental"]["a"][0], snippet);
+    }
 
     #[test]
     fn request_reuse_needs_exact_article_symbol_path_and_contained_range() {

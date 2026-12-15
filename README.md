@@ -281,7 +281,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 配置了 `fixed` 的实验由引擎根据 `fixed.startup`、`action` 和 `fixed.observe` 填写条件与观察点。草稿和局部补丁在审阅前完成绑定。旧版结构化调查缺少固定步骤时，只有比较符号、用例编号和预期事件一致才补入对应规则。已保存的草稿不会随之改写，条件或观察点不符时返回 `FIXED_EXPERIMENT_MISMATCH` 并要求修订。当前固定步骤覆盖 jemalloc 的十个用例，包括缓存命中与未命中、补货与绕过、缓存回填与直接释放、释放时开启与禁用立即清理、释放后触发的两种脏页清理路径。
 
-在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取启动参数，验证默认配置、显式开启和关闭线程缓存，以及四组脏页清理条件。探针通过 mallctl 读回实际参数，并用断点区分释放时触发的立即清理和释放后修改配置触发的清理。要观察 arena_handle_deferred_work 调用 arena_decay_dirty，须在释放前把目标 arena 的 dirty_decay_ms 设为 0。仅刷新 epoch 会更新统计快照。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
+在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 和 `c9cf8ed4` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取启动参数，验证默认配置、显式开启和关闭线程缓存，以及四组脏页清理条件。探针分别检查补货时的 arena_slab_reg_alloc_batch 和禁用缓存时的 arena_slab_reg_alloc，验证空缓存首次申请跳过两个成功出口，并检查禁用缓存时 free_fastpath 失败后继续调用 free_default。探针通过 mallctl 读回实际参数，并用断点区分释放时触发的立即清理和释放后修改配置触发的清理。要观察 arena_handle_deferred_work 调用 arena_decay_dirty，须在释放前把目标 arena 的 dirty_decay_ms 设为 0。仅刷新 epoch 会更新统计快照。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
 
 若检查报告“链路缺口”，引擎会按当前草稿和固定版本重新计算修订范围。修订请求只携带目录、相关原篇、缺失符号与对应索引。引擎逐篇确定修改权限。只缺实验的文章只能修改 `coverage`，即使同批其他文章需要补引文也一样。缺少源码环节时，可在原篇前后插入引用缺失符号的新篇。若同时缺少入口等阶段，修订请求会列出缺失阶段。分批补篇时可以暂缺这些阶段，但不能丢失已有阶段。首篇补入指定的入口调用点时，必须同时标注 `entry`。若草稿已有该调用点但只缺标签，可局部修订首篇的 `coverage`。补齐最后一处源码引文时，必须覆盖全部四个阶段，且第一篇必须包含入口。引擎在接受补丁前检查引文、依赖顺序和剩余缺口。补篇后重新审阅全书，已保存的旧大纲不会被自动改写。
 
@@ -322,6 +322,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 - 未指定步骤硬上限时，取该角色模型链中最长的显式等待窗口乘以 3，至少 300 秒，再受 `LATTE_AGENT_DELEGATE_TIMEOUT_SECS` 限制。模型没设正数时，参考下表两个流式超时环境变量。均未设置时，步骤默认 300 秒，传输层使用各自默认值。
 - 例如，最长等待窗口为 300 秒时，一次分派最多运行 900 秒。120 秒的慢调用提示不会终止请求。即使仍在生成，达到总时限也会停止。
 - 首次模型请求用到步骤总时限的三分之二时，若仍只有推理增量、没有正文或工具调用增量，且模型链有其他可用模型，会取消当前请求并切换一次。例如总时限 900 秒时，第 600 秒检查，为备用模型保留约 300 秒。切换沿用原截止时间，已发生的推理仍可能计费。可在会话日志中查找 `reasoning_only_fallback` 和 `FallbackTriggered`。网络静默超时仍按原策略处理。
+- 若模型在保护阈值前就返回空结果或发生可切换的请求错误，模型链尝试下一个可用模型时，`FallbackTriggered` 会记录来源、目标与错误类别。若有前一次请求的传输快照，可查同一会话中的 `before_fallback`。
 - 工作流显式指定的 `hard_timeout_secs` 优先。分派前若发现总时限小于或等于显式等待窗口，界面会提示冲突。旧工作流副本可删除 `soft_timeout_secs` 和 `hard_timeout_secs` 两行以使用自动设置。
 - 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色、同一扇出项的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
 - 在会话日志里查看 `RoleStarted.detail` 中的 `hard_timeout_secs`。错误 `model/first_event` 表示首事件等待超时，`model/stream_idle` 表示输出中断过久，`workflow/dispatch_budget` 表示分派总预算不足。

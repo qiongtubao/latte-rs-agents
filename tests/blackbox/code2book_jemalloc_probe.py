@@ -26,7 +26,11 @@ static int allocations(void) {
     size_t len = sizeof(enabled);
     if (probe_mallctl("opt.tcache", &enabled, &len, NULL, 0)) return 1;
     printf("opt.tcache=%d\n", enabled);
-    if (enabled && probe_mallctl("thread.tcache.flush", NULL, NULL, NULL, 0)) return 2;
+    if (enabled) {
+        phase = -1;
+        if (probe_mallctl("thread.tcache.flush", NULL, NULL, NULL, 0)) return 2;
+        phase = 0;
+    }
     for (phase = 1; phase <= 2; phase++) {
         void *p = probe_malloc(64);
         if (!p) return 3;
@@ -97,17 +101,24 @@ def run(root, tmp):
     header = root / "include/jemalloc/internal/jemalloc_internal_inlines_c.h"
     allocator = root / "src/jemalloc.c"
     returns = sites(header, "fastpath_success_finish(tsd,")
+    free_fallback = sites(allocator, "free_default(ptr);")
+    if len(free_fallback) != 1:
+        raise RuntimeError(f"Unexpected je_free sites: {free_fallback}")
     cached = sites(allocator, "if (!cache_bin_dalloc_easy(bin, ptr))")
     success = sites(allocator, "*tsd_thread_deallocatedp_get(tsd) = deallocated_after;")
     if (len(returns), len(cached), len(success)) != (2, 1, 1):
         raise RuntimeError(f"Unexpected inline sites: {returns}, {cached}, {success}")
-    observed = ["probe_malloc", "probe_free", "je_tcache_alloc_small_hard",
+    observed = ["probe_mallctl", "je_ctl_byname", "thread_tcache_flush_ctl", "je_tcache_flush",
+                "arena_slab_reg_alloc_batch", "arena_slab_reg_alloc",
+                "probe_malloc", "probe_free", "je_tcache_alloc_small_hard",
                 "je_arena_cache_bin_fill_small", "je_arena_malloc_hard", "arena_malloc_small",
                 "arena_dalloc_no_tcache", "je_arena_dalloc_small", "je_arena_handle_deferred_work",
                 "arena_decay_dirty", "pac_decay_stashed",
                 "je_extent_purge_lazy_wrapper", "je_extent_dalloc_wrapper"]
     points = {symbol: symbol for symbol in observed}
     points.update(dict.fromkeys(returns, "fastpath_success_finish"))
+    points["free_fastpath"] = "free_fastpath"
+    points[free_fallback[0]] = "free_default"
     points[cached[0]] = "cache_bin_dalloc_easy"
     points[success[0]] = "cached_free_success"
     commands = tmp / "breakpoints"
@@ -156,15 +167,18 @@ def run(root, tmp):
                 setup("uncached_free", "je_free", "arena_dalloc_no_tcache")}
     if enabled != {"tcache:true"} or disabled != {"tcache:false"}:
         raise AssertionError(f"Unexpected cache settings: {enabled}, {disabled}")
-    cached_hits = ["1 probe_malloc", "1 je_tcache_alloc_small_hard", "1 je_arena_cache_bin_fill_small",
-                   "1 probe_free", "1 cache_bin_dalloc_easy", "1 cached_free_success",
+    cached_hits = ["-1 probe_mallctl", "-1 je_ctl_byname", "-1 thread_tcache_flush_ctl", "-1 je_tcache_flush",
+                   "1 probe_malloc", "1 je_tcache_alloc_small_hard", "1 je_arena_cache_bin_fill_small",
+                   "1 arena_slab_reg_alloc_batch", "1 probe_free", "1 free_fastpath", "1 cache_bin_dalloc_easy", "1 cached_free_success",
                    "2 probe_malloc", "2 fastpath_success_finish", "2 probe_free",
-                   "2 cache_bin_dalloc_easy", "2 cached_free_success"]
+                   "2 free_fastpath", "2 cache_bin_dalloc_easy", "2 cached_free_success"]
     verify("", cached_hits, ["opt.tcache=1"])
     verify(enabled.pop(), cached_hits, ["opt.tcache=1"])
     verify(disabled.pop(), [f"{i} {s}" for i in (1, 2) for s in
-           ("probe_malloc", "je_arena_malloc_hard", "arena_malloc_small", "probe_free",
-            "arena_dalloc_no_tcache", "je_arena_dalloc_small", "je_arena_handle_deferred_work")],
+           ("probe_malloc", "je_arena_malloc_hard", "arena_malloc_small",
+            "arena_slab_reg_alloc", "probe_free",
+            "free_fastpath", "free_default", "arena_dalloc_no_tcache",
+            "je_arena_dalloc_small", "je_arena_handle_deferred_work")],
            ["opt.tcache=0"])
     # Setting the delay to zero after free purges existing dirty pages.
     # It does not retroactively enter the slab release's deferred-work branch.
@@ -178,7 +192,7 @@ def run(root, tmp):
     for key, ms, wrapper, pages in [("lazy_purge", -1, "extent_purge_lazy_wrapper", 1),
                                      ("forced_purge", 0, "extent_dalloc_wrapper", 0)]:
         conf = setup(key, "pac_decay_stashed", wrapper)
-        verify(conf, released + ["2 pac_decay_stashed", f"2 je_{wrapper}"],
+        verify(conf, released + ["2 probe_mallctl", "2 je_ctl_byname", "2 pac_decay_stashed", f"2 je_{wrapper}"],
                ["dirty_decay_ms=-1", f"muzzy_decay_ms={ms}", "pdirty=0", f"pmuzzy={pages}"], "decay")
     if cases:
         raise AssertionError(f"Untested experiments: {sorted(cases)}")

@@ -114,6 +114,47 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
     })
 }
 
+fn collect_sites(
+    tree: &tree_sitter::Tree,
+    text: &str,
+    lang: &str,
+) -> (Vec<Site>, Vec<(usize, usize)>) {
+    let mut cursor = tree.walk();
+    let mut sites = Vec::new();
+    let mut candidates = Vec::new();
+    'visit: loop {
+        let node = cursor.node();
+        if lang == "c"
+            && node.is_error()
+            && node.start_position().column == 0
+            && candidates.len() < 32
+            && text[node.start_byte()..].starts_with("static ")
+        {
+            candidates.push((node.start_byte(), node.start_position().row));
+        }
+        if let Some(s) = site(cursor.node(), text, lang) {
+            if !(lang == "c"
+                && s.kind == Kind::Call
+                && cursor
+                    .node()
+                    .parent()
+                    .is_some_and(|p| p.kind() == "function_declarator"))
+            {
+                sites.push(s)
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'visit;
+            }
+        }
+    }
+    (sites, candidates)
+}
+
 pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
     let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let key = (lang.to_owned(), hash.as_ref().try_into().unwrap());
@@ -136,28 +177,47 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
         .set_language(&grammar.into())
         .map_err(|e| e.to_string())?;
     let tree = parser.parse(text, None).ok_or("源码解析中断")?;
-    let mut cursor = tree.walk();
-    let mut sites = Vec::new();
-    'visit: loop {
-        if let Some(s) = site(cursor.node(), text, lang) {
-            if !(lang == "c"
-                && s.kind == Kind::Call
-                && cursor
-                    .node()
-                    .parent()
-                    .is_some_and(|p| p.kind() == "function_declarator"))
-            {
-                sites.push(s)
-            }
-        }
-        if cursor.goto_first_child() {
+    let (mut sites, candidates) = collect_sites(&tree, text, lang);
+    // Standalone macro invocations can swallow the following C definition
+    // into an erroneous argument list. Reparse only bounded, unindented
+    // static definitions beginning at an actual parser error. Keep source
+    // coordinates and require an independently valid, complete function.
+    for (offset, row) in candidates {
+        let tail = &text.as_bytes()[offset..];
+        let Some(end) = tail[..tail.len().min(16384)]
+            .windows(2)
+            .position(|w| w == b"\n}")
+        else {
+            continue;
+        };
+        let body = &text[offset..offset + end + 2];
+        let Some(local) = parser.parse(body, None) else {
+            continue;
+        };
+        let root = local.root_node();
+        if root.has_error()
+            || root.named_child_count() != 1
+            || !root
+                .named_child(0)
+                .is_some_and(|n| n.kind() == "function_definition")
+        {
             continue;
         }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                break 'visit;
-            }
+        let (mut recovered, _) = collect_sites(&local, body, lang);
+        if !matches!(recovered.first(), Some(s) if s.kind == Kind::Definition && s.bytes == (0..body.len()))
+        {
+            continue;
         }
+        for item in &mut recovered {
+            item.start += row;
+            item.end += row;
+            item.bytes.start += offset;
+            item.bytes.end += offset;
+            item.head_end += offset;
+        }
+        sites.retain(|s| s.bytes.start < offset || s.bytes.start >= offset + body.len());
+        let index = sites.partition_point(|s| s.bytes.start < offset);
+        sites.splice(index..index, recovered);
     }
     let sites = Arc::new(sites);
     if sites.len() <= 16_384 {
@@ -218,6 +278,36 @@ pub(crate) fn functions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn c_macro_sequence_preserves_following_function_and_call_offsets() {
+        let src = "GEN(foo, get(tsd), size_t *)\nGEN(bar, get(tsd), size_t *)\n\nstatic int\nfirst(int n) {\n    return n;\n}\n\nstatic int\nflush(int n) {\n    clear(n);\n    return 0;\n}\n";
+        let sites = index("c", src).unwrap();
+        let defs: Vec<_> = sites
+            .iter()
+            .filter(|s| s.kind == Kind::Definition && s.name == "flush")
+            .collect();
+        assert_eq!(defs.len(), 1, "{sites:?}");
+        let def = defs[0];
+        assert_eq!((def.start, def.end), (9, 13));
+        assert_eq!(
+            &src[def.bytes.start..def.head_end],
+            "static int\nflush(int n) "
+        );
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|s| s.kind == Kind::Call && s.name == "clear" && s.start == 11)
+                .count(),
+            1
+        );
+        let truncated = index("c", src.trim_end_matches(['}', '\n'])).unwrap();
+        assert!(
+            !truncated
+                .iter()
+                .any(|s| s.name == "flush" && s.kind == Kind::Definition)
+        );
+    }
+
     #[test]
     fn c_prefix_attributes_do_not_replace_the_function_name() {
         let text =

@@ -1,7 +1,7 @@
 # Only enforce a group if the book promises the operation. Resolve all locations from Git.
 markers = ["src/jemalloc.c", "include/jemalloc/jemalloc_defs.h.in", "include/jemalloc/internal/arena_inlines_b.h"]
 identify = ["je_malloc", "je_free", "arena_malloc_small"]
-navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "je_mallctl"]
+navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "ticker_geom_ticks", "ticker_geom_fixup", "je_mallctl", "ctl_byname"]
 [[groups]]
 terms = ["malloc", "je_malloc"]
 entry = "je_malloc"
@@ -10,7 +10,7 @@ cases = [
  { case_id = "warm_cache_hit", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 清空当前线程缓存。同线程申请并释放一个 64 字节对象后，再次申请 64 字节", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "在第二次申请时检查 imalloc_fastpath 内两个 fastpath_success_finish 调用点，预期命中其中一个并直接返回" }, expected = { symbol = "fastpath_success_finish", executed = true } },
  { case_id = "empty_cache_miss", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "首次申请时预期两个 fastpath_success_finish 调用点均未命中，检查是否进入 tcache_alloc_small_hard 补货" }, expected = { symbol = "fastpath_success_finish", executed = false } },
 ]
-experiment = "显式启用线程缓存后同线程预热并复用同一尺寸，比较空缓存首次申请。记录快路径是否成功返回。"
+experiment = "显式启用线程缓存后同线程预热并复用同一尺寸，比较空缓存首次申请。两个 fastpath_success_finish 调用点都是成功出口。空缓存首次申请时两处均不命中，检查是否转入 fallback_alloc。"
 edges = [
  ["je_malloc", "imalloc_fastpath"],
  ["imalloc_fastpath", "sz_size2index_usize_fastpath"],
@@ -26,14 +26,16 @@ cases = [
  { case_id = "cache_refill", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
  { case_id = "cache_bypass", action = "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small" }, expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
-experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。"
+experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。"
 edges = [
  ["arena_malloc", "tcache_alloc_small"],
  ["tcache_alloc_small", "tcache_alloc_small_hard"],
  ["tcache_alloc_small_hard", "arena_cache_bin_fill_small"],
+ ["arena_cache_bin_fill_small", "arena_slab_reg_alloc_batch"],
  ["arena_malloc", "arena_malloc_hard"],
  ["arena_malloc_hard", "arena_malloc_small"],
  ["arena_malloc_small", "arena_bin_malloc_no_fresh_slab"],
+ ["arena_bin_malloc_no_fresh_slab", "arena_slab_reg_alloc"],
  ["arena_slab_reg_alloc", "bitmap_sfu"],
 ]
 [[groups]]
@@ -43,7 +45,7 @@ cases = [
  { case_id = "cached_free", action = "确认 opt.tcache 开启并调用 thread.tcache.flush，在同线程申请并释放一个 64 字节对象，再申请同尺寸对象，跟踪第二次释放", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期在 free_fastpath 内调用 cache_bin_dalloc_easy 并成功回填，未进入 arena_dalloc_no_tcache" }, expected = { symbol = "cache_bin_dalloc_easy", executed = true } },
  { case_id = "uncached_free", action = "用 mallctl 确认 opt.tcache 关闭，在同线程申请并释放一个 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期绕过 free_fastpath 中的 cache_bin_dalloc_easy，命中 arena_dalloc_no_tcache 后进入 arena_dalloc_small" }, expected = { symbol = "arena_dalloc_no_tcache", executed = true } },
 ]
-experiment = "比较启用缓存时的回填和禁用缓存时的释放路径，检查是否实际进入 arena。"
+experiment = "两组都先调用 free_fastpath。比较成功回填后返回与禁用缓存时失败后继续调用 free_default，检查是否实际进入 arena。"
 edges = [
  ["free_fastpath", "cache_bin_dalloc_easy"],
  ["je_free", "free_fastpath"],
@@ -67,7 +69,7 @@ cases = [
  { case_id = "lazy_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1", observe = "在 pac_decay_stashed 中检查 try_muzzy 为真并命中 extent_purge_lazy_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy，是否增加取决于惰性清理是否成功" }, expected = { symbol = "extent_purge_lazy_wrapper", executed = true } },
  { case_id = "forced_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:0", observe = "在 pac_decay_stashed 中检查 try_muzzy 为假并命中 extent_dalloc_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy 仍为零，命中断点不能证明内存已归还操作系统" }, expected = { symbol = "extent_dalloc_wrapper", executed = true } },
 ]
-experiment = "区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
+experiment = "try_muzzy 还要求 fully_decay 为假，比较前先检查该参数。区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
 edges = [
  ["pac_dalloc_impl", "ecache_dalloc"],
  ["arena_decay_ticks", "arena_decay"],
@@ -77,10 +79,19 @@ edges = [
 [[groups]]
 terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_dalloc_small"]
 requires = "free"
+experiment = "核对 arena_dalloc_no_tcache 的分支条件 alloc_ctx.slab，区分 szind 断言。跟踪 bitmap_unset 后空闲计数的变化，空 slab 判定看 nfree 与 nregs 是否相等。"
 edges = [
  ["arena_dalloc", "arena_dalloc_no_tcache"],
  ["arena_dalloc_no_tcache", "arena_dalloc_small"],
  ["arena_dalloc_small", "arena_dalloc_bin"],
  ["arena_dalloc_bin_locked_step", "bitmap_unset"],
  ["arena_dalloc_bin_locked_step", "arena_dalloc_bin_locked_handle_newly_empty"],
+]
+
+[[groups]]
+terms = ["thread.tcache.flush", "thread_tcache_flush_ctl"]
+experiment = "先用 mallctl 读取 opt.tcache，确保线程缓存可用。经 ctl_byname 查找 thread.tcache.flush，跟踪处理函数调用 tcache_flush。若解释选项实现，另查 src/ctl.c 中 CTL_RO_NL_GEN(opt_tcache, opt_tcache, bool) 的宏展开。"
+edges = [
+ ["je_mallctl", "ctl_byname"],
+ ["thread_tcache_flush_ctl", "tcache_flush"],
 ]

@@ -370,6 +370,14 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
                     });
                 }
             }
+            crate::trace::TraceEvent::FallbackTriggered {
+                meta, from_model, to_model: Some(to), cause_kind, ..
+            } => {
+                let cause = cause_kind.as_ref().map_or("unknown", |kind| kind.label());
+                let _ = self.event_tx.send(ChatEvent::Status {
+                    message: format!("{} 的模型从 {from_model} 切换到 {to}（{cause}）", meta.role),
+                });
+            }
             crate::trace::TraceEvent::ModelCallSlow {
                 meta,
                 model_id,

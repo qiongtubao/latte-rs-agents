@@ -181,6 +181,58 @@ impl DispatchTimeBudget {
     }
 }
 
+// Defer reporting until the next request is actually admitted. Entries on
+// cooldown or with blocked credentials are not the destination of a switch.
+#[derive(Default)]
+struct ChainTrace<'a> {
+    target: Option<(&'a dyn crate::trace::TraceSink, &'a crate::trace::TraceMeta)>,
+    previous: Option<(String, crate::trace::ModelErrorKind)>,
+}
+
+impl<'a> ChainTrace<'a> {
+    fn new(sink: &'a dyn crate::trace::TraceSink, meta: &'a crate::trace::TraceMeta) -> Self {
+        Self { target: Some((sink, meta)), previous: None }
+    }
+
+    fn failed(&mut self, model: &str, error: &AiError) {
+        use crate::trace::ModelErrorKind;
+        if self.target.is_none() {
+            return;
+        }
+        let mut kind = ModelErrorKind::from(error);
+        // Keep the category and HTTP status, never copy a provider response
+        // (which may contain request data) into the fallback record.
+        match &mut kind {
+            ModelErrorKind::Http { message, .. } | ModelErrorKind::Stream { message }
+            | ModelErrorKind::Serde { message } | ModelErrorKind::Config { message }
+            | ModelErrorKind::Other { message } => message.clear(),
+            _ => {}
+        }
+        self.previous = Some((model.to_owned(), kind));
+    }
+
+    fn starting(&mut self, next: &str) {
+        use crate::trace::{FallbackReason, TraceEvent};
+        let (Some((sink, meta)), Some((from, cause))) = (self.target, self.previous.take()) else {
+            return;
+        };
+        if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot()
+            .filter(|s| s.model_id == from)
+        {
+            sink.emit(TraceEvent::ModelProgress {
+                meta: meta.refreshed(), event: "before_fallback".into(), snapshot,
+            });
+        }
+        sink.emit(TraceEvent::FallbackTriggered {
+            meta: meta.refreshed(),
+            from_model: from,
+            to_model: Some(next.to_owned()),
+            reason: FallbackReason::RetryableFailure,
+            cause_kind: Some(cause),
+        });
+    }
+}
+
 // ─── ModelClient ──────────────────────────────────────────────────────────
 
 /// A single model in an agent's fallback chain, with its own cooldown
@@ -405,7 +457,7 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
     ) -> AgentResult<Completion> {
-        self.chat_with_budget(messages, params, wait, None).await
+        self.chat_with_budget(messages, params, wait, None, ChainTrace::default()).await
     }
 
     async fn chat_with_budget(
@@ -414,6 +466,7 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
         budget: Option<&DispatchTimeBudget>,
+        mut trace: ChainTrace<'_>,
     ) -> AgentResult<Completion> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
@@ -459,12 +512,16 @@ impl Agent {
             if let Some(budget) = budget {
                 budget.admit_model_request().await?;
             }
+            trace.starting(&mc.model.id);
             match mc.client.chat(messages, p).await {
                 Ok(c) => {
                     if let Some(reason) = completion_rejection_reason(&c) {
                         // 空产出、纯思维链、缺失终止原因都不是可提交结果。
                         // 按模型局部失败处理：短冷却后沿链尝试下一个模型。
                         tried.push(mc.model.id.clone());
+                        trace.previous = Some((mc.model.id.clone(), crate::trace::ModelErrorKind::Other {
+                            message: reason.into(),
+                        }));
                         failures.push((mc.model.id.clone(), reason.into()));
                         mc.set_cooldown(Duration::from_secs(5));
                         continue;
@@ -476,6 +533,7 @@ impl Agent {
                     return Err(error.into());
                 }
                 Err(e) => {
+                    trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
                     if crate::billing::is_billing_error(&e) {
                         // 不设冷却：冷却挂在本 Agent 上，新建的 Agent 会再撞一次；
@@ -593,7 +651,7 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
     ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
-        self.chat_stream_with_budget(messages, params, None).await
+        self.chat_stream_with_budget(messages, params, None, ChainTrace::default()).await
     }
 
     async fn chat_stream_with_budget(
@@ -601,6 +659,7 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
         budget: Option<&DispatchTimeBudget>,
+        mut trace: ChainTrace<'_>,
     ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
@@ -645,12 +704,14 @@ impl Agent {
             if let Some(budget) = budget {
                 budget.admit_model_request().await?;
             }
+            trace.starting(&mc.model.id);
             match mc.client.chat_stream(messages, p).await {
                 Ok(rx) => {
                     self.note_served(mc);
                     return Ok(rx);
                 }
                 Err(e) => {
+                    trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
                     if crate::billing::is_billing_error(&e) {
                         crate::billing::mark(&mc.model, &e.to_string());
@@ -5910,6 +5971,7 @@ impl AgentRunner {
                                 &messages,
                                 chat_params.as_ref(),
                                 self.dispatch_deadline.as_ref(),
+                                ChainTrace::new(self.sink.as_ref(), &meta),
                             )
                             .await
                         {
@@ -6124,6 +6186,7 @@ impl AgentRunner {
                                 WaitPolicy::WaitAndRetry
                             },
                             self.dispatch_deadline.as_ref(),
+                            ChainTrace::new(self.sink.as_ref(), &meta),
                         );
                         tokio::pin!(chat);
                         let mut pause_wait = Box::pin(async {
@@ -9554,22 +9617,38 @@ mod tests {
             test_role(),
             vec![
                 model_at(&primary, "primary"),
+                model_at(&fallback, "cooling"),
                 model_at(&fallback, "fallback"),
             ],
             GenerateParams::default(),
         )
         .unwrap();
 
-        let resp = agent
-            .chat(&[Message::user("hi")], None, WaitPolicy::NoWait)
-            .await
+        use crate::trace::{MemorySink, ModelErrorKind, TraceEvent, TraceMeta};
+        agent.model_chain[1].set_cooldown(Duration::from_secs(60));
+        let sink = MemorySink::new();
+        let probe = latte_ai::stream_probe::StreamProbe::default();
+        let resp = probe.scope(agent.chat_with_budget(
+            &[Message::user("hi")], None, WaitPolicy::NoWait, None,
+            ChainTrace::new(&sink, &TraceMeta::test_default()),
+        )).await
             .expect("fallback should succeed");
         assert_eq!(resp.content, "fallback won");
 
         // Primary should now be on cooldown.
         assert!(!agent.model_chain[0].is_available());
         // Fallback should still be available.
-        assert!(agent.model_chain[1].is_available());
+        assert!(agent.model_chain[2].is_available());
+        let events = sink.snapshot();
+        assert!(matches!(events.as_slice(), [
+            TraceEvent::ModelProgress { event, snapshot, .. },
+            TraceEvent::FallbackTriggered {
+                from_model, to_model: Some(next),
+                cause_kind: Some(ModelErrorKind::Http { status: 500, message }), ..
+            }
+        ] if event == "before_fallback" && snapshot.model_id == "primary"
+            && from_model == "primary" && next == "fallback" && message.is_empty()),
+            "{events:?}");
     }
 
     /// 400（payload 被主模型拒绝）不能让整条链当场作废：备用模型可能接受
@@ -10398,7 +10477,7 @@ mod tests {
             reserve_for_fallback: false,
         };
         let err = agent.chat_with_budget(
-            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget),
+            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(),
         ).await.expect_err("429 backoff cannot fit in the dispatch budget");
         assert!(matches!(err, AgentError::DispatchTimeBudget {
             phase: "model/cooldown", requests: 1, cause, ..
