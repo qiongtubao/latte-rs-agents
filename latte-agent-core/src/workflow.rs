@@ -12393,6 +12393,9 @@ async fn run_workflow_inner(
         }
         state.recover_legacy_exports(&ctx.cwd, wf, &topic)?;
         validate_parallel_launch(wf, &state, &ctx.merged)?;
+        if uses_dag {
+            recovery::refresh_completed_files(wf, &mut state, &topic, ctx)?;
+        }
         if ctx.root_wf_id.is_none() {
             reconciled_command_step = validate_reconciled_command(&ctx.cwd, rid, wf, &state, &topic)?;
             verified_write_steps = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
@@ -18578,6 +18581,19 @@ async fn run_dag_step(
     ))
 }
 
+fn dag_initial_vars(topic: &str, ctx: &WorkflowRunContext) -> HashMap<String, String> {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert("topic".into(), topic.to_string());
+    // 学习工作区根（会话目录下），learn_loop / doc_review_loop 的路径模板用它。
+    vars.insert("learn_root".into(), learn_root_rel(ctx));
+    // 契约式 topic（`slug=xxx` 逐行）：`key=value` 行注入 vars，
+    // 供 `fan_out.file` 等 `{{slug}}` 取用；不覆盖已有变量。
+    for (k, v) in parse_topic_kv(topic) {
+        vars.entry(k).or_insert(v);
+    }
+    vars
+}
+
 /// DAG engine: schedule steps into dependency waves and run each wave's
 /// steps concurrently. Independent steps overlap; `depends_on` edges
 /// serialize. Each step gets a fresh runner (no shared conversation
@@ -18636,15 +18652,7 @@ async fn run_workflow_dag(
         Arc::new(engine)
     });
 
-    let mut vars: HashMap<String, String> = HashMap::new();
-    vars.insert("topic".into(), topic.to_string());
-    // 学习工作区根（会话目录下），learn_loop / doc_review_loop 的路径模板用它。
-    vars.insert("learn_root".into(), learn_root_rel(ctx));
-    // 契约式 topic（`slug=xxx` 逐行）：`key=value` 行注入 vars，
-    // 供 `fan_out.file` 等 `{{slug}}` 取用；不覆盖已有变量。
-    for (k, v) in parse_topic_kv(topic) {
-        vars.entry(k).or_insert(v);
-    }
+    let mut vars = dag_initial_vars(topic, ctx);
     // step_id -> last_output, used to resolve the final return value.
     let mut outputs: HashMap<String, String> = HashMap::new();
     // output_key → 产出（原始文本），供嵌套调用方的 output_from 选取。
@@ -18698,7 +18706,7 @@ async fn run_workflow_dag(
                         let step = &wf.steps[idx];
                         let previous = state.fan_out_inputs.get(&step.id);
                         let has_items = state.fan_out.get(&step.id).is_some_and(|items| !items.is_empty());
-                        if (!repair_dag && done_steps.contains(step.id.as_str())) || (previous.is_none() && !has_items) {
+                        if previous.is_none() && (!has_items || (!repair_dag && done_steps.contains(step.id.as_str()))) {
                             continue;
                         }
                         let Some(fan_out) = &step.fan_out else { continue };
@@ -26970,6 +26978,85 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
             1,
             "返工目标必须真跑一次（被续跑跳过就是 0 次）"
         );
+    }
+
+    #[tokio::test]
+    async fn completed_fan_out_resume_rechecks_artifacts_before_reusing_consumers() {
+        let mut wf: WorkflowDef = toml::from_str(r#"
+name = "learn_book_pages"
+[[steps]]
+id = "seed"
+role = "worker"
+task = "seed"
+output_key = "folder"
+[[steps]]
+id = "detail"
+role = "worker"
+depends_on = ["seed"]
+task = "DETAIL={{item_id}}"
+output_key = "collected"
+[steps.fan_out]
+file = "{{folder}}/items.json"
+skip_fresh = "{{folder}}/{{item_id}}.txt"
+[[steps]]
+id = "summary"
+role = "worker"
+depends_on = ["detail"]
+task = "SUMMARY {{collected}}"
+output_key = "report"
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let out = cwd.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("items.json"), r#"{"knowledge_points":[{"id":"a"},{"id":"b"}]}"#).unwrap();
+        std::fs::write(out.join("a.txt"), "A").unwrap();
+        std::fs::write(out.join("b.txt"), "B").unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("updated")))
+            .mount(&server).await;
+        let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+        let id = "wf-completed";
+        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        log.record_step("seed", Some("folder"), "out");
+        log.record_step("detail", Some("collected"), "A\n\nB");
+        log.record_step("summary", Some("report"), "original");
+        let (_, same) = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap();
+        assert_eq!(same["report"], "original");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        std::fs::write(out.join("b.txt"), "new B").unwrap();
+        let (_, changed) = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap();
+        assert_eq!(changed["collected"], "A\n\nnew B");
+        assert_eq!(changed["report"], "updated");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        std::fs::remove_file(out.join("b.txt")).unwrap();
+        let (_, missing) = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap();
+        assert_eq!(missing["collected"], "A\n\nupdated");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+
+        // A completed ordinary fan-out must still match its original ordered input.
+        wf.name = "generic_items".into();
+        wf.steps[1].fan_out.as_mut().unwrap().skip_fresh = None;
+        for step in &mut wf.steps {
+            step.max_tool_calls = Some(0);
+        }
+        let id = "wf-generic";
+        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        log.record_step("seed", Some("folder"), "out");
+        let vars = HashMap::from([("folder".to_string(), "out".to_string())]);
+        let items = load_fan_out_items(wf.steps[1].fan_out.as_ref().unwrap(), &vars, cwd).unwrap();
+        write_checkpoint_line(cwd, id, &CheckpointRecord::FanOutInput {
+            wf_id: id.into(), step_id: "detail".into(),
+            digest: crate::step_journal::parallel_input_digest(&items),
+        }, true).unwrap();
+        log.record_step("detail", Some("collected"), "A\n\nB");
+        std::fs::write(out.join("items.json"), r#"{"knowledge_points":[{"id":"b"},{"id":"a"}]}"#).unwrap();
+        let err = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap_err();
+        assert!(err.contains("扇出输入已变化"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
