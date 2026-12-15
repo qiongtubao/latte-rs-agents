@@ -18611,6 +18611,26 @@ fn dag_step_enabled(
     step.is_enabled(topic, &wf.render_task(step, &probe))
 }
 
+// A saved result is available for reuse immediately, but its variables only
+// become visible to later waves. Apply the same rule after a backward jump.
+fn publish_dag_wave(
+    wf: &WorkflowDef,
+    wave: &[usize],
+    outputs: &HashMap<String, String>,
+    exports: &HashMap<String, HashMap<String, String>>,
+    vars: &mut HashMap<String, String>,
+) {
+    for &idx in wave {
+        let step = &wf.steps[idx];
+        if let (Some(key), Some(output)) = (&step.output_key, outputs.get(&step.id)) {
+            vars.insert(key.clone(), crate::controller::strip_review_annotation(output));
+        }
+        if let Some(values) = exports.get(&step.id) {
+            vars.extend(values.clone());
+        }
+    }
+}
+
 /// DAG engine: schedule steps into dependency waves and run each wave's
 /// steps concurrently. Independent steps overlap; `depends_on` edges
 /// serialize. Each step gets a fresh runner (no shared conversation
@@ -18672,32 +18692,21 @@ async fn run_workflow_dag(
     let mut vars = dag_initial_vars(topic, ctx);
     // step_id -> last_output, used to resolve the final return value.
     let mut outputs: HashMap<String, String> = HashMap::new();
-    // output_key → 产出（原始文本），供嵌套调用方的 output_from 选取。
-    let mut keyed: HashMap<String, String> = HashMap::new();
-    // 断点续跑：已完成 step 预填 outputs/vars（视为依赖已满足），
-    // wave 调度时跳过，不再 spawn。learn_loop 的 doc_review 若还欠
-    // 一轮返工，不放进 done 集合（与串行引擎同一条规则）。
+    let mut exports = HashMap::<String, HashMap<String, String>>::new();
     let rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
     // Retained rejection receipts are repair input, not accepted branch outputs.
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if let Some(state) = resume {
-        for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
-            if state.rework_routes.contains_key(step_id) {
+        for (index, (step_id, _, output)) in state.completed.iter().enumerate() {
+            if state.rework_routes.contains_key(step_id) || rework_pending.contains(step_id) {
                 continue;
             }
-            if !rework_pending.contains(step_id.as_str()) {
-                done_steps.insert(step_id.as_str());
-                state.restore_exports(index, &mut vars);
-            }
+            done_steps.insert(step_id.as_str());
             outputs.insert(step_id.clone(), output.clone());
-            if let Some(key) = output_key {
-                vars.insert(
-                    key.clone(),
-                    crate::controller::strip_review_annotation(output),
-                );
-                keyed.insert(key.clone(), output.clone());
+            if state.exports.contains_key(&index) {
+                state.restore_exports(index, exports.entry(step_id.clone()).or_default());
             }
         }
     }
@@ -18783,7 +18792,7 @@ async fn run_workflow_dag(
                 bool, // tolerated item failure
             );
             let mut set: JoinSet<Result<DagStepOk, (String, StepFail)>> = JoinSet::new();
-            let mut carried_fan_out: Vec<(usize, Option<String>, String)> = Vec::new();
+            let mut wave_results = Vec::new();
             // fan_out step 下标 → 派发的元素个数；全部完成才记一次 checkpoint。
             let mut fan_out_expected: HashMap<usize, usize> = HashMap::new();
             let mut fan_out_failures = HashMap::<usize, usize>::new();
@@ -18792,8 +18801,6 @@ async fn run_workflow_dag(
             let mut completed_branches = Vec::new();
             // outline 开跑前的引擎返工单。模型改成 FULL 时，本 wave 收口前写回。
             let mut feedback_guards: Vec<EngineFeedbackGuard> = Vec::new();
-            // MODE: PATCH 且没有点名章节时，write_chapter 不派发，但仍要记完成。
-            let mut patch_only_notes: Vec<(usize, Option<String>, String)> = Vec::new();
             for &idx in wave {
                 if done_steps.contains(wf.steps[idx].id.as_str()) || settled.contains(&idx) {
                     continue;
@@ -18810,10 +18817,7 @@ async fn run_workflow_dag(
                         ),
                     });
                     let exports = StepExports::capture(wf, step, &vars, "", None);
-                    if let Some(key) = &step.output_key {
-                        vars.insert(key.clone(), String::new());
-                        keyed.insert(key.clone(), String::new());
-                    }
+                    outputs.insert(step.id.clone(), String::new());
                     ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
                     continue;
                 }
@@ -18834,8 +18838,8 @@ async fn run_workflow_dag(
                                 wf.steps[idx].output_key.as_deref(),
                                 &note,
                             );
-                            outputs.insert(wf.steps[idx].id.clone(), note.clone());
-                            patch_only_notes.push((idx, wf.steps[idx].output_key.clone(), note));
+                            outputs.insert(wf.steps[idx].id.clone(), note);
+                            wave_results.push(idx);
                             continue;
                         }
                         feedback_guards.push(guard);
@@ -18942,8 +18946,8 @@ async fn run_workflow_dag(
                         wf.steps[idx].output_key.as_deref(),
                         &note,
                     );
-                    outputs.insert(wf.steps[idx].id.clone(), note.clone());
-                    patch_only_notes.push((idx, wf.steps[idx].output_key.clone(), note));
+                    outputs.insert(wf.steps[idx].id.clone(), note);
+                    wave_results.push(idx);
                     continue;
                 }
                 if wf.steps[idx].fan_out.is_some()
@@ -18958,8 +18962,8 @@ async fn run_workflow_dag(
                         .join("\n\n");
                     let step = &wf.steps[idx];
                     ckpt.record_step(&step.id, step.output_key.as_deref(), &joined);
-                    outputs.insert(step.id.clone(), joined.clone());
-                    carried_fan_out.push((idx, step.output_key.clone(), joined));
+                    outputs.insert(step.id.clone(), joined);
+                    wave_results.push(idx);
                     continue;
                 }
                 if wf.steps[idx].fan_out.is_some() {
@@ -19113,9 +19117,6 @@ async fn run_workflow_dag(
             // Collect the whole wave; merge outputs into `vars` only
             // after every step in the wave has finished (they were all
             // independent and read the same pre-wave snapshot).
-            let mut wave_results: Vec<(usize, Option<String>, String)> = carried_fan_out;
-            let mut wave_exports: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
             let mut wave_timeout = None;
             let mut wave_failure = None;
             while let Some(joined) = set.join_next().await {
@@ -19157,8 +19158,8 @@ async fn run_workflow_dag(
                             let joined = got.iter().map(|(_, output)| output.as_str()).collect::<Vec<_>>().join("\n\n");
                             ckpt.record_step(&step_id, output_key.as_deref(), &joined);
                             completed_branches.push((step_id.clone(), None));
-                            outputs.insert(step_id, joined.clone());
-                            wave_results.push((step_idx, output_key, joined));
+                            outputs.insert(step_id, joined);
+                            wave_results.push(step_idx);
                         } else {
                             if step_id == "outline" {
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
@@ -19170,9 +19171,13 @@ async fn run_workflow_dag(
                                     StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported)));
                                 completed_branches.push((step_id.clone(), None));
                             }
-                            wave_exports.extend(exported);
-                            outputs.insert(step_id, out.clone());
-                            wave_results.push((step_idx, output_key, out));
+                            if !exported.is_empty() {
+                                exports.insert(step_id.clone(), exported.into_iter().map(|(key, value)| {
+                                    (key, crate::controller::strip_review_annotation(&value))
+                                }).collect());
+                            }
+                            outputs.insert(step_id, out);
+                            wave_results.push(step_idx);
                         }
                     }
                     _ if wave_timeout.is_some() || wave_failure.is_some() => {
@@ -19231,20 +19236,7 @@ async fn run_workflow_dag(
                 remember_timeout(answer_log, timeout, true);
                 return WfOutcome::step_failed(step_id, message);
             }
-            wave_results.extend(patch_only_notes);
-            for (_sidx, output_key, out) in &wave_results {
-                if let Some(key) = output_key {
-                    // 监察批注不进 vars（同串行引擎）。
-                    vars.insert(key.clone(), crate::controller::strip_review_annotation(out));
-                    keyed.insert(key.clone(), out.clone());
-                }
-            }
-            // export：嵌套 step 带出的子流程中间产物进父级 vars，
-            // 下游 step 用 {{父级变量名}} 取用。只进 vars 不进 keyed
-            // （见 `WorkflowStepDef::export`）。
-            for (var, value) in wave_exports {
-                vars.insert(var, crate::controller::strip_review_annotation(&value));
-            }
+            publish_dag_wave(wf, wave, &outputs, &exports, &mut vars);
 
             // loop_until 返工判定：wave 整体 join 后才评估（不打断同
             // wave 仍在跑的兄弟 step）。产出不满足条件的 step 把产出
@@ -19253,12 +19245,13 @@ async fn run_workflow_dag(
             // 3、硬上限 10，耗尽才 failed——实测实锤：gate 的
             // 合法 REJECT 此前被契约直接判死，零返工）。
             // JoinSet completion order must not decide whose feedback wins.
-            wave_results.sort_by_key(|(index, _, _)| *index);
+            wave_results.sort_unstable();
             let mut affected = std::collections::HashSet::new();
             let mut jump_back: Option<usize> = None;
             let mut rework_notes: Vec<String> = Vec::new();
-            for (sidx, _key, out) in &wave_results {
-                let step = &wf.steps[*sidx];
+            for sidx in wave_results {
+                let step = &wf.steps[sidx];
+                let out = &outputs[&step.id];
                 let Some(cond) = &step.loop_until else {
                     continue;
                 };
@@ -19297,16 +19290,12 @@ async fn run_workflow_dag(
                         replayed.insert(i);
                         done_steps.remove(wf.steps[i].id.as_str());
                         outputs.remove(wf.steps[i].id.as_str());
-                        if let Some(key) = &wf.steps[i].output_key {
-                            vars.remove(key);
-                            keyed.remove(key);
-                        }
-                        // export 出去的中间产物同样要作废：留着旧的
-                        // survey/证据，返工后的下游会拿新方案去对旧证据。
-                        for var in wf.steps[i].export.keys() {
-                            vars.remove(var);
-                        }
+                        exports.remove(&wf.steps[i].id);
                     }
+                }
+                vars = dag_initial_vars(topic, ctx);
+                for earlier in &waves[..target_wave] {
+                    publish_dag_wave(wf, earlier, &outputs, &exports, &mut vars);
                 }
                 wave_idx = target_wave;
                 continue;
@@ -19323,6 +19312,10 @@ async fn run_workflow_dag(
         .and_then(|s| outputs.get(&s.id))
         .cloned()
         .unwrap_or_default();
+    // Child exports are private variables, not public workflow outputs.
+    let keyed = wf.steps.iter().filter_map(|step| {
+        Some((step.output_key.clone()?, outputs.remove(&step.id)?))
+    }).collect();
     WfOutcome::Ok(final_out, keyed)
 }
 
@@ -26017,7 +26010,7 @@ id = "failed"
 role = "worker"
 tools = ["read"]
 depends_on = ["prep"]
-task = "RETRY_FAILED"
+task = "RETRY_FAILED {{saved_peer}}"
 output_key = "recovered"
 [[steps]]
 id = "peer"
@@ -26035,7 +26028,7 @@ task = "JOIN {{recovered}} {{saved_peer}}"
 "#).unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let wf_id = "wf-old_peer-100";
-        let log = CheckpointLog::new(cwd.path(), wf_id, &wf.name, "original", [], None);
+        let log = CheckpointLog::new(cwd.path(), wf_id, &wf.name, "saved_peer=initial", [], None);
         log.record_step("prep", None, "prepared");
         log.record_step("peer", Some("saved_peer"), "peer kept");
         append_checkpoint(cwd.path(), wf_id, &CheckpointRecord::Failure {
@@ -26059,7 +26052,9 @@ task = "JOIN {{recovered}} {{saved_peer}}"
         }
         let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
         assert_eq!(run_workflow_resume(&wf, "", &ctx, wf_id).await.unwrap(), "done");
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("RETRY_FAILED initial"));
 
         // A malformed complete row is not a torn append.
         {
@@ -27068,11 +27063,17 @@ task = "DETAIL={{item_id}}"
 output_key = "collected"
 [steps.fan_out]
 file = "{{folder}}/items.json"
-skip_fresh = "{{folder}}/{{item_id}}.txt"
+skip_fresh = "{{folder}}/{{item_id}}.{{suffix}}"
+[[steps]]
+id = "peer"
+role = "worker"
+depends_on = ["seed"]
+task = "peer"
+output_key = "suffix"
 [[steps]]
 id = "summary"
 role = "worker"
-depends_on = ["detail"]
+depends_on = ["detail", "peer"]
 task = "SUMMARY {{collected}}"
 output_key = "report"
 "#).unwrap();
@@ -27089,8 +27090,9 @@ output_key = "report"
             .mount(&server).await;
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
         let id = "wf-completed";
-        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        let log = CheckpointLog::new(cwd, id, &wf.name, "suffix=txt", vec![], None);
         log.record_step("seed", Some("folder"), "out");
+        log.record_step("peer", Some("suffix"), "other");
         log.record_step("detail", Some("collected"), "A\n\nB");
         log.record_step("summary", Some("report"), "original");
         let (_, same) = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap();
@@ -27123,6 +27125,7 @@ output_key = "report"
             wf_id: id.into(), step_id: "detail".into(),
             digest: crate::step_journal::parallel_input_digest(&items),
         }, true).unwrap();
+        log.record_step("peer", Some("suffix"), "other");
         log.record_step("detail", Some("collected"), "A\n\nB");
         std::fs::write(out.join("items.json"), r#"{"knowledge_points":[{"id":"b"},{"id":"a"}]}"#).unwrap();
         let err = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap_err();
@@ -27865,7 +27868,7 @@ loop_back_to = "draft"
 name = "parallel_reviews"
 [[steps]]
 id = "draft"
-task = "WRITE_DRAFT"
+task = "WRITE_DRAFT {{peer}}"
 role = "worker"
 max_tool_calls = 0
 output_key = "draft"
@@ -27941,6 +27944,7 @@ depends_on = ["first", "second", "peer"]
         assert_eq!(bodies.iter().filter(|b| b.contains("INDEPENDENT_PEER")).count(), 1);
         let drafts: Vec<_> = bodies.iter().filter(|b| b.contains("WRITE_DRAFT")).collect();
         assert_eq!(drafts.len(), 3);
+        assert!(drafts.iter().all(|body| body.contains("WRITE_DRAFT {{peer}}")), "{drafts:?}");
         for draft in &drafts[1..] {
             assert!(draft.find("fix-one").unwrap() < draft.find("fix-two").unwrap());
         }

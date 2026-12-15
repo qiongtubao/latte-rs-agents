@@ -146,45 +146,48 @@ pub(super) fn refresh_completed_files(
     let mut vars = dag_initial_vars(topic, ctx);
     let pending = dag_invalidated_steps(wf, state);
     let mut invalid = std::collections::HashSet::new();
-    for index in 0..state.completed.len() {
-        let (id, key, output) = &state.completed[index];
-        if pending.contains(id) || invalid.contains(id) {
-            continue;
-        }
-        let Some(step) = wf.steps.iter().find(|s| s.id == *id && s.output_key == *key) else {
-            continue;
-        };
-        if let Some(fan) = step.fan_out.as_ref().filter(|f| f.skip_fresh.is_some()) {
-            if dag_step_enabled(wf, step, &vars).0 {
-                let items = load_fan_out_items(fan, &vars, &ctx.cwd)?;
-                if state.fan_out_inputs.get(id).is_some_and(|digest| {
-                    digest != &crate::step_journal::parallel_input_digest(&items)
-                }) {
-                    return Err(format!("步骤 '{id}' 扇出输入已变化，不能复用原分支结果"));
-                }
-                let rejected = state.failed_fan_out.get(id);
-                let current = items.iter().map(|(item, _)| {
-                    if rejected.is_some_and(|failed| failed.contains_key(item)) {
-                        return None;
+    for wave in state.completed_waves(wf)? {
+        for &index in &wave {
+            let (id, key, output) = &state.completed[index];
+            if pending.contains(id) || invalid.contains(id) {
+                continue;
+            }
+            let Some(step) = wf.steps.iter().find(|s| s.id == *id && s.output_key == *key) else {
+                continue;
+            };
+            if let Some(fan) = step.fan_out.as_ref().filter(|f| f.skip_fresh.is_some()) {
+                if dag_step_enabled(wf, step, &vars).0 {
+                    let items = load_fan_out_items(fan, &vars, &ctx.cwd)?;
+                    if state.fan_out_inputs.get(id).is_some_and(|digest| {
+                        digest != &crate::step_journal::parallel_input_digest(&items)
+                    }) {
+                        return Err(format!("步骤 '{id}' 扇出输入已变化，不能复用原分支结果"));
                     }
-                    fresh_fan_out_output(fan, &vars, &ctx.cwd, item)
-                }).collect::<Option<Vec<_>>>().map(|parts| parts.join("\n\n"));
-                if current.as_ref() != Some(output) {
-                    let mut affected = dag_descendants(wf, std::collections::HashSet::from([id.clone()]));
-                    if let Some(joined) = current {
-                        // Only the aggregate changed. No writer needs to run.
-                        affected.remove(id);
-                        state.completed[index].2 = joined;
+                    let rejected = state.failed_fan_out.get(id);
+                    let current = items.iter().map(|(item, _)| {
+                        if rejected.is_some_and(|failed| failed.contains_key(item)) {
+                            return None;
+                        }
+                        fresh_fan_out_output(fan, &vars, &ctx.cwd, item)
+                    }).collect::<Option<Vec<_>>>().map(|parts| parts.join("\n\n"));
+                    if current.as_ref() != Some(output) {
+                        let mut affected = dag_descendants(wf, std::collections::HashSet::from([id.clone()]));
+                        if let Some(joined) = current {
+                            // Only the aggregate changed. No writer needs to run.
+                            affected.remove(id);
+                            state.completed[index].2 = joined;
+                        }
+                        invalid.extend(affected);
                     }
-                    invalid.extend(affected);
                 }
             }
         }
-        let (id, key, output) = &state.completed[index];
-        if !invalid.contains(id) {
-            state.restore_exports(index, &mut vars);
-            if let Some(key) = key {
-                vars.insert(key.clone(), crate::controller::strip_review_annotation(output));
+        for index in wave {
+            let (id, key, _) = &state.completed[index];
+            if !pending.contains(id) && !invalid.contains(id)
+                && wf.steps.iter().any(|step| step.id == *id && step.output_key == *key)
+            {
+                state.publish_completed(index, &mut vars);
             }
         }
     }

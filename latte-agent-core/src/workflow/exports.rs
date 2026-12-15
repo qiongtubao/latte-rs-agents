@@ -78,6 +78,31 @@ impl StepExports {
 }
 
 impl CheckpointState {
+    // Checkpoint lines are in completion order. Group them by dependency
+    // wave so peers cannot change one another's rendered inputs during replay.
+    pub(super) fn completed_waves(&self, wf: &WorkflowDef) -> Result<Vec<Vec<usize>>, String> {
+        if !wf.uses_dependency_dag() {
+            return Ok((0..self.completed.len()).map(|i| vec![i]).collect());
+        }
+        let mut records: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, (id, _, _)) in self.completed.iter().enumerate() {
+            records.entry(id).or_default().push(index);
+        }
+        Ok(compute_waves(&wf.steps)?.into_iter().map(|wave| {
+            wave.into_iter().flat_map(|idx| {
+                records.remove(wf.steps[idx].id.as_str()).unwrap_or_default()
+            }).collect()
+        }).collect())
+    }
+
+    pub(super) fn publish_completed(&self, index: usize, vars: &mut HashMap<String, String>) {
+        let (_, key, output) = &self.completed[index];
+        if let Some(key) = key {
+            vars.insert(key.clone(), crate::controller::strip_review_annotation(output));
+        }
+        self.restore_exports(index, vars);
+    }
+
     /// Verify completed child results and recover legacy exports in memory.
     /// Only the successor writes the upgraded records.
     pub fn recover_legacy_exports(
@@ -104,88 +129,89 @@ impl CheckpointState {
                 vars.entry(key).or_insert(value);
             }
         }
-        for (index, (id, output_key, output)) in self.completed.iter().enumerate() {
-            if invalid.as_ref().is_some_and(|ids| ids.contains(id)) {
-                continue;
-            }
-            let nested = wf
-                .steps
-                .iter()
-                .find(|step| step.id == *id && step.workflow.is_some());
-            if let Some(step) = nested {
-                if (!topic.trim().is_empty() && topic != self.topic)
-                    || self.workflow_name != wf.name
-                    || *output_key != step.output_key
-                {
-                    return Err(format!(
-                        "步骤 '{id}' 的父流程输入已变化，无法复用子流程结果"
-                    ));
+        for wave in self.completed_waves(wf)? {
+            for &index in &wave {
+                let (id, output_key, output) = &self.completed[index];
+                if invalid.as_ref().is_some_and(|ids| ids.contains(id)) {
+                    continue;
                 }
-                if let Some(saved) = self.exports.get(&index) {
-                    if let Some(expected) = &saved.result_digest {
-                        let task = wf.nested_task(step, &vars);
-                        if saved.digest(id, &task, output) != *expected {
-                            return Err(format!(
-                                "步骤 '{id}' 的任务输入或子流程结果已变化，无法复用断点"
-                            ));
+                let nested = wf
+                    .steps
+                    .iter()
+                    .find(|step| step.id == *id && step.workflow.is_some());
+                if let Some(step) = nested {
+                    if (!topic.trim().is_empty() && topic != self.topic)
+                        || self.workflow_name != wf.name
+                        || *output_key != step.output_key
+                    {
+                        return Err(format!(
+                            "步骤 '{id}' 的父流程输入已变化，无法复用子流程结果"
+                        ));
+                    }
+                    if let Some(saved) = self.exports.get(&index) {
+                        if let Some(expected) = &saved.result_digest {
+                            let task = wf.nested_task(step, &vars);
+                            if saved.digest(id, &task, output) != *expected {
+                                return Err(format!(
+                                    "步骤 '{id}' 的任务输入或子流程结果已变化，无法复用断点"
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            if let Some((binding, step)) = self
-                .completed_children
-                .get(&index)
-                .zip(nested.filter(|step| !step.export.is_empty()))
-            {
-                let task = wf.nested_task(step, &vars);
-                let name = step
-                    .workflow
-                    .as_deref()
-                    .ok_or_else(|| format!("步骤 '{id}' 缺少子流程"))?;
-                let child = binding.checked_child(cwd, name, &task)?;
-                let primary = match &step.output_from {
-                    Some(key) => child.output(key),
-                    None => {
-                        // Parallel siblings finish in arbitrary order. The
-                        // workflow returns its final step in definition order.
-                        let definition = nested_definition(cwd, wf.source_dir.as_deref(), name)?;
-                        definition.steps.last().and_then(|last| {
-                            child
-                                .completed
-                                .iter()
-                                .rev()
-                                .find(|(id, _, _)| id == &last.id)
-                                .map(|(_, _, output)| output.as_str())
-                        })
-                    }
-                };
-                if child.last_failure.is_some()
-                    || child.session_id != self.session_id
-                    || child.started_at < self.started_at
-                    || child.artifact_paths != self.artifact_paths
-                    || primary != Some(output.as_str())
+                if let Some((binding, step)) = self
+                    .completed_children
+                    .get(&index)
+                    .zip(nested.filter(|step| !step.export.is_empty()))
                 {
-                    return Err(format!(
-                        "步骤 '{id}' 的子流程断点与父流程记录不一致，无法恢复导出值"
-                    ));
+                    let task = wf.nested_task(step, &vars);
+                    let name = step
+                        .workflow
+                        .as_deref()
+                        .ok_or_else(|| format!("步骤 '{id}' 缺少子流程"))?;
+                    let child = binding.checked_child(cwd, name, &task)?;
+                    let primary = match &step.output_from {
+                        Some(key) => child.output(key),
+                        None => {
+                            // Parallel siblings finish in arbitrary order. The
+                            // workflow returns its final step in definition order.
+                            let definition = nested_definition(cwd, wf.source_dir.as_deref(), name)?;
+                            definition.steps.last().and_then(|last| {
+                                child
+                                    .completed
+                                    .iter()
+                                    .rev()
+                                    .find(|(id, _, _)| id == &last.id)
+                                    .map(|(_, _, output)| output.as_str())
+                            })
+                        }
+                    };
+                    if child.last_failure.is_some()
+                        || child.session_id != self.session_id
+                        || child.started_at < self.started_at
+                        || child.artifact_paths != self.artifact_paths
+                        || primary != Some(output.as_str())
+                    {
+                        return Err(format!(
+                            "步骤 '{id}' 的子流程断点与父流程记录不一致，无法恢复导出值"
+                        ));
+                    }
+                    let mut values = BTreeMap::new();
+                    for (var, key) in &step.export {
+                        let value = child
+                            .output(key)
+                            .ok_or_else(|| format!("步骤 '{id}' 的子流程断点缺少导出项 '{key}'"))?;
+                        values.insert(var.clone(), value.to_owned());
+                    }
+                    let saved = StepExports::capture(wf, step, &vars, output, Some(&values))
+                        .expect("nested step");
+                    self.exports.insert(index, saved);
                 }
-                let mut values = BTreeMap::new();
-                for (var, key) in &step.export {
-                    let value = child
-                        .output(key)
-                        .ok_or_else(|| format!("步骤 '{id}' 的子流程断点缺少导出项 '{key}'"))?;
-                    values.insert(var.clone(), value.to_owned());
-                }
-                let saved = StepExports::capture(wf, step, &vars, output, Some(&values))
-                    .expect("nested step");
-                self.exports.insert(index, saved);
             }
-            self.restore_exports(index, &mut vars);
-            if let Some(key) = output_key {
-                vars.insert(
-                    key.clone(),
-                    crate::controller::strip_review_annotation(output),
-                );
+            for index in wave {
+                if !invalid.as_ref().is_some_and(|ids| ids.contains(&self.completed[index].0)) {
+                    self.publish_completed(index, &mut vars);
+                }
             }
         }
         self.completed_children.clear();
@@ -259,6 +285,39 @@ impl CheckpointState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_dag_digest_uses_only_preceding_waves_even_if_peer_finished_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "outer"
+[[steps]]
+id = "peer"
+role = "worker"
+task = "scan"
+output_key = "source"
+[[steps]]
+id = "child"
+workflow = "inner"
+task = "process {{source}}"
+output_key = "result"
+[[steps]]
+id = "join"
+role = "worker"
+task = "{{source}} {{result}}"
+depends_on = ["peer", "child"]
+"#).unwrap();
+        let id = "wf-outer-1";
+        let log = CheckpointLog::new(dir.path(), id, "outer", "source=initial", [], None);
+        log.record_step("peer", Some("source"), "later");
+        let vars = HashMap::from([("source".into(), "initial".into())]);
+        log.record_result(
+            "child", Some("result"), "done",
+            StepExports::capture(&wf, &wf.steps[1], &vars, "done", Some(&BTreeMap::new())),
+        );
+        let mut state = load_checkpoint(dir.path(), id).unwrap();
+        state.recover_legacy_exports(dir.path(), &wf, "").unwrap();
+    }
 
     #[test]
     fn primary_only_nested_result_is_bound_to_rendered_inputs() {
