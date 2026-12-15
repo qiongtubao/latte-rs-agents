@@ -1915,10 +1915,7 @@ fn plan_gate_invalidation(
             continue;
         }
         for t in safe {
-            let mut p = gi.path.replace("{{target}}", &t);
-            for (k, v) in vars {
-                p = p.replace(&format!("{{{{{k}}}}}"), v);
-            }
+            let p = render_workflow_template(&gi.path, vars, Some(("target", &t)));
             if !paths.contains(&p) {
                 paths.push(p);
             }
@@ -3583,6 +3580,36 @@ impl WorkflowStepDef {
     }
 }
 
+/// Expand only placeholders in the original template. Inserted source text,
+/// item IDs and model outputs may themselves contain literal `{{topic}}`.
+fn interpolate_workflow<'a>(template: &str, mut lookup: impl FnMut(&str) -> Option<&'a str>) -> String {
+    let mut out = String::with_capacity(template.len());
+    for chunk in template.split_inclusive("}}") {
+        if let Some((prefix, value)) = chunk
+            .strip_suffix("}}")
+            .and_then(|part| part.rsplit_once("{{"))
+            .and_then(|(prefix, key)| lookup(key).map(|value| (prefix, value)))
+        {
+            out.push_str(prefix);
+            out.push_str(value);
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+fn render_workflow_template(
+    template: &str,
+    vars: &HashMap<String, String>,
+    local: Option<(&str, &str)>,
+) -> String {
+    interpolate_workflow(template, |key| match local {
+        Some((name, value)) if name == key => Some(value),
+        _ => vars.get(key).map(String::as_str),
+    })
+}
+
 impl WorkflowDef {
     pub fn effective_max_rounds(&self) -> usize {
         self.max_rounds.unwrap_or(1).max(1)
@@ -3605,24 +3632,7 @@ impl WorkflowDef {
         step: &WorkflowStepDef,
         vars: &std::collections::HashMap<String, String>,
     ) -> String {
-        // Expand only placeholders in the template. Source excerpts and
-        // earlier model outputs can themselves contain literal {{topic}}.
-        // Replacing inside inserted text made replay depend on HashMap order.
-        let template = step.task_text();
-        let mut out = String::with_capacity(template.len());
-        for chunk in template.split_inclusive("}}") {
-            if let Some((prefix, value)) = chunk
-                .strip_suffix("}}")
-                .and_then(|part| part.rsplit_once("{{"))
-                .and_then(|(prefix, key)| vars.get(key).map(|value| (prefix, value)))
-            {
-                out.push_str(prefix);
-                out.push_str(value);
-            } else {
-                out.push_str(chunk);
-            }
-        }
-        out
+        render_workflow_template(step.task_text(), vars, None)
     }
 
     pub fn render_prompt(
@@ -13124,18 +13134,40 @@ fn workflow_relative_read_path(cwd: &Path, spec: &str) -> Option<String> {
 /// 不给它来排除（本函数管不到）。
 const WRITE_SCOPED_TOOLS: &[&str] = &["write", "edit", "delete", "ast_edit"];
 
-/// 把 `patterns` 里的 `{{var}}` 用当次变量渲染（fan_out 元素 id、slug 等）。
-fn render_scope_patterns(patterns: &[String], vars: &HashMap<String, String>) -> Vec<String> {
-    patterns
-        .iter()
-        .map(|p| {
-            let mut out = p.clone();
-            for (k, v) in vars {
-                out = out.replace(&format!("{{{{{k}}}}}"), v);
+/// Only the workflow definition can introduce wildcards or deny rules.
+/// Missing variables must not silently disable a deny pattern.
+fn render_scope_patterns(
+    patterns: &[String],
+    vars: &HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    patterns.iter().map(|pattern| {
+        let mut invalid = None;
+        let rendered = interpolate_workflow(pattern, |key| {
+            let value = vars.get(key).map(String::as_str);
+            if value.is_none_or(|v| {
+                v.trim().is_empty() || v.contains(['*', '\n', '\r', '\0'])
+                    || v.trim_start().starts_with('!')
+                    || v.split(['/', '\\']).any(|part| part == "..")
+            }) {
+                invalid = Some(key.to_owned());
             }
-            out
-        })
-        .collect()
+            value
+        });
+        if let Some(key) = invalid {
+            return Err(format!("路径权限模板 '{pattern}' 的变量 '{key}' 缺失或不安全"));
+        }
+        Ok(rendered)
+    }).collect()
+}
+
+fn step_path_scopes(
+    step: &WorkflowStepDef,
+    vars: &HashMap<String, String>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    Ok((
+        render_scope_patterns(&step.read_path_allowlist, vars)?,
+        render_scope_patterns(&step.write_path_allowlist, vars)?,
+    ))
 }
 
 /// 在真实 handler 边界强制写类工具的路径白名单（同 [`wrap_read_path_allowlist`]）。
@@ -16062,13 +16094,7 @@ async fn run_workflow_serial(
                                 let paths: Vec<String> = targets
                                     .iter()
                                     .filter(|t| is_safe_target_id(t))
-                                    .map(|t| {
-                                        let mut p = of.invalidate.replace("{{target}}", t);
-                                        for (k, v) in &vars {
-                                            p = p.replace(&format!("{{{{{k}}}}}"), v);
-                                        }
-                                        p
-                                    })
+                                    .map(|t| render_workflow_template(&of.invalidate, &vars, Some(("target", t))))
                                     .collect();
                                 let (removed, failed) = remove_cwd_files(&ctx.cwd, &paths);
                                 warn_unremoved_artifacts(&ctx.event_tx, &step.id, &failed);
@@ -16602,10 +16628,11 @@ async fn run_workflow_serial(
                         dispatch.advisor_pause = None;
                     }
                     dispatch.plan_stage = plan_stage.clone();
-                    dispatch.read_path_allowlist =
-                        render_scope_patterns(&step.read_path_allowlist, &vars);
-                    dispatch.write_path_allowlist =
-                        render_scope_patterns(&step.write_path_allowlist, &vars);
+                    (dispatch.read_path_allowlist, dispatch.write_path_allowlist) =
+                        match step_path_scopes(step, &step_vars) {
+                            Ok(scopes) => scopes,
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        };
                     dispatch.prompt_token_budget =
                         step.prompt_token_budget.filter(|budget| *budget > 0);
                     dispatch.prompt_token_ratio = step.prompt_token_ratio;
@@ -17589,15 +17616,8 @@ fn collect_plan_tasks_mechanical(
     learn_chapters: bool,
     learn_book: bool,
 ) -> Result<String, String> {
-    let subst = |tpl: &str| -> String {
-        let mut s = tpl.to_string();
-        for (k, v) in vars {
-            s = s.replace(&format!("{{{{{k}}}}}"), v);
-        }
-        s
-    };
     // 1) 读顺序文件，取有序 id 列表。
-    let order_path = cwd.join(subst(&cp.order_file));
+    let order_path = cwd.join(render_workflow_template(&cp.order_file, vars, None));
     let order_text = std::fs::read_to_string(&order_path)
         .map_err(|e| format!("读顺序文件 {} 失败：{e}", order_path.display()))?;
     let order_json: serde_json::Value = serde_json::from_str(&order_text)
@@ -17630,7 +17650,7 @@ fn collect_plan_tasks_mechanical(
     // 2) 逐章读单任务对象；title / depends_on 用骨架权威值覆盖。
     let mut tasks: Vec<serde_json::Value> = Vec::with_capacity(ids.len());
     for (id, elem) in ids.iter().zip(elems.iter()) {
-        let task_path = cwd.join(cp.task_file.replace("{{id}}", id));
+        let task_path = cwd.join(render_workflow_template(&cp.task_file, vars, Some(("id", id))));
         let text = std::fs::read_to_string(&task_path).map_err(|e| {
             format!(
                 "缺章 {id}：读 {} 失败（{e}）——该章扇出可能未成功落盘",
@@ -17739,15 +17759,8 @@ fn fresh_fan_out_output(
     item_id: &str,
 ) -> Option<String> {
     let tpl = fo.skip_fresh.as_ref()?;
-    let render = |t: &str| -> String {
-        let mut s = t.replace("{{item_id}}", item_id);
-        for (k, v) in vars {
-            s = s.replace(&format!("{{{{{k}}}}}"), v);
-        }
-        s
-    };
-    let artifact = cwd.join(render(tpl));
-    let source = cwd.join(render(&fo.file));
+    let artifact = cwd.join(render_workflow_template(tpl, vars, Some(("item_id", item_id))));
+    let source = cwd.join(render_workflow_template(&fo.file, vars, None));
     let meta = std::fs::metadata(&artifact).ok()?;
     if !meta.is_file() || meta.modified().ok()? < std::fs::metadata(source).ok()?.modified().ok()? {
         return None;
@@ -17771,11 +17784,7 @@ fn load_fan_out_items(
     vars: &HashMap<String, String>,
     cwd: &Path,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut path = fo.file.clone();
-    for (k, v) in vars {
-        path = path.replace(&format!("{{{{{k}}}}}"), v);
-    }
-    let full = cwd.join(&path);
+    let full = cwd.join(render_workflow_template(&fo.file, vars, None));
     let text = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", full.display()))?;
@@ -17828,10 +17837,7 @@ fn check_learn_skeleton_file(
     vars: &HashMap<String, String>,
     cwd: &Path,
 ) -> Result<(), String> {
-    let mut p = rel.to_string();
-    for (k, v) in vars {
-        p = p.replace(&format!("{{{{{k}}}}}"), v);
-    }
+    let p = render_workflow_template(rel, vars, None);
     let full = cwd.join(&p);
     let text = std::fs::read_to_string(&full)
         .map_err(|e| format!("骨架文件 {p} 读不到（{e}）：必须用 write 写出"))?;
@@ -18167,6 +18173,8 @@ async fn run_dag_step(
             } else {
                 None
             };
+            let (read_path_allowlist, write_path_allowlist) =
+                step_path_scopes(step, &step_vars).map_err(StepFail::Failed)?;
             let dispatch = SpeakerDispatch {
                 speaker: speaker.clone(),
                 step_id: step.id.clone(),
@@ -18211,8 +18219,8 @@ async fn run_dag_step(
                     )
                 }),
                 step_tools: step.tools.clone(),
-                read_path_allowlist: step.read_path_allowlist.clone(),
-                write_path_allowlist: render_scope_patterns(&step.write_path_allowlist, &inp.vars),
+                read_path_allowlist,
+                write_path_allowlist,
                 prompt_token_budget: step.prompt_token_budget.filter(|budget| *budget > 0),
                 prompt_token_ratio: step.prompt_token_ratio,
                 context_overflow_restart: step.context_overflow_restart,
@@ -27751,6 +27759,25 @@ max_iterations = 3
     }
 
     #[test]
+    fn fan_out_paths_keep_placeholders_in_item_ids_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let fan: FanOut = toml::from_str(r#"
+file = "items.json"
+skip_fresh = "{{item_id}}.txt"
+"#).unwrap();
+        let vars = HashMap::from([
+            ("item_id".into(), "outer".into()),
+            ("topic".into(), "other".into()),
+        ]);
+        std::fs::write(cwd.join("items.json"), r#"{"knowledge_points":[{"id":"{{topic}}"}]}"#).unwrap();
+        std::fs::write(cwd.join("{{topic}}.txt"), "literal").unwrap();
+        std::fs::write(cwd.join("other.txt"), "unrelated").unwrap();
+        let items = load_fan_out_items(&fan, &vars, cwd).unwrap();
+        assert_eq!(fresh_fan_out_output(&fan, &vars, cwd, &items[0].0).as_deref(), Some("literal"));
+    }
+
+    #[test]
     fn fan_out_rejects_empty_or_duplicate_item_identity() {
         let dir = tempfile::tempdir().unwrap();
         let fan: FanOut = toml::from_str("file = 'items.json'").unwrap();
@@ -27771,6 +27798,7 @@ name = "review_sources"
 [[steps]]
 id = "draft"
 task = "READ_SOURCE"
+read_path_allowlist = ["{{step_id}}.txt"]
 role = "worker"
 tools = ["read", "code_graph"]
 output_key = "draft"
@@ -27800,7 +27828,7 @@ loop_back_to = "draft"
 
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
-        std::fs::write(cwd.join("source.txt"), "verified_source_123").unwrap();
+        std::fs::write(cwd.join("draft.txt"), "verified_source_123").unwrap();
         let (ctx, _rx) = test_ctx_at(config.clone(), cwd.to_owned());
         let id = "wf-review_sources-1";
         let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
@@ -27811,7 +27839,7 @@ loop_back_to = "draft"
         log.record_step("draft", Some("draft"), "old");
         log.record_step("peer", Some("peer"), "preserved");
         loop_decision(
-            &wf, &wf.steps[2], "VERDICT: REJECT\ninspect source.txt",
+            &wf, &wf.steps[2], "VERDICT: REJECT\ninspect draft.txt",
             &log, &HashMap::new(), &None, &ctx, "topic", None,
         ).await.unwrap();
 
@@ -27840,11 +27868,11 @@ loop_back_to = "draft"
         state.parallel_role_tools = Some(parallel_role_tools(&wf, &system));
         assert!(validate_parallel_launch(&wf, &state, &system).is_err());
 
-        Mock::given(method("POST")).and(body_string_contains("inspect source.txt"))
+        Mock::given(method("POST")).and(body_string_contains("inspect draft.txt"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                     "role": "assistant", "tool_calls": [{"id": "read-source", "type": "function",
-                        "function": {"name": "read", "arguments": r#"{"path":"source.txt"}"#}}]
+                        "function": {"name": "read", "arguments": r#"{"path":"draft.txt"}"#}}]
                 }}]
             }))).up_to_n_times(1).expect(1).mount(&server).await;
         Mock::given(method("POST")).and(body_string_contains("verified_source_123"))
@@ -30332,6 +30360,25 @@ output_key = "quality"
         toml::from_str(&raw).expect("valid TOML")
     }
 
+    #[test]
+    fn path_scope_templates_keep_literal_values_and_reject_invalid_grants() {
+        let patterns = vec!["!{{root}}/*/plan.json".into(), "{{root}}/{{item_id}}.md".into()];
+        let mut vars = HashMap::from([
+            ("root".into(), ".latte/learn".into()),
+            ("topic".into(), "unrelated".into()),
+            ("item_id".into(), "{{topic}}".into()),
+        ]);
+        assert_eq!(render_scope_patterns(&patterns, &vars).unwrap(), [
+            "!.latte/learn/*/plan.json", ".latte/learn/{{topic}}.md",
+        ]);
+        for value in ["*", "chapter*", "!private", "../other", "", "  "] {
+            vars.insert("item_id".into(), value.into());
+            assert!(render_scope_patterns(&patterns, &vars).is_err(), "{value:?}");
+        }
+        vars.remove("root");
+        assert!(render_scope_patterns(&patterns[..1], &vars).is_err());
+    }
+
     #[tokio::test]
     async fn write_path_allowlist_confines_writes_to_the_rendered_scope() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -30346,7 +30393,7 @@ output_key = "quality"
         let scope = render_scope_patterns(
             &[".latte/learn/{{slug}}/sections/{{item_id}}.md".to_string()],
             &vars,
-        );
+        ).unwrap();
         assert_eq!(scope, vec![".latte/learn/demo/sections/k1.md".to_string()]);
         wrap_write_path_allowlist(&tm, dir.path(), &scope);
 
@@ -37995,14 +38042,18 @@ collect_plan_tasks = {{ order_file = "c.json", task_file = "t/{{{{id}}}}.json", 
         )
         .unwrap();
 
+        let vars = HashMap::from([
+            ("base".into(), ".latte/learn-plan".into()),
+            ("id".into(), "unrelated".into()),
+        ]);
         let cp = CollectPlanTasks {
-            order_file: ".latte/learn-plan/chapters.json".into(),
+            order_file: "{{base}}/chapters.json".into(),
             order_items: "chapters".into(),
             order_id: "id".into(),
-            task_file: ".latte/learn-plan/tasks/{{id}}.json".into(),
+            task_file: "{{base}}/tasks/{{id}}.json".into(),
             on_fail: None,
         };
-        let fence = collect_plan_tasks_mechanical(&cp, &HashMap::new(), root, true, false)
+        let fence = collect_plan_tasks_mechanical(&cp, &vars, root, true, false)
             .expect("骨架覆盖后应通过机械校验");
         // 产出是唯一 tasks fence，且标题取骨架权威值（漂移被纠正）。
         let (_, tasks) = find_tasks_fence(&fence).unwrap();
@@ -38019,7 +38070,7 @@ collect_plan_tasks = {{ order_file = "c.json", task_file = "t/{{{{id}}}}.json", 
         // 缺章：删掉 ch02 的文件，报错并指名。
         std::fs::remove_file(base.join("tasks/ch02.json")).unwrap();
         let err =
-            collect_plan_tasks_mechanical(&cp, &HashMap::new(), root, true, false).unwrap_err();
+            collect_plan_tasks_mechanical(&cp, &vars, root, true, false).unwrap_err();
         assert!(err.contains("缺章 ch02"), "{err}");
     }
 
