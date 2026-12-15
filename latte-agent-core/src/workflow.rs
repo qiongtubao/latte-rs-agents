@@ -5047,6 +5047,31 @@ impl DispatchBudget {
 /// with an error — almost always a cycle or a design mistake.
 pub const MAX_WORKFLOW_DEPTH: u8 = 3;
 
+struct NestedLink {
+    root: String,
+    key: String,
+    parent: String,
+    step: String,
+}
+
+enum NestedResume {
+    Fresh,
+    Legacy,
+    Linked(String),
+}
+
+impl NestedResume {
+    fn for_step(resume: Option<&CheckpointState>, step: &str, first_attempt: bool) -> Self {
+        match resume.filter(|_| first_attempt) {
+            None => Self::Fresh,
+            Some(state) => match state.nested.get(step) {
+                Some(id) => Self::Linked(id.clone()),
+                None => Self::Legacy,
+            },
+        }
+    }
+}
+
 /// Run a nested workflow step: load the named workflow and run it with
 /// `topic`, sharing the parent's config / event channel / cancel flag.
 /// Events of the nested run stream under their own wf_id.
@@ -5079,7 +5104,7 @@ fn run_nested_workflow(
     // `max_iterations` 耗尽（2026-11-22 linux 学习书实测：gate 判
     // rework=pages 后，pages 下的 learn_book_pages 连跑两轮
     // 「跳过已完成的 1 步 / 扇出 0 个任务」，verdict 审的还是同一份清单）。
-    allow_resume: bool,
+    nested_resume: NestedResume,
 ) -> std::pin::Pin<
     Box<
         dyn std::future::Future<
@@ -5148,25 +5173,27 @@ fn run_nested_workflow(
             "{}:{step_id}:{name}",
             crate::step_journal::workflow_name_of(&parent_wf_id)
         );
-        let resume_nested = if allow_resume {
-            crate::step_journal::take_carried_nested(&ctx.cwd, &root_wf_id, &link)
-                .and_then(|old_id| match load_checkpoint(&ctx.cwd, &old_id) {
-                    Ok(state) if state.workflow_name == name => Some(old_id),
-                    _ => None,
-                })
+        let carried = crate::step_journal::take_carried_nested(&ctx.cwd, &root_wf_id, &link);
+        let resume_nested = match nested_resume {
+            NestedResume::Fresh => None,
+            NestedResume::Linked(id) => {
+                // Use the direct parent's durable binding, even after an
+                // earlier resume consumed the root's temporary journal.
+                let state = load_checkpoint(&ctx.cwd, &id)?;
+                if state.workflow_name != name {
+                    return Err(format!("嵌套断点 {id} 属于 {}，无法用于 {name}", state.workflow_name));
+                }
+                Some(id)
+            }
+            NestedResume::Legacy => carried
+                .filter(|id| load_checkpoint(&ctx.cwd, id).is_ok_and(|s| s.workflow_name == name))
                 .or_else(|| {
-                    // A fresh book run may use a different topic or outline.
-                    // Resume its children only through the parent checkpoint.
                     if has_builtin_workflow(&name) {
                         None
                     } else {
                         find_incomplete_nested_run(&ctx.cwd, ctx.session_id.as_deref(), &name)
                     }
-                })
-        } else {
-            // 返工轮：不吃旧 checkpoint，也不留 carry 链接，让子流程从头跑。
-            let _ = crate::step_journal::take_carried_nested(&ctx.cwd, &root_wf_id, &link);
-            None
+                }),
         };
         if let Some(rid) = &resume_nested {
             let _ = ctx.event_tx.send(ChatEvent::Status {
@@ -5188,7 +5215,7 @@ fn run_nested_workflow(
             &topic,
             &nested_ctx,
             nested_wf_id_hint.as_deref(),
-            Some((root_wf_id, link)),
+            Some(NestedLink { root: root_wf_id, key: link, parent: parent_wf_id, step: step_id }),
             Some(parent_answers),
         )
         .await?;
@@ -5711,6 +5738,8 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_paths: Option<Vec<String>>,
     },
+    /// Direct child of a running step. A subsequent Step closes this binding.
+    Nested { wf_id: String, step_id: String, child_wf_id: String },
     ParallelPolicy {
         wf_id: String,
         digest: Vec<u8>,
@@ -5889,6 +5918,7 @@ struct CheckpointFailure {
 pub struct CheckpointState {
     pub workflow_name: String,
     pub topic: String,
+    nested: HashMap<String, String>,
     /// Completed steps in completion order: (step_id, output_key, output).
     completed: Vec<(String, Option<String>, String)>,
     /// 上一次运行里用户已经回答过的问题：question → answer。
@@ -6113,6 +6143,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    let mut nested = HashMap::new();
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut loop_iters: HashMap<String, LoopProgress> =
         std::collections::HashMap::new();
@@ -6136,6 +6167,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::Nested { wf_id, .. }
             | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
             | CheckpointRecord::FanOutItem { wf_id, .. } | CheckpointRecord::LoopIter { wf_id, .. }
             | CheckpointRecord::ParallelPolicy { wf_id, .. } | CheckpointRecord::FanOutInput { wf_id, .. } => wf_id,
@@ -6144,6 +6176,10 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             return Err(format!("checkpoint '{wf_id}' line {}: run ID mismatch", lineno + 1));
         }
         match rec {
+            CheckpointRecord::Nested { step_id, child_wf_id, .. } => {
+                validate_checkpoint_id(&child_wf_id)?;
+                nested.insert(step_id, child_wf_id);
+            }
             CheckpointRecord::ParallelPolicy { digest, inherited_tools, .. } => {
                 parallel_policy = Some(digest);
                 parallel_role_tools = inherited_tools;
@@ -6169,6 +6205,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 output,
                 ..
             } => {
+                nested.remove(&step_id);
                 completed.push((step_id, output_key, output));
             }
             CheckpointRecord::Answer {
@@ -6217,6 +6254,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let (workflow_name, topic, session_id, artifact_paths, started_at) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
+        nested,
         workflow_name,
         topic,
         completed,
@@ -12026,9 +12064,7 @@ async fn run_workflow_inner(
     topic: &str,
     ctx: &WorkflowRunContext,
     resume_wf_id: Option<&str>,
-    // 嵌套 run 才有：(根 wf_id, link key)。起跑后在根的 inflight 目录
-    // 登记自己的 wf_id（顶层续跑据此续上），成功收尾时摘除。
-    nested_link: Option<(String, String)>,
+    nested_link: Option<NestedLink>,
     parent_answers: Option<Arc<AnswerLog>>,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
@@ -12081,8 +12117,8 @@ async fn run_workflow_inner(
                 .and_then(|id| track_session_workflow(id, rid.to_owned()));
             let result = finish_staging_publication(ctx, &wf.name, rid, publication);
             if result.is_ok() {
-                if let Some((root, link)) = &nested_link {
-                    crate::step_journal::clear_nested_link(&ctx.cwd, root, link);
+                if let Some(link) = &nested_link {
+                    crate::step_journal::clear_nested_link(&ctx.cwd, &link.root, &link.key);
                 }
                 crate::step_journal::remove_root(&ctx.cwd, rid);
             }
@@ -12180,10 +12216,9 @@ async fn run_workflow_inner(
     // 嵌套 run 起跑即登记自己的 wf_id 到**根** run 的 inflight 目录：
     // 顶层续跑走到同一个嵌套 step 时靠这个链接续上，而不是从零重跑
     // 嵌套里已完成的 step。成功收尾才摘除；失败留着（它正是要续的）。
-    let nested_link = nested_link.map(|(root, link)| {
-        crate::step_journal::save_nested_link(&ctx.cwd, &root, &link, &wf_id);
-        (root, link)
-    });
+    if let Some(link) = &nested_link {
+        crate::step_journal::save_nested_link(&ctx.cwd, &link.root, &link.key, &wf_id);
+    }
     // 文档暂存：workflow 声明 staging=true 且上游还没有暂存区时，本
     // run 是创建者/所有者——嵌套 run 继承同一个（见 nested_ctx），
     // 只由所有者在收尾时 promote。用增强副本替换 ctx 引用，下游
@@ -12323,6 +12358,13 @@ async fn run_workflow_inner(
                 },
             );
         }
+        // Preserve pending children if a second interruption occurs before
+        // their steps can start. New bindings follow the inherited Steps.
+        for (step_id, child_wf_id) in &state.nested {
+            append_checkpoint(&ctx.cwd, &wf_id, &CheckpointRecord::Nested {
+                wf_id: wf_id.clone(), step_id: step_id.clone(), child_wf_id: child_wf_id.clone(),
+            });
+        }
         // 用户回答同理必须抄过来。此前只抄了 Step 行：答案仅被预载进
         // 新 run 的**内存** AnswerLog，新 checkpoint 文件里一条
         // `Answer` 都没有。于是第二次中断（再重启 / 再 resume）时，
@@ -12387,6 +12429,14 @@ async fn run_workflow_inner(
                 resume_wf_id.unwrap_or_default(),
                 state.completed.len()
             ),
+        });
+    }
+    // Publish a successor only after copying the child's completed steps.
+    if let Some(link) = &nested_link {
+        append_checkpoint(&ctx.cwd, &link.parent, &CheckpointRecord::Nested {
+            wf_id: link.parent.clone(),
+            step_id: link.step.clone(),
+            child_wf_id: wf_id.clone(),
         });
     }
     if !choice_recoveries.is_empty() {
@@ -12511,8 +12561,8 @@ async fn run_workflow_inner(
                 })?;
                 let result = finish_staging_publication(ctx, &name, &wf_id, publication);
                 if result.is_ok() {
-                    if let Some((root, link)) = &nested_link {
-                        crate::step_journal::clear_nested_link(&ctx.cwd, root, link);
+                    if let Some(link) = &nested_link {
+                        crate::step_journal::clear_nested_link(&ctx.cwd, &link.root, &link.key);
                     }
                     if ctx.root_wf_id.is_none() {
                         crate::step_journal::remove_root(&ctx.cwd, &wf_id);
@@ -12526,8 +12576,8 @@ async fn run_workflow_inner(
                 status: "ok".into(),
                 summary: last_output.clone(),
             });
-            if let Some((root, link)) = &nested_link {
-                crate::step_journal::clear_nested_link(&ctx.cwd, root, link);
+            if let Some(link) = &nested_link {
+                crate::step_journal::clear_nested_link(&ctx.cwd, &link.root, &link.key);
             }
             // 顶层 run 成功收尾：清掉自己的 inflight 目录。
             if ctx.root_wf_id.is_none() {
@@ -15974,7 +16024,7 @@ async fn run_workflow_serial(
                     // 首轮才允许断点续跑（真的跑到一半挂了）。返工轮必须
                     // 从头跑，否则骨架步被跳过、扇出全命中 skip_fresh，
                     // 子流程「成功」交回同一份旧产物，父级重判必再驳回。
-                    entry == 0,
+                    NestedResume::for_step(resume, &step.id, entry == 0),
                 )
                 .await
                 {
@@ -17686,6 +17736,7 @@ struct DagStepInput {
     /// Resume-only terminal failure targeted to this step. Unlike loop
     /// feedback, run_dag_step delivers it only to the failed role.
     resume_failure: Option<CheckpointFailure>,
+    nested_resume: NestedResume,
     /// 用户回答台账（透传给 SpeakerDispatch）。
     answer_log: Arc<AnswerLog>,
 }
@@ -17774,7 +17825,7 @@ async fn run_dag_step(
             step.id.clone(),
             inp.answer_log.clone(),
             // 与串行引擎同一条规则：返工轮从头跑，不吃旧 checkpoint。
-            inp.round == 0,
+            inp.nested_resume,
         )
         .await
         .map_err(|e| {
@@ -18790,6 +18841,7 @@ async fn run_workflow_dag(
                         token_budget: ctx.token_budget.clone(),
                         feedback: feedback.clone(),
                         resume_failure: step_resume_failure.clone(),
+                        nested_resume: NestedResume::for_step(resume, &wf.steps[idx].id, round == 0),
                         answer_log: answer_log.clone(),
                     };
                     let sem = sem.clone();
@@ -26269,6 +26321,15 @@ workflow = "child"
     /// 仍应按 session + 子 workflow 名找回未完成的子断点，跳过已完成的子步。
     #[tokio::test]
     async fn nested_resume_recovers_child_without_journal_link() {
+        resume_without_journal(true).await;
+    }
+
+    #[tokio::test]
+    async fn nested_resume_uses_parent_binding_across_sessions() {
+        resume_without_journal(false).await;
+    }
+
+    async fn resume_without_journal(legacy: bool) {
         let dir = tempfile::tempdir().unwrap();
         let wf_dir = dir.path().join(".latte/workflows.d");
         std::fs::create_dir_all(&wf_dir).unwrap();
@@ -26343,8 +26404,10 @@ workflow = "child"
                 .as_str()
                 .unwrap()
                 .to_string();
+        assert!(load_checkpoint(dir.path(), &parent_wf_id).unwrap().nested.is_empty());
         let parent_kept: Vec<_> = parent_raw
             .lines()
+            .filter(|l| !legacy || !l.contains("\"type\":\"nested\""))
             .filter(|l| !(l.contains("\"type\":\"step\"") && l.contains("\"step_id\":\"nest\"")))
             .collect();
         std::fs::write(&parent_path, format!("{}\n", parent_kept.join("\n"))).unwrap();
@@ -26359,7 +26422,18 @@ workflow = "child"
             .await;
         let (mut ctx2, _rx2) =
             test_ctx_at(test_config_at(&server2.uri()), dir.path().to_path_buf());
-        ctx2.session_id = Some("ui-recover".into());
+        let state = load_checkpoint(dir.path(), &parent_wf_id).unwrap();
+        if legacy {
+            assert!(state.nested.is_empty());
+        } else {
+            assert_eq!(state.nested.get("nest"), Some(&nested_id));
+            assert!(matches!(NestedResume::for_step(Some(&state), "nest", false), NestedResume::Fresh));
+            // Starting a separate workflow in the same session must not
+            // consume the previously interrupted child's completed work.
+            run_workflow(&wf, "另一主题", &ctx).await.expect("fresh parent");
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+        ctx2.session_id = Some(if legacy { "ui-recover" } else { "another-session" }.into());
         run_workflow_resume(&wf, "", &ctx2, &parent_wf_id)
             .await
             .expect("resume parent");
