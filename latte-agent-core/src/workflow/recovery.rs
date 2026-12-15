@@ -76,6 +76,11 @@ impl CheckpointLog {
                     rework_policy: route.and_then(|r| r.policy.clone()),
                 })?;
             }
+            for (step_id, files) in &state.pending_invalidation {
+                append(CheckpointRecord::Invalidation {
+                    wf_id: id.clone(), step_id: step_id.clone(), files: files.clone(),
+                })?;
+            }
             for (step_id, binding) in &state.nested {
                 append(CheckpointRecord::Nested {
                     wf_id: id.clone(),

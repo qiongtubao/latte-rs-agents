@@ -1993,24 +1993,6 @@ fn remove_cwd_files(cwd: &Path, rels: &[String]) -> (Vec<String>, Vec<String>) {
     (removed, failed)
 }
 
-/// 定向返工失效失败要吵：删不掉的产物会让返工步零派发，用同一份坏产物把
-/// 同一处失败重演到重试耗尽。
-fn warn_unremoved_artifacts(
-    event_tx: &broadcast::Sender<ChatEvent>,
-    step_id: &str,
-    failed: &[String],
-) {
-    if failed.is_empty() {
-        return;
-    }
-    let _ = event_tx.send(ChatEvent::Status {
-        message: format!(
-            "⚠ step '{step_id}' 定向返工失效失败：{failed:?} 删不掉——返工步很可能零派发、\
-             把同一处失败原样重演"
-        ),
-    });
-}
-
 const VERDICT_SEVERITIES: [&str; 3] = ["blocking", "important", "nit"];
 
 /// 解析并校验结构化裁决：恰好一个含 `"issues"` 数组的 json fence；
@@ -5953,6 +5935,12 @@ enum CheckpointRecord {
         step_id: String,
         repair: rework::AssemblyRepair,
     },
+    /// Nonempty in a resumed snapshot, empty once cleanup has finished.
+    Invalidation {
+        wf_id: String,
+        step_id: String,
+        files: Vec<rework::RejectedFile>,
+    },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
     /// but does not copy the old terminal record into the new run.
@@ -6101,6 +6089,7 @@ pub struct CheckpointState {
     rework_routes: HashMap<String, rework::SavedRoute>,
     // Index of the Step immediately preceding each outstanding assembly repair.
     assembly_repairs: HashMap<String, (usize, rework::AssemblyRepair)>,
+    pending_invalidation: HashMap<String, Vec<rework::RejectedFile>>,
 }
 
 impl CheckpointState {
@@ -6309,6 +6298,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut rework_routes = HashMap::new();
     let mut assembly_repairs = HashMap::new();
+    let mut pending_invalidation = HashMap::new();
     let mut loop_iters: HashMap<String, LoopProgress> =
         std::collections::HashMap::new();
     let mut parallel_policy = None;
@@ -6333,6 +6323,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
             | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
@@ -6377,6 +6368,9 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 assembly_repairs.remove(&step_id);
                 rework_routes.remove(&step_id);
                 if let Some(decision) = decision {
+                    if !decision.files.is_empty() {
+                        pending_invalidation.insert(step_id.clone(), decision.files);
+                    }
                     if let Some(target) = decision.target {
                         rework_routes.insert(step_id.clone(), rework::SavedRoute {
                             record: completed.len(), target, policy: decision.policy,
@@ -6402,7 +6396,17 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // 的回答。
                 answers.insert(question, answer);
             }
-            CheckpointRecord::AssemblyRepair { step_id, repair, .. } => {
+            CheckpointRecord::Invalidation { step_id, files, .. } => {
+                if files.is_empty() {
+                    pending_invalidation.remove(&step_id);
+                } else {
+                    pending_invalidation.insert(step_id, files);
+                }
+            }
+            CheckpointRecord::AssemblyRepair { step_id, mut repair, .. } => {
+                if !repair.files.is_empty() {
+                    pending_invalidation.insert(step_id.clone(), std::mem::take(&mut repair.files));
+                }
                 let record = completed.len().checked_sub(1)
                     .ok_or_else(|| format!("装配步骤 '{step_id}' 的返工断点缺少前置记录"))?;
                 assembly_repairs.insert(step_id, (record, repair));
@@ -6420,7 +6424,9 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // Explicitly continuing a terminal assembly failure starts a
                 // new batch. An interruption in its writer does not.
                 if let Some(id) = &step_id {
-                    assembly_repairs.remove(id);
+                    if !pending_invalidation.contains_key(id) {
+                        assembly_repairs.remove(id);
+                    }
                 }
                 last_failure = Some(CheckpointFailure {
                     failed_at,
@@ -6496,6 +6502,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         loop_iters,
         rework_routes,
         assembly_repairs,
+        pending_invalidation,
     })
 }
 
@@ -15612,6 +15619,23 @@ async fn run_workflow_serial(
         }
     }
 
+    if let Some(state) = resume.filter(|s| !s.pending_invalidation.is_empty()) {
+        let Some(jump) = reservation else {
+            return WfOutcome::failed("缺少返工路由，无法恢复产物失效操作");
+        };
+        let gate = &wf.steps[jump.gate];
+        let target = &wf.steps[jump.target].id;
+        if state.pending_invalidation.len() != 1 || jump.record + 1 != state.completed.len() {
+            return WfOutcome::failed("返工产物失效记录与执行进度不匹配");
+        }
+        let Some(files) = state.pending_invalidation.get(&gate.id) else {
+            return WfOutcome::failed("返工产物失效记录与步骤不匹配");
+        };
+        if let Err(error) = ckpt.invalidate_reserved(gate, target, &vars, files, ctx) {
+            return WfOutcome::step_failed(&gate.id, error);
+        }
+    }
+
     // learn_loop：本次学习独占的主题，持有到整个 run 结束。
     let mut learn_lock: Option<LearnTopicLock> = None;
     let mut reading = ReadingRevision::restore(resume.filter(|_| wf.name == "learn_loop"));
@@ -15992,22 +16016,10 @@ async fn run_workflow_serial(
                         .iter()
                         .any(|(m, t)| t == &gi.rework && output.contains(&format!("\n{m}\n")))
                 });
-                if output.starts_with("VERDICT: REJECT") && targeted_route {
+                if output.starts_with("VERDICT: REJECT") && targeted_route && !invalidate.is_empty() {
                     vars.insert(tkey.clone(), this_round.join(","));
                 } else {
                     vars.remove(&tkey);
-                }
-                if output.starts_with("VERDICT: REJECT") && !invalidate.is_empty() {
-                    let (removed, failed) = remove_cwd_files(&ctx.cwd, &invalidate);
-                    warn_unremoved_artifacts(&ctx.event_tx, &step.id, &failed);
-                    let _ = ctx.event_tx.send(ChatEvent::Status {
-                        message: format!(
-                            "[workflow '{}'] 定向返工：失效 {} 个产物 {:?}",
-                            wf.name,
-                            removed.len(),
-                            removed
-                        ),
-                    });
                 }
                 let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
                     wf_id: wf_id.to_string(),
@@ -16135,19 +16147,10 @@ async fn run_workflow_serial(
                             }
                             if !targets.is_empty() && targets.iter().all(|id| is_safe_target_id(id)) {
                                 let t = step_idx_of(&of.rework)?;
-                                let paths: Vec<String> = targets
-                                    .iter()
-                                    .map(|t| render_workflow_template(&of.invalidate, &vars, Some(("target", t))))
-                                    .collect();
-                                let (removed, failed) = remove_cwd_files(&ctx.cwd, &paths);
-                                warn_unremoved_artifacts(&ctx.event_tx, &step.id, &failed);
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!(
-                                        "↩ step '{}' 装配校验未通过，定向返工 {targets:?}（第 {}/{max} 次，失效 {} 个产物）：跳回 '{}' 重做",
-                                        step.id,
-                                        used + 1,
-                                        removed.len(),
-                                        of.rework
+                                        "↩ step '{}' 装配校验未通过，定向返工 {targets:?}（第 {}/{max} 次）：跳回 '{}' 重做",
+                                        step.id, used + 1, of.rework
                                     ),
                                 });
                                 let feedback = format!(
@@ -16157,7 +16160,7 @@ async fn run_workflow_serial(
                                      引用不到的就改写成不依赖它的表述。",
                                     targets.join("、")
                                 );
-                                return Some((t, feedback));
+                                return Some((t, feedback, Some(&of.invalidate)));
                             }
                             let to = of.global_rework.clone()?;
                             let t = step_idx_of(&to)?;
@@ -16175,9 +16178,17 @@ async fn run_workflow_serial(
                                  （层级标签照抄 layer；只读章不参与写冲突判据，别给它声明产物前缀），\
                                  再重写整份 chapters.json。"
                             );
-                            Some((t, feedback))
+                            Some((t, feedback, None))
                         });
-                        if let Some((t, feedback)) = routed {
+                        if let Some((t, feedback, template)) = routed {
+                            let files = match template {
+                                Some(template) => match rework::rejected_files(&ckpt.cwd, template, &vars,
+                                    targets.iter().map(String::as_str)) {
+                                    Ok(files) => files,
+                                    Err(error) => return WfOutcome::step_failed(&step.id, error),
+                                },
+                                None => Vec::new(),
+                            };
                             let used = collect_fail_iters.entry(idx).or_default();
                             *used += 1;
                             let repair = rework::AssemblyRepair {
@@ -16185,9 +16196,9 @@ async fn run_workflow_serial(
                                 feedback,
                                 used: *used,
                                 policy: rework::loop_policy(wf),
+                                files,
                             };
-                            // Persist after invalidating rejected files, before dispatch.
-                            // Restoring this reservation must never delete files again.
+                            // Pin the exact files and charge the attempt before removal.
                             if let Err(error) = write_checkpoint_line(&ckpt.cwd, &ckpt.wf_id,
                                 &CheckpointRecord::AssemblyRepair {
                                     wf_id: ckpt.wf_id.clone(),
@@ -16196,6 +16207,11 @@ async fn run_workflow_serial(
                                 }, true,
                             ) {
                                 return WfOutcome::step_failed(&step.id, format!("无法保存装配返工进度：{error}"));
+                            }
+                            if let Err(error) = ckpt.invalidate_reserved(
+                                step, &repair.target, &vars, &repair.files, ctx,
+                            ) {
+                                return WfOutcome::step_failed(&step.id, error);
                             }
                             pending_feedback = Some(repair.feedback);
                             for stale in &wf.steps[t..=idx] {
@@ -27093,6 +27109,7 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
         std::fs::create_dir_all(root.join("tasks")).unwrap();
         std::fs::write(root.join("chapters.json"), r#"{"chapters":[{"id":"ch01"}]}"#).unwrap();
 
+        std::fs::write(root.join("tasks/ch01.json"), "invalid json").unwrap();
         let server1 = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -27100,7 +27117,7 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
             .mount(&server1)
             .await;
         let (ctx1, _rx1) = test_ctx_at(test_config_at(&server1.uri()), root.to_path_buf());
-        // 模型不落盘 → assemble 报「缺章 ch01」→ 定向返工 detail（第 1/1 次）
+        // 模型留下坏文件 → assemble 报 JSON 错误→ 定向返工 detail（第 1/1 次）
         // → 仍缺章 → 判死。首轮 detail 共跑 2 次。
         let err = run_workflow(&wf, "学 X", &ctx1)
             .await
@@ -27118,8 +27135,10 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
         let records = read_checkpoint(root, &wf_id);
         let reservation = records.iter().position(|r| r["type"] == "assembly_repair")
             .expect("assembly must persist its jump before dispatch");
-        assert_eq!(records[reservation + 1]["step_id"], "detail");
-        for (end, calls) in [(reservation, 1), (reservation + 1, 0)] {
+        assert_eq!(records[reservation]["repair"]["files"][0]["id"], "ch01");
+        assert_eq!(records[reservation + 1]["type"], "invalidation");
+        assert_eq!(records[reservation + 2]["step_id"], "detail");
+        for (end, calls) in [(reservation, 1), (reservation + 1, 1), (reservation + 2, 0)] {
             let prefix: String = records[..=end].iter().map(|r| format!("{r}\n")).collect();
             let interrupted = format!("wf-assemble_resume_probe-{end}");
             let prefix = prefix.replace(&wf_id, &interrupted);
@@ -27127,6 +27146,8 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
             let state = load_checkpoint(root, &interrupted).unwrap();
             let copy = format!("wf-assemble_resume_probe-copy{end}");
             CheckpointLog::resume_for_test(root, &copy, &state);
+            let restored = load_checkpoint(root, &copy).unwrap();
+            assert_eq!(restored.pending_invalidation.contains_key("assemble"), end == reservation);
             let server = wiremock::MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("ok")))
@@ -38855,6 +38876,86 @@ mod gate_rework_skip_regression_tests {
             dispatch_budget: None,
             token_budget: None,
             root_wf_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mechanical_gate_invalidates_only_reserved_targeted_repairs() {
+        for (limit, mixed, should_remove) in [(1, false, false), (2, true, false), (2, false, true)] {
+            let wf: WorkflowDef = toml::from_str(r#"
+name = "gate_invalidation_probe"
+[[steps]]
+id = "all"
+role = "worker"
+task = "FULL"
+[[steps]]
+id = "detail"
+role = "worker"
+task = "DETAIL"
+[[steps]]
+id = "review"
+role = "worker"
+task = "REVIEW"
+output_key = "verdict"
+require_verdict_json = true
+[[steps]]
+id = "gate"
+gate_from = "verdict"
+output_key = "result"
+loop_until = "VERDICT: PASS"
+loop_back_to = "all"
+loop_back_routes = { "REWORK: detail" = "detail", "REWORK: all" = "all" }
+gate_invalidate = { path = "{{target}}.json", rework = "detail" }
+loop_no_release_on = "VERDICT: REJECT"
+max_iterations = LIMIT
+"#.replace("LIMIT", &limit.to_string()).as_str()).unwrap();
+            wf.validate().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("ch01.json");
+            std::fs::write(&file, "original").unwrap();
+            let saved = dir.path().join("before");
+            std::fs::hard_link(&file, &saved).unwrap();
+            let mut issues = vec![serde_json::json!({"id":"B1","severity":"blocking",
+                "rework":"detail","targets":["ch01"],"summary":"bad","evidence":"one","fix":"rewrite"})];
+            if mixed {
+                issues.push(serde_json::json!({"id":"B2","severity":"blocking","rework":"all",
+                    "summary":"structural","evidence":"two","fix":"rebuild"}));
+            }
+            let server = MockServer::start().await;
+            for body in [serde_json::json!({"issues":issues}), serde_json::json!({"issues":[]})] {
+                Mock::given(method("POST")).and(wiremock::matchers::body_string_contains("REVIEW"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(
+                        &format!("```json\n{body}\n```")
+                    ))).up_to_n_times(1).mount(&server).await;
+            }
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("ok")))
+                .mount(&server).await;
+            let ctx = ctx_at(&server.uri(), dir.path().to_owned());
+            let outcome = run_workflow(&wf, "test", &ctx).await;
+            assert_eq!(outcome.is_ok(), limit > 1, "{outcome:?}");
+            assert_eq!(file.exists(), !should_remove, "limit={limit}, mixed={mixed}");
+            if should_remove {
+                // Crash after the decision reaches disk but before the unlink.
+                let id = latest_checkpoint_id(dir.path(), &wf.name).unwrap();
+                let path = checkpoint_path(dir.path(), &id);
+                let raw = std::fs::read_to_string(&path).unwrap();
+                let prefix: String = raw.lines().take_while(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["type"] != "invalidation"
+                }).map(|line| format!("{line}\n")).collect();
+                std::fs::write(&path, prefix).unwrap();
+                std::fs::hard_link(&saved, &file).unwrap();
+                let state = load_checkpoint(dir.path(), &id).unwrap();
+                assert!(state.pending_invalidation.contains_key("gate"));
+                server.reset().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(
+                        "```json\n{\"issues\":[]}\n```"
+                    ))).mount(&server).await;
+                run_workflow_resume(&wf, "", &ctx, &id).await.unwrap();
+                assert!(!file.exists());
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            }
         }
     }
 

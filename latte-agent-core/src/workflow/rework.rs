@@ -38,6 +38,97 @@ impl Progress {
     }
 }
 
+/// Bind the reservation to the original artifact, not just its name. A file
+/// replaced while the run is interrupted belongs to a later attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct RejectedFile {
+    id: String,
+    stamp: Vec<u8>,
+}
+
+fn artifact_stamp(cwd: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = lexical_workspace_rel(rel).ok_or_else(|| format!("无效的返工路径：{rel}"))?;
+    let full = cwd.join(&path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(format!("返工产物不是普通文件：{path}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("无法检查返工产物 {path}：{e}")),
+    };
+    let modified = meta.modified().map_err(|e| format!("无法检查返工产物 {path}：{e}"))?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(&serde_json::to_vec(&(&path, modified)).map_err(|e| e.to_string())?);
+    hash.update(&std::fs::read(&full).map_err(|e| format!("无法读取返工产物 {path}：{e}"))?);
+    Ok(Some(hash.finish().as_ref().to_vec()))
+}
+
+fn artifact_path(template: &str, vars: &HashMap<String, String>, id: &str) -> Result<String, String> {
+    if !is_safe_target_id(id) {
+        return Err(format!("无效的返工目标：{id:?}"));
+    }
+    Ok(render_workflow_template(template, vars, Some(("target", id))))
+}
+
+pub(super) fn rejected_files<'a>(
+    cwd: &Path,
+    template: &str,
+    vars: &HashMap<String, String>,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<RejectedFile>, String> {
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        let path = artifact_path(template, vars, id)?;
+        if seen.insert(path.clone()) {
+            if let Some(stamp) = artifact_stamp(cwd, &path)? {
+                files.push(RejectedFile { id: id.into(), stamp });
+            }
+        }
+    }
+    Ok(files)
+}
+
+impl CheckpointLog {
+    /// Called only after a durable decision, including when recovering a
+    /// checkpoint between the reservation and its completion receipt.
+    pub(super) fn invalidate_reserved(
+        &self,
+        step: &WorkflowStepDef,
+        target: &str,
+        vars: &HashMap<String, String>,
+        files: &[RejectedFile],
+        ctx: &WorkflowRunContext,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let template = step.gate_invalidate.as_ref()
+            .filter(|rule| rule.rework == target).map(|rule| &rule.path)
+            .or_else(|| step.collect_plan_tasks.as_ref()?.on_fail.as_ref()
+                .filter(|rule| rule.rework == target).map(|rule| &rule.invalidate))
+            .ok_or_else(|| format!("步骤 '{}' 缺少匹配的定向返工规则", step.id))?;
+        let mut removed = Vec::new();
+        for file in files {
+            let path = artifact_path(template, vars, &file.id)?;
+            if artifact_stamp(&self.cwd, &path)?.as_ref() != Some(&file.stamp) {
+                continue;
+            }
+            let (mut deleted, failed) = remove_cwd_files(&self.cwd, std::slice::from_ref(&path));
+            if !failed.is_empty() {
+                return Err(format!("步骤 '{}' 无法失效返工产物 {path}", step.id));
+            }
+            removed.append(&mut deleted);
+        }
+        write_checkpoint_line(&self.cwd, &self.wf_id, &CheckpointRecord::Invalidation {
+            wf_id: self.wf_id.clone(), step_id: step.id.clone(), files: Vec::new(),
+        }, true).map_err(|e| format!("无法保存返工产物失效回执：{e}"))?;
+        let _ = ctx.event_tx.send(ChatEvent::Status {
+            message: format!("[workflow '{}'] 定向返工：失效 {} 个产物 {removed:?}", self.workflow_name, removed.len()),
+        });
+        Ok(())
+    }
+}
+
 /// A serial verdict and its budget charge share one JSONL line. Recovery
 /// cannot observe the output without its routing decision, or vice versa.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +138,8 @@ pub(super) struct Decision {
     pub evidence: Option<Progress>,
     pub target: Option<String>,
     pub policy: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) files: Vec<RejectedFile>,
 }
 
 // This identifies candidate DAGs only. Inherited grants are resolved and
@@ -223,6 +316,8 @@ pub(super) struct AssemblyRepair {
     pub(super) feedback: String,
     pub(super) used: usize,
     pub(super) policy: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) files: Vec<RejectedFile>,
 }
 
 pub(super) fn loop_policy(wf: &WorkflowDef) -> Vec<u8> {
@@ -500,6 +595,7 @@ impl CheckpointLog {
             evidence: available.then(|| Progress::evidence(used + 1, limit)),
             target: None,
             policy: None,
+            files: Vec::new(),
         };
         self.store_verdict(step, output, decision)?;
         Ok(available)
@@ -534,6 +630,13 @@ pub(super) async fn loop_decision(
         if !atomic {
             return ckpt.save_decision(&step.id, progress, target, None);
         }
+        let files = match step.gate_invalidate.as_ref().zip(target) {
+            Some((rule, to)) if rule.rework == to => {
+                let targets = vars.get(&gate_targets_key(&step.id)).map_or("", String::as_str);
+                rejected_files(&ckpt.cwd, &rule.path, vars, targets.split(',').filter(|id| !id.is_empty()))?
+            }
+            _ => Vec::new(),
+        };
         ckpt.store_verdict(
             step,
             last_output,
@@ -542,8 +645,12 @@ pub(super) async fn loop_decision(
                 evidence: None,
                 target: target.map(str::to_owned),
                 policy: target.map(|_| loop_policy(wf)),
+                files: files.clone(),
             },
         )?;
+        if let Some(to) = target {
+            ckpt.invalidate_reserved(step, to, vars, &files, ctx)?;
+        }
         if let Some(event) = after_save.take() {
             let _ = ctx.event_tx.send(event);
         }
