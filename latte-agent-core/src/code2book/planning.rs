@@ -155,15 +155,15 @@ fn restore_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, 
 }
 
 impl Route {
-    // Only the writer's full draft may use the short form. Saved outlines,
-    // patch merges and review receipts retain their strict deserializers.
-    pub(super) fn expand_draft_experiment(&self, article: &mut Value) {
+    // A unique uncited pair can explain a missing field, but cannot supply it.
+    fn fixed_pair(&self, article: &Value) -> Result<Option<(&ExperimentCase, &ExperimentCase)>, &str> {
         let c = &article["coverage"];
         let (Some(first), Some(second)) =
             (c["case_id"].as_str(), c["contrast"]["case_id"].as_str())
         else {
-            return;
+            return Ok(None);
         };
+        let mut missing = Vec::new();
         let mut pairs = self.groups.iter().filter_map(|group| {
             let name = group.compare.as_ref()?;
             let Some(Cases::Structured([a, b])) = &group.cases else {
@@ -184,14 +184,50 @@ impl Route {
                         .flatten(),
                 )
                 .any(|source| source["symbol"].as_str() == Some(name.as_str()));
-            (cited && a.fixed.is_some() && b.fixed.is_some()).then_some(pair)
+            if a.fixed.is_none() || b.fixed.is_none() {
+                return None;
+            }
+            if !cited {
+                missing.push(name.as_str());
+            }
+            cited.then_some(pair)
         });
-        let Some((main, contrast)) = pairs.next() else {
+        let first = pairs.next();
+        if pairs.next().is_some() {
+            return Ok(None);
+        }
+        if let (None, [name]) = (first, missing.as_slice()) {
+            return Err(name);
+        }
+        Ok(first)
+    }
+
+    pub(super) fn explain_missing_fields(&self, raw: &str, mut error: String) -> String {
+        if !error.contains("missing field") {
+            return error;
+        }
+        let Ok(value) = decode::<Value>(raw) else {
+            return error;
+        };
+        for article in value["parts"].as_array().into_iter().flatten()
+            .flat_map(|p| p["chapters"].as_array().into_iter().flatten())
+            .flat_map(|c| c["articles"].as_array().into_iter().flatten())
+            .take(24)
+        {
+            if let Err(name) = self.fixed_pair(article) {
+                let key = article["key"].as_str().unwrap_or("?");
+                error.push_str(&format!("。文章 {key} 的固定实验缺少 {name} 的调用点引文，无法自动补齐。请引用对应调用行，或移除这组编号并写明实际实验条件和观察点"));
+            }
+        }
+        error
+    }
+
+    // Normalize writer drafts and staged coverage edits before validation.
+    // Saved outlines and review receipts retain their strict deserializers.
+    pub(super) fn expand_draft_experiment(&self, article: &mut Value) {
+        let Ok(Some((main, contrast))) = self.fixed_pair(article) else {
             return;
         };
-        if pairs.next().is_some() {
-            return;
-        }
         fn fill(item: &mut Value, case: &ExperimentCase) {
             let Some(fields) = item.as_object_mut() else {
                 return;
@@ -902,7 +938,7 @@ impl Gaps {
             INSERT_GUIDE
         };
         Ok(format!(
-            "仅修订链路缺口。coverage 逐字段合并，追加引文用 add_sources，supporting_sources 将替换全部辅助引文。合计不超过 {MAX_SUPPORTING_SOURCES} 处。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id 和对应 expected 对象，按 action 写 condition，按 expected 写 observe。旧版无 case_id 时按 condition_any 和 observe_any 设计实验，避开 exclude_condition。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。coverage 逐字段合并，追加引文用 add_sources，supporting_sources 将替换全部辅助引文。合计不超过 {MAX_SUPPORTING_SOURCES} 处。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id。两侧都有 fixed 时只需编号和 stages，引擎补齐缺失的 expected、condition 和 observe。其余用例还须复制对应 expected 对象，按 action 写 condition，按 expected 写 observe。无编号时参照旧规则的匹配条件和排除项，只用 condition 和 observe 两个字符串描述实验。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -1891,6 +1927,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coverage_patch_expands_fixed_pair_against_the_edited_article() {
+        let dir = fixture();
+        let mut s: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let route = s.route.as_mut().unwrap();
+        route.groups = profile.groups;
+        let mut entry: Article = serde_json::from_value(article("open", 0, &["entry"])).unwrap();
+        let mut patch = json!({"stages":["entry","branch"],"case_id":"warm_cache_hit",
+            "contrast":{"case_id":"empty_cache_miss","condition":"清空缓存","observe":"未命中"}});
+        let original = entry.coverage.clone();
+        let uncited = entry.merge_coverage(patch.clone(), Some(route)).unwrap();
+        assert!(uncited.expected.is_none());
+        entry.supporting_sources.push(serde_json::from_value(json!({
+            "path":"cache.h","symbol":"imalloc_fastpath","start":1,"end":2
+        })).unwrap());
+        let fixed = entry.merge_coverage(patch.clone(), Some(route)).unwrap();
+        assert!(fixed.expected.as_ref().unwrap().executed);
+        assert!(!fixed.contrast.as_ref().unwrap().expected.as_ref().unwrap().executed);
+        assert_eq!(entry.coverage, original);
+        patch["contrast"]["expected"] = json!({"symbol":"fastpath_success_finish","executed":true});
+        entry.coverage = Some(entry.merge_coverage(patch.clone(), Some(route)).unwrap());
+        let group = route.experiment_groups(&entry)[0];
+        let error = group.check_contrast(&entry).unwrap_err().unwrap();
+        assert_eq!(error["code"], "EXECUTION_MISMATCH");
+        patch["contrast"]["expected"] = Value::Null;
+        entry.coverage = Some(entry.merge_coverage(patch.clone(), Some(route)).unwrap());
+        let error = group.check_contrast(&entry).unwrap_err().unwrap();
+        assert_eq!(error["code"], "MISSING_EXPECTED");
+        patch["contrast"]["unexpected"] = json!(true);
+        assert!(entry.merge_coverage(patch, Some(route)).is_err());
+    }
+
+    #[tokio::test]
     async fn compact_draft_expands_only_the_cited_fixed_pair_before_review() {
         let dir = fixture();
         let cwd = dir.path();
@@ -1912,6 +1982,15 @@ mod tests {
                 normalize_outline_draft(cwd, &input.to_string(), &survey_text, &Default::default());
             decode::<Outline>(&draft)
         };
+        let mut malformed = article("bad", 1, &["state"]);
+        malformed["coverage"] = json!({"stages":["state"],"condition_any":["命中缓存"]});
+        let mixed = json!({"title":"跟踪请求","promise":"跟踪分配","parts":[{"title":"开始","goal":"运行",
+            "chapters":[{"title":"第一章","goal":"复现","articles":[a,malformed]}]}]});
+        let normalized = normalize_outline_draft(
+            cwd, &mixed.to_string(), &survey_text, &Default::default(),
+        );
+        let error = decode::<Outline>(&normalized).unwrap_err();
+        assert!(error.contains("articles[1]") && error.contains("condition_any"), "{error}");
         let draft = expand(&a).unwrap();
         let full = &draft.parts[0].chapters[0].articles[0];
         let group = s.route.as_ref().unwrap().experiment_groups(full)[0];
@@ -1952,7 +2031,10 @@ mod tests {
             assert!(expand(&bad).is_err());
         }
         a["supporting_sources"] = json!([]);
-        assert!(expand(&a).is_err());
+        let error = expand(&a).unwrap_err();
+        let uncited = json!({"parts":[{"chapters":[{"articles":[a]}]}]});
+        let hint = s.route.as_ref().unwrap().explain_missing_fields(&uncited.to_string(), error);
+        assert!(hint.contains("文章 cache 的固定实验缺少 imalloc_fastpath"), "{hint}");
     }
 
     #[test]

@@ -152,6 +152,7 @@ struct DispatchTimeBudget {
     requests_started: std::sync::atomic::AtomicUsize,
     stop_on_timeout: bool,
     reserve_for_fallback: bool,
+    reasoning_timeout: std::sync::OnceLock<String>,
 }
 
 impl DispatchTimeBudget {
@@ -5105,6 +5106,7 @@ impl AgentRunner {
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
             reserve_for_fallback: false,
+            reasoning_timeout: Default::default(),
         });
     }
 
@@ -5149,6 +5151,7 @@ impl AgentRunner {
         let Some((from, to, snapshot)) = candidate() else {
             return std::future::pending().await;
         };
+        let _ = budget.reasoning_timeout.set(from.model.id.clone());
         from.set_cooldown(budget.remaining());
         self.sink.emit(TraceEvent::ModelProgress {
             meta: meta.refreshed(),
@@ -5162,6 +5165,11 @@ impl AgentRunner {
             reason: FallbackReason::RetryableFailure,
             cause_kind: Some(ModelErrorKind::Timeout),
         });
+    }
+
+    // Only the workflow caller knows when the dispatch actually succeeded.
+    pub(crate) fn reasoning_timeout_model(&self) -> Option<&str> {
+        self.dispatch_deadline.as_ref()?.reasoning_timeout.get().map(String::as_str)
     }
 
     fn stops_on_workflow_timeout(&self) -> bool {
@@ -10447,6 +10455,7 @@ mod tests {
                 "recovered"
             } else { "primary" };
             assert_eq!(result, expected, "stream={stream}, safe={safe}, backup={has_backup}");
+            assert_eq!(runner.reasoning_timeout_model(), (expected == "recovered").then_some("thinking"));
             server.await.unwrap();
         }
     }
@@ -10475,6 +10484,7 @@ mod tests {
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
             reserve_for_fallback: false,
+            reasoning_timeout: Default::default(),
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(),

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) fn merge_fields<T: Serialize + DeserializeOwned>(
     base: Option<&T>,
     changes: Value,
+    normalize: impl FnOnce(&mut Value),
 ) -> Result<T, String> {
     fn overlay(dst: &mut Value, changes: Value) {
         match (dst, changes) {
@@ -28,6 +29,7 @@ pub(crate) fn merge_fields<T: Serialize + DeserializeOwned>(
     }
     let mut next = serde_json::to_value(base).map_err(|e| e.to_string())?;
     overlay(&mut next, changes);
+    normalize(&mut next);
     serde_path_to_error::deserialize(next).map_err(|e| e.to_string())
 }
 

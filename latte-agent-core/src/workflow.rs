@@ -6327,6 +6327,9 @@ pub struct AnswerLog {
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
     step_retry: Arc<parking_lot::Mutex<Option<crate::pending_ask::StepTimeoutRetry>>>,
+    // Fresh runners otherwise pay the same reasoning timeout on every
+    // evidence/revision pass. Never persist or share this across runs.
+    recovered_models: parking_lot::Mutex<HashMap<String, (u64, String)>>,
     resumed: bool,
     review_pause: Arc<parking_lot::Mutex<Option<String>>>,
     reconciled_command_step: Option<String>,
@@ -6367,6 +6370,7 @@ impl AnswerLog {
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
             step_retry: Default::default(),
+            recovered_models: Default::default(),
             resumed: false,
             review_pause: Default::default(),
             reconciled_command_step: None,
@@ -13273,6 +13277,7 @@ pub(crate) fn resolve_prompt_budget(
 ///
 async fn build_role_runner(
     role_id: &str,
+    recovered_model: Option<&str>,
     merged: &Arc<AgentConfig>,
     resolver: &Arc<ModelResolver>,
     default_params: &GenerateParams,
@@ -13385,9 +13390,21 @@ async fn build_role_runner(
         ),
         None => (role.model_chain.clone(), role.default_model_tier),
     };
-    let models = resolver
+    let mut models = resolver
         .resolve_chain(&role.id, tier, &chain_ids)
         .map_err(|e| format!("no model for role '{role_id}': {e}"))?;
+    // Resolve the normal chain first. Only promote an available member, and
+    // do it before sizing the prompt for the selected context window.
+    if let Some(index) = models.iter().position(|m| {
+        recovered_model == Some(m.id.as_str())
+            && crate::billing::blocked(m).is_none()
+            && crate::credentials::blocked(m).is_none()
+    }).filter(|&i| i > 0) {
+        models[..=index].rotate_right(1);
+        let _ = event_tx.send(ChatEvent::Status {
+            message: format!("{role_id} 本轮优先使用上次推理超时后成功接手的模型 {}", models[0].id),
+        });
+    }
     // 动态预算要看到**解析后的模型窗口**（而不是配置里声明的字段值），
     // 所以计算放在 resolve_chain 之后、构建 agent 之前。
     let resolved_budget = resolve_prompt_budget(
@@ -14198,6 +14215,11 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     } else {
         None
     };
+    let generation = inp.resolver.generation();
+    // Consume on entry. A failed or cancelled retry must not pin its model.
+    let recovered = inp.answer_log.recovered_models.lock().remove(&journal_key)
+        .filter(|(version, _)| retry_enabled && *version == generation)
+        .map(|(_, model)| model);
     let mut timeouts = None;
     let timeout_can_resume = retry_enabled;
     let verify_local_write = inp.staging.is_none()
@@ -14212,6 +14234,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             None => {
                 let (mut r, resp) = match build_role_runner(
                     &speaker,
+                    recovered.as_deref().filter(|_| inp.resolver.generation() == generation),
                     &inp.merged,
                     &inp.resolver,
                     &inp.default_params,
@@ -15009,6 +15032,18 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             }
         }
     };
+
+    if result.is_ok() && retry_enabled && inp.resolver.generation() == generation {
+        if let Some(runner) = held_runner.as_ref() {
+            let served = runner.agent().served_model_id();
+            if runner.reasoning_timeout_model().is_some_and(|id| id != served)
+                || recovered.as_deref() == Some(served.as_str())
+            {
+                inp.answer_log.recovered_models.lock()
+                    .insert(journal_key.clone(), (generation, served));
+            }
+        }
+    }
 
     // Keep write replies until the workflow commits the step. The speaker can
     // finish before the workflow validates and records the final step output.
@@ -23090,6 +23125,7 @@ min_chars = 10
         let (event_tx, _rx) = broadcast::channel(64);
         let (runner, _resp) = build_role_runner(
             "worker",
+            None,
             &config,
             &resolver,
             &GenerateParams::default(),
@@ -23134,6 +23170,7 @@ min_chars = 10
         let (event_tx, mut rx) = broadcast::channel(64);
         let (runner, _resp) = build_role_runner(
             "worker",
+            None,
             &config,
             &resolver,
             &GenerateParams::default(),
@@ -23214,6 +23251,7 @@ min_chars = 10
         let (event_tx, _rx) = broadcast::channel(64);
         let (runner, _resp) = build_role_runner(
             "worker",
+            None,
             &config,
             &resolver,
             &GenerateParams::default(),
@@ -27659,6 +27697,66 @@ max_iterations = 3
         assert_eq!(log.recall("选哪个？").as_deref(), Some("B"));
         let state = load_checkpoint(cwd, "wf-ans-4").expect("checkpoint");
         assert_eq!(state.answers.get("选哪个？").map(String::as_str), Some("B"));
+    }
+
+    #[tokio::test]
+    async fn repeated_review_reuses_reasoning_fallback_only_for_that_step() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = test_config_at(&format!("http://{}", primary.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (mut stalled, _) = primary.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            stalled.read(&mut buf).await.unwrap();
+            stalled.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n").await.unwrap();
+            // The next request to the primary must be a different step.
+            let (mut next, _) = primary.accept().await.unwrap();
+            let mut request = Vec::new();
+            while request.len() < 65536 && !String::from_utf8_lossy(&request).contains("finish independently") {
+                let n = next.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let body = openai_body("finished");
+            next.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let backup = wiremock::MockServer::start().await;
+        for (i, response) in ["VERDICT: REJECT", "VERDICT: PASS"].into_iter().enumerate() {
+            Mock::given(method("POST")).and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(response)))
+                .with_priority(i as u8 + 1).up_to_n_times(1).expect(1).mount(&backup).await;
+        }
+        let cfg = Arc::get_mut(&mut config).unwrap();
+        let mut alternate = cfg.models.models[0].clone();
+        alternate.name = "Backup".into();
+        alternate.base_url = backup.uri();
+        cfg.models.models.push(alternate);
+        cfg.roles.get_mut("worker").unwrap().model_chain = vec!["Test Premium".into(), "Backup".into()];
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "repeat_review"
+[[steps]]
+id = "review"
+role = "worker"
+task = "review inputs"
+output_key = "verdict"
+max_tool_calls = 0
+hard_timeout_secs = 3
+loop_until = "VERDICT: PASS"
+max_iterations = 2
+[[steps]]
+id = "finish"
+role = "worker"
+task = "finish independently"
+max_tool_calls = 0
+hard_timeout_secs = 3
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = test_ctx_at(config, dir.path().to_path_buf());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10),
+            run_workflow(&wf, "test", &ctx)).await.unwrap();
+        result.unwrap();
+        assert!(server.await.unwrap().contains("finish independently"));
     }
 
     #[tokio::test]

@@ -171,6 +171,25 @@ struct Coverage {
 }
 
 impl Article {
+    fn merge_coverage(
+        &self,
+        changes: Value,
+        route: Option<&planning::Route>,
+    ) -> Result<Coverage, String> {
+        crate::workflow::revision::merge_fields(self.coverage.as_ref(), changes, |coverage| {
+            if let Some(route) = route {
+                let mut candidate = json!({
+                    "source": self.source,
+                    "supporting_sources": self.supporting_sources,
+                    "coverage": coverage.take(),
+                });
+                route.expand_draft_experiment(&mut candidate);
+                *coverage = candidate["coverage"].take();
+            }
+        })
+    }
+
+
     fn writing_dependencies(&self) -> &[String] {
         self.write_after.as_deref().unwrap_or(&self.after)
     }
@@ -314,8 +333,10 @@ pub(crate) fn normalize_outline_draft(
             }
         }
     }
-    let Ok(mut draft) = serde_json::from_value::<Outline>(value) else {
-        return raw.to_owned();
+    let Ok(mut draft) = Outline::deserialize(&value) else {
+        // Preserve expanded experiments so an unrelated malformed article
+        // does not redirect the next diagnostic to a valid short form.
+        return value.to_string();
     };
     if let Some(survey) = survey {
         for article in draft
@@ -402,7 +423,7 @@ pub(crate) fn recover_rejected_draft(
         state.output("survey")?,
         &EvidenceInventory::default(),
     );
-    (repaired != raw).then_some(repaired)
+    (repaired != raw && decode::<Outline>(&repaired).is_ok()).then_some(repaired)
 }
 
 fn outline_snapshot(
@@ -2143,10 +2164,6 @@ impl OutlineReview {
                     }
                     repair.verify(article, edit.source.as_ref(), edit.supporting_sources.as_deref())?;
                 }
-                let coverage = edit.coverage.take().map(|changes| {
-                    crate::workflow::revision::merge_fields(article.coverage.as_ref(), changes)
-                        .map_err(|error|format!("articles[{index}].coverage.{error}（文章 {}）", article.key))
-                }).transpose()?;
                 if !edit.add_sources.is_empty() {
                     if edit.supporting_sources.is_some() {
                         return Err("add_sources 与 supporting_sources 不能同时使用".into());
@@ -2195,7 +2212,9 @@ impl OutlineReview {
                 if let Some(sources) = edit.supporting_sources {
                     article.supporting_sources = sources;
                 }
-                let changed_coverage = if let Some(coverage) = coverage {
+                let changed_coverage = if let Some(changes) = edit.coverage {
+                    let coverage = article.merge_coverage(changes, survey.route.as_ref())
+                        .map_err(|error|format!("articles[{index}].coverage.{error}（文章 {}）", article.key))?;
                     let before = article.coverage.replace(coverage);
                     if let Some(route) = &survey.route {
                         route.bind_experiment(article);
@@ -4665,7 +4684,10 @@ pub(crate) async fn execute(
             let survey: Survey = decode(get("survey")?)?;
             let draft = get("outline_draft")?;
             let inventory = outline_evidence_inventory(draft);
-            let checked = decode(draft).and_then(|mut outline| {
+            let checked = decode(draft).map_err(|error| match &survey.route {
+                Some(route) => route.explain_missing_fields(draft, error),
+                None => error,
+            }).and_then(|mut outline| {
                 validate_outline(cwd, &survey, &mut outline, &inventory)?;
                 planning::check(&survey, &outline)?;
                 Ok(outline)

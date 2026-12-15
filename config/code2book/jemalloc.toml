@@ -31,7 +31,7 @@ cases = [
  { case_id = "cache_refill", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
  { case_id = "cache_bypass", action = "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small" }, expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
-experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。验证复用已有 slab 时，在新建独立 arena 用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE，连续申请两个 64 字节对象，保留第一个。分别在 arena_bin_malloc_with_fresh_slab 和 arena_bin_malloc_no_fresh_slab 调用 arena_slab_reg_alloc 的位置设断点，第二次应命中后者；只看被调用函数入口无法区分。"
+experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。验证复用已有 slab 时，在新建独立 arena 用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE，连续申请两个 64 字节对象，保留第一个。第二次申请在 arena_malloc_small 首次调用 arena_bin_malloc_no_fresh_slab 时即应成功。放锁后重新加锁的同名调用只在首次返回 NULL 时重试，不能用它验证第二次申请。分别在 arena_bin_malloc_with_fresh_slab 和 arena_bin_malloc_no_fresh_slab 调用 arena_slab_reg_alloc 的位置设断点，第二次应命中后者；只看被调用函数入口无法区分。"
 edges = [
  ["arena_malloc", "tcache_alloc_small"],
  ["tcache_alloc_small", "tcache_alloc_small_hard"],
@@ -74,7 +74,7 @@ cases = [
  { case_id = "lazy_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1", observe = "在 pac_decay_stashed 中检查 try_muzzy 为真并命中 extent_purge_lazy_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy，是否增加取决于惰性清理是否成功" }, expected = { symbol = "extent_purge_lazy_wrapper", executed = true } },
  { case_id = "forced_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:0", observe = "在 pac_decay_stashed 中检查 try_muzzy 为假并命中 extent_dalloc_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy 仍为零，命中断点不能证明内存已归还操作系统" }, expected = { symbol = "extent_dalloc_wrapper", executed = true } },
 ]
-experiment = "try_muzzy 还要求 fully_decay 为假，比较前先检查该参数。区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
+experiment = "用释放驱动 decay ticker 时，绕过线程缓存反复申请并释放小对象，跟踪同一 arena 的计数直到触发，不能假定一次释放必然触发。try_muzzy 还要求 fully_decay 为假，比较前先检查该参数。lazy purge 失败仍可下落到 extent_dalloc_wrapper。区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
 edges = [
  ["pac_dalloc_impl", "ecache_dalloc"],
  ["arena_decay_ticks", "arena_decay"],
@@ -95,7 +95,7 @@ edges = [
 
 [[groups]]
 terms = ["thread.tcache.flush", "thread_tcache_flush_ctl"]
-experiment = "先用 mallctl 读取 opt.tcache，确保线程缓存可用。经 ctl_byname 查找 thread.tcache.flush，跟踪处理函数调用 tcache_flush。若解释选项实现，另查 src/ctl.c 中 CTL_RO_NL_GEN(opt_tcache, opt_tcache, bool) 的宏展开。"
+experiment = "以 MALLOC_CONF=tcache:true 启动，用 mallctl 确认 opt.tcache 和 thread.tcache.enabled 均为真。若 tcache_available 为假则提前返回 EFAULT。经 ctl_byname 查找 thread.tcache.flush，跟踪处理函数调用 tcache_flush。若解释选项实现，另查 src/ctl.c 中 CTL_RO_NL_GEN(opt_tcache, opt_tcache, bool) 的宏展开。"
 edges = [
  ["je_mallctl", "ctl_byname"],
  ["thread_tcache_flush_ctl", "tcache_flush"],
