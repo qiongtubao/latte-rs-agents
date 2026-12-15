@@ -16193,7 +16193,7 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
-                let review_round = if book_review {
+                let mut review_round = if book_review {
                     let Some(draft) = prior_outline else {
                         return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
                     };
@@ -17085,7 +17085,7 @@ async fn run_workflow_serial(
                     } else if book_draft {
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
-                    if let (Some(round), Some(draft)) = (&review_round, prior_outline) {
+                    if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
                         let bound = round.bind(&response, draft)
                             .and_then(|bound| {
                                 if let Some(retry) = &receipt_retry {
@@ -17101,6 +17101,7 @@ async fn run_workflow_serial(
                             Err(error) if receipt_retry.is_none() => {
                                 receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
                                 prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
+                                prompt.push_str(&round.prepare_correction(&response, draft));
                                 continue;
                             }
                             Err(error) => return WfOutcome::review_paused(error),

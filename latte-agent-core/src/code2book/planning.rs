@@ -2176,21 +2176,40 @@ mod tests {
         a["coverage"] = json!({"stages":["entry","branch"],"case_id":"empty_cache_miss",
             "contrast":{"case_id":"warm_cache_hit"}});
         let input = json!({"title":"跟踪请求","promise":"跟踪分配","parts":[{"title":"开始","goal":"运行",
-            "chapters":[{"title":"第一章","goal":"复现","articles":[a,article("free",1,&["state"])]}]}]});
+            "chapters":[{"title":"第一章","goal":"复现","articles":[a,article("free",1,&["state"]),article("stable",2,&["state"])]}]}]});
         let draft = normalize_outline_draft(cwd, &input.to_string(), &survey_text, &Default::default());
-        let round = ReviewRound::for_survey(&draft, None, Some(&survey_text)).unwrap();
-        let mut revise = json!({"status":"revise","reason":"修订实验","scope":["cache","free"],
+        let mut round = ReviewRound::for_survey(&draft, None, Some(&survey_text)).unwrap();
+        let mut revise = json!({"status":"revise","reason":"修订实验","scope":["cache","free"],"approved_articles":["stable"],
             "issues":[{"target":"articles.cache.coverage.contrast.observe","requirement":"说明命中"},
                 {"target":"articles.free.coverage.condition","requirement":"明确前提"}]});
         assert!(round.bind(&revise.to_string(), &draft).unwrap_err().contains("固定实验"));
         let legacy = ReviewRound::new(&draft, None).unwrap().bind(&revise.to_string(), &draft).unwrap();
         assert!(round.conflicts(&outline_review_for(&draft, &legacy).unwrap()));
         let resumed = ReviewRound::for_survey(&draft, Some(&legacy), Some(&survey_text)).unwrap();
+        assert_eq!(resumed.targets, ["cache", "free"]);
+        assert!(round.prepare_correction(&revise.to_string(), &draft).contains("明确前提"));
+        assert_eq!(round.targets, ["cache", "free", "stable"]);
         let pass = json!({"status":"pass","reason":"已核对","approved_articles":["cache","free"]});
         assert!(resumed.bind(&pass.to_string(), &draft).is_err());
         revise["scope"] = json!(["free"]);
         revise["issues"].as_array_mut().unwrap().remove(0);
-        resumed.bind(&revise.to_string(), &draft).unwrap();
+        revise["approved_articles"] = json!(["cache"]);
+        let bound = resumed.bind(&revise.to_string(), &draft).unwrap();
+        assert_eq!(outline_review_for(&draft, &bound).unwrap().issues.len(), 1);
+        // Corrections need not echo the original text. The effective
+        // receipt still has to cover the retained issue in its scope.
+        revise["issues"] = json!([]);
+        for review in [&resumed, &round] {
+            let bound = review.bind(&revise.to_string(), &draft).unwrap();
+            let receipt = outline_review_for(&draft, &bound).unwrap();
+            assert_eq!(receipt.issues.len(), 1);
+            assert_eq!(receipt.issues[0].requirement, "明确前提");
+        }
+        revise["scope"] = json!(["cache"]);
+        revise["approved_articles"] = json!(["free"]);
+        revise["issues"] = json!([{"target":"articles.cache.question","requirement":"说明命中"}]);
+        assert!(round.bind(&revise.to_string(), &draft).is_err());
+        assert!(resumed.bind(&revise.to_string(), &draft).is_err());
     }
 
     #[tokio::test]

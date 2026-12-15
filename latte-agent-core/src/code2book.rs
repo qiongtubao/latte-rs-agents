@@ -122,7 +122,7 @@ struct Chapter {
     articles: Vec<Article>,
 }
 
-#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct Article {
     key: String,
     title: String,
@@ -255,6 +255,12 @@ struct Source {
     end: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     definition: Option<Definition>,
+}
+
+impl Source {
+    fn citation(&self) -> (&str, &str, usize, usize) {
+        (&self.path, &self.symbol, self.start, self.end)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -2324,8 +2330,7 @@ impl OutlineReview {
                     }
                     let mut sources = article.supporting_sources.clone();
                     for source in edit.add_sources {
-                        if !sources.iter().any(|old| old.path==source.path && old.symbol==source.symbol
-                            && old.start==source.start && old.end==source.end) {
+                        if !sources.iter().any(|old| old.citation() == source.citation()) {
                             sources.push(source);
                         }
                     }
@@ -2336,11 +2341,14 @@ impl OutlineReview {
                         .question
                         .as_ref()
                         .is_some_and(|q| q != &article.question)
-                    || edit.source.as_ref().is_some_and(|s| s != &article.source)
+                    || edit.source.as_ref().is_some_and(|s| s.citation() != article.source.citation())
                     || edit
                         .supporting_sources
                         .as_ref()
-                        .is_some_and(|sources| sources != &article.supporting_sources);
+                        .is_some_and(|sources| {
+                            sources.iter().map(Source::citation)
+                                .ne(article.supporting_sources.iter().map(Source::citation))
+                        });
                 if changes_content
                     && self
                         .gap_repair

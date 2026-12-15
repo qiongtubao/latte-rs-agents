@@ -7,10 +7,41 @@ pub(super) fn issue_ledger(draft: &str) -> Result<IssueLedger, String> {
     if !draft.contains('{') {
         return Ok(IssueLedger::default());
     }
-    let value = decode::<Value>(draft)?;
-    match value.get(REVIEW_ISSUES) {
-        Some(issues) => serde_json::from_value(issues.clone()).map_err(|e| e.to_string()),
+    let mut value = decode::<Value>(draft)?;
+    match value.get_mut(REVIEW_ISSUES) {
+        Some(issues) => {
+            // Previous checkpoints stored computed definition ranges in
+            // both sides of citation changes. Compare like with like.
+            for change in issues.as_array_mut().into_iter().flatten() {
+                let Some((_, field)) = change["issue"]["target"].as_str().and_then(|s| s.rsplit_once('.')) else {
+                    continue;
+                };
+                let supporting = match field {
+                    "source" => false,
+                    "supporting_sources" => true,
+                    _ => continue,
+                };
+                for side in ["before", "after"] {
+                    if let Some(value) = change.get_mut(side) {
+                        strip_definition(value, supporting);
+                    }
+                }
+            }
+            serde_json::from_value(issues.take()).map_err(|e| e.to_string())
+        }
         None => Ok(IssueLedger::default()),
+    }
+}
+
+// checked_article_source recomputes definition against the pinned tree.
+// It is evidence metadata, never a writer edit or a new article version.
+fn strip_definition(value: &mut Value, supporting: bool) {
+    if supporting {
+        for source in value.as_array_mut().into_iter().flatten() {
+            strip_definition(source, false);
+        }
+    } else if let Some(source) = value.as_object_mut() {
+        source.remove("definition");
     }
 }
 
@@ -26,6 +57,10 @@ pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
         for chapter in part["chapters"].as_array_mut().unwrap() {
             for article in chapter["articles"].as_array_mut().unwrap() {
                 let key = article["key"].as_str().unwrap().to_owned();
+                strip_definition(&mut article["source"], false);
+                if let Some(sources) = article.get_mut("supporting_sources") {
+                    strip_definition(sources, true);
+                }
                 for field in ["title", "question", "after", "write_after", "source", "supporting_sources",
                     "coverage.stages", "coverage.condition", "coverage.observe", "coverage.case_id",
                     "coverage.expected", "coverage.contrast.condition", "coverage.contrast.observe",
@@ -91,9 +126,14 @@ pub(crate) struct ReviewRound {
 fn versions(outline: &Outline) -> Result<Versions, String> {
     let mut versions = Versions::default();
     for article in outline_articles(outline) {
+        let mut content = article.clone();
+        content.source.definition = None;
+        for source in &mut content.supporting_sources {
+            source.definition = None;
+        }
         versions.add(
             &article.key,
-            compact(article)?.as_bytes(),
+            compact(&content)?.as_bytes(),
             article
                 .after
                 .iter()
@@ -127,12 +167,16 @@ impl ReviewRound {
         let metadata: Value = decode(draft)?;
         let revised = revised_articles(draft);
         let prior = prior.and_then(parse_record);
-        // Only a bound supplement or an engine-produced nonstructural patch
-        // can inherit decisions. Legacy receipts have no per-item approvals.
+        // A fixed-field conflict reopens the rejected items on the same
+        // draft. The ledger still checks each approval's dependency hash.
+        let recovery = prior.as_ref().filter(|r| {
+            r.base == base && !r.approved && !r.needs_evidence()
+                && r.issues.iter().any(|i| fixed.contains(&i.target))
+        });
         let previous = prior
             .as_ref()
             .filter(|r| {
-                (r.needs_evidence() && r.base == base)
+                recovery.is_some() || (r.needs_evidence() && r.base == base)
                     || (!r.approved
                         && !r.needs_evidence()
                         && metadata[REVIEW_PARENT] == json!(r.base)
@@ -145,20 +189,55 @@ impl ReviewRound {
         if targets.is_empty() {
             return Err("当前审阅范围为空".into());
         }
-        // Older checkpoints could send a writer edits that normalization
-        // always overwrote. Keep the independent findings on the same draft.
-        let mut retained = Vec::new();
-        if let Some(r) = prior.as_ref().filter(|r| r.base == base && !r.approved && !r.needs_evidence()) {
-            retained.extend(r.issues.iter().filter(|i| !fixed.contains(&i.target)).cloned());
-        }
-        Ok(Self {
+        let mut round = Self {
             fixed,
-            retained,
+            retained: Vec::new(),
             issues: issue_ledger(draft)?,
             ledger,
             targets,
             base,
+        };
+        if let Some(review) = recovery {
+            round.retain_writable(review);
+        }
+        Ok(round)
+    }
+
+    fn retain_writable(&mut self, review: &OutlineReview) {
+        for issue in &review.issues {
+            if !self.fixed.contains(&issue.target) && !self.retains(issue) {
+                self.retained.push(issue.clone());
+            }
+        }
+    }
+
+    fn retains(&self, issue: &Issue) -> bool {
+        self.retained.iter().any(|i| {
+            i.target == issue.target && i.requirement.trim() == issue.requirement.trim()
         })
+    }
+
+    // Only salvage a well-formed revision rejected for an unwritable
+    // recipe. Never inherit approvals from a rejected submission.
+    pub(crate) fn prepare_correction(&mut self, raw: &str, draft: &str) -> String {
+        let Ok((review, _)) = parse_review(raw, draft, Some(&self.targets)) else {
+            return String::new();
+        };
+        if self.base == outline_version(draft)
+            && self.conflicts(&review)
+            && validate_issues(&review, draft, true).is_ok()
+        {
+            self.retain_writable(&review);
+            return self.retained_prompt();
+        }
+        String::new()
+    }
+
+    fn retained_prompt(&self) -> String {
+        if self.retained.is_empty() {
+            return String::new();
+        }
+        format!("\n草稿未改，引擎会自动保留下列可写问题。必须 revise，scope 须包含这些问题对应的文章或使用 all。issues 只需列新增问题，无新增时填 []。{}", json!(self.retained))
     }
 
     pub(crate) fn conflicts(&self, review: &OutlineReview) -> bool {
@@ -173,9 +252,7 @@ impl ReviewRound {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
         }
-        if !self.retained.is_empty() {
-            focus.push_str(&format!("\n旧回执包含不可写目标，草稿未改。必须 revise 并原样保留以下可写问题 {}。", json!(self.retained)));
-        }
+        focus.push_str(&self.retained_prompt());
         if !self.issues.is_empty() {
             focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.issues)));
         }
@@ -187,16 +264,20 @@ impl ReviewRound {
             return Err("审阅期间草稿已变化，请重新核对".into());
         }
         let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        if !self.retained.is_empty() {
+            if review.approved || review.needs_evidence() {
+                return Err("草稿尚未修改，必须保留可写问题并提交 revise".into());
+            }
+            // Merge before checking scope and resolutions. A correction
+            // cannot approve, resolve or silently omit a retained finding.
+            review.issues.retain(|i| !self.retains(i));
+            review.issues.extend(self.retained.iter().cloned());
+        }
         let structured_revision = !review.approved && !review.evidence_only
             && review.issues.is_empty() && decode::<Value>(raw).is_ok_and(|v| v["status"] == "revise");
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
             return Err("固定实验的 condition 和 observe 由配置生成，无法单独修改。请核对实验初始状态和选例，保留其他有效问题。".into());
-        }
-        for issue in &self.retained {
-            if !review.issues.iter().any(|i| i.target == issue.target && i.requirement == issue.requirement) {
-                return Err(format!("草稿尚未修改，必须原样保留可写问题 {}", json!(issue)));
-            }
         }
         if review.approved {
             self.issues.verify(&review.resolutions)?;
@@ -269,6 +350,32 @@ mod tests {
 
     fn pass(ids: &[String]) -> String {
         json!({"status":"pass","approved_articles":ids,"reason":"已核对"}).to_string()
+    }
+
+    #[test]
+    fn computed_ranges_cannot_satisfy_findings_or_invalidate_approvals() {
+        let mut draft = draft();
+        let articles = &mut draft["parts"][0]["chapters"][0]["articles"];
+        articles[0]["supporting_sources"] = json!([articles[0]["source"]]);
+        articles[1]["after"] = json!(["page-0"]);
+        let original: Outline = serde_json::from_value(draft.clone()).unwrap();
+        let before = fields(&original);
+        let ledger = versions(&original).unwrap().ledger(None).unwrap()
+            .decide([("page-0", Status::Approved), ("page-1", Status::Approved)], false).unwrap();
+        let first = &mut draft["parts"][0]["chapters"][0]["articles"][0];
+        let span = json!({"start":1,"end":10});
+        first["source"]["definition"] = span.clone();
+        first["supporting_sources"][0]["definition"] = span;
+        let checked: Outline = serde_json::from_value(draft.clone()).unwrap();
+        let after = fields(&checked);
+        assert_eq!(before, after);
+        assert_eq!(versions(&checked).unwrap().ledger(Some(&ledger)).unwrap(), ledger);
+        let issue = Issue { target: "articles.page-0.source".into(), requirement: "补上调用行".into() };
+        assert!(IssueLedger::default().advance(&[issue], &before, &after).is_err());
+        draft["parts"][0]["chapters"][0]["articles"][0]["source"]["end"] = json!(3);
+        let changed: Outline = serde_json::from_value(draft).unwrap();
+        let next = versions(&changed).unwrap().ledger(Some(&ledger)).unwrap();
+        assert!(!next.approved("page-0") && !next.approved("page-1"));
     }
 
     #[test]
