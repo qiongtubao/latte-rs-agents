@@ -5056,7 +5056,7 @@ struct NestedLink {
 
 enum NestedResume {
     Fresh,
-    Legacy,
+    Legacy { session_id: Option<String>, started_at: u64 },
     Linked(String),
 }
 
@@ -5066,7 +5066,10 @@ impl NestedResume {
             None => Self::Fresh,
             Some(state) => match state.nested.get(step) {
                 Some(id) => Self::Linked(id.clone()),
-                None => Self::Legacy,
+                None => Self::Legacy {
+                    session_id: state.session_id.clone(),
+                    started_at: state.started_at,
+                },
             },
         }
     }
@@ -5185,15 +5188,19 @@ fn run_nested_workflow(
                 }
                 Some(id)
             }
-            NestedResume::Legacy => carried
-                .filter(|id| load_checkpoint(&ctx.cwd, id).is_ok_and(|s| s.workflow_name == name))
-                .or_else(|| {
-                    if has_builtin_workflow(&name) {
-                        None
-                    } else {
-                        find_incomplete_nested_run(&ctx.cwd, ctx.session_id.as_deref(), &name)
-                    }
-                }),
+            NestedResume::Legacy { session_id, started_at } => {
+                let carried = carried.filter(|id| {
+                    load_checkpoint(&ctx.cwd, id).is_ok_and(|s| s.workflow_name == name)
+                });
+                if carried.is_some() {
+                    carried
+                } else {
+                    find_incomplete_nested_run(
+                        &ctx.cwd, session_id.as_deref(), started_at, &wf, &topic,
+                        ctx.artifact_paths.as_deref(), parent_failure.as_ref(),
+                    )?
+                }
+            }
         };
         if let Some(rid) = &resume_nested {
             let _ = ctx.event_tx.send(ChatEvent::Status {
@@ -5906,6 +5913,7 @@ fn write_checkpoint_line(
 /// state, not a completed step, and is consumed only as targeted resume input.
 #[derive(Debug, Clone)]
 struct CheckpointFailure {
+    failed_at: u64,
     step_id: Option<String>,
     role: Option<String>,
     reason: String,
@@ -6216,6 +6224,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 answers.insert(question, answer);
             }
             CheckpointRecord::Failure {
+                failed_at,
                 step_id,
                 role,
                 reason,
@@ -6225,6 +6234,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // 后写覆盖：JSONL 可能因迁移或手工恢复包含多条终态记录，
                 // resume 只认最后一次失败。
                 last_failure = Some(CheckpointFailure {
+                    failed_at,
                     step_id,
                     role,
                     reason,
@@ -6271,64 +6281,90 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     })
 }
 
-/// journal 丢失时，按 session + 子 workflow 名找回还没跑完的嵌套 run。
-/// 不认别的 session 的断点（`.latte` 是软链，多会话共享同一目录）。
+// Legacy checkpoints predate Nested records. Use the original parent's
+// session (never the resuming CLI session) and the rendered child input.
 fn find_incomplete_nested_run(
     cwd: &Path,
     session_id: Option<&str>,
-    workflow_name: &str,
-) -> Option<String> {
-    let sid = session_id.filter(|s| !s.is_empty())?;
-    let Ok(rd) = std::fs::read_dir(checkpoint_dir(cwd)) else {
-        return None;
+    started_at: u64,
+    workflow: &WorkflowDef,
+    topic: &str,
+    artifacts: Option<&[String]>,
+    failure: Option<&CheckpointFailure>,
+) -> Result<Option<String>, String> {
+    let Some(sid) = session_id.filter(|s| !s.is_empty()) else {
+        return Ok(None);
     };
-    let expected: Option<Vec<String>> = load_workflow(workflow_name, cwd)
-        .ok()
-        .map(|wf| wf.steps.iter().map(|s| s.id.clone()).collect());
-    let mut best: Option<(u64, String)> = None;
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
+    let name = &workflow.name;
+    let matches_parent = |child: &CheckpointState| {
+        child.workflow_name == *name
+            && child.session_id.as_deref() == Some(sid)
+            && child.started_at >= started_at
+            && child.topic == topic
+            && child.artifact_paths.as_deref() == artifacts
+    };
+
+    if let Some(parent) = failure {
+        // Only the engine's terminal suffix can nominate a candidate. A
+        // quoted ID in model output is not evidence of a parent-child link.
+        let Some((_, id)) = parent.reason.strip_suffix('）')
+            .and_then(|s| s.rsplit_once(" 步，可用 resume 从断点续跑：wf_id="))
         else {
-            continue;
+            return Ok(None);
         };
-        let Ok(state) = load_checkpoint(cwd, &id) else {
-            continue;
-        };
-        if state.workflow_name != workflow_name {
+        let prefix = format!("wf-{name}-");
+        if !id.strip_prefix(&prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(format!("旧版嵌套断点标识与工作流 {name} 不匹配"));
+        }
+        let child = load_checkpoint(cwd, id)?;
+        let verified = child.last_failure.as_ref().is_some_and(|failed| {
+            let done = child.completed.iter().map(|(key, _, _)| key).collect::<std::collections::HashSet<_>>().len();
+            let total = workflow.steps.len() * workflow.effective_max_rounds();
+            let step = parent.step_id.as_deref().unwrap_or_default();
+            matches_parent(&child)
+                && child.started_at <= failed.failed_at && failed.failed_at <= parent.failed_at
+                && parent.reason == format!(
+                    "step '{step}' nested workflow '{name}': {}（已完成 {done}/{total} 步，可用 resume 从断点续跑：wf_id={id}）",
+                    failed.reason,
+                )
+        });
+        if !verified {
+            return Err(format!("无法核实旧版子流程断点 {id} 与父流程的关联，已暂停续跑"));
+        }
+        return Ok(Some(id.into()));
+    }
+
+    // Only custom workflows historically allowed discovery after a crash.
+    // Never choose by recency when several runs match the same input.
+    if has_builtin_workflow(name) {
+        return Ok(None);
+    }
+    let Ok(entries) = std::fs::read_dir(checkpoint_dir(cwd)) else {
+        return Ok(None);
+    };
+    let mut found = None;
+    let prefix = format!("wf-{name}-");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if !id.starts_with(&prefix) || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        match state.session_id.as_deref() {
-            Some(got) if got == sid => {}
-            None => {}
-            Some(_) => continue,
+        let Ok(child) = load_checkpoint(cwd, id) else { continue };
+        if !matches_parent(&child) {
+            continue;
         }
-        let done: std::collections::HashSet<&str> = state
-            .completed
-            .iter()
-            .map(|(step, _, _)| step.as_str())
-            .collect();
-        let incomplete = match &expected {
-            Some(steps) => {
-                steps.iter().any(|s| !done.contains(s.as_str()))
-                    || state.fan_out.keys().any(|k| !done.contains(k.as_str()))
+        let done = child.completed.iter().map(|(key, _, _)| key).collect::<std::collections::HashSet<_>>();
+        if workflow.steps.iter().any(|step| !done.contains(&step.id))
+            || child.fan_out.keys().any(|key| !done.contains(key))
+        {
+            if found.is_some() {
+                return Err(format!("存在多个匹配的 {name} 子流程断点，无法确定所属任务"));
             }
-            None => true,
-        };
-        if !incomplete {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(t, _)| state.started_at >= *t) {
-            best = Some((state.started_at, id));
+            found = Some(id.to_owned());
         }
     }
-    best.map(|(_, id)| id)
+    Ok(found)
 }
 
 /// 用户回答的持久化台账：收到即落盘，同一问题再问直接回放。
@@ -26315,6 +26351,57 @@ workflow = "child"
         assert!(!bodies.iter().any(|b| b.contains("parent wrapper timeout")));
         assert_eq!(a, 0, "子步骤 A 已完成，不应重跑: {bodies:?}");
         assert_eq!(b, 1, "只补子步骤 B: {bodies:?}");
+    }
+
+    #[test]
+    fn legacy_nested_failure_must_match_the_exact_child_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let wf = load_workflow("book_outline", cwd).unwrap();
+        for id in ["wf-book_outline-1", "wf-book_outline-2"] {
+            let child = CheckpointLog::new(cwd, id, &wf.name, "jemalloc", [], Some("original".into()));
+            child.record_step("survey", Some("survey"), "source");
+            child.record_step("survey", Some("survey"), "updated");
+            child.record_failure(Some("draft"), Some("writer"), "invalid draft", None);
+        }
+        let mut parent = CheckpointFailure {
+            step_id: Some("outline".into()), role: None, tokens_used: None,
+            failed_at: now_secs(),
+            reason: format!("step 'outline' nested workflow 'book_outline': invalid draft（已完成 1/{} 步，可用 resume 从断点续跑：wf_id=wf-book_outline-1）", wf.steps.len()),
+        };
+        let lookup = |failure: &CheckpointFailure, session: &str, topic: &str| {
+            find_incomplete_nested_run(cwd, Some(session), 0, &wf, topic, None, Some(failure))
+        };
+        assert_eq!(lookup(&parent, "original", "jemalloc").unwrap().as_deref(), Some("wf-book_outline-1"));
+        assert!(lookup(&parent, "other", "jemalloc").is_err());
+        assert!(lookup(&parent, "original", "other").is_err());
+        assert!(find_incomplete_nested_run(cwd, Some("original"), 0, &wf, "jemalloc", None, None).unwrap().is_none());
+        parent.failed_at = 0;
+        assert!(lookup(&parent, "original", "jemalloc").is_err());
+        parent.failed_at = now_secs();
+        parent.reason = parent.reason.replace("invalid draft", "unrelated failure");
+        assert!(lookup(&parent, "original", "jemalloc").is_err());
+    }
+
+    #[test]
+    fn legacy_crash_discovery_requires_a_unique_same_session_and_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "child"
+[[steps]]
+id = "draft"
+role = "worker"
+task = "draft"
+"#).unwrap();
+        let lookup = || find_incomplete_nested_run(cwd, Some("original"), 0, &wf, "x", None, None);
+        CheckpointLog::new(cwd, "wf-child-1", "child", "x", [], None);
+        CheckpointLog::new(cwd, "wf-child-2", "child", "y", [], Some("original".into()));
+        assert!(lookup().unwrap().is_none());
+        CheckpointLog::new(cwd, "wf-child-3", "child", "x", [], Some("original".into()));
+        assert_eq!(lookup().unwrap().as_deref(), Some("wf-child-3"));
+        CheckpointLog::new(cwd, "wf-child-4", "child", "x", [], Some("original".into()));
+        assert!(lookup().unwrap_err().contains("多个匹配"));
     }
 
     /// 历史 run / journal 丢失：父 checkpoint 没有 live-nested 链接时，
