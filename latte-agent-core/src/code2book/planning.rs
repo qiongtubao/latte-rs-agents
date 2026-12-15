@@ -1324,6 +1324,8 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         return None;
     }
     Some(OutlineReview {
+        issues: vec![],
+        resolutions: vec![],
         ledger: None,
         base: outline_version(draft),
         approved: false,
@@ -1643,6 +1645,69 @@ mod tests {
         json!({"key":key,"title":format!("检查第{i}步"),"question":format!("第{i}步如何运行？"),
             "source":{"path":format!("f{i}.rs"),"symbol":name,"start":1,"end":1},
             "after":[],"write_after":[],"coverage":{"stages":stages,"condition":format!("触发第{i}步"),"observe":format!("记录第{i}步的状态")}})
+    }
+
+    #[tokio::test]
+    async fn whole_book_blockers_survive_revision_supplement_and_resume() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let survey = survey(cwd, "").await.unwrap();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let draft = json!({"title":"跟踪请求","promise":"跟踪全部流程","parts":[
+            {"title":"开始","goal":"运行","chapters":[
+                {"key":"chapter-1","title":"第一章","goal":"复现","articles":[
+                    first,article("next", 8, &["state"]),article("last", 1, &["result"])]}
+            ]}
+        ]}).to_string();
+        let round = ReviewRound::new(&draft, None).unwrap();
+        let mut reject = json!({"status":"revise","scope":"all","reason":"目标和先修错误"});
+        assert!(round.bind(&reject.to_string(), &draft).unwrap_err().contains("issues"));
+        reject["issues"] = json!([
+            {"target":"promise","requirement":"只承诺入口"},
+            {"target":"articles.next.after","requirement":"第二篇先学入口"}
+        ]);
+        let receipt = round.bind(&reject.to_string(), &draft).unwrap();
+        let repair = outline_review_for(&draft, &receipt).unwrap();
+        let apply = |patch: Value| {
+            repair.apply(cwd, &draft, &survey, &patch.to_string(), &Default::default(), None)
+        };
+        let error = apply(json!({"title":"只改书名","articles":[]})).unwrap_err();
+        assert!(error.contains("promise") && error.contains("articles.next.after"));
+        assert!(apply(json!({"promise":"只读入口","articles":[]})).is_err());
+        let next = apply(json!({"promise":"只读入口","articles":[{"key":"next","after":["open"]}]})).unwrap();
+        let review = ReviewRound::new(&next, Some(&receipt)).unwrap();
+        let focus = review.focus();
+        for text in ["跟踪全部流程", "只读入口", "第二篇先学入口", "articles.next.after"] {
+            assert!(focus.contains(text));
+        }
+        let more = json!({"status":"need_evidence","reason":"确认入口",
+            "requests":[{"article":"open","symbol":"main"}]});
+        let evidence = review.bind(&more.to_string(), &next).unwrap();
+        let resumed = ReviewRound::new(&next, Some(&evidence)).unwrap();
+        let mut pass = json!({"status":"pass","reason":"确认完成","approved_articles":resumed.targets});
+        assert!(resumed.bind(&pass.to_string(), &next).unwrap_err().contains("resolutions"));
+        for bad in [
+            json!([{"id":1,"evidence":"仅核实目标"}]),
+            json!([{"id":1,"evidence":"核实"},{"id":1,"evidence":"重复"}]),
+            json!([{"id":1,"evidence":"核实"},{"id":3,"evidence":"未知"}]),
+            json!([{"id":1,"evidence":"核实"},{"id":2,"evidence":" "}]),
+        ] {
+            pass["resolutions"] = bad;
+            assert!(resumed.bind(&pass.to_string(), &next).is_err());
+        }
+        pass["resolutions"] = json!([{"id":1,"evidence":"目标缩小为入口"},
+                                      {"id":2,"evidence":"第二篇依赖入口"}]);
+        let accepted = resumed.bind(&pass.to_string(), &next).unwrap();
+        let mut saved = outline_review_for(&next, &accepted).unwrap();
+        assert!(saved.complete_for(&next));
+        saved.resolutions.clear();
+        assert!(outline_review_for(&next, &render_review(&saved).unwrap()).is_none());
+        let again = resumed.bind(&reject.to_string(), &next).unwrap();
+        let patch = json!({"promise":"跟踪全部流程","articles":[{"key":"next","after":[]}]}).to_string();
+        assert!(outline_review_for(&next, &again).unwrap()
+            .apply(cwd, &next, &survey, &patch, &Default::default(), None)
+            .unwrap_err().contains("还原"));
     }
 
     #[tokio::test]

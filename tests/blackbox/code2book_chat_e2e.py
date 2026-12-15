@@ -230,8 +230,11 @@ class Mock(BaseHTTPRequestHandler):
             assert "改成从 Chat 到看板" in prompt and "读完能掌握各个模块" in prompt
             assert all(lesson[1] in prompt for lesson in LESSONS)
             outline = book_fixture(independent=not self.server.fail_first_review)
-            content = json.dumps(dict(title=outline["title"], promise=outline["promise"],
-                                      articles=[]), ensure_ascii=False)
+            patch = dict(title=outline["title"], articles=[])
+            if self.counts["global-patch"] > 1:
+                assert "阻断问题指定的字段未修改" in prompt and "promise" in prompt
+                patch["promise"] = outline["promise"]
+            content = json.dumps(patch, ensure_ascii=False)
         elif "仅修订审阅点名的文章" in prompt:
             self.counts["outline-patch"] += 1
             lesson = LESSONS[1]
@@ -329,18 +332,30 @@ class Mock(BaseHTTPRequestHandler):
                 else:
                     assert "复审文章 import-plan。" in prompt
                     assert "supplemental" in prompt and "/tasks/import" in prompt and "post(import_tasks)" in prompt
-                    content = json.dumps(dict(status="pass", approved_articles=["import-plan"], reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
+                    history = next(text for m in request["messages"]
+                                   for text in ([m["content"]] if isinstance(m["content"], str)
+                                                else [part.get("text", "") for part in m["content"]])
+                                   if "历次阻断问题及实际变动" in text)
+                    changes, _ = json.JSONDecoder().raw_decode(history.split("历次阻断问题及实际变动 ", 1)[1])
+                    assert changes[1]["issue"]["target"] == "promise"
+                    assert "各个模块" in changes[1]["before"] and "Web Chat" in changes[1]["after"]
+                    assert any(c["issue"]["target"] == "articles.import-plan.question" for c in changes)
+                    content = json.dumps(dict(status="pass", approved_articles=["import-plan"],
+                        resolutions=[dict(id=c["id"], evidence="核实了" + c["issue"]["target"] + "的变更") for c in changes],
+                        reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
             elif "pub(crate) async fn chat_command(" not in prompt:
                 content = "审阅请求必须包含固定源码片段。"
             elif getattr(self.server, "fail_first_review", False) and self.counts["outline-review"] <= 2:
                 if self.counts["outline-review"] == 2:
                     assert "PASS 与 EVIDENCE 冲突" in prompt
                 content = f"VERDICT: PASS\nEVIDENCE: import-plan import_tasks {SOURCE_B}"
-            elif "读完能掌握各个模块、插件扩展和工作流执行全过程" in prompt:
+            elif "历次阻断问题及实际变动" not in prompt and "读完能掌握各个模块、插件扩展和工作流执行全过程" in prompt:
                 # GLM sometimes returns both a singleton "all" list and revision
                 # conditions. Accept these locally without spending a correction call.
                 content = json.dumps(dict(status="revise", scope=["all"],
                     reason="书名和目标承诺覆盖整个项目，证据只支持一次看板任务。",
+                    issues=[dict(target="title", requirement="书名限定为 Chat 到看板"),
+                            dict(target="promise", requirement="学习目标不能承诺全部模块")],
                     conditions=["改成从 Chat 到看板，并保留四篇的具体操作。"]), ensure_ascii=False)
             else:
                 content = f"VERDICT: REJECT\nREVISE: import-plan\nAPPROVED: receive-command,index,readme\nEVIDENCE: import-plan import_tasks {SOURCE_B}\nscope fixture：导入篇应补齐处理器调用之后写入看板的关键行。"
@@ -909,7 +924,7 @@ tools = ["read"]
                     assert report["pages"] == expected
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
             assert Mock.counts["graph"] and Mock.counts["outline"] == 2, Mock.counts
-            assert Mock.counts["global-patch"] == 1, Mock.counts
+            assert Mock.counts["global-patch"] == 2, Mock.counts
             assert Mock.counts["gap-patch"] == (0 if args.web else 3), Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
             assert Mock.counts["outline-patch"] == (4 if args.web else 2 + int(server.fail_dependency_edit)), Mock.counts

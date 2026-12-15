@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
+use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 mod review;
 mod review_evidence;
@@ -263,6 +264,7 @@ struct Definition {
     end: usize,
 }
 
+const REVIEW_ISSUES: &str = "_book_review_issues";
 const REVIEW_RECORD: &str = "BOOK_REVIEW ";
 const REVIEW_PARENT: &str = "_book_review_parent";
 const REVISED_ARTICLES: &str = "_book_revised_articles";
@@ -297,6 +299,10 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issues: Vec<Issue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolutions: Vec<Resolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ledger: Option<crate::workflow::review::Ledger>,
     #[serde(skip)]
@@ -574,6 +580,8 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
 enum ReviewSubmission {
     Pass {
         #[serde(default)]
+        resolutions: Vec<Resolution>,
+        #[serde(default)]
         approved_articles: Vec<String>,
         reason: String,
         #[serde(default)]
@@ -588,6 +596,8 @@ enum ReviewSubmission {
         withdraw: Vec<Withdrawal>,
     },
     Revise {
+        #[serde(default)]
+        issues: Vec<Issue>,
         #[serde(default)]
         approved_articles: Vec<String>,
         reason: String,
@@ -843,6 +853,8 @@ fn parse_review(
 ) -> Result<(OutlineReview, Vec<String>), String> {
     let raw = crate::controller::strip_think_blocks(raw);
     let raw = raw.trim();
+    let mut issues = Vec::new();
+    let mut resolutions = Vec::new();
     let mut withdraw = Vec::new();
     let mut approved_articles = Vec::new();
     let (mut approved, evidence_only, mut articles, mut requests, reason) =
@@ -857,11 +869,13 @@ fn parse_review(
                 .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
             match submission {
                 ReviewSubmission::Pass {
+                    resolutions: resolved,
                     approved_articles: ids,
                     reason,
                     withdraw: items,
                 } => {
                     approved_articles = ids;
+                    resolutions = resolved;
                     withdraw = items;
                     (true, false, None, Vec::new(), reason)
                 }
@@ -882,12 +896,14 @@ fn parse_review(
                     approved_articles: ids,
                     mut reason,
                     scope,
+                    issues: blockers,
                     conditions,
                 } => {
                     approved_articles = ids;
                     if reason.trim().is_empty() {
                         return Err("需修订时必须说明原因".into());
                     }
+                    issues = blockers;
                     for condition in conditions {
                         if !condition.trim().is_empty() {
                             write!(reason, "\n- {}", condition.trim()).unwrap();
@@ -993,6 +1009,8 @@ fn parse_review(
         }
     }
     let review = OutlineReview {
+        issues,
+        resolutions,
         ledger: None,
         gap_repair: None,
         citation_repair: None,
@@ -1874,7 +1892,13 @@ pub(crate) fn evidence_passes_requested(steps: &[(String, Option<String>, String
 
 pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
     let review = review::parse_record(raw)?;
-    (review.base == outline_version(draft)).then_some(review)
+    if review.base != outline_version(draft) {
+        return None;
+    }
+    if review.approved && !review.resolved_for(draft) {
+        return None;
+    }
+    Some(review)
 }
 
 pub(crate) fn display_outline_review(raw: &str) -> &str {
@@ -1906,8 +1930,14 @@ impl OutlineReview {
         self.approved
     }
 
+    fn resolved_for(&self, draft: &str) -> bool {
+        review::issue_ledger(draft)
+            .and_then(|ledger| ledger.verify(&self.resolutions))
+            .is_ok()
+    }
+
     pub(crate) fn complete_for(&self, draft: &str) -> bool {
-        self.approved && self.base == outline_version(draft)
+        self.approved && self.base == outline_version(draft) && self.resolved_for(draft)
             && decode(draft).and_then(|outline| review::require_complete(&outline, self)).is_ok()
     }
 
@@ -2070,7 +2100,7 @@ impl OutlineReview {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
         Ok(Some(format!(
-            "{instructions}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             input,
@@ -2079,6 +2109,7 @@ impl OutlineReview {
             compact(&files)?,
             inventory.prompt(cwd, &survey.revision, keys)?,
             self.reason,
+            compact(&self.issues)?,
             planning::INSERT_GUIDE,
             outline.promise
         )))
@@ -2180,6 +2211,7 @@ impl OutlineReview {
             return Err("局部修订不能调整书名、全书目标或章节结构".into());
         }
         let original = global.then(|| json!(outline));
+        let before = review::fields(&outline);
         if let Some(title) = title {
             outline.title = title;
         }
@@ -2358,10 +2390,28 @@ impl OutlineReview {
         let revised = (!structural && self.gap_repair.is_none() && self.citation_repair.is_none())
             .then_some(scope.as_slice());
         let snapshot = outline_snapshot(&outline, inventory, revised)?;
-        if retained.is_empty() && revised.is_none() {
+        let mut blockers = review::issue_ledger(draft)?;
+        if self.gap_repair.is_none() && self.citation_repair.is_none() {
+            let after = review::fields(&outline);
+            let mut issues = self.issues.clone();
+            if issues.is_empty() {
+                // Older receipts carry only free-form feedback. Record the
+                // actual edits and require explicit re-review of that feedback.
+                for (target, old) in &before {
+                    if after.get(target).is_some_and(|new| new != old) {
+                        issues.push(Issue { target: target.clone(), requirement: self.reason.clone() });
+                    }
+                }
+            }
+            blockers = blockers.advance(&issues, &before, &after)?;
+        }
+        if retained.is_empty() && revised.is_none() && blockers.is_empty() {
             return Ok(snapshot);
         }
         let mut snapshot: Value = decode(&snapshot)?;
+        if !blockers.is_empty() {
+            snapshot[REVIEW_ISSUES] = json!(blockers);
+        }
         if revised.is_some() {
             snapshot[REVIEW_PARENT] = json!(self.base);
         }
@@ -3122,10 +3172,13 @@ fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> 
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     let scrubbed = crate::controller::strip_think_blocks(raw);
     let text = scrubbed.trim();
-    let json = text
-        .split_once("```json")
-        .and_then(|(_, tail)| tail.split_once("```").map(|(body, _)| body))
-        .unwrap_or(text);
+    let json = if text.starts_with(['{', '[']) {
+        text
+    } else {
+        text.split_once("```json")
+            .and_then(|(_, tail)| tail.split_once("```").map(|(body, _)| body))
+            .unwrap_or(text)
+    };
     let mut decoder = serde_json::Deserializer::from_str(json);
     let value = serde_path_to_error::deserialize(&mut decoder)
         .map_err(|e| format!("JSON 格式不符合要求: {e}"))?;

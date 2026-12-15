@@ -144,6 +144,93 @@ impl Ledger {
     }
 }
 
+// Review decisions and outstanding corrections have different lifetimes.
+// A new item version invalidates its approval, but never erases a blocker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Issue {
+    pub target: String,
+    pub requirement: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Resolution {
+    pub id: usize,
+    pub evidence: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Change {
+    id: usize,
+    issue: Issue,
+    before: serde_json::Value,
+    after: serde_json::Value,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct IssueLedger(Vec<Change>);
+
+impl IssueLedger {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    // Only the engine supplies field values and allocates issue numbers.
+    // The caller publishes this candidate atomically with the changed draft.
+    pub(crate) fn advance(
+        mut self,
+        issues: &[Issue],
+        before: &BTreeMap<String, serde_json::Value>,
+        after: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<Self, String> {
+        for entry in &mut self.0 {
+            let target = &entry.issue.target;
+            if before.get(target) != Some(&entry.after) {
+                return Err(format!("问题 {} 与当前草稿不匹配", entry.id));
+            }
+            entry.after = after.get(target).cloned().unwrap_or_default();
+            if entry.after == entry.before {
+                return Err(format!("问题 {} 的 {target} 被还原到被拒版本", entry.id));
+            }
+        }
+        let mut unchanged = Vec::new();
+        for issue in issues {
+            let target = &issue.target;
+            let old = before.get(target).ok_or_else(|| format!("未知修订字段 {target}"))?;
+            let new = after.get(target).ok_or_else(|| format!("缺少修订字段 {target}"))?;
+            if old == new {
+                unchanged.push(target.as_str());
+                continue;
+            }
+            self.0.push(Change {
+                id: self.0.len() + 1,
+                issue: issue.clone(),
+                before: old.clone(),
+                after: new.clone(),
+            });
+        }
+        if !unchanged.is_empty() {
+            return Err(format!("以下阻断问题指定的字段未修改：{}", unchanged.join("、")));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn verify(&self, resolutions: &[Resolution]) -> Result<(), String> {
+        let mut pending = self.0.iter().map(|e| e.id).collect::<BTreeSet<_>>();
+        for item in resolutions {
+            if item.evidence.trim().is_empty() || !pending.remove(&item.id) {
+                return Err(format!("问题 {} 缺少验收依据、编号重复或不存在", item.id));
+            }
+        }
+        if !pending.is_empty() {
+            return Err(format!("pass 缺少阻断问题 {pending:?} 的 resolutions，请逐项填写 id 和 evidence"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

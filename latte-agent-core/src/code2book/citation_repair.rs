@@ -63,6 +63,8 @@ pub(crate) fn citation_review(
         return None;
     }
     Some(OutlineReview {
+        issues: vec![],
+        resolutions: vec![],
         ledger: None,
         base: outline_version(draft),
         approved: false,

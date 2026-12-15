@@ -2,7 +2,82 @@
 use super::*;
 use crate::workflow::review::{Ledger, Status, Versions};
 
+pub(super) fn issue_ledger(draft: &str) -> Result<IssueLedger, String> {
+    // Plain-text legacy receipts predate structured draft metadata.
+    if !draft.contains('{') {
+        return Ok(IssueLedger::default());
+    }
+    let value = decode::<Value>(draft)?;
+    match value.get(REVIEW_ISSUES) {
+        Some(issues) => serde_json::from_value(issues.clone()).map_err(|e| e.to_string()),
+        None => Ok(IssueLedger::default()),
+    }
+}
+
+// Use stable article keys rather than positional JSON paths. Layout changes
+// are independent of article content, even after an insertion or a move.
+pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::from([
+        ("title".into(), json!(outline.title)),
+        ("promise".into(), json!(outline.promise)),
+    ]);
+    let mut layout = json!(outline.parts);
+    for part in layout.as_array_mut().unwrap() {
+        for chapter in part["chapters"].as_array_mut().unwrap() {
+            for article in chapter["articles"].as_array_mut().unwrap() {
+                let key = article["key"].as_str().unwrap().to_owned();
+                for field in ["title", "question", "after", "write_after", "source", "supporting_sources",
+                    "coverage.stages", "coverage.condition", "coverage.observe", "coverage.case_id",
+                    "coverage.expected", "coverage.contrast.condition", "coverage.contrast.observe",
+                    "coverage.contrast.case_id", "coverage.contrast.expected"] {
+                    let value = field.split('.').fold(&*article, |v, name| &v[name]);
+                    fields.insert(format!("articles.{key}.{field}"), value.clone());
+                }
+                *article = json!(key);
+            }
+        }
+    }
+    fields.insert("layout".into(), layout);
+    fields
+}
+
+fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: bool) -> Result<(), String> {
+    if review.approved || review.evidence_only {
+        return Ok(());
+    }
+    if review.issues.is_empty() {
+        if structured_revision || review.articles.is_none() {
+            return Err("revise 必须在 issues 中逐项指定 target 和 requirement，例如目标错误用 promise，先修错误用 articles.实际key.after".into());
+        }
+        return Ok(());
+    }
+    let known = fields(&decode(draft)?);
+    let mut covered = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for issue in &review.issues {
+        if !known.contains_key(&issue.target) || issue.requirement.trim().is_empty()
+            || !seen.insert((&issue.target, issue.requirement.trim()))
+        {
+            return Err(format!("阻断字段 {} 无效、要求为空或重复", issue.target));
+        }
+        if let Some(keys) = &review.articles {
+            let Some((key, field)) = issue.target.strip_prefix("articles.").and_then(|s| s.split_once('.')) else {
+                return Err("修订全书字段需要 scope 为 all".into());
+            };
+            if !keys.iter().any(|k| k == key) || matches!(field, "after" | "write_after") {
+                return Err(format!("阻断字段 {} 超出局部修订范围", issue.target));
+            }
+            covered.insert(key);
+        }
+    }
+    if review.articles.as_ref().is_some_and(|keys| covered.len() != keys.len()) {
+        return Err("issues 必须覆盖每篇待修文章".into());
+    }
+    Ok(())
+}
+
 pub(crate) struct ReviewRound {
+    issues: IssueLedger,
     ledger: Ledger,
     base: Vec<u8>,
     pub(crate) targets: Vec<String>,
@@ -49,6 +124,7 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         Ok(Self {
+            issues: issue_ledger(draft)?,
             ledger,
             targets,
             base,
@@ -57,7 +133,12 @@ impl ReviewRound {
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
-        format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。")
+        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
+        focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。");
+        if !self.issues.is_empty() {
+            focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.issues)));
+        }
+        focus
     }
 
     pub(crate) fn bind(&self, raw: &str, draft: &str) -> Result<String, String> {
@@ -65,6 +146,12 @@ impl ReviewRound {
             return Err("审阅期间草稿已变化，请重新核对".into());
         }
         let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        let structured_revision = !review.approved && !review.evidence_only
+            && review.issues.is_empty() && decode::<Value>(raw).is_ok_and(|v| v["status"] == "revise");
+        validate_issues(&review, draft, structured_revision)?;
+        if review.approved {
+            self.issues.verify(&review.resolutions)?;
+        }
         let (status, blocked) = if review.approved {
             (Status::Approved, BTreeSet::new())
         } else if review.needs_evidence() {
@@ -191,7 +278,7 @@ mod tests {
         let receipt = first
             .bind(
                 &json!({
-                    "status":"revise","reason":"修订目标","scope":["page-0"],
+                    "status":"revise","reason":"修订目标","scope":["page-0"],"issues":[{"target":"articles.page-0.question","requirement":"修订问题"}],
                     "approved_articles": &first.targets[1..]
                 })
                 .to_string(),
@@ -218,7 +305,7 @@ mod tests {
         value[REVISED_ARTICLES] = json!(["page-0", "page-1", "page-2"]);
         let text = value.to_string();
         let round = ReviewRound::new(&text, None).unwrap();
-        let mut reply = json!({"status":"revise","reason":"修订目标","scope":["page-0"]});
+        let mut reply = json!({"status":"revise","reason":"修订目标","scope":["page-0"],"issues":[{"target":"articles.page-0.question","requirement":"修订问题"}]});
         let incomplete = round.bind(&reply.to_string(), &text).unwrap();
         assert!(!review_narrowed(&text, &incomplete));
         reply["approved_articles"] = json!(&round.targets[1..]);
@@ -231,7 +318,7 @@ mod tests {
         let mut value = draft();
         let text = value.to_string();
         let first = ReviewRound::new(&text, None).unwrap();
-        let rejection = json!({"status":"revise","reason":"修订目标","scope":["page-0"],
+        let rejection = json!({"status":"revise","reason":"修订目标","scope":["page-0"],"issues":[{"target":"articles.page-0.question","requirement":"修订问题"}],
             "approved_articles":["page-1","page-2"]});
         let record = first.bind(&rejection.to_string(), &text).unwrap();
         value[REVISED_ARTICLES] = json!(["page-0"]);
