@@ -12,6 +12,8 @@ use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 
 mod review;
+mod review_evidence;
+use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
@@ -26,6 +28,7 @@ const MAX_EXCERPT: usize = 24;
 const MAX_REPAIR_SOURCE_BYTES: usize = 12 * 1024;
 // A review accumulates evidence across multiple passes, unlike a repair prompt.
 const MAX_REVIEW_SOURCE_BYTES: usize = 32 * 1024;
+const MAX_REVIEW_TAIL_BYTES: usize = 4 * 1024;
 const MAX_REVIEW_NEIGHBOR_BYTES: usize = 4 * 1024;
 const MAX_REPAIR_FUNCTION_LINES: usize = 120;
 const MAX_EVIDENCE_REQUESTS: usize = 6;
@@ -436,6 +439,7 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
             evidence.remove("$supplement_review");
             evidence.remove("$supplement_requests");
             evidence.remove("$neighbor_bytes");
+            evidence.remove("$tail_bytes");
             evidence.remove("$graph");
             evidence.remove("$reused_requests");
             if evidence
@@ -1269,7 +1273,7 @@ fn review_neighbors(
                 .iter()
                 .filter(|s| s.kind == Kind::Definition && s.name == call.name);
             let Some(def) = defs.next() else { continue };
-            if defs.next().is_some() || def.end - def.start >= MAX_EXCERPT {
+            if defs.next().is_some() || def.end - def.start >= 2 * MAX_EXCERPT {
                 continue;
             }
             let source = Source {
@@ -1282,48 +1286,19 @@ fn review_neighbors(
                     end: def.end,
                 }),
             };
-            if snippets
-                .iter()
-                .any(|entry| entry["source"] == json!(source))
-            {
+            if snippets.iter().any(|entry| {
+                entry["source"]["path"] == source.path
+                    && entry["source"]["symbol"] == source.symbol
+                    && entry["source"]["definition"] == json!(source.definition)
+            }) || !review_evidence::append_windows(&raw, source, snippets, remaining)? {
                 continue;
             }
-            let code = excerpt_from_text(&raw, &source)?;
-            let snippet = json!({"source":source,"code":code,"kind":"definition"});
-            let size = compact(&snippet)?.len() + 1;
-            if size > *remaining {
-                continue;
-            }
-            *remaining -= size;
-            snippets.push(snippet);
             if depth == 0 {
                 queue.push_back((def.start, def.end, depth + 1));
             }
         }
     }
     Ok(())
-}
-
-fn covered_request(request: &EvidenceRequest, snippets: &Value) -> bool {
-    let (Some(path), Some(lines)) = (&request.path, &request.lines) else {
-        return false;
-    };
-    snippets
-        .get(&request.article)
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                let source = &entry["source"];
-                source["path"] == *path
-                    && source["symbol"] == request.symbol
-                    && source["start"]
-                        .as_u64()
-                        .is_some_and(|start| start <= lines.start as u64)
-                    && source["end"]
-                        .as_u64()
-                        .is_some_and(|end| end >= lines.end as u64)
-            })
-        })
 }
 
 async fn supplement_review_evidence(
@@ -1383,6 +1358,7 @@ async fn supplement_review_evidence(
         .unwrap_or_else(|| json!({}));
     let mut remaining = MAX_REVIEW_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
     let mut roots = Vec::new();
+    let mut prefixes = BTreeMap::new();
     let mut notes = Vec::new();
     let mut reused = 0;
     for request in &review.requests {
@@ -1425,6 +1401,13 @@ async fn supplement_review_evidence(
             });
         match fetched {
             Ok((windows, truncated)) => {
+                // Include the JSON key, colon, array and optional map separator.
+                let new_article = !snippets.contains_key(&request.article);
+                let mut overhead = if new_article {
+                    compact(&request.article)?.len() + 3 + usize::from(!snippets.is_empty())
+                } else {
+                    0
+                };
                 let article_snippets = snippets
                     .entry(request.article.clone())
                     .or_insert_with(|| json!([]))
@@ -1439,7 +1422,8 @@ async fn supplement_review_evidence(
                     }) {
                         continue;
                     }
-                    let size = compact(&snippet)?.len() + 1;
+                    let size = overhead + compact(&snippet)?.len()
+                        + usize::from(!article_snippets.is_empty());
                     if size > remaining {
                         over_limit = true;
                         notes.push(format!(
@@ -1453,13 +1437,27 @@ async fn supplement_review_evidence(
                         break;
                     }
                     remaining -= size;
-                    if request.lines.is_none() && request.anchor.is_none() {
+                    overhead = 0;
+                    if request.anchor.is_none() {
                         let source: Source = serde_json::from_value(snippet["source"].clone())
                             .map_err(|e| e.to_string())?;
-                        roots.push((request.article.clone(), source));
+                        if request.lines.is_none() {
+                            roots.push((request.article.clone(), source));
+                        } else if let Some(span) = &source.definition {
+                            let key = (
+                                request.article.clone(),
+                                source.path.clone(),
+                                source.symbol.clone(),
+                                span.start,
+                            );
+                            prefixes.insert(key, source);
+                        }
                     }
                     article_snippets.push(snippet);
                     added = true;
+                }
+                if new_article && !added {
+                    snippets.remove(&request.article);
                 }
                 if truncated {
                     notes.push(format!("{} 的 {} 只展示前 {MAX_REPAIR_FUNCTION_LINES} 行，后续分支请用 lines 或 anchor 补取。",request.article,request.symbol));
@@ -1485,6 +1483,17 @@ async fn supplement_review_evidence(
 
     // Requested snippets always take priority. Bound prefetch across the draft,
     // including resumed runs, separately from the total evidence budget.
+    let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
+    let tail_used = previous.get("$tail_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let tail_budget = MAX_REVIEW_TAIL_BYTES.saturating_sub(tail_used).min(remaining);
+    let mut tail_left = tail_budget;
+    for ((article, _, _, _), source) in prefixes {
+        if let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) {
+            let _ = review_evidence::complete_prefix(cwd, &survey.revision, &source, entries, &mut tail_left);
+        }
+    }
+    remaining -= tail_budget - tail_left;
+    evidence.insert("$tail_bytes".into(), json!(tail_used.saturating_add(tail_budget - tail_left)));
     let used = previous
         .get("$neighbor_bytes")
         .and_then(Value::as_u64)
@@ -1494,7 +1503,6 @@ async fn supplement_review_evidence(
         .min(remaining);
     let mut available = budget;
     evidence.insert("$reused_requests".into(), json!(reused));
-    let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
     for (article, root) in roots {
         if let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) {
             let _ = review_neighbors(cwd, &survey.revision, &root, entries, &mut available);
@@ -5011,6 +5019,25 @@ mod outline_repair_tests {
         assert!(!truncated);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1]["code"][11], "  return 42;");
+        // A single lookup stays narrow. A second contiguous window allows
+        // the pinned tail to be fetched once, even with a dirty checkout.
+        let mut prefix = vec![parts[0].clone()];
+        let mut bytes = MAX_REVIEW_TAIL_BYTES;
+        let mut head: Source = serde_json::from_value(parts[0]["source"].clone()).unwrap();
+        review_evidence::complete_prefix(cwd, revision, &head, &mut prefix, &mut bytes).unwrap();
+        assert_eq!(prefix.len(), 1);
+        head.start = 25;
+        head.end = 28;
+        prefix.push(json!({"source":head,"code":excerpt(cwd,revision,&head).unwrap()}));
+        std::fs::write(cwd.join("src/long.c"), "int run(void){return 0;}").unwrap();
+        review_evidence::complete_prefix(cwd, revision, &head, &mut prefix, &mut bytes).unwrap();
+        assert_eq!(prefix[2]["source"]["start"], 29);
+        assert_eq!(prefix[2]["code"][7], "  return 42;");
+        assert!(bytes < MAX_REVIEW_TAIL_BYTES);
+        let left = bytes;
+        review_evidence::complete_prefix(cwd, revision, &head, &mut prefix, &mut bytes).unwrap();
+        assert_eq!(bytes, left);
+        assert_eq!(prefix.len(), 3);
         let mut inventory = EvidenceInventory::default();
         inventory.0.insert(
             "purge".into(),
