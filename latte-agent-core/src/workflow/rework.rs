@@ -30,10 +30,83 @@ impl Progress {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SerialReservation {
+    pub record: usize,
+    pub target: usize,
+    pub gate: usize,
+}
+
+impl SerialReservation {
+    pub(super) fn restore_feedback(
+        self,
+        wf: &WorkflowDef,
+        state: &CheckpointState,
+        history: &mut HashMap<usize, Vec<String>>,
+    ) -> Option<String> {
+        let step = &wf.steps[self.gate];
+        if step.loop_carry_history {
+            // Only the current rejection streak belongs to this repair.
+            let prior = state.loop_iters[&step.id].iters.saturating_sub(1).min(4);
+            let mut messages: Vec<_> = state.completed[..self.record]
+                .iter()
+                .rev()
+                .filter(|(id, _, _)| id == &step.id)
+                .take(prior)
+                .map(|(_, _, output)| output.clone())
+                .collect();
+            messages.reverse();
+            history.insert(self.gate, messages);
+        }
+        let message = rework_feedback(step, self.gate, &state.completed[self.record].2, history);
+        // An active child already owns its rendered topic, including feedback.
+        (self.record + 1 == state.completed.len()
+            && !state.nested.contains_key(&wf.steps[self.target].id))
+        .then_some(message)
+    }
+}
+
+/// Resume the latest outstanding jump. Outline and quiz workflows reconstruct
+/// their own repair state from review receipts and learner answers.
+pub(super) fn serial_reservation(
+    wf: &WorkflowDef,
+    state: &CheckpointState,
+) -> Option<SerialReservation> {
+    if matches!(wf.name.as_str(), "book_outline" | "learn_loop") {
+        return None;
+    }
+    let (id, (record, target_id)) = state.rework_routes.iter().max_by_key(|(_, (i, _))| *i)?;
+    let gate = wf.steps.iter().position(|s| s.id == *id)?;
+    let target = wf.steps.iter().position(|s| s.id == *target_id)?;
+    let step = &wf.steps[gate];
+    let (saved_id, _, output) = state.completed.get(*record)?;
+    let verdict = loop_verdict(step, output).ok()?;
+    let progress = state.loop_iters.get(id)?;
+    if saved_id != id
+        || target > gate
+        || progress.iters == 0
+        || progress.total >= 10
+        || matches_loop_marker(output, verdict, step.loop_until.as_ref()?)
+        || rework_target_id(step, output) != target_id
+        || step
+            .loop_abort_on
+            .as_ref()
+            .is_some_and(|m| matches_loop_marker(output, verdict, m))
+    {
+        return None;
+    }
+    Some(SerialReservation {
+        record: *record,
+        target,
+        gate,
+    })
+}
+
 impl CheckpointLog {
     pub(super) fn inherit_progress(&self, state: &CheckpointState) -> Result<(), String> {
         for (id, progress) in &state.loop_iters {
-            self.save_progress(id, *progress)?;
+            let target = state.rework_routes.get(id).map(|(_, id)| id.as_str());
+            self.save_decision(id, *progress, target)?;
         }
         Ok(())
     }
@@ -45,6 +118,10 @@ impl CheckpointLog {
     // Only the scheduler writes loop decisions (after joining a DAG wave).
     // Do not schedule more work if its reservation cannot be persisted.
     pub(super) fn save_progress(&self, id: &str, next: Progress) -> Result<(), String> {
+        self.save_decision(id, next, None)
+    }
+
+    fn save_decision(&self, id: &str, next: Progress, target: Option<&str>) -> Result<(), String> {
         if self.progress(id) == next {
             return Ok(());
         }
@@ -55,6 +132,7 @@ impl CheckpointLog {
                 wf_id: self.wf_id.clone(),
                 step_id: id.into(),
                 progress: next,
+                rework_to: target.map(str::to_owned),
             },
             true,
         )
@@ -126,11 +204,19 @@ pub(super) async fn loop_decision(
         previous
     }
     .rejected(metric_now);
-    ckpt.save_progress(&step.id, next)?;
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);
     // Across separate successful cycles, keep the same absolute ceiling as
     // the engine's longest supported loop. No reset on resume.
+    // Persist the actual route with its budget charge. Exhaustion and advisor
+    // escalation are not reservations, even though they also increment iters.
+    let extension = step
+        .max_iterations_on_progress
+        .zip(metric_now.zip(metric_prev))
+        .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
+    let target = (next.total < 10 && (count < max || extension.is_some()))
+        .then(|| rework_target_id(step, last_output));
+    ckpt.save_decision(&step.id, next, target)?;
     if next.total >= 10 && count < 10 {
         return Err(format!(
             "step '{}' 累计拒绝已达 10 次，停止返工：{}",
@@ -140,26 +226,22 @@ pub(super) async fn loop_decision(
     }
     if count >= max {
         // 仍在收敛（度量严格下降）且未到收敛上限 → 继续返工，不判死。
-        if let (Some(cap), Some(now), Some(prev)) =
-            (step.max_iterations_on_progress, metric_now, metric_prev)
-        {
+        if let Some((cap, (now, prev))) = extension {
             let cap = cap.min(10);
-            if now < prev && count < cap {
-                let target_id = rework_target_id(step, last_output);
-                let target_idx = wf
-                    .steps
-                    .iter()
-                    .position(|s| s.id == target_id)
-                    .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
-                let marker = step.loop_progress_marker.as_deref().unwrap_or("");
-                let _ = ctx.event_tx.send(ChatEvent::Status {
-                    message: format!(
-                        "↩ 第 {count} 轮返工（已达 max_iterations={max}，但「{marker}」\
+            let target_id = rework_target_id(step, last_output);
+            let target_idx = wf
+                .steps
+                .iter()
+                .position(|s| s.id == target_id)
+                .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
+            let marker = step.loop_progress_marker.as_deref().unwrap_or("");
+            let _ = ctx.event_tx.send(ChatEvent::Status {
+                message: format!(
+                    "↩ 第 {count} 轮返工（已达 max_iterations={max}，但「{marker}」\
                          {prev} → {now} 仍在收敛，放宽到 {cap} 轮）：跳回 '{target_id}' 重做"
-                    ),
-                });
-                return Ok(LoopNav::Rework(target_idx));
-            }
+                ),
+            });
+            return Ok(LoopNav::Rework(target_idx));
         }
         // 「不可放行」标记：gate 已给出带证据的硬拒绝
         // （如 VERDICT: REJECT），不许 advisor 复核把
@@ -215,13 +297,23 @@ pub(super) async fn loop_decision(
         .position(|s| s.id == target_id)
         .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
     let round = if wf.name == "book_outline" && step.id == "review" {
-        let detail = if narrowed { "待修范围缩小，连续拒绝重新计数" } else { "连续拒绝" };
-        format!("第 {} 轮返工（{detail} {count}/{max}，累计拒绝 {}/10）", next.total, next.total)
+        let detail = if narrowed {
+            "待修范围缩小，连续拒绝重新计数"
+        } else {
+            "连续拒绝"
+        };
+        format!(
+            "第 {} 轮返工（{detail} {count}/{max}，累计拒绝 {}/10）",
+            next.total, next.total
+        )
     } else {
         format!("第 {count} 轮返工")
     };
     let _ = ctx.event_tx.send(ChatEvent::Status {
-        message: format!("↩ {round}，step '{}' 未满足「{cond}」，跳回 '{target_id}' 重做", step.id),
+        message: format!(
+            "↩ {round}，step '{}' 未满足「{cond}」，跳回 '{target_id}' 重做",
+            step.id
+        ),
     });
     Ok(LoopNav::Rework(target_idx))
 }

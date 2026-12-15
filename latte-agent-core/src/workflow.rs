@@ -5875,6 +5875,8 @@ enum CheckpointRecord {
         step_id: String,
         #[serde(flatten)]
         progress: LoopProgress,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rework_to: Option<String>,
     },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
@@ -6017,6 +6019,8 @@ pub struct CheckpointState {
     /// `loop_until` step 的返工进度：step id → (已返工轮数, 最近收敛度量)。
     /// 续跑时按 step id 恢复，避免每次 resume 都重新发满 `max_iterations`。
     loop_iters: HashMap<String, LoopProgress>,
+    // Gate → (rejected Step record, reserved target). A later verdict supersedes it.
+    rework_routes: HashMap<String, (usize, String)>,
 }
 
 impl CheckpointState {
@@ -6223,6 +6227,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
     let mut last_failure: Option<CheckpointFailure> = None;
+    let mut rework_routes = HashMap::new();
     let mut loop_iters: HashMap<String, LoopProgress> =
         std::collections::HashMap::new();
     let mut parallel_policy = None;
@@ -6284,6 +6289,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 exports: saved,
                 ..
             } => {
+                rework_routes.remove(&step_id);
                 let binding = nested.remove(&step_id);
                 if let Some(saved) = saved {
                     exports.insert(completed.len(), saved);
@@ -6317,7 +6323,13 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                     tokens_used,
                 });
             }
-            CheckpointRecord::LoopIter { step_id, mut progress, .. } => {
+            CheckpointRecord::LoopIter { step_id, mut progress, rework_to, .. } => {
+                rework_routes.remove(&step_id);
+                if let Some(target) = rework_to {
+                    if let Some(index) = completed.iter().rposition(|(id, _, _)| id == &step_id) {
+                        rework_routes.insert(step_id.clone(), (index, target));
+                    }
+                }
                 // Older runs only stored the current attempt count.
                 progress.total = progress.total.max(progress.iters);
                 loop_iters.insert(step_id, progress);
@@ -6356,6 +6368,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         artifact_paths,
         started_at,
         loop_iters,
+        rework_routes,
     })
 }
 
@@ -12466,7 +12479,6 @@ async fn run_workflow_inner(
     // Copy the carried-over records into the new run's checkpoint file so it
     // stays self-contained (a second resume needs only the new wf_id).
     if let Some(state) = &resume {
-        ckpt.inherit_progress(state)?;
         for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             append_checkpoint(
                 &ctx.cwd,
@@ -12483,6 +12495,7 @@ async fn run_workflow_inner(
                 },
             );
         }
+        ckpt.inherit_progress(state)?;
         // Preserve pending children if a second interruption occurs before
         // their steps can start. New bindings follow the inherited Steps.
         for (step_id, binding) in &state.nested {
@@ -15367,6 +15380,7 @@ async fn run_workflow_serial(
     // 2026-11-22 linux 学习书实测：`/wf-resume` 后 gate 被跳过，骨架一次
     // 没重写，BLOCKING 从 2 涨到 7 直到轮次耗尽。
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let reservation = resume.and_then(|state| rework::serial_reservation(wf, state));
     if let Some(state) = resume {
         // **从失败点起，之后的所有步都不算完成**。
         //
@@ -15391,7 +15405,10 @@ async fn run_workflow_serial(
             let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
             let before_failure =
                 resume_idx.is_none_or(|r| at.is_some_and(|i| i < r));
-            if !rework_pending.contains(step_id.as_str()) && !looping && before_failure {
+            let stale = reservation.is_some_and(|jump| {
+                index <= jump.record && at.is_some_and(|i| i >= jump.target)
+            });
+            if !stale && !rework_pending.contains(step_id.as_str()) && !looping && before_failure {
                 done_steps.insert(step_id.as_str());
                 state.restore_exports(index, &mut vars);
             }
@@ -15505,7 +15522,15 @@ async fn run_workflow_serial(
         // read_confirm 不递增 round，题面不变，旧的「开始答题」可以被回放。
         let mut material_refreshed = false;
         let mut idx = 0;
+        if round == 0 {
+            if let (Some(state), Some(jump)) = (resume, reservation) {
+                idx = jump.target;
+                pending_feedback = jump.restore_feedback(wf, state, &mut feedback_history);
+            }
+        }
         while idx < wf.steps.len() {
+            // A skipped or mechanical target must not forward feedback to the next role.
+            let mut step_feedback = pending_feedback.take();
             if !answer_log.wait_for_work(&ctx.cancel_flag, ctx.turn_cancel_flag.as_deref()).await {
                 return WfOutcome::Cancelled;
             }
@@ -16128,7 +16153,7 @@ async fn run_workflow_serial(
                 match run_nested_workflow(
                     nested_name.clone(),
                     nested_topic,
-                    pending_feedback.take(),
+                    step_feedback.take(),
                     parent_failure,
                     ctx.clone(),
                     wf.source_dir.clone(),
@@ -16434,11 +16459,11 @@ async fn run_workflow_serial(
                 // A loop-back carries reviewer feedback into a fresh attempt.
                 // Treat it like validation repair for shared-budget admission.
                 let loop_repair = targeted_resume || outline_review.is_some()
-                    || (step_transcript.is_empty() && pending_feedback.is_some());
+                    || (step_transcript.is_empty() && step_feedback.is_some());
                 // 循环返工批注：跳回目标 step 的第一个 speaker 的 prompt
                 // = 渲染后的 task + 上轮审查反馈（loop step 的产出）。
                 if step_transcript.is_empty() {
-                    let feedback = pending_feedback.take();
+                    let feedback = step_feedback.take();
                     if let Some(feedback) = feedback.filter(|_| !outline_patch) {
                         base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{feedback}");
                     }
@@ -29987,6 +30012,93 @@ max_iterations = 2
                 .any(|m| m.contains("第 1 轮返工") && m.contains("implement")),
             "应有返工 Status: {status_msgs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn serial_resume_keeps_routed_history_across_another_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        ctx.cwd = dir.path().to_owned();
+        let mut wf = loop_wf(3);
+        let gate = &mut wf.steps[1];
+        gate.loop_carry_history = true;
+        gate.loop_back_to = None;
+        gate.loop_back_routes.insert("FIX".into(), "implement".into());
+        let log = CheckpointLog::new(&ctx.cwd, "wf-first", &wf.name, "测试", vec![], None);
+        for feedback in ["FIX 第一处", "FIX 第二处"] {
+            log.record_step("implement", Some("impl"), "草稿");
+            log.record_step("spec_review", Some("review"), feedback);
+            loop_decision(
+                &wf, &wf.steps[1], feedback, &log, &HashMap::new(), &None, &ctx, "测试",
+            ).await.unwrap();
+        }
+        let state = load_checkpoint(&ctx.cwd, "wf-first").unwrap();
+        let copy = CheckpointLog::new(&ctx.cwd, "wf-copy", &wf.name, "测试", vec![], None);
+        for (id, key, output) in &state.completed {
+            copy.record_step(id, key.as_deref(), output);
+        }
+        copy.inherit_progress(&state).unwrap();
+        let state = load_checkpoint(&ctx.cwd, "wf-copy").unwrap();
+        let jump = rework::serial_reservation(&wf, &state).unwrap();
+        assert_eq!(jump.target, 0);
+        let message = jump.restore_feedback(&wf, &state, &mut HashMap::new()).unwrap();
+        assert!(message.starts_with("FIX 第二处"));
+        assert!(message.contains("FIX 第一处"));
+        assert_eq!(copy.progress("spec_review").total, 2);
+        wf.steps[1].loop_back_routes.clear();
+        assert!(rework::serial_reservation(&wf, &state).is_none());
+    }
+
+    #[tokio::test]
+    async fn serial_resume_consumes_reserved_feedback_only_until_target_completes() {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_string_contains("审查规格"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("VERDICT: PASS")))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("已修正")))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = test_ctx(test_config_at(&server.uri()));
+        ctx.cwd = dir.path().to_owned();
+        let wf = loop_wf(2);
+        let id = "wf-loop_demo-1";
+        let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "测试", vec![], None);
+        log.record_step("implement", Some("impl"), "旧稿");
+        let rejection = "VERDICT: FAIL\n补上边界测试";
+        log.record_step("spec_review", Some("review"), rejection);
+        let nav = loop_decision(
+            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
+        ).await.unwrap();
+        assert!(matches!(nav, LoopNav::Rework(0)));
+
+        // Crash before the writer starts. Resume must not spend a second
+        // review on the rejected draft or charge another rejection.
+        run_workflow_resume(&wf, "", &ctx, id).await.unwrap();
+        let first = server.received_requests().await.unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(bodies_containing(&first[..1], "补上边界测试").len(), 1);
+        assert_eq!(bodies_containing(&first, "补上边界测试").len(), 1);
+        assert!(bodies_containing(&first, "旧稿").is_empty());
+
+        // Crash one step later. Keep the revision and resume at review.
+        log.record_step("implement", Some("impl"), "落盘修订");
+        run_workflow_resume(&wf, "", &ctx, id).await.unwrap();
+        let all = server.received_requests().await.unwrap();
+        let second = &all[first.len()..];
+        assert_eq!(second.len(), 2);
+        assert_eq!(bodies_containing(second, "落盘修订").len(), 1);
+        assert!(bodies_containing(second, "补上边界测试").is_empty());
+
+        log.record_step("spec_review", Some("review"), rejection);
+        assert!(loop_decision(
+            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
+        ).await.is_err());
+        let exhausted = load_checkpoint(&ctx.cwd, id).unwrap();
+        assert!(rework::serial_reservation(&wf, &exhausted).is_none());
     }
 
     /// 循环耗尽：审查恒 FAIL，max_iterations=2 → Failed，消息含循环条件、
