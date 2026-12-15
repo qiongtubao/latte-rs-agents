@@ -5947,6 +5947,12 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rework_policy: Option<Vec<u8>>,
     },
+    /// A repair is pending work, never a successful assembly Step.
+    AssemblyRepair {
+        wf_id: String,
+        step_id: String,
+        repair: rework::AssemblyRepair,
+    },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
     /// but does not copy the old terminal record into the new run.
@@ -6093,6 +6099,8 @@ pub struct CheckpointState {
     loop_iters: HashMap<String, LoopProgress>,
     // A later verdict supersedes the pending route for this gate.
     rework_routes: HashMap<String, rework::SavedRoute>,
+    // Index of the Step immediately preceding each outstanding assembly repair.
+    assembly_repairs: HashMap<String, (usize, rework::AssemblyRepair)>,
 }
 
 impl CheckpointState {
@@ -6300,6 +6308,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut exports = HashMap::new();
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut rework_routes = HashMap::new();
+    let mut assembly_repairs = HashMap::new();
     let mut loop_iters: HashMap<String, LoopProgress> =
         std::collections::HashMap::new();
     let mut parallel_policy = None;
@@ -6324,6 +6333,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::AssemblyRepair { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
             | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
             | CheckpointRecord::FanOutItem { wf_id, .. } | CheckpointRecord::LoopIter { wf_id, .. }
@@ -6364,6 +6374,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
+                assembly_repairs.remove(&step_id);
                 rework_routes.remove(&step_id);
                 if let Some(decision) = decision {
                     if let Some(target) = decision.target {
@@ -6391,6 +6402,11 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // 的回答。
                 answers.insert(question, answer);
             }
+            CheckpointRecord::AssemblyRepair { step_id, repair, .. } => {
+                let record = completed.len().checked_sub(1)
+                    .ok_or_else(|| format!("装配步骤 '{step_id}' 的返工断点缺少前置记录"))?;
+                assembly_repairs.insert(step_id, (record, repair));
+            }
             CheckpointRecord::Failure {
                 failed_at,
                 step_id,
@@ -6401,6 +6417,11 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             } => {
                 // 后写覆盖：JSONL 可能因迁移或手工恢复包含多条终态记录，
                 // resume 只认最后一次失败。
+                // Explicitly continuing a terminal assembly failure starts a
+                // new batch. An interruption in its writer does not.
+                if let Some(id) = &step_id {
+                    assembly_repairs.remove(id);
+                }
                 last_failure = Some(CheckpointFailure {
                     failed_at,
                     step_id,
@@ -6474,6 +6495,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         started_at,
         loop_iters,
         rework_routes,
+        assembly_repairs,
     })
 }
 
@@ -15623,6 +15645,13 @@ async fn run_workflow_serial(
         }
         // 机械装配步（collect_plan_tasks.on_fail）已定向返工的次数，key = step 下标。
         let mut collect_fail_iters: HashMap<usize, usize> = HashMap::new();
+        if let Some(state) = resume.filter(|_| round == 0) {
+            for (index, step) in wf.steps.iter().enumerate() {
+                if let Some((_, repair)) = state.assembly_repairs.get(&step.id) {
+                    collect_fail_iters.insert(index, repair.used);
+                }
+            }
+        }
         // 每个 step 被**进入**过几次（含跳回重做）。嵌套 workflow step 用它
         // 区分「首轮」与「返工轮」：`round` 在这里不能用——learn_plan 是
         // `max_rounds = 1`，gate 驳回走的是 `loop_back_to` 跳回同一轮内，
@@ -16128,7 +16157,7 @@ async fn run_workflow_serial(
                                      引用不到的就改写成不依赖它的表述。",
                                     targets.join("、")
                                 );
-                                return Some((t, of.rework.clone(), feedback, true));
+                                return Some((t, feedback));
                             }
                             let to = of.global_rework.clone()?;
                             let t = step_idx_of(&to)?;
@@ -16146,18 +16175,32 @@ async fn run_workflow_serial(
                                  （层级标签照抄 layer；只读章不参与写冲突判据，别给它声明产物前缀），\
                                  再重写整份 chapters.json。"
                             );
-                            Some((t, to, feedback, false))
+                            Some((t, feedback))
                         });
-                        if let Some((t, _to, feedback, _targeted)) = routed {
-                            *collect_fail_iters.entry(idx).or_insert(0) += 1;
-                            pending_feedback = Some(feedback);
-                            // 续跑时目标步可能已在 `done_steps` 里（checkpoint
-                            // 记过完成）—— 不摘掉就会被循环顶部的「已完成跳过」
-                            // 直接越过，返工空转（2026-11-16 实测：resume 后
-                            // assemble 连报两次「定向返工 ["ch08"]」，rechapter
-                            // 一步没跑，最后死于「缺章 ch08」）。其它 rework 路径
-                            // （loop_until / gate / 契约返工）都摘了，这里漏了。
-                            done_steps.remove(wf.steps[t].id.as_str());
+                        if let Some((t, feedback)) = routed {
+                            let used = collect_fail_iters.entry(idx).or_default();
+                            *used += 1;
+                            let repair = rework::AssemblyRepair {
+                                target: wf.steps[t].id.clone(),
+                                feedback,
+                                used: *used,
+                                policy: rework::loop_policy(wf),
+                            };
+                            // Persist after invalidating rejected files, before dispatch.
+                            // Restoring this reservation must never delete files again.
+                            if let Err(error) = write_checkpoint_line(&ckpt.cwd, &ckpt.wf_id,
+                                &CheckpointRecord::AssemblyRepair {
+                                    wf_id: ckpt.wf_id.clone(),
+                                    step_id: step.id.clone(),
+                                    repair: repair.clone(),
+                                }, true,
+                            ) {
+                                return WfOutcome::step_failed(&step.id, format!("无法保存装配返工进度：{error}"));
+                            }
+                            pending_feedback = Some(repair.feedback);
+                            for stale in &wf.steps[t..=idx] {
+                                done_steps.remove(stale.id.as_str());
+                            }
                             idx = t;
                             continue;
                         }
@@ -27069,6 +27112,47 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
             "首轮 = 1 次生成 + 1 次定向返工：{err}"
         );
         let wf_id = extract_wf_id(&err);
+
+        // Interrupt before the replacement, then immediately after it.
+        // Neither point is a terminal failure authorizing another retry batch.
+        let records = read_checkpoint(root, &wf_id);
+        let reservation = records.iter().position(|r| r["type"] == "assembly_repair")
+            .expect("assembly must persist its jump before dispatch");
+        assert_eq!(records[reservation + 1]["step_id"], "detail");
+        for (end, calls) in [(reservation, 1), (reservation + 1, 0)] {
+            let prefix: String = records[..=end].iter().map(|r| format!("{r}\n")).collect();
+            let interrupted = format!("wf-assemble_resume_probe-{end}");
+            let prefix = prefix.replace(&wf_id, &interrupted);
+            std::fs::write(checkpoint_path(root, &interrupted), prefix).unwrap();
+            let state = load_checkpoint(root, &interrupted).unwrap();
+            let copy = format!("wf-assemble_resume_probe-copy{end}");
+            CheckpointLog::resume_for_test(root, &copy, &state);
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("ok")))
+                .mount(&server).await;
+            let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), root.to_owned());
+            let mut changed = wf.clone();
+            changed.steps[1].collect_plan_tasks.as_mut().unwrap().on_fail.as_mut().unwrap()
+                .max_attempts = Some(2);
+            let mismatch = run_workflow_resume(&changed, "", &ctx, &copy).await.unwrap_err();
+            assert!(mismatch.contains("返工配置"), "{mismatch}");
+            let mismatch = run_workflow_resume(&wf, "另一主题", &ctx, &copy).await.unwrap_err();
+            assert!(mismatch.contains("主题已变化"), "{mismatch}");
+
+            // A replacement appeared after the original invalidation. Even a
+            // malformed replacement must not be deleted twice for one charge.
+            let replacement = root.join("tasks/ch01.json");
+            std::fs::write(&replacement, "[]").unwrap();
+            let err = run_workflow_resume(&wf, "", &ctx, &copy).await.unwrap_err();
+            assert!(err.contains("顶层必须是单个任务对象"), "{err}");
+            assert_eq!(std::fs::read_to_string(replacement).unwrap(), "[]");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), calls);
+            if calls == 1 {
+                assert!(String::from_utf8_lossy(&requests[0].body).contains("只修点名章 ch01"));
+            }
+        }
 
         // 续跑：detail 已记成完成。若它被 done_steps 跳过，第二轮装配会
         // 立刻二次失败且**零**模型调用。
@@ -39602,6 +39686,30 @@ collect_plan_tasks = { order_file = "chapters.json", order_items = "chapters", o
             err.contains("地基章") || err.contains("结构校验") || err.contains("机械装配"),
             "错误应保留书结构校验的原文：{err}"
         );
+
+        // Restore a global repair before its writer starts. All chapter
+        // artifacts are independent of this attempt's invalidation list.
+        let id = latest_checkpoint_id(root, &wf.name).unwrap();
+        let path = checkpoint_path(root, &id);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut prefix = String::new();
+        for line in raw.lines() {
+            prefix.push_str(line);
+            prefix.push('\n');
+            if serde_json::from_str::<serde_json::Value>(line).unwrap()["type"] == "assembly_repair" {
+                break;
+            }
+        }
+        std::fs::write(path, prefix).unwrap();
+        let state = load_checkpoint(root, &id).unwrap();
+        assert_eq!(state.assembly_repairs["assemble"].1.target, "pages");
+        run_workflow_resume(&wf, "", &ctx, &id).await.unwrap_err();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(bodies_containing(&requests, "出骨架").len(), 3);
+        assert!(String::from_utf8_lossy(&requests.last().unwrap().body).contains("全书级问题"));
+        for id in ["ch01", "ch02", "ch03"] {
+            assert!(root.join(format!("tasks/{id}.json")).is_file());
+        }
     }
 
     /// 从 `.latte/workflow-runs/` 里挑某个 workflow 最新 checkpoint 的 id。

@@ -53,6 +53,16 @@ impl CheckpointLog {
                     decision: None, // The complete snapshot includes the latest LoopIter below.
                     finished_at: now_secs(),
                 })?;
+                // Keep the reservation on its original side of the replacement.
+                for (gate, (record, repair)) in &state.assembly_repairs {
+                    if *record == index {
+                        append(CheckpointRecord::AssemblyRepair {
+                            wf_id: id.clone(),
+                            step_id: gate.clone(),
+                            repair: repair.clone(),
+                        })?;
+                    }
+                }
             }
             // Routes bind to the last matching Step. A completed Step also
             // clears its child binding, so both record types must follow Steps.

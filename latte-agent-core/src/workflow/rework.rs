@@ -217,6 +217,14 @@ pub(super) struct SavedRoute {
     pub policy: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct AssemblyRepair {
+    pub(super) target: String,
+    pub(super) feedback: String,
+    pub(super) used: usize,
+    pub(super) policy: Vec<u8>,
+}
+
 pub(super) fn loop_policy(wf: &WorkflowDef) -> Vec<u8> {
     // Bind the ordered steps including task templates, tools, contracts and
     // loop routing. Raising a timeout does not change the work being resumed.
@@ -235,6 +243,9 @@ pub(super) fn loop_policy(wf: &WorkflowDef) -> Vec<u8> {
 // A newly reserved mechanical rejection needs its exact repair prompt.
 // Once a replacement draft exists, the outline ledger takes over again.
 fn uses_saved_route(wf: &WorkflowDef, state: &CheckpointState) -> bool {
+    if !state.assembly_repairs.is_empty() {
+        return true;
+    }
     match wf.name.as_str() {
         // Legacy quiz records did not bind their verdict to a workflow policy.
         "learn_loop" => state
@@ -259,6 +270,19 @@ pub(super) fn validate_resume(
     }
     if !uses_saved_route(wf, state) {
         return Ok(());
+    }
+    if !state.assembly_repairs.is_empty() {
+        let policy = loop_policy(wf);
+        for (id, (_, repair)) in &state.assembly_repairs {
+            let rule = wf.steps.iter().find(|step| step.id == *id)
+                .and_then(|step| step.collect_plan_tasks.as_ref()?.on_fail.as_ref());
+            if wf.uses_dependency_dag() || repair.policy != policy || !rule.is_some_and(|rule| {
+                (rule.rework == repair.target || rule.global_rework.as_ref() == Some(&repair.target))
+                    && (1..=rule.max_attempts.unwrap_or(2).min(5)).contains(&repair.used)
+            }) {
+                return Err(format!("装配步骤 '{id}' 的返工配置或次数不匹配，无法续跑"));
+            }
+        }
     }
     let mut policies = state
         .rework_routes
@@ -307,6 +331,11 @@ impl SerialReservation {
         history: &mut HashMap<usize, Vec<String>>,
     ) -> Option<String> {
         let step = &wf.steps[self.gate];
+        if let Some((_, repair)) = state.assembly_repairs.get(&step.id) {
+            return (self.record + 1 == state.completed.len()
+                && !state.nested.contains_key(&repair.target))
+                .then(|| repair.feedback.clone());
+        }
         if step.loop_carry_history {
             // Only the current rejection streak belongs to this repair.
             let prior = state.loop_iters[&step.id].iters.saturating_sub(1).min(4);
@@ -355,7 +384,15 @@ pub(super) fn serial_reservation(
     if !uses_saved_route(wf, state) {
         return None;
     }
-    let (id, route) = state.rework_routes.iter().max_by_key(|(_, r)| r.record)?;
+    let verdict = state.rework_routes.iter().max_by_key(|(_, r)| r.record);
+    if let Some((id, (record, repair))) = state.assembly_repairs.iter().max_by_key(|(_, (r, _))| *r) {
+        if verdict.is_none_or(|(_, route)| *record >= route.record) {
+            let gate = wf.steps.iter().position(|s| s.id == *id)?;
+            let target = wf.steps.iter().position(|s| s.id == repair.target)?;
+            return (target < gate).then_some(SerialReservation { record: *record, target, gate });
+        }
+    }
+    let (id, route) = verdict?;
     let record = route.record;
     let target_id = &route.target;
     let gate = wf.steps.iter().position(|s| s.id == *id)?;
