@@ -6,12 +6,15 @@ const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROUTE_FILES: usize = 24;
 const MAX_ROUTE_DEFINITIONS: usize = 80;
 const MAX_CALLS_PER_DEFINITION: usize = 8;
+const MAX_CALL_CONTEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 struct Profile {
     identify: Vec<String>,
     markers: Vec<String>,
     navigation: Vec<String>,
+    #[serde(default)]
+    context_calls: BTreeMap<String, Vec<String>>,
     groups: Vec<Group>,
 }
 
@@ -344,6 +347,42 @@ fn tokens(text: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+// A call graph alone does not distinguish an unconditional call from a
+// fallback. Only show whole numbered lines inside the caller. Merge adjacent
+// windows and preserve the original call list even if the excerpt cannot fit.
+fn call_context(
+    raw: &str,
+    caller: &Node,
+    anchors: impl Iterator<Item = usize>,
+    budget: &mut usize,
+) -> Option<Value> {
+    let mut selected = BTreeMap::new();
+    let lines: Vec<_> = raw.lines().take(caller.end).collect();
+    for line in anchors {
+        let nearby = |i: usize| {
+            let code = lines.get(i.checked_sub(1)?)?.trim();
+            // The profile is C. Prefer conditions and lock operations over
+            // standalone comments, but always retain the actual call line.
+            if i != line && (code.is_empty() || code.starts_with("//")
+                || code.starts_with("/*") || code.starts_with("* ") || code == "*/")
+            {
+                return None;
+            }
+            Some((i, code))
+        };
+        let start = line.saturating_sub(7).max(caller.start);
+        selected.extend((start..line).rev().filter_map(nearby).take(3));
+        selected.extend((line..=(line + 5).min(caller.end)).filter_map(nearby).take(3));
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let lines: Vec<_> = selected.into_iter().map(|(i, line)| format!("{i} {line}")).collect();
+    let cost = compact(&lines).ok()?.len() + ",\"call_context\":".len();
+    *budget = budget.checked_sub(cost)?;
+    Some(json!(lines))
+}
+
 pub(super) fn discover(
     cwd: &Path,
     revision: &str,
@@ -351,8 +390,15 @@ pub(super) fn discover(
     goal: &str,
     files: &mut BTreeMap<String, Value>,
 ) -> Result<Route, String> {
+    let mut context_budget = MAX_CALL_CONTEXT_BYTES;
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
+    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
+        .map_err(|e| e.to_string())?;
+    let callers: BTreeSet<_> = profile.groups.iter()
+        .flat_map(|group| group.edges.iter().map(|edge| edge[0].as_str()))
+        .collect();
+    let mut sources = BTreeMap::new();
     let mut remaining = MAX_INDEX_BYTES;
     for path in paths.iter().take(MAX_CANDIDATES) {
         if remaining == 0 {
@@ -368,6 +414,7 @@ pub(super) fn discover(
         let sites = symbols::index(graph_language(path)?, &raw)?;
         route.scanned += 1;
         // AST preorder gives each call to the closest enclosing function.
+        let first = nodes.len();
         let mut stack: Vec<(usize, usize)> = vec![];
         for site in sites.iter() {
             while stack.last().is_some_and(|&(_, end)| end < site.byte_end()) {
@@ -392,6 +439,11 @@ pub(super) fn discover(
                 _ => {}
             }
         }
+        // Reuse the bounded Git reads. Never fetch extra files or consult the
+        // working tree just to show a branch condition.
+        if nodes[first..].iter().any(|n| callers.contains(n.name.as_str())) {
+            sources.insert(path, raw);
+        }
     }
     route.skipped_files = paths.len() - route.scanned;
     let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
@@ -399,8 +451,6 @@ pub(super) fn discover(
         by_name.entry(&n.name).or_default().push(i);
     }
     let resolve = |name: &str| by_name.get(name).filter(|v| v.len() == 1).map(|v| v[0]);
-    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
-        .map_err(|e| e.to_string())?;
     // A limited paths= survey cannot prove the repository lacks an entry.
     // Check tracked names only, never add out-of-scope sources to the survey.
     let identified = profile.identify.iter().all(|s| resolve(s).is_some());
@@ -511,17 +561,30 @@ pub(super) fn discover(
         let (mut calls, mut rest): (Vec<_>, Vec<_>) = calls
             .into_iter()
             .partition(|(_, s)| important(s) && required.insert(s.as_str()));
-        rest.sort_by_key(|(_, name)| !important(name));
+        let extra = profile.context_calls.get(&n.name);
+        let contextual = |name: &String| extra.is_some_and(|names| names.contains(name));
+        rest.sort_by_key(|(_, name)| (!important(name), !contextual(name)));
         calls.extend(rest);
         calls.truncate(MAX_CALLS_PER_DEFINITION);
         let omitted = n.calls.len() - calls.len();
         let definitions = file["result"]["definitions"]
             .as_array_mut()
             .expect("graph definitions");
-        definitions.push(json!({
+        let mut definition = json!({
             "path":n.path,"symbol":n.name,"start":n.start,"end":n.end,
             "calls":calls,"omitted_calls":omitted
-        }));
+        });
+        if !required.is_empty() {
+            if let Some(raw) = sources.get(&n.path) {
+                let anchors = calls.iter()
+                    .filter(|(_, s)| important(s) || contextual(s))
+                    .map(|(line, _)| *line);
+                if let Some(lines) = call_context(raw, n, anchors, &mut context_budget) {
+                    definition["call_context"] = lines;
+                }
+            }
+        }
+        definitions.push(definition);
         queue.extend(&links[i]);
         queue.extend(&reverse[i]);
     }
@@ -927,6 +990,51 @@ fn call_sites<'a>(
         }
     }
     sites
+}
+
+// A fresh draft may cite the callee implementation while asking about the
+// caller. Supply the missing call site only for an unambiguous ordinary edge.
+// Entry and experiment ownership still require an explicit choice by the writer.
+pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
+    let Some(route) = &survey.route else { return };
+    let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
+    let definitions = indexed_definitions(survey);
+    for group in route.promised(&text) {
+        for [caller, callee] in &group.edges {
+            if group.entry.as_ref() == Some(caller) || group.compare.as_ref() == Some(caller)
+                || route.unresolved.contains(&format!("{caller} -> {callee}"))
+            {
+                continue;
+            }
+            let sites = call_sites(&definitions, caller, callee);
+            let [(path, line)] = sites.as_slice() else { continue };
+            if !matches!(definitions.get(caller.as_str()).map(Vec::as_slice), Some([_]))
+                || !matches!(definitions.get(callee.as_str()).map(Vec::as_slice), Some([_]))
+                || outline_articles(outline).any(|a| cites_call(a, caller, &sites))
+            {
+                continue;
+            }
+            let mut owners = outline.parts.iter_mut().flat_map(|p| &mut p.chapters)
+                .flat_map(|c| &mut c.articles).filter(|a| {
+                    let words = tokens(&a.question);
+                    a.source.symbol == *callee && words.contains(caller.as_str())
+                        && words.contains(callee.as_str())
+                });
+            let Some(owner) = owners.next() else { continue };
+            if owners.next().is_some() || owner.supporting_sources.len() >= MAX_SUPPORTING_SOURCES
+                || sources(owner).any(|s| s.symbol == *caller)
+            {
+                continue;
+            }
+            owner.supporting_sources.push(Source {
+                path: (*path).to_owned(),
+                symbol: caller.clone(),
+                start: *line,
+                end: *line,
+                definition: None,
+            });
+        }
+    }
 }
 
 fn cites_call(article: &Article, caller: &str, sites: &[(&str, usize)]) -> bool {
@@ -1624,6 +1732,8 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "void example(void) {}").unwrap();
         }
+        let source = "void arena_dalloc_no_tcache(void *ptr) {\n if (is_slab(ptr)) {\n  arena_dalloc_small(ptr);\n }\n}";
+        std::fs::write(cwd.join("src/arena.c"), source).unwrap();
         git(cwd, &["add", "src", "include"]).unwrap();
         git(
             cwd,
@@ -1640,6 +1750,7 @@ mod tests {
             ],
         )
         .unwrap();
+        std::fs::write(cwd.join("src/arena.c"), "void changed(void) {}").unwrap();
         std::fs::remove_file(cwd.join("src/jemalloc.c")).unwrap();
         let error = survey(cwd, "paths=src/arena.c -- 跟踪 je_malloc(64) 的小对象分配")
             .await
@@ -1653,6 +1764,9 @@ mod tests {
             .unwrap();
         let s: Survey = decode(&raw).unwrap();
         assert_eq!(s.files.len(), 1);
+        let context = &s.files["src/arena.c"]["result"]["definitions"][0]["call_context"];
+        assert_eq!(context[1], "2 if (is_slab(ptr)) {");
+        assert_eq!(context[2], "3 arena_dalloc_small(ptr);");
         let route = s.route.unwrap();
         assert!(matches!(
             route
@@ -1663,6 +1777,21 @@ mod tests {
                 .cases,
             Some(Cases::Structured(_))
         ));
+    }
+
+    #[test]
+    fn branch_context_is_numbered_bounded_and_deduplicated() {
+        let caller = Node {
+            path: "a.c".into(), name: "release".into(), start: 2, end: 6, calls: vec![],
+        };
+        let raw = "before\nif (slab) {\n  small();\n} else {\n  large();\n}\nafter";
+        let mut budget = 512;
+        let lines = call_context(raw, &caller, [3, 5].into_iter(), &mut budget).unwrap();
+        assert_eq!(lines, json!(["2 if (slab) {","3 small();","4 } else {","5 large();","6 }"]));
+        assert_eq!(512 - budget, compact(&json!({"call_context":lines})).unwrap().len() - 1);
+        let mut short = 4;
+        assert!(call_context(raw, &caller, [3].into_iter(), &mut short).is_none());
+        assert_eq!(short, 4);
     }
 
     #[test]
@@ -2470,6 +2599,39 @@ mod tests {
         assert_eq!(status(&done), "VERDICT: PASS");
         assert!(!done.contains("coverage.contrast.observe"));
         assert!(revised_articles(&done).is_none());
+    }
+
+    #[tokio::test]
+    async fn named_call_gets_a_pinned_citation_without_an_extra_article() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None, entry: None, compare: None, experiment: None, cases: None,
+            terms: vec!["main".into()], edges: vec![["step8".into(), "step9".into()]],
+        });
+        let mut last = article("finish", 9, &["state", "result"]);
+        last["question"] = json!("step8 调用 step9 时发生什么？");
+        let draft = json!({"title":"跟踪请求","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("open",0,&["entry"]),last]}]}]}).to_string();
+        let normalize = |s: &Survey, raw: &str| {
+            let text = normalize_outline_draft(cwd, raw, &compact(s).unwrap(), &Default::default());
+            let outline: Outline = decode(&text).unwrap();
+            assert_eq!(outline_articles(&outline).count(), 2);
+            outline.parts[0].chapters[0].articles[1].supporting_sources.clone()
+        };
+        let attached = normalize(&s, &draft);
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].path, "f8.rs");
+        assert_eq!((attached[0].start, attached[0].end), (2, 2));
+        assert!(normalize(&s, &draft.replace("step8 ", "step80 ")).is_empty());
+        s.route.as_mut().unwrap().groups[0].compare = Some("step8".into());
+        assert!(normalize(&s, &draft).is_empty());
+        s.route.as_mut().unwrap().groups[0].compare = None;
+        s.files.get_mut("f8.rs").unwrap()["result"]["definitions"][0]["calls"] =
+            json!([[2, "step9"], [3, "step9"]]);
+        assert!(normalize(&s, &draft).is_empty());
     }
 
     #[tokio::test]

@@ -337,6 +337,7 @@ pub(crate) fn normalize_outline_draft(
                 route.bind_experiment(article);
             }
         }
+        planning::attach_named_calls(&mut draft, &survey);
     }
     outline_snapshot(&draft, evidence, None).unwrap_or_else(|_| raw.to_owned())
 }

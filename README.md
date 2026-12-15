@@ -269,6 +269,10 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 起草前，引擎从固定的 Git 版本读取源码。自动调查最多检查 256 个候选文件，解析总量不超过 8 MiB，向模型提供至多 24 个文件中的 80 个函数定义和每个定义最多 8 个调用点。指定 `paths=` 可将初始调查限定到所列文件。查看调查结果中的 `route.skipped_files`、`route.omitted_definitions` 和各函数的 `omitted_calls`，可以判断哪些层次发生了截断。同名调用只提供静态线索，实际路径仍需结合源码检查。
 
+对于配置了调用链的项目，调查会在 `call_context` 中附带固定版本的调用点和附近几行源码，合计最多 8 KiB。配置中的 `context_calls` 可补充判断执行顺序所需的调用，不增加必写篇目。行号不连续表示中间有省略。
+
+若新草稿的问题明确点名了调用者和被调用函数，主引文指向被调用函数，且调查中两侧定义、调用位置和对应文章都能唯一确定，引擎可在原篇追加调用行作为辅助引文。该规则只适用于已承诺的普通调用边，入口和实验对照仍需作者明确选定。追加后仍要通过源码校验和审阅。
+
 起草时，每章应有唯一的 `key`。模型漏填时，引擎按章节顺序补入未占用的 `chapter-N`，保留已有编号。若文章把 `contrast` 放在 `coverage` 外且内部未填，引擎会将它移入。每篇最多附加 3 处 `supporting_sources`。当原文件中的引文无法核实，且固定版本索引只有一个其他文件的同名定义覆盖原行段时，引擎会核实该文件后纠正路径，保留符号和起止行号。旧检查点因大纲 JSON 格式被驳回时，续跑可对草稿执行同样的修复并重新校验。原检查点和已保存的大纲保持不变。
 
 新大纲的分支实验要在 `coverage.contrast` 中给出另一组触发条件和观察结果。检查和保存时，引擎会对照主题、书名与全书目标，检查调查中能定位的函数引文。识别到 jemalloc 后，还会按 [jemalloc 调用点规则](config/code2book/jemalloc.toml) 检查承诺范围内的入口和分支。规则随程序编译，源码行号在调查时确定。缓存未命中可能引发批量补货，禁用缓存则可能直接进入 arena，两种情况需要分开验证。
@@ -281,7 +285,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 配置了 `fixed` 的实验由引擎根据 `fixed.startup`、`action` 和 `fixed.observe` 填写条件与观察点。草稿和局部补丁在审阅前完成绑定。旧版结构化调查缺少固定步骤时，只有比较符号、用例编号和预期事件一致才补入对应规则。已保存的草稿不会随之改写，条件或观察点不符时返回 `FIXED_EXPERIMENT_MISMATCH` 并要求修订。当前固定步骤覆盖 jemalloc 的十个用例，包括缓存命中与未命中、补货与绕过、缓存回填与直接释放、释放时开启与禁用立即清理、释放后触发的两种脏页清理路径。
 
-在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 和 `c9cf8ed4` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取启动参数，验证默认配置、显式开启和关闭线程缓存，以及四组脏页清理条件。探针分别检查补货时的 arena_slab_reg_alloc_batch 和禁用缓存时的 arena_slab_reg_alloc，验证空缓存首次申请跳过两个成功出口，并检查禁用缓存时 free_fastpath 失败后继续调用 free_default。探针通过 mallctl 读回实际参数，并用断点区分释放时触发的立即清理和释放后修改配置触发的清理。要观察 arena_handle_deferred_work 调用 arena_decay_dirty，须在释放前把目标 arena 的 dirty_decay_ms 设为 0。仅刷新 epoch 会更新统计快照。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
+在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 和 `c9cf8ed4` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取启动参数，验证默认配置、显式开启和关闭线程缓存，以及四组脏页清理条件。脚本还会在新 arena 中绕过线程缓存，连续申请两个 64 字节对象并保留第一个，在两个调用者内部的断点区分新建 slab 和复用已有 slab。探针分别检查补货时的 arena_slab_reg_alloc_batch 和禁用缓存时的 arena_slab_reg_alloc，验证空缓存首次申请跳过两个成功出口，并检查禁用缓存时 free_fastpath 失败后继续调用 free_default。探针通过 mallctl 读回实际参数，并用断点区分释放时触发的立即清理和释放后修改配置触发的清理。要观察 arena_handle_deferred_work 调用 arena_decay_dirty，须在释放前把目标 arena 的 dirty_decay_ms 设为 0。仅刷新 epoch 会更新统计快照。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
 
 若检查报告“链路缺口”，引擎会按当前草稿和固定版本重新计算修订范围。修订请求只携带目录、相关原篇、缺失符号与对应索引。引擎逐篇确定修改权限。只缺实验的文章只能修改 `coverage`，即使同批其他文章需要补引文也一样。缺少源码环节时，可在原篇前后插入引用缺失符号的新篇。若同时缺少入口等阶段，修订请求会列出缺失阶段。分批补篇时可以暂缺这些阶段，但不能丢失已有阶段。首篇补入指定的入口调用点时，必须同时标注 `entry`。若草稿已有该调用点但只缺标签，可局部修订首篇的 `coverage`。补齐最后一处源码引文时，必须覆盖全部四个阶段，且第一篇必须包含入口。引擎在接受补丁前检查引文、依赖顺序和剩余缺口。补篇后重新审阅全书，已保存的旧大纲不会被自动改写。
 

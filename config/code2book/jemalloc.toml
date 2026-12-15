@@ -1,7 +1,12 @@
 # Only enforce a group if the book promises the operation. Resolve all locations from Git.
 markers = ["src/jemalloc.c", "include/jemalloc/jemalloc_defs.h.in", "include/jemalloc/internal/arena_inlines_b.h"]
 identify = ["je_malloc", "je_free", "arena_malloc_small"]
-navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "ticker_geom_ticks", "ticker_geom_fixup", "je_mallctl", "ctl_byname"]
+navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "ticker_geom_ticks", "ticker_geom_fixup", "arena_bin_malloc_with_fresh_slab", "je_mallctl", "ctl_byname"]
+# Show nearby conditions to the writer without requiring separate articles.
+[context_calls]
+arena_malloc_small = ["arena_slab_alloc", "arena_bin_malloc_with_fresh_slab"]
+tcache_alloc_small = ["cache_bin_alloc", "arena_choose", "tcache_small_bin_disabled", "arena_malloc_hard"]
+pac_decay_stashed = ["pac_decay_ms_get"]
 [[groups]]
 terms = ["malloc", "je_malloc"]
 entry = "je_malloc"
@@ -26,7 +31,7 @@ cases = [
  { case_id = "cache_refill", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
  { case_id = "cache_bypass", action = "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small" }, expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
-experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。"
+experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。验证复用已有 slab 时，在新建独立 arena 用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE，连续申请两个 64 字节对象，保留第一个。分别在 arena_bin_malloc_with_fresh_slab 和 arena_bin_malloc_no_fresh_slab 调用 arena_slab_reg_alloc 的位置设断点，第二次应命中后者；只看被调用函数入口无法区分。"
 edges = [
  ["arena_malloc", "tcache_alloc_small"],
  ["tcache_alloc_small", "tcache_alloc_small_hard"],

@@ -18,6 +18,7 @@ PROBE = r"""
 #include <jemalloc/jemalloc.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
 
 volatile int phase;
 
@@ -37,6 +38,24 @@ static int allocations(void) {
         probe_free(p);
     }
     phase = 0;
+    return 0;
+}
+
+static int slab_reuse(void) {
+    unsigned arena;
+    size_t len = sizeof(arena);
+    if (probe_mallctl("arenas.create", &arena, &len, NULL, 0)) return 4;
+    int flags = MALLOCX_ARENA(arena) | MALLOCX_TCACHE_NONE;
+    phase = 3;
+    void *first = probe_mallocx(64, flags);
+    if (!first) return 5;
+    phase = 4;
+    void *second = probe_mallocx(64, flags);
+    if (!second || first == second) return 6;
+    phase = 0;
+    probe_dallocx(second, MALLOCX_TCACHE_NONE);
+    probe_dallocx(first, MALLOCX_TCACHE_NONE);
+    puts("slab_reuse=ok");
     return 0;
 }
 
@@ -80,6 +99,7 @@ static int decay(bool change_after_free) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "slab")) return slab_reuse();
     return argc == 1 ? allocations() : decay(argc == 2);
 }
 """
@@ -121,11 +141,26 @@ def run(root, tmp):
     points[free_fallback[0]] = "free_default"
     points[cached[0]] = "cache_bin_dalloc_easy"
     points[success[0]] = "cached_free_success"
+    arena = root / "src/arena.c"
+    def slab_call(caller):
+        body = arena.read_text().splitlines()
+        start, = [i for i, line in enumerate(body) if line.startswith(caller + "(")]
+        end = body.index("}", start)
+        line, = [i for i in range(start, end)
+                 if body[i].strip().startswith("return arena_slab_reg_alloc(bin->slabcur,")]
+        return f"{arena.name}:{line + 1}"
+
+    fresh = slab_call("arena_bin_malloc_with_fresh_slab")
+    existing = slab_call("arena_bin_malloc_no_fresh_slab")
     commands = tmp / "breakpoints"
     with commands.open("w") as out:
         for symbol, label in points.items():
             print(f'break {symbol} if phase != 0\ncommands\nsilent\n'
                   f'printf "hit %d {label}\\n", phase\ncontinue\nend', file=out)
+
+        for location in (fresh, existing):
+            print(f'break {location} if phase == 3 || phase == 4\ncommands\nsilent\n'
+                  f'printf "hit %d {location}\\n", phase\ncontinue\nend', file=out)
 
     def verify(conf, expected, stats, args=""):
         env = dict(os.environ, PROBE_MALLOC_CONF=conf, DEBUGINFOD_URLS="", LC_ALL="C")
@@ -180,6 +215,10 @@ def run(root, tmp):
             "free_fastpath", "free_default", "arena_dalloc_no_tcache",
             "je_arena_dalloc_small", "je_arena_handle_deferred_work")],
            ["opt.tcache=0"])
+    verify("tcache:false", [
+        "3 je_arena_malloc_hard", "3 arena_malloc_small", f"3 {fresh}", "3 arena_slab_reg_alloc",
+        "4 je_arena_malloc_hard", "4 arena_malloc_small", f"4 {existing}", "4 arena_slab_reg_alloc",
+    ], ["slab_reuse=ok"], "slab")
     # Setting the delay to zero after free purges existing dirty pages.
     # It does not retroactively enter the slab release's deferred-work branch.
     released = ["1 arena_dalloc_no_tcache", "1 je_arena_dalloc_small",
