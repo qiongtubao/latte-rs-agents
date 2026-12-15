@@ -151,6 +151,7 @@ struct DispatchTimeBudget {
     limit: Duration,
     requests_started: std::sync::atomic::AtomicUsize,
     stop_on_timeout: bool,
+    reserve_for_fallback: bool,
 }
 
 impl DispatchTimeBudget {
@@ -5042,13 +5043,64 @@ impl AgentRunner {
             limit: budget,
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
+            reserve_for_fallback: false,
         });
     }
 
-    pub(crate) fn stop_on_workflow_timeout(&mut self) {
+    pub(crate) fn stop_on_workflow_timeout(&mut self, retry_safe: bool) {
         if let Some(budget) = &mut self.dispatch_deadline {
             budget.stop_on_timeout = true;
+            budget.reserve_for_fallback = retry_safe;
         }
+    }
+
+    // The transport idle clock counts reasoning as progress. Reserve the last
+    // third of a safe dispatch for a different model if request one has only
+    // produced reasoning. Returning from this future cancels the old receiver.
+    async fn reasoning_fallback(&self, meta: &crate::trace::TraceMeta) {
+        use crate::trace::{FallbackReason, ModelErrorKind, TraceEvent};
+        use latte_ai::stream_probe::StreamProbe;
+
+        let Some(budget) = self.dispatch_deadline.as_ref().filter(|b| {
+            b.reserve_for_fallback && self.agent.model_chain.len() > 1
+        }) else {
+            return std::future::pending().await;
+        };
+        budget.clock.wait_for_budget(budget.limit - budget.limit / 3).await;
+        // Check after waiting: the buffered chat path can advance the chain
+        // internally while this timer is sleeping.
+        let candidate = || {
+            if budget.requests_started.load(std::sync::atomic::Ordering::Relaxed) != 1
+                || budget.remaining().is_zero()
+            {
+                return None;
+            }
+            let snapshot = StreamProbe::current_snapshot()?;
+            if snapshot.phase != "reasoning" || snapshot.reasoning_bytes == 0
+                || snapshot.content_bytes != 0 || snapshot.tool_deltas != 0
+            {
+                return None;
+            }
+            let from = self.agent.model_chain.iter().find(|mc| mc.model.id == snapshot.model_id)?;
+            let to = self.agent.next_available_model_after(&snapshot.model_id)?;
+            Some((from, to, snapshot))
+        };
+        let Some((from, to, snapshot)) = candidate() else {
+            return std::future::pending().await;
+        };
+        from.set_cooldown(budget.remaining());
+        self.sink.emit(TraceEvent::ModelProgress {
+            meta: meta.refreshed(),
+            event: "reasoning_only_fallback".into(),
+            snapshot,
+        });
+        self.sink.emit(TraceEvent::FallbackTriggered {
+            meta: meta.refreshed(),
+            from_model: from.model.id.clone(),
+            to_model: Some(to),
+            reason: FallbackReason::RetryableFailure,
+            cause_kind: Some(ModelErrorKind::Timeout),
+        });
     }
 
     fn stops_on_workflow_timeout(&self) -> bool {
@@ -5901,7 +5953,14 @@ impl AgentRunner {
                     };
                     let mut streamed_any = false;
                     let c = loop {
-                        match rx.recv().await {
+                        let event = tokio::select! {
+                            biased;
+                            event = rx.recv() => event,
+                            _ = self.reasoning_fallback(&meta), if !streamed_any => {
+                                continue 'stream_attempt;
+                            }
+                        };
+                        match event {
                             Some(StreamEvent::Delta { content, .. }) => {
                                 let delta_text: String = content
                                     .iter()
@@ -6048,7 +6107,7 @@ impl AgentRunner {
                     // ▶ 释放 gate 后由外层重新发起同一轮请求。这样不会
                     // 终止 workflow step，也不会丢 checkpoint。
                     let mut reload_after_park = false;
-                    let r = loop {
+                    let r = 'request: loop {
                         // 暂停期间用户可能改了角色模型：park 恢复后重发前
                         // 必须热更新 chain，否则重发仍走旧模型。（chat future
                         // 借用 self.agent，只能在它被 drop 后的下一轮循环头做。）
@@ -6097,6 +6156,7 @@ impl AgentRunner {
                                         }
                                     }
                                 }
+                                _ = self.reasoning_fallback(&meta) => continue 'request,
                             }
                         };
                         let Some(r) = result else {
@@ -10255,6 +10315,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_reserves_time_only_for_safe_reasoning_only_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let backup = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&["recovered"])))
+            .expect(2)
+            .mount(&backup).await;
+
+        for (stream, safe, content, has_backup) in [
+            (true, true, false, true),
+            (false, true, false, true),
+            (true, true, true, true),
+            (false, true, true, true),
+            (false, false, false, true),
+            (true, true, false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut first = model_at(&backup, "thinking");
+            first.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                socket.read(&mut buf).await.unwrap();
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let prefix = if content { "prefix " } else { "" };
+                let delta = serde_json::json!({"choices":[{"index":0,"delta":{
+                    "reasoning_content":"thinking","content":prefix
+                }}]});
+                socket.write_all(format!("{headers}data: {delta}\n\n").as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let _ = socket.write_all(openai_sse_body(&["primary"]).as_bytes()).await;
+            });
+            let mut models = vec![first];
+            if has_backup {
+                models.push(model_at(&backup, "backup"));
+            }
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), models, GenerateParams::default(),
+            ).unwrap();
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_millis(750));
+            runner.stop_on_workflow_timeout(safe);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
+            let expected = if content { "prefix primary" } else if safe && has_backup {
+                "recovered"
+            } else { "primary" };
+            assert_eq!(result, expected, "stream={stream}, safe={safe}, backup={has_backup}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn retry_wait_longer_than_dispatch_budget_does_not_send_another_post() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -10277,6 +10395,7 @@ mod tests {
             limit: Duration::from_secs(2),
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
+            reserve_for_fallback: false,
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget),

@@ -10604,7 +10604,7 @@ async fn register_delegate_tool(
             let clock = ask_wait.since_now();
             runner.set_dispatch_deadline(clock.clone(), budget);
             if recovery.as_ref().is_some_and(|lease| lease.lock().record.allows_writes()) {
-                runner.stop_on_workflow_timeout();
+                runner.stop_on_workflow_timeout(false);
             }
             runner.set_request_budget(crate::workflow::delegate_request_budget());
             let hard_limit = clock.wait_for_budget(budget);

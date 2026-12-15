@@ -14382,7 +14382,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // A return-review redo shares the original dispatch budget.
         let attempt_clock = dispatch_clock.get_or_init(|| ask_wait.since_now()).clone();
         runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);
-        runner.stop_on_workflow_timeout();
+        runner.stop_on_workflow_timeout(retry_enabled);
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
         let transport = latte_ai::stream_probe::StreamProbe::default();
