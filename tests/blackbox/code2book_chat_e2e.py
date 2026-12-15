@@ -299,17 +299,20 @@ class Mock(BaseHTTPRequestHandler):
             self.counts["outline-review"] += 1
             if request.get("tools"):
                 content = "审阅请求必须包含固定源码片段，并且不提供文件读取工具。"
-            elif "复审文章 import-plan。" in prompt:
+            elif "复审文章 import-plan。" in prompt or "复审文章 import-plan, index, readme。" in prompt:
                 self.counts["scoped-review"] += 1
                 assert "async fn import_tasks(" in prompt and "async fn chat_command(" not in prompt
                 assert "import_tasks_as_todo_into(&mut store" in prompt
                 assert "后端又在哪一行" in prompt and "未授权变动" not in prompt
                 if self.counts["scoped-review"] == 1:
-                    content = json.dumps(dict(status="need_evidence", reason="核实看板导入端点的服务端路由",
+                    assert "复审文章 import-plan, index, readme。" in prompt
+                    content = json.dumps(dict(status="need_evidence", approved_articles=["index", "readme"],
+                        reason="核实看板导入端点的服务端路由",
                         requests=[dict(article="import-plan", symbol="import_tasks",
                                        path="latte-agent-ui-server/src/lib.rs", anchor='"/tasks/import"')]),
                         ensure_ascii=False)
                 elif self.server.fail_first_review and self.counts["scoped-review"] <= 5:
+                    assert "复审文章 import-plan。" in prompt
                     # Exhaust the first three passes, then require a second pass after
                     # continuation. A stale 3/3 counter would pause a second time.
                     line = source(SOURCE_B, "import_tasks", 1)["start"] + self.counts["scoped-review"]
@@ -317,6 +320,7 @@ class Mock(BaseHTTPRequestHandler):
                         requests=[dict(article="import-plan", symbol="import_tasks",
                                        path=SOURCE_B, lines=dict(start=line, end=line))]), ensure_ascii=False)
                 else:
+                    assert "复审文章 import-plan。" in prompt
                     assert "supplemental" in prompt and "/tasks/import" in prompt and "post(import_tasks)" in prompt
                     content = json.dumps(dict(status="pass", approved_articles=["import-plan"], reason="导入篇的路由、调用和实现匹配。"), ensure_ascii=False)
             elif "pub(crate) async fn chat_command(" not in prompt:
@@ -794,7 +798,10 @@ tools = ["read"]
                     assert set(ledgers[-1]) == {lesson[1] for lesson in LESSONS}
                     assert all(item["status"] == "approved" for item in ledgers[-1].values())
                     assert ledgers[-2]["import-plan"]["status"] == "needs_evidence"
-                    assert ledgers[-2]["receive-command"] == ledgers[-1]["receive-command"]
+                    assert ledgers[-3]["receive-command"] == ledgers[-2]["receive-command"] == ledgers[-1]["receive-command"]
+                    for key in ("index", "readme"):
+                        assert ledgers[-3][key]["version"] != ledgers[-2][key]["version"]
+                        assert ledgers[-2][key] == ledgers[-1][key]
                     checkpoint.unlink()
                     snapshot = book_store / book_id / "outline.json"
                     saved_snapshot = snapshot.read_bytes()

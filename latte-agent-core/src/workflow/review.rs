@@ -3,6 +3,55 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Build review versions in dependency order. Binding the upstream versions
+/// makes a change invalidate all descendants, including across checkpoints.
+#[derive(Default)]
+pub(crate) struct Versions(BTreeMap<String, String>);
+
+impl Versions {
+    pub(crate) fn add<'a>(
+        &mut self,
+        key: &str,
+        content: &[u8],
+        dependencies: impl IntoIterator<Item = &'a String>,
+    ) -> Result<(), String> {
+        use ring::digest::{Context, SHA256};
+        if key.is_empty() || self.0.contains_key(key) {
+            return Err(format!("审阅项标识为空或重复：{key}"));
+        }
+        let mut digest = Context::new(&SHA256);
+        // Preserve standalone hashes for leaves. For dependent items bind
+        // both edge identities and versions in deterministic order.
+        let dependencies = dependencies.into_iter().collect::<BTreeSet<_>>();
+        if !dependencies.is_empty() {
+            digest.update(b"workflow-review-v1");
+            digest.update(&(content.len() as u64).to_be_bytes());
+        }
+        digest.update(content);
+        for dependency in dependencies {
+            let version = self
+                .0
+                .get(dependency)
+                .ok_or_else(|| format!("审阅项 {key} 的依赖 {dependency} 必须在此前出现"))?;
+            digest.update(&(dependency.len() as u64).to_be_bytes());
+            digest.update(dependency.as_bytes());
+            digest.update(version.as_bytes());
+        }
+        let version = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        self.0.insert(key.to_owned(), version);
+        Ok(())
+    }
+
+    pub(crate) fn ledger(self, previous: Option<&Ledger>) -> Result<Ledger, String> {
+        Ledger::for_items(self.0, previous)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Status {
@@ -25,7 +74,7 @@ struct Item {
 pub(crate) struct Ledger(BTreeMap<String, Item>);
 
 impl Ledger {
-    pub(crate) fn for_items(
+    fn for_items(
         items: impl IntoIterator<Item = (String, String)>,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
@@ -99,6 +148,23 @@ impl Ledger {
 mod tests {
     use super::*;
     use Status::*;
+
+    #[test]
+    fn dependency_versions_bind_keys_and_reject_missing_or_cyclic_edges() {
+        let a = "a".to_string();
+        let b = "b".to_string();
+        let build = |deps: Vec<&String>| {
+            let mut versions = Versions::default();
+            assert!(versions.add("a", b"first", [&a]).is_err());
+            assert!(versions.add("a", b"first", [&b]).is_err());
+            versions.add("a", b"same", []).unwrap();
+            versions.add("b", b"same", []).unwrap();
+            versions.add("c", b"child", deps).unwrap();
+            versions.ledger(None).unwrap()
+        };
+        assert_ne!(build(vec![&a]), build(vec![&b]));
+        assert_eq!(build(vec![&a, &b]), build(vec![&b, &a, &a]));
+    }
 
     #[test]
     fn decisions_are_atomic_and_survive_serialization() {

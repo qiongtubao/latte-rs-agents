@@ -1,6 +1,6 @@
 //! Adapter between a book review receipt and the workflow item ledger.
 use super::*;
-use crate::workflow::review::{Ledger, Status};
+use crate::workflow::review::{Ledger, Status, Versions};
 
 pub(crate) struct ReviewRound {
     ledger: Ledger,
@@ -8,16 +8,19 @@ pub(crate) struct ReviewRound {
     pub(crate) targets: Vec<String>,
 }
 
-fn versions(outline: &Outline) -> Result<Vec<(String, String)>, String> {
-    outline_articles(outline)
-        .map(|a| {
-            let digest = ring::digest::digest(&ring::digest::SHA256, compact(a)?.as_bytes());
-            Ok((
-                a.key.clone(),
-                digest.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
-            ))
-        })
-        .collect()
+fn versions(outline: &Outline) -> Result<Versions, String> {
+    let mut versions = Versions::default();
+    for article in outline_articles(outline) {
+        versions.add(
+            &article.key,
+            compact(article)?.as_bytes(),
+            article
+                .after
+                .iter()
+                .chain(article.write_after.iter().flatten()),
+        )?;
+    }
+    Ok(versions)
 }
 
 impl ReviewRound {
@@ -40,7 +43,7 @@ impl ReviewRound {
                         && revised == r.articles)
             })
             .and_then(|r| r.ledger.as_ref());
-        let ledger = Ledger::for_items(versions(&outline)?, previous)?;
+        let ledger = versions(&outline)?.ledger(previous)?;
         let targets = ledger.open();
         if targets.is_empty() {
             return Err("当前审阅范围为空".into());
@@ -54,7 +57,7 @@ impl ReviewRound {
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
-        format!("复审文章 {keys}。这是本轮全部待审 key。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。")
+        format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。")
     }
 
     pub(crate) fn bind(&self, raw: &str, draft: &str) -> Result<String, String> {
@@ -100,7 +103,7 @@ pub(super) fn require_complete(outline: &Outline, review: &OutlineReview) -> Res
         .ledger
         .as_ref()
         .ok_or("缺少逐篇审阅记录，请重新审阅大纲")?;
-    let current = Ledger::for_items(versions(outline)?, Some(ledger))?;
+    let current = versions(outline)?.ledger(Some(ledger))?;
     if !review.approved || current != *ledger || !current.open().is_empty() {
         return Err("大纲仍有未通过、内容已变化或范围不匹配的审阅项".into());
     }
@@ -171,6 +174,42 @@ mod tests {
                 .len(),
             12
         );
+    }
+
+    #[test]
+    fn upstream_patch_reopens_only_transitive_read_and_write_dependents() {
+        let mut value = draft();
+        let articles = &mut value["parts"][0]["chapters"][0]["articles"];
+        articles[1]["after"] = json!(["page-0"]);
+        articles[1]["write_after"] = json!([]);
+        articles[2]["write_after"] = json!(["page-0"]);
+        articles[3]["after"] = json!(["page-2"]);
+        articles[3]["write_after"] = json!(["page-1"]);
+        articles[5]["after"] = json!(["page-4"]);
+        let text = value.to_string();
+        let first = ReviewRound::new(&text, None).unwrap();
+        let receipt = first
+            .bind(
+                &json!({
+                    "status":"revise","reason":"修订目标","scope":["page-0"],
+                    "approved_articles": &first.targets[1..]
+                })
+                .to_string(),
+                &text,
+            )
+            .unwrap();
+        value[REVISED_ARTICLES] = json!(["page-0"]);
+        value[REVIEW_PARENT] = json!(outline_version(&text));
+        value["parts"][0]["chapters"][0]["articles"][0]["question"] = json!("新问题");
+        let revised = value.to_string();
+        let round = ReviewRound::new(&revised, Some(&receipt)).unwrap();
+        assert_eq!(round.targets, ["page-0", "page-1", "page-2", "page-3"]);
+        assert!(round.bind(&pass(&["page-0".into()]), &revised).is_err());
+        let approved = round.bind(&pass(&round.targets), &revised).unwrap();
+        let review = parse_record(&approved).unwrap();
+        assert!(review.complete_for(&revised));
+        let stale = parse_record(&first.bind(&pass(&first.targets), &text).unwrap()).unwrap();
+        assert!(require_complete(&decode(&revised).unwrap(), &stale).is_err());
     }
 
     #[test]
