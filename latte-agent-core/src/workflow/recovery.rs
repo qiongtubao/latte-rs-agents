@@ -155,9 +155,7 @@ pub(super) fn refresh_completed_files(
             continue;
         };
         if let Some(fan) = step.fan_out.as_ref().filter(|f| f.skip_fresh.is_some()) {
-            let mut probe = vars.clone();
-            probe.insert("step_id".into(), id.clone());
-            if step.is_enabled(topic, &wf.render_task(step, &probe)).0 {
+            if dag_step_enabled(wf, step, &vars).0 {
                 let items = load_fan_out_items(fan, &vars, &ctx.cwd)?;
                 if state.fan_out_inputs.get(id).is_some_and(|digest| {
                     digest != &crate::step_journal::parallel_input_digest(&items)

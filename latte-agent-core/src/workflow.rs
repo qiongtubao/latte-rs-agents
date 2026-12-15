@@ -17783,6 +17783,9 @@ fn load_fan_out_items(
         .get(&fo.items)
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("{} 缺少数组字段 `{}`", full.display(), fo.items))?;
+    if arr.is_empty() {
+        return Err(format!("{} 的 `{}` 是空数组，无可派发的元素", full.display(), fo.items));
+    }
     if arr.len() > fo.max_items {
         return Err(format!(
             "{} 的 `{}` 有 {} 个元素，超过 fan_out.max_items={}",
@@ -18594,6 +18597,20 @@ fn dag_initial_vars(topic: &str, ctx: &WorkflowRunContext) -> HashMap<String, St
     vars
 }
 
+fn dag_step_enabled(
+    wf: &WorkflowDef,
+    step: &WorkflowStepDef,
+    vars: &HashMap<String, String>,
+) -> (bool, Option<String>) {
+    if step.when_any.is_empty() && step.unless_any.is_empty() {
+        return (true, None);
+    }
+    let mut probe = vars.clone();
+    probe.insert("step_id".into(), step.id.clone());
+    let topic = vars.get("topic").map(String::as_str).unwrap_or_default();
+    step.is_enabled(topic, &wf.render_task(step, &probe))
+}
+
 /// DAG engine: schedule steps into dependency waves and run each wave's
 /// steps concurrently. Independent steps overlap; `depends_on` edges
 /// serialize. Each step gets a fresh runner (no shared conversation
@@ -18697,32 +18714,62 @@ async fn run_workflow_dag(
             if ctx.cancel_flag.load(Ordering::SeqCst) {
                 return WfOutcome::Cancelled;
             }
-            // Validate carried fan-out inputs before starting any branch in this
-            // wave. Use these exact items for dispatch after validation.
-            let mut carried_inputs = HashMap::new();
+            // Resolve conditions and validate every enabled manifest against the
+            // same pre-wave variables before any sibling can run or pin an input.
+            let mut skipped = HashMap::new();
+            let mut wave_inputs = HashMap::new();
+            for &idx in wave {
+                let step = &wf.steps[idx];
+                let done = done_steps.contains(step.id.as_str()) || settled.contains(&idx);
+                if !done {
+                    if let (false, reason) = dag_step_enabled(wf, step, &vars) {
+                        skipped.insert(idx, reason.unwrap_or_default());
+                        continue;
+                    }
+                }
+                let Some(fan) = &step.fan_out else { continue };
+                let previous = resume.and_then(|s| s.fan_out_inputs.get(&step.id));
+                let has_items = resume.and_then(|s| s.fan_out.get(&step.id))
+                    .is_some_and(|items| !items.is_empty());
+                if done && !(verify_inputs && (previous.is_some() || (repair_dag && has_items))) {
+                    continue;
+                }
+                let items = match load_fan_out_items(fan, &vars, &ctx.cwd) {
+                    Ok(items) => items,
+                    Err(error) => return WfOutcome::step_failed(
+                        &step.id, format!("step '{}' fan_out 读取失败：{error}", step.id),
+                    ),
+                };
+                if verify_inputs && previous.is_some_and(|digest| {
+                    digest != &crate::step_journal::parallel_input_digest(&items)
+                }) {
+                    return WfOutcome::step_failed(&step.id, "扇出输入已变化，不能复用原分支结果");
+                }
+                wave_inputs.insert(idx, items);
+            }
             if verify_inputs {
-                if let Some(state) = resume {
-                    for &idx in wave {
-                        let step = &wf.steps[idx];
-                        let previous = state.fan_out_inputs.get(&step.id);
-                        let has_items = state.fan_out.get(&step.id).is_some_and(|items| !items.is_empty());
-                        if previous.is_none() && (!has_items || (!repair_dag && done_steps.contains(step.id.as_str()))) {
-                            continue;
-                        }
-                        let Some(fan_out) = &step.fan_out else { continue };
-                        let items = match load_fan_out_items(fan_out, &vars, &ctx.cwd) {
-                            Ok(items) => items,
-                            Err(error) => return WfOutcome::step_failed(&step.id, error),
-                        };
-                        if previous.is_some_and(|digest| digest != &crate::step_journal::parallel_input_digest(&items)) {
-                            return WfOutcome::step_failed(&step.id, "扇出输入已变化，不能复用原分支结果");
-                        }
-                        if let Err(error) = crate::step_journal::record_parallel_input(
-                            &ctx.cwd, input_root, &step.id, &items, previous.is_none(),
-                        ) {
-                            return WfOutcome::step_failed(&step.id, error.to_string());
-                        }
-                        carried_inputs.insert(idx, items);
+                for &idx in wave {
+                    let Some(items) = wave_inputs.get(&idx) else { continue };
+                    let id = &wf.steps[idx].id;
+                    let require_existing = resume.is_some_and(|s| {
+                        !s.fan_out_inputs.contains_key(id)
+                            && s.fan_out.get(id).is_some_and(|items| !items.is_empty())
+                    });
+                    if let Err(error) = crate::step_journal::record_parallel_input(
+                        &ctx.cwd, input_root, id, items, require_existing,
+                    ) {
+                        return WfOutcome::step_failed(id, error.to_string());
+                    }
+                    if done_steps.contains(id.as_str()) || settled.contains(&idx) {
+                        continue;
+                    }
+                    if let Err(error) = write_checkpoint_line(
+                        &ctx.cwd, wf_id, &CheckpointRecord::FanOutInput {
+                            wf_id: wf_id.into(), step_id: id.clone(),
+                            digest: crate::step_journal::parallel_input_digest(items),
+                        }, true,
+                    ) {
+                        return WfOutcome::step_failed(id, error.to_string());
                     }
                 }
             }
@@ -18754,28 +18801,21 @@ async fn run_workflow_dag(
                 let feedback = pending_feedback.remove(wf.steps[idx].id.as_str());
                 // step 级条件（同串行引擎）：不命中就不派发，output_key
                 // 绑空串，下游照常推进（skip 不阻塞 depends_on）。
-                {
+                if let Some(why) = skipped.remove(&idx) {
                     let step = &wf.steps[idx];
-                    let mut probe = vars.clone();
-                    probe.insert("step_id".into(), step.id.clone());
-                    let task_text = wf.render_task(step, &probe);
-                    let topic_s = vars.get("topic").map(|s| s.as_str()).unwrap_or("");
-                    if let (false, reason) = step.is_enabled(topic_s, &task_text) {
-                        let why = reason.unwrap_or_default();
-                        let _ = ctx.event_tx.send(ChatEvent::Status {
-                            message: format!(
-                                "[workflow '{}'] 跳过 step '{}'（{why}）",
-                                wf.name, step.id
-                            ),
-                        });
-                        let exports = StepExports::capture(wf, step, &vars, "", None);
-                        if let Some(key) = &step.output_key {
-                            vars.insert(key.clone(), String::new());
-                            keyed.insert(key.clone(), String::new());
-                        }
-                        ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
-                        continue;
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: format!(
+                            "[workflow '{}'] 跳过 step '{}'（{why}）",
+                            wf.name, step.id
+                        ),
+                    });
+                    let exports = StepExports::capture(wf, step, &vars, "", None);
+                    if let Some(key) = &step.output_key {
+                        vars.insert(key.clone(), String::new());
+                        keyed.insert(key.clone(), String::new());
                     }
+                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
+                    continue;
                 }
                 if wf.name == "doc_review_loop" && wf.steps[idx].id == "outline" {
                     if let Some(guard) = capture_engine_feedback(&ctx.cwd, &vars) {
@@ -18818,118 +18858,83 @@ async fn run_workflow_dag(
 
                 // MODE: PATCH 时只留下 feedback.md 里 `## <id>` 点名的章。
                 let mut patch_skipped = false;
-                let mut item_vars: Vec<Option<(usize, String, String)>> = match &wf.steps[idx]
+                let mut pending_items: Vec<Option<(usize, String, String)>> = match &wf.steps[idx]
                     .fan_out
                 {
                     None => vec![None],
-                    Some(fo) => match carried_inputs.remove(&idx).map_or_else(|| load_fan_out_items(fo, &vars, &ctx.cwd), Ok) {
-                        Ok(items) => {
-                            if verify_inputs {
-                                let step_id = &wf.steps[idx].id;
-                                let digest = crate::step_journal::parallel_input_digest(&items);
-                                let previous = resume.and_then(|state| state.fan_out_inputs.get(step_id));
-                                if previous.is_some_and(|previous| previous != &digest) {
-                                    set.shutdown().await;
-                                    return WfOutcome::step_failed(step_id, "扇出输入已变化，不能复用原分支结果");
+                    Some(fo) => {
+                        let items = wave_inputs.remove(&idx).expect("enabled fan-out was preflighted");
+                        let order: HashMap<_, _> = items.iter().enumerate()
+                            .map(|(index, (id, _))| (id.clone(), index)).collect();
+                        prior_items.retain(|(id, _)| order.contains_key(id));
+                        fan_out_order.insert(idx, order);
+                        let total = items.len();
+                        let allow = patch_fan_out_allowlist(
+                            &wf.name,
+                            &wf.steps[idx].id,
+                            &ctx.cwd,
+                            &vars,
+                        );
+                        if fo.skip_fresh.is_some() {
+                            let failed = rejected_files.get(&idx);
+                            for (id, _) in &items {
+                                if failed.is_some_and(|items| items.contains(id)) {
+                                    continue;
                                 }
-                                if let Err(error) = crate::step_journal::record_parallel_input(
-                                    &ctx.cwd, input_root, step_id, &items,
-                                    previous.is_none() && !prior_items.is_empty(),
-                                ).and_then(|()| write_checkpoint_line(
-                                    &ctx.cwd, wf_id, &CheckpointRecord::FanOutInput {
-                                        wf_id: wf_id.into(), step_id: step_id.clone(), digest,
-                                    }, true,
-                                )) {
-                                    set.shutdown().await;
-                                    return WfOutcome::step_failed(step_id, error.to_string());
+                                if let Some(text) = fresh_fan_out_output(fo, &vars, &ctx.cwd, id) {
+                                    prior_items.push((id.clone(), text));
                                 }
-                            }
-                            let order: HashMap<_, _> = items.iter().enumerate()
-                                .map(|(index, (id, _))| (id.clone(), index)).collect();
-                            prior_items.retain(|(id, _)| order.contains_key(id));
-                            fan_out_order.insert(idx, order);
-                            let total = items.len();
-                            let allow = patch_fan_out_allowlist(
-                                &wf.name,
-                                &wf.steps[idx].id,
-                                &ctx.cwd,
-                                &vars,
-                            );
-                            if fo.skip_fresh.is_some() {
-                                let failed = rejected_files.get(&idx);
-                                for (id, _) in &items {
-                                    if failed.is_some_and(|items| items.contains(id)) {
-                                        continue;
-                                    }
-                                    if let Some(text) = fresh_fan_out_output(fo, &vars, &ctx.cwd, id) {
-                                        prior_items.push((id.clone(), text));
-                                    }
-                                }
-                            }
-                            let mut kept: Vec<Option<(usize, String, String)>> = items
-                                .into_iter()
-                                .enumerate()
-                                // MODE: PATCH：只留 feedback.md 点名的章。
-                                .filter(|(_, (id, _))| match &allow {
-                                    None => true,
-                                    Some(set) => set.contains(id),
-                                })
-                                // 本阶段负责的节对这一章全被省掉（如没有真实替代方案 → 没有
-                                // 「方案 / 对比」两节）：不派 writer，省一个子会话。
-                                .filter(|(_, (id, _))| {
-                                    !chapter_stage_skipped_for_item(
-                                        &wf.name,
-                                        &wf.steps[idx].id,
-                                        &ctx.cwd,
-                                        &vars,
-                                        id,
-                                    )
-                                })
-                                .map(|(n, (id, ej))| Some((n + 1, id, ej)))
-                                .collect();
-                            if (allow.is_some() || chapter_stage_parts(&wf.steps[idx].id).is_some())
-                                && total > 0
-                                && kept.is_empty()
-                            {
-                                patch_skipped = true;
-                                Vec::new()
-                            } else {
-                                if allow.is_some() && kept.len() != total {
-                                    let _ = ctx.event_tx.send(ChatEvent::Status {
-                                            message: format!(
-                                                "[workflow '{}'] step '{}' 按 MODE: PATCH 只派发 {} 章（计划 {} 章）",
-                                                wf.name,
-                                                wf.steps[idx].id,
-                                                kept.len(),
-                                                total
-                                            ),
-                                        });
-                                }
-                                kept
                             }
                         }
-                        Err(e) => {
-                            set.abort_all();
-                            return WfOutcome::step_failed(
-                                &wf.steps[idx].id,
-                                format!("step '{}' fan_out 读取失败：{e}", wf.steps[idx].id),
-                            );
+                        let kept: Vec<Option<(usize, String, String)>> = items
+                            .into_iter()
+                            .enumerate()
+                            // MODE: PATCH：只留 feedback.md 点名的章。
+                            .filter(|(_, (id, _))| match &allow {
+                                None => true,
+                                Some(set) => set.contains(id),
+                            })
+                            // 本阶段负责的节对这一章全被省掉（如没有真实替代方案 → 没有
+                            // 「方案 / 对比」两节）：不派 writer，省一个子会话。
+                            .filter(|(_, (id, _))| {
+                                !chapter_stage_skipped_for_item(
+                                    &wf.name,
+                                    &wf.steps[idx].id,
+                                    &ctx.cwd,
+                                    &vars,
+                                    id,
+                                )
+                            })
+                            .map(|(n, (id, ej))| Some((n + 1, id, ej)))
+                            .collect();
+                        if (allow.is_some() || chapter_stage_parts(&wf.steps[idx].id).is_some())
+                            && kept.is_empty()
+                        {
+                            patch_skipped = true;
+                            Vec::new()
+                        } else {
+                            if allow.is_some() && kept.len() != total {
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                        message: format!(
+                                            "[workflow '{}'] step '{}' 按 MODE: PATCH 只派发 {} 章（计划 {} 章）",
+                                            wf.name,
+                                            wf.steps[idx].id,
+                                            kept.len(),
+                                            total
+                                        ),
+                                    });
+                            }
+                            kept
                         }
                     },
                 };
-                let pending_items: Vec<Option<(usize, String, String)>> = if prior_items.is_empty()
-                {
-                    item_vars.clone()
-                } else {
-                    item_vars
-                        .iter()
-                        .filter(|item| match item {
-                            Some((_, id, _)) => !prior_items.iter().any(|(done, _)| done == id),
-                            None => true,
-                        })
-                        .cloned()
-                        .collect()
-                };
+                let eligible_count = pending_items.len();
+                if !prior_items.is_empty() {
+                    let completed: std::collections::HashSet<_> = prior_items.iter()
+                        .map(|(id, _)| id.as_str()).collect();
+                    pending_items.retain(|item| item.as_ref()
+                        .is_none_or(|(_, id, _)| !completed.contains(id.as_str())));
+                }
                 if patch_skipped {
                     let note = "MODE: PATCH 没有点名的章节、或本阶段负责的节对所有章都已省略，引擎未派发 writer。".to_string();
                     ckpt.record_step(
@@ -18958,15 +18963,13 @@ async fn run_workflow_dag(
                     continue;
                 }
                 if wf.steps[idx].fan_out.is_some() {
-                    fan_out_expected.insert(idx, pending_items.len() + prior_items.len());
-                    if !prior_items.is_empty() {
-                        fan_out_got.insert(idx, prior_items.clone());
-                    }
+                    let reused = prior_items.len();
+                    fan_out_expected.insert(idx, pending_items.len() + reused);
+                    fan_out_got.insert(idx, prior_items);
                     let skip_note = {
-                        let fresh = item_vars.len();
                         let dispatched = pending_items.len();
-                        if fresh > dispatched {
-                            format!("，另 {} 个已有新鲜产物跳过", fresh - dispatched)
+                        if eligible_count > dispatched {
+                            format!("，另 {} 个已有新鲜产物跳过", eligible_count - dispatched)
                         } else {
                             String::new()
                         }
@@ -18977,7 +18980,7 @@ async fn run_workflow_dag(
                             wf.name,
                             wf.steps[idx].id,
                             pending_items.len(),
-                            prior_items.len(),
+                            reused,
                             workflow_concurrency()
                         ),
                     });
@@ -26782,6 +26785,74 @@ workflow = "child"
         let b = bodies.iter().filter(|b| b.contains("子步骤B")).count();
         assert_eq!(a, 0, "没有 journal 也应跳过已完成的子步骤 A: {bodies:?}");
         assert_eq!(b, 1, "只补子步骤 B: {bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn fan_out_preflight_rejects_empty_input_before_its_peers_and_can_resume() {
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "wave_inputs"
+[[steps]]
+id = "peer"
+role = "worker"
+max_tool_calls = 0
+task = "PEER {{item_id}}"
+[steps.fan_out]
+file = "peer.json"
+[[steps]]
+id = "optional"
+role = "worker"
+max_tool_calls = 0
+task = "OPTIONAL {{item_id}}"
+output_key = "optional_items"
+when_any = ["enable_optional"]
+[steps.fan_out]
+file = "disabled.json"
+[[steps]]
+id = "each"
+role = "worker"
+max_tool_calls = 0
+task = "EACH {{item_id}}"
+output_key = "items"
+[steps.fan_out]
+file = "plan.json"
+tolerate_failures = true
+[[steps]]
+id = "final"
+role = "worker"
+max_tool_calls = 0
+depends_on = ["peer", "optional", "each"]
+task = "FINAL {{items}}"
+"#).unwrap();
+        wf.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("peer.json"), r#"{"knowledge_points":[{"id":"a"}]}"#).unwrap();
+        std::fs::write(cwd.join("plan.json"), r#"{"knowledge_points":[]}"#).unwrap();
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("ok")))
+            .mount(&server).await;
+        let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+        let err = run_workflow(&wf, "topic", &ctx).await.unwrap_err();
+        assert!(err.contains("each") && err.contains("knowledge_points") && err.contains("空数组"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let path = std::fs::read_dir(checkpoint_dir(cwd)).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let state = load_checkpoint(cwd, id).unwrap();
+        assert!(state.fan_out_inputs.is_empty() && state.completed.is_empty());
+        assert_eq!(state.last_failure.unwrap().step_id.as_deref(), Some("each"));
+
+        // No work started, so correcting both inputs must be safe.
+        std::fs::write(cwd.join("peer.json"), r#"{"knowledge_points":[{"id":"x"}]}"#).unwrap();
+        std::fs::write(cwd.join("plan.json"), r#"{"knowledge_points":[{"id":"b"}]}"#).unwrap();
+        assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "ok");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for marker in ["PEER x", "EACH b", "FINAL ok"] {
+            assert!(requests.iter().any(|req| String::from_utf8_lossy(&req.body).contains(marker)), "{marker}");
+        }
     }
 
     /// fan_out 超过 max_items → 明确失败且不派发任何元素。
