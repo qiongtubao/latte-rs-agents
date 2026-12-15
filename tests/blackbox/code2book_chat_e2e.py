@@ -815,6 +815,10 @@ tools = ["read"]
                 if not args.current_project:
                     checkpoint = cwd / ".latte/workflow-runs" / f"{book_id}.jsonl"
                     records = [json.loads(line) for line in checkpoint.read_text().splitlines()]
+                    reviews = [row for row in records if row.get("output_key") == "outline_review"]
+                    assert reviews[-2]["decision"]["evidence"]["iters"] >= 1
+                    assert reviews[-1]["decision"]["progress"]["iters"] == 0
+                    assert reviews[-1]["decision"]["progress"]["total"] == reviews[-2]["decision"]["progress"]["total"]
                     ledgers = [json.loads(row["output"].split("BOOK_REVIEW ")[-1])["ledger"]
                                for row in records if row.get("output_key") == "outline_review"]
                     assert set(ledgers[-1]) == {lesson[1] for lesson in LESSONS}

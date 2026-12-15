@@ -6302,6 +6302,9 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                             record: completed.len(), target, policy: decision.policy,
                         });
                     }
+                    if let Some(reserved) = decision.evidence {
+                        loop_iters.insert("review_evidence".into(), reserved);
+                    }
                     loop_iters.insert(step_id.clone(), decision.progress);
                 }
                 let binding = nested.remove(&step_id);
@@ -15527,6 +15530,7 @@ async fn run_workflow_serial(
                             &review_engine,
                             ctx,
                             topic,
+                            None,
                         )
                         .await
                         {
@@ -15616,6 +15620,7 @@ async fn run_workflow_serial(
                         &review_engine,
                         ctx,
                         topic,
+                        None,
                     )
                     .await
                     {
@@ -15675,13 +15680,19 @@ async fn run_workflow_serial(
                 } else if !rework::records_verdict(wf, step) {
                     ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
                 }
-                let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                let event = ChatEvent::WorkflowTurn {
                     wf_id: wf_id.to_string(),
                     step_id: step.id.clone(),
                     role_id: format!("workflow:{}", wf.name),
                     content: action.display_output(&output).to_string(),
                     round,
-                });
+                };
+                let after_save = if rework::records_verdict(wf, step) {
+                    Some(event)
+                } else {
+                    let _ = ctx.event_tx.send(event);
+                    None
+                };
                 last_output = output;
                 match loop_decision(
                     wf,
@@ -15692,6 +15703,7 @@ async fn run_workflow_serial(
                     &review_engine,
                     ctx,
                     topic,
+                    after_save,
                 )
                 .await
                 {
@@ -15834,6 +15846,7 @@ async fn run_workflow_serial(
                     &review_engine,
                     ctx,
                     topic,
+                    None,
                 )
                 .await
                 {
@@ -17309,23 +17322,31 @@ async fn run_workflow_serial(
                 );
                 keyed.insert(key.clone(), last_output.clone());
             }
+            let mut after_save = None;
             if checkpoint_before_publish {
-                if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &last_output, true) {
-                    return WfOutcome::step_failed(&step.id, format!("步骤结果未能写入检查点：{error}"));
-                }
-                if let Some((speaker, response)) = speaker_outputs.first() {
+                let event = speaker_outputs.first().map(|(speaker, response)| {
                     let display = if outline_checkpoint && step.id == "review" {
                         crate::code2book::display_outline_review(response)
                     } else {
                         response
                     };
-                    let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                    ChatEvent::WorkflowTurn {
                         wf_id: wf_id.to_string(),
                         step_id: step.id.clone(),
                         role_id: speaker.clone(),
                         content: display.to_owned(),
                         round,
-                    });
+                    }
+                });
+                if rework::records_verdict(wf, step) {
+                    after_save = event;
+                } else {
+                    if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &last_output, true) {
+                        return WfOutcome::step_failed(&step.id, format!("步骤结果未能写入检查点：{error}"));
+                    }
+                    if let Some(event) = event {
+                        let _ = ctx.event_tx.send(event);
+                    }
                 }
             } else if !rework::records_verdict(wf, step) {
                 ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
@@ -17341,13 +17362,17 @@ async fn run_workflow_serial(
                 let count = ckpt.progress(target_id).iters;
                 let batch = step.max_iterations.unwrap_or(3).clamp(1, 10);
                 let limit = evidence_limit.unwrap_or(batch);
-                if count >= limit {
+                let reserved = match ckpt.record_evidence_request(step, &last_output, limit) {
+                    Ok(reserved) => reserved,
+                    Err(error) => return WfOutcome::step_failed(&step.id, error),
+                };
+                if let Some(event) = after_save {
+                    let _ = ctx.event_tx.send(event);
+                }
+                if !reserved {
                     return WfOutcome::review_paused(format!(
                         "自动补证已用 {count}/{limit} 轮，仍有证据待核实。选择继续审阅将追加 {batch} 轮补证额度"
                     ));
-                }
-                if let Err(error) = ckpt.reserve_evidence(target_id, count + 1, limit) {
-                    return WfOutcome::step_failed(&step.id, error);
                 }
                 done_steps.remove(target_id);
                 idx = target;
@@ -17367,6 +17392,7 @@ async fn run_workflow_serial(
                 &review_engine,
                 ctx,
                 topic,
+                after_save,
             )
             .await
             {
@@ -19099,7 +19125,7 @@ async fn run_workflow_dag(
                     continue;
                 };
                 let target = match loop_decision(
-                    wf, step, out, ckpt, &vars, &review_engine, ctx, topic,
+                    wf, step, out, ckpt, &vars, &review_engine, ctx, topic, None,
                 ).await {
                     Ok(LoopNav::Advance) => continue,
                     Ok(LoopNav::Rework(target)) => target,
@@ -29997,7 +30023,7 @@ max_iterations = 2
         for feedback in ["FIX 第一处", "FIX 第二处"] {
             log.record_step("implement", Some("impl"), "草稿");
             loop_decision(
-                &wf, &wf.steps[1], feedback, &log, &HashMap::new(), &None, &ctx, "测试",
+                &wf, &wf.steps[1], feedback, &log, &HashMap::new(), &None, &ctx, "测试", None,
             ).await.unwrap();
         }
         let state = load_checkpoint(&ctx.cwd, "wf-first").unwrap();
@@ -30026,7 +30052,7 @@ max_iterations = 2
         let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "原主题", vec![], None);
         log.record_step("implement", Some("impl"), "草稿");
         loop_decision(
-            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "原主题",
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "原主题", None,
         ).await.unwrap();
 
         let mut changed = wf.clone();
@@ -30060,6 +30086,58 @@ max_iterations = 2
     }
 
     #[tokio::test]
+    async fn outline_check_resumes_repair_until_a_replacement_draft_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let wf = load_workflow("book_outline", cwd).unwrap();
+        let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        let check = wf.steps.iter().find(|step| step.id == "check").unwrap();
+        let log = CheckpointLog::new(cwd, "wf-check", &wf.name, "topic", vec![], None);
+        log.record_step("survey", Some("survey"), "survey");
+        log.record_step("draft", Some("outline_draft"), "draft");
+        let rejected = "VERDICT: REJECT\n章节标题重复";
+        loop_decision(
+            &wf, check, rejected, &log, &HashMap::new(), &None, &ctx, "topic", None,
+        ).await.unwrap();
+        let state = load_checkpoint(cwd, "wf-check").unwrap();
+        rework::validate_resume(&wf, &state, "topic").unwrap();
+        let jump = rework::serial_reservation(&wf, &state).unwrap();
+        assert_eq!(wf.steps[jump.target].id, "draft");
+        assert_eq!(jump.restore_feedback(&wf, &state, &mut HashMap::new()).unwrap(), rejected);
+        let copy = CheckpointLog::resume_for_test(cwd, "wf-check-copy", &state);
+        assert_eq!(copy.progress("check").total, 1);
+        copy.record_step("draft", Some("outline_draft"), "corrected");
+        let state = load_checkpoint(cwd, "wf-check-copy").unwrap();
+        assert!(rework::serial_reservation(&wf, &state).is_none());
+    }
+
+    #[tokio::test]
+    async fn outline_evidence_is_reserved_with_receipt_and_never_charges_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let wf = load_workflow("book_outline", cwd).unwrap();
+        let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        let review = wf.steps.iter().find(|step| step.id == "review").unwrap();
+        let log = CheckpointLog::new(cwd, "wf-review", &wf.name, "topic", vec![], None);
+        loop_decision(
+            &wf, review, "VERDICT: REJECT", &log, &HashMap::new(), &None, &ctx, "topic", None,
+        ).await.unwrap();
+        let request = "VERDICT: NEED_EVIDENCE";
+        assert!(log.record_evidence_request(review, request, 1).unwrap());
+        let state = load_checkpoint(cwd, "wf-review").unwrap();
+        assert_eq!(state.completed.len(), 2);
+        assert_eq!(state.loop_iters["review"].iters, 1);
+        assert_eq!(state.loop_iters["review_evidence"].metric, Some(0));
+        assert!(!state.rework_routes.contains_key("review"));
+        let copy = CheckpointLog::resume_for_test(cwd, "wf-review-copy", &state);
+        assert!(!copy.record_evidence_request(review, request, 1).unwrap());
+        let paused = load_checkpoint(cwd, "wf-review-copy").unwrap();
+        assert_eq!(paused.completed.len(), 3);
+        assert_eq!(paused.loop_iters["review_evidence"].total, 1);
+        assert_eq!(paused.loop_iters["review"].total, 1);
+    }
+
+    #[tokio::test]
     async fn torn_serial_verdict_never_restores_a_partial_decision() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -30071,7 +30149,7 @@ max_iterations = 2
         let path = checkpoint_path(cwd, id);
         let prefix = std::fs::read(&path).unwrap();
         loop_decision(
-            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic",
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic", None,
         ).await.unwrap();
         let full = std::fs::read(&path).unwrap();
         let tail = &full[prefix.len()..];
@@ -30102,7 +30180,7 @@ max_iterations = 2
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let result = loop_decision(
-            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic",
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic", None,
         ).await;
         assert!(matches!(result, Err(error) if error.contains("无法保存步骤 spec_review")));
         assert_eq!(log.progress("spec_review"), LoopProgress::default());
@@ -30130,7 +30208,7 @@ max_iterations = 2
         log.record_step("implement", Some("impl"), "旧稿");
         let rejection = "VERDICT: FAIL\n补上边界测试";
         let nav = loop_decision(
-            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
+            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试", None,
         ).await.unwrap();
         assert!(matches!(nav, LoopNav::Rework(0)));
 
@@ -30153,7 +30231,7 @@ max_iterations = 2
         assert!(bodies_containing(second, "补上边界测试").is_empty());
 
         assert!(loop_decision(
-            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
+            &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试", None,
         ).await.is_err());
         let exhausted = load_checkpoint(&ctx.cwd, id).unwrap();
         assert!(rework::serial_reservation(&wf, &exhausted).is_none());
@@ -34403,7 +34481,7 @@ output_key = "plan_out"
         macro_rules! decide {
             ($out:expr) => {
                 loop_decision(
-                    &wf, gate, &$out, &log, &vars, &None, &ctx, "t",
+                    &wf, gate, &$out, &log, &vars, &None, &ctx, "t", None,
                 )
                 .await
             };

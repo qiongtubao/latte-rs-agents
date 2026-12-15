@@ -14,6 +14,14 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    fn evidence(used: usize, limit: usize) -> Self {
+        Self {
+            iters: used,
+            total: used,
+            metric: Some(limit.saturating_sub(used) as i64),
+        }
+    }
+
     fn passed(self) -> Self {
         Self {
             total: self.total,
@@ -35,16 +43,15 @@ impl Progress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Decision {
     pub progress: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Progress>,
     pub target: Option<String>,
     pub policy: Option<Vec<u8>>,
 }
 
-// DAGs checkpoint joined results before scheduling. Outline and quiz steps
-// have separate evidence and learner receipts that precede loop navigation.
+// DAGs checkpoint joined results before scheduling. Quizzes use learner receipts.
 pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
-    step.loop_until.is_some()
-        && !wf.uses_dependency_dag()
-        && !matches!(wf.name.as_str(), "book_outline" | "learn_loop")
+    step.loop_until.is_some() && !wf.uses_dependency_dag() && wf.name != "learn_loop"
 }
 
 pub(super) struct SavedRoute {
@@ -68,13 +75,25 @@ fn serial_policy(wf: &WorkflowDef) -> Vec<u8> {
         .to_vec()
 }
 
+// A newly reserved mechanical rejection needs its exact repair prompt.
+// Once a replacement draft exists, the outline ledger takes over again.
+fn uses_saved_route(wf: &WorkflowDef, state: &CheckpointState) -> bool {
+    match wf.name.as_str() {
+        "learn_loop" => false,
+        "book_outline" => state.rework_routes.get("check").is_some_and(|route| {
+            route.policy.is_some() && route.record + 1 == state.completed.len()
+        }),
+        _ => !state.rework_routes.is_empty(),
+    }
+}
+
 /// Run before copying checkpoints or recovering any external effects.
 pub(super) fn validate_resume(
     wf: &WorkflowDef,
     state: &CheckpointState,
     topic: &str,
 ) -> Result<(), String> {
-    if state.rework_routes.is_empty() || matches!(wf.name.as_str(), "book_outline" | "learn_loop") {
+    if !uses_saved_route(wf, state) {
         return Ok(());
     }
     let mut policies = state
@@ -151,7 +170,7 @@ pub(super) fn serial_reservation(
     wf: &WorkflowDef,
     state: &CheckpointState,
 ) -> Option<SerialReservation> {
-    if matches!(wf.name.as_str(), "book_outline" | "learn_loop") {
+    if !uses_saved_route(wf, state) {
         return None;
     }
     let (id, route) = state.rework_routes.iter().max_by_key(|(_, r)| r.record)?;
@@ -221,20 +240,58 @@ impl CheckpointLog {
         Ok(())
     }
 
+    fn store_verdict(
+        &self,
+        step: &WorkflowStepDef,
+        output: &str,
+        decision: Decision,
+    ) -> Result<(), String> {
+        let progress = decision.progress;
+        let evidence = decision.evidence;
+        self.write_result(
+            &step.id,
+            step.output_key.as_deref(),
+            output,
+            None,
+            Some(decision),
+            true,
+        )
+        .map_err(|error| format!("无法保存步骤 {} 的裁决和返工进度：{error}", step.id))?;
+        let mut loops = self.loops.lock();
+        loops.insert(step.id.clone(), progress);
+        if let Some(reserved) = evidence {
+            loops.insert("review_evidence".into(), reserved);
+        }
+        Ok(())
+    }
+
+    // Save even the last request in an exhausted batch. It becomes a
+    // reservation only when the user explicitly continues the review.
+    pub(super) fn record_evidence_request(
+        &self,
+        step: &WorkflowStepDef,
+        output: &str,
+        limit: usize,
+    ) -> Result<bool, String> {
+        let used = self.progress("review_evidence").iters;
+        let available = used < limit;
+        let decision = Decision {
+            progress: self.progress(&step.id),
+            evidence: available.then(|| Progress::evidence(used + 1, limit)),
+            target: None,
+            policy: None,
+        };
+        self.store_verdict(step, output, decision)?;
+        Ok(available)
+    }
+
     pub(super) fn reserve_evidence(
         &self,
         id: &str,
         used: usize,
         limit: usize,
     ) -> Result<(), String> {
-        self.save_progress(
-            id,
-            Progress {
-                iters: used,
-                total: used,
-                metric: Some(limit.saturating_sub(used) as i64),
-            },
-        )
+        self.save_progress(id, Progress::evidence(used, limit))
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -247,30 +304,29 @@ pub(super) async fn loop_decision(
     review_engine: &Option<Arc<crate::advisor_monitor::AdvisorReviewEngine>>,
     ctx: &WorkflowRunContext,
     topic: &str,
+    mut after_save: Option<ChatEvent>,
 ) -> Result<LoopNav, String> {
     let Some(cond) = &step.loop_until else {
         return Ok(LoopNav::Advance);
     };
     let atomic = records_verdict(wf, step);
-    let persist = |progress: Progress, target: Option<&str>| -> Result<(), String> {
+    let mut persist = |progress: Progress, target: Option<&str>| -> Result<(), String> {
         if !atomic {
             return ckpt.save_decision(&step.id, progress, target, None);
         }
-        let decision = Decision {
-            progress,
-            target: target.map(str::to_owned),
-            policy: target.map(|_| serial_policy(wf)),
-        };
-        ckpt.write_result(
-            &step.id,
-            step.output_key.as_deref(),
+        ckpt.store_verdict(
+            step,
             last_output,
-            None,
-            Some(decision),
-            true,
-        )
-        .map_err(|error| format!("无法保存步骤 {} 的裁决和返工进度：{error}", step.id))?;
-        ckpt.loops.lock().insert(step.id.clone(), progress);
+            Decision {
+                progress,
+                evidence: None,
+                target: target.map(str::to_owned),
+                policy: target.map(|_| serial_policy(wf)),
+            },
+        )?;
+        if let Some(event) = after_save.take() {
+            let _ = ctx.event_tx.send(event);
+        }
         Ok(())
     };
     let previous = ckpt.progress(&step.id);
