@@ -167,19 +167,6 @@ pub(super) fn serial_reservation(
 }
 
 impl CheckpointLog {
-    pub(super) fn inherit_progress(&self, state: &CheckpointState) -> Result<(), String> {
-        for (id, progress) in &state.loop_iters {
-            let route = state.rework_routes.get(id);
-            self.save_decision(
-                id,
-                *progress,
-                route.map(|r| r.target.as_str()),
-                route.and_then(|r| r.policy.clone()),
-            )?;
-        }
-        Ok(())
-    }
-
     pub(super) fn progress(&self, id: &str) -> Progress {
         self.loops.lock().get(id).copied().unwrap_or_default()
     }
@@ -414,10 +401,11 @@ mod tests {
         .unwrap();
         write_checkpoint_line(cwd, "wf-gate-1", &legacy, true).unwrap();
         first.reserve_evidence("evidence", 2, 3).unwrap();
-        let second = start("wf-gate-2");
-        second
-            .inherit_progress(&load_checkpoint(cwd, "wf-gate-1").unwrap())
-            .unwrap();
+        let second = CheckpointLog::resume_for_test(
+            cwd,
+            "wf-gate-2",
+            &load_checkpoint(cwd, "wf-gate-1").unwrap(),
+        );
         let progress = second.progress("check");
         assert_eq!(
             progress,
@@ -428,10 +416,11 @@ mod tests {
             }
         );
         second.save_progress("check", progress.passed()).unwrap();
-        let third = start("wf-gate-3");
-        third
-            .inherit_progress(&load_checkpoint(cwd, "wf-gate-2").unwrap())
-            .unwrap();
+        let third = CheckpointLog::resume_for_test(
+            cwd,
+            "wf-gate-3",
+            &load_checkpoint(cwd, "wf-gate-2").unwrap(),
+        );
         assert_eq!(
             third.progress("check").rejected(Some(4)),
             Progress {

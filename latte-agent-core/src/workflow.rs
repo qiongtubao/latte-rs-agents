@@ -13,6 +13,7 @@
 
 pub(crate) mod submission;
 mod rework;
+mod recovery;
 mod exports;
 use exports::StepExports;
 pub(crate) mod revision;
@@ -6668,10 +6669,12 @@ impl CheckpointLog {
         resumed: impl IntoIterator<Item = String>,
         session_id: Option<String>,
     ) -> Self {
-        Self::new_scoped(cwd, wf_id, workflow_name, topic, resumed, session_id, None)
+        let (log, meta) = Self::prepare(cwd, wf_id, workflow_name, topic, resumed, session_id, None);
+        append_checkpoint(cwd, wf_id, &meta);
+        log
     }
 
-    fn new_scoped(
+    fn prepare(
         cwd: &Path,
         wf_id: &str,
         workflow_name: &str,
@@ -6679,27 +6682,24 @@ impl CheckpointLog {
         resumed: impl IntoIterator<Item = String>,
         session_id: Option<String>,
         artifact_paths: Option<Vec<String>>,
-    ) -> Self {
-        append_checkpoint(
-            cwd,
-            wf_id,
-            &CheckpointRecord::Meta {
-                wf_id: wf_id.to_string(),
-                workflow_name: workflow_name.to_string(),
-                topic: topic.to_string(),
-                started_at: now_secs(),
-                session_id,
-                artifact_paths,
-            },
-        );
-        Self {
+    ) -> (Self, CheckpointRecord) {
+        let meta = CheckpointRecord::Meta {
+            wf_id: wf_id.to_string(),
+            workflow_name: workflow_name.to_string(),
+            topic: topic.to_string(),
+            started_at: now_secs(),
+            session_id,
+            artifact_paths,
+        };
+        let log = Self {
             cwd: cwd.to_path_buf(),
             wf_id: wf_id.to_string(),
             workflow_name: workflow_name.to_string(),
             topic: topic.to_string(),
             loops: Default::default(),
             completed: parking_lot::Mutex::new(resumed.into_iter().collect()),
-        }
+        };
+        (log, meta)
     }
 
     /// Persist one completed step's output and bump the counter.
@@ -12341,25 +12341,14 @@ async fn run_workflow_inner(
         .session_id
         .as_deref()
         .and_then(|session_id| track_session_workflow(session_id, wf_id.clone()));
-    // 续跑顶层 run：把旧根名下的 live-* 快照改名 carry-* 搬到新根（本 wf_id）
-    // 名下，供各 step 的 runner 在起跑时消费。嵌套 run 的 root_wf_id 已经在
-    // ctx 里（指向外层），不在这里重复 adopt。
-    if let (Some(rid), None) = (resume_wf_id, ctx.root_wf_id.as_deref()) {
-        if choice_recoveries.is_empty() && verified_write_steps.is_empty() && reconciled_command_step.is_none()
-            && resumed_staging.is_none() && !generic_parallel_recovery(wf)
-        {
-            crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
-        } else {
-            crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
-                .map_err(|error| format!("无法复制续跑检查点 {rid}: {error}"))?;
-        }
-    }
-
-    // 嵌套 run 起跑即登记自己的 wf_id 到**根** run 的 inflight 目录：
-    // 顶层续跑走到同一个嵌套 step 时靠这个链接续上，而不是从零重跑
-    // 嵌套里已完成的 step。成功收尾才摘除；失败留着（它正是要续的）。
-    if let Some(link) = &nested_link {
-        crate::step_journal::save_nested_link(&ctx.cwd, &link.root, &link.key, &wf_id);
+    // Keep the source journal available until the entire successor is on disk.
+    let adopt_from = resume_wf_id.filter(|_| ctx.root_wf_id.is_none());
+    let move_journal = choice_recoveries.is_empty() && verified_write_steps.is_empty()
+        && reconciled_command_step.is_none() && resumed_staging.is_none()
+        && !generic_parallel_recovery(wf);
+    if let Some(rid) = adopt_from.filter(|_| !move_journal) {
+        crate::step_journal::copy_for_choice_resume(&ctx.cwd, rid, &wf_id)
+            .map_err(|error| format!("无法复制续跑检查点 {rid}: {error}"))?;
     }
     // 文档暂存：workflow 声明 staging=true 且上游还没有暂存区时，本
     // run 是创建者/所有者——嵌套 run 继承同一个（见 nested_ctx），
@@ -12458,7 +12447,7 @@ async fn run_workflow_inner(
             let _ = ctx.event_tx.send(ChatEvent::Status { message });
         }
     }
-    let ckpt = CheckpointLog::new_scoped(
+    let (ckpt, meta) = CheckpointLog::prepare(
         &ctx.cwd,
         &wf_id,
         &name,
@@ -12475,81 +12464,15 @@ async fn run_workflow_inner(
         ctx.session_id.clone(),
         ctx.artifact_paths.clone(),
     );
-    if generic_parallel_recovery(wf) || supports_staged_draft_resume(wf) {
-        write_checkpoint_line(&ctx.cwd, &wf_id, &CheckpointRecord::ParallelPolicy {
+    let policy = (generic_parallel_recovery(wf) || supports_staged_draft_resume(wf))
+        .then(|| CheckpointRecord::ParallelPolicy {
             wf_id: wf_id.clone(), digest: parallel_policy(wf),
             inherited_tools: Some(parallel_role_tools(wf, &ctx.merged)),
-        }, true).map_err(|error| format!("无法保存工作流恢复策略：{error}"))?;
-    }
-    // Copy the carried-over records into the new run's checkpoint file so it
-    // stays self-contained (a second resume needs only the new wf_id).
+        });
     if let Some(state) = &resume {
-        for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
-            append_checkpoint(
-                &ctx.cwd,
-                &wf_id,
-                &CheckpointRecord::Step {
-                    wf_id: wf_id.clone(),
-                    workflow_name: name.clone(),
-                    topic: topic.clone(),
-                    step_id: step_id.clone(),
-                    output_key: output_key.clone(),
-                    output: output.clone(),
-                    exports: state.exports.get(&index).cloned(),
-                    finished_at: now_secs(),
-                },
-            );
-        }
-        ckpt.inherit_progress(state)?;
-        // Preserve pending children if a second interruption occurs before
-        // their steps can start. New bindings follow the inherited Steps.
-        for (step_id, binding) in &state.nested {
-            append_checkpoint(&ctx.cwd, &wf_id, &CheckpointRecord::Nested {
-                wf_id: wf_id.clone(), step_id: step_id.clone(), binding: binding.clone(),
-            });
-        }
-        // 用户回答同理必须抄过来。此前只抄了 Step 行：答案仅被预载进
-        // 新 run 的**内存** AnswerLog，新 checkpoint 文件里一条
-        // `Answer` 都没有。于是第二次中断（再重启 / 再 resume）时，
-        // load_checkpoint 读新 wf_id 拿到空 answers，用户已经答过的题
-        // 被整批重问一遍 —— 用户的回答是不可再生资源，不能因为续跑了
-        // 一次就作废。
-        for (question, answer) in &state.answers {
-            append_checkpoint(
-                &ctx.cwd,
-                &wf_id,
-                &CheckpointRecord::Answer {
-                    wf_id: wf_id.clone(),
-                    // 原记录的 role 不进 CheckpointState（recall 不按 role
-                    // 匹配），抄写时标注来源即可。
-                    role: "(resumed)".to_string(),
-                    question: question.clone(),
-                    answer: answer.clone(),
-                    answered_at: now_secs(),
-                },
-            );
-        }
-        for (step_id, digest) in &state.fan_out_inputs {
-            write_checkpoint_line(&ctx.cwd, &wf_id, &CheckpointRecord::FanOutInput {
-                wf_id: wf_id.clone(), step_id: step_id.clone(), digest: digest.clone(),
-            }, true).map_err(|error| format!("无法保存扇出输入检查点：{error}"))?;
-        }
-        for (step_id, items) in &state.fan_out {
-            for (item_id, output) in items {
-                append_checkpoint(
-                    &ctx.cwd,
-                    &wf_id,
-                    &CheckpointRecord::FanOutItem {
-                        wf_id: wf_id.clone(),
-                        workflow_name: name.clone(),
-                        topic: topic.clone(),
-                        step_id: step_id.clone(),
-                        item_id: item_id.clone(),
-                        output: output.clone(),
-                        finished_at: now_secs(),
-                    },
-                );
-            }
+        ckpt.publish_resume(meta, policy, state)?;
+        if let Some(rid) = adopt_from.filter(|_| move_journal) {
+            crate::step_journal::adopt(&ctx.cwd, rid, &wf_id);
         }
         let failure_note = state
             .last_failure
@@ -12573,9 +12496,16 @@ async fn run_workflow_inner(
                 state.completed.len()
             ),
         });
+    } else {
+        append_checkpoint(&ctx.cwd, &wf_id, &meta);
+        if let Some(policy) = policy {
+            write_checkpoint_line(&ctx.cwd, &wf_id, &policy, true)
+                .map_err(|error| format!("无法保存工作流恢复策略：{error}"))?;
+        }
     }
-    // Publish a successor only after copying the child's completed steps.
+    // Neither parent binding may refer to a partially inherited checkpoint.
     if let Some(link) = &nested_link {
+        crate::step_journal::save_nested_link(&ctx.cwd, &link.root, &link.key, &wf_id);
         append_checkpoint(&ctx.cwd, &link.parent, &CheckpointRecord::Nested {
             wf_id: link.parent.clone(),
             step_id: link.step.clone(),
@@ -30038,11 +29968,7 @@ max_iterations = 2
             ).await.unwrap();
         }
         let state = load_checkpoint(&ctx.cwd, "wf-first").unwrap();
-        let copy = CheckpointLog::new(&ctx.cwd, "wf-copy", &wf.name, "测试", vec![], None);
-        for (id, key, output) in &state.completed {
-            copy.record_step(id, key.as_deref(), output);
-        }
-        copy.inherit_progress(&state).unwrap();
+        let copy = CheckpointLog::resume_for_test(&ctx.cwd, "wf-copy", &state);
         let state = load_checkpoint(&ctx.cwd, "wf-copy").unwrap();
         let jump = rework::serial_reservation(&wf, &state).unwrap();
         assert_eq!(jump.target, 0);
