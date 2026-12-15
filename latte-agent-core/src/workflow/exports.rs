@@ -234,11 +234,17 @@ impl CheckpointState {
     // Keep exports paired with the exact occurrence that produced them.
     pub(super) fn retain_completed(&mut self, keep: impl Fn(&str, &Option<String>) -> bool) {
         let mut previous = std::mem::take(&mut self.exports);
+        let mut routes = std::mem::take(&mut self.rework_routes);
         let mut next = 0;
         let mut index = 0;
         self.completed.retain(|(id, key, _)| {
             let retain = keep(id, key);
             if retain {
+                if routes.get(id).is_some_and(|route| route.record == index) {
+                    let mut route = routes.remove(id).unwrap();
+                    route.record = next;
+                    self.rework_routes.insert(id.clone(), route);
+                }
                 if let Some(saved) = previous.remove(&index) {
                     self.exports.insert(next, saved);
                 }

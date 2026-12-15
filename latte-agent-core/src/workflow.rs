@@ -5475,13 +5475,8 @@ fn resumable_parallel_tools(tools: &[String]) -> bool {
 }
 
 fn parallel_branch_shape(step: &WorkflowStepDef) -> bool {
-    !step.declared_roles().is_empty()
-        && step.workflow.is_none()
+    rework::model_branch(step)
         && step.loop_until.is_none()
-        && step.submit_plan_from.is_none()
-        && step.gate_from.is_none()
-        && step.collect_plan_tasks.is_none()
-        && !step.require_plan_submit
         && step.fan_out.as_ref().is_none_or(|fan_out| {
             !fan_out.tolerate_failures && fan_out.skip_fresh.is_none()
         })
@@ -5505,6 +5500,10 @@ pub fn validate_parallel_launch(
     }
     let invalid = dag_invalidated_steps(wf, state);
     let modern = state.parallel_policy.as_ref() == Some(&parallel_policy(wf));
+    let model_dag = rework::model_dag(wf) && modern;
+    if model_dag {
+        rework::validate_dag_routes(wf, state)?;
+    }
     if (state.parallel_policy.is_some() && !modern)
         || state.parallel_role_tools.as_ref().is_some_and(|tools| tools != &parallel_role_tools(wf, config))
     {
@@ -5525,7 +5524,7 @@ pub fn validate_parallel_launch(
         } else {
             resumable_parallel_tools(&step.tools) && (modern || !step.tools.iter().any(|tool| tool == "write"))
         };
-        if !parallel_branch_shape(step) || !authorized {
+        if (!parallel_branch_shape(step) && !model_dag) || !authorized {
             return Err(format!("并行步骤 '{}' 尚未完成，缺少可安全续跑的执行证据", step.id));
         }
     }
@@ -5533,6 +5532,9 @@ pub fn validate_parallel_launch(
 }
 
 fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
+    if rework::model_dag(wf) {
+        return rework::loop_policy(wf);
+    }
     let steps: Vec<_> = wf.steps.iter().map(|step| serde_json::json!({
         "id": step.id,
         "depends_on": step.depends_on,
@@ -5597,6 +5599,23 @@ fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::coll
             }
         }
     }
+    if rework::model_dag(wf) {
+        for route in state.rework_routes.values() {
+            let affected = dag_descendants(wf, std::collections::HashSet::from([route.target.clone()]));
+            for id in affected {
+                if !state.completed[route.record + 1..].iter().any(|(done, _, _)| *done == id) {
+                    invalid.insert(id);
+                }
+            }
+        }
+    }
+    dag_descendants(wf, invalid)
+}
+
+fn dag_descendants(
+    wf: &WorkflowDef,
+    mut invalid: std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
     loop {
         let before = invalid.len();
         for step in &wf.steps {
@@ -12356,8 +12375,14 @@ async fn run_workflow_inner(
             }
         }
         if uses_dag {
-            let invalid = dag_invalidated_steps(wf, &state);
+            let mut invalid = dag_invalidated_steps(wf, &state);
             let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
+            // Retain rejected gates as feedback receipts, never as completed work.
+            if rework::model_dag(wf) {
+                for gate in state.rework_routes.keys() {
+                    invalid.remove(gate);
+                }
+            }
             state.retain_completed(|id, key| !invalid.contains(id)
                 && wf.steps.iter().any(|step| step.id == id && step.output_key == *key));
             state.fan_out.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
@@ -18565,12 +18590,13 @@ async fn run_workflow_dag(
     let rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
-    // 与串行引擎同一条规则：带 `loop_until` 的裁决步不进跳过集——它写在
-    // 判定之前，续跑时若被当成「已完成」直接越过，那份 `VERDICT: REJECT`
-    // 就成了最终结论，返工永远不会发生。
+    // Retained rejection receipts are repair input, not accepted branch outputs.
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if let Some(state) = resume {
         for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
+            if state.rework_routes.contains_key(step_id) {
+                continue;
+            }
             if !rework_pending.contains(step_id.as_str()) {
                 done_steps.insert(step_id.as_str());
                 state.restore_exports(index, &mut vars);
@@ -18589,7 +18615,9 @@ async fn run_workflow_dag(
     let mut resume_failure = resume.and_then(|state| state.last_failure.clone());
 
     for round in 0..wf.effective_max_rounds() {
-        let mut pending_feedback: HashMap<String, String> = HashMap::new();
+        let mut pending_feedback = resume.filter(|_| round == 0 && rework::model_dag(wf))
+            .map(|state| rework::dag_feedback(wf, state)).unwrap_or_default();
+        let mut settled = std::collections::HashSet::new();
         let mut wave_idx = 0;
         while wave_idx < waves.len() {
             let wave = &waves[wave_idx];
@@ -18645,9 +18673,10 @@ async fn run_workflow_dag(
             // MODE: PATCH 且没有点名章节时，write_chapter 不派发，但仍要记完成。
             let mut patch_only_notes: Vec<(usize, Option<String>, String)> = Vec::new();
             for &idx in wave {
-                if done_steps.contains(wf.steps[idx].id.as_str()) {
+                if done_steps.contains(wf.steps[idx].id.as_str()) || settled.contains(&idx) {
                     continue;
                 }
+                let feedback = pending_feedback.remove(wf.steps[idx].id.as_str());
                 // step 级条件（同串行引擎）：不命中就不派发，output_key
                 // 绑空串，下游照常推进（skip 不阻塞 depends_on）。
                 {
@@ -18903,7 +18932,6 @@ async fn run_workflow_dag(
                         ),
                     });
                 }
-                let feedback = pending_feedback.remove(wf.steps[idx].id.as_str());
                 let step_resume_failure = if resume_failure.as_ref().is_some_and(|failure| {
                     failure.step_id.as_deref() == Some(wf.steps[idx].id.as_str())
                 }) {
@@ -19078,10 +19106,14 @@ async fn run_workflow_dag(
                             if step_id == "outline" {
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                             }
-                            ckpt.record_result(&step_id, output_key.as_deref(), &out,
-                                StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported)));
+                            // A model-only gate commits its result with the navigation
+                            // decision once all siblings have joined.
+                            if !rework::records_verdict(wf, &wf.steps[step_idx]) {
+                                ckpt.record_result(&step_id, output_key.as_deref(), &out,
+                                    StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported)));
+                                completed_branches.push((step_id.clone(), None));
+                            }
                             wave_exports.extend(exported);
-                            completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, out.clone());
                             wave_results.push((step_idx, output_key, out));
                         }
@@ -19163,6 +19195,9 @@ async fn run_workflow_dag(
             // 目标及其全部下游作废重跑（迭代上限 max_iterations，缺省
             // 3、硬上限 10，耗尽才 failed——实测实锤：gate 的
             // 合法 REJECT 此前被契约直接判死，零返工）。
+            // JoinSet completion order must not decide whose feedback wins.
+            wave_results.sort_by_key(|(index, _, _)| *index);
+            let mut affected = std::collections::HashSet::new();
             let mut jump_back: Option<usize> = None;
             let mut rework_notes: Vec<String> = Vec::new();
             for (sidx, _key, out) in &wave_results {
@@ -19180,23 +19215,28 @@ async fn run_workflow_dag(
                 let target_id = &wf.steps[target].id;
                 let target_wave = waves.iter().position(|w| w.contains(&target))
                     .expect("validated DAG loop target");
-                pending_feedback.insert(target_id.clone(), out.clone());
+                rework::add_feedback(&mut pending_feedback, target_id, out);
+                affected.insert(target_id.clone());
+                affected.insert(step.id.clone());
                 rework_notes.push(format!("step '{}' 未满足「{cond}」，跳回 '{target_id}'", step.id));
                 jump_back = Some(match jump_back {
                     Some(cur) => cur.min(target_wave),
                     None => target_wave,
                 });
             }
+            settled.extend(wave.iter().copied());
             if let Some(target_wave) = jump_back {
                 let _ = ctx.event_tx.send(ChatEvent::Status {
                     message: format!("↩ DAG 返工：{}", rework_notes.join("；")),
                 });
-                // 作废目标 wave 及之后全部 step 的产出（vars/keyed/
-                // outputs），让下游随重跑拿到返工后的新值而不是旧快照。
-                // checkpoint 只增不改，但 done_steps 按 step id 去重：
-                // 不移出的话，续跑或同一次运行里的返工会把目标当成已完成跳过。
+                // Revisit the rejecting gates and the affected dependency paths.
+                let invalid = dag_descendants(wf, affected);
                 for w in &waves[target_wave..] {
                     for &i in w {
+                        if !invalid.contains(&wf.steps[i].id) {
+                            continue;
+                        }
+                        settled.remove(&i);
                         done_steps.remove(wf.steps[i].id.as_str());
                         outputs.remove(wf.steps[i].id.as_str());
                         if let Some(key) = &wf.steps[i].output_key {
@@ -27266,6 +27306,107 @@ file = "nope.json"
             .await
             .expect_err("workflow 不匹配必须报错");
         assert!(err.contains("belongs to workflow 'other_wf'"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn dag_repair_combines_reviews_and_keeps_independent_work_across_resume() {
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "parallel_reviews"
+[[steps]]
+id = "draft"
+task = "WRITE_DRAFT"
+role = "worker"
+max_tool_calls = 0
+output_key = "draft"
+[[steps]]
+id = "peer"
+task = "INDEPENDENT_PEER"
+role = "worker"
+max_tool_calls = 0
+output_key = "peer"
+[[steps]]
+id = "first"
+task = "FIRST_GATE {{draft}}"
+role = "worker"
+max_tool_calls = 0
+depends_on = ["draft"]
+loop_until = "VERDICT: PASS"
+loop_back_to = "draft"
+[[steps]]
+id = "second"
+task = "SECOND_GATE {{draft}}"
+role = "worker"
+max_tool_calls = 0
+depends_on = ["draft"]
+loop_until = "VERDICT: PASS"
+loop_back_to = "draft"
+[[steps]]
+id = "finish"
+task = "DELIVER {{peer}}"
+role = "worker"
+max_tool_calls = 0
+depends_on = ["first", "second", "peer"]
+"#).unwrap();
+        wf.validate().unwrap();
+        let server = wiremock::MockServer::start().await;
+        for (marker, request, delay) in [
+            ("FIRST_GATE", "fix-one", 50), ("SECOND_GATE", "fix-two", 0),
+        ] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(delay))
+                    .set_body_string(openai_body(&format!("VERDICT: REJECT\n{request}"))))
+                .up_to_n_times(1).mount(&server).await;
+        }
+        for (marker, result) in [("WRITE_DRAFT", "text"), ("INDEPENDENT_PEER", "peer-result"),
+                                 ("DELIVER peer-result", "delivered")] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(result)))
+                .mount(&server).await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("VERDICT: PASS")))
+            .mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+        assert_eq!(run_workflow(&wf, "topic", &ctx).await.unwrap(), "delivered");
+        let path = std::fs::read_dir(checkpoint_dir(cwd)).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let records = read_checkpoint(cwd, id);
+        let last_rejection = records.iter().rposition(|r| r["decision"]["target"] == "draft").unwrap();
+        // Interrupt immediately after both verdicts, then after the replacement draft.
+        for end in [last_rejection, last_rejection + 1] {
+            let prefix: String = records[..=end].iter().map(|r| format!("{r}\n")).collect();
+            std::fs::write(&path, prefix).unwrap();
+            assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "delivered");
+        }
+        let requests = server.received_requests().await.unwrap();
+        let bodies: Vec<_> = requests.iter().map(|r| String::from_utf8_lossy(&r.body)).collect();
+        assert_eq!(bodies.iter().filter(|b| b.contains("INDEPENDENT_PEER")).count(), 1);
+        let drafts: Vec<_> = bodies.iter().filter(|b| b.contains("WRITE_DRAFT")).collect();
+        assert_eq!(drafts.len(), 3);
+        for draft in &drafts[1..] {
+            assert!(draft.find("fix-one").unwrap() < draft.find("fix-two").unwrap());
+        }
+        let mut exhausted = load_checkpoint(cwd, id).unwrap();
+        exhausted.loop_iters.get_mut("first").unwrap().iters = 3;
+        exhausted.rework_routes.remove("first");
+        let err = validate_parallel_launch(&wf, &exhausted, &ctx.merged).unwrap_err();
+        assert!(err.contains("没有剩余返工机会"), "{err}");
+        let mut tool_using = wf.clone();
+        tool_using.steps[0].max_tool_calls = Some(1);
+        assert!(!rework::model_dag(&tool_using));
+        assert!(run_workflow_resume(&tool_using, "", &ctx, id).await.is_err());
+        let mut changed = wf.clone();
+        changed.steps[2].loop_until = Some("different".into());
+        assert!(run_workflow_resume(&changed, "", &ctx, id).await.is_err());
+        assert!(run_workflow_resume(&wf, "other", &ctx, id).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), requests.len());
     }
 
     /// DAG loop_until 端到端：gate 第一轮输出 REVISE → 跳回 design

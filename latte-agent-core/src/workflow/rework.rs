@@ -49,9 +49,108 @@ pub(super) struct Decision {
     pub policy: Option<Vec<u8>>,
 }
 
-// DAGs checkpoint joined results before scheduling.
+// Replaying a model-only gate cannot repeat tool effects. Keep the existing
+// restrictions for nested, staged, fan-out and tool-using workflows.
+pub(super) fn model_dag(wf: &WorkflowDef) -> bool {
+    generic_parallel_recovery(wf)
+        && !wf.staging
+        && wf.steps.iter().any(|s| s.loop_until.is_some())
+        && wf.steps.iter().all(|s| {
+            s.max_tool_calls == Some(0)
+                && s.fan_out.is_none()
+                && s.book_action.is_none()
+                && s.export.is_empty()
+                && model_branch(s)
+        })
+}
+
+pub(super) fn model_branch(step: &WorkflowStepDef) -> bool {
+    !step.declared_roles().is_empty()
+        && step.workflow.is_none()
+        && step.submit_plan_from.is_none()
+        && step.gate_from.is_none()
+        && step.collect_plan_tasks.is_none()
+        && !step.require_plan_submit
+}
+
+pub(super) fn validate_dag_routes(wf: &WorkflowDef, state: &CheckpointState) -> Result<(), String> {
+    for step in &wf.steps {
+        let Some(cond) = &step.loop_until else {
+            continue;
+        };
+        let progress = state.loop_iters.get(&step.id).copied().unwrap_or_default();
+        let route = state.rework_routes.get(&step.id);
+        // An exhausted gate has paid for a rejection without authorizing a
+        // new attempt. A restart must not buy another review of that draft.
+        if progress.iters > 0 && route.is_none() {
+            return Err(format!("并行步骤 '{}' 已拒绝且没有剩余返工机会", step.id));
+        }
+        let Some((index, (_, key, output))) = state
+            .completed
+            .iter()
+            .enumerate()
+            .rfind(|(_, (id, _, _))| id == &step.id)
+        else {
+            continue;
+        };
+        let verdict = loop_verdict(step, output)?;
+        if step
+            .loop_abort_on
+            .as_ref()
+            .is_some_and(|marker| matches_loop_marker(output, verdict, marker))
+        {
+            return Err(format!("并行步骤 '{}' 已终止工作流", step.id));
+        }
+        if let Some(route) = route {
+            if route.record != index
+                || route.policy.as_ref() != state.parallel_policy.as_ref()
+                || key != &step.output_key
+                || progress.iters == 0
+                || progress.total >= 10
+                || matches_loop_marker(output, verdict, cond)
+                || rework_target_id(step, output) != route.target
+            {
+                return Err(format!(
+                    "并行步骤 '{}' 的返工记录不匹配，无法安全续跑",
+                    step.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn add_feedback(pending: &mut HashMap<String, String>, target: &str, feedback: &str) {
+    let combined = pending.entry(target.to_owned()).or_default();
+    if !combined.is_empty() {
+        combined.push_str("\n\n");
+    }
+    combined.push_str(feedback);
+}
+
+// A replacement completed after its rejection already consumed the feedback.
+pub(super) fn dag_feedback(wf: &WorkflowDef, state: &CheckpointState) -> HashMap<String, String> {
+    let mut feedback = HashMap::new();
+    for gate in &wf.steps {
+        let Some(route) = state.rework_routes.get(&gate.id) else {
+            continue;
+        };
+        if !state.completed[route.record + 1..]
+            .iter()
+            .any(|(id, _, _)| id == &route.target)
+        {
+            add_feedback(
+                &mut feedback,
+                &route.target,
+                &state.completed[route.record].2,
+            );
+        }
+    }
+    feedback
+}
+
 pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
-    step.loop_until.is_some() && !wf.uses_dependency_dag()
+    step.loop_until.is_some() && (!wf.uses_dependency_dag() || model_dag(wf))
 }
 
 pub(super) struct SavedRoute {
@@ -60,7 +159,7 @@ pub(super) struct SavedRoute {
     pub policy: Option<Vec<u8>>,
 }
 
-fn serial_policy(wf: &WorkflowDef) -> Vec<u8> {
+pub(super) fn loop_policy(wf: &WorkflowDef) -> Vec<u8> {
     // Bind the ordered steps including task templates, tools, contracts and
     // loop routing. Raising a timeout does not change the work being resumed.
     let mut steps = wf.steps.clone();
@@ -97,6 +196,9 @@ pub(super) fn validate_resume(
     state: &CheckpointState,
     topic: &str,
 ) -> Result<(), String> {
+    if model_dag(wf) && topic != state.topic {
+        return Err("并行返工的任务主题已变化，无法安全续跑".into());
+    }
     if !uses_saved_route(wf, state) {
         return Ok(());
     }
@@ -106,9 +208,9 @@ pub(super) fn validate_resume(
         .filter_map(|r| r.policy.as_ref())
         .peekable();
     if policies.peek().is_some() {
-        let current = serial_policy(wf);
+        let current = loop_policy(wf);
         if policies.any(|saved| *saved != current) {
-            return Err("串行返工的步骤配置已变化，请恢复原配置或重新启动工作流".into());
+            return Err("返工的步骤配置已变化，请恢复原配置或重新启动工作流".into());
         }
     }
     if wf.uses_dependency_dag() {
@@ -344,7 +446,7 @@ pub(super) async fn loop_decision(
                 progress,
                 evidence: None,
                 target: target.map(str::to_owned),
-                policy: target.map(|_| serial_policy(wf)),
+                policy: target.map(|_| loop_policy(wf)),
             },
         )?;
         if let Some(event) = after_save.take() {
