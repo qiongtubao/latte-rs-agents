@@ -197,6 +197,22 @@ pub struct RoleTemplate {
 }
 
 impl RoleTemplate {
+    /// Resolve tool grants without loading prompts, including for resume checks.
+    pub(crate) fn allowed_tools(&self) -> Vec<String> {
+        // System tools are always granted to infrastructure roles; the
+        // user's configured `tools` union on top (add-only, never remove).
+        let mut allowed_tools: Vec<String> = system_tools_for(&self.id)
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for t in &self.tools {
+            if !allowed_tools.contains(t) {
+                allowed_tools.push(t.clone());
+            }
+        }
+        allowed_tools
+    }
+
     /// Resolve this template into a full `Role` by loading the prompt file.
     pub async fn resolve(
         &self,
@@ -359,18 +375,6 @@ impl RoleTemplate {
             }
         }
 
-        // System tools are always granted to infrastructure roles; the
-        // user's configured `tools` union on top (add-only, never remove).
-        let mut allowed_tools: Vec<String> = system_tools_for(&self.id)
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for t in &self.tools {
-            if !allowed_tools.contains(t) {
-                allowed_tools.push(t.clone());
-            }
-        }
-
         Ok(Role {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -379,7 +383,7 @@ impl RoleTemplate {
             default_model_tier: model_tier,
             model_chain: self.model_chain.clone(),
             default_params: params,
-            allowed_tools,
+            allowed_tools: self.allowed_tools(),
             icon: if self.icon.is_empty() {
                 default_icon(&self.id)
             } else {

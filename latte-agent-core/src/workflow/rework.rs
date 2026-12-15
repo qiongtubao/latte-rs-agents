@@ -49,14 +49,14 @@ pub(super) struct Decision {
     pub policy: Option<Vec<u8>>,
 }
 
-// Replaying a model-only gate cannot repeat tool effects. Keep the existing
-// restrictions for nested, staged, fan-out and tool-using workflows.
-pub(super) fn model_dag(wf: &WorkflowDef) -> bool {
+// This identifies candidate DAGs only. Inherited grants are resolved and
+// checked against the saved tool policy before any branch can resume.
+pub(super) fn loop_dag_shape(wf: &WorkflowDef) -> bool {
     generic_parallel_recovery(wf)
         && !wf.staging
         && wf.steps.iter().any(|s| s.loop_until.is_some())
         && wf.steps.iter().all(|s| {
-            s.max_tool_calls == Some(0)
+            (s.max_tool_calls == Some(0) || s.tools.iter().all(|tool| parallel_read_tool(tool)))
                 && s.fan_out.is_none()
                 && s.book_action.is_none()
                 && s.export.is_empty()
@@ -71,6 +71,25 @@ pub(super) fn model_branch(step: &WorkflowStepDef) -> bool {
         && step.gate_from.is_none()
         && step.collect_plan_tasks.is_none()
         && !step.require_plan_submit
+}
+
+// Keep each speaker's tools separate. A union would miss a grant moving
+// between speakers. None means a role is missing, not an empty allowlist.
+pub(super) fn dag_tools(
+    wf: &WorkflowDef,
+    config: &AgentConfig,
+) -> Vec<(String, String, Option<BTreeSet<String>>)> {
+    let mut grants = Vec::new();
+    for step in wf.steps.iter().filter(|s| s.max_tool_calls != Some(0)) {
+        for role in step.declared_roles() {
+            let tools = config.roles.get(&role).map(|template| {
+                let (effective, _) = effective_step_tools(&template.allowed_tools(), &step.tools);
+                effective.into_iter().collect()
+            });
+            grants.push((step.id.clone(), role, tools));
+        }
+    }
+    grants
 }
 
 pub(super) fn validate_dag_routes(wf: &WorkflowDef, state: &CheckpointState) -> Result<(), String> {
@@ -150,7 +169,7 @@ pub(super) fn dag_feedback(wf: &WorkflowDef, state: &CheckpointState) -> HashMap
 }
 
 pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
-    step.loop_until.is_some() && (!wf.uses_dependency_dag() || model_dag(wf))
+    step.loop_until.is_some() && (!wf.uses_dependency_dag() || loop_dag_shape(wf))
 }
 
 pub(super) struct SavedRoute {
@@ -196,7 +215,7 @@ pub(super) fn validate_resume(
     state: &CheckpointState,
     topic: &str,
 ) -> Result<(), String> {
-    if model_dag(wf) && topic != state.topic {
+    if loop_dag_shape(wf) && topic != state.topic {
         return Err("并行返工的任务主题已变化，无法安全续跑".into());
     }
     if !uses_saved_route(wf, state) {

@@ -5468,10 +5468,12 @@ fn supports_staged_draft_resume(wf: &WorkflowDef) -> bool {
         })
 }
 
+fn parallel_read_tool(tool: &str) -> bool {
+    matches!(tool, "read" | "find" | "grep" | "search" | "list" | "code_graph" | "code-graph")
+}
+
 fn resumable_parallel_tools(tools: &[String]) -> bool {
-    tools.iter().all(|tool| matches!(tool.as_str(),
-        "read" | "find" | "grep" | "search" | "list" | "code_graph" | "code-graph" | "write"
-    ))
+    tools.iter().all(|tool| tool == "write" || parallel_read_tool(tool))
 }
 
 fn parallel_branch_shape(step: &WorkflowStepDef) -> bool {
@@ -5498,17 +5500,24 @@ pub fn validate_parallel_launch(
     {
         return Ok(());
     }
-    let invalid = dag_invalidated_steps(wf, state);
     let modern = state.parallel_policy.as_ref() == Some(&parallel_policy(wf));
-    let model_dag = rework::model_dag(wf) && modern;
-    if model_dag {
-        rework::validate_dag_routes(wf, state)?;
-    }
     if (state.parallel_policy.is_some() && !modern)
         || state.parallel_role_tools.as_ref().is_some_and(|tools| tools != &parallel_role_tools(wf, config))
     {
         return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
     }
+    if rework::loop_dag_shape(wf) && modern {
+        // Check completed peers too: a later rejection can invalidate them.
+        for (step, role, tools) in rework::dag_tools(wf, config) {
+            if state.parallel_role_tools.is_none()
+                || !tools.is_some_and(|tools| tools.iter().all(|tool| parallel_read_tool(tool)))
+            {
+                return Err(format!("并行返工步骤 '{step}' 无法确认角色 '{role}' 的只读工具权限"));
+            }
+        }
+        return rework::validate_dag_routes(wf, state);
+    }
+    let invalid = dag_invalidated_steps(wf, state);
     for step in &wf.steps {
         if !invalid.contains(&step.id) && state.completed.iter().any(|(id, key, _)| id == &step.id && key == &step.output_key) {
             continue;
@@ -5517,14 +5526,14 @@ pub fn validate_parallel_launch(
             true
         } else if step.tools.is_empty() {
             step.declared_roles().iter().all(|role| config.roles.get(role).is_some_and(|role| {
-                role.tools.is_empty() || (state.parallel_role_tools.is_some()
-                    && resumable_parallel_tools(&role.tools)
-                    && !role.tools.iter().any(|tool| tool == "write"))
+                let tools = role.allowed_tools();
+                tools.is_empty() || (state.parallel_role_tools.is_some()
+                    && tools.iter().all(|tool| parallel_read_tool(tool)))
             }))
         } else {
             resumable_parallel_tools(&step.tools) && (modern || !step.tools.iter().any(|tool| tool == "write"))
         };
-        if (!parallel_branch_shape(step) && !model_dag) || !authorized {
+        if !parallel_branch_shape(step) || !authorized {
             return Err(format!("并行步骤 '{}' 尚未完成，缺少可安全续跑的执行证据", step.id));
         }
     }
@@ -5532,7 +5541,7 @@ pub fn validate_parallel_launch(
 }
 
 fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
-    if rework::model_dag(wf) {
+    if rework::loop_dag_shape(wf) {
         return rework::loop_policy(wf);
     }
     let steps: Vec<_> = wf.steps.iter().map(|step| serde_json::json!({
@@ -5560,11 +5569,16 @@ fn parallel_policy(wf: &WorkflowDef) -> Vec<u8> {
 }
 
 fn parallel_role_tools(wf: &WorkflowDef, config: &AgentConfig) -> Vec<u8> {
+    if rework::loop_dag_shape(wf) {
+        // An empty grants vector preserves the previous no-tool fingerprint.
+        let bytes = serde_json::to_vec(&rework::dag_tools(wf, config)).expect("serializable tool grants");
+        return ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().to_vec();
+    }
     let roles: Vec<_> = wf.steps.iter().filter(|step| step.tools.is_empty() && step.max_tool_calls != Some(0))
         .flat_map(WorkflowStepDef::declared_roles).collect::<BTreeSet<_>>()
         .into_iter().map(|role| {
             let tools: Option<BTreeSet<String>> = config.roles.get(&role)
-                .map(|config| config.tools.iter().cloned().collect());
+                .map(|config| config.allowed_tools().into_iter().collect());
             (role, tools)
         }).collect();
     let bytes = serde_json::to_vec(&roles).expect("serializable inherited tool policy");
@@ -5599,7 +5613,7 @@ fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::coll
             }
         }
     }
-    if rework::model_dag(wf) {
+    if rework::loop_dag_shape(wf) {
         for route in state.rework_routes.values() {
             let affected = dag_descendants(wf, std::collections::HashSet::from([route.target.clone()]));
             for id in affected {
@@ -12378,7 +12392,7 @@ async fn run_workflow_inner(
             let mut invalid = dag_invalidated_steps(wf, &state);
             let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
             // Retain rejected gates as feedback receipts, never as completed work.
-            if rework::model_dag(wf) {
+            if rework::loop_dag_shape(wf) {
                 for gate in state.rework_routes.keys() {
                     invalid.remove(gate);
                 }
@@ -18615,7 +18629,7 @@ async fn run_workflow_dag(
     let mut resume_failure = resume.and_then(|state| state.last_failure.clone());
 
     for round in 0..wf.effective_max_rounds() {
-        let mut pending_feedback = resume.filter(|_| round == 0 && rework::model_dag(wf))
+        let mut pending_feedback = resume.filter(|_| round == 0 && rework::loop_dag_shape(wf))
             .map(|state| rework::dag_feedback(wf, state)).unwrap_or_default();
         let mut settled = std::collections::HashSet::new();
         let mut wave_idx = 0;
@@ -27309,6 +27323,105 @@ file = "nope.json"
     }
 
     #[tokio::test]
+    async fn dag_repair_checks_effective_grants_and_dispatches_a_read() {
+        use wiremock::matchers::body_string_contains;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "review_sources"
+[[steps]]
+id = "draft"
+task = "READ_SOURCE"
+role = "worker"
+tools = ["read", "code_graph"]
+output_key = "draft"
+[[steps]]
+id = "peer"
+task = "KEEP_PEER"
+role = "reader"
+output_key = "peer"
+[[steps]]
+id = "review"
+task = "CHECK_SOURCE {{draft}} {{peer}}"
+role = "worker"
+max_tool_calls = 0
+depends_on = ["draft", "peer"]
+loop_until = "VERDICT: PASS"
+loop_back_to = "draft"
+"#).unwrap();
+        wf.validate().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut config = test_config_at(&server.uri());
+        let roles = &mut Arc::make_mut(&mut config).roles;
+        let mut reader = roles["worker"].clone();
+        reader.id = "reader".into();
+        reader.tools = vec!["search".into()];
+        roles.insert("reader".into(), reader);
+        roles.get_mut("worker").unwrap().tools = vec!["write".into(), "read".into(), "code_graph".into()];
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("source.txt"), "verified_source_123").unwrap();
+        let (ctx, _rx) = test_ctx_at(config.clone(), cwd.to_owned());
+        let id = "wf-review_sources-1";
+        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        write_checkpoint_line(cwd, id, &CheckpointRecord::ParallelPolicy {
+            wf_id: id.into(), digest: parallel_policy(&wf),
+            inherited_tools: Some(parallel_role_tools(&wf, &config)),
+        }, true).unwrap();
+        log.record_step("draft", Some("draft"), "old");
+        log.record_step("peer", Some("peer"), "preserved");
+        loop_decision(
+            &wf, &wf.steps[2], "VERDICT: REJECT\ninspect source.txt",
+            &log, &HashMap::new(), &None, &ctx, "topic", None,
+        ).await.unwrap();
+
+        // Both explicit intersections and inherited grants must match, even on a saved peer.
+        let mut state = load_checkpoint(cwd, id).unwrap();
+        validate_parallel_launch(&wf, &state, &config).unwrap();
+        let mut changed = config.clone();
+        let worker = Arc::make_mut(&mut changed).roles.get_mut("worker").unwrap();
+        worker.tools.retain(|t| t != "write");
+        validate_parallel_launch(&wf, &state, &changed).unwrap();
+        Arc::make_mut(&mut changed).roles.get_mut("worker").unwrap().tools.clear();
+        assert!(validate_parallel_launch(&wf, &state, &changed).is_err());
+        state.parallel_role_tools = None;
+        assert!(validate_parallel_launch(&wf, &state, &config).is_err());
+        for tool in ["write", "bash", "mcp", "remote.read"] {
+            let mut unsafe_config = config.clone();
+            let reader = Arc::make_mut(&mut unsafe_config).roles.get_mut("reader").unwrap();
+            reader.tools = vec![tool.into()];
+            state.parallel_role_tools = Some(parallel_role_tools(&wf, &unsafe_config));
+            assert!(validate_parallel_launch(&wf, &state, &unsafe_config).is_err(), "{tool}");
+        }
+        let mut system = config.clone();
+        let reader = Arc::make_mut(&mut system).roles.get_mut("reader").unwrap();
+        reader.id = "manager".into();
+        reader.tools.clear();
+        state.parallel_role_tools = Some(parallel_role_tools(&wf, &system));
+        assert!(validate_parallel_launch(&wf, &state, &system).is_err());
+
+        Mock::given(method("POST")).and(body_string_contains("inspect source.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": "read-source", "type": "function",
+                        "function": {"name": "read", "arguments": r#"{"path":"source.txt"}"#}}]
+                }}]
+            }))).up_to_n_times(1).expect(1).mount(&server).await;
+        Mock::given(method("POST")).and(body_string_contains("verified_source_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("revised")))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST")).and(body_string_contains("CHECK_SOURCE revised preserved"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("VERDICT: PASS")))
+            .expect(1).mount(&server).await;
+        assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "VERDICT: PASS");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = requests[0].body_json::<serde_json::Value>().unwrap();
+        let tools = first["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["function"]["name"] == "read"));
+        assert!(!tools.iter().any(|tool| tool["function"]["name"] == "write"));
+    }
+
+    #[tokio::test]
     async fn dag_repair_combines_reviews_and_keeps_independent_work_across_resume() {
         let wf: WorkflowDef = toml::from_str(r#"
 name = "parallel_reviews"
@@ -27400,7 +27513,8 @@ depends_on = ["first", "second", "peer"]
         assert!(err.contains("没有剩余返工机会"), "{err}");
         let mut tool_using = wf.clone();
         tool_using.steps[0].max_tool_calls = Some(1);
-        assert!(!rework::model_dag(&tool_using));
+        tool_using.steps[0].tools = vec!["write".into()];
+        assert!(!rework::loop_dag_shape(&tool_using));
         assert!(run_workflow_resume(&tool_using, "", &ctx, id).await.is_err());
         let mut changed = wf.clone();
         changed.steps[2].loop_until = Some("different".into());
