@@ -152,7 +152,8 @@ struct DispatchTimeBudget {
     requests_started: std::sync::atomic::AtomicUsize,
     stop_on_timeout: bool,
     reserve_for_fallback: bool,
-    reasoning_timeout: std::sync::OnceLock<String>,
+    progress_timeout: std::sync::OnceLock<String>,
+    content_idle: Duration,
 }
 
 impl DispatchTimeBudget {
@@ -2921,7 +2922,15 @@ Do NOT include markdown formatting, backticks, or any explanation.";
     }
 }
 
-/// 慢模型调用提示阈值：非流式 `chat` 超过该时长未返回时，向 UI 发
+/// Only private workflow responses use this early fallback. Zero disables it.
+fn workflow_content_idle() -> Duration {
+    Duration::from_secs(
+        std::env::var("LATTE_AGENT_WORKFLOW_CONTENT_IDLE_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(60),
+    )
+}
 
 /// 生成弹框/干预 choice_id 的时间戳后缀
 fn uuid_or_timestamp() -> String {
@@ -2930,7 +2939,8 @@ fn uuid_or_timestamp() -> String {
         .map(|d| d.as_millis().to_string())
         .unwrap_or_else(|_| "0".into())
 }
-/// 一次「仍在等待」状态（见 run_turn 非流式分支）。默认 120s；
+
+/// 慢模型调用提示阈值。非流式 chat 超过该时长时向 UI 发送等待提示，默认 120 秒。
 /// 测试可用 `LATTE_AGENT_SLOW_CALL_NOTICE_SECS` 调小。
 pub(crate) fn slow_model_call_notice() -> Duration {
     std::env::var("LATTE_AGENT_SLOW_CALL_NOTICE_SECS")
@@ -5106,7 +5116,8 @@ impl AgentRunner {
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
             reserve_for_fallback: false,
-            reasoning_timeout: Default::default(),
+            progress_timeout: Default::default(),
+            content_idle: workflow_content_idle(),
         });
     }
 
@@ -5117,10 +5128,9 @@ impl AgentRunner {
         }
     }
 
-    // The transport idle clock counts reasoning as progress. Reserve the last
-    // third of a safe dispatch for a different model if request one has only
-    // produced reasoning. Returning from this future cancels the old receiver.
-    async fn reasoning_fallback(&self, meta: &crate::trace::TraceMeta) {
+    // Dropping the old receiver is safe only while its partial answer is
+    // private. The streaming caller separately guards already emitted text.
+    async fn progress_fallback(&self, meta: &crate::trace::TraceMeta, buffered: bool) {
         use crate::trace::{FallbackReason, ModelErrorKind, TraceEvent};
         use latte_ai::stream_probe::StreamProbe;
 
@@ -5129,33 +5139,60 @@ impl AgentRunner {
         }) else {
             return std::future::pending().await;
         };
-        budget.clock.wait_for_budget(budget.limit - budget.limit / 3).await;
-        // Check after waiting: the buffered chat path can advance the chain
-        // internally while this timer is sleeping.
-        let candidate = || {
-            if budget.requests_started.load(std::sync::atomic::Ordering::Relaxed) != 1
-                || budget.remaining().is_zero()
-            {
-                return None;
+        let reserve_at = budget.limit - budget.limit / 3;
+        let idle = (buffered && !budget.content_idle.is_zero()).then_some(budget.content_idle);
+        let (snapshot, event) = loop {
+            let elapsed = budget.clock.active_elapsed();
+            // The buffered client can advance the chain independently.
+            let started = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
+            if started > 1 || elapsed >= budget.limit {
+                return std::future::pending().await;
             }
-            let snapshot = StreamProbe::current_snapshot()?;
-            if snapshot.phase != "reasoning" || snapshot.reasoning_bytes == 0
-                || snapshot.content_bytes != 0 || snapshot.tool_deltas != 0
-            {
-                return None;
+            let mut delay = idle;
+            let snapshot = (started == 1 && !budget.clock.is_suspended())
+                .then(StreamProbe::current_snapshot)
+                .flatten();
+            if let Some(snapshot) = snapshot {
+                if snapshot.tool_deltas != 0 || snapshot.phase == "waiting_end" {
+                    return std::future::pending().await;
+                }
+                if elapsed >= reserve_at && snapshot.phase == "reasoning"
+                    && snapshot.reasoning_bytes > 0 && snapshot.content_bytes == 0
+                {
+                    break (snapshot, "reasoning_only_fallback");
+                }
+                // Headers, transport retries and keepalives are not text.
+                // Re-read the last meaningful delta on every wakeup, including
+                // after the outer slow-call notice has restarted this future.
+                let partial = snapshot.content_bytes > 0
+                    && matches!(snapshot.phase.as_str(), "content" | "reasoning");
+                if let (true, Some(limit), Some(last)) = (partial, idle, snapshot.last_progress_ms) {
+                    let quiet = Duration::from_millis(snapshot.elapsed_ms.saturating_sub(last));
+                    if quiet >= limit {
+                        break (snapshot, "buffered_content_idle_fallback");
+                    }
+                    delay = Some(limit - quiet);
+                }
             }
-            let from = self.agent.model_chain.iter().find(|mc| mc.model.id == snapshot.model_id)?;
-            let to = self.agent.next_available_model_after(&snapshot.model_id)?;
-            Some((from, to, snapshot))
+            let next = match (elapsed < reserve_at, delay) {
+                (true, Some(wait)) => reserve_at.min(elapsed.saturating_add(wait)),
+                (true, None) => reserve_at,
+                (false, Some(wait)) => elapsed.saturating_add(wait),
+                (false, None) => return std::future::pending().await,
+            };
+            budget.clock.wait_for_budget(next).await;
         };
-        let Some((from, to, snapshot)) = candidate() else {
+        let Some(from) = self.agent.model_chain.iter().find(|mc| mc.model.id == snapshot.model_id) else {
             return std::future::pending().await;
         };
-        let _ = budget.reasoning_timeout.set(from.model.id.clone());
+        let Some(to) = self.agent.next_available_model_after(&snapshot.model_id) else {
+            return std::future::pending().await;
+        };
+        let _ = budget.progress_timeout.set(from.model.id.clone());
         from.set_cooldown(budget.remaining());
         self.sink.emit(TraceEvent::ModelProgress {
             meta: meta.refreshed(),
-            event: "reasoning_only_fallback".into(),
+            event: event.into(),
             snapshot,
         });
         self.sink.emit(TraceEvent::FallbackTriggered {
@@ -5168,8 +5205,8 @@ impl AgentRunner {
     }
 
     // Only the workflow caller knows when the dispatch actually succeeded.
-    pub(crate) fn reasoning_timeout_model(&self) -> Option<&str> {
-        self.dispatch_deadline.as_ref()?.reasoning_timeout.get().map(String::as_str)
+    pub(crate) fn progress_timeout_model(&self) -> Option<&str> {
+        self.dispatch_deadline.as_ref()?.progress_timeout.get().map(String::as_str)
     }
 
     fn stops_on_workflow_timeout(&self) -> bool {
@@ -6026,7 +6063,7 @@ impl AgentRunner {
                         let event = tokio::select! {
                             biased;
                             event = rx.recv() => event,
-                            _ = self.reasoning_fallback(&meta), if !streamed_any => {
+                            _ = self.progress_fallback(&meta, false), if !streamed_any => {
                                 continue 'stream_attempt;
                             }
                         };
@@ -6227,7 +6264,7 @@ impl AgentRunner {
                                         }
                                     }
                                 }
-                                _ = self.reasoning_fallback(&meta) => continue 'request,
+                                _ = self.progress_fallback(&meta, true) => continue 'request,
                             }
                         };
                         let Some(r) = result else {
@@ -10455,7 +10492,93 @@ mod tests {
                 "recovered"
             } else { "primary" };
             assert_eq!(result, expected, "stream={stream}, safe={safe}, backup={has_backup}");
-            assert_eq!(runner.reasoning_timeout_model(), (expected == "recovered").then_some("thinking"));
+            assert_eq!(runner.progress_timeout_model(), (expected == "recovered").then_some("thinking"));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_switches_only_on_stalled_private_content() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case { Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing }
+        use Case::*;
+
+        let backup = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&["replacement"])))
+            .expect(1)
+            .mount(&backup).await;
+
+        for case in [Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut first = model_at(&backup, "writer");
+            first.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 8192]).await.unwrap();
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let mut chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":"text"}}]});
+                if case == Tool {
+                    // An argument fragment is progress even before a named
+                    // call exists. Do not start a second agent turn in this test.
+                    chunk["choices"][0]["delta"]["tool_calls"] = serde_json::json!([{
+                        "index":0,"function":{"arguments":"{"}
+                    }]);
+                } else if case == Finishing {
+                    chunk["choices"][0]["finish_reason"] = serde_json::json!("stop");
+                }
+                socket.write_all(format!("{headers}data: {chunk}\n\n").as_bytes()).await.unwrap();
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    let update = if case == Active {
+                        format!("data: {chunk}\n\n")
+                    } else {
+                        // Transport keepalives are not model progress.
+                        ": heartbeat\n\n".to_string()
+                    };
+                    if socket.write_all(update.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(openai_sse_body(&["done"]).as_bytes()).await;
+            });
+            let mut models = vec![first];
+            if case != NoBackup {
+                models.push(model_at(&backup, "backup"));
+            }
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), models, GenerateParams::default(),
+            ).unwrap();
+            let sink = Arc::new(MemorySink::new());
+            let mut runner = AgentRunner::new(agent)
+                .with_sink(sink.clone())
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(case == Visible)));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
+            runner.stop_on_workflow_timeout(case != Unsafe);
+            runner.dispatch_deadline.as_mut().unwrap().content_idle = if case == Disabled {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(250)
+            };
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let result = tokio::time::timeout(Duration::from_secs(4),
+                probe.scope(runner.run_turn(&[Message::user("hi")], None))).await.unwrap();
+            let switched = sink.snapshot().iter().any(|e| matches!(e,
+                TraceEvent::ModelProgress { event, snapshot, .. }
+                    if event == "buffered_content_idle_fallback" && snapshot.content_bytes == 4));
+            assert_eq!(switched, case == Stalled, "{case:?} {result:?}");
+            assert_eq!(runner.progress_timeout_model(), switched.then_some("writer"));
+            match case {
+                Stalled => assert_eq!(result.unwrap(), "replacement"),
+                Active => assert_eq!(result.unwrap(), "texttexttexttexttexttextdone"),
+                _ => assert_eq!(result.unwrap(), "textdone"),
+            }
             server.await.unwrap();
         }
     }
@@ -10484,7 +10607,8 @@ mod tests {
             requests_started: std::sync::atomic::AtomicUsize::new(0),
             stop_on_timeout: false,
             reserve_for_fallback: false,
-            reasoning_timeout: Default::default(),
+            progress_timeout: Default::default(),
+            content_idle: workflow_content_idle(),
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(),

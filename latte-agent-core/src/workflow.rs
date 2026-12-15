@@ -6327,7 +6327,7 @@ pub struct AnswerLog {
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
     step_retry: Arc<parking_lot::Mutex<Option<crate::pending_ask::StepTimeoutRetry>>>,
-    // Fresh runners otherwise pay the same reasoning timeout on every
+    // Fresh runners otherwise pay the same model timeout on every
     // evidence/revision pass. Never persist or share this across runs.
     recovered_models: parking_lot::Mutex<HashMap<String, (u64, String)>>,
     resumed: bool,
@@ -13402,7 +13402,7 @@ async fn build_role_runner(
     }).filter(|&i| i > 0) {
         models[..=index].rotate_right(1);
         let _ = event_tx.send(ChatEvent::Status {
-            message: format!("{role_id} 本轮优先使用上次推理超时后成功接手的模型 {}", models[0].id),
+            message: format!("{role_id} 本轮优先使用上次模型输出超时后成功接手的模型 {}", models[0].id),
         });
     }
     // 动态预算要看到**解析后的模型窗口**（而不是配置里声明的字段值），
@@ -15036,7 +15036,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     if result.is_ok() && retry_enabled && inp.resolver.generation() == generation {
         if let Some(runner) = held_runner.as_ref() {
             let served = runner.agent().served_model_id();
-            if runner.reasoning_timeout_model().is_some_and(|id| id != served)
+            if runner.progress_timeout_model().is_some_and(|id| id != served)
                 || recovered.as_deref() == Some(served.as_str())
             {
                 inp.answer_log.recovered_models.lock()
