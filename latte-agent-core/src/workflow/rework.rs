@@ -214,12 +214,14 @@ pub(super) async fn loop_decision(
         .iter()
         .position(|s| s.id == target_id)
         .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
+    let round = if wf.name == "book_outline" && step.id == "review" {
+        let detail = if narrowed { "待修范围缩小，连续拒绝重新计数" } else { "连续拒绝" };
+        format!("第 {} 轮返工（{detail} {count}/{max}，累计拒绝 {}/10）", next.total, next.total)
+    } else {
+        format!("第 {count} 轮返工")
+    };
     let _ = ctx.event_tx.send(ChatEvent::Status {
-        message: format!(
-            "↩ 第 {count} 轮返工：step '{}' 产出未满足循环条件\
-             「{cond}」，跳回 '{target_id}' 重做",
-            step.id
-        ),
+        message: format!("↩ {round}，step '{}' 未满足「{cond}」，跳回 '{target_id}' 重做", step.id),
     });
     Ok(LoopNav::Rework(target_idx))
 }

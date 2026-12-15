@@ -597,6 +597,8 @@ enum ReviewSubmission {
     },
     Revise {
         #[serde(default)]
+        resolutions: Vec<Resolution>,
+        #[serde(default)]
         issues: Vec<Issue>,
         #[serde(default)]
         approved_articles: Vec<String>,
@@ -897,6 +899,7 @@ fn parse_review(
                     mut reason,
                     scope,
                     issues: blockers,
+                    resolutions: resolved,
                     conditions,
                 } => {
                     approved_articles = ids;
@@ -904,6 +907,7 @@ fn parse_review(
                         return Err("需修订时必须说明原因".into());
                     }
                     issues = blockers;
+                    resolutions = resolved;
                     for condition in conditions {
                         if !condition.trim().is_empty() {
                             write!(reason, "\n- {}", condition.trim()).unwrap();
@@ -1834,8 +1838,15 @@ fn canonical_review_sources(
 // blockers. Counting keys alone would reward swapping one issue for another.
 pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
     let Some(review) = outline_review_for(draft, verdict) else { return false };
-    let Some(scope) = review.articles.filter(|_| !review.approved && !review.evidence_only)
-        else { return false };
+    if review.approved || review.evidence_only {
+        return false;
+    }
+    if !review.resolutions.is_empty() {
+        return review::issue_ledger(draft)
+            .and_then(|ledger| ledger.narrowed(&review.issues, &review.resolutions))
+            .unwrap_or(false);
+    }
+    let Some(scope) = review.article_scope() else { return false };
     // Omitted decisions remain open even if the requested patch is smaller.
     let pending = review.ledger.map_or(scope, |ledger| ledger.open());
     let Some(previous) = revised_articles(draft) else { return false };
@@ -1945,8 +1956,23 @@ impl OutlineReview {
         self.evidence_only
     }
 
+    // "all" authorizes dependency edits, but does not imply a book-level
+    // change when every blocker names an article. Keep mixed, unstructured
+    // and legacy whole-book receipts conservative.
+    fn article_scope(&self) -> Option<Vec<String>> {
+        if self.articles.is_some() || self.issues.is_empty() {
+            return self.articles.clone();
+        }
+        let mut keys = BTreeSet::new();
+        for issue in &self.issues {
+            let (key, _) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+            keys.insert(key.to_owned());
+        }
+        Some(keys.into_iter().collect())
+    }
+
     fn repair_keys(&self, outline: &Outline) -> Vec<String> {
-        self.articles.clone().unwrap_or_else(|| {
+        self.article_scope().unwrap_or_else(|| {
             outline_articles(outline).map(|article| article.key.clone()).collect()
         })
     }
@@ -2094,8 +2120,10 @@ impl OutlineReview {
         let order = outline_articles(&outline)
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
-        let (instructions, input) = if self.articles.is_none() {
+        let (instructions, input) = if self.article_scope().is_none() {
             (r#"全书增量修订。仅按审阅意见返回补丁，不要重写整份大纲。顶层 articles 必填，只列变动的文章，无变动填 []。可选顶层 title、promise 修改书名和全书目标。原篇可按 key 修改 after 和 write_after，两者只可引用修改后排在前面的文章，未变字段省略。调整编章或顺序时才提供顶层 layout，格式与原 parts 相同，但每章 articles 仅填原文章 key 字符串数组。所有原篇必须各出现一次，新增文章另用 insertions。全书将重新审阅。"#, compact(&outline)?)
+        } else if self.articles.is_none() {
+            ("按阻断字段修订指定文章。仅在 issues 点名时修改 after 或 write_after，依赖只能指向前文。保留书名、全书目标和章节结构，不提交 layout。", compact(&selected)?)
         } else {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
@@ -2207,7 +2235,8 @@ impl OutlineReview {
         let Patch {
             title, promise, layout, articles, insertions,
         } = decode_patch::<Patch>(patch)?;
-        if !global && (title.is_some() || promise.is_some() || layout.is_some()) {
+        let book_level = global && self.article_scope().is_none();
+        if !book_level && (title.is_some() || promise.is_some() || layout.is_some()) {
             return Err("局部修订不能调整书名、全书目标或章节结构".into());
         }
         let original = global.then(|| json!(outline));
@@ -2221,7 +2250,7 @@ impl OutlineReview {
         if let Some(layout) = layout {
             outline.rearrange(layout)?;
         }
-        let structural = global || !insertions.is_empty();
+        let structural = book_level || !insertions.is_empty();
         if structural && self.citation_repair.is_some() {
             return Err("引用修复不能插入文章".into());
         }
@@ -2248,11 +2277,18 @@ impl OutlineReview {
         {
             if let Some((index, mut edit)) = patches.remove(&article.key) {
                 let mut changed_dependencies = false;
-                if global {
+                let allowed_dependency = |field: &str| {
+                    book_level || (global && self.issues.iter().any(|issue| {
+                        issue.target == format!("articles.{}.{field}", article.key)
+                    }))
+                };
+                if allowed_dependency("after") {
                     if let Some(after) = edit.after.take() {
                         changed_dependencies = after != article.after;
                         article.after = after;
                     }
+                }
+                if allowed_dependency("write_after") {
                     if let Some(write_after) = edit.write_after.take() {
                         changed_dependencies |= article.write_after.as_ref() != Some(&write_after);
                         article.write_after = Some(write_after);

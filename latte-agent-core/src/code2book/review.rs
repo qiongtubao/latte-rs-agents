@@ -115,7 +115,7 @@ impl ReviewRound {
                         && !r.needs_evidence()
                         && metadata[REVIEW_PARENT] == json!(r.base)
                         && revised.is_some()
-                        && revised == r.articles)
+                        && revised == r.article_scope())
             })
             .and_then(|r| r.ledger.as_ref());
         let ledger = versions(&outline)?.ledger(previous)?;
@@ -133,10 +133,10 @@ impl ReviewRound {
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
-        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
+        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
         focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。");
         if !self.issues.is_empty() {
-            focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.issues)));
+            focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.issues)));
         }
         focus
     }
@@ -151,7 +151,10 @@ impl ReviewRound {
         validate_issues(&review, draft, structured_revision)?;
         if review.approved {
             self.issues.verify(&review.resolutions)?;
+        } else if !review.resolutions.is_empty() {
+            self.issues.narrowed(&review.issues, &review.resolutions)?;
         }
+        let scope = review.article_scope();
         let (status, blocked) = if review.approved {
             (Status::Approved, BTreeSet::new())
         } else if review.needs_evidence() {
@@ -162,11 +165,12 @@ impl ReviewRound {
         } else {
             (
                 Status::NeedsRevision,
-                review
-                    .articles
-                    .as_ref()
+                scope.as_ref()
                     .unwrap_or(&self.targets)
                     .iter()
+                    // A global finding can reopen a previously approved key
+                    // outside this round. The mandatory edit changes its hash.
+                    .filter(|key| self.targets.contains(key))
                     .map(String::as_str)
                     .collect(),
             )

@@ -163,6 +163,9 @@ pub(crate) struct Resolution {
 #[derive(Debug, Serialize, Deserialize)]
 struct Change {
     id: usize,
+    // The first id in this patch. Older entries lack a proven batch boundary.
+    #[serde(default)]
+    batch: usize,
     issue: Issue,
     before: serde_json::Value,
     after: serde_json::Value,
@@ -195,6 +198,7 @@ impl IssueLedger {
                 return Err(format!("问题 {} 的 {target} 被还原到被拒版本", entry.id));
             }
         }
+        let batch = self.0.len() + 1;
         let mut unchanged = Vec::new();
         for issue in issues {
             let target = &issue.target;
@@ -206,6 +210,7 @@ impl IssueLedger {
             }
             self.0.push(Change {
                 id: self.0.len() + 1,
+                batch,
                 issue: issue.clone(),
                 before: old.clone(),
                 after: new.clone(),
@@ -217,13 +222,40 @@ impl IssueLedger {
         Ok(self)
     }
 
-    pub(crate) fn verify(&self, resolutions: &[Resolution]) -> Result<(), String> {
+    fn pending(&self, resolutions: &[Resolution]) -> Result<BTreeSet<usize>, String> {
         let mut pending = self.0.iter().map(|e| e.id).collect::<BTreeSet<_>>();
         for item in resolutions {
             if item.evidence.trim().is_empty() || !pending.remove(&item.id) {
                 return Err(format!("问题 {} 缺少验收依据、编号重复或不存在", item.id));
             }
         }
+        Ok(pending)
+    }
+
+    // Only credit removal of previously blocked fields in the latest patch.
+    // A partial resolution adjusts retry accounting, never final approval.
+    pub(crate) fn narrowed(
+        &self,
+        issues: &[Issue],
+        resolutions: &[Resolution],
+    ) -> Result<bool, String> {
+        let pending = self.pending(resolutions)?;
+        let targets: BTreeSet<_> = issues.iter().map(|i| i.target.as_str()).collect();
+        if self.0.iter().any(|e| !pending.contains(&e.id) && targets.contains(e.issue.target.as_str())) {
+            return Err("同一字段不能同时标记为已解决和待修订".into());
+        }
+        let Some(batch) = self.0.last().map(|e| e.batch).filter(|b| *b != 0) else {
+            return Ok(false);
+        };
+        let latest = self.0.iter().filter(|e| e.batch == batch);
+        let prior: BTreeSet<_> = latest.clone().map(|e| e.issue.target.as_str()).collect();
+        Ok(!targets.is_empty() && targets.len() < prior.len() && targets.is_subset(&prior)
+            && latest.filter(|e| !targets.contains(e.issue.target.as_str()))
+                .all(|e| !pending.contains(&e.id)))
+    }
+
+    pub(crate) fn verify(&self, resolutions: &[Resolution]) -> Result<(), String> {
+        let pending = self.pending(resolutions)?;
         if !pending.is_empty() {
             return Err(format!("pass 缺少阻断问题 {pending:?} 的 resolutions，请逐项填写 id 和 evidence"));
         }

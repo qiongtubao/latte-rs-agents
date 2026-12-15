@@ -1648,6 +1648,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dependency_only_global_patch_retains_independent_approvals() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let survey = survey(cwd, "").await.unwrap();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let mut reader = article("reader", 2, &["state"]);
+        reader["after"] = json!(["next"]);
+        let mut writer = article("writer", 3, &["state"]);
+        writer["write_after"] = json!(["reader"]);
+        let draft = json!({"title":"跟踪请求","promise":"跟踪入口","parts":[
+            {"title":"开始","goal":"运行","chapters":[
+                {"key":"chapter-1","title":"第一章","goal":"复现","articles":[
+                    first,article("next", 8, &["state"]),reader,writer,article("last", 1, &["result"])]}
+            ]}
+        ]}).to_string();
+        let round = ReviewRound::new(&draft, None).unwrap();
+        let mut reject = json!({"status":"revise","scope":"all","reason":"第二篇先学入口",
+            "issues":[{"target":"articles.next.after","requirement":"第二篇需要入口"}],
+            "approved_articles":["open","reader","writer","last"]});
+        let receipt = round.bind(&reject.to_string(), &draft).unwrap();
+        let repair = outline_review_for(&draft, &receipt).unwrap();
+        let apply = |patch: Value| {
+            repair.apply(cwd, &draft, &survey, &patch.to_string(), &Default::default(), None)
+        };
+        let patch = json!({"articles":[{"key":"next","after":["open"]}]});
+        let mut bad = patch.clone();
+        bad["articles"][0]["write_after"] = json!(["open"]);
+        assert!(apply(bad).unwrap_err().contains("只读依赖"));
+        let mut bad = patch.clone();
+        bad["title"] = json!("无关改动");
+        assert!(apply(bad).is_err());
+        let next = apply(patch).unwrap();
+        let resumed = ReviewRound::new(&next, Some(&receipt)).unwrap();
+        assert_eq!(resumed.targets, ["next", "reader", "writer"]);
+        assert_eq!(ReviewRound::new(&next, None).unwrap().targets.len(), 5);
+        let pass = json!({"status":"pass","reason":"已核对先修关系","approved_articles":resumed.targets,
+            "resolutions":[{"id":1,"evidence":"第二篇已要求先读入口"}]});
+        let approved = resumed.bind(&pass.to_string(), &next).unwrap();
+        assert!(outline_review_for(&next, &approved).unwrap().complete_for(&next));
+
+        reject["approved_articles"] = json!(["open","next"]);
+        assert!(round.bind(&reject.to_string(), &draft).is_err());
+        reject["approved_articles"] = json!(["open"]);
+        let partial = round.bind(&reject.to_string(), &draft).unwrap();
+        assert!(ReviewRound::new(&next, Some(&partial)).unwrap().targets.contains(&"last".into()));
+        reject["issues"][0]["target"] = json!("promise");
+        assert!(round.bind(&reject.to_string(), &draft).is_err());
+    }
+
+    #[tokio::test]
     async fn whole_book_blockers_survive_revision_supplement_and_resume() {
         let dir = fixture();
         let cwd = dir.path();
@@ -1685,6 +1736,26 @@ mod tests {
             "requests":[{"article":"open","symbol":"main"}]});
         let evidence = review.bind(&more.to_string(), &next).unwrap();
         let resumed = ReviewRound::new(&next, Some(&evidence)).unwrap();
+        let mut remaining = json!({"status":"revise","reason":"目标仍过宽","scope":"all",
+            "issues":[reject["issues"][0]]});
+        let decision = |value: &Value| resumed.bind(&value.to_string(), &next).unwrap();
+        assert!(!review_narrowed(&next, &decision(&remaining)));
+        remaining["resolutions"] = json!([{"id":2,"evidence":"第二篇已依赖入口"}]);
+        let progress = decision(&remaining);
+        assert!(review_narrowed(&next, &progress));
+        assert_eq!(review_streak(&[
+            ("draft".into(), None, next.clone()),
+            ("review".into(), None, evidence.clone()),
+            ("review".into(), None, progress.clone()),
+        ], 3), 1);
+        assert!(!review_narrowed(&draft, &progress));
+        remaining["issues"][0]["target"] = json!("title");
+        assert!(!review_narrowed(&next, &decision(&remaining)));
+        remaining["issues"][0]["target"] = json!("articles.next.after");
+        assert!(resumed.bind(&remaining.to_string(), &next).is_err());
+        remaining["resolutions"][0]["id"] = json!(99);
+        assert!(resumed.bind(&remaining.to_string(), &next).is_err());
+
         let mut pass = json!({"status":"pass","reason":"确认完成","approved_articles":resumed.targets});
         assert!(resumed.bind(&pass.to_string(), &next).unwrap_err().contains("resolutions"));
         for bad in [
