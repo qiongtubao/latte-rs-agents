@@ -16168,7 +16168,7 @@ async fn run_workflow_serial(
                 } else {
                     prior_outline.map_or_else(Default::default, |draft| crate::code2book::EvidenceInventory::from_draft(draft))
                 };
-                let scoped_prompt = if let (Some(review), Some(draft), Some(survey)) =
+                let patch_prompt = if let (Some(review), Some(draft), Some(survey)) =
                     (outline_review.as_ref(), prior_outline, vars.get("survey"))
                 {
                     match review.repair_prompt(&ctx.cwd, draft, survey, vars.get("outline_evidence").map(String::as_str), &book_evidence) {
@@ -16198,21 +16198,15 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
-                let scoped_outline_repair = scoped_prompt.is_some();
+                let outline_patch = patch_prompt.is_some();
                 let mut clean_prompt = wf.render_task(step, &step_vars);
                 if book_review {
                     clean_prompt.push_str(&crate::code2book::review_constraints());
                 }
-                if let Some(scoped_prompt) = scoped_prompt {
-                    clean_prompt = scoped_prompt;
-                } else if book_draft && outline_review.is_some() {
-                    if let Some(survey) = vars.get("survey") {
-                        match book_evidence.whole_outline_prompt(&ctx.cwd, survey) {
-                            Ok(evidence) if !evidence.is_empty() => clean_prompt.push_str(&format!("\n\n{evidence}")),
-                            Ok(_) => {}
-                            Err(error) => return WfOutcome::step_failed(&step.id, error),
-                        }
-                    }
+                if let Some(patch_prompt) = patch_prompt {
+                    clean_prompt = patch_prompt;
+                } else if outline_review.is_some() {
+                    return WfOutcome::step_failed(&step.id, "缺少大纲修订所需的原稿或源码快照");
                 }
                 if let Some(pin) = &slug_pin {
                     clean_prompt = format!(
@@ -16242,11 +16236,11 @@ async fn run_workflow_serial(
                             clean_prompt =
                                 format!("{clean_prompt}\n\n{}", resume_failure_feedback(&failure));
                         }
-                    } else if scoped_outline_repair {
+                    } else if outline_patch {
                         // Each retry is a fresh delegate. Keep the scoped evidence
                         // and the failed step's diagnostic, without inviting new tools.
                         clean_prompt.push_str(&format!(
-                            "\n\n上次局部修订未完成，诊断信息仅供排错：{}。仍按本轮待修范围和原草稿提交完整局部补丁，不要扩大范围。",
+                            "\n\n上次大纲修订未完成，诊断信息仅供排错：{}。仍按本轮待修范围和原草稿提交完整修订补丁，不要扩大范围。",
                             serde_json::json!(output_excerpt(&failure.reason, 1500)),
                         ));
                     } else {
@@ -16263,9 +16257,7 @@ async fn run_workflow_serial(
                 // = 渲染后的 task + 上轮审查反馈（loop step 的产出）。
                 if step_transcript.is_empty() {
                     let feedback = pending_feedback.take();
-                    if let Some(review) = outline_review.as_ref().filter(|_| !scoped_outline_repair) {
-                        base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{}", review.feedback());
-                    } else if let Some(feedback) = feedback.filter(|_| !scoped_outline_repair) {
+                    if let Some(feedback) = feedback.filter(|_| !outline_patch) {
                         base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{feedback}");
                     }
                 }
@@ -16337,7 +16329,7 @@ async fn run_workflow_serial(
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
-                    if scoped_outline_repair {
+                    if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
                         let draft = prior_outline.expect("scoped draft").clone();
                         let survey = vars["survey"].clone();
@@ -17062,7 +17054,7 @@ async fn run_workflow_serial(
                             }
                         }
                     }
-                    if scoped_outline_repair {
+                    if outline_patch {
                         let repair = outline_review.as_ref().expect("scoped outline review");
                         let draft = prior_outline.expect("scoped outline draft");
                         let survey = vars.get("survey").expect("scoped outline survey");
@@ -17070,7 +17062,7 @@ async fn run_workflow_serial(
                             Ok(merged) => response = merged,
                             Err(error) if attempt < step.max_retries => {
                                 attempt += 1;
-                                prompt = format!("{full_prompt}\n\n补丁未通过校验：{error}。上次补丁整批未写入，仍以原草稿为准。请保留上次有效的修改和引文，连同修正后的内容一起重新提交局部补丁。");
+                                prompt = format!("{full_prompt}\n\n补丁未通过校验：{error}。上次补丁整批未写入，仍以原草稿为准。请保留上次有效的修改和引文，连同修正后的内容一起重新提交修订补丁。");
                                 continue;
                             }
                             Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),

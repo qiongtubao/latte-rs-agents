@@ -170,6 +170,57 @@ struct Coverage {
     observe: String,
 }
 
+// A structural revision may move articles, but it never supplies replacement
+// bodies. Consume each key exactly once on the unpublished candidate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartLayout {
+    title: String,
+    goal: String,
+    chapters: Vec<ChapterLayout>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChapterLayout {
+    key: String,
+    title: String,
+    goal: String,
+    articles: Vec<String>,
+}
+
+impl Outline {
+    fn rearrange(&mut self, layout: Vec<PartLayout>) -> Result<(), String> {
+        let mut existing = std::mem::take(&mut self.parts)
+            .into_iter()
+            .flat_map(|part| part.chapters)
+            .flat_map(|chapter| chapter.articles)
+            .map(|article| (article.key.clone(), article))
+            .collect::<BTreeMap<_, _>>();
+        for part in layout {
+            let mut chapters = Vec::new();
+            for chapter in part.chapters {
+                let mut articles = Vec::new();
+                for key in chapter.articles {
+                    articles.push(existing.remove(&key)
+                        .ok_or_else(|| format!("layout 中的文章 {key} 未知或重复"))?);
+                }
+                chapters.push(Chapter {
+                    key: chapter.key,
+                    title: chapter.title,
+                    goal: chapter.goal,
+                    articles,
+                });
+            }
+            self.parts.push(Part { title: part.title, goal: part.goal, chapters });
+        }
+        if let Some(key) = existing.keys().next() {
+            return Err(format!("layout 缺少原文章 {key}"));
+        }
+        Ok(())
+    }
+}
+
 impl Article {
     fn merge_coverage(
         &self,
@@ -1864,8 +1915,10 @@ impl OutlineReview {
         self.evidence_only
     }
 
-    pub(crate) fn feedback(&self) -> &str {
-        &self.reason
+    fn repair_keys(&self, outline: &Outline) -> Vec<String> {
+        self.articles.clone().unwrap_or_else(|| {
+            outline_articles(outline).map(|article| article.key.clone()).collect()
+        })
     }
 
     pub(crate) async fn collect_evidence(
@@ -1923,10 +1976,11 @@ impl OutlineReview {
         evidence: Option<&str>,
         inventory: &EvidenceInventory,
     ) -> Result<Option<String>, String> {
-        let Some(keys) = self.articles.as_ref().filter(|_| !self.approved) else {
+        if self.approved || self.evidence_only {
             return Ok(None);
-        };
+        }
         let outline: Outline = decode(draft)?;
+        let keys = &self.repair_keys(&outline);
         let survey: Survey = decode(survey)?;
         let selected = outline_articles(&outline)
             .filter(|article| keys.contains(&article.key))
@@ -2010,15 +2064,20 @@ impl OutlineReview {
         let order = outline_articles(&outline)
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
+        let (instructions, input) = if self.articles.is_none() {
+            (r#"全书增量修订。仅按审阅意见返回补丁，不要重写整份大纲。顶层 articles 必填，只列变动的文章，无变动填 []。可选顶层 title、promise 修改书名和全书目标。原篇可按 key 修改 after 和 write_after，两者只可引用修改后排在前面的文章，未变字段省略。调整编章或顺序时才提供顶层 layout，格式与原 parts 相同，但每章 articles 仅填原文章 key 字符串数组。所有原篇必须各出现一次，新增文章另用 insertions。全书将重新审阅。"#, compact(&outline)?)
+        } else {
+            ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
+        };
         Ok(Some(format!(
-            "仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
-            compact(&selected)?,
+            input,
             compact(&snippets)?,
             compact(&bodies)?,
             compact(&files)?,
-            inventory.prompt(cwd, &survey.revision, Some(keys))?,
+            inventory.prompt(cwd, &survey.revision, keys)?,
             self.reason,
             planning::INSERT_GUIDE,
             outline.promise
@@ -2034,8 +2093,8 @@ impl OutlineReview {
         inventory: &EvidenceInventory,
         review_evidence: Option<&str>,
     ) -> Result<String, String> {
-        if self.articles.is_none() {
-            return Err("缺少局部修订范围".into());
+        if self.evidence_only {
+            return Err("补证回执不能用于修订".into());
         }
         if self.approved || self.base != outline_version(draft) {
             return Err("修订对应的草稿版本已变化".into());
@@ -2072,7 +2131,7 @@ impl OutlineReview {
         mut retained: ReviewSources,
         sources: &mut CheckedCitations,
     ) -> Result<String, String> {
-        let scope = self.articles.as_ref().ok_or("缺少局部修订范围")?;
+        let global = self.articles.is_none();
         // A writer may echo the selected article, including its read-only
         // dependencies. Explicit null is not an omitted array.
         fn echoed_dependencies<'de, D: serde::Deserializer<'de>>(
@@ -2083,6 +2142,9 @@ impl OutlineReview {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Patch {
+            title: Option<String>,
+            promise: Option<String>,
+            layout: Option<Vec<PartLayout>>,
             articles: Vec<ArticlePatch>,
             #[serde(default)]
             insertions: Vec<planning::Insertion>,
@@ -2104,6 +2166,7 @@ impl OutlineReview {
             coverage: Option<Value>,
         }
         let mut outline: Outline = decode(draft)?;
+        let scope = &self.repair_keys(&outline);
         let findings = if self.gap_repair.is_none() && self.citation_repair.is_none() {
             line_findings(&outline, &self.reason, Some(scope))?
         } else {
@@ -2111,10 +2174,22 @@ impl OutlineReview {
         };
         let mut patches = BTreeMap::new();
         let Patch {
-            articles,
-            insertions,
+            title, promise, layout, articles, insertions,
         } = decode_patch::<Patch>(patch)?;
-        let structural = !insertions.is_empty();
+        if !global && (title.is_some() || promise.is_some() || layout.is_some()) {
+            return Err("局部修订不能调整书名、全书目标或章节结构".into());
+        }
+        let original = global.then(|| json!(outline));
+        if let Some(title) = title {
+            outline.title = title;
+        }
+        if let Some(promise) = promise {
+            outline.promise = promise;
+        }
+        if let Some(layout) = layout {
+            outline.rearrange(layout)?;
+        }
+        let structural = global || !insertions.is_empty();
         if structural && self.citation_repair.is_some() {
             return Err("引用修复不能插入文章".into());
         }
@@ -2140,6 +2215,17 @@ impl OutlineReview {
             .flat_map(|chapter| &mut chapter.articles)
         {
             if let Some((index, mut edit)) = patches.remove(&article.key) {
+                let mut changed_dependencies = false;
+                if global {
+                    if let Some(after) = edit.after.take() {
+                        changed_dependencies = after != article.after;
+                        article.after = after;
+                    }
+                    if let Some(write_after) = edit.write_after.take() {
+                        changed_dependencies |= article.write_after.as_ref() != Some(&write_after);
+                        article.write_after = Some(write_after);
+                    }
+                }
                 for (field, echoed, original) in [
                     ("after", edit.after.as_deref(), article.after.as_slice()),
                     (
@@ -2223,7 +2309,7 @@ impl OutlineReview {
                 } else {
                     false
                 };
-                if !changes_content && !changed_coverage {
+                if !changes_content && !changed_coverage && !changed_dependencies {
                     return Err(format!("文章 {} 没有发生修订", article.key));
                 }
             }
@@ -2251,6 +2337,9 @@ impl OutlineReview {
             }
         }
         planning::insert(&mut outline, allowed, insertions)?;
+        if original.is_some_and(|before| before == json!(outline)) {
+            return Err("全书补丁没有发生修订".into());
+        }
         if let Some(gaps) = &self.gap_repair {
             validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;
             gaps.validate_progress(survey, &outline, draft, &changed)?;
@@ -2724,12 +2813,12 @@ impl EvidenceInventory {
         &self,
         cwd: &Path,
         revision: &str,
-        keys: Option<&[String]>,
+        keys: &[String],
     ) -> Result<String, String> {
         let mut result = BTreeMap::new();
         let mut remaining = MAX_REPAIR_SOURCE_BYTES;
         for (key, sources) in &self.0 {
-            if keys.is_some_and(|keys| !keys.contains(key)) {
+            if !keys.contains(key) {
                 continue;
             }
             let mut snippets = Vec::new();
@@ -2759,17 +2848,6 @@ impl EvidenceInventory {
             }
         }
         compact(&result)
-    }
-
-    pub(crate) fn whole_outline_prompt(&self, cwd: &Path, survey: &str) -> Result<String, String> {
-        if self.0.is_empty() {
-            return Ok(String::new());
-        }
-        let survey: Survey = decode(survey)?;
-        Ok(format!(
-            "补充的固定版本证据按文章 key 授权，引用时保留对应 key。\n{}",
-            self.prompt(cwd, &survey.revision, None)?
-        ))
     }
 }
 

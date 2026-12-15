@@ -225,6 +225,13 @@ class Mock(BaseHTTPRequestHandler):
                 broken["coverage"]["contrast"]["observe"] = ""
                 edits.append({key: broken[key] for key in ("key", "coverage")})
             content = json.dumps({"articles": edits}, ensure_ascii=False)
+        elif "全书增量修订" in prompt:
+            self.counts["global-patch"] += 1
+            assert "改成从 Chat 到看板" in prompt and "读完能掌握各个模块" in prompt
+            assert all(lesson[1] in prompt for lesson in LESSONS)
+            outline = book_fixture(independent=not self.server.fail_first_review)
+            content = json.dumps(dict(title=outline["title"], promise=outline["promise"],
+                                      articles=[]), ensure_ascii=False)
         elif "仅修订审阅点名的文章" in prompt:
             self.counts["outline-patch"] += 1
             lesson = LESSONS[1]
@@ -266,7 +273,7 @@ class Mock(BaseHTTPRequestHandler):
                 if self.counts["outline-patch"] == 2:
                     repair["after"] = []
                 elif self.counts["outline-patch"] == 3:
-                    assert "上次局部修订未完成" in prompt and "after 为只读依赖" in prompt
+                    assert "上次大纲修订未完成" in prompt and "after 为只读依赖" in prompt
             # Report a broader patch once and require the engine to reject it.
             if self.counts["outline-patch"] == (3 if getattr(self.server, "timeout_first_patch", False) else 1):
                 extra = LESSONS[0]
@@ -287,7 +294,7 @@ class Mock(BaseHTTPRequestHandler):
             elif self.counts["outline"] == 2:
                 outline["title"] = "从零读懂 Latte Agent 整个项目"
                 outline["promise"] = "读完能掌握各个模块、插件扩展和工作流执行全过程。"
-            elif not self.server.fail_first_review:
+            if self.counts["outline"] == 2 and not self.server.fail_first_review:
                 del outline["parts"][1]["chapters"][0]["articles"][0]["coverage"]["contrast"]
                 del outline["parts"][1]["chapters"][1]["articles"][0]["coverage"]["contrast"]
             content = json.dumps(outline, ensure_ascii=False)
@@ -766,7 +773,7 @@ tools = ["read"]
                     cwd=cwd, check=True,
                 )
                 book = web_flow(args.bin.resolve(), cwd, models, env, book_store)
-                assert Mock.counts["existing-outline"] == 3, Mock.counts
+                assert Mock.counts["existing-outline"] == 2, Mock.counts
                 assert outline_input.read_text() == previous
             else:
                 # A mistyped checkpoint is a local error even when stdin is piped.
@@ -901,7 +908,8 @@ tools = ["read"]
                     expected = {p: d for p, d in delivery["pages"].items() if fmt == "both" or p.endswith(".md")}
                     assert report["pages"] == expected
             assert before_export == {k: v for k, v in Mock.counts.items() if k != "other"}, Mock.counts
-            assert Mock.counts["graph"] and Mock.counts["outline"] == 3, Mock.counts
+            assert Mock.counts["graph"] and Mock.counts["outline"] == 2, Mock.counts
+            assert Mock.counts["global-patch"] == 1, Mock.counts
             assert Mock.counts["gap-patch"] == (0 if args.web else 3), Mock.counts
             assert Mock.counts["outline-review"] == (10 if args.web else 4), Mock.counts
             assert Mock.counts["outline-patch"] == (4 if args.web else 2 + int(server.fail_dependency_edit)), Mock.counts

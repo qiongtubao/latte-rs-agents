@@ -1646,6 +1646,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_patch_preserves_articles_and_rechecks_structure_and_dependencies() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let survey = survey(cwd, "").await.unwrap();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let draft = json!({"title":"跟踪请求","promise":"跟踪 main 的流程","parts":[
+            {"title":"开始","goal":"运行","chapters":[
+                {"key":"chapter-1","title":"第一章","goal":"复现","articles":[
+                    first,article("next", 8, &["state"]),article("last", 1, &["result"])]}
+            ]}
+        ]}).to_string();
+        let receipt = bind_outline_review(
+            r#"{"status":"revise","scope":"all","reason":"调整实验顺序，修订先修关系"}"#,
+            &draft,
+        ).unwrap();
+        let review = outline_review_for(&draft, &receipt).unwrap();
+        let apply = |patch: Value| {
+            review.apply(cwd, &draft, &survey, &patch.to_string(), &Default::default(), None)
+        };
+        let original: Outline = decode(&draft).unwrap();
+        let updated = apply(json!({"promise":"验证请求如何进入程序","articles":[]})).unwrap();
+        assert_eq!(decode::<Outline>(&updated).unwrap().parts, original.parts);
+        assert!(revised_articles(&updated).is_none());
+        assert!(outline_review_for(&updated, &receipt).is_none());
+        assert!(apply(json!({"articles":[]})).is_err());
+        assert!(apply(json!({"articles":[{"key":"next","after":["last"]}]})).is_err());
+        let mut patch = json!({"articles":[{"key":"next","after":["last"],"write_after":["open"]}],
+            "layout":[{"title":"开始","goal":"运行","chapters":[
+                {"key":"chapter-1","title":"第一章","goal":"复现","articles":["open","last","next"]}
+            ]}]});
+        let moved = apply(patch.clone()).unwrap();
+        let moved: Outline = decode(&moved).unwrap();
+        let articles = &moved.parts[0].chapters[0].articles;
+        assert_eq!(articles[1], original.parts[0].chapters[0].articles[2]);
+        assert_eq!(articles[2].after, ["last"]);
+        assert_eq!(articles[2].writing_dependencies(), ["open"]);
+        for invalid in [json!(["open","next"]), json!(["open","next","next"]),
+                        json!(["open","last","unknown"])] {
+            patch["layout"][0]["chapters"][0]["articles"] = invalid;
+            assert!(apply(patch.clone()).unwrap_err().contains("layout"));
+        }
+        let local = bind_outline_review(
+            r#"{"status":"revise","scope":["next"],"reason":"修订说明"}"#,
+            &draft,
+        ).unwrap();
+        let local = outline_review_for(&draft, &local).unwrap();
+        assert!(local.apply(cwd, &draft, &survey,
+            r#"{"title":"越权修改","articles":[{"key":"next","title":"修改"}]}"#,
+            &Default::default(), None).is_err());
+    }
+
+    #[tokio::test]
     async fn citation_repair_is_pinned_and_cannot_rewrite_other_fields() {
         let dir = fixture();
         let cwd = dir.path();
