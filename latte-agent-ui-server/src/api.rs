@@ -2740,12 +2740,14 @@ async fn spawn_workflow_resume_for_choice(
     {
         return Err(ApiError { status: 409, message: "workflow is waiting for a user answer".into() });
     }
-    let ckpt = load_checkpoint(&cwd, &wf_id).map_err(ApiError::not_found)?;
+    let mut ckpt = load_checkpoint(&cwd, &wf_id).map_err(ApiError::not_found)?;
     let wf = load_workflow(&ckpt.workflow_name, &cwd)
         .or_else(|_| load_workflow(&ckpt.workflow_name, &b.cwd))
         .map_err(ApiError::not_found)?;
 
     let (merged_cfg, advisor_gate) = b.workflow_cfg_snapshot();
+    ckpt.recover_legacy_exports(&cwd, &wf, topic.as_deref().unwrap_or_default())
+        .map_err(|message| ApiError { status: 409, message })?;
     latte_agent_core::workflow::validate_parallel_launch(&wf, &ckpt, &merged_cfg)
         .map_err(|message| ApiError { status: 409, message })?;
     let resume_topic = topic.as_deref().filter(|topic| !topic.trim().is_empty())

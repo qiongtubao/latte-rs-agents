@@ -5068,6 +5068,10 @@ struct NestedCheckpoint {
 
 impl NestedCheckpoint {
     fn checked_topic(&self, cwd: &Path, name: &str, task: &str) -> Result<String, String> {
+        self.checked_child(cwd, name, task).map(|child| child.topic)
+    }
+
+    fn checked_child(&self, cwd: &Path, name: &str, task: &str) -> Result<CheckpointState, String> {
         let id = &self.child_wf_id;
         let child = load_checkpoint(cwd, id)?;
         if child.workflow_name != name {
@@ -5080,7 +5084,18 @@ impl NestedCheckpoint {
         if !matches {
             return Err(format!("嵌套断点 {id} 的任务输入已变化，无法复用旧结果。请恢复原任务或启动新流程"));
         }
-        Ok(child.topic)
+        Ok(child)
+    }
+}
+
+impl WorkflowDef {
+    fn nested_task(&self, step: &WorkflowStepDef, vars: &HashMap<String, String>) -> String {
+        if step.task_text().trim().is_empty() {
+            return vars.get("topic").cloned().unwrap_or_default();
+        }
+        let mut step_vars = vars.clone();
+        step_vars.insert("step_id".into(), step.id.clone());
+        self.render_task(step, &step_vars)
     }
 }
 
@@ -5110,6 +5125,14 @@ impl NestedResume {
                 },
             },
         }
+    }
+}
+
+fn nested_definition(cwd: &Path, source_dir: Option<&Path>, name: &str) -> Result<WorkflowDef, String> {
+    let sibling = source_dir.map(|dir| dir.join(format!("{name}.toml")));
+    match sibling.filter(|path| path.exists()) {
+        Some(path) => read_workflow_file(&path),
+        None => load_workflow(name, cwd),
     }
 }
 
@@ -5165,13 +5188,7 @@ fn run_nested_workflow(
             .root_wf_id
             .clone()
             .unwrap_or_else(|| parent_wf_id.clone());
-        let sibling = source_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{name}.toml")));
-        let mut wf = match sibling.filter(|path| path.exists()) {
-            Some(path) => read_workflow_file(&path),
-            None => load_workflow(&name, &ctx.cwd),
-        }
+        let mut wf = nested_definition(&ctx.cwd, source_dir.as_deref(), &name)
         .map_err(|e| {
             let available = list_workflows(&ctx.cwd)
                 .iter()
@@ -5961,6 +5978,8 @@ pub struct CheckpointState {
     pub workflow_name: String,
     pub topic: String,
     nested: HashMap<String, NestedCheckpoint>,
+    // Old parents logged Nested before Step but omitted the exported values.
+    completed_children: HashMap<usize, NestedCheckpoint>,
     // Indexed by completion record, since rework may repeat a step.
     exports: HashMap<usize, StepExports>,
     /// Completed steps in completion order: (step_id, output_key, output).
@@ -6188,6 +6207,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
     let mut nested = HashMap::new();
+    let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut loop_iters: HashMap<String, LoopProgress> =
@@ -6251,10 +6271,12 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 exports: saved,
                 ..
             } => {
+                let binding = nested.remove(&step_id);
                 if let Some(saved) = saved {
                     exports.insert(completed.len(), saved);
+                } else if let Some(binding) = binding {
+                    completed_children.insert(completed.len(), binding);
                 }
-                nested.remove(&step_id);
                 completed.push((step_id, output_key, output));
             }
             CheckpointRecord::Answer {
@@ -6306,6 +6328,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
         nested,
+        completed_children,
         exports,
         workflow_name,
         topic,
@@ -12218,6 +12241,7 @@ async fn run_workflow_inner(
         {
             return Err("任务产物范围已变化，无法复用暂存草稿".into());
         }
+        state.recover_legacy_exports(&ctx.cwd, wf, &topic)?;
         validate_parallel_launch(wf, &state, &ctx.merged)?;
         if ctx.root_wf_id.is_none() {
             reconciled_command_step = validate_reconciled_command(&ctx.cwd, rid, wf, &state, &topic)?;
@@ -16083,14 +16107,7 @@ async fn run_workflow_serial(
             // Nested workflow step: run the named workflow with the
             // rendered task as its topic; bind its final output.
             if let Some(nested_name) = step.workflow.clone() {
-                let mut step_vars = vars.clone();
-                step_vars.insert("step_id".into(), step.id.clone());
-                // 空 task = 组合场景：把父 workflow 的 topic 原样透传。
-                let nested_topic = if step.task_text().trim().is_empty() {
-                    vars.get("topic").cloned().unwrap_or_default()
-                } else {
-                    wf.render_task(step, &step_vars)
-                };
+                let nested_topic = wf.nested_task(step, &vars);
                 let parent_failure = resume_failure.take_if(|failure| {
                     failure.step_id.as_deref() == Some(step.id.as_str())
                 });
@@ -17862,14 +17879,7 @@ async fn run_dag_step(
     // Nested workflow step: run the named workflow with the rendered
     // task as its topic; bind its final output to output_key.
     if let Some(nested_name) = &step.workflow {
-        let mut step_vars = inp.vars.clone();
-        step_vars.insert("step_id".into(), step.id.clone());
-        // 空 task = 组合场景：把父 workflow 的 topic 原样透传。
-        let nested_topic = if step.task_text().trim().is_empty() {
-            inp.vars.get("topic").cloned().unwrap_or_default()
-        } else {
-            inp.wf.render_task(step, &step_vars)
-        };
+        let nested_topic = inp.wf.nested_task(step, &inp.vars);
         let ctx = WorkflowRunContext {
             merged: inp.merged.clone(),
             resolver: inp.resolver.clone(),
@@ -28879,7 +28889,7 @@ output_key = "final"
         server: &wiremock::MockServer,
         evidence: &str,
     ) {
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let path = std::fs::read_dir(checkpoint_dir(&ctx.cwd)).unwrap()
                 .flatten().map(|entry| entry.path())
                 .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl")
@@ -28888,17 +28898,41 @@ output_key = "final"
             let id = path.file_stem().unwrap().to_str().unwrap();
             // Interrupt after the child returns, before its parent reviews.
             let raw = std::fs::read_to_string(&path).unwrap();
-            let kept = raw.lines().filter(|line| {
-                serde_json::from_str::<serde_json::Value>(line).unwrap()["step_id"] != "review"
+            let kept = raw.lines().filter_map(|line| {
+                let mut row = serde_json::from_str::<serde_json::Value>(line).unwrap();
+                if row["step_id"] == "review" {
+                    return None;
+                }
+                if attempt == 0 {
+                    // Simulate older parents that only retained the child ID.
+                    row.as_object_mut().unwrap().remove("exports");
+                    if wf.uses_dependency_dag() {
+                        row.as_object_mut().unwrap().remove("input_digest");
+                    }
+                }
+                Some(row.to_string())
             }).collect::<Vec<_>>().join("\n");
-            std::fs::write(&path, format!("{kept}\n")).unwrap();
+            let interrupted = format!("{kept}\n");
+            std::fs::write(&path, &interrupted).unwrap();
             let mut state = load_checkpoint(&ctx.cwd, id).unwrap();
+            if attempt == 0 {
+                assert!(state.validate_exports(wf).is_err());
+                assert!(state.recover_legacy_exports(&ctx.cwd, wf, "另一主题").is_err());
+                let mut mismatch = load_checkpoint(&ctx.cwd, id).unwrap();
+                mismatch.completed[0].2.push_str(" changed");
+                assert!(mismatch.recover_legacy_exports(&ctx.cwd, wf, "").is_err());
+                state.recover_legacy_exports(&ctx.cwd, wf, "").unwrap();
+            } else {
+                // A second interruption must not require the old child again.
+                assert!(state.completed_children.is_empty());
+            }
             state.validate_exports(wf).unwrap();
             state.exports.clear();
             assert!(state.validate_exports(wf).is_err(), "missing evidence must not be silently accepted");
 
             let before = server.received_requests().await.unwrap().len();
             run_workflow_resume(wf, "", ctx, id).await.expect("resume review");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), interrupted);
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), before + 1, "child must not run again");
             let body = String::from_utf8_lossy(&requests[before].body);

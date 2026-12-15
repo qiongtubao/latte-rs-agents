@@ -52,6 +52,107 @@ impl StepExports {
 }
 
 impl CheckpointState {
+    /// Upgrade only the in-memory state. The successor will save the
+    /// recovered values atomically with the parent step's primary result.
+    pub fn recover_legacy_exports(
+        &mut self,
+        cwd: &Path,
+        wf: &WorkflowDef,
+        topic: &str,
+    ) -> Result<(), String> {
+        if self.completed_children.is_empty() || wf.steps.iter().all(|s| s.export.is_empty()) {
+            return Ok(());
+        }
+        let invalid = wf
+            .uses_dependency_dag()
+            .then(|| dag_invalidated_steps(wf, self));
+        let mut vars = HashMap::from([
+            ("topic".to_owned(), self.topic.clone()),
+            (
+                "learn_root".to_owned(),
+                crate::learn_doc::learn_root_rel(self.session_id.as_deref()),
+            ),
+        ]);
+        if wf.uses_dependency_dag() {
+            for (key, value) in parse_topic_kv(&self.topic) {
+                vars.entry(key).or_insert(value);
+            }
+        }
+        for (index, (id, output_key, output)) in self.completed.iter().enumerate() {
+            if invalid.as_ref().is_some_and(|ids| ids.contains(id)) {
+                continue;
+            }
+            if let Some((binding, step)) = self.completed_children.get(&index).zip(
+                wf.steps
+                    .iter()
+                    .find(|step| step.id == *id && !step.export.is_empty()),
+            ) {
+                if (!topic.trim().is_empty() && topic != self.topic)
+                    || self.workflow_name != wf.name
+                    || *output_key != step.output_key
+                {
+                    return Err(format!("步骤 '{id}' 的父流程输入已变化，无法恢复导出值"));
+                }
+                let task = wf.nested_task(step, &vars);
+                let name = step
+                    .workflow
+                    .as_deref()
+                    .ok_or_else(|| format!("步骤 '{id}' 缺少子流程"))?;
+                let child = binding.checked_child(cwd, name, &task)?;
+                let primary = match &step.output_from {
+                    Some(key) => child.output(key),
+                    None => {
+                        // Parallel siblings finish in arbitrary order. The
+                        // workflow returns its final step in definition order.
+                        let definition = nested_definition(cwd, wf.source_dir.as_deref(), name)?;
+                        definition.steps.last().and_then(|last| {
+                            child
+                                .completed
+                                .iter()
+                                .rev()
+                                .find(|(id, _, _)| id == &last.id)
+                                .map(|(_, _, output)| output.as_str())
+                        })
+                    }
+                };
+                if child.last_failure.is_some()
+                    || child.session_id != self.session_id
+                    || child.started_at < self.started_at
+                    || child.artifact_paths != self.artifact_paths
+                    || primary != Some(output.as_str())
+                {
+                    return Err(format!(
+                        "步骤 '{id}' 的子流程断点与父流程记录不一致，无法恢复导出值"
+                    ));
+                }
+                let mut values = BTreeMap::new();
+                for (var, key) in &step.export {
+                    let value = child
+                        .output(key)
+                        .ok_or_else(|| format!("步骤 '{id}' 的子流程断点缺少导出项 '{key}'"))?;
+                    values.insert(var.clone(), value.to_owned());
+                }
+                self.exports.insert(
+                    index,
+                    StepExports {
+                        contract: StepExports::contract(step),
+                        skipped: false,
+                        values,
+                    },
+                );
+            }
+            self.restore_exports(index, &mut vars);
+            if let Some(key) = output_key {
+                vars.insert(
+                    key.clone(),
+                    crate::controller::strip_review_annotation(output),
+                );
+            }
+        }
+        self.completed_children.clear();
+        Ok(())
+    }
+
     pub(super) fn validate_exports(&self, wf: &WorkflowDef) -> Result<(), String> {
         if self.exports.is_empty() && wf.steps.iter().all(|step| step.export.is_empty()) {
             return Ok(());
