@@ -57,11 +57,48 @@ pub(super) fn loop_dag_shape(wf: &WorkflowDef) -> bool {
         && wf.steps.iter().any(|s| s.loop_until.is_some())
         && wf.steps.iter().all(|s| {
             (s.max_tool_calls == Some(0) || s.tools.iter().all(|tool| parallel_read_tool(tool)))
-                && s.fan_out.is_none()
+                && s.fan_out.as_ref().is_none_or(|fan| {
+                    s.loop_until.is_none() && !fan.tolerate_failures && fan.skip_fresh.is_none()
+                })
                 && s.book_action.is_none()
                 && s.export.is_empty()
                 && model_branch(s)
         })
+}
+
+// A gate invalidates every earlier item on the affected paths. A later
+// interruption may leave only some replacements, even with identical IDs.
+// Compare positions before retain_completed renumbers the Step records.
+pub(super) fn prune_fan_out(
+    wf: &WorkflowDef,
+    state: &mut CheckpointState,
+    invalid: &std::collections::HashSet<String>,
+) {
+    let mut cutoffs = HashMap::new();
+    for route in state.rework_routes.values() {
+        for id in dag_descendants(wf, std::collections::HashSet::from([route.target.clone()])) {
+            let cutoff = cutoffs.entry(id).or_insert(route.record);
+            *cutoff = (*cutoff).max(route.record);
+        }
+    }
+    for step in wf.steps.iter().filter(|s| s.fan_out.is_some()) {
+        // A pending prerequisite may still change the rendered task.
+        if step.depends_on.iter().any(|id| invalid.contains(id)) {
+            state.fan_out.remove(&step.id);
+            continue;
+        }
+        let Some(cutoff) = cutoffs.get(&step.id) else {
+            continue;
+        };
+        if let Some(items) = state.fan_out.get_mut(&step.id) {
+            let positions = state.fan_out_positions.get(&step.id);
+            items.retain(|(id, _)| {
+                positions
+                    .and_then(|p| p.get(id))
+                    .is_some_and(|p| p > cutoff)
+            });
+        }
+    }
 }
 
 pub(super) fn model_branch(step: &WorkflowStepDef) -> bool {
