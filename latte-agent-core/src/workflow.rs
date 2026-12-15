@@ -13,6 +13,8 @@
 
 pub(crate) mod submission;
 mod rework;
+mod exports;
+use exports::StepExports;
 pub(crate) mod revision;
 pub(crate) mod review;
 use rework::{Progress as LoopProgress, loop_decision};
@@ -5464,6 +5466,7 @@ pub fn validate_parallel_launch(
     state: &CheckpointState,
     config: &AgentConfig,
 ) -> Result<(), String> {
+    state.validate_exports(wf)?;
     if !generic_parallel_recovery(wf)
         && !(supports_staged_draft_resume(wf) && state.parallel_policy.is_some())
     {
@@ -5478,9 +5481,6 @@ pub fn validate_parallel_launch(
     }
     for step in &wf.steps {
         if !invalid.contains(&step.id) && state.completed.iter().any(|(id, key, _)| id == &step.id && key == &step.output_key) {
-            if !step.export.is_empty() {
-                return Err(format!("并行步骤 '{}' 的跨步骤导出值未保存在检查点，无法安全续跑", step.id));
-            }
             continue;
         }
         let authorized = if step.max_tool_calls == Some(0) {
@@ -5795,6 +5795,8 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
         output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exports: Option<StepExports>,
         finished_at: u64,
     },
     /// 一条用户在阻塞 `ask` 弹框里给出的回答，**收到即落盘**。
@@ -5959,6 +5961,8 @@ pub struct CheckpointState {
     pub workflow_name: String,
     pub topic: String,
     nested: HashMap<String, NestedCheckpoint>,
+    // Indexed by completion record, since rework may repeat a step.
+    exports: HashMap<usize, StepExports>,
     /// Completed steps in completion order: (step_id, output_key, output).
     completed: Vec<(String, Option<String>, String)>,
     /// 上一次运行里用户已经回答过的问题：question → answer。
@@ -6184,6 +6188,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
     let mut nested = HashMap::new();
+    let mut exports = HashMap::new();
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut loop_iters: HashMap<String, LoopProgress> =
         std::collections::HashMap::new();
@@ -6243,8 +6248,12 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 step_id,
                 output_key,
                 output,
+                exports: saved,
                 ..
             } => {
+                if let Some(saved) = saved {
+                    exports.insert(completed.len(), saved);
+                }
                 nested.remove(&step_id);
                 completed.push((step_id, output_key, output));
             }
@@ -6297,6 +6306,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
         nested,
+        exports,
         workflow_name,
         topic,
         completed,
@@ -6641,13 +6651,21 @@ impl CheckpointLog {
 
     /// Persist one completed step's output and bump the counter.
     fn record_step(&self, step_id: &str, output_key: Option<&str>, output: &str) {
-        if let Err(error) = self.write_step(step_id, output_key, output, false) {
+        self.record_result(step_id, output_key, output, None);
+    }
+
+    fn record_result(&self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>) {
+        if let Err(error) = self.write_result(step_id, output_key, output, exports, false) {
             tracing::warn!(wf_id = %self.wf_id, %error, "workflow checkpoint write failed (run continues)");
             self.completed.lock().insert(step_id.to_string());
         }
     }
 
     fn write_step(&self, step_id: &str, output_key: Option<&str>, output: &str, durable: bool) -> std::io::Result<()> {
+        self.write_result(step_id, output_key, output, None, durable)
+    }
+
+    fn write_result(&self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>, durable: bool) -> std::io::Result<()> {
         write_checkpoint_line(
             &self.cwd,
             &self.wf_id,
@@ -6658,6 +6676,7 @@ impl CheckpointLog {
                 step_id: step_id.to_string(),
                 output_key: output_key.map(str::to_string),
                 output: output.to_string(),
+                exports,
                 finished_at: now_secs(),
             },
             durable,
@@ -12226,8 +12245,8 @@ async fn run_workflow_inner(
         if uses_dag {
             let invalid = dag_invalidated_steps(wf, &state);
             let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
-            state.completed.retain(|(id, key, _)| !invalid.contains(id)
-                && wf.steps.iter().any(|step| step.id == *id && step.output_key == *key));
+            state.retain_completed(|id, key| !invalid.contains(id)
+                && wf.steps.iter().any(|step| step.id == id && step.output_key == *key));
             state.fan_out.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
             state.fan_out_inputs.retain(|id, _| !invalid.contains(id) || failure_step.as_ref() == Some(id));
         }
@@ -12411,7 +12430,7 @@ async fn run_workflow_inner(
     // stays self-contained (a second resume needs only the new wf_id).
     if let Some(state) = &resume {
         ckpt.inherit_progress(state)?;
-        for (step_id, output_key, output) in &state.completed {
+        for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             append_checkpoint(
                 &ctx.cwd,
                 &wf_id,
@@ -12422,6 +12441,7 @@ async fn run_workflow_inner(
                     step_id: step_id.clone(),
                     output_key: output_key.clone(),
                     output: output.clone(),
+                    exports: state.exports.get(&index).cloned(),
                     finished_at: now_secs(),
                 },
             );
@@ -15329,13 +15349,14 @@ async fn run_workflow_serial(
             .as_ref()
             .and_then(|f| f.step_id.as_deref())
             .and_then(|id| wf.steps.iter().position(|s| s.id == id));
-        for (step_id, output_key, output) in &state.completed {
+        for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             let at = wf.steps.iter().position(|s| s.id == *step_id);
             let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
             let before_failure =
                 resume_idx.is_none_or(|r| at.is_some_and(|i| i < r));
             if !rework_pending.contains(step_id.as_str()) && !looping && before_failure {
                 done_steps.insert(step_id.as_str());
+                state.restore_exports(index, &mut vars);
             }
             if let Some(key) = output_key {
                 vars.insert(
@@ -15550,7 +15571,7 @@ async fn run_workflow_serial(
                         vars.insert(key.clone(), String::new());
                         keyed.insert(key.clone(), String::new());
                     }
-                    ckpt.record_step(&step.id, step.output_key.as_deref(), "");
+                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", StepExports::capture(step, None));
                     idx += 1;
                     continue;
                 }
@@ -16093,6 +16114,8 @@ async fn run_workflow_serial(
                 .await
                 {
                     Ok((output, exported)) => {
+                        ckpt.record_result(&step.id, step.output_key.as_deref(), &output,
+                            StepExports::capture(step, Some(&exported)));
                         // export：子 workflow 的中间产物进父级 vars，
                         // 下游 step 用 {{父级变量名}} 取用。只进 vars
                         // 不进 keyed（见 `WorkflowStepDef::export`）。
@@ -16123,7 +16146,6 @@ async fn run_workflow_serial(
                     );
                     keyed.insert(key.clone(), last_output.clone());
                 }
-                ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
                 if wf.name == "learn_loop" {
                     material_refreshed = true;
                 }
@@ -18475,9 +18497,10 @@ async fn run_workflow_dag(
     // 就成了最终结论，返工永远不会发生。
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if let Some(state) = resume {
-        for (step_id, output_key, output) in &state.completed {
+        for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             if !rework_pending.contains(step_id.as_str()) {
                 done_steps.insert(step_id.as_str());
+                state.restore_exports(index, &mut vars);
             }
             outputs.insert(step_id.clone(), output.clone());
             if let Some(key) = output_key {
@@ -18572,7 +18595,7 @@ async fn run_workflow_dag(
                             vars.insert(key.clone(), String::new());
                             keyed.insert(key.clone(), String::new());
                         }
-                        ckpt.record_step(&step.id, step.output_key.as_deref(), "");
+                        ckpt.record_result(&step.id, step.output_key.as_deref(), "", StepExports::capture(step, None));
                         continue;
                     }
                 }
@@ -18942,7 +18965,6 @@ async fn run_workflow_dag(
             while let Some(joined) = set.join_next().await {
                 match joined {
                     Ok(Ok((step_idx, step_id, output_key, out, exported, item_label))) => {
-                        wave_exports.extend(exported);
                         if let Some(&expected) = fan_out_expected.get(&step_idx) {
                             if !item_label.is_empty() {
                                 ckpt.record_fan_out_item(&step_id, &item_label, &out);
@@ -18982,7 +19004,9 @@ async fn run_workflow_dag(
                             if step_id == "outline" {
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                             }
-                            ckpt.record_step(&step_id, output_key.as_deref(), &out);
+                            ckpt.record_result(&step_id, output_key.as_deref(), &out,
+                                StepExports::capture(&wf.steps[step_idx], Some(&exported)));
+                            wave_exports.extend(exported);
                             completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, out.clone());
                             wave_results.push((step_idx, output_key, out));
@@ -28849,6 +28873,39 @@ output_key = "final"
         );
     }
 
+    async fn resume_exported_review_twice(
+        wf: &WorkflowDef,
+        ctx: &WorkflowRunContext,
+        server: &wiremock::MockServer,
+        evidence: &str,
+    ) {
+        for _ in 0..2 {
+            let path = std::fs::read_dir(checkpoint_dir(&ctx.cwd)).unwrap()
+                .flatten().map(|entry| entry.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl")
+                    && p.file_name().unwrap().to_string_lossy().starts_with(&format!("wf-{}-", wf.name)))
+                .max().unwrap();
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            // Interrupt after the child returns, before its parent reviews.
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let kept = raw.lines().filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["step_id"] != "review"
+            }).collect::<Vec<_>>().join("\n");
+            std::fs::write(&path, format!("{kept}\n")).unwrap();
+            let mut state = load_checkpoint(&ctx.cwd, id).unwrap();
+            state.validate_exports(wf).unwrap();
+            state.exports.clear();
+            assert!(state.validate_exports(wf).is_err(), "missing evidence must not be silently accepted");
+
+            let before = server.received_requests().await.unwrap().len();
+            run_workflow_resume(wf, "", ctx, id).await.expect("resume review");
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), before + 1, "child must not run again");
+            let body = String::from_utf8_lossy(&requests[before].body);
+            assert!(body.contains("开始评审") && body.contains(evidence), "{body}");
+        }
+    }
+
     /// export 端到端（打通信息漏斗）：嵌套 step 除了 `output_from` 选中
     /// 的方案本体，还把子 workflow 的 survey 原文带到父级 vars，下游
     /// 评审 step 用 `{{survey}}` 拿得到。
@@ -28928,6 +28985,7 @@ depends_on = ["brainstorm"]
 
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
         run_workflow(&wf, "主题", &ctx).await.expect("run ok");
+        resume_exported_review_twice(&wf, &ctx, &server, "stats.c:1234").await;
 
         let bodies: Vec<String> = server
             .received_requests()
@@ -29022,6 +29080,7 @@ output_key = "verdict"
 
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
         run_workflow(&wf, "主题", &ctx).await.expect("run ok");
+        resume_exported_review_twice(&wf, &ctx, &server, "extent.c:88").await;
 
         let bodies: Vec<String> = server
             .received_requests()
