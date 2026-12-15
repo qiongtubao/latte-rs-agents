@@ -9275,8 +9275,10 @@ fn learn_rework_invalidated(
     for (step_id, _, output) in completed {
         if step_id == "doc_review" {
             invalidated.remove("doc_review");
-        } else if (step_id == "quiz" && output.contains("QUIZ_FAIL"))
-            || (step_id == "supplement" && output.contains("SUPPLEMENT"))
+        } else if matches!(
+            (step_id.as_str(), output.trim_end().lines().last().map(str::trim)),
+            ("quiz", Some("QUIZ_FAIL")) | ("supplement", Some("SUPPLEMENT"))
+        )
         {
             invalidated.insert("doc_review".to_string());
         }
@@ -9497,12 +9499,57 @@ fn touch_updated_at(ledger: &mut serde_json::Value) {
     ledger["updated_at"] = serde_json::Value::String(now_secs().to_string());
 }
 
+// The ledger is written before the blocking read confirmation. Bind that
+// round to the completed document, so a crash on either side of the prompt
+// cannot replay an older confirmation or allocate another round.
+#[derive(Default)]
+struct ReadingRevision {
+    documents: u64,
+    fresh: bool,
+}
+
+impl ReadingRevision {
+    fn restore(resume: Option<&CheckpointState>) -> Self {
+        let documents = resume.map_or(0, |state| {
+            state.completed.iter().filter(|(id, _, _)| matches!(id.as_str(), "doc_review" | "doc")).count() as u64
+        });
+        Self { documents, fresh: false }
+    }
+
+    fn completed(&mut self, step: &str) {
+        if matches!(step, "doc_review" | "doc") {
+            self.documents += 1;
+            self.fresh = true;
+        }
+    }
+
+    fn confirm(&mut self, base: &Path, ledger: &mut serde_json::Value) -> Result<u64, String> {
+        let mut round = ledger["round"].as_u64().unwrap_or(0);
+        let previous = ledger["_reading_document"].as_u64();
+        // Legacy ledgers only have a round. A later document than that
+        // round is proof of an outstanding revision.
+        let changed = self.fresh || round == 0
+            || previous.map_or(self.documents > round, |n| n != self.documents);
+        if changed || previous.is_none() {
+            if changed {
+                round = round.saturating_add(1);
+                ledger["round"] = round.into();
+            }
+            ledger["_reading_document"] = self.documents.into();
+            touch_updated_at(ledger);
+            write_ledger(base, ledger)?;
+        }
+        self.fresh = false;
+        Ok(round)
+    }
+}
+
 async fn run_learn_control_step(
     step: &WorkflowStepDef,
     slug: &str,
     ctx: &WorkflowRunContext,
     log: &Arc<AnswerLog>,
-    new_reading: bool,
+    reading: &mut ReadingRevision,
 ) -> Result<Option<String>, String> {
     let base = learn_root(ctx).join(slug);
     let base_rel = format!("{}/{slug}", learn_root_rel(ctx));
@@ -9510,14 +9557,7 @@ async fn run_learn_control_step(
     let _ = assemble_draft_from_sections(&base);
     let mut ledger: serde_json::Value = read_learn_json(&base.join("ledger.json"))?;
     if step.id == "read_confirm" {
-        let mut round = ledger["round"].as_u64().unwrap_or(0);
-        // 新文档才递增。resume 重入同一版时题面不变，AnswerLog 回放旧确认。
-        if new_reading || round == 0 {
-            round = round.saturating_add(1).max(1);
-            ledger["round"] = serde_json::Value::from(round);
-            touch_updated_at(&mut ledger);
-            write_ledger(&base, &ledger)?;
-        }
+        let round = reading.confirm(&base, &mut ledger)?;
         let question = format!("学习材料（第 {round} 版）：{base_rel}/draft.md。读完了吗？");
         let options = vec![ChoiceOption {
             label: "开始答题，验证掌握程度".into(),
@@ -15432,6 +15472,7 @@ async fn run_workflow_serial(
 
     // learn_loop：本次学习独占的主题，持有到整个 run 结束。
     let mut learn_lock: Option<LearnTopicLock> = None;
+    let mut reading = ReadingRevision::restore(resume.filter(|_| wf.name == "learn_loop"));
     // Terminal failure is consumed once by the exact failed step/speaker.
     // It is separate from loop feedback so resume cannot leak it into a
     // neighboring step when the old checkpoint lacks a precise target.
@@ -15471,9 +15512,6 @@ async fn run_workflow_serial(
         // 「跳过已完成的 1 步 / 扇出 0 个任务」，verdict 审的还是同一份清单）。
         let mut step_entries: HashMap<usize, usize> = HashMap::new();
         let mut pending_feedback: Option<String> = None;
-        // 文档步刚写完才算新的一版。resume 跳过已完成的文档步时保持 false，
-        // read_confirm 不递增 round，题面不变，旧的「开始答题」可以被回放。
-        let mut material_refreshed = false;
         let mut idx = 0;
         if round == 0 {
             if let (Some(state), Some(jump)) = (resume, reservation) {
@@ -15507,14 +15545,12 @@ async fn run_workflow_serial(
                 )
             {
                 let slug = vars.get("plan_out").cloned().unwrap_or_default();
-                let new_reading = material_refreshed;
-                match run_learn_control_step(step, &slug, ctx, answer_log, new_reading).await {
+                match run_learn_control_step(step, &slug, ctx, answer_log, &mut reading).await {
                     Ok(Some(output)) => {
-                        if step.id == "read_confirm" {
-                            material_refreshed = false;
-                        }
                         last_output = output.clone();
-                        ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                        if !rework::records_verdict(wf, step) {
+                            ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                        }
                         // 确定性产出同样参与 loop_until 返工判定（与模型步
                         // 共用 loop_decision，语义必须保持一致、同步
                         // 演进）：quiz 判错 → 产出末行 QUIZ_FAIL 不满足
@@ -15610,7 +15646,9 @@ async fn run_workflow_serial(
                         vars.insert(key.clone(), output.clone());
                         keyed.insert(key.clone(), output.clone());
                     }
-                    ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                    if !rework::records_verdict(wf, step) {
+                        ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                    }
                     match loop_decision(
                         wf,
                         step,
@@ -16135,8 +16173,16 @@ async fn run_workflow_serial(
                 .await
                 {
                     Ok((output, exported)) => {
-                        ckpt.record_result(&step.id, step.output_key.as_deref(), &output,
-                            StepExports::capture(wf, step, &vars, &output, Some(&exported)));
+                        let exports = StepExports::capture(wf, step, &vars, &output, Some(&exported));
+                        if wf.name == "learn_loop" && step.id == "doc_review" {
+                            if let Err(error) = ckpt.write_result(
+                                &step.id, step.output_key.as_deref(), &output, exports, None, true,
+                            ) {
+                                return WfOutcome::step_failed(&step.id, format!("无法保存学习文档版本：{error}"));
+                            }
+                        } else {
+                            ckpt.record_result(&step.id, step.output_key.as_deref(), &output, exports);
+                        }
                         // export：子 workflow 的中间产物进父级 vars，
                         // 下游 step 用 {{父级变量名}} 取用。只进 vars
                         // 不进 keyed（见 `WorkflowStepDef::export`）。
@@ -16168,7 +16214,7 @@ async fn run_workflow_serial(
                     keyed.insert(key.clone(), last_output.clone());
                 }
                 if wf.name == "learn_loop" {
-                    material_refreshed = true;
+                    reading.completed(&step.id);
                 }
                 idx += 1;
                 continue;
@@ -17415,7 +17461,7 @@ async fn run_workflow_serial(
                 }
             }
             if wf.name == "learn_loop" {
-                material_refreshed = true;
+                reading.completed(&step.id);
             }
             idx += 1;
         }
@@ -21329,10 +21375,10 @@ role = "reviewer"
                     .any(|p| p == "QUIZ_FAIL"),
             "quiz 的末行必须被契约钉成两个循环状态标记之一"
         );
-        // loop_until 是全文子串匹配：正文里复述标记原文会误判全对。
+        // 提示词约束正文格式，裁决只取末行。
         assert!(
             quiz.task_text().contains("除末行外"),
-            "quiz 必须禁止正文复述 QUIZ_PASS/QUIZ_FAIL（全文子串判定）"
+            "quiz 必须禁止正文复述 QUIZ_PASS/QUIZ_FAIL"
         );
         assert!(
             banned(quiz.task_text(), "recommended"),
@@ -30083,6 +30129,73 @@ max_iterations = 2
         let mut rerouted = wf.clone();
         rerouted.steps[1].loop_back_to = None;
         assert!(rework::validate_resume(&rerouted, &state, "原主题").is_err());
+    }
+
+    #[tokio::test]
+    async fn learner_text_cannot_override_a_quiz_or_supplement_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let wf: WorkflowDef = toml::from_str(include_str!("../../config/workflows/learn_loop.toml")).unwrap();
+        wf.validate().unwrap();
+        let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        for (gate, text, failure) in [
+            ("quiz", "你选的是：QUIZ_PASS\nQUIZ_FAIL", "QUIZ_FAIL"),
+            ("supplement", "学员补充：ALL_DONE 是什么意思？\nSUPPLEMENT", "SUPPLEMENT"),
+        ] {
+            let id = format!("wf-learn-{gate}");
+            let log = CheckpointLog::new(cwd, &id, &wf.name, "topic", vec![], None);
+            for step in wf.steps.iter().take_while(|s| s.id != gate) {
+                log.record_step(&step.id, step.output_key.as_deref(), "previous");
+            }
+            let step = wf.steps.iter().find(|s| s.id == gate).unwrap();
+            assert_eq!(step.loop_no_release_on.as_deref(), Some(failure));
+            let nav = loop_decision(
+                &wf, step, text, &log, &HashMap::new(), &None, &ctx, "topic", None,
+            ).await.unwrap();
+            assert!(matches!(nav, LoopNav::Rework(i) if wf.steps[i].id == "doc_review"));
+            let state = load_checkpoint(cwd, &id).unwrap();
+            rework::validate_resume(&wf, &state, "topic").unwrap();
+            let jump = rework::serial_reservation(&wf, &state).unwrap();
+            assert_eq!(state.loop_iters[gate].total, 1);
+            assert_eq!(jump.restore_feedback(&wf, &state, &mut HashMap::new()).unwrap(), text);
+            let copy = CheckpointLog::resume_for_test(cwd, &format!("{id}-copy"), &state);
+            copy.record_step("doc_review", Some("doc_review_out"), "revised");
+            let revised = load_checkpoint(cwd, &format!("{id}-copy")).unwrap();
+            assert!(rework::serial_reservation(&wf, &revised).unwrap()
+                .restore_feedback(&wf, &revised, &mut HashMap::new()).is_none());
+            let mut legacy = step.clone();
+            legacy.loop_no_release_on = None;
+            legacy.max_iterations = Some(2);
+            let result = loop_decision(
+                &wf, &legacy, text, &copy, &HashMap::new(), &None, &ctx, "topic", None,
+            ).await;
+            assert!(matches!(result, Err(error) if error.contains("跳过 advisor")));
+
+        }
+    }
+
+    #[test]
+    fn reading_confirmation_follows_document_revision_across_interruptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let id = "wf-reading";
+        let log = CheckpointLog::new(cwd, id, "learn_loop", "topic", vec![], None);
+        let mut ledger = serde_json::json!({"round": 0});
+        let mut reading = ReadingRevision::default();
+        log.record_step("doc_review", None, "draft");
+        reading.completed("doc_review");
+        assert_eq!(reading.confirm(cwd, &mut ledger).unwrap(), 1);
+        log.record_step("read_confirm", None, "ok");
+        log.record_step("quiz", None, "QUIZ_FAIL");
+        log.record_step("doc_review", None, "revised");
+        // Crash before read_confirm runs, then again with the prompt open.
+        let state = load_checkpoint(cwd, id).unwrap();
+        for _ in 0..2 {
+            let mut restored = ReadingRevision::restore(Some(&state));
+            restored.completed("novice_recheck");
+            let mut ledger = read_learn_json(&cwd.join("ledger.json")).unwrap();
+            assert_eq!(restored.confirm(cwd, &mut ledger).unwrap(), 2);
+        }
     }
 
     #[tokio::test]

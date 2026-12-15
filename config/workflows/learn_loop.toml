@@ -432,6 +432,7 @@ description = "用 ask 批量出全部未掌握点的题、判分并更新账本
 role = "tutor"
 max_retries = 2
 loop_until = "QUIZ_PASS"
+loop_no_release_on = "QUIZ_FAIL"
 loop_back_routes = { QUIZ_FAIL = "doc_review" }
 max_iterations = 10
 tools = ["read", "write", "ask"]
@@ -459,7 +460,7 @@ task = """你是互动学习辅导员。当前主题 slug：{{plan_out}}。
    文档里增强，重读后再考"。
 5. **末行**：本轮题目**全对** → `QUIZ_PASS`；有错 → `QUIZ_FAIL`（引擎会带着你的判分
    正文跳回 doc 步增强文档，然后重新阅读、重考）。**除末行外，正文里不得出现
-   `QUIZ_PASS` / `QUIZ_FAIL` 原文**——引擎按全文子串判定，正文提了会误判全对。
+   `QUIZ_PASS` / `QUIZ_FAIL` 原文**——引擎只按末行判定。
 
 没有"错几次就放弃"：v2 是学到会为止。若已逼近第 10 轮仍反复答错，在正文里如实
 告诉学员，不要假装通过。"""
@@ -479,6 +480,7 @@ description = "全对后问学员是否还有不懂的知识点要补充"
 role = "tutor"
 max_retries = 2
 loop_until = "ALL_DONE"
+loop_no_release_on = "SUPPLEMENT"
 loop_back_to = "doc_review"
 max_iterations = 10
 tools = ["read", "write", "ask"]
@@ -503,7 +505,7 @@ task = """你是互动学习辅导员。当前主题 slug：{{plan_out}}。
   不 +1，那是 doc 步的事）；正文复述学员的补充点并说明"将写进文档并补一道题"，
   末行写 `SUPPLEMENT`（引擎会带着你的正文跳回 doc 步）。
 
-**除末行外，正文里不得出现 `ALL_DONE` / `SUPPLEMENT` 原文**——引擎按全文子串判定。"""
+**除末行外，正文里不得出现 `ALL_DONE` / `SUPPLEMENT` 原文**——引擎只按末行判定。"""
 
 [steps.output_contract]
 last_line_prefix_any = ["ALL_DONE", "SUPPLEMENT"]

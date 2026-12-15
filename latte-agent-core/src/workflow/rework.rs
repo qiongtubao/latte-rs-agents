@@ -49,9 +49,9 @@ pub(super) struct Decision {
     pub policy: Option<Vec<u8>>,
 }
 
-// DAGs checkpoint joined results before scheduling. Quizzes use learner receipts.
+// DAGs checkpoint joined results before scheduling.
 pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
-    step.loop_until.is_some() && !wf.uses_dependency_dag() && wf.name != "learn_loop"
+    step.loop_until.is_some() && !wf.uses_dependency_dag()
 }
 
 pub(super) struct SavedRoute {
@@ -79,7 +79,11 @@ fn serial_policy(wf: &WorkflowDef) -> Vec<u8> {
 // Once a replacement draft exists, the outline ledger takes over again.
 fn uses_saved_route(wf: &WorkflowDef, state: &CheckpointState) -> bool {
     match wf.name.as_str() {
-        "learn_loop" => false,
+        // Legacy quiz records did not bind their verdict to a workflow policy.
+        "learn_loop" => state
+            .rework_routes
+            .values()
+            .any(|route| route.policy.is_some()),
         "book_outline" => state.rework_routes.get("check").is_some_and(|route| {
             route.policy.is_some() && route.record + 1 == state.completed.len()
         }),
@@ -164,8 +168,26 @@ impl SerialReservation {
     }
 }
 
-/// Resume the latest outstanding jump. Outline and quiz workflows reconstruct
-/// their own repair state from review receipts and learner answers.
+// Quiz explanations and supplement requests include verbatim learner text.
+// Only the final engine-authored line may choose the next step.
+fn control_text<'a>(
+    wf: &WorkflowDef,
+    step: &WorkflowStepDef,
+    output: &'a str,
+) -> Result<&'a str, String> {
+    if wf.name != "learn_loop" {
+        return Ok(output);
+    }
+    let marker = output.trim_end().lines().last().unwrap_or("").trim();
+    match step.id.as_str() {
+        "quiz" if matches!(marker, "QUIZ_PASS" | "QUIZ_FAIL") => Ok(marker),
+        "supplement" if matches!(marker, "ALL_DONE" | "SUPPLEMENT") => Ok(marker),
+        "quiz" | "supplement" => Err(format!("步骤 {} 缺少有效的末行裁决", step.id)),
+        _ => Ok(output),
+    }
+}
+
+/// Resume the latest outstanding jump.
 pub(super) fn serial_reservation(
     wf: &WorkflowDef,
     state: &CheckpointState,
@@ -180,6 +202,7 @@ pub(super) fn serial_reservation(
     let target = wf.steps.iter().position(|s| s.id == *target_id)?;
     let step = &wf.steps[gate];
     let (saved_id, _, output) = state.completed.get(record)?;
+    let output = control_text(wf, step, output).ok()?;
     let verdict = loop_verdict(step, output).ok()?;
     let progress = state.loop_iters.get(id)?;
     if saved_id != id
@@ -330,7 +353,8 @@ pub(super) async fn loop_decision(
         Ok(())
     };
     let previous = ckpt.progress(&step.id);
-    let verdict = match loop_verdict(step, last_output) {
+    let control = control_text(wf, step, last_output)?;
+    let verdict = match loop_verdict(step, control) {
         Ok(verdict) => verdict,
         Err(error) => {
             if atomic {
@@ -342,7 +366,7 @@ pub(super) async fn loop_decision(
     // 显式声明了熔断标记的 step 才有「不可返工」终局；
     // 缺省一律返工（见 `loop_abort_on` 文档）。
     if let Some(marker) = &step.loop_abort_on {
-        if matches_loop_marker(last_output, verdict, marker) {
+        if matches_loop_marker(control, verdict, marker) {
             if atomic {
                 persist(previous, None)?;
             }
@@ -353,7 +377,7 @@ pub(super) async fn loop_decision(
             ));
         }
     }
-    if matches_loop_marker(last_output, verdict, cond) {
+    if matches_loop_marker(control, verdict, cond) {
         persist(previous.passed(), None)?;
         return Ok(LoopNav::Advance);
     }
@@ -384,7 +408,7 @@ pub(super) async fn loop_decision(
         .zip(metric_now.zip(metric_prev))
         .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
     let target = (next.total < 10 && (count < max || extension.is_some()))
-        .then(|| rework_target_id(step, last_output));
+        .then(|| rework_target_id(step, control));
     persist(next, target)?;
     if next.total >= 10 && count < 10 {
         return Err(format!(
@@ -397,7 +421,7 @@ pub(super) async fn loop_decision(
         // 仍在收敛（度量严格下降）且未到收敛上限 → 继续返工，不判死。
         if let Some((cap, (now, prev))) = extension {
             let cap = cap.min(10);
-            let target_id = rework_target_id(step, last_output);
+            let target_id = rework_target_id(step, control);
             let target_idx = wf
                 .steps
                 .iter()
@@ -415,8 +439,15 @@ pub(super) async fn loop_decision(
         // 「不可放行」标记：gate 已给出带证据的硬拒绝
         // （如 VERDICT: REJECT），不许 advisor 复核把
         // 失败吞成成功，直接判死（见 loop_no_release_on）。
-        if let Some(marker) = &step.loop_no_release_on {
-            if matches_loop_marker(last_output, verdict, marker) {
+        // An advisor cannot override a graded answer or a learner request,
+        // including on installations with an older workflow template.
+        let hard_stop = match (wf.name.as_str(), step.id.as_str()) {
+            ("learn_loop", "quiz") => Some("QUIZ_FAIL"),
+            ("learn_loop", "supplement") => Some("SUPPLEMENT"),
+            _ => step.loop_no_release_on.as_deref(),
+        };
+        if let Some(marker) = hard_stop {
+            if matches_loop_marker(control, verdict, marker) {
                 return Err(format!(
                     "step '{}' 循环条件「{cond}」在 {count} 次迭代后仍未满足\
                      （已达 max_iterations={max}），产出含不可放行标记「{marker}」\
@@ -429,7 +460,7 @@ pub(super) async fn loop_decision(
         // 判死前最后一道 advisor 语义复核：把「被返工的那份
         // 产出」+「未消化的评审意见」交给 advisor，判定实质
         // 合格则放行进入下游（见 loop_exhausted_last_resort_review）。
-        let target_id = rework_target_id(step, last_output);
+        let target_id = rework_target_id(step, control);
         let artifact = wf
             .steps
             .iter()
@@ -459,7 +490,7 @@ pub(super) async fn loop_decision(
             step.id
         ));
     }
-    let target_id = rework_target_id(step, last_output);
+    let target_id = rework_target_id(step, control);
     let target_idx = wf
         .steps
         .iter()
