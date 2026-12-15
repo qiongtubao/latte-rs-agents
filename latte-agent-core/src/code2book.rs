@@ -39,7 +39,7 @@ const MAX_PROJECT_INTRO_CHARS: usize = 2_500;
 const DEFAULT_TOPIC: &str =
     "面向刚开始读本项目源码的读者。选一条代表性的实际操作，从入口讲到可观察的结果和边界。";
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Survey,

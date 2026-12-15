@@ -78,7 +78,7 @@ impl WorkflowDef {
 /// 引擎用 [`check_output_contract`] 校验，不合格则带批注重试（最多
 /// `max_retries` 次），重试耗尽 → step 失败。全部默认（空契约）时
 /// 恒合格，等价于不校验。
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OutputContract {
     /// Optional JSON Schema for the final object returned by each speaker.
@@ -1817,7 +1817,7 @@ where
 }
 
 /// 定向返工的产物失效规则（见 [`WorkflowStepDef::gate_invalidate`]）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateInvalidate {
     /// 产物路径模板（相对 cwd），必须含 `{{target}}`。
@@ -2701,7 +2701,7 @@ fn matches_loop_marker(output: &str, verdict: Option<&str>, marker: &str) -> boo
 }
 
 /// 可选 speaker 的关键词匹配范围。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchScope {
     /// 只看 workflow 的 `topic`（默认）。topic 是用户诉求的原文，
@@ -2727,7 +2727,7 @@ pub enum MatchScope {
 ///
 /// 判定放在**派发前**且**零模型调用**：这是静态的模板选型问题，
 /// 用静态手段解——不花 token、结果确定、resume 后可复现。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionalSpeaker {
     /// 角色 id。不得与本 step 的无条件 speaker 重复。
@@ -2798,7 +2798,7 @@ fn default_context_overflow_max_restarts() -> usize {
 /// 并发度由引擎的全局信号量（`LATTE_WORKFLOW_CONCURRENCY`，缺省 4）限制：
 /// 元素比并发度多时，多出的排队等空闲名额（对象池语义），由引擎调度而非模型。
 /// 全部元素完成后本 step 才算完成（下游 `depends_on` 才放行）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FanOut {
     /// JSON 文件路径（相对 workflow cwd），可含 `{{var}}`。
@@ -2860,7 +2860,7 @@ fn default_fan_out_id_key() -> String {
 /// 失败。拼接本身是确定性操作，不该交给模型：机械步逐字搬运，不泄漏、不漂移、
 /// 不爆量。校验（`require_plan_tasks`/`require_learn_chapters`）仍在本步跑，
 /// 失败说明上游某章文件有实打实的缺陷，响亮报错并指名是哪一章。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectPlanTasks {
     /// 顺序来源 JSON 文件（相对 workflow cwd），可含 `{{var}}`。
@@ -2886,7 +2886,7 @@ pub struct CollectPlanTasks {
 /// 扇出前已校验，所以装配期的校验错误只可能出在**各章条目**上——这正是
 /// 定向返工步有权修的范围。确定性错误应当作反馈回给能修的那一步（同
 /// oh-my-pi yield / opencode ToolFailure 的做法），并设次数上限防空转。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectOnFail {
     /// 跳回的 step id（必须在本步之前）。
@@ -2937,7 +2937,7 @@ fn default_collect_id() -> String {
     "id".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowStepDef {
     pub id: String,
@@ -5877,6 +5877,8 @@ enum CheckpointRecord {
         progress: LoopProgress,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rework_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rework_policy: Option<Vec<u8>>,
     },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
@@ -6019,8 +6021,8 @@ pub struct CheckpointState {
     /// `loop_until` step 的返工进度：step id → (已返工轮数, 最近收敛度量)。
     /// 续跑时按 step id 恢复，避免每次 resume 都重新发满 `max_iterations`。
     loop_iters: HashMap<String, LoopProgress>,
-    // Gate → (rejected Step record, reserved target). A later verdict supersedes it.
-    rework_routes: HashMap<String, (usize, String)>,
+    // A later verdict supersedes the pending route for this gate.
+    rework_routes: HashMap<String, rework::SavedRoute>,
 }
 
 impl CheckpointState {
@@ -6323,11 +6325,13 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                     tokens_used,
                 });
             }
-            CheckpointRecord::LoopIter { step_id, mut progress, rework_to, .. } => {
+            CheckpointRecord::LoopIter { step_id, mut progress, rework_to, rework_policy, .. } => {
                 rework_routes.remove(&step_id);
                 if let Some(target) = rework_to {
                     if let Some(index) = completed.iter().rposition(|(id, _, _)| id == &step_id) {
-                        rework_routes.insert(step_id.clone(), (index, target));
+                        rework_routes.insert(step_id.clone(), rework::SavedRoute {
+                            record: index, target, policy: rework_policy,
+                        });
                     }
                 }
                 // Older runs only stored the current attempt count.
@@ -12248,6 +12252,7 @@ async fn run_workflow_inner(
         if topic.trim().is_empty() {
             topic = state.topic.clone();
         }
+        rework::validate_resume(wf, &state, &topic)?;
         if let Some(publication) = staged_publication_for_resume(&ctx.cwd, rid, wf, &state, &topic)? {
             let _activity = ctx.session_id.as_deref()
                 .and_then(|id| track_session_workflow(id, rid.to_owned()));
@@ -30045,8 +30050,55 @@ max_iterations = 2
         assert!(message.starts_with("FIX 第二处"));
         assert!(message.contains("FIX 第一处"));
         assert_eq!(copy.progress("spec_review").total, 2);
+        assert!(state.rework_routes["spec_review"].policy.is_some());
+        rework::validate_resume(&wf, &state, "测试").unwrap();
         wf.steps[1].loop_back_routes.clear();
         assert!(rework::serial_reservation(&wf, &state).is_none());
+    }
+
+    #[tokio::test]
+    async fn serial_rework_checks_inputs_before_dispatch_and_allows_timeout_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let (mut ctx, _rx) = test_ctx(test_config_at(&server.uri()));
+        ctx.cwd = dir.path().to_owned();
+        let wf = loop_wf(3);
+        let id = "wf-repair-guard";
+        let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "原主题", vec![], None);
+        log.record_step("implement", Some("impl"), "草稿");
+        log.record_step("spec_review", Some("review"), "FAIL");
+        loop_decision(
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "原主题",
+        ).await.unwrap();
+
+        let mut changed = wf.clone();
+        let mut prerequisite = changed.steps[0].clone();
+        prerequisite.id = "prepare".into();
+        prerequisite.output_key = Some("input".into());
+        changed.steps.insert(0, prerequisite);
+        let err = run_workflow_resume(&changed, "", &ctx, id).await.unwrap_err();
+        assert!(err.contains("步骤配置已变化"), "{err}");
+        let err = run_workflow_resume(&wf, "新主题", &ctx, id).await.unwrap_err();
+        assert!(err.contains("任务主题已变化"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let mut state = load_checkpoint(&ctx.cwd, id).unwrap();
+        let mut adjusted = wf.clone();
+        adjusted.steps[0].hard_timeout_secs = Some(900);
+        adjusted.steps[0].soft_timeout_secs = Some(300);
+        rework::validate_resume(&adjusted, &state, "原主题").unwrap();
+        adjusted.steps[0].task.push_str("改写任务");
+        assert!(rework::validate_resume(&adjusted, &state, "原主题").is_err());
+
+        // Older routed checkpoints lack a policy digest, but still identify
+        // their gate, target and ordered prerequisite results.
+        state.rework_routes.get_mut("spec_review").unwrap().policy = None;
+        rework::validate_resume(&wf, &state, "原主题").unwrap();
+        let err = rework::validate_resume(&changed, &state, "原主题").unwrap_err();
+        assert!(err.contains("prepare"), "{err}");
+        let mut rerouted = wf.clone();
+        rerouted.steps[1].loop_back_to = None;
+        assert!(rework::validate_resume(&rerouted, &state, "原主题").is_err());
     }
 
     #[tokio::test]

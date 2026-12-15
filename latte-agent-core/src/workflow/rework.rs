@@ -30,6 +30,68 @@ impl Progress {
     }
 }
 
+pub(super) struct SavedRoute {
+    pub record: usize,
+    pub target: String,
+    pub policy: Option<Vec<u8>>,
+}
+
+fn serial_policy(wf: &WorkflowDef) -> Vec<u8> {
+    // Bind the ordered steps including task templates, tools, contracts and
+    // loop routing. Raising a timeout does not change the work being resumed.
+    let mut steps = wf.steps.clone();
+    for step in &mut steps {
+        step.soft_timeout_secs = None;
+        step.hard_timeout_secs = None;
+    }
+    let bytes = serde_json::to_vec(&(wf.staging, wf.max_rounds, steps))
+        .expect("serializable workflow steps");
+    ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .to_vec()
+}
+
+/// Run before copying checkpoints or recovering any external effects.
+pub(super) fn validate_resume(
+    wf: &WorkflowDef,
+    state: &CheckpointState,
+    topic: &str,
+) -> Result<(), String> {
+    if state.rework_routes.is_empty() || matches!(wf.name.as_str(), "book_outline" | "learn_loop") {
+        return Ok(());
+    }
+    let mut policies = state
+        .rework_routes
+        .values()
+        .filter_map(|r| r.policy.as_ref())
+        .peekable();
+    if policies.peek().is_some() {
+        let current = serial_policy(wf);
+        if policies.any(|saved| *saved != current) {
+            return Err("串行返工的步骤配置已变化，请恢复原配置或重新启动工作流".into());
+        }
+    }
+    if wf.uses_dependency_dag() {
+        return Ok(());
+    }
+    if topic != state.topic {
+        return Err("串行返工的任务主题已变化，请使用原主题续跑或重新启动工作流".into());
+    }
+    let jump = serial_reservation(wf, state).ok_or("串行返工的裁决或目标已变化，无法安全续跑")?;
+    // Even without a digest, never jump over a missing prerequisite. Skipped
+    // conditional steps also have a Step record (with an empty result).
+    let mut prior = state.completed[..jump.record].iter();
+    for step in &wf.steps[..jump.target] {
+        if !prior.any(|(id, key, _)| id == &step.id && key == &step.output_key) {
+            return Err(format!(
+                "串行返工断点缺少前置步骤 '{}' 的匹配记录，无法安全续跑",
+                step.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SerialReservation {
     pub record: usize,
@@ -75,11 +137,13 @@ pub(super) fn serial_reservation(
     if matches!(wf.name.as_str(), "book_outline" | "learn_loop") {
         return None;
     }
-    let (id, (record, target_id)) = state.rework_routes.iter().max_by_key(|(_, (i, _))| *i)?;
+    let (id, route) = state.rework_routes.iter().max_by_key(|(_, r)| r.record)?;
+    let record = route.record;
+    let target_id = &route.target;
     let gate = wf.steps.iter().position(|s| s.id == *id)?;
     let target = wf.steps.iter().position(|s| s.id == *target_id)?;
     let step = &wf.steps[gate];
-    let (saved_id, _, output) = state.completed.get(*record)?;
+    let (saved_id, _, output) = state.completed.get(record)?;
     let verdict = loop_verdict(step, output).ok()?;
     let progress = state.loop_iters.get(id)?;
     if saved_id != id
@@ -96,7 +160,7 @@ pub(super) fn serial_reservation(
         return None;
     }
     Some(SerialReservation {
-        record: *record,
+        record,
         target,
         gate,
     })
@@ -105,8 +169,13 @@ pub(super) fn serial_reservation(
 impl CheckpointLog {
     pub(super) fn inherit_progress(&self, state: &CheckpointState) -> Result<(), String> {
         for (id, progress) in &state.loop_iters {
-            let target = state.rework_routes.get(id).map(|(_, id)| id.as_str());
-            self.save_decision(id, *progress, target)?;
+            let route = state.rework_routes.get(id);
+            self.save_decision(
+                id,
+                *progress,
+                route.map(|r| r.target.as_str()),
+                route.and_then(|r| r.policy.clone()),
+            )?;
         }
         Ok(())
     }
@@ -118,10 +187,16 @@ impl CheckpointLog {
     // Only the scheduler writes loop decisions (after joining a DAG wave).
     // Do not schedule more work if its reservation cannot be persisted.
     pub(super) fn save_progress(&self, id: &str, next: Progress) -> Result<(), String> {
-        self.save_decision(id, next, None)
+        self.save_decision(id, next, None, None)
     }
 
-    fn save_decision(&self, id: &str, next: Progress, target: Option<&str>) -> Result<(), String> {
+    fn save_decision(
+        &self,
+        id: &str,
+        next: Progress,
+        target: Option<&str>,
+        rework_policy: Option<Vec<u8>>,
+    ) -> Result<(), String> {
         if self.progress(id) == next {
             return Ok(());
         }
@@ -133,6 +208,7 @@ impl CheckpointLog {
                 step_id: id.into(),
                 progress: next,
                 rework_to: target.map(str::to_owned),
+                rework_policy,
             },
             true,
         )
@@ -216,7 +292,11 @@ pub(super) async fn loop_decision(
         .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
     let target = (next.total < 10 && (count < max || extension.is_some()))
         .then(|| rework_target_id(step, last_output));
-    ckpt.save_decision(&step.id, next, target)?;
+    let policy = (target.is_some()
+        && !wf.uses_dependency_dag()
+        && !matches!(wf.name.as_str(), "book_outline" | "learn_loop"))
+    .then(|| serial_policy(wf));
+    ckpt.save_decision(&step.id, next, target, policy)?;
     if next.total >= 10 && count < 10 {
         return Err(format!(
             "step '{}' 累计拒绝已达 10 次，停止返工：{}",
