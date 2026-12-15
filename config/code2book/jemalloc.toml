@@ -53,8 +53,8 @@ edges = [
 terms = ["脏页", "dirty", "arena_decay"]
 compare = "pac_decay_stashed"
 cases = [
- { case_id = "lazy_purge", action = "允许 muzzy，对 dirty 页执行非强制清理且 try_muzzy 成立", expected = { symbol = "extent_purge_lazy_wrapper", executed = true } },
- { case_id = "forced_purge", action = "禁用 muzzy 或强制清理 dirty 页", expected = { symbol = "extent_dalloc_wrapper", executed = true } },
+ { case_id = "lazy_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1", observe = "在 pac_decay_stashed 中检查 try_muzzy 为真并命中 extent_purge_lazy_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy，是否增加取决于惰性清理是否成功" }, expected = { symbol = "extent_purge_lazy_wrapper", executed = true } },
+ { case_id = "forced_purge", action = "新建独立 arena，核实其 muzzy_decay_ms。绕过线程缓存申请并释放一个 64 字节对象，再用 mallctl 将该 arena 的 dirty_decay_ms 设为 0 触发清理", fixed = { startup = "MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:0", observe = "在 pac_decay_stashed 中检查 try_muzzy 为假并命中 extent_dalloc_wrapper。刷新 epoch 后检查该 arena 的 pmuzzy 仍为零，命中断点不能证明内存已归还操作系统" }, expected = { symbol = "extent_dalloc_wrapper", executed = true } },
 ]
 experiment = "区分 dirty、muzzy 和实际清理，说明刷新统计的方式，不能只看 RSS。"
 edges = [

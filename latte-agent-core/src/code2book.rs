@@ -329,6 +329,9 @@ pub(crate) fn normalize_outline_draft(
             ) {
                 repair_indexed_path(cwd, &survey, evidence, &article.key, source);
             }
+            if let Some(route) = &survey.route {
+                route.bind_experiment(article);
+            }
         }
     }
     outline_snapshot(&draft, evidence, None).unwrap_or_else(|_| raw.to_owned())
@@ -2147,12 +2150,6 @@ impl OutlineReview {
                 {
                     return Err("本轮只允许修订 coverage 实验条件与观察点".into());
                 }
-                if !changes_content
-                    && coverage.as_ref()
-                        .is_none_or(|c| article.coverage.as_ref() == Some(c))
-                {
-                    return Err(format!("文章 {} 没有发生修订", article.key));
-                }
                 if let Some(source) = edit.source {
                     if retained.contains_key(&article.key)
                         && !same_review_target(cwd, &survey.revision, &article.source, &source)?
@@ -2167,11 +2164,20 @@ impl OutlineReview {
                 if let Some(question) = edit.question {
                     article.question = question;
                 }
-                if let Some(coverage) = coverage {
-                    article.coverage = Some(coverage);
-                }
                 if let Some(sources) = edit.supporting_sources {
                     article.supporting_sources = sources;
+                }
+                let changed_coverage = if let Some(coverage) = coverage {
+                    let before = article.coverage.replace(coverage);
+                    if let Some(route) = &survey.route {
+                        route.bind_experiment(article);
+                    }
+                    before != article.coverage
+                } else {
+                    false
+                };
+                if !changes_content && !changed_coverage {
+                    return Err(format!("文章 {} 没有发生修订", article.key));
                 }
             }
         }
@@ -2191,6 +2197,12 @@ impl OutlineReview {
         } else {
             scope.as_slice()
         };
+        let mut insertions = insertions;
+        if let Some(route) = &survey.route {
+            for item in &mut insertions {
+                route.bind_experiment(&mut item.article);
+            }
+        }
         planning::insert(&mut outline, allowed, insertions)?;
         if let Some(gaps) = &self.gap_repair {
             validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;

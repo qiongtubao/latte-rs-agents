@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 
 
 PROBE = r"""
@@ -42,6 +43,15 @@ static int decay(void) {
     char name[96];
     snprintf(name, sizeof(name), "arena.%u.dirty_decay_ms", arena);
     ssize_t ms = 0;
+    len = sizeof(ms);
+    if (probe_mallctl(name, &ms, &len, NULL, 0)) return 9;
+    printf("dirty_decay_ms=%zd\n", ms);
+    char muzzy[96];
+    snprintf(muzzy, sizeof(muzzy), "arena.%u.muzzy_decay_ms", arena);
+    len = sizeof(ms);
+    if (probe_mallctl(muzzy, &ms, &len, NULL, 0)) return 10;
+    printf("muzzy_decay_ms=%zd\n", ms);
+    ms = 0;
     void *p = probe_mallocx(64, MALLOCX_ARENA(arena) | MALLOCX_TCACHE_NONE);
     if (!p) return 5;
     phase = 1;
@@ -99,7 +109,7 @@ def run(root, tmp):
         lines = result.stdout.splitlines()
         hits = [line[4:] for line in lines if line.startswith("hit ")]
         if (hits != expected or not set(stats).issubset(lines)
-                or "exited normally" not in result.stdout):
+                or "Invalid conf" in result.stdout or "exited normally" not in result.stdout):
             raise AssertionError(f"{conf or 'default'}\n{result.stdout}")
         print("PASS", conf or "default", *stats, hits)
 
@@ -108,9 +118,18 @@ def run(root, tmp):
     verify("tcache:false", [f"{i} {s}" for i in (1, 2) for s in
            ("probe_malloc", "arena_malloc_small", "probe_free", "je_arena_dalloc_small")],
            ["opt.tcache=0"])
-    for ms, wrapper, pages in [(-1, "je_extent_purge_lazy_wrapper", 1), (0, "je_extent_dalloc_wrapper", 0)]:
-        verify(f"dirty_decay_ms:-1,muzzy_decay_ms:{ms}",
-               ["1 je_arena_dalloc_small", "1 pac_decay_stashed", f"1 {wrapper}"], ["pdirty=0", f"pmuzzy={pages}"], "decay")
+    profile = Path(__file__).resolve().parents[2] / "config/code2book/jemalloc.toml"
+    groups = tomllib.loads(profile.read_text())["groups"]
+    decay = next(group for group in groups if group.get("compare") == "pac_decay_stashed")
+    cases = {case["case_id"]: case for case in decay["cases"]}
+    for key, ms, wrapper, pages in [("lazy_purge", -1, "extent_purge_lazy_wrapper", 1),
+                                     ("forced_purge", 0, "extent_dalloc_wrapper", 0)]:
+        case = cases[key]
+        variable, conf = case["fixed"]["startup"].split("=", 1)
+        if variable != "MALLOC_CONF" or case["expected"] != {"symbol": wrapper, "executed": True}:
+            raise AssertionError(case)
+        verify(conf, ["1 je_arena_dalloc_small", "1 pac_decay_stashed", f"1 je_{wrapper}"],
+               ["dirty_decay_ms=-1", f"muzzy_decay_ms={ms}", "pdirty=0", f"pmuzzy={pages}"], "decay")
 
 
 if __name__ == "__main__":

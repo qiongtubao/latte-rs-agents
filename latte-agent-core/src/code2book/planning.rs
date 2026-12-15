@@ -26,9 +26,29 @@ enum Cases {
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct ExperimentCase {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed: Option<FixedExperiment>,
     case_id: String,
     action: String,
     expected: Expected,
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct FixedExperiment {
+    startup: String,
+    observe: String,
+}
+
+impl ExperimentCase {
+    fn fixed_text(&self) -> Option<(String, &str)> {
+        let fixed = self.fixed.as_ref()?;
+        let condition = format!(
+            "启动前设置 {}（带前缀的构建使用对应环境变量）。{}",
+            fixed.startup, self.action
+        );
+        Some((condition, &fixed.observe))
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -92,11 +112,84 @@ pub(super) struct Route {
     scanned: usize,
     skipped_files: usize,
     omitted_definitions: usize,
+    #[serde(deserialize_with = "restore_groups")]
     groups: Vec<Group>,
     unresolved: Vec<String>,
 }
 
+// Older structured surveys had only an event and free-form instructions.
+// Restore a missing recipe only for the same comparison, case and event.
+// Never rewrite a saved draft or an existing pinned recipe on resume.
+fn restore_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, D::Error> {
+    let mut groups = Vec::<Group>::deserialize(d)?;
+    if groups.is_empty() {
+        return Ok(groups);
+    }
+    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
+        .map_err(serde::de::Error::custom)?;
+    for group in &mut groups {
+        let Some(Cases::Structured(cases)) = &mut group.cases else {
+            continue;
+        };
+        let Some(Cases::Structured(known)) = profile
+            .groups
+            .iter()
+            .find(|g| g.compare.is_some() && g.compare == group.compare)
+            .and_then(|g| g.cases.as_ref())
+        else {
+            continue;
+        };
+        for case in cases.iter_mut().filter(|case| case.fixed.is_none()) {
+            if let Some(template) = known.iter().find(|t| {
+                t.fixed.is_some() && t.case_id == case.case_id && t.expected == case.expected
+            }) {
+                case.action.clone_from(&template.action);
+                case.fixed.clone_from(&template.fixed);
+            }
+        }
+    }
+    Ok(groups)
+}
+
 impl Route {
+    // Bind before hashing the draft. A model selects the case and expected
+    // event, while the profile owns the reproducible steps for fixed cases.
+    pub(super) fn bind_experiment(&self, article: &mut Article) {
+        let groups = self.experiment_groups(article);
+        let Some(c) = article.coverage.as_mut() else {
+            return;
+        };
+        let Some(other) = c.contrast.as_mut() else {
+            return;
+        };
+        for group in groups {
+            let Some(Cases::Structured(cases)) = &group.cases else {
+                continue;
+            };
+            for (id, expected, condition, observe) in [
+                (&c.case_id, &c.expected, &mut c.condition, &mut c.observe),
+                (
+                    &other.case_id,
+                    &other.expected,
+                    &mut other.condition,
+                    &mut other.observe,
+                ),
+            ] {
+                if let Some((action, result)) = cases
+                    .iter()
+                    .find(|case| {
+                        id.as_ref() == Some(&case.case_id)
+                            && expected.as_ref() == Some(&case.expected)
+                    })
+                    .and_then(ExperimentCase::fixed_text)
+                {
+                    *condition = action;
+                    result.clone_into(observe);
+                }
+            }
+        }
+    }
+
     fn experiment_groups<'a>(&'a self, article: &Article) -> Vec<&'a Group> {
         self.groups
             .iter()
@@ -258,6 +351,11 @@ pub(super) fn discover(
                         !identifier(&case.case_id)
                             || case.action.trim().is_empty()
                             || !identifier(&case.expected.symbol)
+                            || case.fixed.as_ref().is_some_and(|f| {
+                                f.startup.trim().is_empty()
+                                    || !content(&f.observe)
+                                    || !content(&case.action)
+                            })
                     })
                 {
                     return Err(format!("无效的实验对照配置 {:?}", group.compare));
@@ -368,8 +466,8 @@ pub(super) fn discover(
 }
 
 impl Group {
-    // Only the pinned case contract defines the expected event. Prose is
-    // reviewed separately and is never evidence that an experiment ran.
+    // A fixed recipe owns both the setup and the expected observation.
+    // Neither a recipe nor model prose is proof of an actual run.
     fn check_contrast(&self, article: &Article) -> Result<(), Option<Value>> {
         let cases = match &self.cases {
             Some(Cases::Structured(cases)) => Some(cases),
@@ -455,6 +553,32 @@ impl Group {
                             json!(case.expected.executed),
                             json!(actual.executed),
                         ));
+                    }
+                }
+                for (prefix, case, condition, observe) in [
+                    ("coverage", first, &c.condition, &c.observe),
+                    (
+                        "coverage.contrast",
+                        second,
+                        &other.condition,
+                        &other.observe,
+                    ),
+                ] {
+                    let Some((action, result)) = case.fixed_text() else {
+                        continue;
+                    };
+                    for (field, required, text) in [
+                        ("condition", action.as_str(), condition),
+                        ("observe", result, observe),
+                    ] {
+                        if text != required {
+                            return Err(error(
+                                &format!("{prefix}.{field}"),
+                                "FIXED_EXPERIMENT_MISMATCH",
+                                json!(required),
+                                json!(text),
+                            ));
+                        }
                     }
                 }
                 Ok(())
@@ -1458,6 +1582,14 @@ mod tests {
                 let check = |raw: &Value| {
                     group.check_contrast(&serde_json::from_value(raw.clone()).unwrap())
                 };
+                if let Some((condition, observe)) = first.fixed_text() {
+                    raw["coverage"]["condition"] = json!(condition);
+                    raw["coverage"]["observe"] = json!(observe);
+                }
+                if let Some((condition, observe)) = second.fixed_text() {
+                    raw["coverage"]["contrast"]["condition"] = json!(condition);
+                    raw["coverage"]["contrast"]["observe"] = json!(observe);
+                }
                 check(&raw).unwrap();
                 for (path, wrong, code) in [
                     ("case_id", json!("unknown"), "CASE_MISMATCH"),
@@ -1485,6 +1617,63 @@ mod tests {
             }
         }
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn fixed_experiments_restore_old_surveys_and_block_stale_approvals() {
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let group = profile
+            .groups
+            .into_iter()
+            .find(|g| g.compare.as_deref() == Some("pac_decay_stashed"))
+            .unwrap();
+        let mut saved = json!(Route {
+            groups: vec![group],
+            ..Default::default()
+        });
+        let mut raw = article("decay", 1, &["branch"]);
+        raw["source"]["symbol"] = json!("pac_decay_stashed");
+        let cases = saved["groups"][0]["cases"].as_array_mut().unwrap();
+        for case in cases.iter_mut() {
+            case.as_object_mut().unwrap().remove("fixed");
+            case["action"] = json!("按原配置执行");
+        }
+        let c = &mut raw["coverage"];
+        c["condition"] = json!("保持默认 dirty 与 muzzy 配置");
+        c["case_id"] = cases[0]["case_id"].clone();
+        c["expected"] = cases[0]["expected"].clone();
+        c["contrast"] = json!({"condition":"设置 MALLOC_CONF=muzzy:0","observe":"直接归还系统",
+            "case_id":cases[1]["case_id"],"expected":cases[1]["expected"]});
+        let route: Route = serde_json::from_value(saved).unwrap();
+        let group = &route.groups[0];
+        let mut a: Article = serde_json::from_value(raw).unwrap();
+        let issue = group.check_contrast(&a).unwrap_err().unwrap();
+        assert_eq!(issue["code"], "FIXED_EXPERIMENT_MISMATCH");
+        assert_eq!(issue["field"], "coverage.condition");
+        assert!(issue["expected"]
+            .as_str()
+            .unwrap()
+            .contains("muzzy_decay_ms:-1"));
+        route.bind_experiment(&mut a);
+        group.check_contrast(&a).unwrap();
+        let other = a.coverage.as_mut().unwrap().contrast.as_mut().unwrap();
+        assert!(other.condition.contains("muzzy_decay_ms:0"));
+        assert!(!other.condition.contains("muzzy:0"));
+        other.observe = "直接归还系统".into();
+        let issue = group.check_contrast(&a).unwrap_err().unwrap();
+        assert_eq!(issue["field"], "coverage.contrast.observe");
+        route.bind_experiment(&mut a);
+        let mut a = json!(a);
+        let c = &mut a["coverage"];
+        for field in ["condition", "observe", "case_id", "expected"] {
+            let other = c["contrast"][field].take();
+            c["contrast"][field] = c[field].take();
+            c[field] = other;
+        }
+        group
+            .check_contrast(&serde_json::from_value(a).unwrap())
+            .unwrap();
     }
 
     #[tokio::test]
