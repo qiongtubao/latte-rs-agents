@@ -5060,6 +5060,7 @@ pub const MAX_WORKFLOW_DEPTH: u8 = 3;
 fn run_nested_workflow(
     name: String,
     topic: String,
+    parent_failure: Option<CheckpointFailure>,
     ctx: WorkflowRunContext,
     source_dir: Option<PathBuf>,
     output_from: Option<String>,
@@ -5172,6 +5173,13 @@ fn run_nested_workflow(
                 message: format!("嵌套 workflow '{name}' 从断点续跑（checkpoint {rid}）"),
             });
         }
+        // A resumed child already targets its own failed step. Injecting
+        // the parent's wrapper error into the topic changes checkpoint
+        // identity and leaks diagnostics into every later task.
+        let topic = match (&resume_nested, parent_failure) {
+            (None, Some(failure)) => format!("{topic}\n\n{}", resume_failure_feedback(&failure)),
+            _ => topic,
+        };
         let nested_wf_id_hint = resume_nested.clone();
         // 嵌套 run 不自设预算（墙钟机制已废弃）：防挂死由下层 idle
         // 超时统一兜住。
@@ -15899,18 +15907,13 @@ async fn run_workflow_serial(
                     Some(fb) => format!("{nested_topic}\n\n【上轮审查反馈】\n{fb}"),
                     None => nested_topic,
                 };
-                let nested_topic = if resume_failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.step_id.as_deref() == Some(step.id.as_str()))
-                {
-                    let failure = resume_failure.take().expect("targeted nested failure");
-                    format!("{nested_topic}\n\n{}", resume_failure_feedback(&failure))
-                } else {
-                    nested_topic
-                };
+                let parent_failure = resume_failure.take_if(|failure| {
+                    failure.step_id.as_deref() == Some(step.id.as_str())
+                });
                 match run_nested_workflow(
                     nested_name.clone(),
                     nested_topic,
+                    parent_failure,
                     ctx.clone(),
                     wf.source_dir.clone(),
                     step.output_from.clone(),
@@ -17695,10 +17698,6 @@ async fn run_dag_step(
             Some(fb) => format!("{nested_topic}\n\n【上轮审查反馈】\n{fb}"),
             None => nested_topic,
         };
-        let nested_topic = match &inp.resume_failure {
-            Some(failure) => format!("{nested_topic}\n\n{}", resume_failure_feedback(failure)),
-            None => nested_topic,
-        };
         let ctx = WorkflowRunContext {
             merged: inp.merged.clone(),
             resolver: inp.resolver.clone(),
@@ -17723,6 +17722,7 @@ async fn run_dag_step(
         let (output, exported) = run_nested_workflow(
             nested_name.clone(),
             nested_topic,
+            inp.resume_failure.clone(),
             ctx,
             inp.wf.source_dir.clone(),
             step.output_from.clone(),
@@ -26108,7 +26108,7 @@ task = "子步骤A"
 [[steps]]
 id = "c2"
 role = "worker"
-task = "子步骤B"
+task = "子步骤B {{topic}}"
 "#,
         )
         .unwrap();
@@ -26172,6 +26172,19 @@ workflow = "child"
             .filter(|l| !(l.contains("\"type\":\"step\"") && l.contains("\"step_id\":\"nest\"")))
             .collect();
         std::fs::write(&parent_path, format!("{}\n", parent_kept.join("\n"))).unwrap();
+        for (wf_id, step_id, reason) in [
+            (&parent_wf_id, "nest", "parent wrapper timeout"),
+            (&nested_id, "c2", "child targeted failure"),
+        ] {
+            append_checkpoint(dir.path(), wf_id, &CheckpointRecord::Failure {
+                wf_id: wf_id.clone(),
+                step_id: Some(step_id.into()),
+                role: None,
+                reason: reason.into(),
+                tokens_used: None,
+                failed_at: now_secs(),
+            });
+        }
         // 子流程成功收尾会摘掉 live-nested；中途被杀时它还在。
         crate::step_journal::save_nested_link(
             dir.path(),
@@ -26199,6 +26212,9 @@ workflow = "child"
             .collect();
         let a = bodies.iter().filter(|b| b.contains("子步骤A")).count();
         let b = bodies.iter().filter(|b| b.contains("子步骤B")).count();
+        assert!(bodies.iter().any(|b| b.contains("子步骤B 主题")));
+        assert!(bodies.iter().any(|b| b.contains("child targeted failure")));
+        assert!(!bodies.iter().any(|b| b.contains("parent wrapper timeout")));
         assert_eq!(a, 0, "子步骤 A 已完成，不应重跑: {bodies:?}");
         assert_eq!(b, 1, "只补子步骤 B: {bodies:?}");
     }

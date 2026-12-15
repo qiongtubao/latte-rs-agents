@@ -36,7 +36,7 @@ static int allocations(void) {
     return 0;
 }
 
-static int decay(void) {
+static int decay(bool change_after_free) {
     unsigned arena;
     size_t len = sizeof(arena);
     if (probe_mallctl("arenas.create", &arena, &len, NULL, 0)) return 4;
@@ -56,7 +56,10 @@ static int decay(void) {
     if (!p) return 5;
     phase = 1;
     probe_dallocx(p, MALLOCX_TCACHE_NONE);
-    if (probe_mallctl(name, NULL, NULL, &ms, sizeof(ms))) return 6;
+    if (change_after_free) {
+        phase = 2;
+        if (probe_mallctl(name, NULL, NULL, &ms, sizeof(ms))) return 6;
+    }
     phase = 0;
     uint64_t epoch = 1;
     len = sizeof(epoch);
@@ -73,7 +76,7 @@ static int decay(void) {
 }
 
 int main(int argc, char **argv) {
-    return argc == 1 ? allocations() : decay();
+    return argc == 1 ? allocations() : decay(argc == 2);
 }
 """
 
@@ -100,7 +103,8 @@ def run(root, tmp):
         raise RuntimeError(f"Unexpected inline sites: {returns}, {cached}, {success}")
     observed = ["probe_malloc", "probe_free", "je_tcache_alloc_small_hard",
                 "je_arena_cache_bin_fill_small", "je_arena_malloc_hard", "arena_malloc_small",
-                "arena_dalloc_no_tcache", "je_arena_dalloc_small", "pac_decay_stashed",
+                "arena_dalloc_no_tcache", "je_arena_dalloc_small", "je_arena_handle_deferred_work",
+                "arena_decay_dirty", "pac_decay_stashed",
                 "je_extent_purge_lazy_wrapper", "je_extent_dalloc_wrapper"]
     points = {symbol: symbol for symbol in observed}
     points.update(dict.fromkeys(returns, "fastpath_success_finish"))
@@ -160,12 +164,21 @@ def run(root, tmp):
     verify(enabled.pop(), cached_hits, ["opt.tcache=1"])
     verify(disabled.pop(), [f"{i} {s}" for i in (1, 2) for s in
            ("probe_malloc", "je_arena_malloc_hard", "arena_malloc_small", "probe_free",
-            "arena_dalloc_no_tcache", "je_arena_dalloc_small")], ["opt.tcache=0"])
+            "arena_dalloc_no_tcache", "je_arena_dalloc_small", "je_arena_handle_deferred_work")],
+           ["opt.tcache=0"])
+    # Setting the delay to zero after free purges existing dirty pages.
+    # It does not retroactively enter the slab release's deferred-work branch.
+    released = ["1 arena_dalloc_no_tcache", "1 je_arena_dalloc_small",
+                "1 je_arena_handle_deferred_work"]
+    verify(setup("disabled_decay", "arena_handle_deferred_work", "arena_decay_dirty", False), released,
+           ["dirty_decay_ms=-1", "muzzy_decay_ms=0", "pdirty=1", "pmuzzy=0"], "decay keep")
+    verify(setup("immediate_decay", "arena_handle_deferred_work", "arena_decay_dirty", True), released + [
+        "1 arena_decay_dirty", "1 pac_decay_stashed", "1 je_extent_dalloc_wrapper"],
+        ["dirty_decay_ms=0", "muzzy_decay_ms=0", "pdirty=0", "pmuzzy=0"], "decay keep")
     for key, ms, wrapper, pages in [("lazy_purge", -1, "extent_purge_lazy_wrapper", 1),
                                      ("forced_purge", 0, "extent_dalloc_wrapper", 0)]:
         conf = setup(key, "pac_decay_stashed", wrapper)
-        verify(conf, ["1 arena_dalloc_no_tcache", "1 je_arena_dalloc_small",
-                      "1 pac_decay_stashed", f"1 je_{wrapper}"],
+        verify(conf, released + ["2 pac_decay_stashed", f"2 je_{wrapper}"],
                ["dirty_decay_ms=-1", f"muzzy_decay_ms={ms}", "pdirty=0", f"pmuzzy={pages}"], "decay")
     if cases:
         raise AssertionError(f"Untested experiments: {sorted(cases)}")

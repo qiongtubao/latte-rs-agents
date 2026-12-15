@@ -152,6 +152,65 @@ fn restore_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, 
 }
 
 impl Route {
+    // Only the writer's full draft may use the short form. Saved outlines,
+    // patch merges and review receipts retain their strict deserializers.
+    pub(super) fn expand_draft_experiment(&self, article: &mut Value) {
+        let c = &article["coverage"];
+        let (Some(first), Some(second)) =
+            (c["case_id"].as_str(), c["contrast"]["case_id"].as_str())
+        else {
+            return;
+        };
+        let mut pairs = self.groups.iter().filter_map(|group| {
+            let name = group.compare.as_ref()?;
+            let Some(Cases::Structured([a, b])) = &group.cases else {
+                return None;
+            };
+            let pair = if first == a.case_id && second == b.case_id {
+                (a, b)
+            } else if first == b.case_id && second == a.case_id {
+                (b, a)
+            } else {
+                return None;
+            };
+            let cited = std::iter::once(&article["source"])
+                .chain(
+                    article["supporting_sources"]
+                        .as_array()
+                        .into_iter()
+                        .flatten(),
+                )
+                .any(|source| source["symbol"].as_str() == Some(name.as_str()));
+            (cited && a.fixed.is_some() && b.fixed.is_some()).then_some(pair)
+        });
+        let Some((main, contrast)) = pairs.next() else {
+            return;
+        };
+        if pairs.next().is_some() {
+            return;
+        }
+        fn fill(item: &mut Value, case: &ExperimentCase) {
+            let Some(fields) = item.as_object_mut() else {
+                return;
+            };
+            let Some((condition, observe)) = case.fixed_text() else {
+                return;
+            };
+            // Preserve explicit events, including null and contradictory flags,
+            // so that the ordinary contract check can reject them.
+            fields
+                .entry("expected")
+                .or_insert_with(|| json!(case.expected));
+            fields
+                .entry("condition")
+                .or_insert_with(|| json!(condition));
+            fields.entry("observe").or_insert_with(|| json!(observe));
+        }
+        let c = &mut article["coverage"];
+        fill(c, main);
+        fill(&mut c["contrast"], contrast);
+    }
+
     // Bind before hashing the draft. A model selects the case and expected
     // event, while the profile owns the reproducible steps for fixed cases.
     pub(super) fn bind_experiment(&self, article: &mut Article) {
@@ -200,6 +259,19 @@ impl Route {
                         .as_ref()
                         .is_some_and(|name| sources(article).any(|s| s.symbol == *name))
             })
+            .collect()
+    }
+
+    // Two articles can use the same fixed setup at distinct branch targets.
+    pub(super) fn fixed_targets(
+        &self,
+        article: &Article,
+        definitions: &Definitions<'_>,
+    ) -> BTreeSet<(String, String)> {
+        self.experiment_groups(article)
+            .into_iter()
+            .filter(|group| group.has_fixed_pair() && group.check_contrast(article).is_ok())
+            .flat_map(|group| group.cited_targets(article, definitions))
             .collect()
     }
 
@@ -466,6 +538,25 @@ pub(super) fn discover(
 }
 
 impl Group {
+    fn has_fixed_pair(&self) -> bool {
+        matches!(&self.cases, Some(Cases::Structured(cases)) if cases.iter().all(|c| c.fixed.is_some()))
+    }
+
+    fn cited_targets(
+        &self,
+        article: &Article,
+        definitions: &Definitions<'_>,
+    ) -> BTreeSet<(String, String)> {
+        self.edges
+            .iter()
+            .filter(|[caller, callee]| {
+                self.compare.as_ref() == Some(caller)
+                    && cites_call(article, caller, &call_sites(definitions, caller, callee))
+            })
+            .map(|[caller, callee]| (caller.clone(), callee.clone()))
+            .collect()
+    }
+
     // A fixed recipe owns both the setup and the expected observation.
     // Neither a recipe nor model prose is proof of an actual run.
     fn check_contrast(&self, article: &Article) -> Result<(), Option<Value>> {
@@ -740,7 +831,9 @@ impl Gaps {
                 missing.into_iter().collect::<Vec<_>>().join("、")
             )
         };
-        let insert = if self.missing.is_empty() {
+        let insert = if self.missing.is_empty() && !self.source_edits.is_empty() {
+            "本轮不插入新篇。仅对引文重叠的待修篇收窄引文和对应问题，保留其尚未覆盖的调用点。"
+        } else if self.missing.is_empty() {
             "本轮只修订实验，articles 每项只填 key 和 coverage 中要修改的字段，不得插入新篇或改动原篇内容。"
         } else {
             INSERT_GUIDE
@@ -800,6 +893,51 @@ fn gaps(survey: &Survey, outline: &Outline) -> Result<Gaps, String> {
     gaps_for(survey, outline, outline_articles(outline).collect())
 }
 
+type Definitions<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a Value)>>;
+
+pub(super) fn indexed_definitions(survey: &Survey) -> Definitions<'_> {
+    let mut definitions = BTreeMap::<&str, Vec<(&str, &Value)>>::new();
+    for (path, file) in &survey.files {
+        for d in file["result"]["definitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = d["symbol"].as_str() {
+                definitions.entry(name).or_default().push((path, d));
+            }
+        }
+    }
+    definitions
+}
+
+fn call_sites<'a>(
+    definitions: &Definitions<'a>,
+    name: &str,
+    callee: &str,
+) -> Vec<(&'a str, usize)> {
+    let mut sites = Vec::new();
+    for (path, d) in definitions.get(name).into_iter().flatten() {
+        for call in d["calls"].as_array().into_iter().flatten() {
+            if call[1] == callee {
+                if let Some(line) = call[0].as_u64() {
+                    sites.push((*path, line as usize));
+                }
+            }
+        }
+    }
+    sites
+}
+
+fn cites_call(article: &Article, caller: &str, sites: &[(&str, usize)]) -> bool {
+    sources(article).any(|s| {
+        s.symbol == caller
+            && sites
+                .iter()
+                .any(|&(path, line)| s.path == path && (s.start..=s.end).contains(&line))
+    })
+}
+
 fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Result<Gaps, String> {
     let mut report = Gaps::default();
     let Some(route) = &survey.route else {
@@ -821,18 +959,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
             ));
         }
     }
-    let mut definitions = BTreeMap::<&str, Vec<(&str, &Value)>>::new();
-    for (path, file) in &survey.files {
-        for d in file["result"]["definitions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(name) = d["symbol"].as_str() {
-                definitions.entry(name).or_default().push((path, d));
-            }
-        }
-    }
+    let definitions = indexed_definitions(survey);
     for (name, defs) in &definitions {
         if !words.contains(name) {
             continue;
@@ -873,16 +1000,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
         let mut reported_contrast = false;
         let mut reported_fields = BTreeSet::new();
         for [name, callee] in &group.edges {
-            let mut sites = Vec::new();
-            for (path, d) in definitions.get(name.as_str()).into_iter().flatten() {
-                for call in d["calls"].as_array().into_iter().flatten() {
-                    if call[1] == *callee {
-                        if let Some(line) = call[0].as_u64() {
-                            sites.push((*path, line as usize));
-                        }
-                    }
-                }
-            }
+            let sites = call_sites(&definitions, name, callee);
             let Some(&(path, line)) = sites.first() else {
                 return Err(format!(
                     "固定版本未确认 {name} → {callee}，请收窄承诺或重新限定调查范围"
@@ -896,12 +1014,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                 .iter()
                 .take(if first { 1 } else { articles.len() })
                 .any(|a| {
-                    if !sources(a).any(|s| {
-                        s.symbol == *name
-                            && sites
-                                .iter()
-                                .any(|&(p, l)| s.path == p && s.start <= l && l <= s.end)
-                    }) {
+                    if !cites_call(a, name, &sites) {
                         return false;
                     }
                     cited.push(a.key.clone());
@@ -939,6 +1052,32 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                     report
                         .issues
                         .insert(Gap::Contrast(name.clone(), callee.clone()));
+                    // A coverage-only patch would duplicate the fixed experiment
+                    // if this article also cites a branch another page already owns.
+                    if group.has_fixed_pair() {
+                        let covered: BTreeSet<_> = articles
+                            .iter()
+                            .filter(|a| group.check_contrast(a).is_ok())
+                            .flat_map(|a| group.cited_targets(a, &definitions))
+                            .collect();
+                        for article in articles.iter().filter(|a| cited.contains(&a.key)) {
+                            let targets = group.cited_targets(article, &definitions);
+                            if !targets.is_disjoint(&covered)
+                                && !report.source_edits.contains(&article.key)
+                            {
+                                report.allow_source_edit(article);
+                                let overlap = targets
+                                    .intersection(&covered)
+                                    .map(|(_, target)| target.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                report.messages.push(format!(
+                                    "文章 {} 需保留 {name} → {callee}，收窄引文及对应问题，避免重复其他对照篇已覆盖的 {overlap}",
+                                    article.key
+                                ));
+                            }
+                        }
+                    }
                     report.edits.extend(cited);
                     for issue in errors {
                         let message = compact(&issue)?;
@@ -991,13 +1130,16 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
         if groups.iter().any(|g| g.check_contrast(article).is_ok()) {
             continue;
         }
+        // The required branch citations are already accounted for above.
+        // An entry/result article may refer to a trial without owning its pair.
         let issue = groups
             .first()
+            .filter(|_| c.stages.iter().any(|stage| stage == "branch"))
             .and_then(|g| g.check_contrast(article).err().flatten())
             .unwrap_or_else(|| {
                 json!({"article":article.key,"field":"coverage.case_id",
                 "code":"UNEXPECTED_CASE","expected":null,"actual":c.case_id,"retryable":true,
-                "hint":"当前引文没有配置对照编号，请删除两侧 case_id 和 expected"})
+                "hint":"本篇无需声明这组实验。保留现有阶段、条件与观察点，将误填的 case_id 和 expected 设为 null，对照侧如有误填也一并清除"})
             });
         report.messages.push(compact(&issue)?);
         report.issues.insert(Gap::DeclaredCase(article.key.clone()));
@@ -1561,6 +1703,129 @@ mod tests {
         assert!(!matches(&a));
     }
 
+    #[tokio::test]
+    async fn fixed_pair_can_cover_disjoint_calls_but_not_repeat_a_branch() {
+        let dir = fixture();
+        let mut s: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let route = s.route.as_mut().unwrap();
+        route.groups = profile.groups;
+        s.files.insert("arena.h".into(), json!({"result":{"definitions":[{
+            "symbol":"arena_malloc","calls":[[335,"tcache_alloc_small"],[368,"arena_malloc_hard"],[344,"irrelevant"]]
+        }]}}));
+        let branch = |key: &str, line: usize, first: &str, second: &str| {
+            let mut a = article(key, 0, &["branch"]);
+            a["source"] = json!({"path":"arena.h","symbol":"arena_malloc","start":line,"end":line});
+            a["coverage"] =
+                json!({"stages":["branch"],"case_id":first,"contrast":{"case_id":second}});
+            route.expand_draft_experiment(&mut a);
+            a
+        };
+        let a = branch("refill", 335, "cache_refill", "cache_bypass");
+        let b = branch("bypass", 368, "cache_bypass", "cache_refill");
+        let mut outline: Outline = serde_json::from_value(json!({"title":"跟踪请求","promise":"跟踪分配",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"cases","title":"第一章","goal":"复现","articles":[a,b]}]}]})).unwrap();
+        validate_experiments(&outline, true, Some(&s)).unwrap();
+        assert!(validate_experiments(&outline, true, None).is_err());
+        // A missing second branch should grant citation edits only if the
+        // fixed comparison would overlap the first one's target.
+        s.topic = "检查分流".into();
+        let groups = &mut s.route.as_mut().unwrap().groups;
+        groups.retain(|g| g.compare.as_deref() == Some("arena_malloc"));
+        groups[0].requires = None;
+        groups[0].terms = vec!["分流".into()];
+        groups[0]
+            .edges
+            .retain(|[caller, _]| caller == "arena_malloc");
+        let before = outline.parts[0].chapters[0].articles[1].coverage.take();
+        assert!(gaps(&s, &outline).unwrap().coverage_only("bypass"));
+        let overlap = outline.parts[0].chapters[0].articles[0].source.clone();
+        outline.parts[0].chapters[0].articles[1]
+            .supporting_sources
+            .push(overlap);
+        let report = gaps(&s, &outline).unwrap();
+        assert!(!report.coverage_only("bypass"));
+        assert!(!report.edits.contains("refill"));
+        let second = &mut outline.parts[0].chapters[0].articles[1];
+        second.supporting_sources.clear();
+        second.coverage = before;
+        assert!(gaps(&s, &outline).unwrap().issues.is_empty());
+        for (start, end) in [(333, 337), (344, 344), (370, 371)] {
+            let src = &mut outline.parts[0].chapters[0].articles[1].source;
+            src.start = start;
+            src.end = end;
+            assert!(validate_experiments(&outline, true, Some(&s))
+                .unwrap_err()
+                .contains("重复"));
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_draft_expands_only_the_cited_fixed_pair_before_review() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let route = s.route.as_mut().unwrap();
+        route.groups = profile.groups;
+        let survey_text = compact(&s).unwrap();
+        let mut a = article("cache", 0, &["entry", "branch"]);
+        a["supporting_sources"] =
+            json!([{"path":"cache.h","symbol":"imalloc_fastpath","start":1,"end":2}]);
+        a["coverage"] = json!({"stages":["entry","branch"],"case_id":"empty_cache_miss",
+            "contrast":{"case_id":"warm_cache_hit"}});
+        let expand = |a: &Value| {
+            let input = json!({"title":"跟踪请求","promise":"跟踪分配","parts":[{"title":"开始","goal":"运行",
+                "chapters":[{"title":"第一章","goal":"复现","articles":[a]}]}]});
+            let draft =
+                normalize_outline_draft(cwd, &input.to_string(), &survey_text, &Default::default());
+            decode::<Outline>(&draft)
+        };
+        let draft = expand(&a).unwrap();
+        let full = &draft.parts[0].chapters[0].articles[0];
+        let group = s.route.as_ref().unwrap().experiment_groups(full)[0];
+        group.check_contrast(full).unwrap();
+        let c = full.coverage.as_ref().unwrap();
+        assert!(!c.expected.as_ref().unwrap().executed);
+        assert!(
+            c.contrast
+                .as_ref()
+                .unwrap()
+                .expected
+                .as_ref()
+                .unwrap()
+                .executed
+        );
+        assert!(c.condition.contains("thread.tcache.flush"));
+        assert!(decode::<Article>(&a.to_string()).is_err());
+        let mut wrong = a.clone();
+        wrong["coverage"]["expected"] = json!({"symbol":"fastpath_success_finish","executed":true});
+        let bad = expand(&wrong).unwrap();
+        let error = group
+            .check_contrast(&bad.parts[0].chapters[0].articles[0])
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(error["code"], "EXECUTION_MISMATCH");
+        wrong["coverage"]["expected"] = Value::Null;
+        let bad = expand(&wrong).unwrap();
+        assert_eq!(
+            group
+                .check_contrast(&bad.parts[0].chapters[0].articles[0])
+                .unwrap_err()
+                .unwrap()["code"],
+            "MISSING_EXPECTED"
+        );
+        for id in ["unknown", "empty_cache_miss", "uncached_free"] {
+            let mut bad = a.clone();
+            bad["coverage"]["contrast"]["case_id"] = json!(id);
+            assert!(expand(&bad).is_err());
+        }
+        a["supporting_sources"] = json!([]);
+        assert!(expand(&a).is_err());
+    }
+
     #[test]
     fn structured_cases_match_both_orders_and_report_the_exact_field() {
         let profile: Profile =
@@ -1636,7 +1901,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 
     #[test]

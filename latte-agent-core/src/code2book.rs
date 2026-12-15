@@ -274,6 +274,7 @@ pub(crate) fn normalize_outline_draft(
     let Some(parts) = value.get_mut("parts").and_then(Value::as_array_mut) else {
         return raw.to_owned();
     };
+    let survey = decode::<Survey>(survey).ok();
     let mut keys: BTreeSet<String> = parts
         .iter()
         .flat_map(|p| p["chapters"].as_array().into_iter().flatten())
@@ -307,13 +308,16 @@ pub(crate) fn normalize_outline_draft(
                 {
                     article["coverage"]["contrast"] = article["contrast"].take();
                 }
+                if let Some(route) = survey.as_ref().and_then(|s| s.route.as_ref()) {
+                    route.expand_draft_experiment(article);
+                }
             }
         }
     }
     let Ok(mut draft) = serde_json::from_value::<Outline>(value) else {
         return raw.to_owned();
     };
-    if let Ok(survey) = decode::<Survey>(survey) {
+    if let Some(survey) = survey {
         for article in draft
             .parts
             .iter_mut()
@@ -2927,7 +2931,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         route:Some(route),
         prior_outline,
         project_intro,
-        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。若 compare 配有 case_id，coverage 和 coverage.contrast 各填写一个不同的 case_id 及其原样的 expected 对象。"#.into()),
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。若 compare 配有 case_id，coverage 和 coverage.contrast 各填写一个不同的 case_id。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
         files,
     };
     if auto_select {
@@ -3437,11 +3441,18 @@ fn missing_stages(outline: &Outline) -> BTreeSet<&'static str> {
     missing
 }
 
-fn validate_experiments<'a>(outline: &'a Outline, required: bool) -> Result<(), String> {
+fn validate_experiments<'a>(
+    outline: &'a Outline,
+    required: bool,
+    survey: Option<&Survey>,
+) -> Result<(), String> {
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
-    let mut experiments = HashSet::new();
+    let fixed = survey.and_then(|s| {
+        s.route.as_ref().map(|route| (route, planning::indexed_definitions(s)))
+    });
+    let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
     for article in outline_articles(outline) {
         let c = article
             .coverage
@@ -3458,6 +3469,9 @@ fn validate_experiments<'a>(outline: &'a Outline, required: bool) -> Result<(), 
                 article.key
             ));
         }
+        let targets = fixed.as_ref()
+            .map(|(route, definitions)| route.fixed_targets(article, definitions))
+            .unwrap_or_default();
         let mut validate =
             |field: &str, condition: &'a str, observe: &'a str| -> Result<(), String> {
                 for (name, value) in [("condition", condition), ("observe", observe)] {
@@ -3471,12 +3485,16 @@ fn validate_experiments<'a>(outline: &'a Outline, required: bool) -> Result<(), 
                         article.key
                     ));
                 }
-                if !experiments.insert((condition.trim(), observe.trim())) {
+                let key = (condition.trim(), observe.trim());
+                if experiments.get(&key).is_some_and(|prior| {
+                    prior.is_empty() || targets.is_empty() || !prior.is_disjoint(&targets)
+                }) {
                     return Err(format!(
                         "文章 {} 的 {field} 重复了已有实验的触发条件和观察结果",
                         article.key
                     ));
                 }
+                experiments.entry(key).or_default().extend(targets.iter().cloned());
                 Ok(())
             };
         validate("coverage", &c.condition, &c.observe)?;
@@ -3630,7 +3648,7 @@ fn validate_outline_articles(
     if article_keys.len() < 2 || article_keys.len() > 24 {
         return Err("首版每本书需要 2–24 篇文章".into());
     }
-    validate_experiments(outline, survey.coverage_contract.is_some())
+    validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
@@ -4741,7 +4759,7 @@ mod outline_repair_tests {
             "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[article("one"),article("two")]}]}]})).unwrap();
         let validate = |outline: &Outline, required| {
-            validate_experiments(outline, required).and_then(|_| validate_stages(outline, None))
+            validate_experiments(outline, required, None).and_then(|_| validate_stages(outline, None))
         };
         assert!(validate(&outline, false).is_ok());
         assert!(validate(&outline, true).is_err());
@@ -5570,7 +5588,7 @@ mod outline_repair_tests {
                 .as_mut()
                 .unwrap()
                 .observe = text.into();
-            let error = validate_experiments(&outline, true).unwrap_err();
+            let error = validate_experiments(&outline, true, None).unwrap_err();
             assert!(
                 error.contains("coverage.observe") && error.contains(hint),
                 "{error}"
