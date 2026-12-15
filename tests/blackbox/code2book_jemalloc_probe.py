@@ -85,18 +85,30 @@ def run(root, tmp):
     subprocess.run(["gcc", "-g", "-O0", "-I", root / "include", source,
                     root / "lib/libjemalloc.a", "-lm", "-pthread", "-o", binary],
                    check=True, timeout=60)
+    # Always-inlined functions may have no standalone symbol. Break at
+    # their pinned call sites and check that free actually took the success arm.
+    def sites(path, prefix):
+        return [f"{path.name}:{i}" for i, line in enumerate(path.read_text().splitlines(), 1)
+                if line.strip().startswith(prefix)]
+
     header = root / "include/jemalloc/internal/jemalloc_internal_inlines_c.h"
-    returns = [f"{header.name}:{i+1}" for i, line in enumerate(header.read_text().splitlines(), 1)
-               if line.strip().startswith("fastpath_success_finish(tsd,")]
-    if not returns:
-        raise RuntimeError("Could not locate fast path return sites")
+    allocator = root / "src/jemalloc.c"
+    returns = sites(header, "fastpath_success_finish(tsd,")
+    cached = sites(allocator, "if (!cache_bin_dalloc_easy(bin, ptr))")
+    success = sites(allocator, "*tsd_thread_deallocatedp_get(tsd) = deallocated_after;")
+    if (len(returns), len(cached), len(success)) != (2, 1, 1):
+        raise RuntimeError(f"Unexpected inline sites: {returns}, {cached}, {success}")
+    observed = ["probe_malloc", "probe_free", "je_tcache_alloc_small_hard",
+                "je_arena_cache_bin_fill_small", "je_arena_malloc_hard", "arena_malloc_small",
+                "arena_dalloc_no_tcache", "je_arena_dalloc_small", "pac_decay_stashed",
+                "je_extent_purge_lazy_wrapper", "je_extent_dalloc_wrapper"]
+    points = {symbol: symbol for symbol in observed}
+    points.update(dict.fromkeys(returns, "fastpath_success_finish"))
+    points[cached[0]] = "cache_bin_dalloc_easy"
+    points[success[0]] = "cached_free_success"
     commands = tmp / "breakpoints"
     with commands.open("w") as out:
-        for symbol in ["probe_malloc", "probe_free", "je_tcache_alloc_small_hard",
-                       "je_arena_cache_bin_fill_small", "arena_malloc_small",
-                       "je_arena_dalloc_small", "pac_decay_stashed", "je_extent_purge_lazy_wrapper",
-                       "je_extent_dalloc_wrapper", *returns]:
-            label = "fast_return" if symbol in returns else symbol
+        for symbol, label in points.items():
             print(f'break {symbol} if phase != 0\ncommands\nsilent\n'
                   f'printf "hit %d {label}\\n", phase\ncontinue\nend', file=out)
 
@@ -113,23 +125,50 @@ def run(root, tmp):
             raise AssertionError(f"{conf or 'default'}\n{result.stdout}")
         print("PASS", conf or "default", *stats, hits)
 
-    verify("", ["1 probe_malloc", "1 je_tcache_alloc_small_hard", "1 je_arena_cache_bin_fill_small",
-                "1 probe_free", "2 probe_malloc", "2 fast_return", "2 probe_free"], ["opt.tcache=1"])
-    verify("tcache:false", [f"{i} {s}" for i in (1, 2) for s in
-           ("probe_malloc", "arena_malloc_small", "probe_free", "je_arena_dalloc_small")],
-           ["opt.tcache=0"])
     profile = Path(__file__).resolve().parents[2] / "config/code2book/jemalloc.toml"
     groups = tomllib.loads(profile.read_text())["groups"]
-    decay = next(group for group in groups if group.get("compare") == "pac_decay_stashed")
-    cases = {case["case_id"]: case for case in decay["cases"]}
+    cases = {}
+    for group in groups:
+        for case in group.get("cases", []):
+            key = case["case_id"]
+            if key in cases:
+                raise AssertionError(f"Duplicate experiment {key}")
+            cases[key] = (group["compare"], case)
+
+    def setup(key, compare, symbol, executed=True):
+        actual, case = cases.pop(key)
+        variable, conf = case["fixed"]["startup"].split("=", 1)
+        if (actual != compare or variable != "MALLOC_CONF" or
+                case["expected"] != {"symbol": symbol, "executed": executed}):
+            raise AssertionError(case)
+        return conf
+
+    # Experiments sharing a process must agree on the exact initialization.
+    enabled = {setup("warm_cache_hit", "imalloc_fastpath", "fastpath_success_finish"),
+               setup("empty_cache_miss", "imalloc_fastpath", "fastpath_success_finish", False),
+               setup("cache_refill", "arena_malloc", "arena_cache_bin_fill_small"),
+               setup("cached_free", "je_free", "cache_bin_dalloc_easy")}
+    disabled = {setup("cache_bypass", "arena_malloc", "arena_malloc_hard"),
+                setup("uncached_free", "je_free", "arena_dalloc_no_tcache")}
+    if enabled != {"tcache:true"} or disabled != {"tcache:false"}:
+        raise AssertionError(f"Unexpected cache settings: {enabled}, {disabled}")
+    cached_hits = ["1 probe_malloc", "1 je_tcache_alloc_small_hard", "1 je_arena_cache_bin_fill_small",
+                   "1 probe_free", "1 cache_bin_dalloc_easy", "1 cached_free_success",
+                   "2 probe_malloc", "2 fastpath_success_finish", "2 probe_free",
+                   "2 cache_bin_dalloc_easy", "2 cached_free_success"]
+    verify("", cached_hits, ["opt.tcache=1"])
+    verify(enabled.pop(), cached_hits, ["opt.tcache=1"])
+    verify(disabled.pop(), [f"{i} {s}" for i in (1, 2) for s in
+           ("probe_malloc", "je_arena_malloc_hard", "arena_malloc_small", "probe_free",
+            "arena_dalloc_no_tcache", "je_arena_dalloc_small")], ["opt.tcache=0"])
     for key, ms, wrapper, pages in [("lazy_purge", -1, "extent_purge_lazy_wrapper", 1),
                                      ("forced_purge", 0, "extent_dalloc_wrapper", 0)]:
-        case = cases[key]
-        variable, conf = case["fixed"]["startup"].split("=", 1)
-        if variable != "MALLOC_CONF" or case["expected"] != {"symbol": wrapper, "executed": True}:
-            raise AssertionError(case)
-        verify(conf, ["1 je_arena_dalloc_small", "1 pac_decay_stashed", f"1 je_{wrapper}"],
+        conf = setup(key, "pac_decay_stashed", wrapper)
+        verify(conf, ["1 arena_dalloc_no_tcache", "1 je_arena_dalloc_small",
+                      "1 pac_decay_stashed", f"1 je_{wrapper}"],
                ["dirty_decay_ms=-1", f"muzzy_decay_ms={ms}", "pdirty=0", f"pmuzzy={pages}"], "decay")
+    if cases:
+        raise AssertionError(f"Untested experiments: {sorted(cases)}")
 
 
 if __name__ == "__main__":

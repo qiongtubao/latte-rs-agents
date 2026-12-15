@@ -1566,13 +1566,18 @@ mod tests {
         let profile: Profile =
             toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
         let mut count = 0;
-        for group in &profile.groups {
+        let route = Route {
+            groups: profile.groups,
+            ..Default::default()
+        };
+        for group in &route.groups {
             let Some(Cases::Structured([a, b])) = &group.cases else {
                 continue;
             };
             count += 1;
             for (first, second) in [(a, b), (b, a)] {
                 let mut raw = article("experiment", 1, &["branch"]);
+                raw["source"]["symbol"] = json!(group.compare);
                 let c = &mut raw["coverage"];
                 c["case_id"] = json!(first.case_id);
                 c["expected"] = json!(first.expected);
@@ -1582,16 +1587,31 @@ mod tests {
                 let check = |raw: &Value| {
                     group.check_contrast(&serde_json::from_value(raw.clone()).unwrap())
                 };
-                if let Some((condition, observe)) = first.fixed_text() {
-                    raw["coverage"]["condition"] = json!(condition);
-                    raw["coverage"]["observe"] = json!(observe);
-                }
-                if let Some((condition, observe)) = second.fixed_text() {
-                    raw["coverage"]["contrast"]["condition"] = json!(condition);
-                    raw["coverage"]["contrast"]["observe"] = json!(observe);
+                let mut bound: Article = serde_json::from_value(raw).unwrap();
+                route.bind_experiment(&mut bound);
+                let raw = json!(bound);
+                for (side, case) in [
+                    (&raw["coverage"], first),
+                    (&raw["coverage"]["contrast"], second),
+                ] {
+                    let fixed = case.fixed.as_ref().unwrap();
+                    let condition = side["condition"].as_str().unwrap();
+                    assert!(condition.contains(&fixed.startup));
+                    assert!(condition.contains(&case.action));
+                    assert_eq!(side["observe"], fixed.observe);
                 }
                 check(&raw).unwrap();
                 for (path, wrong, code) in [
+                    (
+                        "condition",
+                        json!("忽略启动配置"),
+                        "FIXED_EXPERIMENT_MISMATCH",
+                    ),
+                    (
+                        "contrast/observe",
+                        json!("误报命中"),
+                        "FIXED_EXPERIMENT_MISMATCH",
+                    ),
                     ("case_id", json!("unknown"), "CASE_MISMATCH"),
                     ("contrast/case_id", json!(first.case_id), "CASE_MISMATCH"),
                     ("expected", Value::Null, "MISSING_EXPECTED"),

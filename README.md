@@ -277,9 +277,9 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 对于配置了 `case_id` 的分支，`coverage` 和 `coverage.contrast` 各选同组的一个不同编号，顺序不限。两侧都要填写对应的 `expected.symbol` 和布尔值 `expected.executed`。例如，`warm_cache_hit` 预期执行 `fastpath_success_finish`，`empty_cache_miss` 预期不执行它。校验器按固定版本调查中的规则比对这些字段，错误信息包含文章、字段路径、错误码、期望值和实际值。审阅者根据 `experiment_cases` 检查中文操作和观察描述。预期结果不能证明实验已经运行。无编号的旧检查点继续使用调查中保存的文字规则。
 
-配置了 `fixed` 的实验由引擎根据 `fixed.startup`、`action` 和 `fixed.observe` 填写条件与观察点。草稿和局部补丁在审阅前完成绑定。旧版结构化调查缺少固定步骤时，只有比较符号、用例编号和预期事件一致才补入对应规则。已保存的草稿不会随之改写，条件或观察点不符时返回 `FIXED_EXPERIMENT_MISMATCH` 并要求修订。当前固定步骤覆盖 jemalloc 的两种脏页清理实验。
+配置了 `fixed` 的实验由引擎根据 `fixed.startup`、`action` 和 `fixed.observe` 填写条件与观察点。草稿和局部补丁在审阅前完成绑定。旧版结构化调查缺少固定步骤时，只有比较符号、用例编号和预期事件一致才补入对应规则。已保存的草稿不会随之改写，条件或观察点不符时返回 `FIXED_EXPERIMENT_MISMATCH` 并要求修订。当前固定步骤覆盖 jemalloc 的八个用例，包括缓存命中与未命中、补货与绕过、缓存回填与直接释放、两种脏页清理路径。
 
-在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取清理参数，核对新 arena 的实际配置、默认缓存、禁用缓存、允许与禁用 muzzy 页四组结果。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
+在 Linux 上可使用 [jemalloc 实验脚本](tests/blackbox/code2book_jemalloc_probe.py) 复核版本 `a4787f59` 的 64 字节分配、释放与脏页处理。先在独立且可信的源码副本中按脚本开头说明构建，随后执行 `python3 tests/blackbox/code2book_jemalloc_probe.py <副本路径>`。脚本使用 Python 3.11+、GCC 和 GDB，从用例配置读取启动参数，分别验证默认配置、显式开启和关闭线程缓存、允许和禁用 muzzy 页五组结果。探针通过 mallctl 读回实际参数，按申请和释放的轮次核对断点顺序。实验使用 `probe_` 前缀，因此配置变量为 `PROBE_MALLOC_CONF`。不同构建或平台可能采用其他清理方式。
 
 若检查报告“链路缺口”，引擎会按当前草稿和固定版本重新计算修订范围。修订请求只携带目录、相关原篇、缺失符号与对应索引。引擎逐篇确定修改权限。只缺实验的文章只能修改 `coverage`，即使同批其他文章需要补引文也一样。缺少源码环节时，可在原篇前后插入引用缺失符号的新篇。若同时缺少入口等阶段，修订请求会列出缺失阶段。分批补篇时可以暂缺这些阶段，但不能丢失已有阶段。首篇补入指定的入口调用点时，必须同时标注 `entry`。若草稿已有该调用点但只缺标签，可局部修订首篇的 `coverage`。补齐最后一处源码引文时，必须覆盖全部四个阶段，且第一篇必须包含入口。引擎在接受补丁前检查引文、依赖顺序和剩余缺口。补篇后重新审阅全书，已保存的旧大纲不会被自动改写。
 

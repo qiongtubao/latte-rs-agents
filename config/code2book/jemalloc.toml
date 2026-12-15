@@ -7,10 +7,10 @@ terms = ["malloc", "je_malloc"]
 entry = "je_malloc"
 compare = "imalloc_fastpath"
 cases = [
- { case_id = "warm_cache_hit", action = "同线程预热并释放相同尺寸的小对象后再次申请", expected = { symbol = "fastpath_success_finish", executed = true } },
- { case_id = "empty_cache_miss", action = "默认配置清空线程缓存后首次申请同尺寸对象", expected = { symbol = "fastpath_success_finish", executed = false } },
+ { case_id = "warm_cache_hit", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 清空当前线程缓存。同线程申请并释放一个 64 字节对象后，再次申请 64 字节", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "在第二次申请时检查 imalloc_fastpath 内两个 fastpath_success_finish 调用点，预期命中其中一个并直接返回" }, expected = { symbol = "fastpath_success_finish", executed = true } },
+ { case_id = "empty_cache_miss", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "首次申请时预期两个 fastpath_success_finish 调用点均未命中，检查是否进入 tcache_alloc_small_hard 补货" }, expected = { symbol = "fastpath_success_finish", executed = false } },
 ]
-experiment = "默认配置下同线程预热并复用同一尺寸，比较空缓存首次申请。记录快路径是否成功返回。"
+experiment = "显式启用线程缓存后同线程预热并复用同一尺寸，比较空缓存首次申请。记录快路径是否成功返回。"
 edges = [
  ["je_malloc", "imalloc_fastpath"],
  ["imalloc_fastpath", "sz_size2index_usize_fastpath"],
@@ -23,8 +23,8 @@ terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_ma
 requires = "malloc"
 compare = "arena_malloc"
 cases = [
- { case_id = "cache_refill", action = "默认配置清空线程缓存后申请小对象触发补货", expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
- { case_id = "cache_bypass", action = "启动时设置 tcache:false 后申请小对象", expected = { symbol = "arena_malloc_hard", executed = true } },
+ { case_id = "cache_refill", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
+ { case_id = "cache_bypass", action = "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small" }, expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
 experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。"
 edges = [
@@ -40,10 +40,10 @@ edges = [
 terms = ["free", "je_free"]
 compare = "je_free"
 cases = [
- { case_id = "cached_free", action = "默认配置预热后向未满的线程缓存释放小对象", expected = { symbol = "cache_bin_dalloc_easy", executed = true } },
- { case_id = "uncached_free", action = "启动时设置 tcache:false 后释放小对象", expected = { symbol = "arena_dalloc_no_tcache", executed = true } },
+ { case_id = "cached_free", action = "确认 opt.tcache 开启并调用 thread.tcache.flush，在同线程申请并释放一个 64 字节对象，再申请同尺寸对象，跟踪第二次释放", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期在 free_fastpath 内调用 cache_bin_dalloc_easy 并成功回填，未进入 arena_dalloc_no_tcache" }, expected = { symbol = "cache_bin_dalloc_easy", executed = true } },
+ { case_id = "uncached_free", action = "用 mallctl 确认 opt.tcache 关闭，在同线程申请并释放一个 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期绕过 free_fastpath 中的 cache_bin_dalloc_easy，命中 arena_dalloc_no_tcache 后进入 arena_dalloc_small" }, expected = { symbol = "arena_dalloc_no_tcache", executed = true } },
 ]
-experiment = "比较默认回填缓存和禁用缓存时的释放路径，检查是否实际进入 arena。"
+experiment = "比较启用缓存时的回填和禁用缓存时的释放路径，检查是否实际进入 arena。"
 edges = [
  ["free_fastpath", "cache_bin_dalloc_easy"],
  ["je_free", "free_fastpath"],
