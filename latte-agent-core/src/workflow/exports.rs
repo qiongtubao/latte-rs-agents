@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StepExports {
     contract: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_digest: Option<Vec<u8>>,
     skipped: bool,
     values: BTreeMap<String, String>,
 }
@@ -29,19 +31,43 @@ impl StepExports {
             .to_vec()
     }
 
+    // Bind the primary output and every exported value to the exact task.
+    // The configuration hash alone only covers the unrendered template.
+    fn digest(&self, step_id: &str, task: &str, output: &str) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&(
+            step_id,
+            &self.contract,
+            task,
+            output,
+            self.skipped,
+            &self.values,
+        ))
+        .expect("serializable nested step result");
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .to_vec()
+    }
+
     pub(super) fn capture(
+        wf: &WorkflowDef,
         step: &WorkflowStepDef,
+        vars: &HashMap<String, String>,
+        output: &str,
         values: Option<&BTreeMap<String, String>>,
     ) -> Option<Self> {
-        (!step.export.is_empty()).then(|| Self {
+        step.workflow.as_ref()?;
+        let mut saved = Self {
             contract: Self::contract(step),
             skipped: values.is_none(),
             values: values.cloned().unwrap_or_default(),
-        })
+            result_digest: None,
+        };
+        saved.result_digest = Some(saved.digest(&step.id, &wf.nested_task(step, vars), output));
+        Some(saved)
     }
 
     fn matches(&self, step: &WorkflowStepDef) -> bool {
-        !step.export.is_empty()
+        step.workflow.is_some()
             && self.contract == Self::contract(step)
             && if self.skipped {
                 self.values.is_empty()
@@ -52,15 +78,15 @@ impl StepExports {
 }
 
 impl CheckpointState {
-    /// Upgrade only the in-memory state. The successor will save the
-    /// recovered values atomically with the parent step's primary result.
+    /// Verify completed child results and recover legacy exports in memory.
+    /// Only the successor writes the upgraded records.
     pub fn recover_legacy_exports(
         &mut self,
         cwd: &Path,
         wf: &WorkflowDef,
         topic: &str,
     ) -> Result<(), String> {
-        if self.completed_children.is_empty() || wf.steps.iter().all(|s| s.export.is_empty()) {
+        if self.exports.is_empty() && wf.steps.iter().all(|s| s.workflow.is_none()) {
             return Ok(());
         }
         let invalid = wf
@@ -82,17 +108,35 @@ impl CheckpointState {
             if invalid.as_ref().is_some_and(|ids| ids.contains(id)) {
                 continue;
             }
-            if let Some((binding, step)) = self.completed_children.get(&index).zip(
-                wf.steps
-                    .iter()
-                    .find(|step| step.id == *id && !step.export.is_empty()),
-            ) {
+            let nested = wf
+                .steps
+                .iter()
+                .find(|step| step.id == *id && step.workflow.is_some());
+            if let Some(step) = nested {
                 if (!topic.trim().is_empty() && topic != self.topic)
                     || self.workflow_name != wf.name
                     || *output_key != step.output_key
                 {
-                    return Err(format!("步骤 '{id}' 的父流程输入已变化，无法恢复导出值"));
+                    return Err(format!(
+                        "步骤 '{id}' 的父流程输入已变化，无法复用子流程结果"
+                    ));
                 }
+                if let Some(saved) = self.exports.get(&index) {
+                    if let Some(expected) = &saved.result_digest {
+                        let task = wf.nested_task(step, &vars);
+                        if saved.digest(id, &task, output) != *expected {
+                            return Err(format!(
+                                "步骤 '{id}' 的任务输入或子流程结果已变化，无法复用断点"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some((binding, step)) = self
+                .completed_children
+                .get(&index)
+                .zip(nested.filter(|step| !step.export.is_empty()))
+            {
                 let task = wf.nested_task(step, &vars);
                 let name = step
                     .workflow
@@ -132,14 +176,9 @@ impl CheckpointState {
                         .ok_or_else(|| format!("步骤 '{id}' 的子流程断点缺少导出项 '{key}'"))?;
                     values.insert(var.clone(), value.to_owned());
                 }
-                self.exports.insert(
-                    index,
-                    StepExports {
-                        contract: StepExports::contract(step),
-                        skipped: false,
-                        values,
-                    },
-                );
+                let saved = StepExports::capture(wf, step, &vars, output, Some(&values))
+                    .expect("nested step");
+                self.exports.insert(index, saved);
             }
             self.restore_exports(index, &mut vars);
             if let Some(key) = output_key {
@@ -216,6 +255,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn primary_only_nested_result_is_bound_to_rendered_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf: WorkflowDef = toml::from_str(
+            r#"
+name = "outer"
+[[steps]]
+id = "scan"
+role = "worker"
+task = "read"
+output_key = "source"
+[[steps]]
+id = "plan"
+workflow = "inner"
+task = "{{source}} / {{topic}} / {{source}} / {{unknown}}"
+output_key = "proposal"
+"#,
+        )
+        .unwrap();
+        let step = &wf.steps[1];
+        let vars = HashMap::from([
+            ("source".into(), "raw {{topic}}".into()),
+            ("topic".into(), "project".into()),
+        ]);
+        assert_eq!(
+            wf.nested_task(step, &vars),
+            "raw {{topic}} / project / raw {{topic}} / {{unknown}}"
+        );
+        let id = "wf-outer-1";
+        let log = CheckpointLog::new(dir.path(), id, "outer", "project", [], None);
+        log.record_step("scan", Some("source"), &vars["source"]);
+        log.record_result(
+            "plan",
+            Some("proposal"),
+            "summary",
+            StepExports::capture(&wf, step, &vars, "summary", Some(&BTreeMap::new())),
+        );
+        let mut state = load_checkpoint(dir.path(), id).unwrap();
+        state.validate_exports(&wf).unwrap();
+        state.recover_legacy_exports(dir.path(), &wf, "").unwrap();
+        assert!(state
+            .recover_legacy_exports(dir.path(), &wf, "different")
+            .is_err());
+        for index in [0, 1] {
+            let mut changed = load_checkpoint(dir.path(), id).unwrap();
+            changed.completed[index].2.push_str(" changed");
+            assert!(changed.recover_legacy_exports(dir.path(), &wf, "").is_err());
+        }
+    }
+
+    #[test]
     fn only_declared_exports_survive_branch_filtering() {
         let dir = tempfile::tempdir().unwrap();
         let mut wf: WorkflowDef = toml::from_str(
@@ -240,7 +329,7 @@ export = { survey = "evidence" }
             "plan",
             Some("proposal"),
             "summary",
-            StepExports::capture(step, Some(&values)),
+            StepExports::capture(&wf, step, &HashMap::new(), "summary", Some(&values)),
         );
         let mut state = load_checkpoint(dir.path(), "wf-outer-1").unwrap();
         state.retain_completed(|id, _| id != "obsolete");
@@ -248,6 +337,20 @@ export = { survey = "evidence" }
         let mut vars = HashMap::new();
         state.restore_exports(0, &mut vars);
         assert_eq!(vars["survey"], "extent.c:88");
+        state.recover_legacy_exports(dir.path(), &wf, "").unwrap();
+        state
+            .exports
+            .get_mut(&0)
+            .unwrap()
+            .values
+            .insert("survey".into(), "wrong.c:1".into());
+        assert!(state.recover_legacy_exports(dir.path(), &wf, "").is_err());
+        state
+            .exports
+            .get_mut(&0)
+            .unwrap()
+            .values
+            .clone_from(&values);
         wf.steps[0].export.insert("survey".into(), "changed".into());
         assert!(state.validate_exports(&wf).is_err());
         wf.steps[0]
@@ -256,9 +359,10 @@ export = { survey = "evidence" }
         let saved = state.exports.get_mut(&0).unwrap();
         saved.values.insert("topic".into(), "unexpected".into());
         assert!(state.validate_exports(&wf).is_err());
-        state
-            .exports
-            .insert(0, StepExports::capture(&wf.steps[0], None).unwrap());
+        state.exports.insert(
+            0,
+            StepExports::capture(&wf, &wf.steps[0], &HashMap::new(), "", None).unwrap(),
+        );
         state.validate_exports(&wf).unwrap();
         vars.clear();
         state.restore_exports(0, &mut vars);

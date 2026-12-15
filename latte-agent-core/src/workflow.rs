@@ -3604,9 +3604,22 @@ impl WorkflowDef {
         step: &WorkflowStepDef,
         vars: &std::collections::HashMap<String, String>,
     ) -> String {
-        let mut out = step.task_text().to_string();
-        for (key, value) in vars {
-            out = out.replace(&format!("{{{{{key}}}}}"), value);
+        // Expand only placeholders in the template. Source excerpts and
+        // earlier model outputs can themselves contain literal {{topic}}.
+        // Replacing inside inserted text made replay depend on HashMap order.
+        let template = step.task_text();
+        let mut out = String::with_capacity(template.len());
+        for chunk in template.split_inclusive("}}") {
+            if let Some((prefix, value)) = chunk
+                .strip_suffix("}}")
+                .and_then(|part| part.rsplit_once("{{"))
+                .and_then(|(prefix, key)| vars.get(key).map(|value| (prefix, value)))
+            {
+                out.push_str(prefix);
+                out.push_str(value);
+            } else {
+                out.push_str(chunk);
+            }
         }
         out
     }
@@ -15591,11 +15604,12 @@ async fn run_workflow_serial(
                             wf.name, step.id
                         ),
                     });
+                    let exports = StepExports::capture(wf, step, &vars, "", None);
                     if let Some(key) = &step.output_key {
                         vars.insert(key.clone(), String::new());
                         keyed.insert(key.clone(), String::new());
                     }
-                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", StepExports::capture(step, None));
+                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
                     idx += 1;
                     continue;
                 }
@@ -16132,7 +16146,7 @@ async fn run_workflow_serial(
                 {
                     Ok((output, exported)) => {
                         ckpt.record_result(&step.id, step.output_key.as_deref(), &output,
-                            StepExports::capture(step, Some(&exported)));
+                            StepExports::capture(wf, step, &vars, &output, Some(&exported)));
                         // export：子 workflow 的中间产物进父级 vars，
                         // 下游 step 用 {{父级变量名}} 取用。只进 vars
                         // 不进 keyed（见 `WorkflowStepDef::export`）。
@@ -18601,11 +18615,12 @@ async fn run_workflow_dag(
                                 wf.name, step.id
                             ),
                         });
+                        let exports = StepExports::capture(wf, step, &vars, "", None);
                         if let Some(key) = &step.output_key {
                             vars.insert(key.clone(), String::new());
                             keyed.insert(key.clone(), String::new());
                         }
-                        ckpt.record_result(&step.id, step.output_key.as_deref(), "", StepExports::capture(step, None));
+                        ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
                         continue;
                     }
                 }
@@ -19015,7 +19030,7 @@ async fn run_workflow_dag(
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                             }
                             ckpt.record_result(&step_id, output_key.as_deref(), &out,
-                                StepExports::capture(&wf.steps[step_idx], Some(&exported)));
+                                StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported)));
                             wave_exports.extend(exported);
                             completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, out.clone());
@@ -28925,6 +28940,10 @@ output_key = "final"
             } else {
                 // A second interruption must not require the old child again.
                 assert!(state.completed_children.is_empty());
+                let before = server.received_requests().await.unwrap().len();
+                let error = run_workflow_resume(wf, "另一主题", ctx, id).await.unwrap_err();
+                assert!(error.contains("父流程输入已变化"), "{error}");
+                assert_eq!(server.received_requests().await.unwrap().len(), before);
             }
             state.validate_exports(wf).unwrap();
             state.exports.clear();
