@@ -50,6 +50,7 @@ impl CheckpointLog {
                     output_key: output_key.clone(),
                     output: output.clone(),
                     exports: state.exports.get(&index).cloned(),
+                    decision: None, // The complete snapshot includes the latest LoopIter below.
                     finished_at: now_secs(),
                 })?;
             }

@@ -30,6 +30,23 @@ impl Progress {
     }
 }
 
+/// A serial verdict and its budget charge share one JSONL line. Recovery
+/// cannot observe the output without its routing decision, or vice versa.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Decision {
+    pub progress: Progress,
+    pub target: Option<String>,
+    pub policy: Option<Vec<u8>>,
+}
+
+// DAGs checkpoint joined results before scheduling. Outline and quiz steps
+// have separate evidence and learner receipts that precede loop navigation.
+pub(super) fn records_verdict(wf: &WorkflowDef, step: &WorkflowStepDef) -> bool {
+    step.loop_until.is_some()
+        && !wf.uses_dependency_dag()
+        && !matches!(wf.name.as_str(), "book_outline" | "learn_loop")
+}
+
 pub(super) struct SavedRoute {
     pub record: usize,
     pub target: String,
@@ -234,11 +251,45 @@ pub(super) async fn loop_decision(
     let Some(cond) = &step.loop_until else {
         return Ok(LoopNav::Advance);
     };
-    let verdict = loop_verdict(step, last_output)?;
+    let atomic = records_verdict(wf, step);
+    let persist = |progress: Progress, target: Option<&str>| -> Result<(), String> {
+        if !atomic {
+            return ckpt.save_decision(&step.id, progress, target, None);
+        }
+        let decision = Decision {
+            progress,
+            target: target.map(str::to_owned),
+            policy: target.map(|_| serial_policy(wf)),
+        };
+        ckpt.write_result(
+            &step.id,
+            step.output_key.as_deref(),
+            last_output,
+            None,
+            Some(decision),
+            true,
+        )
+        .map_err(|error| format!("无法保存步骤 {} 的裁决和返工进度：{error}", step.id))?;
+        ckpt.loops.lock().insert(step.id.clone(), progress);
+        Ok(())
+    };
+    let previous = ckpt.progress(&step.id);
+    let verdict = match loop_verdict(step, last_output) {
+        Ok(verdict) => verdict,
+        Err(error) => {
+            if atomic {
+                persist(previous, None)?;
+            }
+            return Err(error);
+        }
+    };
     // 显式声明了熔断标记的 step 才有「不可返工」终局；
     // 缺省一律返工（见 `loop_abort_on` 文档）。
     if let Some(marker) = &step.loop_abort_on {
         if matches_loop_marker(last_output, verdict, marker) {
+            if atomic {
+                persist(previous, None)?;
+            }
             return Err(format!(
                 "step '{}' 终止 workflow：{}",
                 step.id,
@@ -246,9 +297,8 @@ pub(super) async fn loop_decision(
             ));
         }
     }
-    let previous = ckpt.progress(&step.id);
     if matches_loop_marker(last_output, verdict, cond) {
-        ckpt.save_progress(&step.id, previous.passed())?;
+        persist(previous.passed(), None)?;
         return Ok(LoopNav::Advance);
     }
     let metric_now = step
@@ -279,11 +329,7 @@ pub(super) async fn loop_decision(
         .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
     let target = (next.total < 10 && (count < max || extension.is_some()))
         .then(|| rework_target_id(step, last_output));
-    let policy = (target.is_some()
-        && !wf.uses_dependency_dag()
-        && !matches!(wf.name.as_str(), "book_outline" | "learn_loop"))
-    .then(|| serial_policy(wf));
-    ckpt.save_decision(&step.id, next, target, policy)?;
+    persist(next, target)?;
     if next.total >= 10 && count < 10 {
         return Err(format!(
             "step '{}' 累计拒绝已达 10 次，停止返工：{}",

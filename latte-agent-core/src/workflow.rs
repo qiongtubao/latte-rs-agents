@@ -5780,7 +5780,7 @@ impl WfOutcome {
 // （首行 meta，之后一行一个 step 记录）。step 失败时已完成成果不丢：
 // [`run_workflow_resume`] 读取 checkpoint、把已完成 step 的
 // output_key→output 注入 `vars` 并跳过这些 step，从断点继续。
-// 写盘失败只 warn，绝不影响执行；跑完的 checkpoint 保留（不做自动清理）。
+// 普通进度写盘失败只 warn；返工裁决等需要可靠恢复的记录写盘失败会停止调度。
 
 /// One line in a workflow-run checkpoint file (JSONL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5828,6 +5828,8 @@ enum CheckpointRecord {
         output: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exports: Option<StepExports>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<rework::Decision>,
         finished_at: u64,
     },
     /// 一条用户在阻塞 `ask` 弹框里给出的回答，**收到即落盘**。
@@ -6290,9 +6292,18 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 output_key,
                 output,
                 exports: saved,
+                decision,
                 ..
             } => {
                 rework_routes.remove(&step_id);
+                if let Some(decision) = decision {
+                    if let Some(target) = decision.target {
+                        rework_routes.insert(step_id.clone(), rework::SavedRoute {
+                            record: completed.len(), target, policy: decision.policy,
+                        });
+                    }
+                    loop_iters.insert(step_id.clone(), decision.progress);
+                }
                 let binding = nested.remove(&step_id);
                 if let Some(saved) = saved {
                     exports.insert(completed.len(), saved);
@@ -6708,17 +6719,20 @@ impl CheckpointLog {
     }
 
     fn record_result(&self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>) {
-        if let Err(error) = self.write_result(step_id, output_key, output, exports, false) {
+        if let Err(error) = self.write_result(step_id, output_key, output, exports, None, false) {
             tracing::warn!(wf_id = %self.wf_id, %error, "workflow checkpoint write failed (run continues)");
             self.completed.lock().insert(step_id.to_string());
         }
     }
 
     fn write_step(&self, step_id: &str, output_key: Option<&str>, output: &str, durable: bool) -> std::io::Result<()> {
-        self.write_result(step_id, output_key, output, None, durable)
+        self.write_result(step_id, output_key, output, None, None, durable)
     }
 
-    fn write_result(&self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>, durable: bool) -> std::io::Result<()> {
+    fn write_result(
+        &self, step_id: &str, output_key: Option<&str>, output: &str,
+        exports: Option<StepExports>, decision: Option<rework::Decision>, durable: bool,
+    ) -> std::io::Result<()> {
         write_checkpoint_line(
             &self.cwd,
             &self.wf_id,
@@ -6730,6 +6744,7 @@ impl CheckpointLog {
                 output_key: output_key.map(str::to_string),
                 output: output.to_string(),
                 exports,
+                decision,
                 finished_at: now_secs(),
             },
             durable,
@@ -15657,7 +15672,7 @@ async fn run_workflow_serial(
                     if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &output, true) {
                         return WfOutcome::step_failed(&step.id, format!("审阅证据未能写入检查点：{error}"));
                     }
-                } else {
+                } else if !rework::records_verdict(wf, step) {
                     ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
                 }
                 let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
@@ -15807,7 +15822,9 @@ async fn run_workflow_serial(
                     vars.insert(key.clone(), last_output.clone());
                     keyed.insert(key.clone(), last_output.clone());
                 }
-                ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                if !rework::records_verdict(wf, step) {
+                    ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                }
                 match loop_decision(
                     wf,
                     step,
@@ -17310,7 +17327,7 @@ async fn run_workflow_serial(
                         round,
                     });
                 }
-            } else {
+            } else if !rework::records_verdict(wf, step) {
                 ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
             }
             if wf.name == "book_outline" && step.id == "review"
@@ -29902,11 +29919,28 @@ max_iterations = 2
             .mount(&server)
             .await;
 
-        let (ctx, mut rx) = test_ctx(test_config_at(&server.uri()));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = test_ctx(test_config_at(&server.uri()));
+        ctx.cwd = dir.path().to_owned();
         let out = run_workflow(&loop_wf(3), "测试主题", &ctx)
             .await
             .expect("返工后 PASS 应成功");
         assert_eq!(out, "通用产出", "最后一步 quality_review 的产出");
+
+        let path = std::fs::read_dir(checkpoint_dir(&ctx.cwd)).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let gates: Vec<serde_json::Value> = raw.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["step_id"] == "spec_review")
+            .collect();
+        assert_eq!(gates.len(), 2);
+        assert!(gates[0]["output"].as_str().unwrap().contains("缺少边界测试"));
+        assert_eq!(gates[0]["decision"]["target"], "implement");
+        assert_eq!(gates[0]["decision"]["progress"]["iters"], 1);
+        assert_eq!(gates[1]["decision"]["progress"]["iters"], 0);
+        assert_eq!(gates[1]["decision"]["progress"]["total"], 1);
 
         let requests = server.received_requests().await.unwrap();
         let impl_reqs = bodies_containing(&requests, "实现任务");
@@ -29962,7 +29996,6 @@ max_iterations = 2
         let log = CheckpointLog::new(&ctx.cwd, "wf-first", &wf.name, "测试", vec![], None);
         for feedback in ["FIX 第一处", "FIX 第二处"] {
             log.record_step("implement", Some("impl"), "草稿");
-            log.record_step("spec_review", Some("review"), feedback);
             loop_decision(
                 &wf, &wf.steps[1], feedback, &log, &HashMap::new(), &None, &ctx, "测试",
             ).await.unwrap();
@@ -29992,7 +30025,6 @@ max_iterations = 2
         let id = "wf-repair-guard";
         let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "原主题", vec![], None);
         log.record_step("implement", Some("impl"), "草稿");
-        log.record_step("spec_review", Some("review"), "FAIL");
         loop_decision(
             &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "原主题",
         ).await.unwrap();
@@ -30028,6 +30060,56 @@ max_iterations = 2
     }
 
     #[tokio::test]
+    async fn torn_serial_verdict_never_restores_a_partial_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        let wf = loop_wf(3);
+        let id = "wf-torn";
+        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        log.record_step("implement", Some("impl"), "draft");
+        let path = checkpoint_path(cwd, id);
+        let prefix = std::fs::read(&path).unwrap();
+        loop_decision(
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic",
+        ).await.unwrap();
+        let full = std::fs::read(&path).unwrap();
+        let tail = &full[prefix.len()..];
+        assert_eq!(tail.iter().filter(|&&b| b == b'\n').count(), 1);
+        for cut in [1, tail.len() / 2, tail.len() - 2] {
+            std::fs::write(&path, &full[..prefix.len() + cut]).unwrap();
+            let partial = load_checkpoint(cwd, id).unwrap();
+            assert_eq!(partial.completed.len(), 1);
+            assert!(partial.loop_iters.is_empty());
+            assert!(partial.rework_routes.is_empty());
+        }
+        std::fs::write(&path, full).unwrap();
+        let saved = load_checkpoint(cwd, id).unwrap();
+        assert_eq!(saved.completed.len(), 2);
+        assert_eq!(saved.loop_iters["spec_review"].total, 1);
+        assert_eq!(saved.rework_routes["spec_review"].target, "implement");
+    }
+
+    #[tokio::test]
+    async fn failed_verdict_write_does_not_schedule_rework_or_charge_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        let wf = loop_wf(3);
+        let id = "wf-no-write";
+        let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
+        let path = checkpoint_path(cwd, id);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = loop_decision(
+            &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "topic",
+        ).await;
+        assert!(matches!(result, Err(error) if error.contains("无法保存步骤 spec_review")));
+        assert_eq!(log.progress("spec_review"), LoopProgress::default());
+        assert!(!log.completed.lock().contains("spec_review"));
+    }
+
+    #[tokio::test]
     async fn serial_resume_consumes_reserved_feedback_only_until_target_completes() {
         let server = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
@@ -30047,7 +30129,6 @@ max_iterations = 2
         let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "测试", vec![], None);
         log.record_step("implement", Some("impl"), "旧稿");
         let rejection = "VERDICT: FAIL\n补上边界测试";
-        log.record_step("spec_review", Some("review"), rejection);
         let nav = loop_decision(
             &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
         ).await.unwrap();
@@ -30071,7 +30152,6 @@ max_iterations = 2
         assert_eq!(bodies_containing(second, "落盘修订").len(), 1);
         assert!(bodies_containing(second, "补上边界测试").is_empty());
 
-        log.record_step("spec_review", Some("review"), rejection);
         assert!(loop_decision(
             &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试",
         ).await.is_err());
