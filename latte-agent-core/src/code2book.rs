@@ -4363,6 +4363,46 @@ fn article_material(
     })
 }
 
+// A named caller can fix arguments the callee alone cannot establish.
+// Use only the approved outline's pinned excerpts, never another writer's
+// in-progress prose. This context is an input to writing, not a dependency.
+fn caller_context(cwd: &Path, book: &Book, material: &Material) -> Vec<Value> {
+    let Some(coverage) = &material.coverage else { return Vec::new() };
+    let mut budget = 4096usize;
+    let mut callers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for article in outline_articles(&book.outline) {
+        let source = &article.source;
+        if source.symbol == material.symbol || !identifier(&source.symbol)
+            || ![&material.question, &coverage.condition, &coverage.observe].iter()
+                .any(|s| crate::learn_cite::contains_word(s, &source.symbol))
+            || !seen.insert(source.citation())
+        {
+            continue;
+        }
+        if seen.len() > 4 { break; }
+        let Ok(raw) = pinned_source_text(cwd, &book.revision, &source.path, MAX_TARGET_SOURCE_BYTES)
+            else { continue };
+        let Ok(Some(_)) = covering_definition(&raw, source) else { continue };
+        let Ok(sites) = graph_language(&source.path).and_then(|lang| symbols::index(lang, &raw))
+            else { continue };
+        let lines: Vec<_> = sites.iter()
+            .filter(|s| s.kind == Kind::Call && s.name == material.symbol
+                && source.start <= s.start && s.end <= source.end)
+            .map(|s| s.start).collect();
+        if lines.is_empty() { continue; }
+        let Ok(code) = excerpt_from_text(&raw, source) else { continue };
+        let context = json!({
+            "source":source, "code":code, "call_lines":lines,
+            "condition":article.coverage.as_ref().map(|c| &c.condition),
+        });
+        let Some(left) = budget.checked_sub(context.to_string().len() + 1) else { continue };
+        budget = left;
+        callers.push(context);
+    }
+    callers
+}
+
 fn needs_note(line: &str) -> bool {
     let line = line.trim();
     !line.starts_with("//") && !line.starts_with("# ") && line.chars().any(|c| c.is_alphanumeric())
@@ -4922,7 +4962,11 @@ pub(crate) async fn execute(
                 material.experiment =
                     Experiment::load(Path::new(&dir), &reference, &book.revision)?;
             }
-            let policy = format!("{:?}", workflow.steps);
+            let callers = caller_context(cwd, &book, &material);
+            let mut policy = format!("{:?}", workflow.steps);
+            if !callers.is_empty() {
+                policy.push_str(&compact(&callers)?);
+            }
             let inputs = publication::write_inputs(cwd, id, &book, article, &material, &policy)?;
             if matches!(action, Action::LoadArticle) {
                 if workflow.name == ARTICLE_WORKFLOW
@@ -4944,6 +4988,9 @@ pub(crate) async fn execute(
                         .and_then(legacy_check);
                 }
                 let mut payload = json!(material);
+                if !callers.is_empty() {
+                    payload["caller_context"] = json!(callers);
+                }
                 payload["_write_inputs"] = json!(inputs);
                 return encode(&payload);
             }
@@ -5346,6 +5393,34 @@ mod outline_repair_tests {
         )
         .unwrap();
         (repo, revision.to_owned())
+    }
+
+    #[test]
+    fn writer_uses_the_named_pinned_call_site_without_a_writing_dependency() {
+        let (repo, revision) = pinned_c_fixture();
+        let coverage = json!({"stages":["result"],"condition":"从 forward 调用 pac_purge","observe":"返回数值"});
+        let mut book: Book = serde_json::from_value(json!({
+            "schema_version":SCHEMA,"revision":revision,"format":"md","review_sources":{},
+            "outline":{"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"sample","title":"章","goal":"目标","articles":[
+                {"key":"origin","title":"入口","question":"从何处开始调用","after":[],
+                    "source":{"path":"src/arena.c","symbol":"forward","start":1,"end":4}},
+                {"key":"purge","title":"回收","question":"返回多少","after":[],"write_after":[],
+                    "source":{"path":"src/pac.c","symbol":"pac_purge","start":1,"end":5},"coverage":coverage}
+            ]}]}]}
+        })).unwrap();
+        let cwd = repo.path();
+        std::fs::write(cwd.join("src/arena.c"), "void forward() { changed(); }").unwrap();
+        let mut m = material(cwd,"book/sample/purge",&book).unwrap();
+        let contexts = caller_context(cwd,&book,&m);
+        assert_eq!(contexts.len(),1);
+        assert_eq!(contexts[0]["call_lines"],json!([3]));
+        assert_eq!(contexts[0]["code"][2],"    return pac_purge();");
+        book.outline.parts[0].chapters[0].articles[0].source.end = 2;
+        assert!(caller_context(cwd,&book,&m).is_empty());
+        book.outline.parts[0].chapters[0].articles[0].source.end = 4;
+        m.coverage.as_mut().unwrap().condition = "从 other_forward 调用".into();
+        assert!(caller_context(cwd,&book,&m).is_empty());
     }
 
     #[tokio::test]
