@@ -300,7 +300,7 @@ pub struct TaskView {
 
 // ─── TaskStore ────────────────────────────────────────────────────
 
-/// 目录扫描 + 内存索引 + 原子写 + `next_seq` 分配（单进程串行）。
+/// 目录扫描 + 内存索引 + 原子写 + `next_seq` 分配（跨进程互斥）。
 /// 所有写操作：先改内存，再原子写文件（`<file>.tmp` 后 rename）。
 pub struct TaskStore {
     dir: PathBuf,
@@ -376,10 +376,65 @@ impl PlanImportMarker {
     }
 }
 
+struct AllocationGuard(std::fs::File);
+
+impl Drop for AllocationGuard {
+    fn drop(&mut self) {
+        // A forked child may still hold a duplicate file descriptor.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("[tasks] could not unlock task allocator: {error}");
+        }
+    }
+}
+
 impl TaskStore {
+    // Keep the lock file in place: unlinking it while held would allow a
+    // second process to lock a different inode. Drop releases the OS lock.
+    fn lock_allocator(cwd: &Path) -> std::io::Result<AllocationGuard> {
+        let dir = cwd.join(".latte/tasks");
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(dir.join(".allocator.lock"))?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock, "其他进程正在创建或导入任务，请稍后重试",
+            ),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        Ok(AllocationGuard(file))
+    }
+
+    // Refresh before taking the rollback snapshot. Otherwise a failed import
+    // could delete IDs committed by a CLI since this server loaded the board.
+    fn begin_allocation(&mut self) -> Result<AllocationGuard, String> {
+        let lock = Self::lock_allocator(self.project_root()).map_err(|e| e.to_string())?;
+        let raw = std::fs::read(self.dir.join("board.json")).map_err(|e| format!("读取 board.json 失败：{e}"))?;
+        let disk: BoardMeta = serde_json::from_slice(&raw).map_err(|e| format!("解析 board.json 失败：{e}"))?;
+        if disk.id_prefix != self.meta.id_prefix || disk.next_seq < self.meta.next_seq {
+            return Err("磁盘上的看板编号已更改，请重新载入看板".into());
+        }
+        if disk.next_seq > self.meta.next_seq {
+            let fresh = Self::load_locked(self.project_root()).map_err(|e| e.to_string())?;
+            self.meta = fresh.meta;
+            for id in fresh.notion_dirty.snapshot() {
+                self.notion_dirty.restore_id(id);
+            }
+            // Keep active workflows and in-memory edits on existing cards.
+            for (id, task) in fresh.tasks {
+                self.tasks.entry(id).or_insert(task);
+            }
+        }
+        Ok(lock)
+    }
+
     /// 加载 `<cwd>/.latte/tasks/`：目录不存在则创建；`board.json`
     /// 缺失时按默认值新建（project 取 cwd 目录名）。
     pub fn load(cwd: &Path) -> std::io::Result<Self> {
+        let _lock = Self::lock_allocator(cwd)?;
+        Self::load_locked(cwd)
+    }
+
+    fn load_locked(cwd: &Path) -> std::io::Result<Self> {
         let dir = cwd.join(".latte").join("tasks");
         std::fs::create_dir_all(&dir)?;
 
@@ -789,6 +844,23 @@ impl TaskStore {
         workflow: Option<String>,
         actor: &str,
     ) -> Result<Task, String> {
+        let _lock = self.begin_allocation()?;
+        self.create_locked(title, description, priority, labels, task_type, parent_id, scheduled_at, workflow, actor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_locked(
+        &mut self,
+        title: &str,
+        description: &str,
+        priority: i64,
+        labels: Vec<String>,
+        task_type: Option<String>,
+        parent_id: Option<String>,
+        scheduled_at: Option<i64>,
+        workflow: Option<String>,
+        actor: &str,
+    ) -> Result<Task, String> {
         if title.trim().is_empty() {
             return Err("title 不能为空".into());
         }
@@ -815,6 +887,12 @@ impl TaskStore {
         // （新 parent 链上爬不得回到新任务自身；新任务尚无后代，环
         // 只会来自异常数据，visited 集合兜底防死循环）。
         let id = format!("{}-{}", self.meta.id_prefix, self.meta.next_seq);
+        let path = self.dir.join(format!("{id}.json"));
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("检查任务文件 {} 失败：{e}", path.display())),
+            Ok(_) => return Err(format!("任务文件 {} 已存在，拒绝覆盖", path.display())),
+        }
         if let Some(pid) = &parent_id {
             if !self.tasks.contains_key(pid) {
                 return Err(format!("parent_id {pid:?} 不存在"));
@@ -822,7 +900,6 @@ impl TaskStore {
             self.check_no_cycle(&id, pid)?;
         }
         let now = now_ms();
-        self.meta.next_seq += 1;
         let sub_order = parent_id
             .as_ref()
             .map(|pid| {
@@ -867,9 +944,18 @@ impl TaskStore {
                 note: Some("任务创建".to_string()),
             }],
         };
-        self.tasks.insert(id.clone(), task.clone());
+        // Don't expose the new ID in memory if either write fails. A failed
+        // standalone create must not leave the allocator ahead of board.json.
         self.save_task(&task)?;
-        self.save_meta()?;
+        self.meta.next_seq += 1;
+        if let Err(error) = self.save_meta() {
+            self.meta.next_seq -= 1;
+            if let Err(cleanup) = std::fs::remove_file(&path) {
+                return Err(format!("{error}；清理任务 {} 失败：{cleanup}", path.display()));
+            }
+            return Err(error);
+        }
+        self.tasks.insert(id.clone(), task.clone());
         let cwd = self.project_root().to_path_buf();
         self.notion_dirty.mark(&cwd, &id);
         Ok(task)
@@ -1831,7 +1917,7 @@ fn import_one(
     by_title: &mut HashMap<String, Vec<String>>,
 ) -> Result<(), String> {
     let (title, priority, task_type, workflow) = prepare_import_fields(cwd, item)?;
-    let task = store.create(
+    let task = store.create_locked(
         &title,
         &item.description,
         priority,
@@ -2394,6 +2480,7 @@ pub fn import_tasks_into(
     cwd: &Path,
     req: &ImportTasksRequest,
 ) -> Result<Vec<String>, String> {
+    let _lock = store.begin_allocation()?;
     run_import_transaction(store, |store| import_tasks_into_inner(store, cwd, req))
 }
 
@@ -2476,17 +2563,18 @@ fn resolve_dep_refs(
 /// 批准与弹窗销账——那些要 session 句柄，CLI 调用方自己处理（销账走
 /// `latte_agent_core::choice::dismiss_prompt`）。
 ///
-/// 并发说明：CLI 与 ui-server 同时跑时共享 `<cwd>/.latte/tasks/`，
-/// 本函数每次现 load 现写（单写者串行假设与 TaskStore 一致）；两个
-/// 进程同时导入的极端场景下 next_seq 以先落盘者为准、后写者覆盖
-/// board.json 元信息但任务文件不丢（按 id 一文件），重启后 load 会
-/// 重新归拢。tmp+rename 保证单文件不撕裂。
+/// CLI 与 Web 共用编号锁和计划导入记录。CLI 无已核验的会话归属，
+/// 按计划编号全局判重。锁从读取看板持有到整个导入提交或回滚结束。
 pub fn import_tasks_standalone(
     cwd: &Path,
     req: &ImportTasksRequest,
 ) -> Result<Vec<String>, String> {
-    let mut store = TaskStore::load(cwd).map_err(|e| format!("load task board: {e}"))?;
-    import_tasks_as_todo_into(&mut store, cwd, req, None)
+    let plan = validated_import_plan(cwd, req)?;
+    let _lock = TaskStore::lock_allocator(cwd).map_err(|e| e.to_string())?;
+    let mut store = TaskStore::load_locked(cwd).map_err(|e| format!("load task board: {e}"))?;
+    let marker = plan.as_deref().map(|id| store.next_import_marker(id, None, None))
+        .transpose().map_err(|e| e.message)?;
+    import_tasks_as_todo_into(&mut store, cwd, req, marker.as_ref())
 }
 
 struct PlanSource {
@@ -2587,18 +2675,23 @@ pub(crate) fn recover_plan_import(b: &UiBackend, sid: &str, plan: &str) -> bool 
     confirmed
 }
 
+fn validated_import_plan(cwd: &Path, req: &ImportTasksRequest) -> Result<Option<String>, String> {
+    let plan_id_owned = req.plan_id.clone().filter(|p| !p.is_empty());
+    if let Some(id) = plan_id_owned.as_deref() {
+        if id.trim() != id {
+            return Err("plan_id 首尾不能包含空白".into());
+        }
+        latte_agent_core::workflow::outline_draft_path(cwd, id)?;
+    }
+    Ok(plan_id_owned)
+}
+
 pub async fn import_tasks(
     b: &UiBackend,
     req: ImportTasksRequest,
 ) -> Result<ImportTasksResponse, ApiError> {
     let mut req = req;
-    let plan_id_owned = req.plan_id.clone().filter(|p| !p.is_empty());
-    if let Some(id) = plan_id_owned.as_deref() {
-        if id.trim() != id {
-            return Err(ApiError::bad_request("plan_id 首尾不能包含空白"));
-        }
-        latte_agent_core::workflow::outline_draft_path(&b.cwd, id).map_err(ApiError::bad_request)?;
-    }
+    let plan_id_owned = validated_import_plan(&b.cwd, &req).map_err(ApiError::bad_request)?;
     // A committed retry no longer needs a draft or an active prompt.
     // The write-locked check below still protects concurrent first imports.
     if let (Some(id), Some(sid)) = (plan_id_owned.as_deref(), req.session_id.as_deref()) {
@@ -2632,6 +2725,7 @@ pub async fn import_tasks(
     // 写锁作用域收口在块内：guard 不 Send，不能活过下面的 .await。
     let created = {
         let mut store = b.tasks.write();
+        let _lock = store.begin_allocation().map_err(|message| ApiError { status: 409, message })?;
         let marker = plan_id_owned.as_deref()
             .map(|id| store.next_import_marker(id, req.session_id.as_deref(), scoped_owner))
             .transpose()?;
@@ -7288,6 +7382,100 @@ mod tests {
         assert_eq!(a.id, "LAT-100");
         assert_eq!(b.id, "LAT-101");
         assert_eq!(store.meta().next_seq, 102);
+    }
+
+    #[test]
+    fn failed_create_can_retry_without_reloading_board() {
+        for name in ["board.json.tmp", "LAT-100.json.tmp"] {
+            let (dir, mut store) = tmp_store();
+            let root = dir.path().join(".latte/tasks");
+            std::fs::create_dir(root.join(name)).unwrap();
+            assert!(store.create("first", "", 2, vec![], None, None, None, None, "user").is_err());
+            assert!(store.list().is_empty());
+            assert!(!root.join("LAT-100.json").exists());
+            assert_eq!(store.meta().next_seq, 100);
+            std::fs::remove_dir(root.join(name)).unwrap();
+            assert_eq!(make_task(&mut store, "retry").id, "LAT-100");
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_import_lock_contention_leaves_both_boards_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let b = test_backend(&dir);
+        let req = import_req(serde_json::json!({
+            "plan_id": "busy", "tasks": [{"title":"task"}]
+        }));
+        let guard = TaskStore::lock_allocator(cwd).unwrap();
+        assert!(import_tasks_standalone(cwd, &req).unwrap_err().contains("请稍后重试"));
+        assert_eq!(import_tasks(&b, req.clone()).await.unwrap_err().status, 409);
+        assert!(b.tasks.read().list().is_empty());
+        assert!(!b.tasks.read().plan_already_imported("busy"));
+        drop(guard);
+        assert_eq!(import_tasks_standalone(cwd, &req).unwrap(), ["LAT-100"]);
+    }
+
+    #[tokio::test]
+    async fn standalone_import_survives_web_rollback_and_unreadable_task_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let b = test_backend(&dir);
+        let req = import_req(serde_json::json!({"tasks":[{"title":"CLI"}]}));
+        import_tasks_standalone(cwd, &req).unwrap();
+        let collision = cwd.join(".latte/tasks/LAT-102.json");
+        std::fs::write(&collision, "unreadable task").unwrap();
+        let web = import_req(serde_json::json!({
+            "plan_id":"rollback", "tasks":[{"title":"first"},{"title":"second"}]
+        }));
+        let error = import_tasks(&b, web).await.unwrap_err();
+        assert!(error.message.contains("拒绝覆盖"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(collision).unwrap(), "unreadable task");
+        let store = TaskStore::load(cwd).unwrap();
+        assert!(!store.plan_already_imported("rollback"));
+        assert_eq!(store.get("LAT-100").unwrap().title, "CLI");
+        assert_eq!(store.meta().next_seq, 101);
+        assert!(!cwd.join(".latte/tasks/LAT-101.json").exists());
+    }
+
+    #[tokio::test]
+    async fn standalone_import_shares_plan_markers_with_web() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let b = test_backend(&dir);
+        let req = import_req(serde_json::json!({
+            "plan_id": "cli-plan", "tasks": [{"title":"from CLI"}]
+        }));
+        import_tasks_standalone(cwd, &req).unwrap();
+        assert!(import_tasks_standalone(cwd, &req).is_err());
+        assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+        let web = import_req(serde_json::json!({
+            "plan_id": "web-plan", "tasks": [{"title":"from Web"}]
+        }));
+        import_tasks(&b, web.clone()).await.unwrap();
+        assert!(import_tasks_standalone(cwd, &web).is_err());
+        assert_eq!(TaskStore::load(cwd).unwrap().list().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn standalone_import_cannot_be_overwritten_by_stale_web_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let b = test_backend(&dir);
+        let req = import_req(serde_json::json!({"tasks":[{"title":"CLI"}]}));
+        let cli = import_tasks_standalone(cwd, &req).unwrap();
+        let web = import_tasks(&b, import_req(serde_json::json!({"tasks":[{"title":"Web"}]})))
+            .await.unwrap().created;
+        assert_ne!(cli, web);
+        assert_eq!(b.tasks.read().get(&cli[0]).unwrap().title, "CLI");
+        let next = import_tasks_standalone(cwd, &req).unwrap();
+        let manual = make_task(&mut b.tasks.write(), "manual");
+        assert_ne!(manual.id, next[0]);
+        let store = TaskStore::load(cwd).unwrap();
+        assert_eq!(store.list().len(), 4);
+        assert_eq!(store.get(&cli[0]).unwrap().title, "CLI");
+        assert_eq!(store.get(&web[0]).unwrap().title, "Web");
+        assert_eq!(store.meta().next_seq, 104);
     }
 
     /// CLI 导入闭环的写读往返：`import_tasks_standalone`（无 UiBackend
