@@ -687,20 +687,54 @@ pub async fn goal_snapshot_json(b: &UiBackend, id: &str) -> Result<serde_json::V
     }))
 }
 
-// A decision waiting for input is intentionally excluded from automatic
-// workflow resume. Its most recent session event can still locate the dialog.
-fn decision_run_from_log(log: &[String]) -> Option<String> {
-    let event = log.iter().rev().filter(|line| {
-        line.contains("WorkflowFinished") || line.contains("WorkflowStarted")
-    }).filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|event| matches!(event["type"].as_str(), Some("WorkflowFinished" | "WorkflowStarted")))?;
-    if event["type"] == "WorkflowFinished" {
-        let status = event["status"].as_str()?;
-        if status != "failed" && !latte_agent_core::workflow::workflow_is_waiting_for_decision(status) {
-            return None;
+// A session may contain multiple paused workflows. A retained question can
+// locate a run after log compaction, but cannot override a terminal status.
+#[derive(Default)]
+struct DecisionHistory {
+    candidates: HashMap<String, bool>,
+    prompts: HashMap<String, String>,
+}
+
+impl DecisionHistory {
+    fn from_log(log: &[String]) -> Self {
+        let mut history = Self::default();
+        for line in log {
+            if !line.contains("WorkflowFinished") && !line.contains("WorkflowStarted")
+                && !line.contains("ChoiceRequested")
+            {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            match event["type"].as_str() {
+                Some("WorkflowStarted") => {
+                    if let Some(run) = event["wf_id"].as_str() {
+                        history.candidates.entry(run.into()).or_insert(true);
+                    }
+                }
+                Some("WorkflowFinished") => {
+                    let Some(run) = event["wf_id"].as_str() else { continue };
+                    let Some(status) = event["status"].as_str() else { continue };
+                    let open = status == "failed"
+                        || latte_agent_core::workflow::workflow_is_waiting_for_decision(status);
+                    history.candidates.insert(run.into(), open);
+                }
+                Some("ChoiceRequested") if event["wait"] == true => {
+                    let Some(choice) = event["choice_id"].as_str() else { continue };
+                    let run = match event["layout"].as_str() {
+                        Some("workflow-timeout") => choice.strip_prefix("timeout-"),
+                        Some("workflow-review") => choice.strip_prefix("book-review-"),
+                        _ => None,
+                    };
+                    if let Some(run) = run {
+                        history.candidates.entry(run.into()).or_insert(true);
+                        history.prompts.insert(choice.into(), line.clone());
+                    }
+                }
+                _ => {}
+            }
         }
+        history
     }
-    event["wf_id"].as_str().map(String::from)
 }
 
 pub async fn pending_dialog_events_json(
@@ -710,21 +744,19 @@ pub async fn pending_dialog_events_json(
     let session = resolve_session(b, Some(id))?;
     let cwd = session.agent_cwd();
     if !session.try_controller().is_some_and(|controller| controller.has_active_workflow()) {
-        let interrupted = decision_run_from_log(&session.event_log.read());
-        if let Some(run) = interrupted {
-            latte_agent_core::pending_ask::recover_session_decision_with_history(
-                &cwd, id, &run, |choice_id| {
-                    let log = session.event_log.read();
-                    log.iter().rev().find_map(|line| {
-                        if !line.contains("ChoiceRequested") || !line.contains(choice_id) {
-                            return None;
-                        }
-                        let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                        (event["type"] == "ChoiceRequested" && event["choice_id"] == choice_id)
-                            .then(|| line.clone())
-                    })
-                },
-            );
+        let log = session.event_log.clone();
+        let workspace = cwd.clone();
+        let owner = id.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            let mut history = DecisionHistory::from_log(&log.read());
+            for (run, open) in history.candidates {
+                if !open { continue; }
+                latte_agent_core::pending_ask::recover_session_decision_with_history(
+                    &workspace, &owner, &run, |choice_id| history.prompts.remove(choice_id),
+                );
+            }
+        }).await {
+            eprintln!("[ui-choice] could not restore decisions for {id}: {error}");
         }
         if let Some(record) = latte_agent_core::pending_ask::answered_for_session(&cwd, id).first() {
             if let Err(error) = spawn_workflow_resume_for_choice(
@@ -1176,6 +1208,8 @@ pub async fn session_record_user_input(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
+    // A prompt can reach disk before the asynchronous event archiver.
+    h.materialize();
     controller.record_user_input(text);
     Ok(())
 }
@@ -1942,6 +1976,8 @@ pub async fn chat_send(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
+    // A prompt can reach disk before the asynchronous event archiver.
+    h.materialize();
     controller.submit_input(message).await;
     Ok(())
 }
@@ -1958,6 +1994,8 @@ pub async fn chat_command(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
+    // A prompt can reach disk before the asynchronous event archiver.
+    h.materialize();
     controller.submit_input(command).await;
     Ok(())
 }
@@ -5532,13 +5570,17 @@ mod workflow_resume_tests {
         // A historical prompt alone cannot establish that a decision is still open.
         session.event_log.write().push(event.to_string());
         assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
-        session.event_log.write().pop();
+        // The session archiver can append unrelated events during an await.
+        let prompt = event.to_string();
+        session.event_log.write().retain(|line| line != &prompt);
         std::fs::write(&path, format!("{old}{receipt}\n")).unwrap();
         let mut wrong = event.clone();
         wrong["choice_id"] = "timeout-wf-other".into();
         session.event_log.write().push(wrong.to_string());
         assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
         session.event_log.write().push(event.to_string());
+        // A compacted log can retain the dialog but lose its workflow events.
+        session.event_log.write().retain(|line| !line.contains("WorkflowFinished"));
         assert_eq!(pending_dialog_events_json(&b, &sid).await.unwrap(), vec![event]);
         assert!(latte_agent_core::pending_ask::accept_answer(
             dir.path(), "timeout-wf-legacy", None, "continue",
@@ -5580,9 +5622,20 @@ mod workflow_resume_tests {
         }
         assert!(pending_dialog_events_json(&b, &other).await.unwrap().is_empty());
         assert!(!dir.path().join(".latte/pending-asks/book-review-wf-review.json").exists());
+        // A later successful workflow must not hide an unrelated open decision.
+        resolve_session(&b, Some(&sid)).unwrap().event_log.write().push(serde_json::json!({
+            "type":"WorkflowFinished", "wf_id":"wf-later", "status":"ok"
+        }).to_string());
         for _ in 0..2 {
             assert_eq!(pending_dialog_events_json(&b, &sid).await.unwrap(), vec![event.clone()]);
         }
+        // A stale question for the same completed run must not revive it.
+        std::fs::remove_file(dir.path().join(".latte/pending-asks/book-review-wf-review.json")).unwrap();
+        resolve_session(&b, Some(&sid)).unwrap().event_log.write().extend([
+            serde_json::json!({"type":"WorkflowFinished", "wf_id":wf_id, "status":"ok"}).to_string(),
+            event.to_string(),
+        ]);
+        assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
         assert!(b.session_workflows.read().is_empty());
     }
 

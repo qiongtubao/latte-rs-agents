@@ -1099,19 +1099,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).expect("mkdir ws");
 
-        // 一个"能 build_runner、但 turn 必失败"的配置：模型存在但
-        // base_url 是死端口（连接立即被拒）。这样 UserMessage 与后续
-        // Error 都会进 event_log 并落盘。
+        // A real local response keeps persistence independent of provider retry backoff.
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let provider = MockServer::start().await;
+        let chunk = serde_json::json!({
+            "id":"chatcmpl-fixture", "object":"chat.completion.chunk", "created":1,
+            "model":"persist-model", "choices":[{"index":0,
+                "delta":{"role":"assistant", "content":"收到"}, "finish_reason":"stop"}]
+        });
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {chunk}\n\ndata: [DONE]\n\n"), "text/event-stream"))
+            .mount(&provider).await;
         let make_config = || AgentConfig {
             advisor: Default::default(),
             compaction: Default::default(),
             token_budget: Default::default(),
             models: ModelCatalog {
                 models: vec![ModelDef {
-                    name: "dead-model".into(),
+                    name: "persist-model".into(),
                     api: "openai".into(),
                     provider: "test".into(),
-                    base_url: "http://127.0.0.1:1".into(),
+                    base_url: provider.uri(),
                     api_key: "k".into(),
                     context_window: 32000,
                     max_tokens: 4096,
@@ -1137,7 +1146,7 @@ mod tests {
                     name: "Manager".into(),
                     category: "planning".into(),
                     model_tier: "standard".into(),
-                    model_chain: vec![],
+                    model_chain: vec!["persist-model".into()],
                     prompt_file: None,
                     temperature: None,
                     tools: vec![],
@@ -1173,19 +1182,11 @@ mod tests {
         crate::api::chat_send(&backend_a, Some(&sid), "你好，持久化")
             .await
             .expect("chat send");
-        // 等 turn 结束（Error 事件落进 event_log）且内容稳定。
-        // 死端口 turn 要跑完整个重试退避链（单跑约 12s），15s 上限在
-        // 全量并行测试的 CPU 竞争下不够，放宽到 30s。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let history_a = loop {
             let h = crate::api::session_history(&backend_a, &sid).expect("history poll");
             let has_user = h.iter().any(|v| v["type"] == "UserMessage");
-            let has_turn_end = h
-                .iter()
-                // 终态事件：Error（快速失败）/ RoleTurn（正常回答）/
-                // Paused（dead-model 的连接错误属可重试分类——全链
-                // 不可用后自动暂停等人恢复，等不到 Error）。
-                .any(|v| v["type"] == "Error" || v["type"] == "RoleTurn" || v["type"] == "Paused");
+            let has_turn_end = h.iter().any(|v| v["type"] == "RoleTurn" && v["is_complete"] == true);
             if has_user && has_turn_end {
                 // 再稳一拍，等 archiver tee 完落盘。
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -1491,6 +1492,10 @@ output_key = "probe"
                 .await
                 .expect("create session")
                 .session_id;
+            // Register real work without waiting for any archived chat event.
+            crate::api::session_record_user_input(&backend, &sid, "plan")
+                .await
+                .expect("record task input");
             // 模拟旧进程里 manager 调了 plan 工具：弹框快照落盘。
             // 这正是 `choice::register_prompt(.., Some((cwd, sid)))` 干的事。
             let event_json = serde_json::json!({
