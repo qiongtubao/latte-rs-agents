@@ -342,14 +342,30 @@ pub fn dismiss_prompt(id: &str) -> bool {
 }
 
 pub fn dismiss_prompt_in(scope: &AnswerScope, id: &str) -> bool {
+    dismiss_matching_prompt(scope, id, false)
+}
+
+/// An import receipt only settles a plan, even when another event reused its ID.
+pub fn dismiss_plan_in(scope: &AnswerScope, id: &str) -> bool {
+    dismiss_matching_prompt(scope, id, true)
+}
+
+fn dismiss_matching_prompt(scope: &AnswerScope, id: &str, plan_only: bool) -> bool {
     let mut g = PROMPTS.lock().unwrap();
     let before = g.len();
     g.retain(|p| {
         if p.id != id || !scope.matches(&p.chan) {
             return true;
         }
+        if plan_only && !matches!(&p.event, ChatEvent::PlanProposed { plan_id, .. } if plan_id == id) {
+            return true;
+        }
         if let Some((cwd, sid)) = p.persist.as_ref() {
-            crate::pending_ask::remove_session_prompt(cwd, id, sid);
+            if plan_only {
+                crate::pending_ask::remove_session_plan(cwd, id, sid);
+            } else {
+                crate::pending_ask::remove_session_prompt(cwd, id, sid);
+            }
         }
         false
     });

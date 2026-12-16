@@ -1063,6 +1063,20 @@ pub fn has_session_plan(cwd: &Path, plan_id: &str, session_id: &str) -> bool {
     plan_requires_outline(cwd, plan_id, session_id).is_some()
 }
 
+fn plan_event(rec: &PendingAsk) -> Option<serde_json::Value> {
+    let event: serde_json::Value = serde_json::from_str(&rec.event_json).ok()?;
+    (event["type"] == "PlanProposed" && event["plan_id"] == rec.choice_id).then_some(event)
+}
+
+/// Remove only matching proposals, never a choice sharing a legacy ID.
+pub fn remove_session_plan(cwd: &Path, plan_id: &str, session_id: &str) {
+    for (file, rec) in owned_prompt_files(cwd, plan_id, session_id) {
+        if plan_event(&rec).is_some() {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 /// None means no matching pending proposal. A legacy proposal has no flag.
 pub fn plan_requires_outline(cwd: &Path, plan_id: &str, session_id: &str) -> Option<bool> {
     owned_prompt_files(cwd, plan_id, session_id).find_map(|(_, rec)| {
@@ -1071,9 +1085,7 @@ pub fn plan_requires_outline(cwd: &Path, plan_id: &str, session_id: &str) -> Opt
         {
             return None;
         }
-        let event: serde_json::Value = serde_json::from_str(&rec.event_json).ok()?;
-        (event["type"] == "PlanProposed" && event["plan_id"] == plan_id)
-            .then(|| event["requires_outline"] == true)
+        Some(plan_event(&rec)?["requires_outline"] == true)
     })
 }
 

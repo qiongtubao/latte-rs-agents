@@ -507,6 +507,19 @@ impl TaskStore {
             .is_ok_and(|path| path.is_file())
     }
 
+    fn read_import_marker(&self, id: &str) -> Result<Option<PlanImportMarker>, ApiError> {
+        let path = self.imported_plan_marker(id).map_err(ApiError::bad_request)?;
+        match std::fs::read(path) {
+            // Unattributed records still prevent duplicate imports, but cannot
+            // prove that any specific session's proposal was approved.
+            Ok(raw) => Ok(Some(serde_json::from_slice::<PlanImportMarker>(&raw).ok()
+                .filter(|m| m.plan_id == id)
+                .unwrap_or_else(|| PlanImportMarker::global(id)))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ApiError::internal(format!("读取计划导入标记失败：{e}"))),
+        }
+    }
+
     // Called under the board write lock, before any task or outline changes.
     fn next_import_marker(
         &self,
@@ -514,29 +527,16 @@ impl TaskStore {
         requested: Option<&str>,
         verified: Option<&str>,
     ) -> Result<PlanImportMarker, ApiError> {
-        let path = self.imported_plan_marker(id).map_err(ApiError::bad_request)?;
-        let mut marker = match std::fs::read(&path) {
-            Ok(raw) => {
-                let previous = serde_json::from_slice::<PlanImportMarker>(&raw).ok()
-                    .filter(|m| m.plan_id == id && !m.sessions.is_empty());
-                // A dismissed prompt no longer has a live owner. Its committed
-                // session can still prove a retry, but only a verified pending
-                // proposal may append a new session to this marker.
-                if let (Some(marker), Some(sid)) = (&previous, requested) {
-                    if marker.sessions.iter().any(|s| s == sid) {
-                        return Err(ApiError { status: 409, message: "PLAN_ALREADY_IMPORTED".into() });
-                    }
-                }
-                match (previous, verified) {
-                    (Some(m), Some(sid)) if !m.sessions.iter().any(|s| s == sid) => m,
-                    _ => return Err(ApiError {
-                        status: 409,
-                        message: format!("plan {id:?} 已导入或无法区分原会话（重复导入防护）"),
-                    }),
-                }
+        let mut marker = match self.read_import_marker(id)? {
+            None => PlanImportMarker::global(id),
+            Some(m) if requested.is_some_and(|sid| m.sessions.iter().any(|s| s == sid)) => {
+                return Err(already_imported());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlanImportMarker::global(id),
-            Err(e) => return Err(ApiError::internal(format!("读取计划导入标记失败：{e}"))),
+            Some(m) if !m.sessions.is_empty() && verified.is_some() => m,
+            Some(_) => return Err(ApiError {
+                status: 409,
+                message: format!("plan {id:?} 已导入或无法区分原会话（重复导入防护）"),
+            }),
         };
         if let Some(sid) = verified {
             marker.sessions.push(sid.into());
@@ -2558,6 +2558,35 @@ fn session_outline_draft(
     Ok(Some(path))
 }
 
+fn already_imported() -> ApiError {
+    ApiError { status: 409, message: "PLAN_ALREADY_IMPORTED".into() }
+}
+
+fn finish_plan_import(b: &UiBackend, sid: &str, plan: &str) {
+    use latte_agent_core::{choice, pending_ask};
+    let Some(session) = b.sessions.read().get(sid).cloned() else { return };
+    if let Some(controller) = session.try_controller() {
+        controller.approve_pending_plan(plan);
+        choice::dismiss_plan_in(&choice::AnswerScope::Session(Some(controller.event_sender())), plan);
+    }
+    let cwd = session.agent_cwd();
+    pending_ask::remove_session_plan(&cwd, plan, sid);
+    if cwd != b.cwd {
+        pending_ask::remove_session_plan(&b.cwd, plan, sid);
+    }
+}
+
+/// A process can exit after committing the board but before dismissing the
+/// prompt. Only a durable marker for this exact session closes that gap.
+pub(crate) fn recover_plan_import(b: &UiBackend, sid: &str, plan: &str) -> bool {
+    let confirmed = b.tasks.read().read_import_marker(plan).ok().flatten()
+        .is_some_and(|m| m.sessions.iter().any(|s| s == sid));
+    if confirmed {
+        finish_plan_import(b, sid, plan);
+    }
+    confirmed
+}
+
 pub async fn import_tasks(
     b: &UiBackend,
     req: ImportTasksRequest,
@@ -2569,6 +2598,13 @@ pub async fn import_tasks(
             return Err(ApiError::bad_request("plan_id 首尾不能包含空白"));
         }
         latte_agent_core::workflow::outline_draft_path(&b.cwd, id).map_err(ApiError::bad_request)?;
+    }
+    // A committed retry no longer needs a draft or an active prompt.
+    // The write-locked check below still protects concurrent first imports.
+    if let (Some(id), Some(sid)) = (plan_id_owned.as_deref(), req.session_id.as_deref()) {
+        if recover_plan_import(b, sid, id) {
+            return Err(already_imported());
+        }
     }
     let owner = match plan_id_owned.as_deref() {
         Some(plan) => api::prompt_owner(b, plan, req.session_id.as_deref())?,
@@ -2603,10 +2639,7 @@ pub async fn import_tasks(
             .map_err(ApiError::bad_request)?
     };
     if let (Some(plan_id), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
-        if let Some(controller) = b.sessions.read().get(sid).and_then(|h| h.try_controller()) {
-            controller.approve_pending_plan(plan_id);
-        }
-        api::dismiss_session_prompt(b, sid, plan_id);
+        finish_plan_import(b, sid, plan_id);
     }
     Ok(ImportTasksResponse { created })
 }
@@ -9768,11 +9801,14 @@ mod tests {
             requires_outline: false,
             role_id: "workflow".into(), plan_id: id.into(), tasks: vec![],
         };
-        latte_agent_core::choice::register_prompt(id, event, tx.clone(), None);
+        latte_agent_core::choice::register_prompt(id, event.clone(), tx.clone(), None);
         let req = import_req(serde_json::json!({
             "plan_id":id, "session_id":sid, "tasks":[{"title":"live"}]
         }));
         import_tasks(&b, req.clone()).await.unwrap();
+        assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
+        latte_agent_core::choice::register_prompt(id, event, tx.clone(), None);
+        assert!(api::pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
         assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
         assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
     }
@@ -9818,13 +9854,54 @@ mod tests {
             assert!(!workspaces[i].path().join(&rel).exists());
             let retry = import_tasks(&b, req).await.unwrap_err();
             assert_eq!(retry.status, 409);
-            // While another session still owns this ID, ownership is ambiguous.
-            if i == 1 {
-                assert_eq!(retry.message, "PLAN_ALREADY_IMPORTED");
-            } else {
-                assert_ne!(retry.message, "PLAN_ALREADY_IMPORTED");
-            }
+            // The marker proves this retry even while another session owns the same ID.
+            assert_eq!(retry.message, "PLAN_ALREADY_IMPORTED");
         }
+    }
+
+    #[tokio::test]
+    async fn committed_plan_recovery_only_removes_matching_proposals() {
+        use latte_agent_core::pending_ask::{has_session_plan, persist_prompt};
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let b = test_backend(&project);
+        let sid = api::create_session_in(&b, Some(workspace.path())).await.unwrap().session_id;
+        let peer = api::create_session(&b).await.unwrap().session_id;
+        for session in [&sid, &peer] {
+            api::materialize_session(&b, session).await.unwrap();
+        }
+        let id = "plan-recover";
+        let req = import_req(serde_json::json!({
+            "plan_id": id, "session_id": sid, "tasks": [{"title":"module"}]
+        }));
+        let proposal = serde_json::json!({"type":"PlanProposed","plan_id":id});
+        persist_prompt(workspace.path(), id, &sid, &proposal.to_string());
+        import_tasks(&b, req.clone()).await.unwrap();
+        drop(b);
+
+        // A crash left snapshots in both roots. The original draft is gone.
+        let stale = serde_json::json!({"type":"PlanProposed","plan_id":id,"requires_outline":true});
+        for root in [workspace.path(), project.path()] {
+            persist_prompt(root, id, &sid, &stale.to_string());
+        }
+        persist_prompt(project.path(), id, &peer, &proposal.to_string());
+        let b = test_backend(&project);
+        assert!(api::pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
+        for root in [workspace.path(), project.path()] {
+            assert!(!has_session_plan(root, id, &sid));
+        }
+        assert_eq!(api::pending_dialog_events_json(&b, &peer).await.unwrap(), vec![proposal]);
+        // Direct retries can arrive before the first pending-prompts request.
+        persist_prompt(workspace.path(), id, &sid, &stale.to_string());
+        let retry = import_tasks(&b, req).await.unwrap_err();
+        assert_eq!(retry.message, "PLAN_ALREADY_IMPORTED");
+        assert!(!has_session_plan(workspace.path(), id, &sid));
+        let choice = serde_json::json!({"type":"ChoiceRequested","choice_id":id});
+        persist_prompt(project.path(), id, &sid, &choice.to_string());
+        persist_prompt(workspace.path(), id, &sid, &stale.to_string());
+        assert_eq!(api::pending_dialog_events_json(&b, &sid).await.unwrap(), vec![choice]);
+        assert!(has_session_plan(project.path(), id, &peer));
+        assert_eq!(b.tasks.read().list().len(), 1);
     }
 
     #[tokio::test]
@@ -9858,6 +9935,9 @@ mod tests {
         let original = std::fs::read(&marker).unwrap();
         for raw in [b"imported".as_slice(), b"{"] {
             std::fs::write(&marker, raw).unwrap();
+            let pending = api::pending_dialog_events_json(&b, &sessions[1]).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0]["plan_id"], id);
             let conflict = import_tasks(&b, request(&sessions[1])).await.unwrap_err();
             assert_eq!(conflict.status, 409);
             assert_ne!(conflict.message, "PLAN_ALREADY_IMPORTED");

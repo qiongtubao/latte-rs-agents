@@ -801,6 +801,9 @@ pub async fn pending_dialog_events_json(
                 seen.insert(choice_id.clone());
             }
             ChatEvent::PlanProposed { plan_id, .. } => {
+                if crate::tasks::recover_plan_import(b, id, plan_id) {
+                    continue;
+                }
                 seen.insert(plan_id.clone());
             }
             _ => {}
@@ -814,11 +817,15 @@ pub async fn pending_dialog_events_json(
     for rec in latte_agent_core::pending_ask::load_for_session(&cwd, id)
         .into_iter().chain(latte_agent_core::pending_ask::load_for_session(&b.cwd, id))
     {
-        if !seen.insert(rec.choice_id.clone()) {
-            continue;
-        }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&rec.event_json) {
-            out.push(v);
+            if rec.wf_id.is_empty() && v["type"] == "PlanProposed" && v["plan_id"] == rec.choice_id
+                && crate::tasks::recover_plan_import(b, id, &rec.choice_id)
+            {
+                continue;
+            }
+            if seen.insert(rec.choice_id) {
+                out.push(v);
+            }
         }
     }
     for record in latte_agent_core::delegate_recovery::pending(&cwd, id) {
