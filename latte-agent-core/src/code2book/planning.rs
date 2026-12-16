@@ -1097,6 +1097,38 @@ fn call_sites<'a>(
     sites
 }
 
+// An entry article may already supply a supporting call site for a fixed
+// comparison owned by a different article. Reuse that citation only when
+// the author explicitly selected the experiment and cited another edge.
+fn share_experiment_sources(outline: &mut Outline, group: &Group, definitions: &Definitions<'_>) {
+    let Some(caller) = group.compare.as_ref() else { return };
+    if !group.has_fixed_pair() || !matches!(definitions.get(caller.as_str()).map(Vec::as_slice), Some([_])) {
+        return;
+    }
+    let mut articles: Vec<_> = outline.parts.iter_mut().flat_map(|p| &mut p.chapters)
+        .flat_map(|c| &mut c.articles).collect();
+    let mut owners = articles.iter().enumerate().filter(|(_, a)|
+        group.check_contrast(a).is_ok() && !group.cited_targets(a, definitions).is_empty());
+    let Some((owner, _)) = owners.next() else { return };
+    if owners.next().is_some() { return; }
+    for [name, callee] in &group.edges {
+        if name != caller || articles[owner].supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+            continue;
+        }
+        let sites = call_sites(definitions, caller, callee);
+        let [(path, line)] = sites.as_slice() else { continue };
+        if cites_call(articles[owner], caller, &sites) { continue; }
+        let source = articles.iter().filter(|a| a.coverage.as_ref().is_some_and(|c|
+            !c.stages.iter().any(|stage| stage == "branch")))
+            .flat_map(|a| &a.supporting_sources)
+            .find(|s| s.symbol == *caller && s.path == *path && s.start <= *line && *line <= s.end)
+            .cloned();
+        if let Some(source) = source {
+            articles[owner].supporting_sources.push(source);
+        }
+    }
+}
+
 // A fresh draft may cite the callee implementation while asking about the
 // caller. Supply the missing call site only for an unambiguous ordinary edge.
 // Entry and experiment ownership still require an explicit choice by the writer.
@@ -1105,6 +1137,7 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
     let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
     let definitions = indexed_definitions(survey);
     for group in route.promised(&text) {
+        share_experiment_sources(outline, group, &definitions);
         for [caller, callee] in &group.edges {
             if group.entry.as_ref() == Some(caller) || group.compare.as_ref() == Some(caller)
                 || route.unresolved.contains(&format!("{caller} -> {callee}"))
@@ -2192,6 +2225,19 @@ mod tests {
         groups[0]
             .edges
             .retain(|[caller, _]| caller == "arena_malloc");
+        let mut shared: Outline = serde_json::from_value(json!(&outline)).unwrap();
+        let other = &mut shared.parts[0].chapters[0].articles[1];
+        other.supporting_sources.push(other.source.clone());
+        other.source.symbol = "main".into();
+        other.coverage = serde_json::from_value(article("intro", 0, &["entry"])["coverage"].clone()).unwrap();
+        attach_named_calls(&mut shared, &s);
+        attach_named_calls(&mut shared, &s);
+        let copied = &shared.parts[0].chapters[0].articles[0].supporting_sources;
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].start, 368);
+        assert!(gaps(&s, &shared).unwrap().issues.is_empty());
+        attach_named_calls(&mut outline, &s);
+        assert!(outline_articles(&outline).all(|a| a.supporting_sources.is_empty()));
         let before = outline.parts[0].chapters[0].articles[1].coverage.take();
         assert!(gaps(&s, &outline).unwrap().coverage_only("bypass"));
         let overlap = outline.parts[0].chapters[0].articles[0].source.clone();
