@@ -14,6 +14,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 mod review;
 mod review_evidence;
+mod return_facts;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
@@ -3776,6 +3777,7 @@ fn validate_outline(
         inventory,
         &mut CheckedCitations::default(),
     )?;
+    return_facts::validate(cwd, &survey.revision, outline)?;
     validate_stages(outline, Some(survey))
 }
 
@@ -4816,6 +4818,9 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
+                if let Some(fact) = return_facts::extract(&source, &code) {
+                    entry["direct_return"] = json!(fact);
+                }
                 if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
                     entry["experiment_cases"] = cases;
                     if let Some(header) = experiment_header(cwd, &survey.revision, &source, &mut context_remaining) {
