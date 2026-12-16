@@ -279,6 +279,24 @@ impl<'a> ChainTrace<'a> {
         Self { target: Some((sink, meta)), previous: None }
     }
 
+    // Dispatches own their probe through cancellation. For ordinary turns,
+    // consume the failed request before a fallback or cooldown can obscure it.
+    fn record_chat_timeout(&self, budget: Option<&DispatchTimeBudget>, error: &AiError) {
+        let Some((sink, meta)) = self.target else { return };
+        if budget.is_some() || !(model_read_timed_out(error)
+            || matches!(error, AiError::Http(e) if e.is_timeout()))
+        {
+            return;
+        }
+        if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::finish_current() {
+            sink.emit(crate::trace::TraceEvent::ModelProgress {
+                meta: meta.refreshed(),
+                event: "chat_timeout".into(),
+                snapshot,
+            });
+        }
+    }
+
     fn failed(&mut self, model: &str, error: &AiError) {
         use crate::trace::ModelErrorKind;
         if self.target.is_none() {
@@ -628,6 +646,7 @@ impl Agent {
                     trace.previous = Some((mc.model.id.clone(), crate::trace::ModelErrorKind::Timeout));
                 }
                 Err(e) => {
+                    trace.record_chat_timeout(budget, &e);
                     trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
                     if crate::billing::is_billing_error(&e) {
@@ -695,6 +714,7 @@ impl Agent {
                             }
                         }
                         Err(e) => {
+                            trace.record_chat_timeout(budget, &e);
                             if crate::billing::is_billing_error(&e) {
                                 crate::billing::mark(&mc.model, &e.to_string());
                             } else if crate::credentials::is_auth_error(&e) {
@@ -812,6 +832,7 @@ impl Agent {
                     return Ok(rx);
                 }
                 Err(e) => {
+                    trace.record_chat_timeout(budget, &e);
                     trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
                     if crate::billing::is_billing_error(&e) {
@@ -5674,6 +5695,21 @@ impl AgentRunner {
         new_messages: &[Message],
         system_vars: Option<&serde_json::Value>,
     ) -> AgentResult<String> {
+        let dispatch = self.dispatch_deadline.is_some();
+        let turn = self.run_turn_with_probe(new_messages, system_vars);
+        if dispatch {
+            // Workflow and delegate inspect their outer probe after abort.
+            turn.await
+        } else {
+            latte_ai::stream_probe::StreamProbe::default().scope(turn).await
+        }
+    }
+
+    async fn run_turn_with_probe(
+        &mut self,
+        new_messages: &[Message],
+        system_vars: Option<&serde_json::Value>,
+    ) -> AgentResult<String> {
         // Session-level 暂停：用户按 ⏸ 时 run_turn 入口 park。
         self.park_if_paused("turn entry").await;
         // 模型配置热更新：turn 边界比对配置代际，变了就重建 model chain。
@@ -6290,6 +6326,8 @@ impl AgentRunner {
                             }
                             Some(StreamEvent::Error(e)) => {
                                 let err = AiError::Stream(e);
+                                ChainTrace::new(self.sink.as_ref(), &meta)
+                                    .record_chat_timeout(self.dispatch_deadline.as_ref(), &err);
                                 if self.stops_on_workflow_timeout() && model_read_timed_out(&err) {
                                     let from = self.agent.served_model_id();
                                     if !streamed_any && self.dispatch_deadline.as_ref().is_some_and(|b|
@@ -10628,6 +10666,51 @@ mod tests {
         assert!(summary.contains("m1"), "{summary}");
         assert!(summary.contains("冷却中"), "{summary}");
         assert!(!summary.contains("（）"), "摘要不能是空括号：{summary}");
+    }
+
+    #[tokio::test]
+    async fn chat_timeout_is_recorded_before_fallback_and_success_uses_next_request() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            let slow = MockServer::start().await;
+            let fast = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+                .expect(1)
+                .mount(&slow).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(openai_sse_body(&["recovered"])))
+                .expect(1)
+                .mount(&fast).await;
+            let mut first = model_at(&slow, "slow");
+            first.timeout_secs = Some(1);
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), vec![first, model_at(&fast, "fast")],
+                GenerateParams::default(),
+            ).unwrap();
+            let sink = Arc::new(MemorySink::new());
+            let mut runner = AgentRunner::new(agent)
+                .with_sink(sink.clone())
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            let result = runner.run_turn_gated(&[Message::user("hi")], None).await.unwrap();
+            assert_eq!(result, "recovered");
+            let events = sink.snapshot();
+            let progress: Vec<_> = events.iter().filter_map(|event| match event {
+                TraceEvent::ModelProgress { event, snapshot, .. } =>
+                    Some((event.as_str(), snapshot.model_id.as_str(), snapshot.request)),
+                TraceEvent::FallbackTriggered { .. } => Some(("fallback", "", 0)),
+                _ => None,
+            }).collect();
+            assert_eq!(progress, [
+                ("chat_timeout", "slow", 1),
+                ("fallback", "", 0),
+                ("completed", "fast", 2),
+            ]);
+        }
     }
 
     #[tokio::test]

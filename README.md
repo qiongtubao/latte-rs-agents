@@ -451,7 +451,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 
 #### 如何读超时日志
 
-中断时输入和输出 token 均为 0 也可能只是缺少用量统计。工作流步骤和普通 `delegate` 超时且有请求快照时，可在子会话的 `ModelProgress.snapshot` 中查看 `phase`。
+中断时输入和输出 token 均为 0 也可能只是缺少用量统计。普通 Chat（含多角色）、工作流步骤和 `delegate` 有请求快照时，可在子会话的 `ModelProgress.snapshot` 中查看 `phase`。普通 Chat 在切换模型或等待重试前记录 `event=chat_timeout`，启用 ChatEvent 的界面同时收到状态提示。后续请求成功会单独记录 `completed`。
 
 - `waiting_headers` 表示客户端还没收到响应头。仅凭它无法判断请求是否已到达模型服务、服务端是否已经计费。
 - `waiting_output` 表示已收到响应头，尚未观察到有效输出。用 `headers_ms` 和 `http_status` 核对响应时间和状态。

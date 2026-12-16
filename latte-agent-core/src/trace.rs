@@ -138,6 +138,7 @@ impl From<&AiError> for ModelErrorKind {
             },
             AiError::Auth(_) => Self::Auth,
             AiError::ModelNotFound(_) => Self::ModelNotFound,
+            AiError::Stream(_) if crate::agent::model_read_timed_out(e) => Self::Timeout,
             AiError::Stream(s) => Self::Stream { message: s.clone() },
             AiError::Serde(err) => Self::Serde {
                 message: err.to_string(),

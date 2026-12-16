@@ -392,6 +392,13 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
                 }
             }
             crate::trace::TraceEvent::ModelProgress { meta, event, snapshot }
+                if event == "chat_timeout" =>
+            {
+                let _ = self.event_tx.send(ChatEvent::Status {
+                    message: format!("{} 的模型请求超时{}", meta.role, model_timeout_detail(&snapshot)),
+                });
+            }
+            crate::trace::TraceEvent::ModelProgress { meta, event, snapshot }
                 if event == "first_event_retry" =>
             {
                 let _ = self.event_tx.send(ChatEvent::Status {
@@ -12413,6 +12420,34 @@ pub(crate) mod tests {
             ChatEvent::RoleTurn { sub_id, .. } => assert!(sub_id.is_none()),
             other => panic!("expected RoleTurn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn chat_timeout_status_distinguishes_accepted_request_from_no_headers() {
+        use crate::trace::TraceSink as _;
+
+        let (event_tx, mut rx) = broadcast::channel(8);
+        let sink = ChatEventTraceSink { event_tx, sub_id: None };
+        for (phase, status, expected) in [
+            ("waiting_headers", None, "尚未收到响应头"),
+            ("waiting_output", Some(200), "已收到响应头，尚未收到有效输出"),
+        ] {
+            sink.emit(crate::trace::TraceEvent::ModelProgress {
+                meta: crate::trace::TraceMeta::test_default(),
+                event: "chat_timeout".into(),
+                snapshot: latte_ai::stream_probe::StreamSnapshot {
+                    model_id: "fixture".into(),
+                    request: 1,
+                    phase: phase.into(),
+                    http_status: status,
+                    ..Default::default()
+                },
+            });
+            assert!(matches!(rx.try_recv(), Ok(ChatEvent::Status { message })
+                if message.contains(expected) && message.contains("fixture")
+                    && message.contains("HTTP 200") == status.is_some()));
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
