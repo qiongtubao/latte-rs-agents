@@ -129,6 +129,8 @@ pub(crate) struct Session {
     extra: Option<Check>,
     used: Arc<AtomicU32>,
     limit: u32,
+    pub(super) direct_verdict: bool,
+    verdict_error: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
     scope: Option<(String, String)>,
@@ -164,6 +166,8 @@ impl Session {
             extra,
             used,
             limit,
+            direct_verdict: false,
+            verdict_error: false,
             candidate: Default::default(),
             journal: None,
             scope: None,
@@ -361,6 +365,7 @@ impl Session {
     }
 
     pub(crate) fn submit(&mut self, raw: &str, native: bool) -> Result<String, String> {
+        self.verdict_error = false;
         let before = self.candidate.revision;
         let result = self.evaluate(raw, native);
         if let Some(path) = &self.journal {
@@ -445,6 +450,15 @@ impl Session {
             }
         }
         self.check(&text)?;
+        if self.direct_verdict {
+            if let Err(error) = loop_verdict(&self.step, &text) {
+                self.verdict_error = true;
+                let marker = self.step.loop_until.as_deref().unwrap_or_default();
+                let field = marker.split_once(':').map_or(marker, |(key, _)| key);
+                let choices = self.step.loop_verdict_values.join(" / ");
+                return Err(format!("{error}。保留原审阅结论和依据，重新提交完整结果。代码块外单独一行写 {field}: 值，值只能选一个（{choices}）。"));
+            }
+        }
         Ok(text)
     }
 
@@ -453,14 +467,17 @@ impl Session {
     }
 
     pub(crate) fn retry(&self, error: &str) -> Option<String> {
+        // One in-turn format correction even for gates without a
+        // redispatch budget. The outer loop still validates the final reply.
+        let limit = self.limit.max(u32::from(self.verdict_error && self.step.max_retries == 0));
         let used = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < self.limit).then(|| n + 1)
+                (n < limit).then(|| n + 1)
             })
             .ok()?;
         let diagnostics = output_excerpt(error, 4000);
-        let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":self.limit-used});
+        let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":limit-used});
         if self.candidate.value.is_some() {
             feedback["revision"] = json!(self.candidate.revision);
             feedback["update_example"] = json!({"$workflow_update":{"revision":self.candidate.revision,"replace":{"/field":"修订值"}}});

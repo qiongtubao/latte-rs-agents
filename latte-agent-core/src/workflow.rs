@@ -14231,6 +14231,7 @@ struct SpeakerDispatch {
     /// 不合格的产出**不送 LLM 审查**——引擎随后会带批注重试，审它是白花一次
     /// 慢调用（实测 LAT-110：plan / annotate 第 1 次都是先审 ~分钟级、再被机械打回）。
     gate_step: Option<Arc<WorkflowStepDef>>,
+    direct_verdict: bool,
     result_check: Option<submission::Check>,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
@@ -14296,6 +14297,7 @@ impl SpeakerDispatch {
             max_tool_calls: None,
             review_async: false,
             gate_step: None,
+            direct_verdict: false,
             result_check: None,
             corrections: Default::default(),
             prior_attempts: 0,
@@ -14881,6 +14883,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         step.clone(), inp.cwd.clone(), inp.result_check.clone(),
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
+                    session.direct_verdict = inp.direct_verdict;
                     restored_result = session.bind(
                         &journal_root, &journal_key, &prompt_for_turn,
                         (inp.session_id.clone().unwrap_or_default(), speaker.clone()),
@@ -16900,6 +16903,9 @@ async fn run_workflow_serial(
                     dispatch.hard_timeout_secs = step.hard_timeout_secs;
                     dispatch.max_tool_calls = step.max_tool_calls;
                     dispatch.review_async = review_is_advisory(&wf.name, step);
+                    // Scoped reviews submit JSON receipts. Their binder, not
+                    // the model, produces the eventual control line.
+                    dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
@@ -18398,6 +18404,7 @@ async fn run_dag_step(
             ),
         });
     }
+    let one_speaker = active_speakers.len() == 1;
     for (speaker_index, speaker) in active_speakers.into_iter().enumerate() {
         if inp.cancel_flag.load(Ordering::SeqCst) {
             return Err(StepFail::Cancelled);
@@ -18511,6 +18518,7 @@ async fn run_dag_step(
                     step,
                 ),
                 gate_step: Some(Arc::new(step.clone())),
+                direct_verdict: one_speaker,
                 result_check: None,
                 corrections: Default::default(),
                 prior_attempts: attempt,
@@ -25726,6 +25734,13 @@ task = "publish-test-feature"
                             "review-test-feature",
                         ))
                 };
+                // An inline mention must trigger format feedback in the
+                // original conversation, never advance or rerun the writer.
+                gate()
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("审阅说明。GATE: PASS")))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
                 gate()
                     .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reject)))
                     .up_to_n_times(1)
@@ -25772,7 +25787,9 @@ task = "publish-test-feature"
                         .count()
                 };
                 assert_eq!(calls("implement-test-feature"), 2);
-                assert_eq!(calls("review-test-feature"), 2);
+                assert_eq!(calls("review-test-feature"), 3);
+                assert_eq!(calls("needs_correction"), 1);
+                assert_eq!(calls("审阅说明。GATE: PASS"), 1);
                 assert_eq!(
                     calls("publish-test-feature"),
                     usize::from(pass_after_rework)
