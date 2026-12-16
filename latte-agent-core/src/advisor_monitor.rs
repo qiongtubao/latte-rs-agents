@@ -25,7 +25,7 @@ use latte_ai::models::Message;
 use latte_ai::params::GenerateParams;
 use tokio::sync::broadcast;
 
-use crate::agent::{Agent, WaitPolicy};
+use crate::agent::Agent;
 use crate::config::AgentConfig;
 use crate::controller::{ChatController, ChatEvent};
 use crate::error::AgentError;
@@ -1121,7 +1121,7 @@ pub(crate) fn review_attempt_limit(i: usize, n: usize, remaining: Duration) -> O
 }
 /// Builds and runs the single-turn advisor review call.
 ///
-/// Uses `Agent::chat` with `WaitPolicy::NoWait` rather than
+/// Uses `Agent::chat_metered` with `WaitPolicy::NoWait` rather than
 /// `AgentRunner::run_turn`: `run_turn` hardcodes `WaitAndRetry`,
 /// which would *sleep out* a 30–60s model cooldown inside the
 /// monitor loop on a failing advisor model. `NoWait` walks the
@@ -1274,30 +1274,13 @@ impl AdvisorReviewEngine {
         let started = std::time::Instant::now();
         let messages = [sys, user];
         let params = agent.params.clone();
-        let reservation = crate::agent::reserve_model_request(
-            self.shared_token_budget.as_ref(),
-            None,
-            &messages,
-            &params,
-        )
-        // 审查路径不带分派 ceiling（传 None），撞的只能是 workflow 硬上限。
-        .map_err(|(used, budget)| AgentError::TokenBudgetExceeded {
-            used,
-            budget,
-            dispatch_ceiling: false,
-            partial: String::new(),
-        })?;
         let completion = agent
-            .chat(&messages, Some(&params), WaitPolicy::NoWait)
+            .chat_metered(&messages, &params, self.shared_token_budget.as_ref(), None)
             .await;
         let latency_ms = started.elapsed().as_millis() as u64;
         let completion = match completion {
-            Ok(c) => {
-                if let Some(permit) = reservation {
-                    permit.settle_completion(&c);
-                }
-                c
-            }
+            Ok(c) => c,
+            Err(e @ AgentError::TokenBudgetExceeded { .. }) => return Err(e),
             Err(e) => {
                 if let Some(sink) = self.subsession_sink.as_ref() {
                     let meta = crate::trace::TraceMeta::now(0, "advisor", "");
@@ -1401,19 +1384,7 @@ impl AdvisorReviewEngine {
             let started = std::time::Instant::now();
             let msgs = [sys, user];
             let params = agent.params.clone();
-            let reservation = crate::agent::reserve_model_request(
-                self.shared_token_budget.as_ref(),
-                None,
-                &msgs,
-                &params,
-            )
-            .map_err(|(used, budget)| AgentError::TokenBudgetExceeded {
-                used,
-                budget,
-                dispatch_ceiling: false,
-                partial: String::new(),
-            })?;
-            let call = agent.chat(&msgs, Some(&params), WaitPolicy::NoWait);
+            let call = agent.chat_metered(&msgs, &params, self.shared_token_budget.as_ref(), None);
             let completion = match limit {
                 Some(l) => match tokio::time::timeout(l, call).await {
                     Ok(r) => r,
@@ -1426,10 +1397,8 @@ impl AdvisorReviewEngine {
                 None => call.await,
             };
             match completion {
+                Err(e @ AgentError::TokenBudgetExceeded { .. }) => return Err(e),
                 Ok(c) => {
-                    if let Some(permit) = reservation {
-                        permit.settle_completion(&c);
-                    }
                     self.emit_review_call(
                         &model_id,
                         started,

@@ -257,13 +257,6 @@ impl DispatchTimeBudget {
         model.set_cooldown(self.remaining());
         Some(to)
     }
-
-    async fn admit_model_request(&self) -> AgentResult<()> {
-        self.clock.wait_until_active().await;
-        self.admit(Duration::ZERO, "model/admission", String::new())?;
-        self.requests_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
 }
 
 // Defer reporting until the next request is actually admitted. Entries on
@@ -272,11 +265,12 @@ impl DispatchTimeBudget {
 struct ChainTrace<'a> {
     target: Option<(&'a dyn crate::trace::TraceSink, &'a crate::trace::TraceMeta)>,
     previous: Option<(String, crate::trace::ModelErrorKind)>,
+    retry_unanswered: bool,
 }
 
 impl<'a> ChainTrace<'a> {
     fn new(sink: &'a dyn crate::trace::TraceSink, meta: &'a crate::trace::TraceMeta) -> Self {
-        Self { target: Some((sink, meta)), previous: None }
+        Self { target: Some((sink, meta)), ..Default::default() }
     }
 
     // Dispatches own their probe through cancellation. For ordinary turns,
@@ -316,9 +310,15 @@ impl<'a> ChainTrace<'a> {
 
     fn starting(&mut self, next: &str) {
         use crate::trace::{FallbackReason, TraceEvent};
-        let (Some((sink, meta)), Some((from, cause))) = (self.target, self.previous.take()) else {
-            return;
-        };
+        let Some((sink, meta)) = self.target else { return };
+        if std::mem::take(&mut self.retry_unanswered) {
+            if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() {
+                sink.emit(TraceEvent::ModelProgress {
+                    meta: meta.refreshed(), event: "first_event_retry".into(), snapshot,
+                });
+            }
+        }
+        let Some((from, cause)) = self.previous.take() else { return };
         if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot()
             .filter(|s| s.model_id == from)
         {
@@ -560,7 +560,20 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
     ) -> AgentResult<Completion> {
-        self.chat_with_budget(messages, params, wait, None, ChainTrace::default()).await
+        self.chat_with_budget(messages, params, wait, None, ChainTrace::default(), RequestMeter::default()).await
+    }
+
+    pub(crate) async fn chat_metered(
+        &self,
+        messages: &[Message],
+        params: &GenerateParams,
+        budget: Option<&Arc<SharedTokenBudget>>,
+        ceiling: Option<u64>,
+    ) -> AgentResult<Completion> {
+        self.chat_with_budget(
+            messages, Some(params), WaitPolicy::NoWait, None, ChainTrace::default(),
+            RequestMeter { budget, ceiling },
+        ).await
     }
 
     async fn chat_with_budget(
@@ -570,6 +583,7 @@ impl Agent {
         wait: WaitPolicy,
         budget: Option<&DispatchTimeBudget>,
         mut trace: ChainTrace<'_>,
+        meter: RequestMeter<'_>,
     ) -> AgentResult<Completion> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
@@ -618,11 +632,11 @@ impl Agent {
                 if let Some(from) = previous {
                     budget.handoff(&self.model_chain, from);
                 }
-                budget.admit_model_request().await?;
                 previous = Some(&mc.model.id);
             }
+            let attempt = meter.admit(budget, messages, p).await?;
             trace.starting(&mc.model.id);
-            match mc.client.chat(messages, p).await {
+            match attempt.chat(&mc.client, messages, p).await {
                 Ok(c) => {
                     if let Some(reason) = completion_rejection_reason(&c) {
                         // 空产出、纯思维链、缺失终止原因都不是可提交结果。
@@ -698,11 +712,9 @@ impl Agent {
                     budget.admit(d, "model/cooldown", failures.iter().map(|(model, failure)| format!("{model}: {failure}")).collect::<Vec<_>>().join("；"))?;
                 }
                 tokio::time::sleep(d).await;
-                if let Some(budget) = budget {
-                    budget.admit_model_request().await?;
-                }
                 if let Some(mc) = self.model_chain.iter().find(|mc| mc.is_available()) {
-                    match mc.client.chat(messages, p).await {
+                    let attempt = meter.admit(budget, messages, p).await?;
+                    match attempt.chat(&mc.client, messages, p).await {
                         Ok(c) => {
                             if let Some(reason) = completion_rejection_reason(&c) {
                                 mc.set_cooldown(Duration::from_secs(5));
@@ -766,7 +778,8 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
     ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
-        self.chat_stream_with_budget(messages, params, None, ChainTrace::default()).await
+        self.chat_stream_with_budget(messages, params, None, ChainTrace::default(), RequestMeter::default())
+            .await.map(|(rx, _)| rx)
     }
 
     async fn chat_stream_with_budget(
@@ -775,7 +788,8 @@ impl Agent {
         params: Option<&GenerateParams>,
         budget: Option<&DispatchTimeBudget>,
         mut trace: ChainTrace<'_>,
-    ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
+        meter: RequestMeter<'_>,
+    ) -> AgentResult<(tokio::sync::mpsc::Receiver<StreamEvent>, ModelAttempt)> {
         let p = params.unwrap_or(&self.params);
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
         let mut failures: Vec<(String, String)> = Vec::with_capacity(self.model_chain.len());
@@ -822,16 +836,17 @@ impl Agent {
                 if let Some(from) = previous {
                     budget.handoff(&self.model_chain, from);
                 }
-                budget.admit_model_request().await?;
                 previous = Some(&mc.model.id);
             }
+            let attempt = meter.admit(budget, messages, p).await?;
             trace.starting(&mc.model.id);
             match mc.client.chat_stream(messages, p).await {
                 Ok(rx) => {
                     self.note_served(mc);
-                    return Ok(rx);
+                    return Ok((rx, attempt));
                 }
                 Err(e) => {
+                    attempt.failed(&e);
                     trace.record_chat_timeout(budget, &e);
                     trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
@@ -2379,18 +2394,93 @@ impl SharedTokenBudget {
     }
 }
 
-/// Reserve one direct model call using the same envelope estimator as the
-/// AgentRunner main loop. Callers must settle the returned permit immediately
-/// after receiving a completion; dropping it releases the reservation.
-pub(crate) fn reserve_model_request(
-    budget: Option<&Arc<SharedTokenBudget>>,
+/// One permit per actual model attempt, including cooldown retries and fallback.
+/// Keep the meter explicit so unrelated tasks cannot inherit a workflow budget.
+#[derive(Clone, Copy, Default)]
+struct RequestMeter<'a> {
+    budget: Option<&'a Arc<SharedTokenBudget>>,
     ceiling: Option<u64>,
-    messages: &[Message],
-    params: &GenerateParams,
-) -> Result<Option<SharedTokenReservation>, (u64, u64)> {
-    let Some(budget) = budget else {
-        return Ok(None);
-    };
+}
+
+impl RequestMeter<'_> {
+    async fn admit(
+        self,
+        dispatch: Option<&DispatchTimeBudget>,
+        messages: &[Message],
+        params: &GenerateParams,
+    ) -> AgentResult<ModelAttempt> {
+        if let Some(dispatch) = dispatch {
+            dispatch.clock.wait_until_active().await;
+            dispatch.admit(Duration::ZERO, "model/admission", String::new())?;
+        }
+        let attempt = self.reserve(messages, params)?;
+        if let Some(dispatch) = dispatch {
+            dispatch.requests_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(attempt)
+    }
+
+    fn reserve(self, messages: &[Message], params: &GenerateParams) -> AgentResult<ModelAttempt> {
+        let Some(budget) = self.budget else { return Ok(ModelAttempt(None)) };
+        let ceiling = self.ceiling.unwrap_or_else(|| budget.budget());
+        budget.try_reserve(request_estimate(messages, params), ceiling)
+            .map(|permit| ModelAttempt(Some(permit)))
+            .map_err(|(used, limit)| AgentError::TokenBudgetExceeded {
+                used,
+                budget: limit,
+                dispatch_ceiling: limit < budget.budget(),
+                partial: String::new(),
+            })
+    }
+}
+
+/// A started request can still be billed after timeout, cancellation or EOF.
+/// A bare SharedTokenReservation, in contrast, has not yet been dispatched.
+struct ModelAttempt(Option<SharedTokenReservation>);
+
+impl ModelAttempt {
+    async fn chat(self, client: &AiClient, messages: &[Message], params: &GenerateParams)
+        -> Result<Completion, AiError>
+    {
+        let result = client.chat(messages, params).await;
+        match &result {
+            Ok(completion) => self.completed(completion),
+            Err(error) => self.failed(error),
+        }
+        result
+    }
+
+    fn completed(mut self, completion: &Completion) {
+        if let Some(permit) = self.0.take() {
+            permit.settle_completion(completion);
+        }
+    }
+
+    fn failed(mut self, error: &AiError) {
+        // Explicit request refusals and local setup failures did not generate.
+        // An HTTP 408 or a gateway failure leaves delivery uncertain.
+        let refused = match error {
+            AiError::Api { status, .. } => (400..500).contains(status) && *status != 408,
+            AiError::Config(_) | AiError::Auth(_) | AiError::RateLimited { .. }
+            | AiError::ModelNotFound(_) | AiError::UnsupportedProvider(_) => true,
+            AiError::Http(e) => e.is_connect() || e.is_builder(),
+            _ => false,
+        };
+        if refused {
+            drop(self.0.take());
+        }
+    }
+}
+
+impl Drop for ModelAttempt {
+    fn drop(&mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.record(0, 1);
+        }
+    }
+}
+
+fn request_estimate(messages: &[Message], params: &GenerateParams) -> u64 {
     let message_bytes = serde_json::to_vec(messages)
         .map(|bytes| bytes.len())
         .unwrap_or_else(|_| messages.iter().map(|message| message.as_text().len()).sum());
@@ -2399,11 +2489,9 @@ pub(crate) fn reserve_model_request(
         .unwrap_or(0);
     let input_estimate = message_bytes.saturating_add(tool_schema_bytes).div_ceil(4) as u64;
     let output_allowance = u64::from(params.max_tokens.unwrap_or(8_192).min(16_384));
-    let projected = input_estimate
+    input_estimate
         .saturating_add(input_estimate / 5)
-        .saturating_add(output_allowance);
-    let ceiling = ceiling.unwrap_or_else(|| budget.budget());
-    budget.try_reserve(projected, ceiling).map(Some)
+        .saturating_add(output_allowance)
 }
 
 pub(crate) fn completion_usage(completion: &Completion) -> u64 {
@@ -3040,27 +3128,8 @@ Do NOT include markdown formatting, backticks, or any explanation.";
     params.tool_choice = latte_ai::models::ToolChoice::None;
     params.max_tokens = Some(params.max_tokens.unwrap_or(2_048).min(2_048));
 
-    let reservation =
-        match reserve_model_request(token_budget, token_budget_ceiling, &messages, &params) {
-            Ok(permit) => permit,
-            Err((used, budget)) => {
-                tracing::warn!(
-                    tool = tool_name,
-                    used,
-                    budget,
-                    "JSON repair skipped: token budget"
-                );
-                return None;
-            }
-        };
-    match agent
-        .chat(&messages, Some(&params), WaitPolicy::NoWait)
-        .await
-    {
+    match agent.chat_metered(&messages, &params, token_budget, token_budget_ceiling).await {
         Ok(completion) => {
-            if let Some(permit) = reservation {
-                permit.settle_completion(&completion);
-            }
             let raw_out = completion.content;
             let cleaned = clean_json_string(&raw_out);
             if serde_json::from_str::<serde_json::Value>(cleaned).is_ok() {
@@ -5300,7 +5369,7 @@ impl AgentRunner {
     // With no alternative provider, allow one fresh transport only before
     // any response headers. A second request can still incur provider cost.
     // The admission counter also rules out replay after tool or repair turns.
-    async fn retry_unanswered_request(&self, error: &AiError, meta: &crate::trace::TraceMeta) -> bool {
+    async fn retry_unanswered_request(&self, error: &AiError) -> bool {
         let Some(budget) = &self.dispatch_deadline else { return false };
         if !first_event_timed_out(error) || budget.fallback_window.is_none()
             || self.agent.model_chain.len() != 1
@@ -5330,9 +5399,6 @@ impl AgentRunner {
         if window >= budget.remaining() {
             return false;
         }
-        self.sink.emit(crate::trace::TraceEvent::ModelProgress {
-            meta: meta.refreshed(), event: "first_event_retry".into(), snapshot,
-        });
         true
     }
 
@@ -5541,31 +5607,10 @@ impl AgentRunner {
             params.tool_choice = latte_ai::models::ToolChoice::None;
             params.max_tokens = Some(policy.summary_max_tokens);
 
-            let reservation = match reserve_model_request(
-                self.shared_token_budget.as_ref(),
-                self.shared_token_budget_ceiling,
-                &req,
-                &params,
-            ) {
-                Ok(permit) => permit,
-                Err((used, budget)) => {
-                    tracing::warn!(
-                        used,
-                        budget,
-                        "auto-compact: shared token budget has no room for summary"
-                    );
-                    break;
-                }
-            };
-            let summary = match self
-                .agent
-                .chat(&req, Some(&params), WaitPolicy::NoWait)
-                .await
-            {
+            let summary = match self.agent.chat_metered(
+                &req, &params, self.shared_token_budget.as_ref(), self.shared_token_budget_ceiling,
+            ).await {
                 Ok(c) => {
-                    if let Some(permit) = reservation {
-                        permit.settle_completion(&c);
-                    }
                     if c.content.trim().is_empty() {
                         tracing::warn!("auto-compact: 摘要为空，放弃本次压缩");
                         break;
@@ -6008,7 +6053,7 @@ impl AgentRunner {
         let mut budget_hit: Option<usize> = None;
         let mut shared_budget_hit: Option<(u64, u64)> = None;
         let mut budget_nudged = false;
-        loop {
+        'model_loop: loop {
             if let Some(hit) = self.shared_token_budget.as_ref().and_then(|budget| {
                 budget.exceeded_at(
                     self.shared_token_budget_ceiling
@@ -6220,24 +6265,14 @@ impl AgentRunner {
                 }
                 Some(p)
             };
-            // Request admission happens before any provider future is created.
-            // Reserve the estimated prompt plus a bounded completion allowance;
-            // otherwise one large call (or several concurrent DAG calls) can
-            // all observe the same remaining budget and overshoot it together.
-            let shared_reservation = match reserve_model_request(
-                self.shared_token_budget.as_ref(),
-                self.shared_token_budget_ceiling,
-                &messages,
-                chat_params.as_ref().expect("chat params are always built"),
-            ) {
-                Ok(permit) => permit,
-                Err(hit) => {
-                    shared_budget_hit = Some(hit);
-                    break;
-                }
+            let token_budget = self.shared_token_budget.clone();
+            let meter = RequestMeter {
+                budget: token_budget.as_ref(),
+                ceiling: self.shared_token_budget_ceiling,
             };
             let activity_probe = self.activity_probe.clone();
             let model_io = activity_probe.as_deref().map(crate::activity::ActivityProbe::begin_model_io);
+            let mut retry_unanswered = false;
             let completion = if self.is_stream_mode() {
                 // Stream 模式：逐 Delta 消费，发 ModelDelta trace 让 UI 逐 token 渲染。
                 // Done 携带完整 tool_calls + usage，组装成 Completion 后下游工具循环零改动。
@@ -6261,9 +6296,10 @@ impl AgentRunner {
                 let mut pending_timeout = None;
                 const MAX_STREAM_FALLBACKS: u8 = 3;
                 'stream_attempt: loop {
-                    let mut rx = loop {
+                    let (mut rx, attempt) = loop {
                         let mut trace = ChainTrace::new(self.sink.as_ref(), &meta);
                         trace.previous = pending_timeout.take();
+                        trace.retry_unanswered = std::mem::take(&mut retry_unanswered);
                         match self
                             .agent
                             .chat_stream_with_budget(
@@ -6271,10 +6307,15 @@ impl AgentRunner {
                                 chat_params.as_ref(),
                                 self.dispatch_deadline.as_ref(),
                                 trace,
+                                meter,
                             )
                             .await
                         {
-                            Ok(rx) => break rx,
+                            Ok(stream) => break stream,
+                            Err(AgentError::TokenBudgetExceeded { used, budget, .. }) => {
+                                shared_budget_hit = Some((used, budget));
+                                break 'model_loop;
+                            }
                             Err(e @ AgentError::ModelsUnavailable { .. }) => {
                                 let overflow = failures_include_context_overflow(&e);
                                 if !self.wait_for_model_retry(&e, unavail_attempt).await? {
@@ -6367,6 +6408,7 @@ impl AgentRunner {
                             }
                             Some(StreamEvent::Error(e)) => {
                                 let err = AiError::Stream(e);
+                                attempt.failed(&err);
                                 ChainTrace::new(self.sink.as_ref(), &meta)
                                     .record_chat_timeout(self.dispatch_deadline.as_ref(), &err);
                                 if self.stops_on_workflow_timeout() && model_read_timed_out(&err) {
@@ -6377,7 +6419,8 @@ impl AgentRunner {
                                         pending_timeout = Some((from, crate::trace::ModelErrorKind::Timeout));
                                         continue 'stream_attempt;
                                     }
-                                    if !streamed_any && self.retry_unanswered_request(&err, &meta).await {
+                                    if !streamed_any && self.retry_unanswered_request(&err).await {
+                                        retry_unanswered = true;
                                         continue 'stream_attempt;
                                     }
                                     return Err(err.into());
@@ -6409,6 +6452,7 @@ impl AgentRunner {
                             }
                             Some(StreamEvent::HttpError { status, message }) => {
                                 let err = AiError::Api { status, message };
+                                attempt.failed(&err);
                                 if let Some((from, next)) = self.try_stream_fallback(
                                     &err,
                                     streamed_any,
@@ -6441,6 +6485,7 @@ impl AgentRunner {
                             }
                         }
                     };
+                    attempt.completed(&c);
                     if let Some(reason) = completion_rejection_reason(&c) {
                         // 供应商明确正常收尾但没有可交付内容时，允许同一模型
                         // 短重试两次；缺失 stop reason 是协议/传输不完整，直接
@@ -6491,6 +6536,8 @@ impl AgentRunner {
                             reload_after_park = false;
                             self.maybe_reload_models();
                         }
+                        let mut trace = ChainTrace::new(self.sink.as_ref(), &meta);
+                        trace.retry_unanswered = std::mem::take(&mut retry_unanswered);
                         let chat = self.agent.chat_with_budget(
                             &messages,
                             chat_params.as_ref(),
@@ -6500,7 +6547,8 @@ impl AgentRunner {
                                 WaitPolicy::WaitAndRetry
                             },
                             self.dispatch_deadline.as_ref(),
-                            ChainTrace::new(self.sink.as_ref(), &meta),
+                            trace,
+                            meter,
                         );
                         tokio::pin!(chat);
                         let mut pause_wait = Box::pin(async {
@@ -6546,8 +6594,15 @@ impl AgentRunner {
                         break r;
                     };
                     match r {
+                        Err(AgentError::TokenBudgetExceeded { used, budget, .. }) => {
+                            shared_budget_hit = Some((used, budget));
+                            break 'model_loop;
+                        }
                         Err(AgentError::AiClient(ref error))
-                            if self.retry_unanswered_request(error, &meta).await => continue,
+                            if self.retry_unanswered_request(error).await => {
+                                retry_unanswered = true;
+                                continue;
+                            }
                         Ok(c) => break c,
                         Err(e @ AgentError::ModelsUnavailable { .. }) => {
                             let overflow = failures_include_context_overflow(&e);
@@ -6586,9 +6641,6 @@ impl AgentRunner {
             drop(model_io);
             let latency_ms = chat_start.elapsed().as_millis() as u64;
 
-            if let Some(reservation) = shared_reservation {
-                reservation.settle_completion(&completion);
-            }
             self.absorb_usage(&completion.usage);
             missing_calls = missing_calls.saturating_add(completion.usage.missing_calls);
             total_input += completion.usage.input_tokens;
@@ -10003,7 +10055,7 @@ mod tests {
         let probe = latte_ai::stream_probe::StreamProbe::default();
         let resp = probe.scope(agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::NoWait, None,
-            ChainTrace::new(&sink, &TraceMeta::test_default()),
+            ChainTrace::new(&sink, &TraceMeta::test_default()), RequestMeter::default(),
         )).await
             .expect("fallback should succeed");
         assert_eq!(resp.content, "fallback won");
@@ -10808,6 +10860,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatched_attempts_keep_budget_on_cancel_and_release_explicit_refusals() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .expect(1).mount(&server).await;
+        let agent = Agent::new_with_chain(
+            "test".into(), test_role(), vec![model_at(&server, "fixture")], GenerateParams::default(),
+        ).unwrap();
+        let budget = Arc::new(SharedTokenBudget::with_enforcement(50_000, true));
+        let messages = [Message::user("hi")];
+        let params = GenerateParams::default();
+        let estimate = request_estimate(&messages, &params);
+        {
+            let call = agent.chat_metered(&messages, &params, Some(&budget), None);
+            tokio::pin!(call);
+            tokio::select! {
+                result = &mut call => panic!("unexpected completion {result:?}"),
+                _ = async {
+                    while server.received_requests().await.unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        assert_eq!(budget.usage_summary(), (0, 1, estimate));
+        let meter = RequestMeter { budget: Some(&budget), ceiling: None };
+        meter.reserve(&messages, &params).unwrap().failed(&AiError::Api {
+            status: 429, message: "rate limited".into(),
+        });
+        assert_eq!(budget.usage_summary(), (0, 1, estimate));
+        assert_eq!(budget.exceeded_at(estimate + 1), None);
+    }
+
+    #[tokio::test]
+    async fn rejected_completion_is_charged_before_another_model_can_run() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            let empty = MockServer::start().await;
+            let backup = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(openai_sse_body(&[]).replace(
+                        "\"prompt_tokens\":10", "\"prompt_tokens\":6500",
+                    )))
+                .expect(1).mount(&empty).await;
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), vec![model_at(&empty, "empty"), model_at(&backup, "next")],
+                GenerateParams { max_tokens: Some(4096), ..Default::default() },
+            ).unwrap();
+            let budget = Arc::new(SharedTokenBudget::with_enforcement(7000, true));
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)))
+                .with_shared_token_budget(budget.clone());
+            let err = runner.run_turn(&[Message::user("hi")], None).await.unwrap_err();
+            assert!(matches!(err, AgentError::TokenBudgetExceeded { .. }), "{err}");
+            assert_eq!(budget.usage_summary(), (6505, 0, 0));
+            assert!(backup.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn chat_timeout_is_recorded_before_fallback_and_success_uses_next_request() {
         use crate::trace::{MemorySink, TraceEvent};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -10832,11 +10949,16 @@ mod tests {
                 GenerateParams::default(),
             ).unwrap();
             let sink = Arc::new(MemorySink::new());
+            let budget = Arc::new(SharedTokenBudget::with_enforcement(50_000, true));
             let mut runner = AgentRunner::new(agent)
+                .with_shared_token_budget(budget.clone())
                 .with_sink(sink.clone())
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
             let result = runner.run_turn_gated(&[Message::user("hi")], None).await.unwrap();
             assert_eq!(result, "recovered");
+            let (reported, missing, gap) = budget.usage_summary();
+            assert_eq!((reported, missing), (15, 1));
+            assert!(gap > 0);
             let events = sink.snapshot();
             let progress: Vec<_> = events.iter().filter_map(|event| match event {
                 TraceEvent::ModelProgress { event, snapshot, .. } =>
@@ -10849,6 +10971,39 @@ mod tests {
                 ("fallback", "", 0),
                 ("completed", "fast", 2),
             ]);
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_denied_retry_is_not_announced_or_counted_as_sent() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+                .expect(1).mount(&server).await;
+            let mut model = model_at(&server, "only");
+            model.timeout_secs = Some(1);
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), vec![model],
+                GenerateParams { max_tokens: Some(4096), ..Default::default() },
+            ).unwrap();
+            let sink = Arc::new(MemorySink::new());
+            let mut runner = AgentRunner::new(agent)
+                .with_sink(sink.clone())
+                .with_shared_token_budget(Arc::new(SharedTokenBudget::with_enforcement(7000, true)))
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(15));
+            runner.stop_on_workflow_timeout(true);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let error = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap_err();
+            assert!(matches!(error, AgentError::TokenBudgetExceeded { .. }), "{error}");
+            let dispatch = runner.dispatch_deadline.as_ref().unwrap();
+            assert_eq!(dispatch.requests_started.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(!sink.snapshot().iter().any(|e| matches!(e,
+                TraceEvent::ModelProgress { event, .. } if event == "first_event_retry")));
         }
     }
 
@@ -11095,14 +11250,14 @@ mod tests {
 
         // All earlier entries are available again when the stream restarts.
         for (index, from, to) in [(1, "first", "second"), (2, "second", "third")] {
-            budget.admit_model_request().await.unwrap();
+            RequestMeter::default().admit(Some(budget), &[], &runner.agent.params).await.unwrap();
             assert_eq!(budget.handoff(chain, from).as_deref(), Some(to));
             assert_eq!(budget.chain_start(), index);
         }
-        budget.admit_model_request().await.unwrap();
+        RequestMeter::default().admit(Some(budget), &[], &runner.agent.params).await.unwrap();
         assert_eq!(budget.chain_start(), 0);
         // A subsequent tool round cannot rearm the original watchdog.
-        budget.admit_model_request().await.unwrap();
+        RequestMeter::default().admit(Some(budget), &[], &runner.agent.params).await.unwrap();
         assert!(budget.handoff(chain, "first").is_none());
     }
 
@@ -11329,7 +11484,7 @@ mod tests {
             content_idle: workflow_content_idle(),
         };
         let err = agent.chat_with_budget(
-            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(),
+            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(), RequestMeter::default(),
         ).await.expect_err("429 backoff cannot fit in the dispatch budget");
         assert!(matches!(err, AgentError::DispatchTimeBudget {
             phase: "model/cooldown", requests: 1, cause, ..

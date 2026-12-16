@@ -11754,27 +11754,14 @@ async fn learn_fact_check(ctx: &WorkflowRunContext, vars: &HashMap<String, Strin
                         budget_blocked = true;
                         break;
                     }
-                    let reservation = match crate::agent::reserve_model_request(
-                        token_budget.as_ref(),
-                        None,
-                        &msgs,
-                        &params,
-                    ) {
-                        Ok(permit) => permit,
-                        Err(_) => {
+                    let c = match agent.chat_metered(&msgs, &params, token_budget.as_ref(), None).await {
+                        Ok(c) => c,
+                        Err(crate::error::AgentError::TokenBudgetExceeded { .. }) => {
                             budget_blocked = true;
                             break;
                         }
+                        Err(_) => continue,
                     };
-                    let Ok(c) = agent
-                        .chat(&msgs, Some(&params), crate::agent::WaitPolicy::NoWait)
-                        .await
-                    else {
-                        continue;
-                    };
-                    if let Some(permit) = reservation {
-                        permit.settle_completion(&c);
-                    }
                     if let Some(sink) = &sink {
                         sink.emit(crate::trace::TraceEvent::ModelCall {
                             meta: crate::trace::TraceMeta::now(gi as u32, "fact_check", ""),
@@ -15155,7 +15142,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     &speaker,
                                     &inp.step_id,
                                     &format!(
-                                        "workflow 共享 token 预算用完（本发请求估算落点 {used}，{limit_kind} {budget}）"
+                                        "workflow 共享 token 预算不足（预计累计占用 {used}，{limit_kind} {budget}）"
                                     ),
                                     partial,
                                 ) {
@@ -15166,7 +15153,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     break;
                                 }
                                 attempt = Err(StepFail::Failed(format!(
-                                    "subagent '{speaker}' 启动前发现 workflow 共享 token 预算已达上限：本发请求估算落点 {used}，{limit_kind} {budget}，未再发模型请求"
+                                    "subagent '{speaker}' 的下一次请求超出 workflow 共享 token 预算。本次预计累计占用 {used}，{limit_kind} {budget}，未再发模型请求"
                                 )));
                                 break;
                             }
