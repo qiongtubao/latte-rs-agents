@@ -712,7 +712,7 @@ mod tests {
         persist_one(cwd, "choice-tutor-0", "sess-a", "wf-1", "选哪个？");
         assert_eq!(load_for_session(cwd, "sess-a").len(), 1);
 
-        crate::workflow::record_answer_for_run(cwd, "wf-1", "tutor", "选哪个？", "A");
+        crate::workflow::record_answer_for_run(cwd, "wf-1", "tutor", "选哪个？", "A").unwrap();
         assert!(
             load_for_session(cwd, "sess-a").is_empty(),
             "已答过的问题不该再补发成弹框"

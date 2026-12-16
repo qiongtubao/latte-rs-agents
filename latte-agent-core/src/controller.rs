@@ -8907,23 +8907,10 @@ fn register_ask_tool_inner(
             };
             match answered {
                 Some(answer) => {
-                    // **收到即落盘**，在把结果交回模型之前。这一步之后
-                    // 无论 step 怎么挂（契约不合格、空产出、advisor 拦、
-                    // 预算超支、模型报错），这条回答都还在 checkpoint 里，
-                    // 重试与 resume 都能回放。
                     if let Some(log) = &blk.answer_log {
-                        log.record(&blk.role_id, &question, &answer);
-                    }
-                    // 答案已进 checkpoint → 挂起记录销账。
-                    // 顺序要紧：先 record 再删。反过来的话，两步之间崩溃
-                    // 会让答案和挂起记录一起消失，用户白答一次。
-                    if let Some(log) = &blk.answer_log {
-                        // Web answers already carry a durable recovery intent. Keep
-                        // it until the owning root reaches a terminal state.
-                        if crate::pending_ask::load(log.cwd(), &choice_id)
-                            .is_none_or(|record| record.answer.is_none())
-                        {
-                            clear_persisted_ask(Some(log), &choice_id);
+                        if let Err(error) = log.record_choice(&choice_id, &blk.role_id, &question, &answer) {
+                            log.wait_for_checkpoint_stop().await;
+                            return Err(tool_err(error));
                         }
                     }
                     Ok(serde_json::Value::String(format!(
@@ -15360,6 +15347,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn blocking_ask_records_answer_and_replays_it_without_second_dialog() {
         let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join(".latte/workflow-runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join("wf-replay-1.jsonl"), concat!(
+            r#"{"type":"meta","wf_id":"wf-replay-1","workflow_name":"replay","topic":"test","started_at":1}"#,
+            "\n",
+        )).unwrap();
         let log = std::sync::Arc::new(crate::workflow::AnswerLog::new(
             dir.path(),
             "wf-replay-1",

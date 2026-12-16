@@ -6070,8 +6070,7 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
     removed
 }
 
-/// Best-effort answer mirroring and test fixtures only. Execution progress
-/// must use the checked writer so a failed append stops dispatch.
+#[cfg(test)]
 fn append_checkpoint(cwd: &Path, wf_id: &str, record: &CheckpointRecord) {
     if let Err(error) = write_checkpoint_line(cwd, wf_id, record, false) {
         tracing::warn!(wf_id, %error, "workflow checkpoint write failed (run continues)");
@@ -6714,6 +6713,7 @@ pub struct AnswerLog {
     root_wf_id: Option<String>,
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
+    answer_error: tokio::sync::watch::Sender<Option<String>>,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
     step_retries: Arc<Vec<crate::pending_ask::StepTimeoutRetry>>,
     // Fresh runners otherwise pay the same model timeout on every
@@ -6757,6 +6757,7 @@ impl AnswerLog {
             root_wf_id,
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
+            answer_error: tokio::sync::watch::channel(None).0,
             timeout: Default::default(),
             step_retries: Default::default(),
             recovered_models: Default::default(),
@@ -6803,34 +6804,44 @@ impl AnswerLog {
             .cloned()
     }
 
-    /// 记下一条回答：**先进内存表再落盘**，落盘失败也不影响本 run 内
-    /// 的回放（checkpoint 只是恢复辅助，从不作为失败理由）。
-    pub fn record(&self, role: &str, question: &str, answer: &str) {
-        let key = question.trim().to_string();
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), answer.to_string());
-        let mk = |wf_id: &str| CheckpointRecord::Answer {
-            wf_id: wf_id.to_string(),
-            role: role.to_string(),
-            question: key.clone(),
-            answer: answer.to_string(),
-            answered_at: now_secs(),
-        };
-        append_checkpoint(&self.cwd, &self.wf_id, &mk(&self.wf_id));
-        // 嵌套 run：答案再写一份到根 run 的 checkpoint。
-        //
-        // 两份都要，各有用处：本层那份让**子** run 单独 resume 时能
-        // recall；根那份让**顶层** resume 时能 recall —— 而顶层 resume
-        // 会重新走到这个嵌套 step、重新跑子 workflow，那时子 run 是全新
-        // 的 wf_id（resume 也是新建 wf_id），它的 preloaded 只能来自根。
-        // 少了根那份，顶层续跑会把同一道题重新弹给用户。
-        if let Some(root) = self.root_wf_id.as_deref() {
-            if root != self.wf_id {
-                append_checkpoint(&self.cwd, root, &mk(root));
-            }
+    /// Write the root first: it owns recovery even if the child disappears.
+    /// Serialize appends with publication to the in-memory replay cache.
+    pub fn record(&self, role: &str, question: &str, answer: &str) -> std::io::Result<()> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.resume_wf_id();
+        record_answer_for_run(&self.cwd, root, role, question, answer)?;
+        if root != self.wf_id {
+            record_answer_for_run(&self.cwd, &self.wf_id, role, question, answer)?;
         }
+        seen.insert(question.trim().to_owned(), answer.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn record_choice(
+        &self, id: &str, role: &str, question: &str, answer: &str,
+    ) -> Result<(), String> {
+        if let Err(error) = self.record(role, question, answer) {
+            // A Web answer may already be durable. Preserve it, or complete
+            // the pending dialog if the answer arrived directly over a channel.
+            let backup = crate::pending_ask::accept_answer(&self.cwd, id, None, answer);
+            let detail = match backup {
+                Ok(Some(record)) if record.answer.as_deref() == Some(answer) => "已保留待恢复回答",
+                _ => "无法确认回答备份，恢复时可能需要重新回答",
+            };
+            let reason = format!("问答检查点写入失败，{detail}：{error}");
+            self.answer_error.send_replace(Some(reason.clone()));
+            return Err(reason);
+        }
+        if crate::pending_ask::load(&self.cwd, id).is_none_or(|record| record.answer.is_none()) {
+            crate::pending_ask::remove(&self.cwd, id);
+        }
+        Ok(())
+    }
+
+    // Keep the ask barrier closed until the owning engine has dropped its
+    // worker. A recoverable tool error alone could trigger another model call.
+    pub(crate) async fn wait_for_checkpoint_stop(&self) {
+        self.answer_error.closed().await;
     }
 }
 
@@ -6845,8 +6856,11 @@ impl AnswerLog {
 ///
 /// 与 [`AnswerLog::record`] 写的是同一种记录，区别只是这里不持有内存
 /// 表（本进程里没有在跑的 run 需要回放）。
-pub fn record_answer_for_run(cwd: &Path, wf_id: &str, role: &str, question: &str, answer: &str) {
-    append_checkpoint(
+pub fn record_answer_for_run(
+    cwd: &Path, wf_id: &str, role: &str, question: &str, answer: &str,
+) -> std::io::Result<()> {
+    validate_checkpoint_id(wf_id).map_err(std::io::Error::other)?;
+    write_checkpoint_line(
         cwd,
         wf_id,
         &CheckpointRecord::Answer {
@@ -6856,7 +6870,8 @@ pub fn record_answer_for_run(cwd: &Path, wf_id: &str, role: &str, question: &str
             answer: answer.to_string(),
             answered_at: now_secs(),
         },
-    );
+        true,
+    )
 }
 
 /// Per-run checkpoint writer shared by both engines. Bundles the file
@@ -7047,8 +7062,7 @@ async fn deterministic_learning_ask(
     let _guard = crate::choice::ChoiceGuard(id.clone());
     let _ = ctx.event_tx.send(event);
     let answer = rx.await.map_err(|_| "学习问答等待通道已关闭".to_string())?;
-    log.record("tutor", &question, &answer);
-    crate::pending_ask::remove(log.cwd(), &id);
+    log.record_choice(&id, "tutor", &question, &answer)?;
     Ok(answer)
 }
 /// 确定性装配：如果 `.latte/learn/<slug>/sections/` 目录下存在分段章节
@@ -12872,6 +12886,7 @@ async fn run_workflow_inner(
     if let Some(parent) = parent_answers {
         answer_log.step_retries = parent.step_retries.clone();
         answer_log.ask_wait = parent.ask_wait.clone();
+        answer_log.answer_error = parent.answer_error.clone();
         answer_log.timeout = parent.timeout.clone();
         answer_log.review_pause = parent.review_pause.clone();
         answer_log.running_speakers = parent.running_speakers.clone();
@@ -12891,7 +12906,21 @@ async fn run_workflow_inner(
     };
     // 墙钟已移除：直接跑到引擎自然收尾（正常完成 / 用户取消 /
     // step 失败）。真卡死由下层 idle 超时 + 自动暂停接管，不在此中止。
-    let outcome = engine.await;
+    let outcome = {
+        let mut errors = answer_log.answer_error.subscribe();
+        let outcome = tokio::select! {
+            biased;
+            _ = errors.wait_for(Option::is_some) => None,
+            result = engine => Some(result),
+        };
+        // A deterministic ask can report the error and finish in the same poll.
+        let error = errors.borrow().clone();
+        match (error, outcome) {
+            (Some(reason), _) => WfOutcome::CheckpointError(std::io::Error::other(reason)),
+            (None, Some(result)) => result,
+            (None, None) => unreachable!("engine owns the answer error sender"),
+        }
+    };
 
     // 收尾报账。只统计模式下这是**唯一**能看见真实消耗的地方——没有它，
     // 「关掉拦截」就等于把用量变成不可见的成本。只由计量器的创建者
@@ -12977,7 +13006,8 @@ async fn run_workflow_inner(
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name, wf_id: wf_id.clone(), status: "failed".into(), summary: summary.clone(),
             });
-            Err(summary)
+            // The recovery intent must outlive a failed checkpoint.
+            return Err(summary);
         }
         WfOutcome::Failed(failure) => {
             if failure.review_pause {
@@ -28885,8 +28915,8 @@ max_iterations = 3
         let log = AnswerLog::new(cwd, "wf-ans-1", None, None, Default::default());
 
         assert_eq!(log.recall("第 1 题：你的目标？"), None);
-        log.record("tutor", "第 1 题：你的目标？", "改源码/做实现");
-        log.record("tutor", "第 2 题：当前水平？", "看过一些代码");
+        log.record("tutor", "第 1 题：你的目标？", "改源码/做实现").unwrap();
+        log.record("tutor", "第 2 题：当前水平？", "看过一些代码").unwrap();
 
         // 内存表立刻可回放（同一 run 内的 step 重试就靠这条）。
         assert_eq!(
@@ -28922,7 +28952,7 @@ max_iterations = 3
             "tutor",
             "时间预算？",
             "10h+",
-        );
+        ).unwrap();
 
         let state = load_checkpoint(cwd, "wf-ans-2").expect("checkpoint");
         // 新 run（新 wf_id）用上一次的回答预载。
@@ -28953,7 +28983,7 @@ max_iterations = 3
             "tutor",
             "时间预算？",
             "10h+",
-        );
+        ).unwrap();
         let first = load_checkpoint(cwd, "wf-carry-1").expect("第一份 checkpoint");
 
         // 模拟 run_workflow_inner 的 resume 抄写块（Step + Answer）。
@@ -29009,7 +29039,7 @@ max_iterations = 3
             None,
         );
         // 没有活着的 AnswerLog（进程重启后就是这个状态）。
-        record_answer_for_run(cwd, "wf-orphan-1", "tutor", "  选哪个？  ", "方案A");
+        record_answer_for_run(cwd, "wf-orphan-1", "tutor", "  选哪个？  ", "方案A").unwrap();
 
         let state = load_checkpoint(cwd, "wf-orphan-1").expect("checkpoint");
         // 匹配键是 trim 后的问题原文，与 AnswerLog::record 一致。
@@ -29021,6 +29051,22 @@ max_iterations = 3
             Some("方案A"),
             "续跑的 run 必须 recall 命中，才不会再弹同一个框"
         );
+    }
+
+    #[test]
+    fn nested_answer_is_not_published_to_memory_when_a_checkpoint_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let child = AnswerLog::new(cwd, "wf-child", None, Some("wf-root".into()), Default::default());
+        let _child = CheckpointLog::new(cwd, "wf-child", "child", "", [], None);
+        assert!(child.record("worker", "question", "answer").is_err());
+        assert!(!load_checkpoint(cwd, "wf-child").unwrap().has_answer("question"));
+        assert!(child.recall("question").is_none());
+        let _parent = CheckpointLog::new(cwd, "wf-root", "root", "", [], None);
+        std::fs::remove_file(checkpoint_path(cwd, "wf-child")).unwrap();
+        assert!(child.record("worker", "question", "answer").is_err());
+        assert!(load_checkpoint(cwd, "wf-root").unwrap().has_answer("question"));
+        assert!(child.recall("question").is_none());
     }
 
     /// 嵌套 run 的回答必须**同时**落进本层与根 run 的 checkpoint。
@@ -29058,7 +29104,7 @@ max_iterations = 3
             Some("wf-root-1".into()),
             Default::default(),
         );
-        log.record("manager", "怎么推 L1 改稿？", "走精简计划");
+        log.record("manager", "怎么推 L1 改稿？", "走精简计划").unwrap();
 
         // 本层能 recall（子 run 单独 resume 的场景）。
         assert!(
@@ -29098,7 +29144,7 @@ max_iterations = 3
             Some("wf-solo-1".into()),
             Default::default(),
         );
-        log.record("tutor", "选哪个？", "A");
+        log.record("tutor", "选哪个？", "A").unwrap();
 
         let raw = std::fs::read_to_string(
             cwd.join(".latte")
@@ -29167,7 +29213,7 @@ max_iterations = 3
             Some("wf-root-2".into()),
             Default::default(),
         )
-        .record("manager", "怎么推 L1 改稿？", "走精简计划");
+        .record("manager", "怎么推 L1 改稿？", "走精简计划").unwrap();
 
         // 顶层 resume → 重新跑嵌套 → 全新子 run B（wf_id 不同、无 resume 态）。
         // 它的 preloaded 按 run_workflow_inner 的规则从根继承。
@@ -29193,8 +29239,8 @@ max_iterations = 3
         let cwd = dir.path();
         let _ckpt = CheckpointLog::new(cwd, "wf-ans-4", "wf", "t", Vec::new(), None);
         let log = AnswerLog::new(cwd, "wf-ans-4", None, None, Default::default());
-        log.record("tutor", "选哪个？", "A");
-        log.record("tutor", "选哪个？", "B");
+        log.record("tutor", "选哪个？", "A").unwrap();
+        log.record("tutor", "选哪个？", "B").unwrap();
         assert_eq!(log.recall("选哪个？").as_deref(), Some("B"));
         let state = load_checkpoint(cwd, "wf-ans-4").expect("checkpoint");
         assert_eq!(state.answers.get("选哪个？").map(String::as_str), Some("B"));
@@ -29910,6 +29956,15 @@ hard_timeout_secs = 1
 
     #[tokio::test]
     async fn ask_answer_lands_in_run_checkpoint_end_to_end() {
+        run_interview(false).await;
+    }
+
+    #[tokio::test]
+    async fn ask_checkpoint_error_preserves_recovery_and_stops_before_model_retry() {
+        run_interview(true).await;
+    }
+
+    async fn run_interview(break_checkpoint: bool) {
         fn tool_call_body(args: &str) -> String {
             serde_json::json!({
                 "id": "chatcmpl-tc",
@@ -29941,7 +29996,7 @@ hard_timeout_secs = 1
             .respond_with(ResponseTemplate::new(200).set_body_string(tool_call_body(
                 r#"{"question":"第 1 题：你最终想达成什么？","options":[{"label":"学习代码机制"},{"label":"改源码/做实现"}]}"#,
             )))
-            .up_to_n_times(1)
+            .up_to_n_times(if break_checkpoint { 2 } else { 1 })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -29973,7 +30028,12 @@ hard_timeout_secs = 1
         .unwrap();
 
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, mut rx) = test_ctx_at(config, dir.path().to_path_buf());
+        let (mut ctx, mut rx) = test_ctx_at(config, dir.path().to_path_buf());
+        let session = "ui-interview";
+        if break_checkpoint {
+            ctx.session_id = Some(session.into());
+        }
+        let cwd = dir.path().to_owned();
 
         // 模拟 UI：看到选择框就把答案投递回去。
         let answerer = tokio::spawn(async move {
@@ -29981,7 +30041,14 @@ hard_timeout_secs = 1
                 if let ChatEvent::ChoiceRequested { choice_id, .. } = ev {
                     // This is longer than the speaker's hard limit. User
                     // waiting must not consume that limit.
-                    tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                    if break_checkpoint {
+                        let pending = crate::pending_ask::load(&cwd, &choice_id).unwrap();
+                        let path = checkpoint_path(&cwd, &pending.wf_id);
+                        std::fs::rename(&path, path.with_extension("before")).unwrap();
+                        std::fs::create_dir(&path).unwrap();
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                    }
                     crate::choice::resolve(&choice_id, "改源码/做实现".to_string());
                     return true;
                 }
@@ -29990,6 +30057,31 @@ hard_timeout_secs = 1
         });
 
         let out = run_workflow(&wf, "学某个 C 项目", &ctx).await;
+        if break_checkpoint {
+            assert!(out.unwrap_err().contains("检查点"));
+            assert!(answerer.await.unwrap());
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            let records = crate::pending_ask::answered_for_session(dir.path(), session);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].answer.as_deref(), Some("改源码/做实现"));
+
+            // Once storage is available, replay the backed-up answer without another choice.
+            let path = checkpoint_path(dir.path(), &records[0].wf_id);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("before"), &path).unwrap();
+            let mut events = ctx.event_tx.subscribe();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5),
+                run_workflow_resume(&wf, "", &ctx, &records[0].wf_id),
+            ).await.expect("resume must not wait for the user again").unwrap();
+            assert_eq!(result, "用户画像汇总完毕");
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, ChatEvent::ChoiceRequested { .. }));
+            }
+            assert!(crate::pending_ask::answered_for_session(dir.path(), session).is_empty());
+            let calls = server.received_requests().await.unwrap();
+            assert!(String::from_utf8_lossy(&calls.last().unwrap().body).contains("改源码/做实现"));
+            return;
+        }
         // 先断言产出，再等消费者退出。
         //
         // 顺序反了会把「run 失败」变成「测试挂死」：run_workflow 一旦提前
