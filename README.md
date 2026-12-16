@@ -448,7 +448,15 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 - 工作流显式指定的 `hard_timeout_secs` 优先。分派前若发现总时限小于或等于显式等待窗口，界面会提示冲突。旧工作流副本可删除 `soft_timeout_secs` 和 `hard_timeout_secs` 两行以使用自动设置。
 - 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色、同一扇出项的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
 - 在会话日志里查看 `RoleStarted.detail` 中的 `hard_timeout_secs`。错误 `model/first_event` 表示首事件等待超时，`model/stream_idle` 表示输出中断过久，`workflow/dispatch_budget` 表示分派总预算不足。
-- 中断时输入和输出 token 均为 0 也可能只是缺少用量统计。查看角色日志的 `ModelProgress.snapshot`，用 `phase` 判断请求阶段。`headers_ms`、`first_progress_ms` 和 `last_progress_ms` 分别记录从请求开始到响应头、首次有效增量和最近一次有效增量的毫秒数。`reasoning_bytes` 和 `content_bytes` 是已收到的推理和正文字节数，不能换算成准确的计费 token 数。
+
+#### 如何读超时日志
+
+中断时输入和输出 token 均为 0 也可能只是缺少用量统计。工作流步骤和普通 `delegate` 超时且有请求快照时，可在子会话的 `ModelProgress.snapshot` 中查看 `phase`。
+
+- `waiting_headers` 表示客户端还没收到响应头。仅凭它无法判断请求是否已到达模型服务、服务端是否已经计费。
+- `waiting_output` 表示已收到响应头，尚未观察到有效输出。用 `headers_ms` 和 `http_status` 核对响应时间和状态。
+- `reasoning`、`content`、`tool_call` 表示最近收到的片段类型。`first_progress_ms` 是请求开始到首次有效进展的时间，`elapsed_ms - last_progress_ms` 是距上次进展的时间。推理和正文按字节统计，无法据此推算计费 token 数量。
+- `waiting_end` 表示已收到结束原因，仍在等待流关闭。
 
 ### 运行参数（环境变量）
 
@@ -460,7 +468,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 | `LATTE_AGENT_REQUEST_BUDGET_SCALE` | 1.0 | **请求次数预算**的全局缩放（钳 `0..=10`，`0` = 关闭）。workflow step 按档位给软预算：`small` 30 / `default` 80（缺省）/ `large` 200，step 上写 `budget = "small"` 或精确的 `max_requests = N`（`0` = 不设）；delegate 按 `large`。到软预算时引擎注入「立即落盘收尾」，到 1.5 倍仍未收尾就强停并降级采纳已有产出。按次数而不是墙钟（对齐 oh-my-pi 的 `SOFT_REQUEST_BUDGET`）：慢但在干活的不误杀，「一直读、从不写」的原地打转被次数抓住 |
 | `LATTE_AGENT_SLOW_CALL_NOTICE_SECS` | 120 | 单次模型调用慢提示阈值（仅提示，不中断） |
 | `LATTE_AGENT_FORCE_REQUIRED_TOOL` | 关 | workflow step 声明了 `require_tools` / `require_tools_any`、模型却只回文字收尾时，runner 会在**同一对话里**提醒它补调用（保留刚才的回复 + 已完成的工具往返，最多 2 次），而不是让引擎新开子代理从头重做。本开关在第 2 次提醒时把该请求的 `tool_choice` 强制成缺失的工具（OpenAI 传 function 对象、Anthropic 传 `{"type":"tool"}`）。默认**关**：智谱 GLM 等 OpenAI 兼容端点只认 `tool_choice: "auto"`，下发 function 对象会 400 并触发整条模型链 fallback。确认端点支持后再开 |
-| `LATTE_AI_FIRST_EVENT_TIMEOUT_SECS` | 100 | 首 token（TTFB）超时。reasoning 模型思考久，窗口给得宽。模型目录里的 `timeout_secs` **精确覆盖**它（既能放宽也能收紧，用于给已知秒回的模型配快速失败） |
+| `LATTE_AI_FIRST_EVENT_TIMEOUT_SECS` | 100 | 等待首个有效流式事件的时限。OpenAI 兼容接口收到响应头或保活心跳后仍继续计时，直到收到正文、推理、有效工具调用片段或结束原因。模型目录的 `timeout_secs` 可放宽或收紧该时限。 |
 | `LATTE_AGENT_WORKFLOW_RETRY_UNANSWERED` | 1 | 单模型工作流中，每次角色分派仅允许首个请求在等待响应头超时后自动重试一次。仅限禁用工具或工具均为已核准只读操作、原时限仍足够的情况。审阅返工和结构修订共用该额度。服务端可能已对原请求计费，设为 `0` 可关闭同模型重试。多模型切换和用户手动重试独立控制。 |
 | `LATTE_AI_IDLE_TIMEOUT_SECS` | 120 | 两次有效流式输出之间的最大间隔。单独的保活心跳不刷新 OpenAI 兼容接口的空闲计时，工作流总时限独立生效。同样被 per-model `timeout_secs` 精确覆盖 |
 | `LATTE_AGENT_AUTO_PAUSE_MAX_RETRIES` | 5 | 模型全链不可用时自动暂停后的退避重试次数上限，用尽转人工（0 = 不自动重试，立刻等人点 ▶）。全链失败**全是确定性 4xx**（请求被上游拒绝：payload 字段 / 工具 schema / 模型 id 不被接受）时**不退避重试**——原样重发结果不会变，退避只会把真正的原因埋进「模型不可用」；暂停原因会点名每个模型被拒的原始报错。注意 4xx 仍然会给该模型一个冷却，目的是让 fallback 链继续走（下一个模型的校验松紧可能完全不同），不是许可重试 |

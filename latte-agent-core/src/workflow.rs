@@ -15513,10 +15513,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         if let Err(StepFail::TimedOut(timeout)) = &mut attempt {
             if let Some(snapshot) = transport.snapshot() {
                 record_progress("timeout", &snapshot);
-                timeout.reason.push_str(&format!(
-                    "。最近模型请求 {}（第 {} 次）{}",
-                    snapshot.model_id, snapshot.request, crate::controller::model_progress_detail(&snapshot)
-                ));
+                timeout.reason.push_str(&crate::controller::model_timeout_detail(&snapshot));
             }
         }
 

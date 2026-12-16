@@ -154,10 +154,31 @@ pub(crate) fn model_progress_detail(snapshot: &latte_ai::stream_probe::StreamSna
         "waiting_end" => "已收到结束原因，等待流关闭",
         _ => "阶段未知",
     };
-    let idle = snapshot.last_progress_ms.map(|last| {
-        format!("，距上次有效输出 {}ms", snapshot.elapsed_ms.saturating_sub(last))
-    }).unwrap_or_default();
-    format!("{phase}{idle}，已收到推理 {} 字节、正文 {} 字节", snapshot.reasoning_bytes, snapshot.content_bytes)
+    use std::fmt::Write as _;
+    let mut detail = format!("{phase}，请求耗时 {}ms", snapshot.elapsed_ms);
+    if snapshot.non_stream_retry {
+        detail.push_str("（含非流式重试）");
+    }
+    if let Some(ms) = snapshot.headers_ms {
+        let _ = write!(detail, "，响应头 {ms}ms");
+    }
+    if let Some(status) = snapshot.http_status {
+        let _ = write!(detail, "（HTTP {status}）");
+    }
+    if let Some(ms) = snapshot.first_progress_ms {
+        let _ = write!(detail, "，首次有效进展 {ms}ms");
+    }
+    if let Some(last) = snapshot.last_progress_ms {
+        let _ = write!(detail, "，距上次有效进展 {}ms", snapshot.elapsed_ms.saturating_sub(last));
+    }
+    let _ = write!(detail, "，已收到推理 {} 字节、正文 {} 字节、工具调用片段 {} 个",
+        snapshot.reasoning_bytes, snapshot.content_bytes, snapshot.tool_deltas);
+    detail
+}
+
+pub(crate) fn model_timeout_detail(snapshot: &latte_ai::stream_probe::StreamSnapshot) -> String {
+    format!("。最近模型请求 {}（第 {} 次）{}",
+        snapshot.model_id, snapshot.request, model_progress_detail(snapshot))
 }
 
 fn truncate_event_text(text: &str, max: usize) -> String {
@@ -10658,12 +10679,16 @@ async fn register_delegate_tool(
             let hard_limit = clock.wait_for_budget(budget);
             tokio::pin!(hard_limit);
             let delegate_started = std::time::Instant::now();
+            // Own the probe outside the task so a hard abort retains the last
+            // transport state. Completed requests are consumed by AgentRunner.
+            let transport = latte_ai::stream_probe::StreamProbe::default();
+            let scoped = transport.clone();
             let mut run_handle = tokio::spawn(async move {
                 // gated 版：装了 gate_config 时产出先过 D5/D6；
                 // 没装时等价 run_turn。
-                let res = runner
-                    .run_turn_gated(&[Message::user(task_content)], None)
-                    .await;
+                let res = scoped.scope(
+                    runner.run_turn_gated(&[Message::user(task_content)], None),
+                ).await;
                 let usage = runner.total_usage().clone();
                 (res, usage)
             });
@@ -10838,7 +10863,7 @@ async fn register_delegate_tool(
             if let Some(usage) = specialist_usage.as_ref() {
                 subagent_usage.add(usage);
             }
-            let run_result = match result {
+            let mut run_result = match result {
                 // manager delegate 路径保持「只批注不重做」——重做决策
                 // 是 manager 自己的事（它看得到批注，可自行再委派）。
                 // advisor 总开关关闭（advisor_gate None）时跳过审查。
@@ -10871,6 +10896,17 @@ async fn register_delegate_tool(
             }
             if cancel_flag.load(Ordering::SeqCst) || turn_cancel_flag.load(Ordering::SeqCst) {
                 return Err(report_cancelled(false, true));
+            }
+
+            if let Err(latte_rs_agent_tools::error::ToolError::ToolTimeout { tool_name, .. }) = &mut run_result {
+                if let Some(snapshot) = transport.snapshot() {
+                    tool_name.push_str(&model_timeout_detail(&snapshot));
+                    sub_sink.emit(crate::trace::TraceEvent::ModelProgress {
+                        meta: crate::trace::TraceMeta::now(0, &role_id, &session_id),
+                        event: "timeout".into(),
+                        snapshot,
+                    });
+                }
             }
 
             let waiting = match &run_result {
@@ -16354,6 +16390,30 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn model_timeout_separates_headers_from_stream_progress() {
+        let mut snapshot = latte_ai::stream_probe::StreamSnapshot {
+            phase: "waiting_output".into(),
+            headers_ms: Some(12),
+            http_status: Some(200),
+            elapsed_ms: 500,
+            ..Default::default()
+        };
+        let detail = model_progress_detail(&snapshot);
+        assert!(detail.contains("尚未收到有效输出"));
+        assert!(detail.contains("响应头 12ms（HTTP 200）"));
+        assert!(!detail.contains("首次有效进展"));
+        snapshot.phase = "tool_call".into();
+        snapshot.first_progress_ms = Some(25);
+        snapshot.last_progress_ms = Some(320);
+        snapshot.tool_deltas = 2;
+        snapshot.reasoning_bytes = 41;
+        let detail = model_progress_detail(&snapshot);
+        assert!(detail.contains("首次有效进展 25ms"));
+        assert!(detail.contains("距上次有效进展 180ms"));
+        assert!(detail.contains("推理 41 字节、正文 0 字节、工具调用片段 2 个"));
+    }
+
     #[tokio::test]
     async fn delegate_tool_aborts_runaway_specialist_on_timeout() {
         use crate::config::{ModelCatalog, ModelDef};
@@ -16435,6 +16495,7 @@ pub(crate) mod tests {
         let resolver = ModelResolver::from_config(&merged).expect("resolver");
         let tm = build_tool_manager(&[]).await.expect("tool manager");
         let (event_tx, mut rx) = broadcast::channel(16);
+        let subsessions = Arc::new(crate::subsession::SubsessionStore::new());
         register_delegate_tool(
             &tm,
             &merged,
@@ -16442,7 +16503,7 @@ pub(crate) mod tests {
             GenerateParams::default(),
             event_tx,
             std::path::PathBuf::from("/tmp"),
-            Arc::new(crate::subsession::SubsessionStore::new()),
+            subsessions.clone(),
             "ui-test".into(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -16477,11 +16538,18 @@ pub(crate) mod tests {
         assert!(matches!(err, latte_rs_agent_tools::error::ToolError::ToolTimeout { timeout_ms: 1000, .. }));
         assert!(err.to_string().contains("delegate/dispatch_budget"), "{err}");
 
+        let detail = err.to_string();
+        assert!(detail.contains("最近模型请求 stub-slow（第 1 次）尚未收到响应头"), "{detail}");
+        assert!(detail.contains("请求耗时") && !detail.contains("HTTP 200"), "{detail}");
+
         // DelegateFinished status="timeout" 必须已广播（UI 依赖它收尾）。
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (status, sub_id) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match rx.recv().await {
-                    Ok(ChatEvent::DelegateFinished { status, .. }) => break status,
+                    Ok(ChatEvent::DelegateFinished { status, sub_id, summary, .. }) => {
+                        assert!(summary.contains("尚未收到响应头"), "{summary}");
+                        break (status, sub_id);
+                    }
                     Ok(_) => continue,
                     Err(e) => panic!("event stream ended before DelegateFinished: {e}"),
                 }
@@ -16490,6 +16558,12 @@ pub(crate) mod tests {
         .await
         .expect("DelegateFinished timeout 事件");
         assert_eq!(status, "timeout");
+        let trace = subsessions.snapshot_any(&sub_id).unwrap();
+        assert_eq!(trace.iter().filter(|event| matches!(event,
+            crate::trace::TraceEvent::ModelProgress { event, snapshot, .. }
+                if event == "timeout" && snapshot.phase == "waiting_headers"
+                    && snapshot.request == 1 && snapshot.headers_ms.is_none()
+        )).count(), 1);
     }
 
     #[tokio::test]
