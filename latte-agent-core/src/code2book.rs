@@ -3299,7 +3299,7 @@ fn checked_article_source(
     inventory: &EvidenceInventory,
     article: &str,
     source: &mut Source,
-) -> Result<(Vec<String>, &'static str), String> {
+) -> Result<(Vec<String>, &'static str, String), String> {
     validate_citation_range(source)?;
     let targeted = inventory.covers(article, source);
     let raw = if targeted {
@@ -3323,7 +3323,24 @@ fn checked_article_source(
     {
         source.definition = None;
     }
-    Ok((code, kind))
+    Ok((code, kind, raw))
+}
+
+fn add_binding_hints(entry: &mut Value, source: &Source, raw: &str, remaining: &mut usize) {
+    if *remaining == 0 || !matches!(graph_language(&source.path), Ok("c")) {
+        return;
+    }
+    let Ok(sites) = symbols::index("c", raw) else { return };
+    let Some(owner) = defining_site(&sites, source) else { return };
+    let hints = symbols::binding_hints(&sites, raw, source.start, source.end, owner);
+    if hints.is_empty() {
+        return;
+    }
+    let value = json!(hints);
+    if let Some(left) = remaining.checked_sub(value.to_string().len() + 17) {
+        *remaining = left;
+        entry["binding_hints"] = value;
+    }
 }
 
 fn evidence_kind(raw: &str, source: &Source) -> Result<&'static str, String> {
@@ -3456,7 +3473,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":4,"revision":revision,"roots":roots});
+    let key = json!({"version":5,"revision":revision,"roots":roots});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -4844,6 +4861,7 @@ pub(crate) async fn execute(
             .await;
             evidence.insert("$graph".into(), report);
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
+            let mut binding_remaining = 2048;
             for article in outline
                 .parts
                 .iter()
@@ -4854,14 +4872,14 @@ pub(crate) async fn execute(
                     continue;
                 }
                 let mut source = article.source.clone();
-                let (code, kind) =
+                let (code, kind, raw) =
                     checked_article_source(cwd, &survey, &inventory, &article.key, &mut source)?;
                 let supporting = article
                     .supporting_sources
                     .iter()
                     .map(|source| {
                         let mut source = source.clone();
-                        let (code, kind) = checked_article_source(
+                        let (code, kind, _) = checked_article_source(
                             cwd,
                             &survey,
                             &inventory,
@@ -4872,6 +4890,7 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
+                add_binding_hints(&mut entry, &source, &raw, &mut binding_remaining);
                 if let Some(fact) = return_facts::extract(&source, &code) {
                     entry["direct_return"] = json!(fact);
                 }
@@ -5493,6 +5512,23 @@ mod outline_repair_tests {
         assert!(caller_context(cwd,&book,&m).is_empty());
     }
 
+    #[test]
+    fn binding_hints_respect_citation_owner_and_budget() {
+        let raw = "#define DROP(p) release(p)\nvoid other(void){ DROP(0); } void run(void){ DROP(1); }";
+        let source = Source {
+            path: "hooks.c".into(), symbol: "run".into(), start: 2, end: 2, definition: None,
+        };
+        let mut entry = json!({});
+        let mut budget = 1;
+        add_binding_hints(&mut entry, &source, raw, &mut budget);
+        assert_eq!(entry, json!({}));
+        budget = 2048;
+        add_binding_hints(&mut entry, &source, raw, &mut budget);
+        assert_eq!(entry["binding_hints"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["binding_hints"][0]["candidate_line"], 1);
+        assert!(budget < 2048);
+    }
+
     #[tokio::test]
     async fn graph_separates_same_line_callers_and_ignores_c_dispatch() {
         let repo = tempfile::tempdir().unwrap();
@@ -5527,7 +5563,7 @@ mod outline_repair_tests {
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let roots = vec!["common".to_string(), "rare".to_string()];
         let stale = json!({"$graph":{
-            "key":{"version":3,"revision":revision.trim(),"roots":roots},
+            "key":{"version":4,"revision":revision.trim(),"roots":roots},
             "retry":false,"covered":0
         }}).to_string();
         let (hints, report) = review_graph(cwd, revision.trim(), roots, Some(&stale)).await;

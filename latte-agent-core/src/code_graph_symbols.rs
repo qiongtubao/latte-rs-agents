@@ -10,6 +10,9 @@ use tree_sitter::Node;
 pub(crate) enum Kind {
     Definition,
     Call,
+    // Source locations only. Neither implies a resolved runtime target.
+    Callback(usize),
+    Macro(usize),
     Declaration,
 }
 
@@ -138,36 +141,90 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
     })
 }
 
-// Walked in source order. Once a variable shadows a function, calls through
-// that name stay unresolved until the end of its lexical scope. Nested
-// bindings of the same name cannot shorten an outer binding.
-fn record_c_bindings<'a>(node: Node<'_>, text: &'a str, bindings: &mut HashMap<&'a str, usize>) {
-    let params = node.kind() == "parameter_declaration";
-    let mut scope = node;
-    loop {
-        let Some(parent) = scope.parent() else { return };
-        scope = parent;
-        match scope.kind() {
-            "function_definition" if params => break,
-            "parameter_declaration" | "declaration" | "type_definition" | "field_declaration" => {
+// Keep outer bindings so a shadowed callback regains its own declaration
+// after a block. Preprocessor definitions instead follow source order.
+#[derive(Default)]
+struct CBindings<'a> {
+    variables: HashMap<&'a str, Vec<(usize, usize)>>,
+    macros: HashMap<&'a str, usize>,
+}
+
+impl<'a> CBindings<'a> {
+    fn observe(&mut self, node: Node<'_>, text: &'a str) {
+        match node.kind() {
+            "preproc_function_def" | "preproc_def" => {
+                if let Some(id) = node.child_by_field_name("name") {
+                    self.macros
+                        .insert(&text[id.byte_range()], node.start_position().row + 1);
+                }
                 return;
             }
-            "compound_statement" | "for_statement" | "translation_unit" if !params => break,
-            _ => {}
+            "preproc_call" => {
+                if let (Some(d), Some(arg)) = (
+                    node.child_by_field_name("directive"),
+                    node.child_by_field_name("argument"),
+                ) {
+                    if text[d.byte_range()].split_whitespace().collect::<String>() == "#undef" {
+                        let name = text[arg.byte_range()]
+                            .trim_start()
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or_default();
+                        self.macros.remove(name);
+                    }
+                }
+                return;
+            }
+            "declaration" | "parameter_declaration" => {}
+            _ => return,
+        }
+        let params = node.kind() == "parameter_declaration";
+        let mut scope = node;
+        loop {
+            let Some(parent) = scope.parent() else { return };
+            scope = parent;
+            match scope.kind() {
+                "function_definition" if params => break,
+                "parameter_declaration"
+                | "declaration"
+                | "type_definition"
+                | "field_declaration" => {
+                    return;
+                }
+                "compound_statement" | "for_statement" | "translation_unit" if !params => break,
+                _ => {}
+            }
+        }
+        for d in node.children_by_field_name("declarator", &mut node.walk()) {
+            let Some(id) = declarator(d) else { continue };
+            // Block and file scope function prototypes still denote functions.
+            if !params
+                && id
+                    .parent()
+                    .is_some_and(|p| p.kind() == "function_declarator")
+            {
+                continue;
+            }
+            self.variables
+                .entry(&text[id.byte_range()])
+                .or_default()
+                .push((scope.end_byte(), id.start_position().row + 1));
         }
     }
-    for d in node.children_by_field_name("declarator", &mut node.walk()) {
-        let Some(id) = declarator(d) else { continue };
-        // Block and file scope function prototypes still denote functions.
-        if !params
-            && id
-                .parent()
-                .is_some_and(|p| p.kind() == "function_declarator")
-        {
-            continue;
+
+    fn classify(&mut self, call: &Site) -> Kind {
+        if let Some(&line) = self.macros.get(call.name.as_str()) {
+            return Kind::Macro(line);
         }
-        let end = bindings.entry(&text[id.byte_range()]).or_default();
-        *end = (*end).max(scope.end_byte());
+        if let Some(stack) = self.variables.get_mut(call.name.as_str()) {
+            while let Some(&(end, line)) = stack.last() {
+                if call.bytes.start < end {
+                    return Kind::Callback(line);
+                }
+                stack.pop();
+            }
+        }
+        Kind::Call
     }
 }
 
@@ -179,7 +236,7 @@ fn collect_sites(
     let mut cursor = tree.walk();
     let mut sites = Vec::new();
     let mut candidates = Vec::new();
-    let mut bindings = HashMap::new();
+    let mut bindings = CBindings::default();
     'visit: loop {
         let node = cursor.node();
         if lang == "c"
@@ -190,20 +247,20 @@ fn collect_sites(
         {
             candidates.push((node.start_byte(), node.start_position().row));
         }
-        if lang == "c" && matches!(node.kind(), "declaration" | "parameter_declaration") {
-            record_c_bindings(node, text, &mut bindings);
+        if lang == "c" {
+            bindings.observe(node, text);
         }
-        if let Some(s) = site(node, text, lang) {
-            if !(lang == "c"
-                && s.kind == Kind::Call
-                && (bindings
-                    .get(s.name.as_str())
-                    .is_some_and(|end| node.start_byte() < *end)
-                    || node
-                        .parent()
-                        .is_some_and(|p| p.kind() == "function_declarator")))
-            {
-                sites.push(s)
+        if let Some(mut s) = site(node, text, lang) {
+            if lang == "c" && s.kind == Kind::Call {
+                if !node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "function_declarator")
+                {
+                    s.kind = bindings.classify(&s);
+                    sites.push(s);
+                }
+            } else {
+                sites.push(s);
             }
         }
         if cursor.goto_first_child() {
@@ -272,6 +329,9 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
             continue;
         }
         for item in &mut recovered {
+            if let Kind::Callback(line) | Kind::Macro(line) = &mut item.kind {
+                *line += row;
+            }
             item.start += row;
             item.end += row;
             item.bytes.start += offset;
@@ -293,6 +353,62 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
         cache.push_back((key, sites.clone()));
     }
     Ok(sites)
+}
+
+/// Keep navigation hints separate from direct call facts. The declaration
+/// can show an initializer, but assignments and build flags may change it.
+pub(crate) fn binding_hints(
+    sites: &[Site],
+    text: &str,
+    start: usize,
+    end: usize,
+    owner: &Site,
+) -> Vec<Value> {
+    let mut hints = Vec::new();
+    let mut seen = Vec::new();
+    for site in sites {
+        if site.start < start
+            || site.start > end
+            || site.bytes.start < owner.head_end
+            || site.bytes.end > owner.bytes.end
+        {
+            continue;
+        }
+        let (kind, line) = match site.kind {
+            Kind::Callback(line) => ("callback_declaration", line),
+            Kind::Macro(line) => ("macro_definition", line),
+            _ => continue,
+        };
+        let key = (site.name.as_str(), site.kind);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let mut lines = text.lines().skip(line - 1);
+        let Some(code) = lines.next() else { continue };
+        let mut hint = json!({"kind":kind,"name":site.name,"call_line":site.start,"candidate_line":line,"target_verified":false});
+        if code.len() <= 200 {
+            let mut snippet = code.trim().to_owned();
+            if matches!(site.kind, Kind::Macro(_)) {
+                for next in lines.take(3) {
+                    if !snippet.ends_with('\\') || snippet.len() + next.len() + 1 > 200 {
+                        break;
+                    }
+                    snippet.push('\n');
+                    snippet.push_str(next.trim());
+                }
+                if snippet.ends_with('\\') {
+                    hint["truncated"] = json!(true);
+                }
+            }
+            hint["candidate_source"] = json!(snippet);
+        }
+        hints.push(hint);
+        if hints.len() == 4 {
+            break;
+        }
+    }
+    hints
 }
 
 pub(crate) fn functions(
@@ -329,7 +445,14 @@ pub(crate) fn functions(
             lines.push('\n')
         }
         lines.push_str(&row);
-        definitions.push(json!({"path":path,"start":s.start,"end":s.end,"symbol":s.name}));
+        let mut def = json!({"path":path,"start":s.start,"end":s.end,"symbol":s.name});
+        if lang == "c" && names.len() == 1 && definitions.is_empty() {
+            let hints = binding_hints(&sites, text, s.start, s.end, s);
+            if !hints.is_empty() {
+                def["binding_hints"] = json!(hints);
+            }
+        }
+        definitions.push(def);
     }
     let mut result = json!({"lang":lang,"matches":lines,"shown":definitions.len(),"total_matches":total,"definitions":definitions});
     if result["shown"] != result["total_matches"] {
@@ -400,6 +523,51 @@ void other(void) { alloc(6); { callback alloc = fallback; alloc(7); } alloc(8); 
         assert_eq!(
             calls,
             ["(direct)(nested())", "nested()", "alloc(6)", "alloc(8)"]
+        );
+    }
+
+    #[test]
+    fn c_binding_hints_keep_lexical_origins_without_promoting_targets() {
+        let src = "void (*release)(int) = &fallback;
+#define DROP(p) release(p)
+void run(void) {
+    DROP(1);
+    { callback release = custom; release(2); }
+    release(3);
+}
+#undef DROP
+void next(void) { DROP(4); }";
+        let result = functions("hooks.c", "c", src, &["run"], false).unwrap();
+        let hints = result["definitions"][0]["binding_hints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hints.len(), 3);
+        assert_eq!(hints[0]["candidate_source"], "#define DROP(p) release(p)");
+        assert_eq!(hints[1]["candidate_line"], 5);
+        assert_eq!(hints[2]["candidate_line"], 1);
+        assert!(hints.iter().all(|h| h["target_verified"] == false));
+        let sites = index("c", src).unwrap();
+        assert_eq!(
+            sites
+                .iter()
+                .filter(|s| s.kind == Kind::Call)
+                .map(|s| s.start)
+                .collect::<Vec<_>>(),
+            [9]
+        );
+    }
+
+    #[test]
+    fn multiline_macro_hints_stop_at_the_definition_and_deduplicate() {
+        let src = "#define DROP(p) \\\n release(p)\nvoid run(void) { DROP(1); DROP(2); }";
+        let result = functions("hooks.c", "c", src, &["run"], false).unwrap();
+        let hints = result["definitions"][0]["binding_hints"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints[0]["candidate_source"],
+            "#define DROP(p) \\\nrelease(p)"
         );
     }
 
