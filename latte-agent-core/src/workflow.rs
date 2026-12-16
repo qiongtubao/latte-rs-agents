@@ -6044,6 +6044,30 @@ fn checkpoint_path(cwd: &Path, wf_id: &str) -> PathBuf {
     checkpoint_dir(cwd).join(format!("{wf_id}.jsonl"))
 }
 
+// A timestamp alone can collide across simultaneous runs. Reserve the ID
+// before copying journals or preparing staging, without exposing an empty
+// checkpoint to readers. Dropping the claim also cleans up failed attempts.
+fn reserve_run_id(
+    cwd: &Path, name: &str, mut micros: u128,
+) -> std::io::Result<(String, tempfile::NamedTempFile)> {
+    let dir = checkpoint_dir(cwd);
+    std::fs::create_dir_all(&dir)?;
+    loop {
+        let id = format!("wf-{name}-{micros}");
+        validate_checkpoint_id(&id).map_err(std::io::Error::other)?;
+        match tempfile::Builder::new().prefix(&id).rand_bytes(0).suffix(".claim").tempfile_in(&dir) {
+            Ok(claim) => {
+                if !checkpoint_path(cwd, &id).try_exists()? && !retirement_path(cwd, &id).try_exists()? {
+                    return Ok((id, claim));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        micros = micros.checked_add(1).ok_or_else(|| std::io::Error::other("工作流编号已耗尽"))?;
+    }
+}
+
 // Keep retirement independent of the pending-asks directory. Losing the
 // handoff must never make a source whose journal was moved runnable again.
 pub(crate) fn retirement_path(cwd: &Path, wf_id: &str) -> PathBuf {
@@ -12691,14 +12715,12 @@ async fn run_workflow_inner(
     }
     let choice_recoveries = decisions.answers;
     let name = wf.name.clone();
-    let wf_id = format!(
-        "wf-{}-{}",
-        name,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros())
-            .unwrap_or(0)
-    );
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let (wf_id, claim) = reserve_run_id(&ctx.cwd, &name, micros)
+        .map_err(|error| format!("工作流检查点创建失败：{error}"))?;
     let _activity_guard = ctx
         .session_id
         .as_deref()
@@ -12867,6 +12889,7 @@ async fn run_workflow_inner(
                 .map_err(|error| format!("无法保存工作流恢复策略：{error}"))?;
         }
     }
+    drop(claim);
     // Neither parent binding may refer to a partially inherited checkpoint.
     if let Some(link) = &nested_link {
         write_checkpoint_line(&ctx.cwd, &link.parent, &CheckpointRecord::Nested {
@@ -19622,6 +19645,25 @@ async fn run_workflow_dag(
 #[cfg(test)]
 mod remove_session_runs_tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_runs_keep_distinct_numeric_ids_before_and_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (first, claim) = reserve_run_id(cwd, "same-name", 100).unwrap();
+        let (second, _second_claim) = reserve_run_id(cwd, "same-name", 100).unwrap();
+        assert_eq!(first, "wf-same-name-100");
+        assert_eq!(second, "wf-same-name-101");
+        assert!(!checkpoint_path(cwd, &first).exists());
+        let path = claim.path().to_owned();
+        std::fs::write(checkpoint_path(cwd, &first), "existing data").unwrap();
+        drop(claim);
+        assert!(!path.exists());
+        let (third, _third_claim) = reserve_run_id(cwd, "same-name", 100).unwrap();
+        assert_eq!(third, "wf-same-name-102");
+        assert_eq!(crate::step_journal::workflow_name_of(&third), "same-name");
+        assert_eq!(std::fs::read_to_string(checkpoint_path(cwd, &first)).unwrap(), "existing data");
+    }
 
     #[test]
     fn removes_only_owning_session_runs_and_staging() {

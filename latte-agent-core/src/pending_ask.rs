@@ -156,7 +156,20 @@ const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
 static RECOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-type RecoveryGuard = (std::fs::File, std::sync::MutexGuard<'static, ()>);
+struct RecoveryGuard {
+    file: std::fs::File,
+    _local: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        // Closing our descriptor alone may leave the lock held by a copy
+        // inherited by a child. Unlock before releasing the process mutex.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "could not unlock workflow decisions");
+        }
+    }
+}
 
 // Keep same-process submissions queued (including multi-question dialogs).
 // Lock a stable file: the JSON file itself is replaced on every write.
@@ -172,7 +185,7 @@ fn lock_recovery(cwd: &Path) -> std::io::Result<RecoveryGuard> {
         ),
         std::fs::TryLockError::Error(error) => error,
     })?;
-    Ok((file, local))
+    Ok(RecoveryGuard { file, _local: local })
 }
 
 // Internal writes have no interactive caller to retry a conflict. Allow a
@@ -335,25 +348,40 @@ fn restore_decision(
     cwd: &Path, session: Option<&str>, wf_id: &str, state: &crate::workflow::CheckpointState,
 ) -> std::io::Result<()> {
     let marker = delivery_path(cwd, wf_id);
-    if !marker.try_exists()? {
-        return Ok(());
-    }
     let Some(receipt) = &state.timeout_receipt else {
-        return Err(std::io::Error::other("待办缺少超时处置检查点"));
+        // An interrupted reservation without a receipt cannot authorize a run.
+        // An unavailable index is unrelated to checkpoints without a decision.
+        return match marker.try_exists() {
+            Ok(true) => Err(std::io::Error::other("待办缺少超时处置检查点")),
+            Ok(false) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(()),
+            Err(error) => Err(error),
+        };
     };
     if Some(receipt.session_id.as_str()) != session || receipt.policy.original_wf_id != wf_id {
         return Ok(());
     }
+    let path = path_for(cwd, &receipt.choice_id)
+        .ok_or_else(|| std::io::Error::other("无效的处置待办编号"))?;
     if receipt.answer.is_some() || handoff_path(cwd, wf_id).try_exists()?
-        || crate::workflow::retirement_path(cwd, wf_id).try_exists()?
+        || crate::workflow::retirement_path(cwd, wf_id).try_exists()? || path.try_exists()?
     {
+        // An existing prompt may already contain Advisor analysis or verified
+        // writes. Normal resume validation checks its policy separately.
         let _ = std::fs::remove_file(marker);
         return Ok(());
     }
     let event_json = state.timeout_event.as_ref()
         .ok_or_else(|| std::io::Error::other("检查点缺少待办快照"))?;
     let event: serde_json::Value = serde_json::from_str(event_json)?;
-    if event["type"] != "ChoiceRequested" || event["choice_id"] != receipt.choice_id {
+    let layout = match receipt.choice_id.strip_suffix(wf_id) {
+        Some("timeout-") => "workflow-timeout",
+        Some("book-review-") => "workflow-review",
+        _ => return Err(std::io::Error::other("处置待办编号与检查点不匹配")),
+    };
+    if event["type"] != "ChoiceRequested" || event["choice_id"] != receipt.choice_id
+        || event["wait"] != true || event["layout"] != layout
+    {
         return Err(std::io::Error::other("处置待办快照与检查点不匹配"));
     }
     let field = |key: &str| event[key].as_str().map(String::from)
@@ -371,6 +399,22 @@ fn restore_decision(
         recovery_done: false,
         timeout: Some(receipt.policy.clone()),
     })
+}
+
+/// A Web reconnect may know the interrupted run even when the delivery
+/// index was lost. Never search through unrelated workflow checkpoints.
+pub fn recover_session_decision(cwd: &Path, session: &str, wf_id: &str) {
+    if crate::workflow::validate_checkpoint_id(wf_id).is_err() { return; }
+    if ["timeout-", "book-review-"].iter().any(|prefix| {
+        path_for(cwd, &format!("{prefix}{wf_id}")).is_some_and(|path| path.exists())
+    }) {
+        return;
+    }
+    if let Ok(state) = crate::workflow::load_checkpoint(cwd, wf_id) {
+        if let Err(error) = restore_decision(cwd, Some(session), wf_id, &state) {
+            tracing::warn!(%wf_id, %error, "could not restore session decision");
+        }
+    }
 }
 
 fn retry_deliveries(cwd: &Path, session: &str) {
@@ -1150,9 +1194,12 @@ mod tests {
         std::fs::write(dir(cwd), "blocked").unwrap();
         assert!(persist_timeout(cwd, session, wf, true, false, None, None, &[], &event).is_err());
         assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
         std::fs::remove_file(dir(cwd)).unwrap();
         let state = crate::workflow::load_checkpoint(cwd, wf).unwrap();
         assert!(resume_choices(cwd, None, wf, &state).is_err());
+        assert!(!path.exists());
+        assert!(resume_choices(cwd, Some("other"), wf, &state).is_err());
         assert!(!path.exists());
         assert!(resume_choices(cwd, Some(session), wf, &state).unwrap_err().contains("等待超时处置决定"));
         assert!(!marker.exists());
@@ -1180,6 +1227,17 @@ mod tests {
             assert!(resume_choices(cwd, session, "wf-orphan", &state).unwrap_err().contains("缺少超时处置检查点"));
         }
         assert!(load_for_session(cwd, "ui-test").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_file_descriptor_does_not_extend_recovery_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = lock_recovery(tmp.path()).unwrap();
+        // Like an inherited file descriptor between fork and exec.
+        let _copy = held.file.try_clone().unwrap();
+        drop(held);
+        let _next = lock_recovery(tmp.path()).unwrap();
     }
 
     #[test]

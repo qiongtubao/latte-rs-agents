@@ -687,6 +687,22 @@ pub async fn goal_snapshot_json(b: &UiBackend, id: &str) -> Result<serde_json::V
     }))
 }
 
+// A decision waiting for input is intentionally excluded from automatic
+// workflow resume. Its most recent session event can still locate the dialog.
+fn decision_run_from_log(log: &[String]) -> Option<String> {
+    let event = log.iter().rev().filter(|line| {
+        line.contains("WorkflowFinished") || line.contains("WorkflowStarted")
+    }).filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| matches!(event["type"].as_str(), Some("WorkflowFinished" | "WorkflowStarted")))?;
+    if event["type"] == "WorkflowFinished" {
+        let status = event["status"].as_str()?;
+        if status != "failed" && !latte_agent_core::workflow::workflow_is_waiting_for_decision(status) {
+            return None;
+        }
+    }
+    event["wf_id"].as_str().map(String::from)
+}
+
 pub async fn pending_dialog_events_json(
     b: &UiBackend,
     id: &str,
@@ -694,6 +710,10 @@ pub async fn pending_dialog_events_json(
     let session = resolve_session(b, Some(id))?;
     let cwd = session.agent_cwd();
     if !session.try_controller().is_some_and(|controller| controller.has_active_workflow()) {
+        let interrupted = decision_run_from_log(&session.event_log.read());
+        if let Some(run) = interrupted {
+            latte_agent_core::pending_ask::recover_session_decision(&cwd, id, &run);
+        }
         if let Some(record) = latte_agent_core::pending_ask::answered_for_session(&cwd, id).first() {
             if let Err(error) = spawn_workflow_resume_for_choice(
                 b, id, Some(record.wf_id.clone()), None, Some(&record.choice_id),
@@ -5470,6 +5490,41 @@ mod workflow_resume_tests {
             deliver_session_choice_answer(&backend, Some(&sid), &choice_id, None, "continue".into()).await,
             ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 404, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_missing_decision_from_session_without_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let sid = add_session(&b, "ui-owner").await;
+        let other = add_session(&b, "ui-other").await;
+        let wf_id = "wf-review";
+        write_checkpoint(dir.path(), wf_id, "book_outline");
+        let event = serde_json::json!({
+            "type":"ChoiceRequested", "role_id":"book_outline", "choice_id":"book-review-wf-review",
+            "question":"review?", "layout":"workflow-review", "wait":true, "options":[]
+        });
+        let receipt = serde_json::json!({
+            "type":"timeout_receipt", "wf_id":wf_id, "event_json":event.to_string(),
+            "receipt": {
+                "choice_id":"book-review-wf-review", "session_id":sid, "created_at":1,
+                "policy":{"original_wf_id":wf_id, "can_resume":true}, "answer":null
+            }
+        });
+        let path = dir.path().join(".latte/workflow-runs/wf-review.jsonl");
+        let old = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{old}{receipt}\n")).unwrap();
+        for session in [&other, &sid] {
+            resolve_session(&b, Some(session)).unwrap().event_log.write().push(serde_json::json!({
+                "type":"WorkflowFinished", "wf_id":wf_id, "status":"awaiting_review_decision"
+            }).to_string());
+        }
+        assert!(pending_dialog_events_json(&b, &other).await.unwrap().is_empty());
+        assert!(!dir.path().join(".latte/pending-asks/book-review-wf-review.json").exists());
+        for _ in 0..2 {
+            assert_eq!(pending_dialog_events_json(&b, &sid).await.unwrap(), vec![event.clone()]);
+        }
+        assert!(b.session_workflows.read().is_empty());
     }
 
     #[tokio::test]
