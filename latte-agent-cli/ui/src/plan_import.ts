@@ -123,6 +123,8 @@ function buildWithDepMap(
       labels: r.task.labels,
       task_type: (r.task as any).task_type ?? (r.task as any).taskType,
       workflow: r.task.workflow,
+      needs_split: r.task.needs_split,
+      outline_path: r.task.outline_path,
       paths: r.task.paths,
       artifact_paths: r.task.artifact_paths,
       depends_on: remapDeps(r.task.depends_on, titles),

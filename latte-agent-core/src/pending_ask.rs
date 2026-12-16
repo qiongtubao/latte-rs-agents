@@ -1079,13 +1079,18 @@ pub fn remove_session_plan(cwd: &Path, plan_id: &str, session_id: &str) {
 
 /// None means no matching pending proposal. A legacy proposal has no flag.
 pub fn plan_requires_outline(cwd: &Path, plan_id: &str, session_id: &str) -> Option<bool> {
+    session_plan_event(cwd, plan_id, session_id).map(|event| event["requires_outline"] == true)
+}
+
+/// The original pending proposal, scoped and filtered like prompt replay.
+pub fn session_plan_event(cwd: &Path, plan_id: &str, session_id: &str) -> Option<serde_json::Value> {
     owned_prompt_files(cwd, plan_id, session_id).find_map(|(_, rec)| {
         if rec.answer.is_some() || rec.recovery_done
             || now_secs().saturating_sub(rec.created_at) > MAX_AGE_SECS
         {
             return None;
         }
-        Some(plan_event(&rec)?["requires_outline"] == true)
+        plan_event(&rec)
     })
 }
 

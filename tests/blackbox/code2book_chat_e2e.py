@@ -668,6 +668,17 @@ def web_flow(binary, cwd, models, env, book_store):
             else:
                 raise AssertionError("an incomplete book plan was accepted")
             proposal = dict(plan_id=plan["plan_id"], tasks=plan["tasks"], session_id=sid)
+            for invalid in ([], [{"title": "replacement"}], plan["tasks"][0]["subtasks"][:1],
+                            [{"title": "wrapper", "subtasks": plan["tasks"]}]):
+                try:
+                    api("/api/tasks/import", dict(proposal, tasks=invalid))
+                except AssertionError as error:
+                    assert "/api/tasks/import: 400" in str(error), error
+                else:
+                    raise AssertionError("invalid selection consumed the book proposal")
+                assert not api("/api/tasks")
+                assert any(p.get("plan_id") == plan["plan_id"]
+                           for p in api(f"/api/chat/pending-prompts?id={sid}"))
             ids = api("/api/tasks/import", proposal)["created"]
             # Only a confirmed retry may dismiss the plan in another tab.
             try:

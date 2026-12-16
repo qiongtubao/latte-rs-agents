@@ -29,6 +29,18 @@ function row(over: Partial<{ checked: boolean; title: string; description: strin
 }
 
 describe("buildSelectedPlanTasks：plan 弹窗选择 -> ImportTask[]", () => {
+  it("编辑嵌套任务时保留拆分标志、大纲路径和只读约束", () => {
+    const child = row({ title: "编辑后", task: { title: "子任务", needs_split: true, artifact_paths: [] } });
+    const parent = row({ title: "根任务", task: {
+      title: "根任务", outline_path: "docs/outlines/tree.md", needs_split: false, subtasks: [child.task],
+    }});
+    const result = buildSelectedPlanTasks([{ ...parent, subRows: [child] }]);
+    expect(result).toMatchObject([{
+      outline_path: "docs/outlines/tree.md", needs_split: false,
+      subtasks: [{ title: "编辑后", needs_split: true, artifact_paths: [] }],
+    }]);
+  });
+
   it("勾选且标题非空 -> 全量返回，字段正确", () => {
     const out = buildSelectedPlanTasks([
       row({

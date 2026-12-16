@@ -102,6 +102,7 @@ impl SessionPersist {
             "label": self.last_label,
             "initial_role": self.initial_role,
             "created_at_unix_ms": self.created_at_unix_ms,
+            "project_state_dir": self.final_path.parent().and_then(Path::parent).and_then(|p| p.canonicalize().ok()),
             "agent_cwd": self.agent_cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
             "workspace_owner": self.workspace_owner,
         })
@@ -325,11 +326,30 @@ fn load_session_file(path: PathBuf) -> Option<LoadedSession> {
     });
     // 隔离会话的 agent cwd（worktree 根）。目录已被清理（任务归档过）时
     // 视作 None——让 agent 退回项目 cwd，而不是在一个不存在的目录里启动。
+    // Session logs can be copied to another checkout. Never follow an
+    // absolute workspace back to the original project's pending prompts.
+    let state_dir = path.parent()?.parent()?.canonicalize().ok()?;
+    let same_project = meta.get("project_state_dir").and_then(|v| v.as_str())
+        .is_none_or(|saved| Path::new(saved) == state_dir);
     let agent_cwd = meta
         .get("agent_cwd")
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
-        .filter(|p| p.is_dir());
+        .filter(|root| {
+            if !same_project || !root.is_dir() {
+                return false;
+            }
+            // Legacy project sessions sometimes stored the checkout itself.
+            // A second copy of this log there identifies its original state
+            // directory. Private workspaces have no such session log.
+            let state = root.join(".latte");
+            if state.is_symlink() || state.join("ui-sessions").join(path.file_name().unwrap()).is_file() {
+                return state.canonicalize().is_ok_and(|dir| dir == state_dir);
+            }
+            true
+        });
+    let workspace_owner = agent_cwd.as_ref()
+        .and_then(|_| meta.get("workspace_owner")?.as_str()).map(str::to_owned);
     let lines = (1 + events.len()) as u64; // 近似：meta 覆盖行未计，无碍阈值
     let bytes = raw.len() as u64;
     Some(LoadedSession {
@@ -341,7 +361,7 @@ fn load_session_file(path: PathBuf) -> Option<LoadedSession> {
             created_at_unix_ms,
             last_label: label.clone(),
             agent_cwd: agent_cwd.clone(),
-            workspace_owner: meta.get("workspace_owner").and_then(|owner| owner.as_str()).map(str::to_string),
+            workspace_owner,
             lines,
             bytes,
             deleted: false,
@@ -1336,6 +1356,25 @@ mod tests {
         );
         assert_eq!(history[0].as_text(), "before restart");
         assert_eq!(history[1].as_text(), "remembered answer");
+    }
+
+    #[test]
+    fn copied_legacy_project_log_does_not_restore_the_other_checkout() {
+        let original = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let line = serde_json::json!({
+            "type": META_TYPE, "session_id": "legacy", "agent_cwd": original.path(),
+            "workspace_owner": "legacy"
+        }).to_string();
+        for project in [&original, &copy] {
+            std::fs::create_dir_all(SessionPersist::dir_for(project.path())).unwrap();
+            std::fs::write(SessionPersist::path_for(project.path(), "legacy"), &line).unwrap();
+        }
+        let load = |cwd| load_session_file(SessionPersist::path_for(cwd, "legacy")).unwrap();
+        assert_eq!(load(original.path()).agent_cwd.as_deref(), Some(original.path()));
+        let copied = load(copy.path());
+        assert!(copied.agent_cwd.is_none());
+        assert!(copied.persist.workspace_owner.is_none());
     }
 
     #[test]

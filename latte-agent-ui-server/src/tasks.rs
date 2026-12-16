@@ -2014,6 +2014,8 @@ fn book_outline_path(item: &ImportTask) -> Option<String> {
 fn validate_book_import(store: &TaskStore, cwd: &Path, req: &ImportTasksRequest) -> Result<(), String> {
     fn matches_tree(actual: &ImportTask, expected: &ImportTask) -> bool {
         actual.task_type == expected.task_type
+            && actual.needs_split == expected.needs_split
+            && actual.outline_path == expected.outline_path
             && actual.title == expected.title
             && actual.description.lines().next() == expected.description.lines().next()
             && actual.workflow == expected.workflow
@@ -2024,9 +2026,17 @@ fn validate_book_import(store: &TaskStore, cwd: &Path, req: &ImportTasksRequest)
             && actual.subtasks.iter().zip(&expected.subtasks)
                 .all(|(item, reference)| matches_tree(item, reference))
     }
+    fn contains_book_node(item: &ImportTask) -> bool {
+        matches!(item.task_type.as_deref().map(str::trim),
+            Some("code2book_book" | "code2book_chapter" | "code2book_article"))
+            || item.subtasks.iter().any(contains_book_node)
+    }
     let mut books = std::collections::HashSet::new();
     for item in &req.tasks {
         if item.task_type.as_deref() != Some("code2book_book") {
+            if contains_book_node(item) {
+                return Err("导入需要完整书籍任务树，书籍必须是清单顶层任务".into());
+            }
             continue;
         }
         let path = book_outline_path(item).ok_or("书籍任务需要已确认的大纲路径")?;
@@ -2066,6 +2076,9 @@ fn import_tasks_with_draft(
 ) -> Result<Vec<String>, String> {
     // 在分配 id / 写任务文件前完成整批字段与依赖图 preflight。
     // 悬空、歧义、自依赖、父子依赖和环都必须保持零副作用。
+    if req.tasks.is_empty() {
+        return Err("导入清单不能为空".into());
+    }
     validate_book_import(store, cwd, req)?;
     let count = preflight_import_dependencies(store, cwd, req)?;
     Journal::begin(store, count, marker).map_err(|e| format!("记录导入前状态失败：{e}"))?;
@@ -2605,6 +2618,20 @@ pub fn import_tasks_standalone(
 struct PlanSource {
     root: PathBuf,
     requires_outline: bool,
+    book_indexes: Option<Vec<String>>,
+}
+
+// Users may select whole books from a proposal. A regular task or another
+// book must never consume the approval for the proposed book.
+fn proposed_books<'a>(tasks: impl Iterator<Item = (Option<&'a str>, &'a str)>) -> Option<Vec<String>> {
+    let mut indexes = Vec::new();
+    for (kind, description) in tasks {
+        if kind.map(str::trim) != Some("code2book_book") {
+            return None;
+        }
+        indexes.push(description.lines().next().unwrap_or_default().to_owned());
+    }
+    (!indexes.is_empty()).then_some(indexes)
 }
 
 // A workflow saves its draft next to the proposal. A restored session may
@@ -2613,25 +2640,34 @@ fn pending_plan_source(b: &UiBackend, sid: &str, plan_id: &str) -> Option<PlanSo
     use latte_agent_core::{controller::{ChatEvent, PlanStage}, pending_ask};
     let handle = b.sessions.read().get(sid).cloned()?;
     let cwd = handle.agent_cwd();
-    if let Some(requires_outline) = pending_ask::plan_requires_outline(&cwd, plan_id, sid) {
-        return Some(PlanSource { root: cwd, requires_outline });
-    }
-    if cwd != b.cwd {
-        if let Some(requires_outline) = pending_ask::plan_requires_outline(&b.cwd, plan_id, sid) {
-            return Some(PlanSource { root: b.cwd.clone(), requires_outline });
-        }
+    let persisted = |root: &Path| {
+        let event = pending_ask::session_plan_event(root, plan_id, sid)?;
+        let tasks = event["tasks"].as_array().into_iter().flatten();
+        Some(PlanSource {
+            root: root.to_path_buf(),
+            requires_outline: event["requires_outline"] == true,
+            book_indexes: proposed_books(tasks.map(|t| (
+                t["task_type"].as_str(), t["description"].as_str().unwrap_or_default()
+            ))),
+        })
+    };
+    if let Some(source) = persisted(&cwd).or_else(|| {
+        if cwd == b.cwd { None } else { persisted(&b.cwd) }
+    }) {
+        return Some(source);
     }
     // A live workflow has its own stage and may lack a persisted snapshot.
     let controller = handle.try_controller()?;
     for event in latte_agent_core::choice::pending_prompts_for_channel(&controller.event_sender()) {
-        if let ChatEvent::PlanProposed { plan_id: id, requires_outline, .. } = event {
+        if let ChatEvent::PlanProposed { plan_id: id, requires_outline, tasks, .. } = event {
             if id == plan_id {
-                return Some(PlanSource { root: cwd, requires_outline });
+                let book_indexes = proposed_books(tasks.iter().map(|t| (t.task_type.as_deref(), t.description.as_str())));
+                return Some(PlanSource { root: cwd, requires_outline, book_indexes });
             }
         }
     }
     matches!(controller.plan_stage(), PlanStage::PendingApproval { plan_id: id } if id == plan_id)
-        .then_some(PlanSource { root: b.cwd.clone(), requires_outline: false })
+        .then_some(PlanSource { root: b.cwd.clone(), requires_outline: false, book_indexes: None })
 }
 
 fn session_outline_draft(
@@ -2639,6 +2675,14 @@ fn session_outline_draft(
 ) -> Result<Option<PathBuf>, ApiError> {
     let source = pending_plan_source(b, sid, plan)
         .ok_or_else(|| ApiError { status: 409, message: "该待办不是可导入的计划".into() })?;
+    if let Some(indexes) = &source.book_indexes {
+        if req.tasks.is_empty() || req.tasks.iter().any(|t| {
+            t.task_type.as_deref() != Some("code2book_book")
+                || !indexes.iter().any(|index| Some(index.as_str()) == t.description.lines().next())
+        }) {
+            return Err(ApiError::bad_request("只能导入当前提案中的完整书籍任务树"));
+        }
+    }
     // Explicit client paths remain project-relative. Never accept a workspace
     // path from a request as a substitute for the session's stored directory.
     if req.outline_draft_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
@@ -10177,6 +10221,90 @@ mod tests {
         assert!(api::pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
         assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
         assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+    }
+
+    #[tokio::test]
+    async fn empty_or_substituted_book_import_keeps_approval_pending() {
+        use latte_agent_core::pending_ask::{has_session_plan, persist_prompt};
+        let dir = tempfile::tempdir().unwrap();
+        let b = test_backend(&dir);
+        let sid = api::create_session(&b).await.unwrap().session_id;
+        let id = "book-approval";
+        let event = serde_json::json!({"type":"PlanProposed","plan_id":id,"tasks":[{
+            "title":"Book", "task_type":"code2book_book", "description":"@book-index docs/books/one/README.md"
+        }]});
+        persist_prompt(dir.path(), id, &sid, &event.to_string());
+        for tasks in [
+            serde_json::json!([]),
+            serde_json::json!([{"title":"replacement"}]),
+            serde_json::json!([{"title":"Book","task_type":"code2book_book","description":"@book-index docs/books/two/README.md"}]),
+        ] {
+            let req = import_req(serde_json::json!({"plan_id":id,"session_id":sid,"tasks":tasks}));
+            let err = import_tasks(&b, req).await.unwrap_err();
+            assert!(err.message.contains("当前提案"), "{err:?}");
+            assert!(has_session_plan(dir.path(), id, &sid));
+            assert!(!b.tasks.read().plan_already_imported(id));
+        }
+        assert!(b.tasks.read().list().is_empty());
+    }
+
+    #[test]
+    fn standalone_rejects_empty_and_detached_book_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        for tasks in [
+            serde_json::json!([]),
+            serde_json::json!([{"title":"chapter","task_type":"code2book_chapter"}]),
+            serde_json::json!([{"title":"wrapper","subtasks":[{"title":"article","task_type":" code2book_article "}]}]),
+            serde_json::json!([{"title":"wrapper","subtasks":[{"title":"book","task_type":"code2book_book"}]}]),
+        ] {
+            let req = import_req(serde_json::json!({"plan_id":"p","tasks":tasks}));
+            assert!(import_tasks_standalone(dir.path(), &req).is_err());
+            let store = TaskStore::load(dir.path()).unwrap();
+            assert!(!store.plan_already_imported("p"));
+            assert!(store.list().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copied_session_cannot_consume_the_original_projects_plan() {
+        use latte_agent_core::pending_ask::{has_session_plan, persist_prompt};
+        let original = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let b = test_backend(&original);
+        std::os::unix::fs::symlink(original.path().join(".latte"), workspace.path().join(".latte")).unwrap();
+        let sid = api::create_session_in(&b, Some(workspace.path())).await.unwrap().session_id;
+        api::materialize_session(&b, &sid).await.unwrap();
+        drop(b);
+        let id = "shared-id";
+        let event = serde_json::json!({"type":"PlanProposed","plan_id":id}).to_string();
+        persist_prompt(original.path(), id, &sid, &event);
+        persist_prompt(copy.path(), id, &sid, &event);
+        let rel = format!(".latte/ui-sessions/{sid}.jsonl");
+        std::fs::create_dir_all(copy.path().join(".latte/ui-sessions")).unwrap();
+        std::fs::copy(original.path().join(&rel), copy.path().join(&rel)).unwrap();
+        let b = test_backend(&copy);
+        assert_eq!(b.sessions.read()[&sid].agent_cwd(), copy.path());
+        drop(b);
+        // Repeat without project metadata, as in older versions.
+        let log = copy.path().join(&rel);
+        let lines = std::fs::read_to_string(&log).unwrap().lines().map(|line| {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            v.as_object_mut().unwrap().remove("project_state_dir");
+            v.to_string()
+        }).collect::<Vec<_>>();
+        std::fs::write(&log, lines.join("
+")).unwrap();
+        let b = test_backend(&copy);
+        assert_eq!(b.sessions.read()[&sid].agent_cwd(), copy.path());
+        import_tasks(&b, import_req(serde_json::json!({
+            "plan_id":id, "session_id":sid, "tasks":[{"title":"copy"}]
+        }))).await.unwrap();
+        assert!(has_session_plan(original.path(), id, &sid));
+        assert!(!has_session_plan(copy.path(), id, &sid));
+        let original_backend = test_backend(&original);
+        assert_eq!(original_backend.sessions.read()[&sid].agent_cwd(), workspace.path());
     }
 
     #[tokio::test]

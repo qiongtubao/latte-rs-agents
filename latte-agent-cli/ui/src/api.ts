@@ -1553,6 +1553,8 @@ export interface ImportTask {
   priority?: number;
   labels?: string[];
   task_type?: string;
+  needs_split?: boolean;
+  outline_path?: string;
   workflow?: string;
   /** 任务涉及的输入文件/目录前缀（相对项目根）；用于上下文和调度冲突。 */
   paths?: string[];
