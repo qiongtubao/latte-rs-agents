@@ -439,6 +439,8 @@ pub(super) fn discover(
     files: &mut BTreeMap<String, Value>,
 ) -> Result<Route, String> {
     let mut context_budget = MAX_CALL_CONTEXT_BYTES;
+    let words = tokens(goal);
+    let named_short = |n: &Node| n.end.saturating_sub(n.start) < 24 && words.contains(n.name.as_str());
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
     let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
@@ -489,7 +491,7 @@ pub(super) fn discover(
         }
         // Reuse the bounded Git reads. Never fetch extra files or consult the
         // working tree just to show a branch condition.
-        if nodes[first..].iter().any(|n| callers.contains(n.name.as_str())) {
+        if nodes[first..].iter().any(|n| callers.contains(n.name.as_str()) || named_short(n)) {
             sources.insert(path, raw);
         }
     }
@@ -556,8 +558,7 @@ pub(super) fn discover(
     if !route.groups.is_empty() {
         queue.extend(profile.navigation.iter().filter_map(|s| resolve(s)));
     }
-    let words = tokens(goal);
-    for name in words.into_iter().chain(["main", "run", "start"]) {
+    for name in words.iter().copied().chain(["main", "run", "start"]) {
         if let Some(i) = resolve(name) {
             queue.push_back(i)
         }
@@ -628,6 +629,16 @@ pub(super) fn discover(
                     .filter(|(_, s)| important(s) || contextual(s))
                     .map(|(line, _)| *line);
                 if let Some(lines) = call_context(raw, n, anchors, &mut context_budget) {
+                    definition["call_context"] = lines;
+                }
+            }
+        }
+        // Outside a route profile, names and signatures alone cannot tell
+        // the planner which operation a leaf performs. Keep all its lines
+        // or none, within the same shared budget as call-site windows.
+        if route.groups.is_empty() && named_short(n) && resolve(&n.name) == Some(i) {
+            if let Some(raw) = sources.get(&n.path) {
+                if let Some(lines) = call_context(raw, n, n.start..=n.end, &mut context_budget) {
                     definition["call_context"] = lines;
                 }
             }

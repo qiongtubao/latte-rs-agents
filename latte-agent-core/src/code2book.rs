@@ -5395,6 +5395,17 @@ mod outline_repair_tests {
         (repo, revision.to_owned())
     }
 
+    #[tokio::test]
+    async fn survey_shows_named_short_implementations_from_git_before_outline_review() {
+        let (repo, _) = pinned_c_fixture();
+        let raw = survey(repo.path(), "paths=src/arena.c,src/pac.c,src/long.c -- 解释 pac_purge 和 run").await.unwrap();
+        let s: Survey = decode(&raw).unwrap();
+        let context = |path: &str| &s.files[path]["result"]["definitions"][0]["call_context"];
+        assert_eq!(context("src/pac.c")[3], "4 return 17;");
+        assert!(context("src/arena.c").is_null());
+        assert!(context("src/long.c").is_null());
+    }
+
     #[test]
     fn writer_uses_the_named_pinned_call_site_without_a_writing_dependency() {
         let (repo, revision) = pinned_c_fixture();
