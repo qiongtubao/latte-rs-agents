@@ -254,7 +254,7 @@ static PROMPTS: LazyLock<Mutex<Vec<Prompt>>> = LazyLock::new(|| Mutex::new(Vec::
 /// [`register`] 同理：用户可能在事件刚到前端就点掉，dismiss 早于
 /// 登记会留下一条僵尸快照，下次重连又弹一遍）。
 ///
-/// 同 `id` 重复登记按后者覆盖（幂等：slash 路径与 plan 工具都可能
+/// 同通道、同 `id` 重复登记按后者覆盖（幂等：slash 路径与 plan 工具都可能
 /// 对同一份清单代发）。
 ///
 /// `persist` = `Some((cwd, session_id))` 时**同时落盘**到
@@ -280,7 +280,7 @@ pub fn register_prompt(
     }
     let owned = persist.map(|(cwd, sid)| (cwd.to_path_buf(), sid.to_string()));
     let mut g = PROMPTS.lock().unwrap();
-    if let Some(slot) = g.iter_mut().find(|p| p.id == id) {
+    if let Some(slot) = g.iter_mut().find(|p| p.id == id && p.chan.same_channel(&chan)) {
         slot.event = event;
         slot.chan = chan;
         slot.persist = owned;
@@ -297,12 +297,36 @@ pub fn register_prompt(
         if let Some(pos) = g.iter().position(|p| p.chan.same_channel(&chan)) {
             // 淘汰时一并删盘，否则被挤掉的那条在重启后又会被
             // load_for_session 捞出来补发（内存里已经没有它了）。
-            if let Some((cwd, _)) = g[pos].persist.as_ref() {
-                crate::pending_ask::remove_prompt(cwd, &g[pos].id);
+            if let Some((cwd, sid)) = g[pos].persist.as_ref() {
+                crate::pending_ask::remove_session_prompt(cwd, &g[pos].id, sid);
             }
             g.remove(pos);
         } else {
             break;
+        }
+    }
+}
+
+/// Live delivery must use the same event channel as replay. A restored
+/// session without a controller may still use disk recovery, never a global
+/// waiter. Legacy callers without a session retain their original behavior.
+pub enum AnswerScope {
+    Unscoped,
+    Session(Option<broadcast::Sender<ChatEvent>>),
+}
+
+impl AnswerScope {
+    /// Distinguish a wrong tab from a missing waiter. Only the latter
+    /// should fall back to submitting the answer as a new chat message.
+    pub fn conflicts_with_waiter(&self, id: &str) -> bool {
+        PENDING.lock().unwrap().get(id).is_some_and(|p| !self.matches(&p.chan))
+    }
+
+    fn matches(&self, channel: &broadcast::Sender<ChatEvent>) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::Session(Some(owner)) => owner.same_channel(channel),
+            Self::Session(None) => false,
         }
     }
 }
@@ -314,14 +338,21 @@ pub fn register_prompt(
 /// [`crate::pending_ask::load_for_session`] 会把已处理的弹框当成待办
 /// 再弹一遍。
 pub fn dismiss_prompt(id: &str) -> bool {
+    dismiss_prompt_in(&AnswerScope::Unscoped, id)
+}
+
+pub fn dismiss_prompt_in(scope: &AnswerScope, id: &str) -> bool {
     let mut g = PROMPTS.lock().unwrap();
     let before = g.len();
-    for p in g.iter().filter(|p| p.id == id) {
-        if let Some((cwd, _)) = p.persist.as_ref() {
-            crate::pending_ask::remove_prompt(cwd, id);
+    g.retain(|p| {
+        if p.id != id || !scope.matches(&p.chan) {
+            return true;
         }
-    }
-    g.retain(|p| p.id != id);
+        if let Some((cwd, sid)) = p.persist.as_ref() {
+            crate::pending_ask::remove_session_prompt(cwd, id, sid);
+        }
+        false
+    });
     g.len() != before
 }
 
@@ -437,7 +468,15 @@ pub async fn wait_until_closed(choice_id: &str) {
 /// 投递用户答案。返回 `false` 表示没有匹配的挂起提问（已回答 / 已
 /// 超时清理 / 未知 id）——调用方应据此回 404 让前端降级。
 pub fn resolve(choice_id: &str, answer: String) -> bool {
-    match PENDING.lock().unwrap().remove(choice_id) {
+    resolve_in(&AnswerScope::Unscoped, choice_id, answer)
+}
+
+pub fn resolve_in(scope: &AnswerScope, choice_id: &str, answer: String) -> bool {
+    let mut pending = PENDING.lock().unwrap();
+    if pending.get(choice_id).is_some_and(|p| !scope.matches(&p.chan)) {
+        return false;
+    }
+    match pending.remove(choice_id) {
         Some(p) => {
             // 等待方可能已被取消（cancel/超时后 Receiver 已 drop），
             // 发送失败也视为"已送达不了"，按无挂起处理。
@@ -463,8 +502,14 @@ pub fn resolve(choice_id: &str, answer: String) -> bool {
 /// 会话）manager 问 3 题、用户答完 2 题它就启动了 4 条 workflow，剩下
 /// 2 题的答案在那些流水线跑完之后才到 —— 前面全按默认假设做了。
 pub fn resolve_one(choice_id: &str, question_id: &str, answer: String) -> Result<bool, ()> {
+    resolve_one_in(&AnswerScope::Unscoped, choice_id, question_id, answer)
+}
+
+pub fn resolve_one_in(
+    scope: &AnswerScope, choice_id: &str, question_id: &str, answer: String,
+) -> Result<bool, ()> {
     let mut g = PENDING.lock().unwrap();
-    let Some(p) = g.get_mut(choice_id) else {
+    let Some(p) = g.get_mut(choice_id).filter(|p| scope.matches(&p.chan)) else {
         return Err(());
     };
     // 单题形态没有 expected：按整体答案处理，保持既有语义。
@@ -870,6 +915,22 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn foreign_channel_cannot_contribute_to_a_partial_answer() {
+        let id = "scoped-multi-answer";
+        let (owner, _) = broadcast::channel(8);
+        let (other, _) = broadcast::channel(8);
+        let mut rx = register(id, multi_event(id, &["a", "b"]), owner.clone());
+        let scope = AnswerScope::Session(Some(owner));
+        for wrong in [AnswerScope::Session(None), AnswerScope::Session(Some(other))] {
+            assert!(resolve_one_in(&wrong, id, "a", "wrong".into()).is_err());
+            assert!(!resolve_in(&wrong, id, "wrong".into()));
+        }
+        assert_eq!(resolve_one_in(&scope, id, "b", "second".into()), Ok(false));
+        assert_eq!(resolve_one_in(&scope, id, "a", "first".into()), Ok(true));
+        assert_eq!(rx.try_recv().unwrap(), "1. first\n2. second");
     }
 
     #[tokio::test]

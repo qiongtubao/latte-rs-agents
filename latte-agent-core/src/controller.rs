@@ -6926,16 +6926,11 @@ pub fn workflow_tool_hint(cwd: &std::path::Path) -> String {
          - If not fixable or needs the user: explain the failure, the intermediate results, and the next-step options to the user, and let them decide. Never just paste the error and stop."
     )
 }
-// 进程级单调序号，保证 plan_id 全局唯一。
-static PLAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 生成全局唯一的 plan_id（`plan` 工具与 slash 命令路径的自动提案共用）。
+/// Draft paths and import markers outlive the server. Keep the numeric
+/// suffix format without reusing the first ID on every process restart.
 fn next_plan_id(role_id: &str) -> String {
-    format!(
-        "plan-{}-{}",
-        role_id,
-        PLAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
+    format!("plan-{role_id}-{}", uuid::Uuid::new_v4().as_u128())
 }
 
 /// plan 直提门禁的「已警告」记录（key = (cwd, session_id)）。放全局
@@ -13652,6 +13647,26 @@ pub(crate) mod tests {
         assert!(extract_plan_tasks("```json\n{\"tasks\": []}\n```").is_none());
         assert!(extract_plan_tasks("```json\n{\"tasks\": [{\"title\": \"  \"}]}\n```").is_none());
         assert!(extract_plan_tasks("```json\n这不是 JSON\n```").is_none());
+    }
+
+    #[test]
+    fn first_plan_id_is_distinct_across_server_restarts() {
+        const CHILD: &str = "LATTE_TEST_FIRST_PLAN_ID";
+        if std::env::var_os(CHILD).is_some() {
+            println!("first_id={}", next_plan_id("manager"));
+            return;
+        }
+        let first = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["first_plan_id_is_distinct_across_server_restarts", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            stdout.lines().find_map(|line| line.strip_prefix("first_id=plan-manager-"))
+                .expect("numeric plan id").parse::<u128>().unwrap()
+        };
+        assert_ne!(first(), first());
     }
 
     #[tokio::test]

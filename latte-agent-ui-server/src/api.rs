@@ -464,15 +464,25 @@ pub async fn delete_session(b: &UiBackend, id: &str) -> Result<(), ApiError> {
                     b.tasks.write().flip_workflow_cancel(&task_id);
                 }
             }
-            // 落盘的孤儿 ask 记录同理：按 session 归属加载，session 都
-            // 没了就不该再被补发成弹框。
-            latte_agent_core::pending_ask::remove_for_session(&b.cwd, id);
-            let agent_cwd = h.agent_cwd();
-            latte_agent_core::delegate_recovery::remove_session(&agent_cwd, id);
             h.delete_files();
-            // 该 session 的 workflow 断点 / 暂存草稿一并删除：同一任务重跑时
-            // 不该读到上一次的缓存文档。
-            latte_agent_core::workflow::remove_session_runs(&b.cwd, id);
+            let agent_cwd = h.agent_cwd();
+            // Worktrees normally link .latte to the project, but restored
+            // sessions and independent workspaces can have two state roots.
+            let remove_state = |cwd: &std::path::Path| {
+                latte_agent_core::pending_ask::remove_for_session(cwd, id);
+                latte_agent_core::delegate_recovery::remove_session(cwd, id);
+                latte_agent_core::workflow::remove_session_runs(cwd, id);
+            };
+            remove_state(&b.cwd);
+            if agent_cwd != b.cwd {
+                let shared = matches!(
+                    (b.cwd.join(".latte").canonicalize(), agent_cwd.join(".latte").canonicalize()),
+                    (Ok(project), Ok(workspace)) if project == workspace
+                );
+                if !shared {
+                    remove_state(&agent_cwd);
+                }
+            }
             // 独立工作空间（普通 session 按 id 建；fork 会继承源 session 的目录，
             // 仍有其它 session 在用时不删）。
             if !b
@@ -1043,23 +1053,26 @@ pub async fn deliver_session_choice_answer(
         return answer_delegate_recovery(b, session_id, choice_id, question_id, &answer)
             .await.unwrap_or_else(ChoiceAnswerOutcome::ResumeFailed);
     }
-    // 无论走哪条路，非阻塞补发表里的同 id 快照都该销账（内存 + 落盘
-    // 两处：重启后补发的那份只在盘上）。注意这在 `pending_ask::load`
-    // **之前** —— 非阻塞快照与阻塞 ask 记录用的是不同的 wf_id 约定
-    // （空 vs 真 wf_id），删非阻塞那份不会动到下面要读的阻塞记录。
-    //
-    // 多题时**只有收齐那一刻**才销账：提前销掉的话，用户答到一半刷新
-    // 页面就再也拿不到这个弹框，剩下的题永远答不了、等待方无限挂起。
-    if question_id.is_none() {
-        latte_agent_core::choice::dismiss_prompt(choice_id);
-    }
-    let session_cwd = match session_id {
+    use latte_agent_core::choice::{self, AnswerScope};
+    let (session_cwd, scope) = match session_id {
         Some(id) => match resolve_session(b, Some(id)) {
-            Ok(session) => session.agent_cwd(),
+            Ok(session) => (
+                session.agent_cwd(),
+                AnswerScope::Session(session.try_controller().map(|c| c.event_sender())),
+            ),
             Err(error) => return ChoiceAnswerOutcome::ResumeFailed(error),
         },
-        None => b.cwd.clone(),
+        None => (b.cwd.clone(), AnswerScope::Unscoped),
     };
+    if scope.conflicts_with_waiter(choice_id) {
+        return ChoiceAnswerOutcome::ResumeFailed(ApiError {
+            status: 409, message: "该提问不属于当前会话".into(),
+        });
+    }
+    // Multi-question prompts remain available until all answers arrive.
+    if question_id.is_none() {
+        choice::dismiss_prompt_in(&scope, choice_id);
+    }
     let persisted = [&session_cwd, &b.cwd].into_iter().find_map(|cwd| {
         latte_agent_core::pending_ask::load(cwd, choice_id)
             .filter(|record| !record.wf_id.is_empty() && session_id.is_none_or(|id| id == record.session_id))
@@ -1145,7 +1158,7 @@ pub async fn deliver_session_choice_answer(
         let Some(answer) = record.answer else {
             return ChoiceAnswerOutcome::PartiallyCollected;
         };
-        if latte_agent_core::choice::resolve(choice_id, answer) {
+        if choice::resolve_in(&scope, choice_id, answer) {
             return ChoiceAnswerOutcome::DeliveredLive;
         }
         return match spawn_workflow_resume_for_choice(
@@ -1157,19 +1170,32 @@ pub async fn deliver_session_choice_answer(
         };
     }
     if let Some(qid) = question_id {
-        match latte_agent_core::choice::resolve_one(choice_id, qid, answer.clone()) {
+        match choice::resolve_one_in(&scope, choice_id, qid, answer.clone()) {
             Ok(true) => {
-                latte_agent_core::choice::dismiss_prompt(choice_id);
+                choice::dismiss_prompt_in(&scope, choice_id);
                 return ChoiceAnswerOutcome::DeliveredLive;
             }
             Ok(false) => return ChoiceAnswerOutcome::PartiallyCollected,
             // 未知 id / 未知题号：落到下面的孤儿续跑路径去判。
             Err(()) => {}
         }
-    } else if latte_agent_core::choice::resolve(choice_id, answer.clone()) {
+    } else if choice::resolve_in(&scope, choice_id, answer.clone()) {
         return ChoiceAnswerOutcome::DeliveredLive;
     }
     ChoiceAnswerOutcome::NotFound
+}
+
+pub(crate) fn dismiss_session_prompt(b: &UiBackend, session_id: &str, prompt_id: &str) {
+    let Ok(session) = resolve_session(b, Some(session_id)) else { return };
+    let scope = latte_agent_core::choice::AnswerScope::Session(
+        session.try_controller().map(|controller| controller.event_sender()),
+    );
+    latte_agent_core::choice::dismiss_prompt_in(&scope, prompt_id);
+    let cwd = session.agent_cwd();
+    latte_agent_core::pending_ask::remove_session_prompt(&cwd, prompt_id, session_id);
+    if cwd != b.cwd {
+        latte_agent_core::pending_ask::remove_session_prompt(&b.cwd, prompt_id, session_id);
+    }
 }
 
 /// 用户已处理某个非阻塞弹框（提交选择 / 跳过 / 关掉不再需要）→ 从
@@ -5548,6 +5574,64 @@ mod workflow_resume_tests {
     }
 
     #[tokio::test]
+    async fn dismissing_same_prompt_id_is_scoped_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let id = "shared-role-prompt";
+        let a = add_session(&b, "ui-prompt-a").await;
+        let other = add_session(&b, "ui-prompt-b").await;
+        for sid in [&a, &other] {
+            let tx = session_event_sender(&b, sid).await.unwrap();
+            let event = ChatEvent::ChoiceRequested {
+                choice_id: id.into(), role_id: "manager".into(), question: sid.clone(),
+                multi: false, layout: String::new(), allow_upload: false, wait: false,
+                options: vec![], document_path: String::new(), document_markdown: String::new(),
+                questions: vec![],
+            };
+            latte_agent_core::choice::register_prompt(id, event, tx, Some((dir.path(), sid)));
+        }
+        let peer = session_event_sender(&b, &other).await.unwrap();
+        dismiss_session_prompt(&b, &a, id);
+        assert!(pending_dialog_events_json(&b, &a).await.unwrap().is_empty());
+        assert_eq!(latte_agent_core::choice::pending_prompts_for_channel(&peer).len(), 1);
+        latte_agent_core::choice::clear_prompts_for_channel(&peer);
+        assert_eq!(pending_dialog_events_json(&b, &other).await.unwrap().len(), 1);
+        dismiss_session_prompt(&b, &other, id);
+        assert!(pending_dialog_events_json(&b, &other).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn answering_from_another_session_preserves_live_choices_and_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let owner = add_session(&b, "ui-choice-owner").await;
+        let other = add_session(&b, "ui-choice-other").await;
+        let tx = session_event_sender(&b, &owner).await.unwrap();
+        for (choice, question) in [("scoped-live-single", None), ("scoped-live-part", Some("q1"))] {
+            let event = ChatEvent::ChoiceRequested {
+                choice_id: choice.into(), role_id: "manager".into(), question: "test".into(),
+                multi: false, layout: String::new(), allow_upload: false, wait: true,
+                options: vec![], document_path: String::new(), document_markdown: String::new(),
+                questions: vec![],
+            };
+            let mut rx = latte_agent_core::choice::register(choice, event.clone(), tx.clone());
+            latte_agent_core::choice::register_prompt(choice, event, tx.clone(), None);
+            let result = deliver_session_choice_answer(
+                &b, Some(&other), choice, question, "wrong".into(),
+            ).await;
+            assert!(matches!(result, ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, .. })));
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            assert_eq!(latte_agent_core::choice::pending_prompts_for_channel(&tx).len(), 1);
+            let result = deliver_session_choice_answer(
+                &b, Some(&owner), choice, question, "right".into(),
+            ).await;
+            assert!(matches!(result, ChoiceAnswerOutcome::DeliveredLive));
+            assert_eq!(rx.try_recv().unwrap(), "right");
+            assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn failed_session_publish_does_not_submit_chat_or_claim_preview() {
         let dir = tempfile::tempdir().unwrap();
         let b = make_backend(dir.path());
@@ -6225,6 +6309,42 @@ mod workflow_resume_tests {
             b.tasks.write().take_workflow_cancel(task_id).is_some(),
             "flip 不应移除旗标"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_session_cleans_both_state_roots_without_touching_shared_runs() {
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let b = make_backend(project.path());
+        let roots = [project.path(), workspace.path()];
+        for sid in ["ui-owner", "ui-peer"] {
+            let h = crate::sessions::create_session_handle(
+                sid.into(), "manager", &b.merged, &b.resolver, project.path(),
+                Some(workspace.path()), None, None, &b.subsession_store,
+            ).await.unwrap();
+            b.sessions.write().insert(sid.into(), Arc::new(h));
+            for cwd in roots {
+                let run = format!("wf-{sid}");
+                let runs = cwd.join(".latte/workflow-runs");
+                std::fs::create_dir_all(runs.join("delegates").join(sid)).unwrap();
+                std::fs::write(runs.join(format!("{run}.jsonl")), serde_json::json!({
+                    "type":"meta", "wf_id":run, "workflow_name":"learn",
+                    "topic":"test", "started_at":1, "session_id":sid
+                }).to_string()).unwrap();
+                latte_agent_core::pending_ask::persist(
+                    cwd, &format!("choice-{sid}"), sid, &run, "tutor", "test", "{}",
+                ).unwrap();
+            }
+        }
+        delete_session(&b, "ui-owner").await.unwrap();
+        for cwd in roots {
+            let runs = cwd.join(".latte/workflow-runs");
+            for (sid, keep) in [("ui-owner", false), ("ui-peer", true)] {
+                assert_eq!(runs.join(format!("wf-{sid}.jsonl")).exists(), keep);
+                assert_eq!(runs.join("delegates").join(sid).exists(), keep);
+                assert_eq!(latte_agent_core::pending_ask::load(cwd, &format!("choice-{sid}")).is_some(), keep);
+            }
+        }
     }
 
     /// **删除** session 必须和 abort 一样掐掉它的 workflow。

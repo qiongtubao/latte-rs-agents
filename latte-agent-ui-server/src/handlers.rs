@@ -230,6 +230,7 @@ pub(crate) async fn chat_choice_answer(
 /// `POST /api/chat/prompt-dismiss` 的请求体。
 #[derive(Deserialize)]
 pub(crate) struct PromptDismissRequest {
+    session_id: Option<String>,
     /// ask 的 `choice_id` 或 plan 的 `plan_id`。
     prompt_id: String,
 }
@@ -241,7 +242,11 @@ pub(crate) async fn chat_prompt_dismiss(
     State(state): State<AppState>,
     Json(req): Json<PromptDismissRequest>,
 ) -> StatusCode {
-    api::dismiss_prompt(&state.backend, &req.prompt_id);
+    if let Some(sid) = req.session_id {
+        api::dismiss_session_prompt(&state.backend, &sid, &req.prompt_id);
+    } else {
+        api::dismiss_prompt(&state.backend, &req.prompt_id);
+    }
     StatusCode::OK
 }
 

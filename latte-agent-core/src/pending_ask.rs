@@ -1039,15 +1039,27 @@ pub fn remove_for_session(cwd: &Path, session_id: &str) {
     }
 }
 
+/// A role-local prompt ID may repeat in another session. Check the record
+/// itself, including for legacy files whose names have no session suffix.
+pub fn remove_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) {
+    let Some(path) = path_for_prompt(cwd, choice_id, session_id) else { return };
+    for file in [path, dir(cwd).join(format!("{choice_id}.prompt.json"))] {
+        let owned = std::fs::read(&file).ok()
+            .and_then(|bytes| serde_json::from_slice::<PendingAsk>(&bytes).ok())
+            .is_some_and(|rec| rec.wf_id.is_empty() && rec.session_id == session_id && rec.choice_id == choice_id);
+        if owned {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 /// 删掉一条**非阻塞弹框**落盘记录（幂等）。用户处理完弹框
 /// （提交 / 跳过 / 导入清单）后调用。
 ///
 /// 与 [`remove`] 分开：两者文件名不同（见 [`path_for_prompt`]），
 /// 混用会误删另一类记录。
 ///
-/// 销账按 `choice_id` 抹掉**全部** session 变体：内存表
-/// [`crate::choice::PROMPTS`] 本来就是按 choice_id 全局销账的（同 id
-/// 只保留一份快照），盘上保持一致；旧版二进制留下的无 sid 文件名
+/// 仅用于不带会话信息的旧调用方，按 choice_id 清理全部变体。旧版无 sid 文件名
 /// （`{choice_id}.prompt.json`）一并清掉，免得重启后冒出僵尸弹框。
 pub fn remove_prompt(cwd: &Path, choice_id: &str) {
     if !safe_id(choice_id) {

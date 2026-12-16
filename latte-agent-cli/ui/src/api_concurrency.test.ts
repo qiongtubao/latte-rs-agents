@@ -141,6 +141,35 @@ describe("prompt-dismissed 跨 tab 通知", () => {
   // 「另一 tab 真实收到」是 BroadcastChannel 在浏览器的行为——jsdom +
   // fake timers 下不可靠。这里只验证 POST + 监听器注册这两段（决定
   // 跨 tab 同步能不能成立），跨实例 broadcast 留给人工/E2E 测。
+  it("同编号弹框只在原会话跨标签页关闭", async () => {
+    const post = vi.fn();
+    let receive: (event: { data: unknown }) => void = () => {};
+    vi.stubGlobal("BroadcastChannel", class {
+      postMessage = post;
+      set onmessage(fn: typeof receive) { receive = fn; }
+    });
+    try {
+      const { api, transport } = await importFresh();
+      const calls: Call[] = [];
+      installTransport(transport, calls);
+      api.persistSessionId("sess-a");
+      const listener = vi.fn();
+      const unsubscribe = api.onPromptDismissed(listener);
+      receive({ data: { sessionId: "sess-b", promptId: "same" } });
+      expect(listener).not.toHaveBeenCalled();
+      receive({ data: { sessionId: "sess-a", promptId: "same" } });
+      expect(listener).toHaveBeenCalledWith("same");
+      const request = api.dismissPrompt("same");
+      api.persistSessionId("sess-b");
+      await request;
+      expect(calls.at(-1)?.body).toEqual({ session_id: "sess-a", prompt_id: "same" });
+      expect(post).toHaveBeenCalledWith({ sessionId: "sess-a", promptId: "same" });
+      unsubscribe();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("dismissPrompt 走 POST /api/chat/prompt-dismiss", async () => {
     const { api, transport } = await importFresh();
     const calls: Call[] = [];

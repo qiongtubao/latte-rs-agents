@@ -6094,11 +6094,28 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
     let Ok(entries) = std::fs::read_dir(checkpoint_dir(cwd)) else {
         return 0;
     };
-    let needle = format!("\"session_id\":\"{session_id}\"");
+    // Parse only the identity fields so older metadata remains readable.
+    // Nested references to another session do not establish ownership.
+    #[derive(Deserialize)]
+    struct Identity {
+        #[serde(rename = "type")]
+        kind: String,
+        wf_id: String,
+        session_id: String,
+    }
+    if session_id.is_empty() {
+        return 0;
+    }
     let mut removed = 0;
     for e in entries.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(wf_id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if wf_id == "." || validate_checkpoint_id(wf_id).is_err()
+            || !e.file_type().is_ok_and(|ty| ty.is_file())
+        {
             continue;
         }
         let mut first = String::new();
@@ -6106,20 +6123,19 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
             .ok()
             .map(std::io::BufReader::new)
             .and_then(|mut r| std::io::BufRead::read_line(&mut r, &mut first).ok())
-            .is_some_and(|_| first.contains(&needle));
+            .and_then(|_| serde_json::from_str::<Identity>(&first).ok())
+            .is_some_and(|meta| {
+                meta.kind == "meta" && meta.wf_id == wf_id && meta.session_id == session_id
+            });
         if !owned {
             continue;
         }
-        if let Some(wf_id) = path.file_stem().and_then(|s| s.to_str()) {
+        if std::fs::remove_file(&path).is_ok() {
             let _ = std::fs::remove_dir_all(cwd.join(".latte").join("staging").join(wf_id));
             crate::staging::Staging::remove_publication(cwd, wf_id);
             crate::step_journal::remove_root(cwd, wf_id);
-        }
-        if std::fs::remove_file(&path).is_ok() {
             let _ = std::fs::remove_file(path.with_extension("retired"));
-            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                let _ = std::fs::remove_file(crate::pending_ask::delivery_path(cwd, id));
-            }
+            let _ = std::fs::remove_file(crate::pending_ask::delivery_path(cwd, wf_id));
             removed += 1;
         }
     }
@@ -19663,6 +19679,29 @@ mod remove_session_runs_tests {
         assert_eq!(third, "wf-same-name-102");
         assert_eq!(crate::step_journal::workflow_name_of(&third), "same-name");
         assert_eq!(std::fs::read_to_string(checkpoint_path(cwd, &first)).unwrap(), "existing data");
+    }
+
+    #[test]
+    fn session_cleanup_requires_matching_top_level_checkpoint_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(checkpoint_dir(cwd)).unwrap();
+        for (id, meta) in [
+            ("wf-own", r#"{"type":"meta","wf_id":"wf-own","session_id": "s1"}"#),
+            ("wf-other", r#"{"type":"meta","wf_id":"wf-other","session_id":"s2","nested":{"session_id":"s1"}}"#),
+            ("wf-mismatch", r#"{"type":"meta","wf_id":"wf-other","session_id":"s1"}"#),
+            ("wf-step", r#"{"type":"step","wf_id":"wf-step","session_id":"s1"}"#),
+            ("wf-truncated", r#"{"type":"meta","wf_id":"wf-truncated","session_id":"s1""#),
+        ] {
+            std::fs::write(checkpoint_path(cwd, id), meta).unwrap();
+            std::fs::create_dir_all(cwd.join(".latte/staging").join(id)).unwrap();
+        }
+        assert_eq!(remove_session_runs(cwd, "s1"), 1);
+        assert!(!checkpoint_path(cwd, "wf-own").exists());
+        for id in ["wf-other", "wf-mismatch", "wf-step", "wf-truncated"] {
+            assert!(checkpoint_path(cwd, id).exists());
+            assert!(cwd.join(".latte/staging").join(id).exists());
+        }
     }
 
     #[test]
