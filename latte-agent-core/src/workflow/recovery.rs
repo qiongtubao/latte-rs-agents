@@ -64,6 +64,12 @@ impl CheckpointLog {
                     }
                 }
             }
+            for feedback in state.branch_retries.values() {
+                append(CheckpointRecord::BranchRetry {
+                    wf_id: id.clone(),
+                    feedback: feedback.clone(),
+                })?;
+            }
             if !state.retry_pending.is_empty() {
                 append(CheckpointRecord::SerialRetry {
                     wf_id: id.clone(),

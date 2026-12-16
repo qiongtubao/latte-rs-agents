@@ -5949,6 +5949,11 @@ enum CheckpointRecord {
         pending: BTreeSet<String>,
         feedback: Option<CheckpointFailure>,
     },
+    /// Independent DAG branches may each have an outstanding correction.
+    BranchRetry {
+        wf_id: String,
+        feedback: CheckpointFailure,
+    },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
     /// but does not copy the old terminal record into the new run.
@@ -6087,6 +6092,7 @@ pub struct CheckpointState {
     last_failure: Option<CheckpointFailure>,
     // Inherited obligations are not a terminal failure of this run.
     retry_pending: BTreeSet<String>,
+    branch_retries: HashMap<String, CheckpointFailure>,
     retry_feedback: Option<CheckpointFailure>,
     /// Meta 里的 session。旧文件没有这一栏。
     session_id: Option<String>,
@@ -6307,6 +6313,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
     let mut retry_pending = BTreeSet::new();
+    let mut branch_retries = HashMap::new();
     let mut retry_feedback: Option<CheckpointFailure> = None;
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut rework_routes = HashMap::new();
@@ -6336,6 +6343,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::BranchRetry { wf_id, .. }
             | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
@@ -6379,6 +6387,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
+                branch_retries.remove(&step_id);
                 retry_pending.remove(&step_id);
                 if retry_feedback.as_ref().and_then(|f| f.step_id.as_ref()) == Some(&step_id) {
                     retry_feedback = None;
@@ -6414,6 +6423,11 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // 后写覆盖：同一问题被问了两次（重试）时保留最后一次
                 // 的回答。
                 answers.insert(question, answer);
+            }
+            CheckpointRecord::BranchRetry { feedback, .. } => {
+                if let Some(id) = &feedback.step_id {
+                    branch_retries.insert(id.clone(), feedback);
+                }
             }
             CheckpointRecord::SerialRetry { pending, feedback, .. } => {
                 retry_pending = pending;
@@ -6518,6 +6532,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         fan_out_inputs,
         failed_fan_out,
         fan_out_positions,
+        branch_retries,
         retry_pending,
         retry_feedback,
         last_failure,
@@ -12500,6 +12515,13 @@ async fn run_workflow_inner(
             }
         }
         if uses_dag {
+            // Copy feedback separately from terminal status. Only a new
+            // failure of the same branch supersedes its earlier correction.
+            if let Some(failure) = &state.last_failure {
+                if let Some(id) = &failure.step_id {
+                    state.branch_retries.insert(id.clone(), failure.clone());
+                }
+            }
             let mut invalid = dag_invalidated_steps(wf, &state);
             let failure_step = state.last_failure.as_ref().and_then(|failure| failure.step_id.clone());
             // Retain rejected gates as feedback receipts, never as completed work.
@@ -18826,7 +18848,7 @@ async fn run_workflow_dag(
         }
     }
 
-    let mut resume_failure = resume.and_then(|state| state.last_failure.clone());
+    let mut branch_retries = resume.map(|state| state.branch_retries.clone()).unwrap_or_default();
 
     for round in 0..wf.effective_max_rounds() {
         let mut pending_feedback = resume.filter(|_| round == 0 && rework::repair_dag_shape(wf))
@@ -19104,13 +19126,7 @@ async fn run_workflow_dag(
                         ),
                     });
                 }
-                let step_resume_failure = if resume_failure.as_ref().is_some_and(|failure| {
-                    failure.step_id.as_deref() == Some(wf.steps[idx].id.as_str())
-                }) {
-                    resume_failure.take()
-                } else {
-                    None
-                };
+                let step_resume_failure = branch_retries.remove(&wf.steps[idx].id);
                 let tolerate = wf.steps[idx]
                     .fan_out
                     .as_ref()
@@ -26040,6 +26056,36 @@ depends_on = ["b"]
             let body = String::from_utf8_lossy(&req.body);
             assert!(!body.contains("任务A"), "step a 不应重跑: {body}");
         }
+
+        let repair = "断点续跑定向返修";
+        assert!(String::from_utf8_lossy(&requests[0].body).contains(repair));
+        assert!(!String::from_utf8_lossy(&requests[1].body).contains(repair));
+
+        // Interrupt the successor before b, then after b. Inherited failure
+        // details belong to b alone and expire with its completion.
+        let root = dir.path();
+        let path = std::fs::read_dir(checkpoint_dir(root)).unwrap().flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")
+                && path != &checkpoint_path(root, &wf_id))
+            .unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for (step, expected) in [("b", 2), ("c", 1)] {
+            let prefix: String = raw.lines().take_while(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["type"] != "step" || row["step_id"] != step
+            }).map(|line| format!("{line}\n")).collect();
+            std::fs::write(&path, prefix).unwrap();
+            let before = server2.received_requests().await.unwrap().len();
+            run_workflow_resume(&wf, "", &ctx2, id).await.unwrap();
+            let calls = server2.received_requests().await.unwrap();
+            assert_eq!(calls.len() - before, expected);
+            for call in &calls[before..] {
+                let body = String::from_utf8_lossy(&call.body);
+                assert_eq!(body.contains(repair), body.contains("任务B"), "cut before {step}");
+            }
+        }
     }
 
     /// fan_out：章节数（7）> 引擎并发度（4）时，每个章节都被引擎派发恰好一次，
@@ -26170,6 +26216,41 @@ task = "JOIN {{recovered}} {{saved_peer}}"
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(String::from_utf8_lossy(&requests[0].body).contains("RETRY_FAILED initial"));
+
+        // A different branch failed during a retry. Preserve both corrections
+        // through a second snapshot without leaking either into the join.
+        let id = "wf-old_peer-200";
+        let log = CheckpointLog::new(cwd.path(), id, &wf.name, "topic", [], None);
+        log.record_step("prep", None, "prepared");
+        append_checkpoint(cwd.path(), id, &CheckpointRecord::BranchRetry {
+            wf_id: id.into(),
+            feedback: CheckpointFailure {
+                step_id: Some("failed".into()), role: Some("worker".into()),
+                reason: "first correction".into(), tokens_used: None, failed_at: 1,
+            },
+        });
+        let copy = CheckpointLog::resume_for_test(
+            cwd.path(), "wf-old_peer-201", &load_checkpoint(cwd.path(), id).unwrap(),
+        );
+        copy.record_failure(Some("peer"), Some("worker"), "second correction", None);
+        let retry = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("done")))
+            .mount(&retry).await;
+        let (ctx, _) = test_ctx_at(test_config_at(&retry.uri()), cwd.path().into());
+        let blocked = run_workflow_resume(&wf, "", &ctx, &copy.wf_id).await.unwrap_err();
+        assert!(blocked.contains("peer") && blocked.contains("执行证据"), "{blocked}");
+        assert!(retry.received_requests().await.unwrap().is_empty());
+        let mut read_only = wf.clone();
+        read_only.steps.iter_mut().find(|step| step.id == "peer").unwrap().tools = vec!["read".into()];
+        run_workflow_resume(&read_only, "", &ctx, &copy.wf_id).await.unwrap();
+        let calls = retry.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 3);
+        for call in &calls {
+            let body = String::from_utf8_lossy(&call.body);
+            assert_eq!(body.contains("first correction"), body.contains("RETRY_FAILED"));
+            assert_eq!(body.contains("second correction"), body.contains("NEVER_REPLAY_PEER"));
+        }
 
         // A malformed complete row is not a torn append.
         {
