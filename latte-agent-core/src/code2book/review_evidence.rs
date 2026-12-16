@@ -1,4 +1,4 @@
-//! Reuse adjacent pinned excerpts and prefetch complete, bounded definitions.
+//! Reuse pinned excerpts and prefetch bounded definitions or verified call sites.
 use super::*;
 
 // Within one draft the normalized request is its own replay-stable key.
@@ -128,72 +128,120 @@ fn already_shown(entry: &Value, source: &Source) -> bool {
 // Join a forward call with a direct caller hint for another reviewed entry.
 // Hints nominate candidates only. Recheck both the definition and its outgoing
 // call against the pinned tree before spending any of the excerpt budget.
+type CallSites<'a> = BTreeSet<(&'a str, usize, &'a str)>;
+
+struct VerifiedLink {
+    windows: Vec<Source>,
+    raw: String,
+}
+
 struct Links<'a> {
-    hints: BTreeMap<&'a str, &'a Value>,
-    attempts: usize,
+    hints: BTreeMap<&'a str, CallSites<'a>>,
+    // The pinned revision and hints are fixed for this prefetch. Both hits
+    // and misses count once per symbol, even across multiple article roots.
+    checked: BTreeMap<String, Option<VerifiedLink>>,
     deadline: tokio::time::Instant,
 }
 
 impl<'a> Links<'a> {
     fn new(evidence: &'a BTreeMap<String, Value>) -> Self {
-        let mut hints = BTreeMap::new();
+        let mut hints = BTreeMap::<_, CallSites>::new();
         for entry in evidence.values() {
             for hint in entry["caller_hints"].as_array().into_iter().flatten() {
-                if hint["depth"] == 1 && hint["callee"] == entry["source"]["symbol"] {
-                    if let Some(name) = hint["caller"].as_str() {
-                        hints.insert(name, hint);
+                if hint["depth"] != 1 || hint["callee"] != entry["source"]["symbol"] {
+                    continue;
+                }
+                if let (Some(name), Some(path), Some(line), Some(callee)) = (
+                    hint["caller"].as_str(),
+                    hint["path"].as_str(),
+                    hint["line"].as_u64().and_then(|n| usize::try_from(n).ok()),
+                    hint["callee"].as_str(),
+                ) {
+                    if line > 0 && safe_path(path) && identifier(callee) {
+                        hints.entry(name).or_default().insert((path, line, callee));
                     }
                 }
             }
         }
         Self {
             hints,
-            attempts: 2,
+            checked: BTreeMap::new(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2),
         }
     }
 
-    async fn verified(
-        &mut self,
-        cwd: &Path,
-        revision: &str,
-        name: &str,
-    ) -> Option<(Source, String)> {
-        let hint = *self.hints.get(name)?;
-        if self.attempts == 0 || tokio::time::Instant::now() >= self.deadline {
-            return None;
+    async fn verified(&mut self, cwd: &Path, revision: &str, name: &str) -> Option<&VerifiedLink> {
+        let hints = self.hints.get(name)?;
+        if !self.checked.contains_key(name) {
+            if self.checked.len() >= 2 || tokio::time::Instant::now() >= self.deadline {
+                return None;
+            }
+            let link =
+                tokio::time::timeout_at(self.deadline, verify_link(cwd, revision, name, hints))
+                    .await
+                    .ok()
+                    .flatten();
+            self.checked.insert(name.into(), link);
         }
-        self.attempts -= 1;
-        let request = EvidenceRequest {
-            article: String::new(),
-            symbol: name.into(),
-            path: None,
-            lines: None,
-            anchor: None,
-        };
-        let source = tokio::time::timeout_at(
-            self.deadline,
-            resolve_definition(cwd, revision, &request, true),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        if hint["path"] != source.path || source.end - source.start >= 2 * MAX_EXCERPT {
-            return None;
-        }
-        let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
-        let sites = symbols::index("c", &raw).ok()?;
-        sites
-            .iter()
-            .any(|call| {
-                call.kind == Kind::Call
-                    && call.start >= source.start
-                    && call.end <= source.end
-                    && hint["line"] == call.start
-                    && hint["callee"] == call.name
-            })
-            .then_some((source, raw))
+        self.checked.get(name)?.as_ref()
     }
+}
+
+async fn verify_link(
+    cwd: &Path,
+    revision: &str,
+    name: &str,
+    hints: &CallSites<'_>,
+) -> Option<VerifiedLink> {
+    let request = EvidenceRequest {
+        article: String::new(),
+        symbol: name.into(),
+        path: None,
+        lines: None,
+        anchor: None,
+    };
+    // A hinted path must not disambiguate duplicate definitions by itself.
+    let source = resolve_definition(cwd, revision, &request, true)
+        .await
+        .ok()?;
+    if !hints.iter().any(|(path, _, _)| *path == source.path) {
+        return None;
+    }
+    let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
+    let sites = symbols::index("c", &raw).ok()?;
+    let mut windows: Vec<Source> = Vec::new();
+    for call in sites.iter().filter(|call| {
+        call.kind == Kind::Call
+            && call.start >= source.start
+            && call.end <= source.end
+            && hints.contains(&(source.path.as_str(), call.start, call.name.as_str()))
+    }) {
+        if source.end - source.start < 2 * MAX_EXCERPT {
+            windows.push(source.clone());
+            break;
+        }
+        // Long dispatchers rarely fit in the neighbor budget. Keep complete
+        // calls plus nearby guards, with the original definition span intact.
+        if call.end - call.start >= MAX_EXCERPT {
+            continue;
+        }
+        let context = ((MAX_EXCERPT - (call.end - call.start + 1)) / 2).min(4);
+        let start = call.start.saturating_sub(context).max(source.start);
+        let end = (call.end + context).min(source.end);
+        if let Some(last) = windows.last_mut() {
+            if start <= last.end + 1 && end.max(last.end) - last.start.min(start) < MAX_EXCERPT {
+                last.start = last.start.min(start);
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        windows.push(Source {
+            start,
+            end,
+            ..source.clone()
+        });
+    }
+    (!windows.is_empty()).then_some(VerifiedLink { windows, raw })
 }
 
 fn local_definition(path: &str, sites: &[symbols::Site], name: &str) -> Option<Source> {
@@ -279,10 +327,6 @@ pub(super) async fn prefetch_neighbors(
             if *remaining == 0 {
                 return;
             }
-            if matches!(pass, Pass::Link) && links.attempts == 0 {
-                level.push((article, root));
-                continue;
-            }
             let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -314,19 +358,16 @@ pub(super) async fn prefetch_neighbors(
                     }
                 }
                 for (name, via) in paths {
-                    if !links
-                        .hints
-                        .get(name)
-                        .is_some_and(|hint| hint["path"] != root.path)
+                    // Short local functions already participate in the ordinary
+                    // breadth-first pass. Reserve lookups for missing evidence.
+                    if !links.hints.contains_key(name)
+                        || local_definition(&root.path, sites, name).is_some()
                     {
                         continue;
                     }
-                    let Some((target, text)) = links.verified(cwd, revision, name).await else {
+                    let Some(link) = links.verified(cwd, revision, name).await else {
                         continue;
                     };
-                    if target.path == root.path || present(entry, entries, &target) {
-                        continue;
-                    }
                     // Never leave half of a speculative chain in the checkpoint.
                     let mut batch = Vec::new();
                     let mut left = *remaining;
@@ -349,7 +390,26 @@ pub(super) async fn prefetch_neighbors(
                             continue;
                         }
                     }
-                    if append_windows(&text, target, &mut batch, &mut left).unwrap_or(false) {
+                    let via_len = batch.len();
+                    for target in &link.windows {
+                        let whole = target.definition.as_ref().is_some_and(|span| {
+                            span.start == target.start && span.end == target.end
+                        });
+                        if (whole && present(entry, entries, target))
+                            || entry.is_some_and(|e| already_shown(e, target))
+                            || contiguous_end(
+                                entries,
+                                &target.path,
+                                &target.symbol,
+                                target.start,
+                                target.definition.as_ref(),
+                            ) >= target.end
+                        {
+                            continue;
+                        }
+                        let _ = append_windows(&link.raw, target.clone(), &mut batch, &mut left);
+                    }
+                    if batch.len() > via_len {
                         entries.extend(batch);
                         *remaining = left;
                         // After a verified link, leave a quarter of the draft
@@ -533,6 +593,127 @@ pub(super) fn complete_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edge(path: &str, callee: &str, line: usize) -> Value {
+        json!({"source":{"symbol":callee},"caller_hints":[
+            {"depth":1,"path":path,"caller":"bridge","callee":callee,"line":line}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn long_bridge_keeps_distinct_verified_calls_and_ignores_stale_hints() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let mut lines = vec!["    ;"; 80];
+        lines[0] = "static inline void bridge(void) {";
+        lines[10] = "    first(";
+        lines[11] = "        42);";
+        lines[34] = "    /* fake(); */";
+        lines[65] = "    second();";
+        lines[79] = "}";
+        let branch = lines.join("\n") + "\nvoid local_entry(void) { bridge(); }";
+        std::fs::write(cwd.join("branch.h"), branch).unwrap();
+        std::fs::write(cwd.join("root.c"), "void entry(void) { bridge(); }").unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "snapshot",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(cwd.join("branch.h"), "void bridge(void) { changed(); }").unwrap();
+        let root = Source {
+            path: "root.c".into(),
+            symbol: "entry".into(),
+            start: 1,
+            end: 1,
+            definition: Some(Definition { start: 1, end: 1 }),
+        };
+        let evidence = BTreeMap::from([
+            ("a".into(), edge("branch.h", "first", 11)),
+            ("b".into(), edge("branch.h", "second", 66)),
+            ("c".into(), edge("branch.h", "first", 11)),
+            ("d".into(), edge("branch.h", "fake", 35)),
+            ("e".into(), edge("wrong.h", "second", 66)),
+        ]);
+        let local = Source {
+            path: "branch.h".into(),
+            symbol: "local_entry".into(),
+            start: 81,
+            end: 81,
+            definition: Some(Definition { start: 81, end: 81 }),
+        };
+        // A stale candidate cannot exhaust the two-symbol lookup budget
+        // just because several articles reference the same name.
+        let mut probes = evidence.clone();
+        let mut stale = edge("missing.h", "first", 11);
+        stale["caller_hints"][0]["caller"] = json!("absent");
+        probes.insert("missing".into(), stale);
+        let mut links = Links::new(&probes);
+        for _ in 0..2 {
+            assert!(links
+                .verified(cwd, revision.trim(), "absent")
+                .await
+                .is_none());
+        }
+        assert!(links
+            .verified(cwd, revision.trim(), "bridge")
+            .await
+            .is_some());
+        assert_eq!(links.checked.len(), 2);
+
+        for origin in [root, local] {
+            let mut snippets = json!({"page":[]});
+            let mut remaining = MAX_REVIEW_NEIGHBOR_BYTES;
+            for _ in 0..2 {
+                prefetch_neighbors(
+                    cwd,
+                    revision.trim(),
+                    vec![("page".into(), origin.clone())],
+                    &evidence,
+                    snippets.as_object_mut().unwrap(),
+                    &mut remaining,
+                )
+                .await;
+                let entries = snippets["page"].as_array().unwrap();
+                assert_eq!(entries.len(), 2, "{entries:?}");
+                for (item, line) in entries.iter().zip([11, 66]) {
+                    let source: Source = serde_json::from_value(item["source"].clone()).unwrap();
+                    assert!(source.start <= line && source.end >= line);
+                    assert!(source.end - source.start < MAX_EXCERPT);
+                    assert_eq!(item["kind"], "body_range");
+                    assert_eq!(
+                        item["code"],
+                        json!(excerpt(cwd, revision.trim(), &source).unwrap())
+                    );
+                }
+                assert!(entries[0]["code"].to_string().contains("42);"));
+                assert!(!covered_request(
+                    &EvidenceRequest {
+                        article: "page".into(),
+                        path: Some("branch.h".into()),
+                        symbol: "bridge".into(),
+                        lines: None,
+                        anchor: None,
+                    },
+                    &snippets
+                ));
+                assert_eq!(
+                    MAX_REVIEW_NEIGHBOR_BYTES - remaining,
+                    compact(&snippets["page"]).unwrap().len() - 1
+                );
+            }
+        }
+    }
 
     #[test]
     fn pending_checkpoint_and_withdrawals_reject_inconsistent_data() {

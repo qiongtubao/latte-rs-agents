@@ -3452,7 +3452,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":2,"revision":revision,"roots":roots});
+    let key = json!({"version":3,"revision":revision,"roots":roots});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -3501,6 +3501,9 @@ async fn caller_hints(
             .or_default()
             .insert(root.clone());
     }
+    const FILES_PER_DEPTH: usize = 12;
+    const DIRECT_EXTRA: usize = 4;
+    let mut borrowed = 0;
     let mut budget = 8192usize;
     let mut visited = HashSet::new();
     for depth in 1..=5 {
@@ -3533,10 +3536,45 @@ async fn caller_hints(
             )
         });
         let mut next = BTreeMap::<String, BTreeSet<String>>::new();
-        if files.len() > 12 {
-            limits.insert("files");
-        }
-        for path in files.into_iter().take(12) {
+        // A popular symbol can fill every slot with matches from src/ and
+        // hide the only caller of a different root. Borrow from depth two
+        // only for still-uncovered roots, without raising the total file cap.
+        let limit = match depth {
+            1 => FILES_PER_DEPTH + DIRECT_EXTRA,
+            2 => FILES_PER_DEPTH - borrowed,
+            _ => FILES_PER_DEPTH,
+        };
+        let mut files = VecDeque::from(files);
+        let mut missing = BTreeSet::new();
+        for index in 0..limit {
+            if files.is_empty() {
+                break;
+            }
+            if index == FILES_PER_DEPTH {
+                limits.insert("files");
+                missing.extend(
+                    frontier.keys().filter(|name| hints.get(*name).is_none_or(Vec::is_empty)).cloned()
+                );
+                if missing.is_empty() || budget < 100 {
+                    break;
+                }
+                if files.len() > DIRECT_EXTRA {
+                    let pattern = format!(
+                        r"(^|[^[:alnum:]_])({})[[:space:]]*\(",
+                        missing.iter().cloned().collect::<Vec<_>>().join("|")
+                    );
+                    let Ok(paths) = pinned_matching_paths(cwd, revision, &pattern, false, &[]).await else {
+                        limits.insert("query_error");
+                        break;
+                    };
+                    let targeted: HashSet<_> = paths.into_iter().collect();
+                    files.retain(|path| targeted.contains(path));
+                }
+            }
+            let Some(path) = files.pop_front() else { break };
+            if index >= FILES_PER_DEPTH {
+                borrowed += 1;
+            }
             let Ok(raw) = source_text(cwd, revision, &path) else {
                 limits.insert("source_error");
                 continue;
@@ -3554,7 +3592,8 @@ async fn caller_hints(
                 .collect::<Vec<_>>();
             for (i, call) in sites
                 .iter()
-                .filter(|s| s.kind == Kind::Call && frontier.contains_key(&s.name))
+                .filter(|s| s.kind == Kind::Call && frontier.contains_key(&s.name)
+                    && (missing.is_empty() || missing.contains(&s.name)))
                 .enumerate()
             {
                 if i == 48 {
@@ -3625,6 +3664,9 @@ async fn caller_hints(
                         .insert(root.clone());
                 }
             }
+        }
+        if !files.is_empty() {
+            limits.insert("files");
         }
         if depth == 5 && !next.is_empty() {
             limits.insert("depth");
@@ -5447,6 +5489,35 @@ mod outline_repair_tests {
         book.outline.parts[0].chapters[0].articles[0].source.end = 4;
         m.coverage.as_mut().unwrap().condition = "从 other_forward 调用".into();
         assert!(caller_context(cwd,&book,&m).is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_callers_get_a_bounded_second_search_before_deeper_hops() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        for i in 0..20 {
+            std::fs::write(cwd.join(format!("src/f{i}.c")),
+                format!("void many{i}(void) {{ common(); }}")).unwrap();
+        }
+        std::fs::write(cwd.join("runner.cpp"), "int main() { return rare(); }").unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(cwd, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let roots = vec!["common".to_string(), "rare".to_string()];
+        let stale = json!({"$graph":{
+            "key":{"version":2,"revision":revision.trim(),"roots":roots},
+            "retry":false,"covered":0
+        }}).to_string();
+        let (hints, report) = review_graph(cwd, revision.trim(), roots, Some(&stale)).await;
+        assert_eq!(report["cached"], false);
+        assert_eq!(report["covered"], 2);
+        assert_eq!(hints["rare"][0]["caller"], "main");
+        assert_eq!(hints["rare"][0]["path"], "runner.cpp");
+        assert_eq!(hints["common"].len(), 3);
+        assert!(report["limits"].as_array().unwrap().contains(&json!("files")));
     }
 
     #[tokio::test]
