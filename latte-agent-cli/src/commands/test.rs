@@ -437,6 +437,7 @@ mod tests {
             tool_calls: vec![],
             stop_reason: "end_turn".into(),
             usage: TokenUsage {
+                missing_calls: 0,
                 input_tokens: 5,
                 output_tokens: 7,
                 thinking_tokens: 0,

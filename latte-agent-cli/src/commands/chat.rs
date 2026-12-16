@@ -1305,7 +1305,7 @@ impl ChatSession {
                      tier    : {}\n\
                      model   : {}\n\
                      chain   : {}\n\
-                     tokens  : ↑{} in ↓{} out (session)\n\
+                     tokens  : {} (session)\n\
                      context : {} messages",
                     self.role_id,
                     self.tier.label(),
@@ -1315,8 +1315,7 @@ impl ChatSession {
                     } else {
                         chain.join(" → ")
                     },
-                    usage.input_tokens,
-                    usage.output_tokens,
+                    usage.summary(),
                     ctx_msgs,
                 );
             }

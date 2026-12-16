@@ -449,6 +449,12 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 - 手动重试总时限超时的步骤时，额度按当前值翻倍，通常最多 1200 秒，自动配置仍受全局上限约束，已有更大的基础额度不会被缩小。续跑中同一步骤、同一角色、同一扇出项的纠错和复审沿用重试额度。重试不会调整网络等待窗口。
 - 在会话日志里查看 `RoleStarted.detail` 中的 `hard_timeout_secs`。错误 `model/first_event` 表示首事件等待超时，`model/stream_idle` 表示输出中断过久，`workflow/dispatch_budget` 表示分派总预算不足。
 
+#### 如何读模型用量
+
+新日志的 `ModelCall.usage.missing_calls` 为 1 时，模型响应缺少完整的输入或输出用量。服务端明确返回两个零时，该值为 0。`TurnEnd`、`SessionEnd` 和工作流收尾报告按调用累计，数值仅包含已报告的部分。聚合时只取一层，避免重复计数。旧日志没有该字段，无法追溯区分两种情况。
+
+超时或取消的请求可能没有最终响应，无法据此确定服务端计费。预算不会把估算值补进已报告的 token。
+
 #### 如何读超时日志
 
 中断时输入和输出 token 均为 0 也可能只是缺少用量统计。普通 Chat（含多角色）、工作流步骤和 `delegate` 有请求快照时，可在子会话的 `ModelProgress.snapshot` 中查看 `phase`。普通 Chat 在切换模型或等待重试前记录 `event=chat_timeout`，启用 ChatEvent 的界面同时收到状态提示。后续请求成功会单独记录 `completed`。

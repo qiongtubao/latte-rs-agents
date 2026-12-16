@@ -2207,6 +2207,7 @@ pub struct SharedTokenBudget {
 
 #[derive(Default)]
 struct SharedTokenBudgetState {
+    missing_calls: u64,
     used: u64,
     reserved: u64,
 }
@@ -2221,10 +2222,19 @@ pub struct SharedTokenReservation {
 }
 
 impl SharedTokenReservation {
-    pub fn settle(mut self, actual: u64) -> u64 {
+    pub fn settle(self, actual: u64) -> u64 {
+        self.record(actual, 0)
+    }
+
+    pub(crate) fn settle_completion(self, completion: &Completion) -> u64 {
+        self.record(completion_usage(completion), completion.usage.missing_calls)
+    }
+
+    fn record(mut self, actual: u64, missing_calls: u32) -> u64 {
         let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
         state.reserved = state.reserved.saturating_sub(self.reserved);
         state.used = state.used.saturating_add(actual);
+        state.missing_calls = state.missing_calls.saturating_add(u64::from(missing_calls));
         self.settled = true;
         state.used
     }
@@ -2241,6 +2251,10 @@ impl Drop for SharedTokenReservation {
 }
 
 impl SharedTokenBudget {
+    pub fn missing_calls(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).missing_calls
+    }
+
     /// 只统计、不拦截的计量器。
     pub fn new(budget: u64) -> Self {
         Self::with_enforcement(budget, false)
@@ -3021,7 +3035,7 @@ Do NOT include markdown formatting, backticks, or any explanation.";
     {
         Ok(completion) => {
             if let Some(permit) = reservation {
-                permit.settle(completion_usage(&completion));
+                permit.settle_completion(&completion);
             }
             let raw_out = completion.content;
             let cleaned = clean_json_string(&raw_out);
@@ -5526,7 +5540,7 @@ impl AgentRunner {
             {
                 Ok(c) => {
                     if let Some(permit) = reservation {
-                        permit.settle(completion_usage(&c));
+                        permit.settle_completion(&c);
                     }
                     if c.content.trim().is_empty() {
                         tracing::warn!("auto-compact: 摘要为空，放弃本次压缩");
@@ -5606,6 +5620,7 @@ impl AgentRunner {
     /// 只叠加不回补 `cache_*` 的语义偏差：这里是纯累加，调用方负责传
     /// **增量**而不是累计值（同 `Supervisor::observe` 的约定）。
     pub(crate) fn absorb_usage(&mut self, usage: &TokenUsage) {
+        self.total_usage.missing_calls = self.total_usage.missing_calls.saturating_add(usage.missing_calls);
         self.total_usage.input_tokens = self
             .total_usage
             .input_tokens
@@ -5668,6 +5683,7 @@ impl AgentRunner {
         self.sink.emit(crate::trace::TraceEvent::SessionEnd {
             meta,
             total_turns,
+            missing_calls: self.total_usage.missing_calls,
             total_input: self.total_usage.input_tokens,
             total_output: self.total_usage.output_tokens,
             total_thinking: self.total_usage.thinking_tokens,
@@ -5890,6 +5906,7 @@ impl AgentRunner {
         // 没有正文」的一轮，那样 partial 会是空串，前面几十轮写好的正文
         // 白丢。这里只在正文非空时更新，保留「最后一段有实质内容的回复」。
         let mut last_substantive_response = String::new();
+        let mut missing_calls = 0u32;
         let mut total_input: u32 = 0;
         let mut total_output: u32 = 0;
         let mut total_thinking: u32 = 0;
@@ -6545,13 +6562,11 @@ impl AgentRunner {
             drop(model_io);
             let latency_ms = chat_start.elapsed().as_millis() as u64;
 
-            let actual_usage = completion_usage(&completion);
             if let Some(reservation) = shared_reservation {
-                reservation.settle(actual_usage);
+                reservation.settle_completion(&completion);
             }
-            self.total_usage.input_tokens += completion.usage.input_tokens;
-            self.total_usage.output_tokens += completion.usage.output_tokens;
-            self.total_usage.thinking_tokens += completion.usage.thinking_tokens;
+            self.absorb_usage(&completion.usage);
+            missing_calls = missing_calls.saturating_add(completion.usage.missing_calls);
             total_input += completion.usage.input_tokens;
             total_output += completion.usage.output_tokens;
             total_thinking += completion.usage.thinking_tokens;
@@ -7294,6 +7309,7 @@ impl AgentRunner {
             // 结束时刻的 meta —— 此前复用 turn 起始 meta，TurnEnd.ts
             // 指向 turn 开头，时间线上看像是 turn 刚开始就结束了。
             meta: meta.refreshed(),
+            missing_calls,
             total_input,
             total_output,
             total_thinking,
@@ -10666,6 +10682,47 @@ mod tests {
         assert!(summary.contains("m1"), "{summary}");
         assert!(summary.contains("冷却中"), "{summary}");
         assert!(!summary.contains("（）"), "摘要不能是空括号：{summary}");
+    }
+
+    #[tokio::test]
+    async fn missing_usage_is_distinct_from_reported_zero_across_turns() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        for usage in ["null", r#"{"prompt_tokens":0,"completion_tokens":0}"#,
+                      r#"{"prompt_tokens":9,"completion_tokens":2}"#] {
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}],\"usage\":{usage}}}\n\ndata: [DONE]\n\n"
+            );
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream").set_body_string(body))
+                .up_to_n_times(1).mount(&server).await;
+        }
+        let agent = Agent::new_with_chain(
+            "test".into(), test_role(), vec![model_at(&server, "fixture")], GenerateParams::default(),
+        ).unwrap();
+        let sink = Arc::new(MemorySink::new());
+        let budget = Arc::new(SharedTokenBudget::new(50000));
+        let mut runner = AgentRunner::new(agent)
+            .with_sink(sink.clone())
+            .with_shared_token_budget(budget.clone());
+        for _ in 0..3 {
+            runner.run_turn(&[Message::user("hi")], None).await.unwrap();
+        }
+        assert_eq!((budget.used(), budget.missing_calls()), (11, 1));
+        runner.emit_session_end(3);
+        let usage = runner.total_usage();
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.missing_calls), (9, 2, 1));
+        let events = sink.snapshot();
+        let flags: Vec<_> = events.iter().filter_map(|e| match e {
+            TraceEvent::ModelCall { usage, .. } => Some(usage.missing_calls),
+            TraceEvent::TurnEnd { missing_calls, .. } |
+            TraceEvent::SessionEnd { missing_calls, .. } => Some(*missing_calls),
+            _ => None,
+        }).collect();
+        assert_eq!(flags, [1, 1, 0, 0, 0, 0, 1]);
     }
 
     #[tokio::test]

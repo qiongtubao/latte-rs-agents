@@ -11773,7 +11773,7 @@ async fn learn_fact_check(ctx: &WorkflowRunContext, vars: &HashMap<String, Strin
                         continue;
                     };
                     if let Some(permit) = reservation {
-                        permit.settle(crate::agent::completion_usage(&c));
+                        permit.settle_completion(&c);
                     }
                     if let Some(sink) = &sink {
                         sink.emit(crate::trace::TraceEvent::ModelCall {
@@ -13074,14 +13074,20 @@ async fn run_workflow_inner_report(
     // （顶层 run）发，嵌套 run 共用同一个计数器，各报一次会重复四倍。
     if let Some(budget) = &created_token_budget {
         let used = budget.used();
-        if used > 0 {
+        let missing = budget.missing_calls();
+        if used > 0 || missing > 0 {
             let mode = if budget.enforcing() {
                 format!("硬上限 {}", budget.budget())
             } else {
                 format!("参考上限 {}，只统计未拦截", budget.budget())
             };
+            let summary = match (used, missing) {
+                (_, 0) => format!("本次共消耗 {used} token"),
+                (0, _) => format!("用量未知，{missing} 次调用缺少完整用量"),
+                _ => format!("已报告 {used} token，另有 {missing} 次调用用量不完整"),
+            };
             let _ = ctx.event_tx.send(ChatEvent::Status {
-                message: format!("🧮 workflow '{name}' 收尾：本次共消耗 {used} token（{mode}）"),
+                message: format!("🧮 workflow '{name}' 收尾：{summary}（{mode}）"),
             });
         }
     }
@@ -15700,6 +15706,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         &speaker,
                         &inp.session_id.clone().unwrap_or_default(),
                     ),
+                    missing_calls: last_failed_usage.as_ref().map_or(0, |u| u.missing_calls),
                     total_input: last_failed_usage
                         .as_ref()
                         .map(|u| u.input_tokens)

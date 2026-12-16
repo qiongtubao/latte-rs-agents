@@ -311,6 +311,8 @@ fn is_leap(y: i64) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallUsage {
     #[serde(default)]
+    pub missing_calls: u32,
+    #[serde(default)]
     pub input_tokens: u32,
     #[serde(default)]
     pub output_tokens: u32,
@@ -322,9 +324,14 @@ pub struct CallUsage {
     pub cache_write_tokens: u32,
 }
 
+fn usage_note(missing: u32) -> String {
+    if missing == 0 { String::new() } else { format!(" (incomplete usage, missing_calls={missing})") }
+}
+
 impl From<&latte_ai::models::TokenUsage> for CallUsage {
     fn from(u: &latte_ai::models::TokenUsage) -> Self {
         Self {
+            missing_calls: u.missing_calls,
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
             thinking_tokens: u.thinking_tokens,
@@ -435,6 +442,8 @@ pub enum TraceEvent {
         total_input: u32,
         total_output: u32,
         total_thinking: u32,
+        #[serde(default)]
+        missing_calls: u32,
         /// 命中 prompt 缓存的输入 token（`total_input` 的**子集**）。
         ///
         /// 没有这一项时「配了 caching」与「caching 真生效」无从区分——实测
@@ -453,6 +462,8 @@ pub enum TraceEvent {
         total_input: u32,
         total_output: u32,
         total_thinking: u32,
+        #[serde(default)]
+        missing_calls: u32,
     },
     SessionStarted {
         meta: TraceMeta,
@@ -990,13 +1001,14 @@ impl TraceEvent {
                 usage,
                 ..
             } => format!(
-                "model={} latency={}ms finish={} in={} out={} cache_read={}",
+                "model={} latency={}ms finish={} in={} out={} cache_read={}{}",
                 model_id,
                 latency_ms,
                 finish_reason,
                 usage.input_tokens,
                 usage.output_tokens,
-                usage.cache_read_tokens
+                usage.cache_read_tokens,
+                usage_note(usage.missing_calls)
             ),
             TraceEvent::ModelProgress { event, snapshot, .. } => format!(
                 "{} {} {} {}ms", snapshot.model_id, event, snapshot.phase, snapshot.elapsed_ms
@@ -1067,22 +1079,24 @@ impl TraceEvent {
             TraceEvent::TurnEnd {
                 total_input,
                 total_output,
+                missing_calls,
                 total_thinking,
                 elapsed_ms,
                 ..
             } => format!(
-                "in={} out={} think={} elapsed={}ms",
-                total_input, total_output, total_thinking, elapsed_ms
+                "in={} out={} think={} elapsed={}ms{}",
+                total_input, total_output, total_thinking, elapsed_ms, usage_note(*missing_calls)
             ),
             TraceEvent::SessionEnd {
                 total_turns,
                 total_input,
                 total_output,
+                missing_calls,
                 total_thinking,
                 ..
             } => format!(
-                "turns={} in={} out={} think={}",
-                total_turns, total_input, total_output, total_thinking
+                "turns={} in={} out={} think={}{}",
+                total_turns, total_input, total_output, total_thinking, usage_note(*missing_calls)
             ),
             TraceEvent::SessionStarted { task_id, roles, .. } => {
                 format!("task={} roles={}", task_id, roles.join(","))
@@ -1224,6 +1238,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "tier={} chain_len={} tools={}",
@@ -1246,6 +1261,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: Some(*est_tokens_after),
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "removed={} est {} -> {}",
@@ -1265,12 +1281,14 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: Some(*est_input_tokens),
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("history_len={}", history_len),
             },
             TraceEvent::ModelCall {
                 model_id,
                 latency_ms,
+                usage,
                 ..
             } => IndexLine {
                 turn: meta.turn,
@@ -1281,6 +1299,7 @@ impl TraceEvent {
                 latency_ms: Some(*latency_ms),
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: Some(usage.missing_calls),
                 tokens_think: None,
                 detail: String::new(),
             },
@@ -1293,6 +1312,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: String::new(),
             },
@@ -1305,6 +1325,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: String::new(),
             },
@@ -1317,6 +1338,7 @@ impl TraceEvent {
                 latency_ms: Some(snapshot.elapsed_ms),
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("{event} {}", snapshot.phase),
             },
@@ -1333,6 +1355,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("slow>{}s", elapsed_secs),
             },
@@ -1349,6 +1372,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "parsed={} unmatched={}",
@@ -1373,6 +1397,7 @@ impl TraceEvent {
                 latency_ms: Some(*latency_ms),
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "name={} status={} output={}{}",
@@ -1407,6 +1432,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "name={} attempt={} kind={} recovered={}",
@@ -1427,6 +1453,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "hook={} point={:?} outcome={}",
@@ -1436,6 +1463,7 @@ impl TraceEvent {
             TraceEvent::TurnEnd {
                 total_input,
                 total_output,
+                missing_calls,
                 total_thinking,
                 elapsed_ms,
                 ..
@@ -1448,6 +1476,7 @@ impl TraceEvent {
                 latency_ms: Some(*elapsed_ms),
                 tokens_in: Some(*total_input),
                 tokens_out: Some(*total_output),
+                missing_calls: Some(*missing_calls),
                 tokens_think: Some(*total_thinking),
                 detail: String::new(),
             },
@@ -1455,6 +1484,7 @@ impl TraceEvent {
                 total_turns,
                 total_input,
                 total_output,
+                missing_calls,
                 total_thinking,
                 ..
             } => IndexLine {
@@ -1466,6 +1496,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: Some(*total_input),
                 tokens_out: Some(*total_output),
+                missing_calls: Some(*missing_calls),
                 tokens_think: Some(*total_thinking),
                 detail: format!("turns={}", total_turns),
             },
@@ -1478,6 +1509,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} roles={}", task_id, roles.len()),
             },
@@ -1495,6 +1527,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} turn={} reason={}", task_id, turn, reason),
             },
@@ -1507,6 +1540,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} turn={}", task_id, turn),
             },
@@ -1523,6 +1557,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} target={}", task_id, target_role),
             },
@@ -1540,6 +1575,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} role={} q_len={}", task_id, role, question.len()),
             },
@@ -1557,6 +1593,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} round={} roles={}", task_id, round, roles.len()),
             },
@@ -1569,6 +1606,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("task={} round={}", task_id, round),
             },
@@ -1586,6 +1624,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "id={} commit={} files={} +{}/-{}",
@@ -1610,6 +1649,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("id={} mode={} -> {}", checkpoint_id, mode, rolled_back_to),
             },
@@ -1629,6 +1669,7 @@ impl TraceEvent {
                 latency_ms: Some(*latency_ms),
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "attempt={} kind={} hint=\"{}\" cooldown={}",
@@ -1655,6 +1696,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!("{}s trigger={}", cooldown_secs, trigger_kind.label()),
             },
@@ -1673,6 +1715,7 @@ impl TraceEvent {
                 latency_ms: None,
                 tokens_in: None,
                 tokens_out: None,
+                missing_calls: None,
                 tokens_think: None,
                 detail: format!(
                     "-> {:?} reason={:?} cause={}",
@@ -1696,6 +1739,8 @@ pub struct IndexLine {
     pub tokens_in: Option<u32>,
     pub tokens_out: Option<u32>,
     pub tokens_think: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_calls: Option<u32>,
     pub detail: String,
 }
 
@@ -2026,6 +2071,7 @@ mod tests {
                 total_turns: i,
                 total_input: 0,
                 total_output: 0,
+                missing_calls: 0,
                 total_thinking: 0,
             });
         }
@@ -2041,6 +2087,7 @@ mod tests {
             total_turns: 1,
             total_input: 0,
             total_output: 0,
+            missing_calls: 0,
             total_thinking: 0,
         });
     }
@@ -2053,6 +2100,7 @@ mod tests {
             total_turns: 1,
             total_input: 10,
             total_output: 20,
+            missing_calls: 0,
             total_thinking: 0,
         });
     }
@@ -2065,6 +2113,7 @@ mod tests {
             total_turns: 2,
             total_input: 100,
             total_output: 200,
+            missing_calls: 0,
             total_thinking: 5,
         });
         s.emit(TraceEvent::SessionEnd {
@@ -2072,6 +2121,7 @@ mod tests {
             total_turns: 3,
             total_input: 110,
             total_output: 210,
+            missing_calls: 0,
             total_thinking: 6,
         });
         assert_eq!(s.drain().len(), 2);
@@ -2088,6 +2138,7 @@ mod tests {
             total_turns: 1,
             total_input: 10,
             total_output: 20,
+            missing_calls: 0,
             total_thinking: 0,
         });
         sink.emit(TraceEvent::SessionEnd {
@@ -2095,6 +2146,7 @@ mod tests {
             total_turns: 2,
             total_input: 100,
             total_output: 200,
+            missing_calls: 0,
             total_thinking: 5,
         });
         drop(sink); // flush BufWriter
@@ -2246,6 +2298,7 @@ mod tests {
                         total_turns: thread_idx,
                         total_input: 0,
                         total_output: 0,
+                        missing_calls: 0,
                         total_thinking: 0,
                     });
                 }
@@ -2310,6 +2363,7 @@ mod tests {
             total_turns: 7,
             total_input: 0,
             total_output: 0,
+            missing_calls: 0,
             total_thinking: 0,
         });
         drop(sink);
@@ -2342,6 +2396,7 @@ mod tests {
             total_turns: 1,
             total_input: 10,
             total_output: 20,
+            missing_calls: 0,
             total_thinking: 0,
         });
         let out = String::from_utf8(buf.lock().clone()).unwrap();
@@ -2379,6 +2434,7 @@ mod tests {
             total_turns: 1,
             total_input: 10,
             total_output: 20,
+            missing_calls: 0,
             total_thinking: 0,
         });
         drop(sink);
@@ -2409,6 +2465,7 @@ mod tests {
             total_turns: 1,
             total_input: 1,
             total_output: 1,
+            missing_calls: 0,
             total_thinking: 0,
         });
         assert_eq!(
@@ -2428,6 +2485,7 @@ mod tests {
             total_turns: 1,
             total_input: 1,
             total_output: 1,
+            missing_calls: 0,
             total_thinking: 0,
         });
         assert_eq!(s1.0.lock().len(), 1);
@@ -2446,6 +2504,7 @@ mod tests {
             total_turns: 1,
             total_input: 1,
             total_output: 1,
+            missing_calls: 0,
             total_thinking: 0,
         });
         let captured = inner.0.lock();
@@ -2526,6 +2585,7 @@ mod tests {
                 meta: meta.clone(),
                 total_input: 100,
                 total_output: 200,
+                missing_calls: 0,
                 total_thinking: 0,
                 total_cache_read: 0,
                 total_cache_write: 0,
@@ -2536,6 +2596,7 @@ mod tests {
                 total_turns: 3,
                 total_input: 300,
                 total_output: 600,
+                missing_calls: 0,
                 total_thinking: 10,
             },
         ];

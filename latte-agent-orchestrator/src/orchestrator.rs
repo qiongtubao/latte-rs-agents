@@ -15,6 +15,26 @@ use crate::error::{OrchError, OrchResult};
 use crate::round::{DiscussionResult, Round, TurnRecord};
 use crate::workflow::{DiscussionWorkflow, HookKind};
 
+// Runner usage is cumulative across turns and even previous discussions.
+fn add_turn_usage(total: &mut TokenUsage, before: &TokenUsage, after: &TokenUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(after.input_tokens.saturating_sub(before.input_tokens));
+    total.output_tokens = total.output_tokens.saturating_add(after.output_tokens.saturating_sub(before.output_tokens));
+    total.thinking_tokens = total.thinking_tokens.saturating_add(after.thinking_tokens.saturating_sub(before.thinking_tokens));
+    total.cache_read_tokens = total.cache_read_tokens.saturating_add(after.cache_read_tokens.saturating_sub(before.cache_read_tokens));
+    total.cache_write_tokens = total.cache_write_tokens.saturating_add(after.cache_write_tokens.saturating_sub(before.cache_write_tokens));
+    total.missing_calls = total.missing_calls.saturating_add(after.missing_calls.saturating_sub(before.missing_calls));
+}
+
+#[test]
+fn usage_only_includes_new_calls_when_speakers_repeat() {
+    let mut total = TokenUsage::default();
+    let first = TokenUsage { input_tokens: 9, missing_calls: 1, ..Default::default() };
+    let second = TokenUsage { input_tokens: 20, missing_calls: 1, ..Default::default() };
+    add_turn_usage(&mut total, &TokenUsage::default(), &first);
+    add_turn_usage(&mut total, &first, &second);
+    assert_eq!((total.input_tokens, total.missing_calls), (20, 1));
+}
+
 /// Configuration for a discussion session.
 #[derive(Debug, Clone)]
 pub struct DiscussionConfig {
@@ -159,14 +179,13 @@ impl DiscussionOrchestrator {
                     });
 
                     // Run the agent's turn
+                    let before = agent_runner.total_usage().clone();
                     let response = agent_runner
                         .run_turn(&[Message::user(context_prompt)], Some(&system_vars))
                         .await?;
 
                     // Update usage
-                    let usage = agent_runner.total_usage();
-                    total_usage.input_tokens += usage.input_tokens;
-                    total_usage.output_tokens += usage.output_tokens;
+                    add_turn_usage(&mut total_usage, &before, agent_runner.total_usage());
 
                     // Record the turn
                     round.record(TurnRecord {
@@ -281,13 +300,12 @@ impl DiscussionOrchestrator {
                         "step": step.id,
                     });
 
+                    let before = agent_runner.total_usage().clone();
                     let response = agent_runner
                         .run_turn(&[Message::user(context_prompt)], Some(&system_vars))
                         .await?;
 
-                    let usage = agent_runner.total_usage();
-                    total_usage.input_tokens += usage.input_tokens;
-                    total_usage.output_tokens += usage.output_tokens;
+                    add_turn_usage(&mut total_usage, &before, agent_runner.total_usage());
 
                     let record = TurnRecord {
                         agent: speaker.clone(),

@@ -10964,6 +10964,7 @@ async fn register_delegate_tool(
                     let usage = specialist_usage.clone().unwrap_or_default();
                     sub_sink.emit(crate::trace::TraceEvent::TurnEnd {
                         meta: crate::trace::TraceMeta::now(0, &role_id, &session_id),
+                        missing_calls: usage.missing_calls,
                         total_input: usage.input_tokens,
                         total_output: usage.output_tokens,
                         total_thinking: usage.thinking_tokens,
@@ -11069,6 +11070,7 @@ async fn register_delegate_tool(
 /// 增量，重复消费一次也不会算错第二次（每次 take 即清零）。
 #[derive(Debug, Default)]
 pub(crate) struct SubagentUsageMeter {
+    missing: std::sync::atomic::AtomicU32,
     input: std::sync::atomic::AtomicU64,
     output: std::sync::atomic::AtomicU64,
     thinking: std::sync::atomic::AtomicU64,
@@ -11077,6 +11079,7 @@ pub(crate) struct SubagentUsageMeter {
 impl SubagentUsageMeter {
     pub(crate) fn add(&self, usage: &latte_ai::models::TokenUsage) {
         use std::sync::atomic::Ordering::Relaxed;
+        self.missing.fetch_add(usage.missing_calls, Relaxed);
         self.input.fetch_add(u64::from(usage.input_tokens), Relaxed);
         self.output
             .fetch_add(u64::from(usage.output_tokens), Relaxed);
@@ -11091,10 +11094,12 @@ impl SubagentUsageMeter {
         let input = self.input.swap(0, Relaxed);
         let output = self.output.swap(0, Relaxed);
         let thinking = self.thinking.swap(0, Relaxed);
-        if input == 0 && output == 0 && thinking == 0 {
+        let missing_calls = self.missing.swap(0, Relaxed);
+        if input == 0 && output == 0 && thinking == 0 && missing_calls == 0 {
             return None;
         }
         Some(latte_ai::models::TokenUsage {
+            missing_calls,
             input_tokens: input.min(u64::from(u32::MAX)) as u32,
             output_tokens: output.min(u64::from(u32::MAX)) as u32,
             thinking_tokens: thinking.min(u64::from(u32::MAX)) as u32,
@@ -20363,12 +20368,15 @@ require = ["永远不可能出现的验收字符串"]
         assert!(meter.take().is_none(), "没有消耗时不该产生零增量记账");
 
         let usage = |i: u32, o: u32, t: u32| latte_ai::models::TokenUsage {
+            missing_calls: 0,
             input_tokens: i,
             output_tokens: o,
             thinking_tokens: t,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
         };
+        meter.add(&latte_ai::models::TokenUsage::unreported());
+        assert_eq!(meter.take().unwrap().missing_calls, 1);
         meter.add(&usage(100, 10, 2));
         meter.add(&usage(50, 5, 0));
 

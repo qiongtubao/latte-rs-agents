@@ -214,10 +214,7 @@ impl DiscussCmd {
                 "NO"
             }
         );
-        println!(
-            "Tokens: {} in / {} out",
-            result.total_usage.input_tokens, result.total_usage.output_tokens
-        );
+        println!("Tokens: {}", result.total_usage.summary());
         println!();
         println!("{}", orchestrator.transcript());
 

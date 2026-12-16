@@ -1294,7 +1294,7 @@ impl AdvisorReviewEngine {
         let completion = match completion {
             Ok(c) => {
                 if let Some(permit) = reservation {
-                    permit.settle(crate::agent::completion_usage(&c));
+                    permit.settle_completion(&c);
                 }
                 c
             }
@@ -1428,7 +1428,7 @@ impl AdvisorReviewEngine {
             match completion {
                 Ok(c) => {
                     if let Some(permit) = reservation {
-                        permit.settle(crate::agent::completion_usage(&c));
+                        permit.settle_completion(&c);
                     }
                     self.emit_review_call(
                         &model_id,

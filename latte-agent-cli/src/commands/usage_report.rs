@@ -59,6 +59,7 @@ impl CallClass {
 /// 一组调用的累计数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Agg {
+    pub missing_calls: u64,
     pub calls: u64,
     pub ok: u64,
     pub truncated: u64,
@@ -103,6 +104,7 @@ impl Agg {
     }
 
     fn add_usage(&mut self, u: &Usage) {
+        self.missing_calls += u.missing_calls;
         self.input += u.input;
         self.output += u.output;
         self.thinking += u.thinking;
@@ -120,6 +122,7 @@ impl Agg {
         self.error += o.error;
         self.ok_ms += o.ok_ms;
         self.fail_ms += o.fail_ms;
+        self.missing_calls += o.missing_calls;
         self.input += o.input;
         self.output += o.output;
         self.thinking += o.thinking;
@@ -148,6 +151,7 @@ impl Agg {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Usage {
+    missing_calls: u64,
     input: u64,
     output: u64,
     thinking: u64,
@@ -159,6 +163,7 @@ impl Usage {
     fn from_call(v: &Value) -> Self {
         let g = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
         Self {
+            missing_calls: g("missing_calls"),
             input: g("input_tokens"),
             output: g("output_tokens"),
             thinking: g("thinking_tokens"),
@@ -170,6 +175,7 @@ impl Usage {
     fn from_turn_end(v: &Value) -> Self {
         let g = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
         Self {
+            missing_calls: g("missing_calls"),
             input: g("total_input"),
             output: g("total_output"),
             thinking: g("total_thinking"),
@@ -179,7 +185,7 @@ impl Usage {
     }
 
     fn is_zero(&self) -> bool {
-        self.input == 0 && self.output == 0 && self.thinking == 0
+        self.missing_calls == 0 && self.input == 0 && self.output == 0 && self.thinking == 0
     }
 }
 
@@ -259,6 +265,7 @@ pub fn analyze(main: &[Value], subs: Vec<(String, Vec<Value>)>) -> UsageReport {
             }
             if let Some(te) = e.get("TurnEnd") {
                 let t = Usage::from_turn_end(te);
+                turn_totals.missing_calls += t.missing_calls;
                 turn_totals.input += t.input;
                 turn_totals.output += t.output;
                 turn_totals.thinking += t.thinking;
@@ -384,6 +391,9 @@ pub fn render(r: &UsageReport) -> String {
     let t = &r.total;
     let mut out = String::new();
     let _ = writeln!(out, "=== token / 耗时报告 ===");
+    if t.missing_calls > 0 {
+        let _ = writeln!(out, "用量不完整，{} 次调用缺少完整统计。以下仅汇总已报告的 token。", t.missing_calls);
+    }
     let _ = writeln!(
         out,
         "子会话 {}  模型调用 {}（成功 {}，截断 {}，超时 {}，限流 {}，欠费 {}，其它错误 {}）",
@@ -528,6 +538,18 @@ mod tests {
         assert_eq!(m.get("tutor-1").map(String::as_str), Some("ch_logic"));
         assert_eq!(m.get("tutor-2").map(String::as_str), Some("plan"));
         assert!(!m.contains_key("x"));
+    }
+
+    #[test]
+    fn missing_counts_are_not_repeated_from_turn_totals() {
+        let events = vec![
+            json!({"ModelCall": {"model_id":"x", "finish_reason":"stop","usage":{"missing_calls":1}}}),
+            call("x", 10, "stop", 7, 2, 0),
+            json!({"TurnEnd":{"total_input":7,"total_output":2,"missing_calls":1}}),
+        ];
+        let report = analyze(&[], vec![("sub".into(), events)]);
+        assert_eq!((report.total.missing_calls, report.total.input), (1, 7));
+        assert!(render(&report).contains("用量不完整"));
     }
 
     #[test]

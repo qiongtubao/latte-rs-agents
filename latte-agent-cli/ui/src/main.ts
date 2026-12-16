@@ -689,9 +689,15 @@ function renderSubsessionEvent(ev: Record<string, unknown>): HTMLElement {
     case "ModelRawOut":
       body.textContent = truncateText(String(payload.raw_content ?? ""), 400);
       break;
-    case "TurnEnd":
-      body.textContent = `tokens in=${payload.total_input ?? "?"} out=${payload.total_output ?? "?"} · ${payload.elapsed_ms ?? "?"}ms`;
+    case "TurnEnd": {
+      const missing = Number(payload.missing_calls ?? 0);
+      const counts = missing > 0 && !payload.total_input && !payload.total_output
+        ? "用量未知"
+        : `tokens in=${payload.total_input ?? "?"} out=${payload.total_output ?? "?"}`;
+      const note = missing > 0 ? ` · ${missing} 次调用用量不完整` : "";
+      body.textContent = `${counts}${note} · ${payload.elapsed_ms ?? "?"}ms`;
       break;
+    }
     case "SessionStart":
       body.textContent = `tier=${payload.tier ?? "?"}`;
       break;

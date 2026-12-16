@@ -301,6 +301,9 @@ fn run_tokens(id: &str) -> Result<(), Box<dyn std::error::Error>> {
         "{:<6} {:<12} {:>10} {:>10} {:>10}",
         "", "TOTAL", agg.total_input, agg.total_output, agg.total_thinking
     );
+    if agg.missing_calls > 0 {
+        println!("Incomplete totals: {} calls missing usage", agg.missing_calls);
+    }
     Ok(())
 }
 
@@ -533,7 +536,10 @@ impl IndexLineExt for latte_agent_core::trace::IndexLine {
                 params_json: String::new(),
                 latency_ms: self.latency_ms.unwrap_or(0),
                 finish_reason: String::new(),
-                usage: Default::default(),
+                usage: latte_agent_core::trace::CallUsage {
+                    missing_calls: self.missing_calls.unwrap_or(0),
+                    ..Default::default()
+                },
             },
             "ModelRawOut" => TraceEvent::ModelRawOut {
                 meta,
@@ -567,6 +573,7 @@ impl IndexLineExt for latte_agent_core::trace::IndexLine {
                 meta,
                 total_input: self.tokens_in.unwrap_or(0),
                 total_output: self.tokens_out.unwrap_or(0),
+                missing_calls: self.missing_calls.unwrap_or(0),
                 total_thinking: self.tokens_think.unwrap_or(0),
                 total_cache_read: 0,
                 total_cache_write: 0,
@@ -577,6 +584,7 @@ impl IndexLineExt for latte_agent_core::trace::IndexLine {
                 total_turns: self.turn,
                 total_input: self.tokens_in.unwrap_or(0),
                 total_output: self.tokens_out.unwrap_or(0),
+                missing_calls: self.missing_calls.unwrap_or(0),
                 total_thinking: self.tokens_think.unwrap_or(0),
             },
             // Unknown variant name in the index — degrade to a

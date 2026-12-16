@@ -215,6 +215,7 @@ pub fn load_index(id: &str) -> Result<Vec<IndexLine>, TraceStoreError> {
 /// JSONL exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TokenAggregate {
+    pub missing_calls: u32,
     pub total_input: u32,
     pub total_output: u32,
     pub total_thinking: u32,
@@ -241,11 +242,13 @@ pub fn aggregate_tokens(events: &[TraceEvent]) -> TokenAggregate {
             total_input,
             total_output,
             total_thinking,
+            missing_calls,
             ..
         } = ev
         {
             total.total_input += total_input;
             total.total_output += total_output;
+            total.missing_calls += missing_calls;
             total.total_thinking += total_thinking;
             let key = (meta.turn, meta.role.clone());
             let entry = per.entry(key).or_insert((0, 0, 0));
@@ -420,6 +423,7 @@ mod tests {
                 },
                 total_input: 100,
                 total_output: 200,
+                missing_calls: 1,
                 total_thinking: 5,
                 total_cache_read: 0,
                 total_cache_write: 0,
@@ -434,6 +438,7 @@ mod tests {
                 },
                 total_input: 50,
                 total_output: 100,
+                missing_calls: 0,
                 total_thinking: 0,
                 total_cache_read: 0,
                 total_cache_write: 0,
@@ -463,6 +468,7 @@ mod tests {
                 },
                 total_input: 30,
                 total_output: 60,
+                missing_calls: 0,
                 total_thinking: 2,
                 total_cache_read: 0,
                 total_cache_write: 0,
@@ -473,6 +479,7 @@ mod tests {
         assert_eq!(agg.total_input, 180);
         assert_eq!(agg.total_output, 360);
         assert_eq!(agg.total_thinking, 7);
+        assert_eq!(agg.missing_calls, 1);
         assert_eq!(agg.per_turn.len(), 2);
         let m = agg.per_turn.iter().find(|r| r.role == "manager").unwrap();
         assert_eq!(m.input, 150);
@@ -511,6 +518,7 @@ mod tests {
                 total_turns: 0,
                 total_input: 0,
                 total_output: 0,
+                missing_calls: 0,
                 total_thinking: 0,
             },
         ];
