@@ -1,6 +1,6 @@
 name = "book_outline"
 command = "/book-outline"
-description = "从固定版本源码或已有大纲提炼中文书目录，审核通过后保存大纲"
+description = "从固定版本源码或已有大纲提炼中文书目录，审核通过后保存大纲｜落点：书籍大纲（docs/books 下的 OUTLINE.md）"
 max_rounds = 1
 
 [[steps]]

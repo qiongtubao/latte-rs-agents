@@ -1,6 +1,6 @@
 name = "code2book"
 command = "/code2book"
-description = "从当前项目源码生成并审阅书籍大纲，提交整本书的看板任务"
+description = "从当前项目源码生成并审阅书籍大纲，提交整本书的看板任务｜落点：任务看板条目（先生成书籍大纲，再提交整书提案供勾选导入）"
 max_rounds = 1
 
 [[steps]]

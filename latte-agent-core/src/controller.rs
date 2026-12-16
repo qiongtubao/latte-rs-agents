@@ -1357,6 +1357,7 @@ pub struct ChoiceOption {
 
 enum ControllerInput {
     Input(String),
+    AcknowledgedWhilePaused(String),
     ResumeDelegateParent(crate::delegate_recovery::SharedLease),
     Pause,
     Resume,
@@ -1734,10 +1735,23 @@ impl ChatController {
             }
         }
         if let Some(tx) = self.input_tx.lock().await.as_ref() {
-            if tx.send(ControllerInput::Input(text.to_string())).is_err() {
+            // The driver can be parked inside the previous model call and
+            // unable to acknowledge queued text until after resume.
+            let held = self.is_session_paused() && !text.trim().is_empty()
+                && !text.trim_start().starts_with('/');
+            let input = if held {
+                ControllerInput::AcknowledgedWhilePaused(text.to_owned())
+            } else {
+                ControllerInput::Input(text.to_owned())
+            };
+            if tx.send(input).is_err() {
                 eprintln!(
                     "[ChatController] submit_input: driver channel closed (driver dead after abort?)"
                 );
+            } else if held {
+                let _ = self.event_tx.send(ChatEvent::Status {
+                    message: "[会话已暂停 — 本条输入已收到，▶ 继续后执行]".into(),
+                });
             }
         }
     }
@@ -2595,7 +2609,7 @@ async fn run_multi_role_loop(
                 break 'rounds;
             }
             match input_rx.recv().await {
-                Some(ControllerInput::Input(text)) => {
+                Some(ControllerInput::Input(text) | ControllerInput::AcknowledgedWhilePaused(text)) => {
                     let trimmed = text.trim().to_string();
                     if !trimmed.is_empty() {
                         break trimmed;
@@ -2839,7 +2853,7 @@ async fn run_multi_role_loop(
                         &event_tx,
                         cancel_flag.clone(),
                         agent_pause_gate.clone(),
-                        turn_cancel_flag.clone(),
+                        None,
                         advisor_pause.clone(),
                     )
                     .await
@@ -3337,6 +3351,9 @@ async fn run_single_role_loop(
     // workflow 失败自动善后的累计次数（session 级）。用尽即转人工，
     // 见 [`default_max_auto_remediations`]。
     let mut auto_remediations: u32 = 0;
+    // Keep the receiver only while this slash command owns the conversation.
+    // Dropping it leaves the background job and its durable events intact.
+    let mut pending_failure: Option<tokio::sync::oneshot::Receiver<SlashFailure>> = None;
 
     let icon = merged
         .roles
@@ -3434,11 +3451,98 @@ async fn run_single_role_loop(
             break;
         }
 
-        tokio::select! {
-                    input = input_rx.recv() => {
-                        match input {
+        let mut recovery_turn = false;
+        let input = tokio::select! {
+            biased;
+            input = input_rx.recv() => {
+                if matches!(&input, Some(ControllerInput::Input(_) | ControllerInput::AcknowledgedWhilePaused(_) | ControllerInput::CancelTurn
+                    | ControllerInput::SwitchRole(_) | ControllerInput::SwitchModel(_)
+                    | ControllerInput::ResumeDelegateParent(_))) {
+                    pending_failure = None;
+                }
+                input
+            }
+            result = async { pending_failure.as_mut().unwrap().await }, if pending_failure.is_some() => {
+                pending_failure = None;
+                let Ok(SlashFailure { cmd, topic, reason: e }) = result else { continue };
+                if cancel_flag.load(Ordering::SeqCst) || matches!(*plan_stage.read(), PlanStage::PendingApproval { .. }) {
+                    continue;
+                }
+                recovery_turn = true;
+                let _ = event_tx.send(ChatEvent::Status {
+                    message: format!("Workflow '{cmd}' 失败: {e}"),
+                });
+                let budget = default_max_auto_remediations();
+                if auto_remediations >= budget {
+                    // 自动善后额度用尽 → 转人工。
+                    //
+                    // 不再合成 followup，本轮就此收住、
+                    // 回到等用户输入。实测（2026-09-07
+                    // jemalloc 会话）此前没有上限：一条
+                    // implementation_plan 失败 → 自动善后
+                    // → manager 换个描述整条重跑，同一目标
+                    // 最终跑了 3 条（其中第一条 3.56M 输入
+                    // token 完全打水漂），而用户在 UI 上只
+                    // 看到"又一条 workflow 开始跑"，既不知道
+                    // 上一条失败了，也没有插手的机会。
+                    let hints: Vec<String> =
+                        advisor_hints.lock().drain(..).collect();
+                    let hints_text = if hints.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nadvisor 监察建议：\n- {}",
+                            hints.join("\n- ")
+                        )
+                    };
+                    let _ = event_tx.send(ChatEvent::Status {
+                        message: format!(
+                            "⏸ 自动善后已用尽（{auto_remediations}/{budget} 次），转人工。\n\
+                             最后一次失败：{e}{hints_text}\n\n\
+                             请选择怎么处理，然后直接回复：\n\
+                             ① 缩小范围重试（例如把任务数/文档长度砍半——若失败原因是产出被长度上限截断，这一条最有效）\n\
+                             ② 我改完配置了，用 wf_id resume 从断点续跑\n\
+                             ③ 换条路径重做（换 workflow 或直接派单个角色）\n\
+                             ④ 放弃这条流水线\n\
+                             （想调额度：LATTE_AGENT_AUTO_REMEDIATE_MAX，0 = 失败即刻转人工）"
+                        ),
+                    });
+                    tracing::warn!(
+                        workflow = %cmd,
+                        used = auto_remediations,
+                        budget,
+                        "auto-remediation budget exhausted; handing back to the user"
+                    );
+                    continue;
+                } else {
+                    auto_remediations += 1;
+                    // 自动善后：合成一条输入落到
+                    // 下面的正常 turn 路径，带上失败
+                    // 上下文 + advisor 积存的监察建议。
+                    let hints: Vec<String> =
+                        advisor_hints.lock().drain(..).collect();
+                    let hints_text = if hints.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n\nadvisor 监察建议：\n- {}", hints.join("\n- "))
+                    };
+                    // 次数进提示，让用户看得见"这是第几次自救"。
+                    let _ = event_tx.send(ChatEvent::Status {
+                        message: format!(
+                            "↩ 自动善后第 {auto_remediations}/{budget} 次：交给 {current_role} 自行修复或换路径"
+                        ),
+                    });
+                    Some(ControllerInput::Input(format!(
+                        "[自动善后 {auto_remediations}/{budget}] Workflow '{cmd}' 失败。用户请求：{topic}\n\n错误：\n{e}{hints_text}\n\n请善后：能修复的修复后用错误消息里的 wf_id 以 resume 续跑，或按 advisor 建议换路径重做；无法继续则向用户说明失败原因。\n\n注意：自动善后额度剩 {} 次，用尽后会停下来等用户拍板。不要整条流水线原样重跑——先判断失败是不是「产出被长度上限截断」这类靠缩小单次提交量就能解决的问题。",
+                        budget.saturating_sub(auto_remediations)
+                    )))
+                }
+            }
+        };
+        let already_acknowledged = matches!(&input, Some(ControllerInput::AcknowledgedWhilePaused(_)));
+        match input {
                             None => break,
-                            Some(ControllerInput::Input(text)) => {
+                            Some(ControllerInput::Input(text) | ControllerInput::AcknowledgedWhilePaused(text)) => {
                                 let trimmed = text.trim().to_string();
                                 // 空输入直接丢弃，回到等输入 —— 这里原本是个
                                 // **空语句块**（`if trimmed.is_empty() {}`），本意
@@ -3462,11 +3566,6 @@ async fn run_single_role_loop(
                                     None
                                 };
 
-                                // workflow slash 失败时合成的善后输入：Some 时不
-                                // continue，落到下面的正常 turn 路径直接开一轮
-                                // （实测实锤：失败只发 Status 回等输入，
-                                // advisor 的纠正 hint 悬空，50 分钟零产出）。
-                                let mut synthetic_followup: Option<String> = None;
                                 if trimmed.starts_with('/') {
                                     let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
                                     let cmd = parts[0];
@@ -3732,8 +3831,10 @@ async fn run_single_role_loop(
                                             {
                                                 *last_user_input.lock() = if topic.is_empty() { cmd } else { topic }.to_string();
                                             }
-                                            match run_workflow_command(cmd, topic, &config, &event_tx, cancel_flag.clone(), agent_pause_gate.clone(), turn_cancel_flag.clone(), advisor_pause.clone()).await {
+                                            let (tx, rx) = tokio::sync::oneshot::channel();
+                                            match run_workflow_command(cmd, topic, &config, &event_tx, cancel_flag.clone(), agent_pause_gate.clone(), Some(tx), advisor_pause.clone()).await {
                                                 Ok(Some(message)) => {
+                                                    pending_failure = Some(rx);
                                                     let _ = event_tx.send(ChatEvent::Status { message });
                                                 }
                                                 Ok(None) => {
@@ -3744,82 +3845,13 @@ async fn run_single_role_loop(
                                                     });
                                                 }
                                                 Err(e) => {
-                                                    let _ = event_tx.send(ChatEvent::Status {
-                                                        message: format!("Workflow '{cmd}' 失败: {e}"),
-                                                    });
-                                                    let budget = default_max_auto_remediations();
-                                                    if auto_remediations >= budget {
-                                                        // 自动善后额度用尽 → 转人工。
-                                                        //
-                                                        // 不再合成 followup，本轮就此收住、
-                                                        // 回到等用户输入。实测（2026-09-07
-                                                        // jemalloc 会话）此前没有上限：一条
-                                                        // implementation_plan 失败 → 自动善后
-                                                        // → manager 换个描述整条重跑，同一目标
-                                                        // 最终跑了 3 条（其中第一条 3.56M 输入
-                                                        // token 完全打水漂），而用户在 UI 上只
-                                                        // 看到"又一条 workflow 开始跑"，既不知道
-                                                        // 上一条失败了，也没有插手的机会。
-                                                        let hints: Vec<String> =
-                                                            advisor_hints.lock().drain(..).collect();
-                                                        let hints_text = if hints.is_empty() {
-                                                            String::new()
-                                                        } else {
-                                                            format!(
-                                                                "\n\nadvisor 监察建议：\n- {}",
-                                                                hints.join("\n- ")
-                                                            )
-                                                        };
-                                                        let _ = event_tx.send(ChatEvent::Status {
-                                                            message: format!(
-                                                                "⏸ 自动善后已用尽（{auto_remediations}/{budget} 次），转人工。\n\
-                                                                 最后一次失败：{e}{hints_text}\n\n\
-                                                                 请选择怎么处理，然后直接回复：\n\
-                                                                 ① 缩小范围重试（例如把任务数/文档长度砍半——若失败原因是产出被长度上限截断，这一条最有效）\n\
-                                                                 ② 我改完配置了，用 wf_id resume 从断点续跑\n\
-                                                                 ③ 换条路径重做（换 workflow 或直接派单个角色）\n\
-                                                                 ④ 放弃这条流水线\n\
-                                                                 （想调额度：LATTE_AGENT_AUTO_REMEDIATE_MAX，0 = 失败即刻转人工）"
-                                                            ),
-                                                        });
-                                                        tracing::warn!(
-                                                            workflow = %cmd,
-                                                            used = auto_remediations,
-                                                            budget,
-                                                            "auto-remediation budget exhausted; handing back to the user"
-                                                        );
-                                                    } else {
-                                                        auto_remediations += 1;
-                                                        // 自动善后：合成一条输入落到
-                                                        // 下面的正常 turn 路径，带上失败
-                                                        // 上下文 + advisor 积存的监察建议。
-                                                        let hints: Vec<String> =
-                                                            advisor_hints.lock().drain(..).collect();
-                                                        let hints_text = if hints.is_empty() {
-                                                            String::new()
-                                                        } else {
-                                                            format!("\n\nadvisor 监察建议：\n- {}", hints.join("\n- "))
-                                                        };
-                                                        // 次数进提示，让用户看得见"这是第几次自救"。
-                                                        let _ = event_tx.send(ChatEvent::Status {
-                                                            message: format!(
-                                                                "↩ 自动善后第 {auto_remediations}/{budget} 次：交给 {current_role} 自行修复或换路径"
-                                                            ),
-                                                        });
-                                                        synthetic_followup = Some(format!(
-                                                            "[自动善后 {auto_remediations}/{budget}] Workflow '{cmd}' 失败。用户请求：{topic}\n\n错误：\n{e}{hints_text}\n\n请善后：能修复的修复后用错误消息里的 wf_id 以 resume 续跑，或按 advisor 建议换路径重做；无法继续则向用户说明失败原因。\n\n注意：自动善后额度剩 {} 次，用尽后会停下来等用户拍板。不要整条流水线原样重跑——先判断失败是不是「产出被长度上限截断」这类靠缩小单次提交量就能解决的问题。",
-                                                            budget.saturating_sub(auto_remediations)
-                                                        ));
-                                                    }
+                                                    let _ = event_tx.send(ChatEvent::Status { message: format!("Workflow '{cmd}' 失败: {e}") });
                                                 }
                                             }
                                         }
                                     }
-                                    if synthetic_followup.is_none() {
-                                        continue;
-                                    }
+                                    continue;
                                 }
-                                let trimmed = synthetic_followup.unwrap_or(trimmed);
 
                                 // Pause gate: if the session is paused, hold
                                 // this turn until the user resumes. Only
@@ -3885,14 +3917,16 @@ async fn run_single_role_loop(
                                 // `Paused`/`Resumed` 事件由 gate 的 on_change
                                 // listener 统一广播，这里不重复发。
                                 if agent_pause_gate.is_paused() {
-                                    let reason = agent_pause_gate
-                                        .pause_reason()
-                                        .unwrap_or_else(|| "会话已暂停".to_string());
-                                    let _ = event_tx.send(ChatEvent::Status {
-                                        message: format!(
-                                            "[{reason} — 本条输入已收到，▶ 继续后执行]"
-                                        ),
-                                    });
+                                    if !already_acknowledged {
+                                        let reason = agent_pause_gate
+                                            .pause_reason()
+                                            .unwrap_or_else(|| "会话已暂停".to_string());
+                                        let _ = event_tx.send(ChatEvent::Status {
+                                            message: format!(
+                                                "[{reason} — 本条输入已收到，▶ 继续后执行]"
+                                            ),
+                                        });
+                                    }
                                     let mut pending_turn_cancelled = false;
                                     loop {
                                         if cancel_flag.load(Ordering::SeqCst) {
@@ -3948,7 +3982,7 @@ async fn run_single_role_loop(
                                 // `crate::goal::GOAL_ROUND_MARKER`。
                                 let is_goal_round =
                                     trimmed.starts_with(crate::goal::GOAL_ROUND_MARKER);
-                                if !is_goal_round {
+                                if !is_goal_round && !recovery_turn {
                                     if let Some(dropped) = reset_plan_stage(&plan_stage, &event_tx) {
                                         let _ = event_tx.send(ChatEvent::Status {
                                             message: discarded_plan_notice(&dropped),
@@ -3958,18 +3992,20 @@ async fn run_single_role_loop(
                                 // 续跑 prompt 上千字符，逐字广播会把对话冲垮 ——
                                 // 照 oh-my-pi 的隐藏消息改成一行摘要（完整文本仍在
                                 // 模型侧的消息里，trace 可查）。
-                                let _ = event_tx.send(ChatEvent::UserMessage {
-                                    text: if is_goal_round {
-                                        let round = goal_state
-                                            .read()
-                                            .current()
-                                            .map(|g| format!("{}/{}", g.rounds_started, g.max_rounds))
-                                            .unwrap_or_else(|| "?".into());
-                                        format!("🎯 [自动续跑 第 {round} 轮]")
-                                    } else {
-                                        trimmed.clone()
-                                    },
-                                });
+                                if !recovery_turn {
+                                    let _ = event_tx.send(ChatEvent::UserMessage {
+                                        text: if is_goal_round {
+                                            let round = goal_state
+                                                .read()
+                                                .current()
+                                                .map(|g| format!("{}/{}", g.rounds_started, g.max_rounds))
+                                                .unwrap_or_else(|| "?".into());
+                                            format!("🎯 [自动续跑 第 {round} 轮]")
+                                        } else {
+                                            trimmed.clone()
+                                        },
+                                    });
+                                }
                                 let _ = event_tx.send(ChatEvent::RoleStarted {
                                     role_id: current_role.clone(),
                                     detail: "calling LLM".into(),
@@ -4305,9 +4341,7 @@ async fn run_single_role_loop(
                                 turn_cancel_flag.store(true, Ordering::SeqCst);
                             }
                             Some(ControllerInput::Abort) => break,
-                        }
-                    }
-                }
+        }
     }
 }
 
@@ -4932,7 +4966,10 @@ fn add_batch_read_contract(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let max_size = input.get("maxSize").cloned();
+            // The single-file reader defaults to 10 MiB. Bound each batch
+            // item before collecting multiple responses into memory.
+            let max_size = input.get("maxSize").and_then(|v| v.as_u64())
+                .unwrap_or(50 * 1024).min(BATCH_READ_OUTPUT_BUDGET as u64);
             let diagnostic = input.get("diagnostic").cloned();
             let parallelism = if crate::agent::readonly_parallel_enabled() {
                 crate::agent::readonly_parallel_max()
@@ -4942,14 +4979,11 @@ fn add_batch_read_contract(
             let jobs = paths.into_iter().map(|path| {
                 let handler = base_handler.clone();
                 let ctx = ctx.clone();
-                let max_size = max_size.clone();
                 let diagnostic = diagnostic.clone();
                 async move {
                     let mut single = serde_json::Map::new();
                     single.insert("path".into(), serde_json::Value::String(path.clone()));
-                    if let Some(max_size) = max_size {
-                        single.insert("maxSize".into(), max_size);
-                    }
+                    single.insert("maxSize".into(), max_size.into());
                     if let Some(diagnostic) = diagnostic {
                         single.insert("diagnostic".into(), diagnostic);
                     }
@@ -4973,8 +5007,7 @@ fn add_batch_read_contract(
                         let size = serde_json::to_vec(&value)
                             .map(|bytes| bytes.len())
                             .unwrap_or(0);
-                        if !files.is_empty()
-                            && output_bytes.saturating_add(size) > BATCH_READ_OUTPUT_BUDGET
+                        if output_bytes.saturating_add(size) > BATCH_READ_OUTPUT_BUDGET
                         {
                             failed.push(serde_json::json!({
                                 "path": path,
@@ -6864,7 +6897,10 @@ pub fn delegate_tool_hint(merged: &AgentConfig) -> String {
 /// UI 工具面板的详情弹层（`GET /api/tools/workflow/doc`）也直接复用
 /// 本函数，保证面板显示的就是模型随 schema 读到的那份。
 pub fn workflow_tool_hint(cwd: &std::path::Path) -> String {
-    let available = crate::workflow::list_workflows(cwd);
+    format_workflow_tool_hint(crate::workflow::list_workflows(cwd))
+}
+
+fn format_workflow_tool_hint(available: Vec<(String, String)>) -> String {
     let list = if available.is_empty() {
         "（当前 .latte/workflows.d 里没有可用 workflow，只能 delegate）".to_string()
     } else {
@@ -7729,7 +7765,11 @@ fn validate_plan_task_types(cwd: &std::path::Path, tasks: &mut [PlanTask]) -> Re
     if unknown.is_empty() {
         return Ok(());
     }
-    let head = known.iter().take(7).cloned().collect::<Vec<_>>().join("、");
+    // Keep common task types visible when extensions add entire families
+    // of alphabetically adjacent identifiers to the registry.
+    let mut examples = known.iter().map(String::as_str).collect::<Vec<_>>();
+    examples.sort_by_key(|name| (!matches!(*name, "feature" | "bugfix" | "docs" | "learn"), name.len()));
+    let head = examples.into_iter().take(7).collect::<Vec<_>>().join("、");
     let more = if known.len() > 7 {
         format!(" 等共 {} 个", known.len())
     } else {
@@ -11281,6 +11321,12 @@ async fn register_workflow_tool(
     Ok(())
 }
 
+struct SlashFailure {
+    cmd: String,
+    topic: String,
+    reason: String,
+}
+
 /// Try to run a workflow by slash command (e.g. "/plan xxx").
 /// Returns `Ok(Some(message))` if a workflow was accepted for background execution,
 /// `Ok(None)` if no workflow matched the command (not an error),
@@ -11292,7 +11338,7 @@ async fn run_workflow_command(
     event_tx: &broadcast::Sender<ChatEvent>,
     cancel_flag: Arc<AtomicBool>,
     agent_pause_gate: std::sync::Arc<crate::pause_gate::AgentPauseGate>,
-    _turn_cancel_flag: Arc<AtomicBool>,
+    on_failure: Option<tokio::sync::oneshot::Sender<SlashFailure>>,
     advisor_pause: AdvisorPauseGate,
 ) -> Result<Option<String>, String> {
     let wf = match crate::workflow::load_workflow_by_command(cmd, &config.cwd) {
@@ -11332,11 +11378,18 @@ async fn run_workflow_command(
     let response_name = wf.name.clone();
     let workflow_name = response_name.clone();
     let workflow_topic = topic.to_string();
+    let cmd = cmd.to_owned();
     tokio::spawn(async move {
         let _startup_activity = startup_activity;
-        let result = crate::workflow::run_workflow(&wf, &workflow_topic, &ctx).await;
+        let mut recoverable = false;
+        let result = crate::workflow::run_workflow_report(&wf, &workflow_topic, &ctx, &mut recoverable).await;
         if let Err(e) = result {
             tracing::warn!(workflow = %workflow_name, error = %e, "slash background workflow ended");
+            if recoverable {
+                if let Some(tx) = on_failure {
+                    let _ = tx.send(SlashFailure { cmd, topic: workflow_topic, reason: e });
+                }
+            }
         }
     });
     Ok(Some(format!(
@@ -12544,12 +12597,12 @@ pub(crate) mod tests {
         };
         std::fs::write(
             wf_dir.join("wf_a.toml"),
-            wf("wf_a", "甲流程｜落点：任务看板条目（弹窗导入）"),
+            wf("wf_a", "甲流程｜落点：测试项目清单（弹窗导入）"),
         )
         .unwrap();
         std::fs::write(
             wf_dir.join("wf_b.toml"),
-            wf("wf_b", "乙流程｜落点：任务看板条目（弹窗导入）"),
+            wf("wf_b", "乙流程｜落点：测试项目清单（弹窗导入）"),
         )
         .unwrap();
         std::fs::write(wf_dir.join("wf_c.toml"), wf("wf_c", "丙流程，没写落点")).unwrap();
@@ -12559,9 +12612,10 @@ pub(crate) mod tests {
             None => std::env::remove_var("LATTE_HOME"),
         }
         drop(guard);
+        assert!(hint.contains("- 任务看板条目 ← code2book, code2book_plan"), "hint: {hint}");
         assert!(hint.contains("落点速查"), "hint: {hint}");
         assert!(
-            hint.contains("- 任务看板条目 ← wf_a, wf_b"),
+            hint.contains("- 测试项目清单 ← wf_a, wf_b"),
             "同落点的流程归一行、组内按名排序: {hint}"
         );
         assert!(hint.contains("（描述未标注落点"), "hint: {hint}");
@@ -12667,7 +12721,11 @@ pub(crate) mod tests {
             None => std::env::remove_var("LATTE_HOME"),
         }
         drop(guard);
-        assert!(hint.contains("没有可用 workflow"), "hint: {hint}");
+        // Built-in book workflows remain available with empty config directories.
+        assert!(hint.contains("`code2book`"), "hint: {hint}");
+        assert!(!hint.contains("没有可用 workflow"), "hint: {hint}");
+        let empty = format_workflow_tool_hint(Vec::new());
+        assert!(empty.contains("没有可用 workflow"), "hint: {empty}");
     }
 
     /// workflow 工具 schema 必须暴露可选的 `resume` 参数（断点续跑
@@ -17900,6 +17958,7 @@ pub(crate) mod tests {
     // 无人动作，50 分钟流水线零产出）。
     #[tokio::test]
     async fn workflow_failure_triggers_auto_followup_turn() {
+        let _env = crate::test_util::env_lock();
         use crate::config::{ModelCatalog, ModelDef};
         use crate::role::RoleTemplate;
         use wiremock::matchers::{method, path};
@@ -18070,6 +18129,7 @@ require = ["永远不可能出现的验收字符串"]
     /// 用户在 UI 上只看到"又一条 workflow 开始跑"，没有插手的机会。
     #[tokio::test]
     async fn auto_remediation_budget_exhaustion_hands_back_to_user() {
+        let _env = crate::test_util::env_lock();
         use crate::config::{ModelCatalog, ModelDef};
         use crate::role::RoleTemplate;
         use wiremock::matchers::{method, path};
@@ -18437,6 +18497,7 @@ require = ["永远不可能出现的验收字符串"]
     /// 额度上限的环境变量解析与默认值。
     #[test]
     fn auto_remediation_budget_env_knob() {
+        let _env = crate::test_util::env_lock();
         std::env::remove_var("LATTE_AGENT_AUTO_REMEDIATE_MAX");
         assert_eq!(default_max_auto_remediations(), 2, "默认给一次自救机会足够");
         std::env::set_var("LATTE_AGENT_AUTO_REMEDIATE_MAX", "0");
@@ -19403,6 +19464,16 @@ require = ["永远不可能出现的验收字符串"]
         assert_eq!(failed[1]["path"], paths[4]);
         assert!(failed[0]["error"].as_str().unwrap().contains("budget"));
         assert_eq!(out["count"], 5);
+
+        // Escaping can make a small raw input exceed the JSON budget by
+        // itself. Reject the first item too, while keeping later small files.
+        tokio::fs::write(&paths[0], vec![1u8; 48 * 1024]).await.unwrap();
+        tokio::fs::write(&paths[1], "small").await.unwrap();
+        let out = mgr.execute("read", serde_json::json!({"paths": &paths[..2]}), None)
+            .await.unwrap();
+        assert_eq!(out["files"][0]["content"], "small");
+        assert_eq!(out["failed"][0]["path"], paths[0]);
+        assert!(out["failed"][0]["error"].as_str().unwrap().contains("budget"));
     }
 
     /// 动态授权必须拿到与初始 allowlist 相同的增强后工具；旧实现先缓存

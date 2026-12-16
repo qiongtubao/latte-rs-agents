@@ -1,6 +1,6 @@
 name = "code2book_plan"
 command = "/book-plan"
-description = "从已审阅的大纲 ID 生成写书、写章节、写文章三层看板提案"
+description = "从已审阅的大纲 ID 生成写书、写章节、写文章三层看板提案｜落点：任务看板条目（从已审阅大纲提交提案供勾选导入）"
 max_rounds = 1
 
 [[steps]]

@@ -1,6 +1,6 @@
 name = "code2book_write_article"
 command = "/book-write"
-description = "基于固定版本源码写中文入门文章，经机械门与审读后发布"
+description = "基于固定版本源码写中文入门文章，经机械门与审读后发布｜落点：书籍文章（发布到对应章节目录）"
 max_rounds = 1
 
 [[steps]]

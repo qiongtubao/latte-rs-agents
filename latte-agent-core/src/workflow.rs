@@ -12512,6 +12512,18 @@ pub async fn run_workflow(
     topic: &str,
     ctx: &WorkflowRunContext,
 ) -> Result<String, String> {
+    run_workflow_report(wf, topic, ctx, &mut false).await
+}
+
+// Only the root with a persisted, ordinary failure may trigger manager
+// remediation. Never infer eligibility from provider-controlled error text.
+pub(crate) async fn run_workflow_report(
+    wf: &WorkflowDef,
+    topic: &str,
+    ctx: &WorkflowRunContext,
+    recoverable: &mut bool,
+) -> Result<String, String> {
+    *recoverable = false;
     if wf.name == crate::code2book::ARTICLE_WORKFLOW {
         if let Some(id) = topic.trim().strip_prefix("--incremental ") {
             if ctx.artifact_paths.is_some() {
@@ -12520,7 +12532,7 @@ pub async fn run_workflow(
             let articles = crate::code2book::incremental_articles(&ctx.cwd, id.trim())?;
             let mut reports = Vec::new();
             for article in articles {
-                let (out, _) = run_workflow_inner(wf, &article, ctx, None, None, None)
+                let (out, _) = run_workflow_inner_report(wf, &article, ctx, None, None, None, recoverable)
                     .await
                     .map_err(|error| format!("{article}：{error}"))?;
                 reports.push(out);
@@ -12531,12 +12543,12 @@ pub async fn run_workflow(
     if wf.name == "learn_plan" {
         if let Some(outline_id) = topic.trim().strip_prefix("outline:") {
             let book = load_workflow("code2book_plan", &ctx.cwd)?;
-            return run_workflow_inner(&book, outline_id.trim(), ctx, None, None, None)
+            return run_workflow_inner_report(&book, outline_id.trim(), ctx, None, None, None, recoverable)
                 .await
                 .map(|(out, _)| out);
         }
     }
-    run_workflow_inner(wf, topic, ctx, None, None, None)
+    run_workflow_inner_report(wf, topic, ctx, None, None, None, recoverable)
         .await
         .map(|(out, _)| out)
 }
@@ -12594,6 +12606,18 @@ async fn run_workflow_inner(
     resume_wf_id: Option<&str>,
     nested_link: Option<NestedLink>,
     parent_answers: Option<Arc<AnswerLog>>,
+) -> Result<(String, std::collections::HashMap<String, String>), String> {
+    run_workflow_inner_report(wf, topic, ctx, resume_wf_id, nested_link, parent_answers, &mut false).await
+}
+
+async fn run_workflow_inner_report(
+    wf: &WorkflowDef,
+    topic: &str,
+    ctx: &WorkflowRunContext,
+    resume_wf_id: Option<&str>,
+    nested_link: Option<NestedLink>,
+    parent_answers: Option<Arc<AnswerLog>>,
+    recoverable: &mut bool,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
     if resume_wf_id.is_none() && ctx.root_wf_id.is_none() {
@@ -13123,6 +13147,7 @@ async fn run_workflow_inner(
                 summary
             };
             let review_pause = answer_log.review_pause.lock().clone();
+            let ordinary_failure = review_pause.is_none() && answer_log.timeout.lock().is_none();
             if let (Some(reason), Some(session_id)) = (
                 review_pause,
                 ctx.session_id.as_deref().filter(|id| id.starts_with("ui-")),
@@ -13273,6 +13298,7 @@ async fn run_workflow_inner(
                 ctx.token_budget.as_ref().map(|budget| budget.used()),
             );
             let total = wf.steps.len() * wf.effective_max_rounds();
+            *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none();
             let msg = match saved {
                 Ok(()) => format!(
                     "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",

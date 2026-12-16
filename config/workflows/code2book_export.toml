@@ -1,6 +1,6 @@
 name = "code2book_export"
 command = "/book-export"
-description = "从已经通过验收的文章重导 Markdown 或 HTML，零模型请求"
+description = "从已经通过验收的文章重导 Markdown 或 HTML，零模型请求｜落点：书籍导出文件（Markdown 或 HTML）"
 max_rounds = 1
 
 [[steps]]
