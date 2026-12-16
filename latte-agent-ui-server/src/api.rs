@@ -2732,15 +2732,9 @@ async fn spawn_workflow_resume_for_choice(
             return Err(ApiError { status: 409, message: "choice recovery is no longer available for this run".into() });
         }
     }
-    if let Some(reason) = latte_agent_core::pending_ask::timeout_resume_block(&cwd, session_id, &wf_id) {
-        return Err(ApiError { status: 409, message: reason.into() });
-    }
-    if latte_agent_core::pending_ask::load_for_session(&cwd, session_id)
-        .iter().any(|record| record.wf_id == wf_id)
-    {
-        return Err(ApiError { status: 409, message: "workflow is waiting for a user answer".into() });
-    }
     let mut ckpt = load_checkpoint(&cwd, &wf_id).map_err(ApiError::not_found)?;
+    latte_agent_core::pending_ask::resume_choices(&cwd, Some(session_id), &wf_id, &ckpt)
+        .map_err(|message| ApiError { status: 409, message })?;
     let wf = load_workflow(&ckpt.workflow_name, &cwd)
         .or_else(|_| load_workflow(&ckpt.workflow_name, &b.cwd))
         .map_err(ApiError::not_found)?;
@@ -5654,6 +5648,26 @@ mod workflow_resume_tests {
         .await
         .unwrap_err();
         assert_eq!(err.status, 409);
+    }
+
+    #[tokio::test]
+    async fn resume_from_another_session_cannot_skip_a_pending_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let sid = add_session(&b, "ui-other").await;
+        write_checkpoint(dir.path(), "wf-a", "learn");
+        write_workflow(dir.path(), "learn");
+        latte_agent_core::pending_ask::persist(
+            dir.path(), "choice-owner", "ui-owner", "wf-a", "tutor", "pick", "{}",
+        ).unwrap();
+        let error = workflow_resume(&b, WorkflowResumeRequest {
+            session_id: sid.clone(),
+            wf_id: Some("wf-a".into()),
+            topic: None,
+        }).await.unwrap_err();
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("等待用户回答"));
+        assert!(!b.session_workflows.read().contains_key(&sid));
     }
 
     /// 完整启动路径：checkpoint + workflow 定义齐全 → started=true，

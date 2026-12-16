@@ -307,22 +307,51 @@ pub(crate) fn is_parallel_resume(cwd: &Path, session_id: &str, wf_id: &str) -> b
     })
 }
 
-/// Generic workflow resume must honor timeout decisions, including after a handoff.
+fn timeout_block(rec: &PendingAsk, wf_id: &str) -> Option<&'static str> {
+    if rec.timeout.as_ref()?.original_wf_id != wf_id {
+        return None;
+    }
+    if rec.wf_id != wf_id {
+        return Some("此检查点已有后继运行");
+    }
+    match rec.answer.as_deref() {
+        Some("continue") => None,
+        Some("abort") => Some("用户已中止此运行"),
+        _ => Some("运行正在等待超时处置决定"),
+    }
+}
+
 pub fn timeout_resume_block(cwd: &Path, session_id: &str, wf_id: &str) -> Option<&'static str> {
-    records_for_session(cwd, session_id).iter().find_map(|rec| {
-        let timeout = rec.timeout.as_ref()?;
-        if timeout.original_wf_id != wf_id {
-            return None;
+    records_for_session(cwd, session_id).iter().find_map(|rec| timeout_block(rec, wf_id))
+}
+
+/// Match by checkpoint even for CLI callers and legacy checkpoints without a
+/// session ID. Only the owning session can consume an outstanding answer.
+pub fn resume_choices(
+    cwd: &Path,
+    session_id: Option<&str>,
+    wf_id: &str,
+    state: &crate::workflow::CheckpointState,
+) -> Result<Vec<PendingAsk>, String> {
+    let records = matching_records(cwd, Some(wf_id), |rec| {
+        rec.wf_id == wf_id || rec.timeout.as_ref().is_some_and(|t| t.original_wf_id == wf_id)
+    }).map_err(|error| format!("无法读取工作流待办记录：{error}"))?;
+    if let Some(reason) = records.iter().find_map(|rec| timeout_block(rec, wf_id)) {
+        return Err(reason.into());
+    }
+    let mut answers = Vec::new();
+    for rec in records.into_iter().filter(|rec| !rec.recovery_done) {
+        if rec.answer.is_none() {
+            if !state.has_answer(&rec.question) {
+                return Err("工作流正在等待用户回答，请先在原会话中完成问答".into());
+            }
+        } else if Some(rec.session_id.as_str()) != session_id {
+            return Err("工作流有待恢复的用户决定，请在原会话中续跑".into());
+        } else {
+            answers.push(rec);
         }
-        if rec.wf_id != wf_id {
-            return Some("此检查点已有后继运行");
-        }
-        match rec.answer.as_deref() {
-            Some("continue") => None,
-            Some("abort") => Some("用户已中止此运行"),
-            _ => Some("运行正在等待超时处置决定"),
-        }
-    })
+    }
+    Ok(answers)
 }
 
 /// 落盘一条**非阻塞弹框**快照（fire-and-forget 的 ask、`PlanProposed`）。
@@ -543,6 +572,53 @@ pub fn remove_prompt(cwd: &Path, choice_id: &str) {
     }
 }
 
+fn records_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
+    matching_records(cwd, None, |rec| rec.session_id == session_id).unwrap_or_default()
+}
+
+fn matching_records(
+    cwd: &Path,
+    resume_id: Option<&str>,
+    matches: impl Fn(&PendingAsk) -> bool,
+) -> std::io::Result<Vec<PendingAsk>> {
+    let rd = match std::fs::read_dir(dir(cwd)) {
+        Ok(rd) => rd,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut out: Vec<PendingAsk> = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        // A broken decision for this run must not silently authorize a retry.
+        // Unrelated sessions can still load their own records.
+        let name = entry.file_name();
+        let decision = name.to_str().and_then(|name| name.strip_suffix(".json"))
+            .and_then(|id| id.strip_prefix("timeout-").or_else(|| id.strip_prefix("book-review-")))
+            .filter(|id| Some(*id) == resume_id);
+        let rec = match std::fs::read(entry.path()).and_then(|bytes| {
+            serde_json::from_slice::<PendingAsk>(&bytes).map_err(std::io::Error::other)
+        }) {
+            Ok(rec) => rec,
+            Err(error) if decision.is_some() => return Err(error),
+            Err(_) => continue,
+        };
+        if let Some(id) = decision {
+            if rec.timeout.as_ref().is_none_or(|t| t.original_wf_id != id) {
+                return Err(std::io::Error::other("工作流处置记录与检查点不匹配"));
+            }
+        }
+        if !matches(&rec) {
+            continue;
+        }
+        out.push(rec);
+    }
+    out.sort_by(|a, b| a.choice_id.cmp(&b.choice_id));
+    Ok(out)
+}
+
 /// 本 session 仍需要补发的挂起 ask，按 `choice_id` 稳定排序。
 ///
 /// 过滤掉三类不该再弹的：
@@ -551,30 +627,6 @@ pub fn remove_prompt(cwd: &Path, choice_id: &str) {
 /// - 问题已经有答案的 —— 这是**关键的自洽点**：无论答案是活着的 run
 ///   记的还是重启后补写的，它都会成为 checkpoint 里的一条 `Answer` 行，
 ///   于是这条挂起记录自动失效，不会重复弹给用户。
-fn records_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
-    let Ok(rd) = std::fs::read_dir(dir(cwd)) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PendingAsk> = Vec::new();
-    for entry in rd.flatten() {
-        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(rec) = serde_json::from_str::<PendingAsk>(&raw) else {
-            continue;
-        };
-        if rec.session_id != session_id {
-            continue;
-        }
-        out.push(rec);
-    }
-    out.sort_by(|a, b| a.choice_id.cmp(&b.choice_id));
-    out
-}
-
 pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
     let now = now_secs();
     records_for_session(cwd, session_id)
@@ -620,6 +672,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupt_decision_blocks_only_its_own_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        seed_checkpoint(cwd, "wf-test");
+        let state = crate::workflow::load_checkpoint(cwd, "wf-test").unwrap();
+        std::fs::create_dir_all(dir(cwd)).unwrap();
+        for prefix in ["timeout", "book-review"] {
+            let path = dir(cwd).join(format!("{prefix}-wf-test.json"));
+            std::fs::write(&path, "{").unwrap();
+            assert!(resume_choices(cwd, None, "wf-test", &state).unwrap_err().contains("待办记录"));
+            std::fs::rename(path, dir(cwd).join(format!("{prefix}-other.json"))).unwrap();
+            assert!(resume_choices(cwd, None, "wf-test", &state).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn timeout_with_unknown_writes_cannot_resume_and_abort_is_persistent() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
@@ -638,6 +706,8 @@ mod tests {
         assert!(answered_for_session(cwd, "ui-timeout-test").is_empty());
         assert!(load_for_session(cwd, "ui-timeout-test").is_empty());
         assert_eq!(timeout_resume_block(cwd, "ui-timeout-test", "wf-timeout"), Some("用户已中止此运行"));
+        let state = crate::workflow::load_checkpoint(cwd, "wf-timeout").unwrap();
+        assert_eq!(resume_choices(cwd, None, "wf-timeout", &state).unwrap_err(), "用户已中止此运行");
     }
 
     /// 造一个最小可用的 checkpoint（load_checkpoint 需要 meta 行）。
@@ -713,6 +783,8 @@ mod tests {
             load_for_session(cwd, "sess-a").is_empty(),
             "已答过的问题不该再补发成弹框"
         );
+        let state = crate::workflow::load_checkpoint(cwd, "wf-1").unwrap();
+        assert!(resume_choices(cwd, None, "wf-1", &state).unwrap().is_empty());
     }
 
     /// checkpoint 没了 = 续跑不可能成功，不给用户一个点了没反应的按钮。

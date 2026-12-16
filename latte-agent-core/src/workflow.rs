@@ -12520,11 +12520,9 @@ async fn run_workflow_inner(
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
-            if let Some(session_id) = ctx.session_id.as_deref() {
-                if let Some(reason) = crate::pending_ask::timeout_resume_block(&ctx.cwd, session_id, rid) {
-                    return Err(reason.to_string());
-                }
-            }
+            choice_recoveries = crate::pending_ask::resume_choices(
+                &ctx.cwd, ctx.session_id.as_deref(), rid, &state,
+            )?;
         }
         if state.workflow_name != wf.name {
             return Err(format!(
@@ -12571,8 +12569,6 @@ async fn run_workflow_inner(
                         return Err("已核实写入的步骤或工具配置已变化，无法续跑".into());
                     }
                 }
-                choice_recoveries = crate::pending_ask::answered_for_session(&ctx.cwd, session_id)
-                    .into_iter().filter(|rec| rec.wf_id == rid).collect();
                 if choice_recoveries.iter().any(|rec| rec.timeout.is_some()) {
                     state.last_failure = None;
                 }
@@ -29856,6 +29852,40 @@ properties.context.type = "string"
     }
 
     #[tokio::test]
+    async fn resume_waits_for_pending_questions_even_outside_the_web_api() {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("review complete")))
+            .mount(&server).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "pending_interview"
+[[steps]]
+id = "review"
+role = "worker"
+task = "review the sources"
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (mut ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.to_path_buf());
+        let id = "wf-pending-interview";
+        let session = "ui-interview";
+        let _log = CheckpointLog::new(cwd, id, &wf.name, "topic", [], Some(session.into()));
+        crate::pending_ask::persist(cwd, "choice-pending", session, id, "worker", "pick", "{}").unwrap();
+        for caller in [Some(session), None, Some("other")] {
+            ctx.session_id = caller.map(String::from);
+            let error = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
+            assert!(error.contains("等待用户回答"), "{error}");
+        }
+        crate::pending_ask::accept_answer(cwd, "choice-pending", None, "A").unwrap();
+        let error = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
+        assert!(error.contains("原会话"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        ctx.session_id = Some(session.into());
+        assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "review complete");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn web_workflow_timeout_waits_for_durable_authorization_before_resuming() {
         let server = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
@@ -29893,6 +29923,13 @@ hard_timeout_secs = 1
         let blocked = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
         assert!(blocked.contains("超时处置决定"));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        for caller in [None, Some("other")] {
+            ctx.session_id = caller.map(String::from);
+            let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+            assert!(error.contains("超时处置决定"), "{error}");
+        }
+        ctx.session_id = Some(session_id.into());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
         crate::pending_ask::save_timeout_analysis(dir.path(), &pending.choice_id, "inspect previous step")
             .unwrap();
         assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0]
@@ -29902,6 +29939,10 @@ hard_timeout_secs = 1
         assert_eq!(response, "review complete");
         assert!(crate::pending_ask::load(dir.path(), &pending.choice_id).unwrap().recovery_done);
         assert!(crate::pending_ask::timeout_resume_block(dir.path(), session_id, &pending.wf_id).is_some());
+        ctx.session_id = None;
+        let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+        assert!(error.contains("已有后继运行"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     /// 端到端接线验证：真实 workflow run 里，speaker 调阻塞 `ask`、
