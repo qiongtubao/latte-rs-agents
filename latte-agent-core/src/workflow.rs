@@ -12524,6 +12524,7 @@ fn finish_staging_publication(
         });
         reason
     })?;
+    finish_choice_recoveries(ctx, wf_id);
     let _ = ctx.event_tx.send(ChatEvent::Status {
         message: format!("📦 暂存发布完成，已确认 {count} 个文件"),
     });
@@ -13064,6 +13065,13 @@ async fn run_workflow_inner(
             if failure.review_pause {
                 answer_log.review_pause.lock().get_or_insert_with(|| failure.reason.clone());
             }
+            let decision_error = |error: std::io::Error| {
+                let summary = format!("工作流处置待办写入失败，已停止运行（wf_id={wf_id}）：{error}");
+                let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                    name: name.clone(), wf_id: wf_id.clone(), status: "failed".into(), summary: summary.clone(),
+                });
+                summary
+            };
             let review_pause = answer_log.review_pause.lock().clone();
             if let (Some(reason), Some(session_id)) = (
                 review_pause,
@@ -13090,20 +13098,16 @@ async fn run_workflow_inner(
                     document_markdown: String::new(),
                     questions: Vec::new(),
                 };
-                match crate::pending_ask::persist_timeout(
+                crate::pending_ask::persist_timeout(
                     &ctx.cwd, session_id, &wf_id, true, false, None, None, &[], &prompt,
-                ) {
-                    Ok(()) => {
-                        let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
-                            name, wf_id: wf_id.clone(), status: WORKFLOW_REVIEW_WAITING.into(),
-                            summary: reason.clone(),
-                        });
-                        let _ = ctx.event_tx.send(prompt);
-                        finish_choice_recoveries(ctx, &wf_id);
-                        return Err(reason);
-                    }
-                    Err(error) => tracing::error!(%wf_id, %error, "could not persist workflow review decision"),
-                }
+                ).map_err(decision_error)?;
+                finish_choice_recoveries(ctx, &wf_id);
+                let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                    name, wf_id: wf_id.clone(), status: WORKFLOW_REVIEW_WAITING.into(),
+                    summary: reason.clone(),
+                });
+                let _ = ctx.event_tx.send(prompt);
+                return Err(reason);
             }
             let timeout = answer_log.timeout.lock().clone();
             if let Some(st) = &created_staging {
@@ -13192,30 +13196,22 @@ async fn run_workflow_inner(
                     None
                 };
                 let prompt = timeout_dialog(&wf_id, &name, &timeout, ckpt.completed(), command_review_step.is_some());
-                let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
-                    &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume,
-                    timeout.write_verification_step.clone(), command_review_step,
-                    &timeout.step_retries, &prompt,
-                ) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::error!(%wf_id, %error, "could not persist workflow timeout decision");
-                        false
-                    }
-                };
-                if recorded {
-                    let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
-                        name,
-                        wf_id: wf_id.clone(),
-                        status: WORKFLOW_TIMEOUT_WAITING.into(),
-                        summary: timeout.reason.clone(),
-                    });
-                    if ctx.root_wf_id.is_none() {
-                        let _ = ctx.event_tx.send(prompt);
-                    }
+                if ctx.root_wf_id.is_none() {
+                    crate::pending_ask::persist_timeout(
+                        &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume,
+                        timeout.write_verification_step.clone(), command_review_step,
+                        &timeout.step_retries, &prompt,
+                    ).map_err(decision_error)?;
                     finish_choice_recoveries(ctx, &wf_id);
-                    return Err(timeout.reason);
                 }
+                let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                    name, wf_id: wf_id.clone(), status: WORKFLOW_TIMEOUT_WAITING.into(),
+                    summary: timeout.reason.clone(),
+                });
+                if ctx.root_wf_id.is_none() {
+                    let _ = ctx.event_tx.send(prompt);
+                }
+                return Err(timeout.reason);
             }
             // Failure 是终态诊断，不计入 completed，也不会被 resume 抄入
             // 新 checkpoint。step/role 来自执行引擎的结构化上下文，不能
@@ -13250,10 +13246,8 @@ async fn run_workflow_inner(
 fn finish_choice_recoveries(ctx: &WorkflowRunContext, wf_id: &str) {
     if ctx.root_wf_id.is_none() {
         if let Some(session_id) = ctx.session_id.as_deref() {
-            for record in crate::pending_ask::answered_for_session(&ctx.cwd, session_id) {
-                if record.wf_id == wf_id {
-                    crate::pending_ask::finish_recovery(&ctx.cwd, &record.choice_id, wf_id);
-                }
+            if let Err(error) = crate::pending_ask::finish_recoveries(&ctx.cwd, session_id, wf_id) {
+                tracing::warn!(wf_id, %error, "could not close workflow answers");
             }
         }
     }
@@ -29522,9 +29516,13 @@ tools = ["write"]
 task = "draft"
 "#).unwrap();
         let root = "wf-staged_resume-100";
-        let checkpoint = CheckpointLog::new(cwd.path(), root, "staged_resume", "draft", [], None);
+        let session = "ui-publish";
+        let checkpoint = CheckpointLog::new(cwd.path(), root, "staged_resume", "draft", [], Some(session.into()));
         checkpoint.record_step("draft", None, "accepted").unwrap();
-        let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
+        let (mut ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
+        ctx.session_id = Some(session.into());
+        crate::pending_ask::persist(cwd.path(), "ask-publish", session, root, "worker", "publish?", "{}").unwrap();
+        crate::pending_ask::accept_answer(cwd.path(), "ask-publish", None, "yes").unwrap();
         let staging = crate::staging::Staging::new(cwd.path(), root);
         let tm = crate::controller::build_tool_manager_at(cwd.path(), &["write".into()]).await.unwrap();
         staging.wrap_tools(&tm, "worker");
@@ -29538,9 +29536,11 @@ task = "draft"
         let error = run_workflow_resume(&wf, "draft", &ctx, root).await.unwrap_err();
         assert!(error.contains("暂存发布未完成"), "{error}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "user revision");
+        assert_eq!(crate::pending_ask::answered_for_session(cwd.path(), session).len(), 1);
         std::fs::remove_file(&target).unwrap();
         assert_eq!(run_workflow_resume(&wf, "", &ctx, root).await.unwrap(), "accepted");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "reviewed draft");
+        assert!(crate::pending_ask::answered_for_session(cwd.path(), session).is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -29642,6 +29642,7 @@ require = ["APPROVED"]
         let (mut resumed, _) = test_ctx_at(config, dir.path().into());
         resumed.session_id = Some(session_id.into());
         assert_eq!(run_workflow_resume(&wf, "report", &resumed, root).await.unwrap(), "APPROVED");
+        assert!(crate::pending_ask::answered_for_session(dir.path(), session_id).is_empty());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "awaiting review");
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
@@ -29983,6 +29984,15 @@ task = "review the sources"
 
     #[tokio::test]
     async fn web_workflow_timeout_waits_for_durable_authorization_before_resuming() {
+        check_web_timeout(false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_timeout_prompt_write_still_blocks_resume() {
+        check_web_timeout(true).await;
+    }
+
+    async fn check_web_timeout(break_pending: bool) {
         let server = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -30006,7 +30016,25 @@ hard_timeout_secs = 1
         let (mut ctx, mut events) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
         let session_id = "ui-timeout-regression";
         ctx.session_id = Some(session_id.into());
+        let pending_dir = dir.path().join(".latte/pending-asks");
+        if break_pending {
+            std::fs::create_dir_all(pending_dir.parent().unwrap()).unwrap();
+            std::fs::write(&pending_dir, "not a directory").unwrap();
+        }
         let result = run_workflow(&wf, "review", &ctx).await;
+        if break_pending {
+            let error = result.unwrap_err();
+            assert!(error.contains("处置待办写入失败") && !error.contains("可用 resume"), "{error}");
+            let id = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+                ChatEvent::WorkflowFinished { wf_id, status, .. } if status == "failed" => Some(wf_id),
+                _ => None,
+            }).unwrap();
+            std::fs::remove_file(pending_dir).unwrap();
+            let error = run_workflow_resume(&wf, "", &ctx, &id).await.unwrap_err();
+            assert!(error.contains("超时处置记录缺失"), "{error}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            return;
+        }
         assert!(result.unwrap_err().contains("workflow/dispatch_budget"));
         let records = crate::pending_ask::load_for_session(dir.path(), session_id);
         assert_eq!(records.len(), 1);

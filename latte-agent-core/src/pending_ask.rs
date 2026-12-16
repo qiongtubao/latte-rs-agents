@@ -226,13 +226,26 @@ fn path_for(cwd: &Path, choice_id: &str) -> Option<PathBuf> {
     safe_id(choice_id).then(|| dir(cwd).join(format!("{choice_id}.json")))
 }
 
-fn write_record(path: &Path, rec: &PendingAsk) -> std::io::Result<()> {
+fn prepare_record(path: &Path, rec: &impl Serialize) -> std::io::Result<tempfile::NamedTempFile> {
     let parent = path.parent().expect("pending ask path has a parent");
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(tmp.as_file_mut(), rec)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(tmp)
+}
+
+fn write_record(path: &Path, rec: &PendingAsk) -> std::io::Result<()> {
+    prepare_record(path, rec)?.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+// Initial publication never replaces a decision. Only read-modify-write
+// operations need the shared lock that excludes other answering processes.
+fn create_record(path: &Path, rec: &impl Serialize) -> std::io::Result<()> {
+    prepare_record(path, rec)?.persist_noclobber(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().expect("record directory"))?.sync_all()?;
     Ok(())
 }
 
@@ -270,7 +283,6 @@ pub fn persist(
 ) -> std::io::Result<()> {
     let path = path_for(cwd, choice_id)
         .ok_or_else(|| std::io::Error::other("无效的问答编号"))?;
-    let _guard = lock_for_workflow(cwd)?;
     let rec = PendingAsk {
         choice_id: choice_id.to_string(),
         session_id: session_id.to_string(),
@@ -284,7 +296,7 @@ pub fn persist(
         recovery_done: false,
         timeout: None,
     };
-    write_record(&path, &rec)
+    create_record(&path, &rec)
 }
 
 pub(crate) fn persist_timeout(
@@ -321,10 +333,15 @@ pub(crate) fn persist_timeout(
             additional_step_retries: grants.get(1..).unwrap_or_default().to_vec(),
         }),
     };
-    let _guard = lock_for_workflow(cwd)?;
+    // The run owns its first decision. Save the requirement even if the
+    // pending directory cannot be opened, so a later resume cannot skip it.
+    let state = crate::workflow::load_checkpoint(cwd, wf_id).map_err(std::io::Error::other)?;
+    if state.timeout_receipt.is_some() || path.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "超时处置记录已存在"));
+    }
     let receipt = TimeoutReceipt::from_record(&record).expect("timeout record");
     crate::workflow::record_timeout_receipt(cwd, wf_id, receipt)?;
-    write_record(&path, &record)
+    create_record(&path, &record)
 }
 
 fn open_timeout(cwd: &Path, choice_id: &str) -> std::io::Result<PendingAsk> {
@@ -720,6 +737,16 @@ fn handoff_path(cwd: &Path, id: &str) -> PathBuf {
     dir(cwd).join(format!("{id}.handoff"))
 }
 
+#[derive(Serialize, Deserialize)]
+struct ClosedChoices {
+    session_id: String,
+    choices: Vec<String>,
+}
+
+fn closed_path(cwd: &Path, id: &str) -> PathBuf {
+    dir(cwd).join(format!("{id}.closed"))
+}
+
 fn follow_handoffs(cwd: &Path, rec: &mut PendingAsk) -> std::io::Result<()> {
     if rec.answer.is_none() || rec.recovery_done {
         return Ok(());
@@ -728,6 +755,17 @@ fn follow_handoffs(cwd: &Path, rec: &mut PendingAsk) -> std::io::Result<()> {
     loop {
         if crate::workflow::validate_checkpoint_id(&rec.wf_id).is_err() || !seen.insert(rec.wf_id.clone()) {
             return Err(std::io::Error::other("无效的工作流续跑位置"));
+        }
+        match std::fs::read(closed_path(cwd, &rec.wf_id)) {
+            Ok(bytes) => {
+                let closed: ClosedChoices = serde_json::from_slice(&bytes)?;
+                if closed.session_id == rec.session_id && closed.choices.contains(&rec.choice_id) {
+                    rec.recovery_done = true;
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         let bytes = match std::fs::read(handoff_path(cwd, &rec.wf_id)) {
             Ok(bytes) => bytes,
@@ -769,25 +807,25 @@ pub(crate) fn advance_recoveries(
         successor: successor.into(),
         choices: records.iter().map(|rec| rec.choice_id.clone()).collect(),
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(dir(cwd))?;
-    serde_json::to_writer(tmp.as_file_mut(), &handoff)?;
-    tmp.as_file().sync_all()?;
-    // Competing processes must never overwrite the first successful handoff.
-    tmp.persist_noclobber(handoff_path(cwd, &first.wf_id)).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    std::fs::File::open(dir(cwd))?.sync_all()?;
-    Ok(())
+    create_record(&handoff_path(cwd, &first.wf_id), &handoff)
 }
 
-pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str, wf_id: &str) {
-    let Some(_guard) = lock_cleanup(cwd) else { return };
-    if let Some(mut rec) = load(cwd, choice_id).filter(|rec| rec.wf_id == wf_id) {
-        rec.recovery_done = true;
-        if let Err(error) = write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
-        {
-            tracing::warn!(choice_id, %error, "could not close choice recovery");
-        }
+// Close the answers consumed by this run in one publication. A timeout
+// decision just issued by this run belongs to its next recovery, even when
+// the user answers before the current runner finishes shutting down.
+pub(crate) fn finish_recoveries(cwd: &Path, session_id: &str, wf_id: &str) -> std::io::Result<()> {
+    crate::workflow::validate_checkpoint_id(wf_id).map_err(std::io::Error::other)?;
+    let choices: Vec<_> = matching_records(cwd, Some(wf_id), |rec| {
+        rec.session_id == session_id && rec.wf_id == wf_id && !rec.recovery_done
+            && rec.answer.is_some()
+            && rec.timeout.as_ref().is_none_or(|t| t.original_wf_id != wf_id)
+    })?.into_iter().map(|rec| rec.choice_id).collect();
+    if choices.is_empty() {
+        return Ok(());
     }
+    create_record(&closed_path(cwd, wf_id), &ClosedChoices {
+        session_id: session_id.into(), choices,
+    })
 }
 
 /// 删掉一条挂起记录（幂等）。答案送达（活着的 run）或补写进 checkpoint
@@ -821,8 +859,8 @@ pub fn remove_for_session(cwd: &Path, session_id: &str) {
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("handoff") {
-            if std::fs::read(&path).ok().and_then(|data| serde_json::from_slice::<Handoff>(&data).ok())
+        if matches!(path.extension().and_then(|s| s.to_str()), Some("handoff" | "closed")) {
+            if std::fs::read(&path).ok().and_then(|data| serde_json::from_slice::<ClosedChoices>(&data).ok())
                 .is_some_and(|link| link.session_id == session_id)
             {
                 let _ = std::fs::remove_file(&path);
@@ -1012,9 +1050,14 @@ mod tests {
             wait: true, multi: false, allow_upload: false, options: vec![],
             document_path: String::new(), document_markdown: String::new(), questions: vec![],
         };
-        persist_timeout(cwd, "ui-race", "wf-race", true, false, None, None, &[], &event).unwrap();
+        std::fs::create_dir_all(dir(cwd)).unwrap();
         let lock = std::fs::File::create(dir(cwd).join(".recovery.lock")).unwrap();
         lock.lock().unwrap();
+        // Another process is updating an unrelated prompt. This new decision
+        // must still exist and block resume until the user answers.
+        persist_timeout(cwd, "ui-race", "wf-race", true, false, None, None, &[], &event).unwrap();
+        let state = crate::workflow::load_checkpoint(cwd, "wf-race").unwrap();
+        assert!(resume_choices(cwd, None, "wf-race", &state).unwrap_err().contains("超时处置决定"));
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("{}::timeout_answer_excludes_a_competing_process",
                 module_path!().split_once("::").unwrap().1)])
@@ -1024,6 +1067,9 @@ mod tests {
         assert!(load(cwd, id).unwrap().answer.is_none());
         let approved = accept_answer(cwd, id, None, "continue").unwrap().unwrap();
         assert_eq!(approved.answer.as_deref(), Some("continue"));
+        finish_recoveries(cwd, "ui-race", "wf-race").unwrap();
+        assert!(!load(cwd, id).unwrap().recovery_done);
+        assert!(persist_timeout(cwd, "ui-race", "wf-race", true, false, None, None, &[], &event).is_err());
         assert!(accept_answer(cwd, id, None, "abort").is_err());
         assert!(accept_answer(cwd, id, None, "continue").is_ok());
         let state = crate::workflow::load_checkpoint(cwd, "wf-race").unwrap();
@@ -1190,7 +1236,7 @@ mod tests {
         assert_eq!(records[0].answer.as_deref(), Some("A"));
         advance_recoveries(cwd, &records, "wf-2").unwrap();
         assert_eq!(answered_for_session(cwd, "sess-a")[0].wf_id, "wf-2");
-        finish_recovery(cwd, "choice-tutor-0", "wf-2");
+        finish_recoveries(cwd, "sess-a", "wf-2").unwrap();
         assert!(answered_for_session(cwd, "sess-a").is_empty());
     }
 
@@ -1219,18 +1265,19 @@ mod tests {
         let next = resume("wf-2").unwrap();
         assert_eq!(next.len(), 2);
         advance_recoveries(cwd, &next, "wf-3").unwrap();
-        finish_recovery(cwd, "choice-a", "wf-2");
+        finish_recoveries(cwd, "sess-a", "wf-2").unwrap();
         assert_eq!(resume("wf-3").unwrap().len(), 2);
         for id in ["wf-1", "wf-2"] {
             assert!(resume(id).unwrap_err().contains("已有后继运行"));
         }
-        for rec in &first {
-            finish_recovery(cwd, &rec.choice_id, "wf-3");
-        }
+        let held = lock_recovery(cwd).unwrap();
+        finish_recoveries(cwd, "sess-a", "wf-3").unwrap();
+        drop(held);
         assert!(answered_for_session(cwd, "sess-a").is_empty());
         assert!(resume("wf-1").is_err());
         remove_for_session(cwd, "sess-a");
         assert!(!handoff_path(cwd, "wf-1").exists());
+        assert!(!closed_path(cwd, "wf-3").exists());
     }
 
     #[test]
