@@ -339,10 +339,14 @@ pub fn resume_choices(
     }).map_err(|error| format!("无法读取工作流待办记录：{error}"))?;
     // Check after scanning: a concurrent handoff can move the records away
     // during the scan. An empty result must not authorize the old checkpoint.
-    if handoff_path(cwd, wf_id).try_exists()
-        .map_err(|error| format!("无法检查工作流续跑位置：{error}"))?
-    {
-        return Err("此检查点已有后继运行".into());
+    for path in [handoff_path(cwd, wf_id), crate::workflow::retirement_path(cwd, wf_id)] {
+        if path.try_exists().map_err(|error| format!("无法检查工作流续跑位置：{error}"))? {
+            return Err("此检查点已有后继运行".into());
+        }
+    }
+    if let Some(source) = &state.recovery_source {
+        source.verify(cwd, wf_id, state, &records)
+            .map_err(|error| format!("无法核实工作流问答转交：{error}"))?;
     }
     if let Some(reason) = records.iter().find_map(|rec| timeout_block(rec, wf_id)) {
         return Err(reason.into());
@@ -499,6 +503,51 @@ pub fn accept_answer(
     Ok(Some(rec))
 }
 
+// A published successor is not runnable until the source names it as the
+// winner. Keep the expected IDs independently of the mutable pending records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RecoverySource {
+    wf_id: String,
+    choices: Vec<String>,
+}
+
+impl RecoverySource {
+    pub(crate) fn from_records(records: &[PendingAsk]) -> Option<Self> {
+        Some(Self {
+            wf_id: records.first()?.wf_id.clone(),
+            choices: records.iter().map(|rec| rec.choice_id.clone()).collect(),
+        })
+    }
+
+    fn verify(
+        &self, cwd: &Path, successor: &str, state: &crate::workflow::CheckpointState,
+        records: &[PendingAsk],
+    ) -> std::io::Result<()> {
+        crate::workflow::validate_checkpoint_id(&self.wf_id).map_err(std::io::Error::other)?;
+        // A crash between committing the handoff and retiring the source
+        // leaves just the handoff. If both survived they must agree.
+        match std::fs::read_to_string(crate::workflow::retirement_path(cwd, &self.wf_id)) {
+            Ok(id) if id != successor => return Err(std::io::Error::other("原检查点指向其他运行")),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let bytes = std::fs::read(handoff_path(cwd, &self.wf_id))?;
+        let link: Handoff = serde_json::from_slice(&bytes)?;
+        if link.successor != successor || self.choices.is_empty() || link.choices != self.choices {
+            return Err(std::io::Error::other("后继运行或待办编号不匹配"));
+        }
+        for id in &self.choices {
+            if !records.iter().any(|rec| {
+                rec.choice_id == *id && rec.wf_id == successor
+                    && rec.session_id == link.session_id && state.matches_recovery(rec)
+            }) {
+                return Err(std::io::Error::other(format!("待办 {id} 缺失或与检查点不匹配")));
+            }
+        }
+        Ok(())
+    }
+}
+
 // One immutable file moves every accepted answer together. The original
 // checkpoint stays retired even after the successor itself has been resumed.
 #[derive(Serialize, Deserialize)]
@@ -565,6 +614,8 @@ pub(crate) fn advance_recoveries(
     tmp.as_file().sync_all()?;
     // Competing processes must never overwrite the first successful handoff.
     tmp.persist_noclobber(handoff_path(cwd, &first.wf_id)).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir(cwd))?.sync_all()?;
     Ok(())
 }
 

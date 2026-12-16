@@ -5892,6 +5892,9 @@ enum CheckpointRecord {
         /// default 兼容。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// Published with the successor, before the handoff is committed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_source: Option<crate::pending_ask::RecoverySource>,
         /// Explicit task artifact boundary. Persisted so a cold resume cannot
         /// silently regain unrestricted writes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6035,6 +6038,24 @@ fn checkpoint_path(cwd: &Path, wf_id: &str) -> PathBuf {
     checkpoint_dir(cwd).join(format!("{wf_id}.jsonl"))
 }
 
+// Keep retirement independent of the pending-asks directory. Losing the
+// handoff must never make a source whose journal was moved runnable again.
+pub(crate) fn retirement_path(cwd: &Path, wf_id: &str) -> PathBuf {
+    checkpoint_path(cwd, wf_id).with_extension("retired")
+}
+
+fn retire_checkpoint(cwd: &Path, source: &str, successor: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = checkpoint_dir(cwd);
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    tmp.write_all(successor.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(retirement_path(cwd, source)).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// 删除属于某 UI session 的 workflow 运行产物：`workflow-runs/<wf_id>.jsonl`
 /// checkpoint（按首行 meta 的 `session_id` 归属）及其
 /// `staging/<wf_id>/` 暂存目录。session 删除时调用，避免同一任务重跑时
@@ -6065,6 +6086,7 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
             crate::step_journal::remove_root(cwd, wf_id);
         }
         if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(path.with_extension("retired"));
             removed += 1;
         }
     }
@@ -6144,6 +6166,7 @@ pub struct CheckpointState {
     retry_pending: BTreeSet<String>,
     branch_retries: HashMap<String, CheckpointFailure>,
     retry_feedback: Option<CheckpointFailure>,
+    pub(crate) recovery_source: Option<crate::pending_ask::RecoverySource>,
     /// Meta 里的 session。旧文件没有这一栏。
     session_id: Option<String>,
     /// Persisted task-level write boundary. Old checkpoints are unscoped.
@@ -6164,6 +6187,14 @@ impl CheckpointState {
         self.completed.iter().rev()
             .find(|(_, output_key, _)| output_key.as_deref() == Some(key))
             .map(|(_, _, output)| output.as_str())
+    }
+
+    pub(crate) fn matches_recovery(&self, rec: &crate::pending_ask::PendingAsk) -> bool {
+        self.session_id.as_deref() == Some(rec.session_id.as_str())
+            && match &rec.timeout {
+                Some(_) => rec.answer.as_deref() == Some("continue"),
+                None => rec.answer.is_some() && self.answers.get(&rec.question) == rec.answer.as_ref(),
+            }
     }
 
     /// 这个问题在本 checkpoint 里是否已有答案。
@@ -6354,7 +6385,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             path.display()
         )
     })?;
-    let mut meta: Option<(String, String, Option<String>, Option<Vec<String>>, u64)> = None;
+    let mut meta = None;
     let mut completed = Vec::new();
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
@@ -6421,12 +6452,13 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 workflow_name,
                 topic,
                 session_id,
+                recovery_source,
                 artifact_paths,
                 started_at,
                 ..
             } => {
                 if meta.is_none() {
-                    meta = Some((workflow_name, topic, session_id, artifact_paths, started_at));
+                    meta = Some((workflow_name, topic, session_id, recovery_source, artifact_paths, started_at));
                 }
             }
             CheckpointRecord::Step {
@@ -6566,7 +6598,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             }
         }
     }
-    let (workflow_name, topic, session_id, artifact_paths, started_at) =
+    let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
         nested,
@@ -6586,6 +6618,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         retry_pending,
         retry_feedback,
         last_failure,
+        recovery_source,
         session_id,
         artifact_paths,
         started_at,
@@ -6924,7 +6957,7 @@ impl CheckpointLog {
         resumed: impl IntoIterator<Item = String>,
         session_id: Option<String>,
     ) -> Self {
-        let (log, meta) = Self::prepare(cwd, wf_id, workflow_name, topic, resumed, session_id, None);
+        let (log, meta) = Self::prepare(cwd, wf_id, workflow_name, topic, resumed, session_id, None, &[]);
         append_checkpoint(cwd, wf_id, &meta);
         log
     }
@@ -6937,6 +6970,7 @@ impl CheckpointLog {
         resumed: impl IntoIterator<Item = String>,
         session_id: Option<String>,
         artifact_paths: Option<Vec<String>>,
+        recoveries: &[crate::pending_ask::PendingAsk],
     ) -> (Self, CheckpointRecord) {
         let meta = CheckpointRecord::Meta {
             wf_id: wf_id.to_string(),
@@ -6944,6 +6978,7 @@ impl CheckpointLog {
             topic: topic.to_string(),
             started_at: now_secs(),
             session_id,
+            recovery_source: crate::pending_ask::RecoverySource::from_records(recoveries),
             artifact_paths,
         };
         let log = Self {
@@ -12769,6 +12804,7 @@ async fn run_workflow_inner(
             .unwrap_or_default(),
         ctx.session_id.clone(),
         ctx.artifact_paths.clone(),
+        &choice_recoveries,
     );
     let policy = (generic_parallel_recovery(wf) || supports_staged_draft_resume(wf))
         .then(|| CheckpointRecord::ParallelPolicy {
@@ -12832,6 +12868,8 @@ async fn run_workflow_inner(
         crate::pending_ask::advance_recoveries(&ctx.cwd, &choice_recoveries, &wf_id)
             .map_err(|error| format!("无法保存问答续跑位置：{error}"))?;
         if let Some(previous) = resume_wf_id {
+            retire_checkpoint(&ctx.cwd, previous, &wf_id)
+                .map_err(|error| format!("已转交至 {wf_id}，但无法保存原检查点的停用记录：{error}"))?;
             crate::step_journal::remove_root(&ctx.cwd, previous);
         }
     }
@@ -19585,12 +19623,16 @@ mod remove_session_runs_tests {
                     topic: "t".into(),
                     started_at: 0,
                     session_id: Some(sid.into()),
+                    recovery_source: None,
                     artifact_paths: None,
                 },
             );
+            retire_checkpoint(cwd, wf, "wf-next").unwrap();
             std::fs::create_dir_all(cwd.join(".latte/staging").join(wf)).unwrap();
         }
         assert_eq!(remove_session_runs(cwd, "s1"), 1);
+        assert!(!retirement_path(cwd, "wf-a").exists());
+        assert!(retirement_path(cwd, "wf-b").exists());
         assert!(!checkpoint_path(cwd, "wf-a").exists());
         assert!(!cwd.join(".latte/staging/wf-a").exists());
         assert!(checkpoint_path(cwd, "wf-b").exists());
@@ -29887,6 +29929,46 @@ task = "review the sources"
         ctx.session_id = None;
         let error = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
         assert!(error.contains("已有后继运行"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // A successor can be published before the answer transfer wins the race.
+        let record = crate::pending_ask::load(cwd, "choice-pending").unwrap();
+        let successor = &record.wf_id;
+        let checkpoint = load_checkpoint(cwd, successor).unwrap();
+        let check = || crate::pending_ask::resume_choices(cwd, Some(session), successor, &checkpoint);
+        assert!(check().unwrap().is_empty());
+        let path = cwd.join(".latte/pending-asks").join(format!("{id}.handoff"));
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(check().unwrap_err().contains("转交"));
+        let error = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
+        assert!(error.contains("已有后继运行"), "{error}");
+        std::fs::write(&path, "{").unwrap();
+        assert!(check().unwrap_err().contains("转交"));
+        for (field, invalid) in [
+            ("successor", serde_json::json!("wf-other")),
+            ("session_id", serde_json::json!("other")),
+            ("choices", serde_json::json!(["other"])),
+        ] {
+            let mut link: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            link[field] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&link).unwrap()).unwrap();
+            assert!(check().unwrap_err().contains("转交"), "{field}");
+        }
+        std::fs::write(&path, saved).unwrap();
+        assert!(check().unwrap().is_empty());
+        let retired = retirement_path(cwd, id);
+        std::fs::write(&retired, "wf-other").unwrap();
+        assert!(check().unwrap_err().contains("转交"));
+        std::fs::write(&retired, successor).unwrap();
+        let mut changed = record.clone();
+        changed.answer = Some("different".into());
+        std::fs::write(cwd.join(".latte/pending-asks/choice-pending.json"),
+            serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(check().unwrap_err().contains("转交"));
+        crate::pending_ask::remove(cwd, "choice-pending");
+        let error = run_workflow_resume(&wf, "", &ctx, successor).await.unwrap_err();
+        assert!(error.contains("转交"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 

@@ -155,6 +155,7 @@ impl CheckpointLog {
             state.completed.iter().map(|s| s.0.clone()),
             None,
             None,
+            &[],
         );
         log.publish_resume(meta, None, state).unwrap();
         log
