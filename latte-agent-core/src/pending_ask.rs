@@ -404,13 +404,28 @@ fn restore_decision(
 /// A Web reconnect may know the interrupted run even when the delivery
 /// index was lost. Never search through unrelated workflow checkpoints.
 pub fn recover_session_decision(cwd: &Path, session: &str, wf_id: &str) {
+    recover_session_decision_with_history(cwd, session, wf_id, |_| None)
+}
+
+/// Older receipts saved policy but omitted the prompt. Consult the owning
+/// session lazily and use its event only for presentation, never for grants.
+pub fn recover_session_decision_with_history(
+    cwd: &Path, session: &str, wf_id: &str, lookup: impl FnOnce(&str) -> Option<String>,
+) {
     if crate::workflow::validate_checkpoint_id(wf_id).is_err() { return; }
     if ["timeout-", "book-review-"].iter().any(|prefix| {
         path_for(cwd, &format!("{prefix}{wf_id}")).is_some_and(|path| path.exists())
     }) {
         return;
     }
-    if let Ok(state) = crate::workflow::load_checkpoint(cwd, wf_id) {
+    if let Ok(mut state) = crate::workflow::load_checkpoint(cwd, wf_id) {
+        if state.timeout_event.is_none() {
+            if let Some(receipt) = state.timeout_receipt.as_ref().filter(|r| {
+                r.session_id == session && r.policy.original_wf_id == wf_id && r.answer.is_none()
+            }) {
+                state.timeout_event = lookup(&receipt.choice_id);
+            }
+        }
         if let Err(error) = restore_decision(cwd, Some(session), wf_id, &state) {
             tracing::warn!(%wf_id, %error, "could not restore session decision");
         }

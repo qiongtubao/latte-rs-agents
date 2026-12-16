@@ -712,7 +712,19 @@ pub async fn pending_dialog_events_json(
     if !session.try_controller().is_some_and(|controller| controller.has_active_workflow()) {
         let interrupted = decision_run_from_log(&session.event_log.read());
         if let Some(run) = interrupted {
-            latte_agent_core::pending_ask::recover_session_decision(&cwd, id, &run);
+            latte_agent_core::pending_ask::recover_session_decision_with_history(
+                &cwd, id, &run, |choice_id| {
+                    let log = session.event_log.read();
+                    log.iter().rev().find_map(|line| {
+                        if !line.contains("ChoiceRequested") || !line.contains(choice_id) {
+                            return None;
+                        }
+                        let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+                        (event["type"] == "ChoiceRequested" && event["choice_id"] == choice_id)
+                            .then(|| line.clone())
+                    })
+                },
+            );
         }
         if let Some(record) = latte_agent_core::pending_ask::answered_for_session(&cwd, id).first() {
             if let Err(error) = spawn_workflow_resume_for_choice(
@@ -5490,6 +5502,53 @@ mod workflow_resume_tests {
             deliver_session_choice_answer(&backend, Some(&sid), &choice_id, None, "continue".into()).await,
             ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 404, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_legacy_receipt_requires_matching_session_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let sid = add_session(&b, "ui-legacy").await;
+        let session = resolve_session(&b, Some(&sid)).unwrap();
+        let wf_id = "wf-legacy";
+        write_checkpoint(dir.path(), wf_id, "fixture");
+        let event = serde_json::json!({
+            "type":"ChoiceRequested", "role_id":"fixture", "choice_id":"timeout-wf-legacy",
+            "question":"retry?", "layout":"workflow-timeout", "wait":true,
+            "options":[{"label":"中止"}]
+        });
+        let receipt = serde_json::json!({
+            "type":"timeout_receipt", "wf_id":wf_id,
+            "receipt":{
+                "choice_id":"timeout-wf-legacy", "session_id":sid, "created_at":1,
+                "policy":{"original_wf_id":wf_id, "can_resume":false}, "answer":null
+            }
+        });
+        let path = dir.path().join(".latte/workflow-runs/wf-legacy.jsonl");
+        let old = std::fs::read_to_string(&path).unwrap();
+        session.event_log.write().push(serde_json::json!({
+            "type":"WorkflowFinished", "wf_id":wf_id, "status":"failed"
+        }).to_string());
+        // A historical prompt alone cannot establish that a decision is still open.
+        session.event_log.write().push(event.to_string());
+        assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
+        session.event_log.write().pop();
+        std::fs::write(&path, format!("{old}{receipt}\n")).unwrap();
+        let mut wrong = event.clone();
+        wrong["choice_id"] = "timeout-wf-other".into();
+        session.event_log.write().push(wrong.to_string());
+        assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
+        session.event_log.write().push(event.to_string());
+        assert_eq!(pending_dialog_events_json(&b, &sid).await.unwrap(), vec![event]);
+        assert!(latte_agent_core::pending_ask::accept_answer(
+            dir.path(), "timeout-wf-legacy", None, "continue",
+        ).is_err());
+        latte_agent_core::pending_ask::accept_answer(
+            dir.path(), "timeout-wf-legacy", None, "abort",
+        ).unwrap().unwrap();
+        std::fs::remove_file(dir.path().join(".latte/pending-asks/timeout-wf-legacy.json")).unwrap();
+        assert!(pending_dialog_events_json(&b, &sid).await.unwrap().is_empty());
+        assert!(b.session_workflows.read().is_empty());
     }
 
     #[tokio::test]
