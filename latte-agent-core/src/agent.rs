@@ -10636,11 +10636,13 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
         for stream in [false, true] {
-            for (safe, seconds, recovers, expected) in [
-                (true, 15, true, 2),
-                (true, 15, false, 2),
-                (false, 15, true, 1),
-                (true, 2, true, 1),
+            for (safe, seconds, recovers, repair, setting, expected) in [
+                (true, 15, true, false, None, 2),
+                (true, 15, false, false, None, 2),
+                (false, 15, true, false, None, 1),
+                (true, 2, true, false, None, 1),
+                (true, 15, true, true, None, 1),
+                (true, 15, true, false, Some("0"), 1),
             ] {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
@@ -10661,8 +10663,16 @@ mod tests {
                 let mut runner = AgentRunner::new(agent)
                     .with_sink(sink.clone())
                     .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
-                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(seconds));
-                runner.stop_on_workflow_timeout(safe);
+                let clock = std::sync::OnceLock::new();
+                let wait = crate::choice::AskWaitScope::default();
+                if repair {
+                    clock.set(wait.since_now()).ok().unwrap();
+                }
+                let (active, allow_fallback) = crate::workflow::start_speaker_attempt(
+                    &clock, &wait, 1, safe, setting,
+                );
+                runner.set_dispatch_deadline(active, Duration::from_secs(seconds));
+                runner.stop_on_workflow_timeout(allow_fallback);
                 let probe = latte_ai::stream_probe::StreamProbe::default();
                 let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
                 let requests = server.received_requests().await.unwrap();

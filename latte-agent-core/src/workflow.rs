@@ -5389,6 +5389,27 @@ fn retry_safe_step(limit: Option<usize>, tools: &[String]) -> bool {
         && tools.iter().all(|tool| crate::tool_effects::write_batch_read(tool)))
 }
 
+// A repair may replace the runner and reset its request counter. Only the
+// invocation that starts the shared speaker clock gets a same-model retry.
+// Switching to an alternative provider keeps its own fallback policy.
+pub(crate) fn start_speaker_attempt(
+    clock: &std::sync::OnceLock<crate::choice::AskWaitScope>,
+    ask_wait: &crate::choice::AskWaitScope,
+    model_count: usize,
+    retry_safe: bool,
+    retry_setting: Option<&str>,
+) -> (crate::choice::AskWaitScope, bool) {
+    let mut first = false;
+    let active = clock.get_or_init(|| {
+        first = true;
+        ask_wait.since_now()
+    });
+    let enabled = retry_setting.is_none_or(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    });
+    (active.clone(), retry_safe && (model_count > 1 || (model_count == 1 && first && enabled)))
+}
+
 fn next_retry_budget(current: u64) -> u64 {
     current.saturating_mul(2).min(STEP_RETRY_MAX_SECS).max(current)
 }
@@ -14997,9 +15018,12 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         }
         let cancel = inp.cancel_flag.clone();
         // A return-review redo shares the original dispatch budget.
-        let attempt_clock = dispatch_clock.get_or_init(|| ask_wait.since_now()).clone();
+        let (attempt_clock, allow_fallback) = start_speaker_attempt(
+            &dispatch_clock, &ask_wait, runner.agent().model_chain.len(), retry_enabled,
+            std::env::var("LATTE_AGENT_WORKFLOW_RETRY_UNANSWERED").ok().as_deref(),
+        );
         runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);
-        runner.stop_on_workflow_timeout(retry_enabled);
+        runner.stop_on_workflow_timeout(allow_fallback);
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
         let transport = latte_ai::stream_probe::StreamProbe::default();
@@ -30283,6 +30307,19 @@ hard_timeout_secs = 1
         let old = approved_retries(&[serde_json::from_value(legacy).unwrap()]);
         assert_eq!(old.len(), 1);
         assert_eq!(old[0].budget_secs, 40);
+    }
+
+    #[test]
+    fn speaker_retries_respect_shared_clock_and_provider_boundaries() {
+        let wait = crate::choice::AskWaitScope::default();
+        for (setting, expected) in [(None, true), (Some(" ON "), true), (Some("0"), false),
+                                    (Some("false"), false), (Some("invalid"), false)] {
+            let clock = std::sync::OnceLock::new();
+            assert_eq!(start_speaker_attempt(&clock, &wait, 1, true, setting).1, expected);
+            assert!(!start_speaker_attempt(&clock, &wait, 1, true, None).1);
+            assert!(start_speaker_attempt(&clock, &wait, 2, true, setting).1);
+            assert!(!start_speaker_attempt(&clock, &wait, 2, false, setting).1);
+        }
     }
 
     #[test]
