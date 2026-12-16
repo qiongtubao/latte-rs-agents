@@ -18,6 +18,32 @@ fn unparen(mut node: Node<'_>) -> Option<Node<'_>> {
     Some(node)
 }
 
+pub(super) fn parse_c(raw: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tree_sitter_c::LANGUAGE.into()).ok()?;
+    parser.parse(raw, None)
+}
+
+pub(super) fn definition<'a>(
+    tree: &'a tree_sitter::Tree,
+    raw: &str,
+    symbol: &str,
+) -> Option<Node<'a>> {
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
+        return None;
+    }
+    let function = root.named_child(0)?;
+    let decl = function.child_by_field_name("declarator")?;
+    let text = |node: Node<'_>| node.utf8_text(raw.as_bytes()).ok();
+    if function.kind() != "function_definition"
+        || text(decl.child_by_field_name("declarator")?)? != symbol
+    {
+        return None;
+    }
+    Some(function)
+}
+
 // Only accept a direct return on two parameters, optionally preceded by
 // guards returning literal error codes. Skip macros, calls and mixed formulas.
 pub(super) fn extract(source: &Source, lines: &[String]) -> Option<ReturnFact> {
@@ -28,21 +54,10 @@ pub(super) fn extract(source: &Source, lines: &[String]) -> Option<ReturnFact> {
         return None;
     }
     let raw = lines.join("\n");
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_c::LANGUAGE.into()).ok()?;
-    let tree = parser.parse(&raw, None)?;
-    let root = tree.root_node();
-    if root.has_error() || root.named_child_count() != 1 {
-        return None;
-    }
-    let function = root.named_child(0)?;
+    let tree = parse_c(&raw)?;
+    let function = definition(&tree, &raw, &source.symbol)?;
     let decl = function.child_by_field_name("declarator")?;
     let text = |node: Node<'_>| node.utf8_text(raw.as_bytes()).ok();
-    if function.kind() != "function_definition"
-        || text(decl.child_by_field_name("declarator")?)? != source.symbol
-    {
-        return None;
-    }
     let params = decl.child_by_field_name("parameters")?;
     let body = function.child_by_field_name("body")?;
     let last = body.named_child_count().checked_sub(1)?;

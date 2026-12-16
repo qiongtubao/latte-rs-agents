@@ -15,6 +15,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 mod review;
 mod review_evidence;
 mod return_facts;
+mod call_facts;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
@@ -2486,6 +2487,10 @@ struct Material {
     symbol: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     supporting_evidence: Vec<SupportingEvidence>,
+    // Rebuild from Git on every validation, including recovery and export.
+    // Keep derived context out of the legacy material approval digest.
+    #[serde(skip)]
+    callers: Vec<call_facts::Caller>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -4325,7 +4330,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         .iter()
         .find(|a| a.key == article_key)
         .ok_or("找不到文章")?;
-    article_material(cwd, book, chapter, article)
+    let mut m = article_material(cwd, book, chapter, article)?;
+    m.callers = caller_context(cwd, book, &m);
+    Ok(m)
 }
 
 fn article_material(
@@ -4340,6 +4347,7 @@ fn article_material(
         .map(|a| a.title.clone())
         .collect();
     Ok(Material {
+        callers: Vec::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -4368,7 +4376,7 @@ fn article_material(
 // A named caller can fix arguments the callee alone cannot establish.
 // Use only the approved outline's pinned excerpts, never another writer's
 // in-progress prose. This context is an input to writing, not a dependency.
-fn caller_context(cwd: &Path, book: &Book, material: &Material) -> Vec<Value> {
+fn caller_context(cwd: &Path, book: &Book, material: &Material) -> Vec<call_facts::Caller> {
     let Some(coverage) = &material.coverage else { return Vec::new() };
     let mut budget = 4096usize;
     let mut callers = Vec::new();
@@ -4394,11 +4402,12 @@ fn caller_context(cwd: &Path, book: &Book, material: &Material) -> Vec<Value> {
             .map(|s| s.start).collect();
         if lines.is_empty() { continue; }
         let Ok(code) = excerpt_from_text(&raw, source) else { continue };
-        let context = json!({
-            "source":source, "code":code, "call_lines":lines,
-            "condition":article.coverage.as_ref().map(|c| &c.condition),
-        });
-        let Some(left) = budget.checked_sub(context.to_string().len() + 1) else { continue };
+        let context = call_facts::Caller {
+            source: source.clone(), code, call_lines: lines,
+            condition: article.coverage.as_ref().map(|c| c.condition.clone()),
+        };
+        let Ok(encoded) = compact(&context) else { continue };
+        let Some(left) = budget.checked_sub(encoded.len() + 1) else { continue };
         budget = left;
         callers.push(context);
     }
@@ -4491,6 +4500,7 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
             return Err(format!("源码第 {number} 行缺少中文讲解"));
         }
     }
+    call_facts::check_input(material, &d.example_input)?;
     Ok(d)
 }
 
@@ -4967,10 +4977,10 @@ pub(crate) async fn execute(
                 material.experiment =
                     Experiment::load(Path::new(&dir), &reference, &book.revision)?;
             }
-            let callers = caller_context(cwd, &book, &material);
+            let facts = call_facts::writer_context(&material);
             let mut policy = format!("{:?}", workflow.steps);
-            if !callers.is_empty() {
-                policy.push_str(&compact(&callers)?);
+            if !facts.is_empty() {
+                policy.push_str(&compact(&facts)?);
             }
             let inputs = publication::write_inputs(cwd, id, &book, article, &material, &policy)?;
             if matches!(action, Action::LoadArticle) {
@@ -4993,8 +5003,8 @@ pub(crate) async fn execute(
                         .and_then(legacy_check);
                 }
                 let mut payload = json!(material);
-                if !callers.is_empty() {
-                    payload["caller_context"] = json!(callers);
+                for (key, value) in facts {
+                    payload[key] = value;
                 }
                 payload["_write_inputs"] = json!(inputs);
                 return encode(&payload);
@@ -5428,10 +5438,10 @@ mod outline_repair_tests {
         let cwd = repo.path();
         std::fs::write(cwd.join("src/arena.c"), "void forward() { changed(); }").unwrap();
         let mut m = material(cwd,"book/sample/purge",&book).unwrap();
-        let contexts = caller_context(cwd,&book,&m);
+        let contexts = &m.callers;
         assert_eq!(contexts.len(),1);
-        assert_eq!(contexts[0]["call_lines"],json!([3]));
-        assert_eq!(contexts[0]["code"][2],"    return pac_purge();");
+        assert_eq!(contexts[0].call_lines,vec![3]);
+        assert_eq!(contexts[0].code[2],"    return pac_purge();");
         book.outline.parts[0].chapters[0].articles[0].source.end = 2;
         assert!(caller_context(cwd,&book,&m).is_empty());
         book.outline.parts[0].chapters[0].articles[0].source.end = 4;

@@ -1,0 +1,259 @@
+//! Only bind literal arguments of a single, named, pinned C call.
+//! Dynamic values and hypothetical self-checks are left to semantic review.
+use super::*;
+
+#[derive(Debug, Serialize)]
+pub(super) struct Caller {
+    pub source: Source,
+    pub code: Vec<String>,
+    pub call_lines: Vec<usize>,
+    pub condition: Option<String>,
+}
+
+fn decimal(s: &str) -> Option<i32> {
+    if (s.starts_with('0') && s.len() > 1) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+struct Arguments {
+    count: usize,
+    literals: BTreeMap<String, (usize, i32)>,
+}
+
+fn fixed_arguments(m: &Material) -> Option<Arguments> {
+    let [caller] = m.callers.as_slice() else {
+        return None;
+    };
+    let [line] = caller.call_lines.as_slice() else {
+        return None;
+    };
+    if m.source_path != caller.source.path
+        || !m.source_path.ends_with(".c")
+        || !crate::learn_cite::contains_word(&m.coverage.as_ref()?.condition, &caller.source.symbol)
+        || m.code.iter().map(String::len).sum::<usize>() > MAX_REPAIR_SOURCE_BYTES
+    {
+        return None;
+    }
+    let raw = m.code.join("\n");
+    let tree = return_facts::parse_c(&raw)?;
+    let callee = return_facts::definition(&tree, &raw, &m.symbol)?;
+    let params = callee
+        .child_by_field_name("declarator")?
+        .child_by_field_name("parameters")?;
+    let code = caller.code.join("\n");
+    let origin = return_facts::parse_c(&code)?;
+    let function = return_facts::definition(&origin, &code, &caller.source.symbol)?;
+    let mut stack = vec![function.child_by_field_name("body")?];
+    let mut args = None;
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call_expression" {
+            let target = node.child_by_field_name("function")?;
+            if target.kind() == "identifier" && target.utf8_text(code.as_bytes()).ok()? == m.symbol
+            {
+                if args.is_some() || caller.source.start + node.start_position().row != *line {
+                    return None;
+                }
+                args = node.child_by_field_name("arguments");
+            }
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    let args = args?;
+    if params.named_child_count() != args.named_child_count() {
+        return None;
+    }
+    let mut fixed = BTreeMap::new();
+    for i in 0..params.named_child_count() as u32 {
+        let p = params.named_child(i)?;
+        let a = args.named_child(i)?;
+        // Comments are named AST nodes too. Never shift positional bindings.
+        if p.kind() != "parameter_declaration" || a.is_extra() {
+            return None;
+        }
+        if a.kind() != "number_literal"
+            || p.child_by_field_name("type")?
+                .utf8_text(raw.as_bytes())
+                .ok()?
+                != "int"
+        {
+            continue;
+        }
+        let name = p.child_by_field_name("declarator")?;
+        if name.kind() == "identifier" {
+            if let Some(value) = decimal(a.utf8_text(code.as_bytes()).ok()?) {
+                fixed.insert(
+                    name.utf8_text(raw.as_bytes()).ok()?.to_owned(),
+                    (i as usize, value),
+                );
+            }
+        }
+    }
+    (!fixed.is_empty()).then_some(Arguments {
+        count: params.named_child_count(),
+        literals: fixed,
+    })
+}
+
+pub(super) fn writer_context(m: &Material) -> BTreeMap<&'static str, Value> {
+    let mut facts = BTreeMap::new();
+    if !m.callers.is_empty() {
+        facts.insert("caller_context", json!(m.callers));
+    }
+    if let Some(fixed) = fixed_arguments(m) {
+        let values: BTreeMap<_, _> = fixed
+            .literals
+            .into_iter()
+            .map(|(name, (_, value))| (name, value))
+            .collect();
+        facts.insert("fixed_arguments", json!(values));
+    }
+    let source = Source {
+        path: m.source_path.clone(),
+        symbol: m.symbol.clone(),
+        start: m.start_line,
+        end: m.start_line + m.code.len().saturating_sub(1),
+        definition: None,
+    };
+    if let Some(fact) = return_facts::extract(&source, &m.code) {
+        facts.insert("direct_return", json!(fact));
+    }
+    facts
+}
+
+pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
+    if m.experiment.is_some() || !input.contains(['=', '(']) {
+        return Ok(());
+    }
+    let Some(fixed) = fixed_arguments(m) else {
+        return Ok(());
+    };
+    let caller = &m.callers[0];
+    let verify = |name: &str, expected: i32, found: i32| {
+        if expected == found {
+            return Ok(());
+        }
+        Err(format!("example_input 中 {name}={found} 与 {}:{} 的 {} 调用不符。主例子请按固定实参 {name}={expected} 推演，其他输入可放在 self_check。",
+            caller.source.path, caller.call_lines[0], m.symbol))
+    };
+    // Match whole input fields only. Never assign a value inferred from
+    // part of a formula, a comparison or a nested call.
+    for field in input.split(['，', '、', '：', ':', '；', ';', '。', '\n']) {
+        let field = field.trim();
+        let invocation = field.strip_prefix("调用").unwrap_or(field).trim();
+        if let Some(args) = invocation
+            .strip_prefix(&m.symbol)
+            .and_then(|s| s.trim().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let args: Vec<_> = args.split(',').map(str::trim).collect();
+            if args.len() == fixed.count && !args.iter().any(|arg| arg.contains(['(', ')'])) {
+                for (name, &(index, expected)) in &fixed.literals {
+                    if let Some(found) = decimal(args[index]) {
+                        verify(name, expected, found)?;
+                    }
+                }
+            }
+            continue;
+        }
+        for item in field.split(',') {
+            let Some((name, value)) = item.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if let (Some(&(_, expected)), Some(found)) =
+                (fixed.literals.get(name), decimal(value.trim()))
+            {
+                verify(name, expected, found)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Material {
+        let mut m: Material = serde_json::from_value(json!({
+            "revision":"abc","source_path":"main.c","symbol":"total","start_line":3,
+            "code":["int total(int count, int price) {", "if (count < 0 || price < 0) return -1;", "return count * price;", "}"],
+            "coverage":{"stages":["result"],"condition":"main 调用 total","observe":"输出六十"},
+            "title":"计算","question":"计算什么","chapter_goal":"观察结果","previous":[]
+        })).unwrap();
+        m.callers.push(Caller {
+            source: serde_json::from_value(
+                json!({"path":"main.c","symbol":"main","start":7,"end":10}),
+            )
+            .unwrap(),
+            code: [
+                "int main() {",
+                "int count = read_count();",
+                "return total(count, 5);",
+                "}",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            call_lines: vec![9],
+            condition: None,
+        });
+        m
+    }
+
+    #[test]
+    fn same_product_does_not_prove_the_caller_supplied_the_same_price() {
+        let m = fixture();
+        let facts = writer_context(&m);
+        assert_eq!(facts["fixed_arguments"], json!({"price":5}));
+        assert_eq!(facts["direct_return"]["line"], 5);
+        assert_eq!(facts["direct_return"]["operation"], "乘法");
+        for bad in [
+            "手工教学推演输入：count=6、price=10。",
+            "主例子：调用 total(6, 10)",
+            "count=6, price = 10",
+            "total(6,10)",
+        ] {
+            let error = check_input(&m, bad).unwrap_err();
+            assert!(
+                error.contains("main.c:9") && error.contains("price=5"),
+                "{error}"
+            );
+        }
+        for good in [
+            "输入：count=12、price=5。",
+            "调用total(12,5)",
+            "price==10",
+            "price=10/2",
+            "如果 price=10",
+            "other_price=10",
+            "total(g(1,2),5)",
+        ] {
+            check_input(&m, good).unwrap();
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_dynamic_calls_do_not_grant_literal_facts() {
+        for expr in [
+            "total(count,price)",
+            "total(count, 05)",
+            "total(count, 5+1)",
+            "total(count, 5) + total(count, 10)",
+        ] {
+            let mut m = fixture();
+            m.callers[0].code[2] = format!("return {expr};");
+            assert!(fixed_arguments(&m).is_none(), "{expr}");
+        }
+        let mut m = fixture();
+        m.callers[0].call_lines.push(10);
+        assert!(fixed_arguments(&m).is_none());
+        let mut m = fixture();
+        m.coverage.as_mut().unwrap().condition = "其他函数调用".into();
+        assert!(fixed_arguments(&m).is_none());
+        let mut m = fixture();
+        m.experiment = Some(serde_json::from_value(json!({"article":"book/ch/total","revision":"abc","probe_sha256":"a".repeat(64),"input":"price=10","result":"60"})).unwrap());
+        check_input(&m, "price=10").unwrap();
+    }
+}

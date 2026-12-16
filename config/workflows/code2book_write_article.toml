@@ -20,7 +20,7 @@ task = '''为只写过简单程序的读者写一篇文章，解释材料中的 
 
 按 coverage 的条件和观察点设计例子。有 contrast 时在 example_reason 解释如何复现对照路径及预期差异。材料中有 experiment 时，example_input 和 example_result 必须原样复制其 input 和 result（包括纯数字），在 example_reason 解释输入输出含义。实验只核对输入和标准输出，不能据此声称跟踪了函数调用。没有 experiment 时只描述预期结果，不能声称已运行程序。系统会统一标注运行状态，正文不重复解释材料是否有记录。
 
-若有 caller_context，请按其中的调用行、实际传入的常量和调用方给出的输入条件推演主例子。不要为了得到相同输出另选一组参数。仅对主片段逐行写 notes。
+若有 caller_context，请按其中的调用行、实际传入的常量和调用方给出的输入条件推演主例子。不要为了得到相同输出另选一组参数。fixed_arguments 是调用处可确定的整数字面量。没有 experiment 时，主例子的 example_input 请用参数名=数值列出这些固定实参，其他假设留给 self_check。direct_return 仅描述函数末尾的返回表达式，先判断是否提前返回。仅对主片段逐行写 notes。
 
 固定源码与章节位置：{{material}}
 
@@ -51,7 +51,7 @@ loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3
 task = '''用只写过简单程序的读者视角审读。核查正文和每条中文注释是否符合固定源码，是否把准入、开始、完成混作一步，输入能否按文中规则得到所写输出。检查陌生词是否在需要前解释，例子是否够具体，和文章先修的难度顺序是否衔接。输出唯一一行 VERDICT: PASS 或 VERDICT: REJECT。需返工时给具体字段、代码行和建议。通过时说明一个你能用文章独立回答的问题。
 
-有 caller_context 时核对主例子与调用行的参数、输入条件能否对应，结果相同但换了实参也应退回。若有 experiment，请核对输入和输出记录，检查解释是否超出实测范围。若无 experiment，示例必须是教学推演。
+有 caller_context 时核对主例子与调用行的参数、输入条件能否对应，结果相同但换了实参也应退回。若有 fixed_arguments 或 direct_return，逐一核对主例子实参和实际走到的返回分支。若有 experiment，请核对输入和输出记录，检查解释是否超出实测范围。若无 experiment，示例必须是教学推演。
 
 如果换个项目名文章仍然成立，或读者看完只记住类比、说不出本项目的操作与结果，要求返工并指出缺少的项目事实。
 
