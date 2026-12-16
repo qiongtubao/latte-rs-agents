@@ -571,15 +571,9 @@ impl AgentConfig {
             let content = std::fs::read_to_string(entry).map_err(|e| {
                 AgentError::Config(format!("cannot read '{}': {}", entry.display(), e))
             })?;
-            let mut part = Self::parse(&content)?;
-
-            // 如果标准解析没得到 model，尝试作为裸 ModelDef 解析
-            // （write_project 写入的格式：直接是 name/providr/base_url 等字段）
-            if part.models.models.is_empty() && part.roles.is_empty() {
-                if let Ok(bare_def) = toml::from_str::<ModelDef>(&content) {
-                    part.models.models.push(bare_def);
-                }
-            }
+            let part = Self::parse(&content).map_err(|error| {
+                AgentError::Config(format!("{}: {error}", entry.display()))
+            })?;
 
             // Roles: detect duplicate IDs.
             for id in part.roles.keys() {
@@ -633,7 +627,31 @@ impl AgentConfig {
 
     /// Parse config from TOML string.
     pub fn parse(content: &str) -> AgentResult<Self> {
-        toml::from_str(content).map_err(|e| AgentError::Config(format!("invalid TOML: {}", e)))
+        let invalid = |e: toml::de::Error| AgentError::Config(format!("invalid TOML: {e}"));
+        let mut document = content.parse::<toml::Table>().map_err(invalid)?;
+        // Project catalogs nest the list and tier maps under [models].
+        // Router files keep those same fields at the top level. Normalize
+        // before deserialization so roles and workflow settings survive too.
+        if !document.get("models").is_some_and(toml::Value::is_table) {
+            let mut catalog = toml::Table::new();
+            for key in ["models", "tiers", "role_tiers"] {
+                if let Some(value) = document.remove(key) {
+                    catalog.insert(key.into(), value);
+                }
+            }
+            // The project model editor writes one bare model per file.
+            if !catalog.contains_key("models") && document.contains_key("provider")
+                && (document.contains_key("name") || document.contains_key("model_name"))
+            {
+                catalog.insert("models".into(), toml::Value::Array(vec![
+                    toml::Value::Table(document.clone()),
+                ]));
+            }
+            if !catalog.is_empty() {
+                document.insert("models".into(), toml::Value::Table(catalog));
+            }
+        }
+        toml::Value::Table(document).try_into().map_err(invalid)
     }
 
     /// Save config to a TOML file path.
@@ -862,6 +880,53 @@ tier = "budget"
         assert_eq!(def.api, "openai");
         assert_eq!(def.tier, Some("budget".into()));
     }
+    #[test]
+    fn model_toml_has_the_same_meaning_for_global_file_and_project_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.toml");
+        let model = r#"
+model_name = "sample"
+api = "openai"
+provider = "example"
+base_url = "https://example.invalid"
+api_key = "placeholder"
+context_window = 32000
+max_tokens = 4096
+timeout_secs = 73
+"#;
+        for (prefix, tiers) in [
+            ("[[models]]", ""),
+            ("[[models.models]]", "models."),
+            ("", ""),
+        ] {
+            let raw = format!(r#"{prefix}
+{model}
+[{tiers}tiers]
+budget = "sample"
+[{tiers}role_tiers.reviewer]
+budget = "sample"
+[advisor]
+enabled = false
+"#);
+            std::fs::write(&file, raw).unwrap();
+            let global = crate::global_config::GlobalConfig::load_file(&file).unwrap();
+            assert_eq!(global.models.len(), 1);
+            for path in [file.as_path(), dir.path()] {
+                let cfg = AgentConfig::load(path.to_str().unwrap()).unwrap();
+                assert_eq!(cfg.models.models.len(), 1);
+                assert_eq!(cfg.models.models[0].timeout_secs, Some(73));
+                assert_eq!(cfg.models.models[0].name, "sample");
+                assert_eq!(cfg.models.tiers, global.tiers);
+                assert_eq!(cfg.models.role_tiers, global.role_tiers);
+                assert_eq!(cfg.models.role_tiers.unwrap()["reviewer"]["budget"], "sample");
+                assert!(!cfg.advisor.is_unset());
+            }
+        }
+        std::fs::write(&file, "[[models]]\nname = 'incomplete'").unwrap();
+        assert!(AgentConfig::load(dir.path().to_str().unwrap()).is_err());
+        assert!(crate::global_config::GlobalConfig::load_file(&file).is_err());
+    }
+
     #[test]
     fn test_load_dir_merges_role_files() {
         let tmp = std::env::temp_dir().join("latte_agent_test_dir_merge");

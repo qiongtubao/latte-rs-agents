@@ -73,6 +73,8 @@ UI_BASE_URL=http://localhost:5173 pnpm exec playwright test  # vite 开发模式
 
 ### 模型配置
 
+全局自动加载与 `chat --models-config` 共用 TOML 解析器。可指定单个文件或包含多个 `.toml` 文件的目录。支持 `[[models]]` 配合顶层 `[tiers]`、`[role_tiers.<角色>]`，也支持 `[[models.models]]` 配合下例的嵌套映射。单模型文件可直接从 `name`、`provider` 等字段开始，无需数组表头。
+
 ```toml
 # config/models.toml
 [models.tiers]

@@ -202,23 +202,7 @@ impl GlobalConfig {
     }
 
     fn parse_toml(content: &str) -> AgentResult<Self> {
-        // Same dual-schema strategy as YAML.
-        if let Ok(doc) = toml::from_str::<RouterStyleDoc>(content) {
-            if !doc.models.is_empty() || doc.tiers.is_some() || doc.role_tiers.is_some() {
-                return Ok(Self {
-                    models: doc.models,
-                    tiers: doc.tiers,
-                    role_tiers: doc.role_tiers,
-                });
-            }
-        }
-        let cfg: AgentConfig = toml::from_str(content).map_err(|e| {
-            AgentError::Config(format!(
-                "invalid TOML in global config (neither router-style nor \
-                 project-style): {}",
-                e
-            ))
-        })?;
+        let cfg = AgentConfig::parse(content)?;
         Ok(Self {
             models: cfg.models.models,
             tiers: cfg.models.tiers,
