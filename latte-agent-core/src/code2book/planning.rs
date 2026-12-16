@@ -15,6 +15,8 @@ struct Profile {
     navigation: Vec<String>,
     #[serde(default)]
     context_calls: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    experiment_paths: BTreeMap<String, Vec<[String; 2]>>,
     groups: Vec<Group>,
 }
 
@@ -326,6 +328,17 @@ impl Route {
             .collect()
     }
 
+    pub(super) fn experiment_context(
+        &self, cwd: &Path, revision: &str, article: &Article, remaining: &mut usize,
+    ) -> Option<Value> {
+        let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).ok()?;
+        self.experiment_groups(article).into_iter().find_map(|group| {
+            let target = group.compare.as_ref()?;
+            let path = profile.experiment_paths.get(target)?;
+            pinned_experiment_path(cwd, revision, path, target, remaining)
+        })
+    }
+
     pub(super) fn review_cases(&self, article: &Article) -> Option<Value> {
         let cases = self
             .experiment_groups(article)
@@ -379,6 +392,39 @@ impl Route {
             missing.join("、")
         ))
     }
+}
+
+// A fixed experiment can enter through a setter several hops above the
+// branch. Require every configured edge in the pinned AST. Never infer a
+// runtime outcome from the recipe, or present a partial chain as complete.
+fn pinned_experiment_path(
+    cwd: &Path, revision: &str, path: &[[String; 2]], target: &str, remaining: &mut usize,
+) -> Option<Value> {
+    if path.is_empty() || path.len() > 12 || *remaining == 0 { return None; }
+    let mut files = BTreeMap::new();
+    let mut steps = Vec::new();
+    for (i, [file, name]) in path.iter().enumerate() {
+        let callee = path.get(i + 1).map_or(target, |next| next[1].as_str());
+        if !files.contains_key(file) {
+            let raw = source_text(cwd, revision, file).ok()?;
+            let sites = symbols::index(graph_language(file).ok()?, &raw).ok()?;
+            files.insert(file, (raw, sites));
+        }
+        let (raw, sites) = files.get(file)?;
+        let mut defs = sites.iter().filter(|s| s.kind == Kind::Definition && s.name == *name);
+        let def = defs.next()?;
+        if defs.next().is_some() { return None; }
+        let mut calls = sites.iter().filter(|s| def.contains_call(s) && s.name == callee);
+        let call = calls.next()?;
+        if calls.next().is_some() || call.end - call.start >= MAX_EXCERPT { return None; }
+        let start = call.start.saturating_sub(3).max(def.start);
+        let code: Vec<_> = raw.lines().skip(start - 1).take(call.end - start + 1)
+            .map(str::trim).collect();
+        steps.push(json!({"path":file,"caller":name,"callee":callee,"start":start,"code":code}));
+    }
+    let cost = compact(&steps).ok()?.len() + ",\"experiment_path\":".len();
+    *remaining = remaining.checked_sub(cost)?;
+    Some(Value::Array(steps))
 }
 
 struct Node {
@@ -1659,6 +1705,28 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn experiment_path_requires_all_pinned_calls_and_fits_as_a_unit() {
+        let repo = fixture();
+        let cwd = repo.path();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let path = [
+            ["f7.rs".into(), "step7".into()],
+            ["f8.rs".into(), "step8".into()],
+        ];
+        let mut budget = 2048;
+        let steps = pinned_experiment_path(cwd, revision.trim(), &path, "step9", &mut budget).unwrap();
+        assert_eq!(steps[1]["code"][1], "step9();");
+        assert_eq!(steps[0]["callee"], "step8");
+        let used = 2048 - budget;
+        assert_eq!(used, json!({"experiment_path":steps}).to_string().len() - 1);
+        let mut short = used - 1;
+        assert!(pinned_experiment_path(cwd, revision.trim(), &path, "step9", &mut short).is_none());
+        assert_eq!(short, used - 1);
+        assert!(pinned_experiment_path(cwd, revision.trim(), &path, "changed", &mut budget).is_none());
+        assert_eq!(budget, 2048 - used);
+    }
+
     fn article(key: &str, i: usize, stages: &[&str]) -> Value {
         let name = if i == 0 {
             "main".to_string()
@@ -1933,6 +2001,15 @@ mod tests {
         };
         let draft = normalize(&input.to_string(), &raw);
         assert_eq!(normalize(&draft, &raw), draft);
+        let complete = input.to_string();
+        for suffix in ["}", "]}"] {
+            assert_eq!(normalize(complete.strip_suffix(suffix).unwrap(), &raw), draft);
+        }
+        let missing_brace = format!("{}]}}]}}]}}", complete.strip_suffix("}]}]}]}").unwrap());
+        assert_eq!(normalize(&missing_brace, &raw), draft);
+        for broken in [complete.strip_suffix("}]}").unwrap(), r#"{"parts":[{"chapters":[{"title":"cut"#] {
+            assert_eq!(normalize(broken, &raw), broken);
+        }
         let mut output: Outline = decode(&draft).unwrap();
         let chapters = &output.parts[0].chapters;
         assert_eq!(chapters[0].key, "chapter-2");

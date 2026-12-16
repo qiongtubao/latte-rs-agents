@@ -370,7 +370,30 @@ pub(crate) fn normalize_outline_draft(
     survey: &str,
     evidence: &EvidenceInventory,
 ) -> String {
-    let Ok(mut value) = decode::<Value>(raw) else {
+    let Ok(mut value) = decode::<Value>(raw).or_else(|_| {
+        // Only insert delimiters after a complete final article. Keep
+        // invalid fields and trailing text visible to the regular validator.
+        let text = raw.trim();
+        let tail = text.trim_end_matches(['}', ']']);
+        let ending = &text[tail.len()..];
+        let mut repaired = text.to_owned();
+        if ending.ends_with("]}]}]}") {
+            // The final article itself is missing its closing brace.
+            repaired.insert(tail.len() + ending.find(']').ok_or(())?, '}');
+        } else if ending.ends_with("}]}]}") {
+            repaired.push_str("]}");
+        } else if ending.ends_with("}]}]}]") {
+            repaired.push('}');
+        } else {
+            return Err(());
+        }
+        let value: Value = serde_json::from_str(&repaired).map_err(|_| ())?;
+        let parts = value.get("parts").and_then(Value::as_array).ok_or(())?;
+        if !parts.last().is_some_and(|p| p["chapters"].is_array()) {
+            return Err(());
+        }
+        Ok(value)
+    }) else {
         return raw.to_owned();
     };
     let Some(parts) = value.get_mut("parts").and_then(Value::as_array_mut) else {
@@ -4897,6 +4920,11 @@ pub(crate) async fn execute(
                 }
                 if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
                     entry["experiment_cases"] = cases;
+                    if let Some(path) = survey.route.as_ref().and_then(|route|
+                        route.experiment_context(cwd, &survey.revision, article, &mut context_remaining))
+                    {
+                        entry["experiment_path"] = path;
+                    }
                     if let Some(header) = experiment_header(cwd, &survey.revision, &source, &mut context_remaining) {
                         entry["definition_context"] = header;
                     }
@@ -4951,7 +4979,10 @@ pub(crate) async fn execute(
             let survey: Survey = decode(get("survey")?)?;
             let draft = get("outline_draft")?;
             let inventory = outline_evidence_inventory(draft);
-            let checked = decode(draft).map_err(|error| match &survey.route {
+            // Surface malformed JSON before reporting missing fields of
+            // compact experiments that could not yet be expanded.
+            let checked = decode(draft).map_err(|error| decode::<Value>(draft).err().unwrap_or(error))
+                .map_err(|error| match &survey.route {
                 Some(route) => route.explain_missing_fields(draft, error),
                 None => error,
             }).and_then(|mut outline| {

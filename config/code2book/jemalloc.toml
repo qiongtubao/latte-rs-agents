@@ -3,6 +3,18 @@ markers = ["src/jemalloc.c", "include/jemalloc/jemalloc_defs.h.in", "include/jem
 identify = ["je_malloc", "je_free", "arena_malloc_small"]
 navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "ticker_geom_ticks", "ticker_geom_fixup", "arena_bin_malloc_with_fresh_slab", "je_mallctl", "ctl_byname"]
 # Show nearby conditions to the writer without requiring separate articles.
+[experiment_paths]
+# The fixed experiment changes dirty_decay_ms after free. Follow this setter
+# separately from the ticker and explicit purge paths, which pass other flags.
+pac_decay_stashed = [
+ ["src/ctl.c", "arena_i_dirty_decay_ms_ctl"],
+ ["src/ctl.c", "arena_i_decay_ms_ctl_impl"],
+ ["src/arena.c", "arena_decay_ms_set"],
+ ["src/pa.c", "pa_decay_ms_set"],
+ ["src/pac.c", "pac_decay_ms_set"],
+ ["src/pac.c", "pac_maybe_decay_purge"],
+ ["src/pac.c", "pac_decay_to_limit"],
+]
 [context_calls]
 arena_malloc_small = ["arena_slab_alloc", "arena_bin_malloc_with_fresh_slab"]
 tcache_alloc_small = ["cache_bin_alloc", "arena_choose", "tcache_small_bin_disabled", "arena_malloc_hard"]
