@@ -3183,7 +3183,15 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
 fn content_error(s: &str) -> Option<&'static str> {
     if s.contains(['<', '>']) {
         Some("不能包含尖括号，请用中文表述比较或指针访问")
-    } else if s.contains('`') {
+    } else {
+        article_text_error(s)
+    }
+}
+
+// Article prose is escaped by both renderers, so source comparisons like
+// count > 99 are ordinary text. Outline fields retain their stricter syntax.
+fn article_text_error(s: &str) -> Option<&'static str> {
+    if s.contains('`') {
         Some("不能包含反引号，请直接写符号名")
     } else if s.contains(['\n', '\r']) {
         Some("不能换行，请合并为单行中文")
@@ -4360,6 +4368,37 @@ fn needs_note(line: &str) -> bool {
     !line.starts_with("//") && !line.starts_with("# ") && line.chars().any(|c| c.is_alphanumeric())
 }
 
+// A disclaimer only negates the immediately following claim. In particular,
+// "未实测 A，但实测 B" still requires a pinned experiment for B.
+fn measurement_claim(text: &str) -> Option<&str> {
+    use std::sync::LazyLock;
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new("实测|亲测|实际运行结果|运行验证通过").unwrap()
+    });
+    static DISCLAIMER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:未(?:经|做过|进行过|进行)?|没有(?:做过|进行过|进行)?|无|缺少|",
+            r"不是|并非|不属于|非|不代表|不等于|不能(?:作为|视为)|",
+            r"(?:除非|如果|若)(?:材料|本篇|另)?(?:另有|提供了?|有)|",
+            r"不(?:把|将)(?:手工|教学)?推演(?:当作|说成|写成)(?:已经|已)?|",
+            r"(?:不|未|没有)声称(?:已)?(?:实际运行或)?)",
+            r"\s*(?:experiment|固定版本|本篇|可引用|可用|可核验)?\s*(?:的)?\s*$"
+        )).unwrap()
+    });
+    CLAIM.find_iter(text).find_map(|hit| {
+        let prefix = &text[..hit.start()];
+        if let Some(negation) = DISCLAIMER.find(prefix) {
+            let before = prefix[..negation.start()].trim_end();
+            if !["不是", "并非", "不能说", "不"].iter()
+                .any(|word| before.ends_with(word))
+            {
+                return None;
+            }
+        }
+        Some(hit.as_str())
+    })
+}
+
 fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
     let d: Draft = decode(text)?;
     if let Some(record) = &material.experiment {
@@ -4369,58 +4408,44 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
                     .into(),
             );
         }
-    } else {
-        if [
-            &d.example_input,
-            &d.example_result,
-            &d.example_reason,
-            &d.explanation,
-            &d.introduction,
-            &d.recap,
-            &d.answer,
-        ]
-        .iter()
-        .any(|s| {
-            let claim = s
-                .replace("未实测", "")
-                .replace("没有实测", "")
-                .replace("未经实测", "");
-            ["实测", "亲测", "实际运行结果", "运行验证通过"]
-                .iter()
-                .any(|mark| claim.contains(mark))
-        }) {
-            return Err("缺少本篇固定版本的实验记录，示例只能描述预期结果，不能声称实测".into());
-        }
-        if [&d.example_input, &d.example_result]
-            .iter()
-            .any(|s| !content(s) || s.chars().count() < 8)
-        {
-            return Err("示例输入和预期结果需要具体的中文段落".into());
-        }
     }
-    if [
-        &d.introduction,
-        &d.explanation,
-        &d.example_reason,
-        &d.recap,
-        &d.self_check,
-        &d.answer,
-    ]
-    .iter()
-    .any(|text| !content(text) || text.chars().count() < 8)
-    {
-        return Err("开场、讲解、例子的输入/结果/推演、小结和自检需要具体的中文段落".into());
+    for (field, text) in [
+        ("introduction", &d.introduction),
+        ("explanation", &d.explanation),
+        ("example_input", &d.example_input),
+        ("example_result", &d.example_result),
+        ("example_reason", &d.example_reason),
+        ("recap", &d.recap),
+        ("self_check", &d.self_check),
+        ("answer", &d.answer),
+    ] {
+        if material.experiment.is_some() && matches!(field, "example_input" | "example_result") {
+            continue;
+        }
+        if material.experiment.is_none() && field != "self_check" {
+            if let Some(mark) = measurement_claim(text) {
+                return Err(format!(
+                    "{field} 中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
+                ));
+            }
+        }
+        if let Some(error) = article_text_error(text) {
+            return Err(format!("{field} {error}"));
+        }
+        if text.chars().count() < 8 {
+            return Err(format!("{field} 需要具体的中文段落，至少 8 个字符"));
+        }
     }
     if d.terms.is_empty()
         || d.terms
             .iter()
-            .any(|(term, meaning)| term.trim().is_empty() || !content(meaning))
+            .any(|(term, meaning)| term.trim().is_empty() || article_text_error(meaning).is_some())
     {
         return Err("请用日常语言解释在文章首次出现的术语".into());
     }
     for (offset, line) in material.code.iter().enumerate() {
         let number = material.start_line + offset;
-        if needs_note(line) && !d.notes.get(&number).is_some_and(|note| content(note)) {
+        if needs_note(line) && !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             return Err(format!("源码第 {number} 行缺少中文讲解"));
         }
     }
@@ -4505,7 +4530,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         escape(&m.question)
     );
     for (heading, body) in sections(d, m.experiment.as_ref()) {
-        let _ = write!(md, "\n## {heading}\n\n{}\n", body.replace('\n', "\n\n"));
+        let _ = write!(md, "\n## {heading}\n\n{}\n", escape(&body).replace('\n', "\n\n"));
         let _ = write!(
             html,
             "<h2>{heading}</h2><p>{}</p>",
@@ -5040,6 +5065,30 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn measurement_disclaimers_are_local_to_each_claim() {
+        for text in [
+            "预期标准输出为60；没有experiment实测记录。",
+            "这是手工推演，不是实测记录。",
+            "不把推演说成实测。",
+            "不把推演说成已经实测运行。",
+            "不声称已实际运行或实测得到。",
+            "除非材料另有实测记录，不声称实际运行过。",
+            "本篇没有可引用的实测记录，不声称实际运行结果。",
+            "未经实测，未亲测，没有实测。",
+            "预期输出，不代表实际运行结果。",
+        ] {
+            assert_eq!(measurement_claim(text), None, "{text}");
+        }
+        for text in [
+            "实测结果为60", "未实测输入12，但亲测输入100", "不是实测，但实测成功",
+            "没有实验记录，运行验证通过", "并非没有实测", "不是未实测", "实际运行结果为60",
+            "若有实测记录可核验，当前实测输出为60",
+        ] {
+            assert!(measurement_claim(text).is_some(), "{text}");
+        }
+    }
+
+    #[test]
     fn experiment_records_are_scoped_and_exact() {
         let dir = tempfile::tempdir().unwrap();
         let id = "book/ch/alloc";
@@ -5056,6 +5105,17 @@ mod outline_repair_tests {
             "example_input":"64","example_result":"64","example_reason":text,"recap":text,"self_check":text,"answer":text,
             "_verified_experiment":record});
         assert!(validate_draft(&draft.to_string(), &material).is_err());
+        let mut predicted = draft.clone();
+        predicted["example_input"] = json!("输入两个字符组成的数字");
+        predicted["example_result"] = json!("预期在 count > 99 时返回负数");
+        predicted["explanation"] = json!("比较 n < 0 和 count > 99 的条件，不是实测记录。");
+        let checked = validate_draft(&predicted.to_string(), &material).unwrap();
+        let (md, html) = render_article(&material, &checked);
+        for page in [md, html] {
+            assert!(page.contains("n &lt; 0") && page.contains("count &gt; 99"));
+        }
+        predicted["answer"] = json!("手工推演，不是实测，但亲测返回负数");
+        assert!(validate_draft(&predicted.to_string(), &material).unwrap_err().contains("answer"));
         material.experiment = Some(experiment);
         let checked = validate_draft(&draft.to_string(), &material).unwrap();
         let (md, html) = render_article(&material, &checked);
