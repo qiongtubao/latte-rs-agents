@@ -213,10 +213,7 @@ impl Session {
             let _ = std::fs::remove_file(path);
         }
         let mut note = json!({"status":"needs_correction","errors":output_excerpt(&error,2000),"draft":output_excerpt(&draft.text,8000)});
-        if self.candidate.value.is_some() {
-            note["revision"] = json!(self.candidate.revision);
-            note["update_example"] = json!({"$workflow_update":{"revision":self.candidate.revision,"replace":{"/field":"修订值"}}});
-        }
+        self.candidate.describe(&mut note);
         Some(format!("\n以下是上次未通过校验的候选数据，可能已截短。请重新提交完整结果或以正文 JSON 替换已有字段。不要重复已完成的操作。\n{note}"))
     }
 
@@ -478,10 +475,7 @@ impl Session {
             .ok()?;
         let diagnostics = output_excerpt(error, 4000);
         let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":limit-used});
-        if self.candidate.value.is_some() {
-            feedback["revision"] = json!(self.candidate.revision);
-            feedback["update_example"] = json!({"$workflow_update":{"revision":self.candidate.revision,"replace":{"/field":"修订值"}}});
-        }
+        self.candidate.describe(&mut feedback);
         Some(format!(
             "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有候选版本时直接以正文 JSON 按示例替换已有字段（JSON Pointer）。\n{feedback}"
         ))
@@ -498,6 +492,27 @@ mod tests {
         ))
         .unwrap();
         Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn missing_field_feedback_lists_real_parent_pointers_without_inventing_children() {
+        let mut output = session("");
+        let original = json!({"articles":[{"coverage":{"stages":["branch"]}}],"a/b~":0});
+        output.candidate.stage(original.clone(), None).unwrap();
+        let error = output.candidate.replace(&json!({"revision":1,"replace":{
+            "/articles/0/coverage/condition":"new"
+        }})).unwrap_err();
+        let note = output.retry(&error).unwrap();
+        let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+        let paths = feedback["existing_paths_sample"].as_array().unwrap();
+        assert!(paths.iter().all(|p| original.pointer(p.as_str().unwrap()).is_some()));
+        assert!(paths.contains(&json!("/articles/0/coverage")));
+        assert!(paths.contains(&json!("/a~1b~0")));
+        assert_eq!(output.candidate.value.as_ref(), Some(&original));
+        let edited = output.candidate.replace(&json!({"revision":1,"replace":{
+            "/articles/0/coverage":{"stages":["branch"],"condition":"new"}
+        }})).unwrap();
+        assert_eq!(edited["articles"][0]["coverage"]["condition"], "new");
     }
 
     #[test]

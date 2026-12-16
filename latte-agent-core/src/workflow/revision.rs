@@ -1,7 +1,7 @@
 //! Changes are staged against immutable inputs. Only the scheduler publishes
 //! an accepted result. A rejected candidate can be corrected but never replaces
 //! an upstream artifact or its approval.
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +58,60 @@ impl Candidate {
             None => value.to_string(),
         }
     }
+    // Validation errors may name missing fields. Replacement must instead
+    // target an existing parent. Never include candidate values in the index.
+    pub(super) fn describe(&self, feedback: &mut Value) {
+        let Some(value) = self.value.as_ref() else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut budget = 1536usize;
+        let mut queue = std::collections::VecDeque::from([(String::new(), value)]);
+        while let Some((parent, node)) = queue.pop_front() {
+            let mut add = |key: &str, child| {
+                if paths.len() >= 32 || key.len() > 128 {
+                    return false;
+                }
+                let key = key.replace('~', "~0").replace('/', "~1");
+                let path = format!("{parent}/{key}");
+                let Some(left) = budget.checked_sub(path.len() + 3) else {
+                    return false;
+                };
+                budget = left;
+                queue.push_back((path.clone(), child));
+                paths.push(path);
+                true
+            };
+            match node {
+                Value::Object(fields) => {
+                    for (key, child) in fields {
+                        if !add(key, child) {
+                            break;
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        if !add(&i.to_string(), child) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        feedback["revision"] = Value::from(self.revision);
+        if let Some(first) = paths.first() {
+            feedback["update_example"] = serde_json::json!({"$workflow_update":{
+                "revision":self.revision,"replace":{(first):"按原字段类型填写完整新值"}
+            }});
+            feedback["existing_paths_sample"] = serde_json::json!(paths);
+            feedback["replace_rule"] = Value::from(
+                "只能替换候选中已有路径。缺字段时完整替换其已存在的父对象，保留其他字段，或提交完整结果。",
+            );
+        }
+    }
+
     // A replacement is applied to a copy, never to the accepted draft.
     // Unknown paths, stale revisions and overlapping edits reject the batch.
     pub(super) fn replace(&self, raw: &Value) -> Result<Value, String> {
