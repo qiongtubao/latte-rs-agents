@@ -5238,6 +5238,45 @@ impl AgentRunner {
         }
     }
 
+    // With no alternative provider, allow one fresh transport only before
+    // any response headers. A second request can still incur provider cost.
+    // The admission counter also rules out replay after tool or repair turns.
+    async fn retry_unanswered_request(&self, error: &AiError, meta: &crate::trace::TraceMeta) -> bool {
+        let Some(budget) = &self.dispatch_deadline else { return false };
+        if !first_event_timed_out(error) || budget.fallback_window.is_none()
+            || self.agent.model_chain.len() != 1
+            || budget.requests_started.load(std::sync::atomic::Ordering::Relaxed) != 1
+        {
+            return false;
+        }
+        let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
+            return false;
+        };
+        if snapshot.request != 1 || snapshot.model_id != self.agent.model_chain[0].model.id
+            || snapshot.phase != "waiting_headers" || snapshot.headers_ms.is_some()
+            || snapshot.http_status.is_some() || snapshot.first_progress_ms.is_some()
+            || snapshot.non_stream_retry
+        {
+            return false;
+        }
+
+        // Use the actual watchdog duration rather than interpreting the model
+        // catalog and environment a second time. Pause time is not charged.
+        let window = Duration::from_millis(snapshot.elapsed_ms);
+        let backoff = Duration::from_millis(500);
+        if window.saturating_add(backoff) >= budget.remaining() {
+            return false;
+        }
+        budget.clock.wait_for_budget(budget.clock.active_elapsed() + backoff).await;
+        if window >= budget.remaining() {
+            return false;
+        }
+        self.sink.emit(crate::trace::TraceEvent::ModelProgress {
+            meta: meta.refreshed(), event: "first_event_retry".into(), snapshot,
+        });
+        true
+    }
+
     // Dropping the old receiver is safe only while its partial answer is
     // private. The streaming caller separately guards already emitted text.
     async fn progress_fallback(&self, meta: &crate::trace::TraceMeta, buffered: bool) {
@@ -6259,6 +6298,9 @@ impl AgentRunner {
                                         pending_timeout = Some((from, crate::trace::ModelErrorKind::Timeout));
                                         continue 'stream_attempt;
                                     }
+                                    if !streamed_any && self.retry_unanswered_request(&err, &meta).await {
+                                        continue 'stream_attempt;
+                                    }
                                     return Err(err.into());
                                 }
                                 if let Some((from, next)) = self.try_stream_fallback(
@@ -6425,6 +6467,8 @@ impl AgentRunner {
                         break r;
                     };
                     match r {
+                        Err(AgentError::AiClient(ref error))
+                            if self.retry_unanswered_request(error, &meta).await => continue,
                         Ok(c) => break c,
                         Err(e @ AgentError::ModelsUnavailable { .. }) => {
                             let overflow = failures_include_context_overflow(&e);
@@ -10587,6 +10631,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_single_model_retries_only_the_first_unanswered_request() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            for (safe, seconds, recovers, expected) in [
+                (true, 15, true, 2),
+                (true, 15, false, 2),
+                (false, 15, true, 1),
+                (true, 2, true, 1),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+                    .up_to_n_times(if recovers { 1 } else { 3 })
+                    .mount(&server).await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200)
+                        .insert_header("Content-Type", "text/event-stream")
+                        .set_body_string(openai_sse_body(&["recovered"])))
+                    .mount(&server).await;
+                let mut model = model_at(&server, "only");
+                model.timeout_secs = Some(1);
+                let agent = Agent::new_with_chain(
+                    "test".into(), test_role(), vec![model], GenerateParams::default(),
+                ).unwrap();
+                let sink = Arc::new(MemorySink::new());
+                let mut runner = AgentRunner::new(agent)
+                    .with_sink(sink.clone())
+                    .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(seconds));
+                runner.stop_on_workflow_timeout(safe);
+                let probe = latte_ai::stream_probe::StreamProbe::default();
+                let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), expected, "stream={stream} safe={safe} {result:?}");
+                if expected == 2 {
+                    assert_eq!(requests[0].body, requests[1].body);
+                }
+                if recovers && expected == 2 {
+                    assert_eq!(result.unwrap(), "recovered");
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("model/first_event"));
+                }
+                let events = sink.snapshot();
+                assert_eq!(events.iter().filter(|e| matches!(e, TraceEvent::ModelProgress {
+                    event, snapshot, .. } if event == "first_event_retry" && snapshot.request == 1
+                )).count(), expected - 1);
+                assert!(!events.iter().any(|e| matches!(e, TraceEvent::FallbackTriggered { .. })));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_single_model_does_not_retry_after_response_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::trace::{MemorySink, TraceEvent};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut model = model_at(&wiremock::MockServer::start().await, "accepted");
+        model.base_url = format!("http://{}", listener.local_addr().unwrap());
+        model.timeout_secs = Some(1);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read(&mut [0; 8192]).await.unwrap();
+            // A comment flushes buffering proxies without advancing the model.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keepalive\n\n").await.unwrap();
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        });
+        let agent = Agent::new_with_chain(
+            "test".into(), test_role(), vec![model], GenerateParams::default(),
+        ).unwrap();
+        let sink = Arc::new(MemorySink::new());
+        let mut runner = AgentRunner::new(agent).with_sink(sink.clone());
+        runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(15));
+        runner.stop_on_workflow_timeout(true);
+        let probe = latte_ai::stream_probe::StreamProbe::default();
+        let error = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap_err();
+        assert!(error.to_string().contains("model/first_event"), "{error}");
+        let snapshot = probe.snapshot().unwrap();
+        assert_eq!(snapshot.http_status, Some(200));
+        assert_eq!(snapshot.request, 1);
+        assert!(!sink.snapshot().iter().any(|e| matches!(e,
+            TraceEvent::ModelProgress { event, .. } if event == "first_event_retry")));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn workflow_first_event_timeout_uses_only_safe_available_backups() {
         use crate::trace::{MemorySink, ModelErrorKind, TraceEvent};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -10606,13 +10738,14 @@ mod tests {
             for (safe, available) in [(true, true), (false, true), (true, false)] {
                 let mut first = model_at(&stalled, "slow");
                 first.timeout_secs = Some(1);
-                let mut models = vec![first];
-                if available {
-                    models.push(model_at(&backup, "backup"));
-                }
+                let models = vec![first, model_at(&backup, "backup")];
                 let agent = Agent::new_with_chain(
                     "test".into(), test_role(), models, GenerateParams::default(),
                 ).unwrap();
+                if !available {
+                    // A chain with a cooling backup is not a single-model policy.
+                    agent.model_chain[1].set_cooldown(Duration::from_secs(30));
+                }
                 let sink = Arc::new(MemorySink::new());
                 let mut runner = AgentRunner::new(agent)
                     .with_sink(sink.clone())

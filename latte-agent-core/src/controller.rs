@@ -370,6 +370,16 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
                     });
                 }
             }
+            crate::trace::TraceEvent::ModelProgress { meta, event, snapshot }
+                if event == "first_event_retry" =>
+            {
+                let _ = self.event_tx.send(ChatEvent::Status {
+                    message: format!(
+                        "{} 的模型 {} 等待响应头超时，正在原步骤时限内重试一次。",
+                        meta.role, snapshot.model_id
+                    ),
+                });
+            }
             crate::trace::TraceEvent::FallbackTriggered {
                 meta, from_model, to_model: Some(to), cause_kind, ..
             } => {
