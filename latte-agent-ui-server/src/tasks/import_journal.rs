@@ -28,6 +28,56 @@ struct Outline {
     written: Vec<String>,
 }
 
+// A synced temporary file does not make its subsequent rename durable.
+// Group directory flushes at transaction boundaries, while the allocator
+// lock still prevents another importer from consuming these names.
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_SYNC.with(|slot| {
+        let mut path = slot.borrow_mut();
+        if path.as_deref() != Some(dir) {
+            return false;
+        }
+        path.take();
+        true
+    }) {
+        return Err(io::Error::other("injected directory sync failure"));
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)?
+        .sync_all()
+        .map_err(|e| io::Error::new(e.kind(), format!("sync {}: {e}", dir.display())))?;
+    // std does not expose a portable directory flush on Windows.
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sync_tree(dir: &Path, root: &Path) -> io::Result<()> {
+    for parent in dir.ancestors() {
+        sync_dir(parent)?;
+        if parent == root {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn retire(dir: &Path) -> io::Result<()> {
+    fs::remove_file(dir.join(FILE))?;
+    // An unmarked import is logically committed at unlink. Returning a
+    // rollback error here would undo files without a journal to protect them.
+    if let Err(e) = sync_dir(dir) {
+        eprintln!("[tasks] 恢复记录已删除，无法确认删除已持久化：{e}");
+    }
+    Ok(())
+}
+
 pub(super) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(bytes)?;
@@ -69,7 +119,8 @@ fn check_outline(root: &Path, rel: &str) -> io::Result<std::path::PathBuf> {
 
 impl Journal {
     fn save(&self, dir: &Path) -> io::Result<()> {
-        atomic(&dir.join(FILE), &serde_json::to_vec(self)?)
+        atomic(&dir.join(FILE), &serde_json::to_vec(self)?)?;
+        sync_dir(dir)
     }
 
     pub(super) fn begin(
@@ -102,6 +153,12 @@ impl Journal {
             }
             j.created.push(id);
         }
+        // The initial board and its directories may have just been created.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(store.dir.join("board.json"))?
+            .sync_all()?;
+        sync_tree(store.dir.parent().unwrap(), store.project_root())?;
         j.save(&store.dir)?;
         store.import_journal = Some(j);
         Ok(())
@@ -120,7 +177,9 @@ impl Journal {
         before: Option<&str>,
         after: &str,
     ) -> io::Result<()> {
-        check_outline(store.project_root(), rel)?;
+        let target = check_outline(store.project_root(), rel)?;
+        // A replay must be able to resolve even a newly created outline directory.
+        sync_tree(target.parent().unwrap(), store.project_root())?;
         let j = store
             .import_journal
             .as_mut()
@@ -145,20 +204,52 @@ impl Journal {
         j.save(&store.dir)
     }
 
-    pub(super) fn finish(store: &mut TaskStore, success: bool) -> Result<(), String> {
-        let Some(j) = store.import_journal.take() else {
-            return Ok(());
-        };
-        if let Err(e) = fs::remove_file(store.dir.join(FILE)) {
-            // A published marker is already authoritative. Recovery will only
-            // discard the stale journal, never undo the committed batch.
-            if success && j.marker.is_some() {
-                eprintln!("[tasks] 导入已提交，恢复记录待清理：{e}");
-            } else {
-                store.import_journal = Some(j);
-                return Err(format!("删除导入恢复记录失败：{e}"));
+    fn sync_changes(&self, root: &Path, committing: bool) -> io::Result<()> {
+        for rel in self.outlines.keys() {
+            sync_dir(check_outline(root, rel)?.parent().unwrap())?;
+        }
+        let dirty = root.join(".latte/.tasks-dirty");
+        if committing {
+            for id in self.created.iter().chain(self.owners.keys()) {
+                crate::notion_sync::sync_dirty_on_disk(root, id)?;
             }
         }
+        if dirty.try_exists()? {
+            sync_dir(&dirty)?;
+            sync_dir(&root.join(".latte"))?;
+        }
+        sync_dir(&root.join(".latte/tasks"))
+    }
+
+    pub(super) fn publish(&self, store: &TaskStore) -> Result<(), String> {
+        self.sync_changes(store.project_root(), true)
+            .map_err(|e| format!("同步导入文件失败：{e}"))?;
+        if let Some(marker) = &self.marker {
+            store.mark_plan_imported(marker)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(store: &mut TaskStore, success: bool) -> Result<(), String> {
+        let Some(j) = store.import_journal.as_ref() else {
+            return Ok(());
+        };
+        if success {
+            j.publish(store)?;
+        } else {
+            j.sync_changes(store.project_root(), false)
+                .map_err(|e| format!("同步导入回滚失败：{e}"))?;
+        }
+        if success && j.marker.is_some() {
+            // The marker is visible. Never roll back past this point. If its
+            // rename isn't confirmed durable, keep the undo file for replay.
+            if let Err(e) = sync_dir(&store.imported_plans_dir()).and_then(|_| retire(&store.dir)) {
+                eprintln!("[tasks] 导入标记已发布，恢复记录待清理：{e}");
+            }
+        } else {
+            retire(&store.dir).map_err(|e| format!("删除导入恢复记录失败：{e}"))?;
+        }
+        store.import_journal = None;
         Ok(())
     }
 }
@@ -179,7 +270,8 @@ pub(super) fn recover(root: &Path) -> io::Result<()> {
         if let Some(raw) = read_optional(&file)? {
             let actual: PlanImportMarker = serde_json::from_str(&raw)?;
             if actual == *marker {
-                return fs::remove_file(path);
+                sync_dir(file.parent().unwrap())?;
+                return retire(&dir);
             }
             // Only a previously committed prefix may precede this session.
             if actual.plan_id != marker.plan_id
@@ -261,5 +353,6 @@ pub(super) fn recover(root: &Path) -> io::Result<()> {
         }
     }
     atomic(&board_path, &serde_json::to_vec_pretty(&j.board)?)?;
-    fs::remove_file(path)
+    j.sync_changes(root, false)?;
+    retire(&dir)
 }

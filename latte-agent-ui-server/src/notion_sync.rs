@@ -290,6 +290,12 @@ fn mark_dirty_on_disk(cwd: &std::path::Path, id: &str) {
     }
 }
 
+/// Imports must persist the pending sync work before publishing their receipt.
+pub(crate) fn sync_dirty_on_disk(cwd: &std::path::Path, id: &str) -> std::io::Result<()> {
+    let path = dirty_dir(cwd).join(dirty_marker_name(id));
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
 /// 删一个 dirty 标记文件（sync 成功 / 4xx 销账）。幂等。
 pub fn clear_dirty_on_disk(cwd: &std::path::Path, id: &str) {
     let path = dirty_dir(cwd).join(dirty_marker_name(id));

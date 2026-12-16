@@ -414,6 +414,7 @@ impl TaskStore {
     // could delete IDs committed by a CLI since this server loaded the board.
     fn begin_allocation(&mut self) -> Result<AllocationGuard, String> {
         let lock = Self::lock_allocator(self.project_root()).map_err(|e| e.to_string())?;
+        self.import_journal = None;
         let raw = std::fs::read(self.dir.join("board.json")).map_err(|e| format!("读取 board.json 失败：{e}"))?;
         let disk: BoardMeta = serde_json::from_slice(&raw).map_err(|e| format!("解析 board.json 失败：{e}"))?;
         if disk.id_prefix != self.meta.id_prefix || disk.next_seq < self.meta.next_seq {
@@ -611,6 +612,8 @@ impl TaskStore {
         let dir = self.imported_plans_dir();
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
+            // Persist the imported-plans directory itself before publication.
+            import_journal::sync_dir(&self.dir)?;
             // A deterministic .tmp extension could itself be another plan ID.
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
             serde_json::to_writer(tmp.as_file_mut(), record)?;
@@ -642,7 +645,7 @@ impl TaskStore {
             let id = format!("{prefix}-{seq}");
             let path = self.dir.join(format!("{id}.json"));
             if let Some(previous) = snapshot.tasks.get(&id) {
-                if let Err(error) = write_atomic_json(&path, previous) {
+                if let Err(error) = self.write_board_file(&path, previous) {
                     errors.push(format!("restore {}: {error}", path.display()));
                 }
             } else if let Err(error) = std::fs::remove_file(&path) {
@@ -662,7 +665,7 @@ impl TaskStore {
             }
         }
 
-        if let Err(error) = write_atomic_json(&self.dir.join("board.json"), &snapshot.meta) {
+        if let Err(error) = self.write_board_file(&self.dir.join("board.json"), &snapshot.meta) {
             errors.push(format!("restore board.json: {error}"));
         }
         // 顺序不能反：插入子任务锚点发生在"发布"之后，撤销必须逆序——先按插入
@@ -995,7 +998,7 @@ impl TaskStore {
                 adopted = Some(owned);
             }
         }
-        write_atomic_json(&path, adopted.as_ref().unwrap_or(task))
+        self.write_board_file(&path, adopted.as_ref().unwrap_or(task))
     }
 
     /// 回滚用：按快照把任务文件写回原文。
@@ -1057,8 +1060,16 @@ impl TaskStore {
         self.notion_dirty.contains_after_take(id)
     }
 
+    fn write_board_file<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
+        if self.import_journal.is_none() {
+            return write_atomic_json(path, value);
+        }
+        let data = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+        import_journal::atomic(path, &data).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
     fn save_meta(&self) -> Result<(), String> {
-        write_atomic_json(&self.dir.join("board.json"), &self.meta)
+        self.write_board_file(&self.dir.join("board.json"), &self.meta)
     }
 
     /// 删除：文件移入 `archive/` 子目录并从内存移除。
@@ -2250,13 +2261,8 @@ fn finalize_outline_from_draft(
         .collect();
     let rendered = render_outline(&doc);
     Journal::outline(store, &rel, previous.as_deref(), &rendered).map_err(|e| e.to_string())?;
-    let tmp = final_path.with_extension("md.tmp");
-    std::fs::write(&tmp, rendered)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &final_path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", final_path.display()));
-    }
+    import_journal::atomic(&final_path, rendered.as_bytes())
+        .map_err(|e| format!("write {}: {e}", final_path.display()))?;
     // 登记撤销信息放在 rename 之后、persist 之前：从这一刻起"文档已发布"，
     // 后续任何失败都必须由 `rollback_import` 把它删掉/还原。
     store.import_published_outline = Some(PublishedOutline {
@@ -2349,12 +2355,8 @@ fn insert_child_outline_anchors(
     }
     // 写盘约定同 `finalize_outline_from_draft`：tmp + rename，不留半篇文档。
     Journal::outline(store, &rel, Some(&previous), &rendered).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, &rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", path.display()));
-    }
+    import_journal::atomic(&path, rendered.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     // 登记撤销信息放在 rename 之后：从这一刻起文件已被改写，后续任何失败都必须
     // 由 `rollback_import` 把原文逐字节写回。
     store.import_modified_outline = Some(ModifiedOutline { path, previous });
@@ -2540,9 +2542,6 @@ fn import_todo_with_draft(
     run_import_transaction(store, |store| {
         let created = import_tasks_with_draft(store, cwd, req, draft, marker)?;
         persist_import_todo(store, &created)?;
-        if let Some(marker) = marker {
-            store.mark_plan_imported(marker)?;
-        }
         Ok(created)
     })
 }
@@ -7411,6 +7410,72 @@ mod tests {
     }
 
     #[test]
+    fn import_sync_failure_before_publish_rolls_back() {
+        for plan in [Some("planned"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path();
+            let req = import_req(serde_json::json!({
+                "plan_id": plan, "tasks": [{"title":"first"}]
+            }));
+            import_journal::FAIL_SYNC.with(|slot| {
+                slot.replace(Some(cwd.join(".latte/.tasks-dirty")));
+            });
+            let err = import_tasks_standalone(cwd, &req).unwrap_err();
+            assert!(err.contains("injected directory sync failure"), "{err}");
+            let store = TaskStore::load(cwd).unwrap();
+            assert!(store.list().is_empty());
+            assert!(!store.plan_already_imported("planned"));
+            assert!(!store.notion_dirty_contains("LAT-100"));
+            assert_eq!(import_tasks_standalone(cwd, &req).unwrap(), ["LAT-100"]);
+        }
+    }
+
+    #[test]
+    fn import_sync_failure_after_publish_retains_journal_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let journal = cwd.join(".latte/tasks/.import-undo");
+        let req = import_req(serde_json::json!({
+            "plan_id": "published", "tasks": [{"title":"committed"}]
+        }));
+        let fail = || import_journal::FAIL_SYNC.with(|slot| {
+            slot.replace(Some(cwd.join(".latte/tasks/imported-plans")));
+        });
+        fail();
+        assert_eq!(import_tasks_standalone(cwd, &req).unwrap(), ["LAT-100"]);
+        assert!(journal.exists());
+        fail();
+        assert!(TaskStore::load(cwd).is_err());
+        assert!(journal.exists());
+        let store = TaskStore::load(cwd).unwrap();
+        assert!(!journal.exists());
+        assert!(store.plan_already_imported("published"));
+        assert_eq!(store.get("LAT-100").unwrap().title, "committed");
+        assert!(import_tasks_standalone(cwd, &req).is_err());
+        assert_eq!(TaskStore::load(cwd).unwrap().list().len(), 1);
+    }
+
+    #[test]
+    fn import_sync_failure_during_rollback_replays_before_allocating() {
+        let (dir, mut store) = tmp_store();
+        let cwd = dir.path();
+        let req = import_req(serde_json::json!({"tasks":[{"title":"rolled back"}]}));
+        let journal = cwd.join(".latte/tasks/.import-undo");
+        let err = run_import_transaction(&mut store, |s| -> Result<(), String> {
+            import_tasks_into_inner(s, cwd, &req)?;
+            import_journal::FAIL_SYNC.with(|slot| {
+                slot.replace(Some(cwd.join(".latte/tasks")));
+            });
+            Err("cancel".to_owned())
+        }).unwrap_err();
+        assert!(err.contains("injected directory sync failure"), "{err}");
+        assert!(journal.exists());
+        assert_eq!(make_task(&mut store, "new task").id, "LAT-100");
+        assert!(!journal.exists());
+        assert_eq!(TaskStore::load(cwd).unwrap().get("LAT-100").unwrap().title, "new task");
+    }
+
+    #[test]
     fn import_crash_worker() {
         let Some(root) = std::env::var_os("LATTE_TEST_IMPORT_CRASH_ROOT") else { return };
         let cwd = Path::new(&root);
@@ -7427,7 +7492,7 @@ mod tests {
             let created = import_tasks_with_draft(store, cwd, &req, draft.as_deref(), marker)?;
             persist_import_todo(store, &created)?;
             if cwd.join("commit").exists() {
-                store.mark_plan_imported(marker.unwrap())?;
+                store.import_journal.as_ref().unwrap().publish(store)?;
             }
             std::fs::write(cwd.join("ready"), "").unwrap();
             std::thread::sleep(std::time::Duration::from_secs(30));
