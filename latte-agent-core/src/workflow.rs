@@ -18928,7 +18928,7 @@ async fn run_workflow_dag(
                 String,
                 bool, // tolerated item failure
             );
-            let mut set: JoinSet<Result<DagStepOk, (String, StepFail)>> = JoinSet::new();
+            let mut set: JoinSet<Result<DagStepOk, (String, String, StepFail)>> = JoinSet::new();
             let mut wave_results = Vec::new();
             // fan_out step 下标 → 派发的元素个数；全部完成才记一次 checkpoint。
             let mut fan_out_expected: HashMap<usize, usize> = HashMap::new();
@@ -19126,7 +19126,12 @@ async fn run_workflow_dag(
                         ),
                     });
                 }
-                let step_resume_failure = branch_retries.remove(&wf.steps[idx].id);
+                let step_id = &wf.steps[idx].id;
+                let step_resume_failure = branch_retries.remove(step_id);
+                // The aggregate failure may quote just one chapter. Never
+                // broadcast it to siblings, including previously unstarted items.
+                let item_failures = resume.filter(|_| round == 0 && !replayed.contains(&idx))
+                    .and_then(|state| state.failed_fan_out.get(step_id));
                 let tolerate = wf.steps[idx]
                     .fan_out
                     .as_ref()
@@ -19210,7 +19215,17 @@ async fn run_workflow_dag(
                         dispatch_budget: ctx.dispatch_budget.clone(),
                         token_budget: ctx.token_budget.clone(),
                         feedback: feedback.clone(),
-                        resume_failure: step_resume_failure.clone(),
+                        resume_failure: match &item {
+                            None => step_resume_failure.clone(),
+                            Some((_, id, _)) => item_failures.and_then(|items| items.get(id))
+                                .map(|reason| CheckpointFailure {
+                                    step_id: Some(step_id.clone()),
+                                    role: None,
+                                    reason: reason.clone(),
+                                    tokens_used: None,
+                                    failed_at: 0,
+                                }),
+                        },
                         nested_resume: NestedResume::for_step(resume, &wf.steps[idx].id, round == 0 && !replayed.contains(&idx)),
                         answer_log: answer_log.clone(),
                     };
@@ -19239,7 +19254,7 @@ async fn run_workflow_dag(
                             Ok((step_idx, step_id, output_key, out, exported)) => {
                                 Ok((step_idx, step_id, output_key, out, exported, item_label, false))
                             }
-                            Err(err) => Err((step_id, err)),
+                            Err(err) => Err((step_id, item_label, err)),
                         }
                     });
                 }
@@ -19314,12 +19329,12 @@ async fn run_workflow_dag(
                     _ if wave_timeout.is_some() || wave_failure.is_some() => {
                         // Join cancellation and other terminal results still need draining.
                     }
-                    Ok(Err((_step_id, StepFail::Cancelled))) => {
+                    Ok(Err((_step_id, _, StepFail::Cancelled))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
                         return WfOutcome::Cancelled;
                     }
-                    Ok(Err((step_id, StepFail::ContextOverflow(detail)))) => {
+                    Ok(Err((step_id, _, StepFail::ContextOverflow(detail)))) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
                         return WfOutcome::step_failed(
@@ -19327,11 +19342,14 @@ async fn run_workflow_dag(
                             format!("context overflow: {detail}"),
                         );
                     }
-                    Ok(Err((step_id, StepFail::TimedOut(timeout)))) => {
+                    Ok(Err((step_id, _, StepFail::TimedOut(timeout)))) => {
                         set.abort_all();
                         wave_timeout = Some((step_id, timeout));
                     }
-                    Ok(Err((step_id, StepFail::Failed(msg)))) => {
+                    Ok(Err((step_id, item_id, StepFail::Failed(msg)))) => {
+                        if !item_id.is_empty() {
+                            ckpt.record_fan_out_item(&step_id, &item_id, &msg, true);
+                        }
                         set.abort_all();
                         wave_failure = Some(WfOutcome::step_failed(step_id, msg));
                     }
@@ -27590,8 +27608,8 @@ require = ["DONE"]
             // The first successful response deliberately looks like an old failure marker.
             let good = "FAN_OUT_ITEM_FAILED a: GOOD";
             for (marker, reply) in [
-                ("MAKE_a", if all_failed { "bad" } else { good }),
-                ("MAKE_b", "bad"), ("CHECK ", "partial"), ("FINAL ", "bad"),
+                ("MAKE_a", if all_failed { "defect-alpha" } else { good }),
+                ("MAKE_b", "defect-beta"), ("CHECK ", "partial"), ("FINAL ", "bad"),
             ] {
                 Mock::given(method("POST")).and(body_string_contains(marker))
                     .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
@@ -27616,6 +27634,13 @@ require = ["DONE"]
             }
             assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "DONE");
             let requests = server.received_requests().await.unwrap();
+            for request in &requests {
+                let body = String::from_utf8_lossy(&request.body);
+                if body.contains("MAKE_") {
+                    assert_eq!(body.contains("defect-alpha"), body.contains("MAKE_a"));
+                    assert_eq!(body.contains("defect-beta"), body.contains("MAKE_b"));
+                }
+            }
             let check = requests.iter().map(|req| String::from_utf8_lossy(&req.body))
                 .find(|body| body.contains("CHECK ")).unwrap();
             assert!(check.contains(good) && check.contains("GOOD_b") && !check.contains("FAILED b:"), "{check}");
@@ -27666,7 +27691,7 @@ task = "汇总 {{{{chapters}}}}"
             fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
                 let body = String::from_utf8_lossy(&req.body);
                 let out = if body.contains("ITEM=b") {
-                    "坏"
+                    "defect-strict-b"
                 } else {
                     "GOOD"
                 };
@@ -27681,9 +27706,25 @@ task = "汇总 {{{{chapters}}}}"
             .await;
 
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
-        run_workflow(&build(false), "t", &ctx)
+        let error = run_workflow(&build(false), "t", &ctx)
             .await
             .expect_err("不容忍时单章失败必须整体失败");
+        let id = extract_wf_id(&error);
+        let state = load_checkpoint(dir.path(), &id).unwrap();
+        assert!(state.failed_fan_out["each"]["b"].contains("defect-strict-b"));
+        assert_eq!(state.failed_fan_out["each"].len(), 1);
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("GOOD")))
+            .mount(&server).await;
+        run_workflow_resume(&build(false), "", &ctx, &id).await.unwrap();
+        let calls = server.received_requests().await.unwrap();
+        assert!(calls.iter().any(|req| String::from_utf8_lossy(&req.body).contains("ITEM=b")));
+        for req in &calls {
+            let body = String::from_utf8_lossy(&req.body);
+            assert_eq!(body.contains("defect-strict-b"), body.contains("ITEM=b"));
+        }
+
 
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
         server.reset().await;
