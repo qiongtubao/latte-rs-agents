@@ -72,7 +72,7 @@ pub struct DiscussCmd {
     pub debug_format: super::debug::DebugFormat,
 
     /// Comma-separated list of built-in hook names.
-    #[arg(long, value_delimiter = ',', default_value = "")]
+    #[arg(long, value_delimiter = ',')]
     pub debug_hooks: Vec<String>,
 
     /// Filter the on-stdout `--debug` stream to a comma-separated list

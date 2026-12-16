@@ -114,7 +114,7 @@ pub struct ChatCmd {
     /// Comma-separated list of built-in hook names to register for
     /// this session. Available: `redact_pii`, `enforce_tool_allowlist`,
     /// `require_tool_call`.
-    #[arg(long, value_delimiter = ',', default_value = "")]
+    #[arg(long, value_delimiter = ',')]
     pub debug_hooks: Vec<String>,
 
     /// Filter the on-stdout `--debug` stream to a comma-separated list
