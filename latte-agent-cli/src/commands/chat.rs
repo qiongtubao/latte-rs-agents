@@ -1037,34 +1037,14 @@ impl ChatSession {
                 }
             }
             // ── workflow 操作面（对齐 UI 的 /api/workflows/*）──
-            command if book_workflow_command(command).is_some() => {
-                let name = book_workflow_command(command).expect("matched book command");
-                let topic = rest.join(" ");
-                if topic.is_empty() && name != "code2book" {
-                    workflow_error(format!("{cmd} 需要目标或已审核的大纲引用"))?;
-                    return Ok(false);
-                }
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                cmd_run_workflow(
-                    &self.merged,
-                    &self.resolver,
-                    &self.default_params,
-                    &cwd,
-                    name,
-                    &topic,
-                )
-                .await?;
-            }
-            "/wf" => {
-                let Some(name) = rest.first() else {
-                    workflow_error(format!("usage: /wf <name> <topic…>"))?;
-                    return Ok(false);
+            command if command == "/wf" || book_workflow_command(command).is_some() => {
+                let (name, topic) = match workflow_invocation(line) {
+                    Ok(args) => args,
+                    Err(message) => {
+                        workflow_error(message)?;
+                        return Ok(false);
+                    }
                 };
-                let topic = rest[1..].join(" ");
-                if topic.trim().is_empty() {
-                    workflow_error(format!("usage: /wf <name> <topic…>（topic 不能为空）"))?;
-                    return Ok(false);
-                }
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 cmd_run_workflow(
                     &self.merged,
@@ -1072,7 +1052,7 @@ impl ChatSession {
                     &self.default_params,
                     &cwd,
                     name,
-                    &topic,
+                    topic,
                 )
                 .await?;
             }
@@ -1684,23 +1664,19 @@ fn ensure_cli_advisor_monitor(
     default_params: GenerateParams,
     cwd: &Path,
     watched_role: &str,
-) {
+) -> bool {
     use latte_agent_core::advisor_monitor::{
         AdvisorMonitor, AdvisorMonitorConfig, AdvisorReviewEngine,
     };
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if STARTED.get().is_some() {
-        return;
-    }
     let cfg = AdvisorMonitorConfig {
         enabled: merged.advisor.enabled(),
         review_settings: merged.advisor.review_settings(),
         ..AdvisorMonitorConfig::default()
     };
-    if !cfg.enabled {
-        return;
+    if !cfg.enabled || STARTED.set(()).is_err() {
+        return false;
     }
-    let _ = STARTED.set(());
     let engine = AdvisorReviewEngine::new(
         Arc::new(merged.clone()),
         Arc::new(resolver.clone()),
@@ -1711,6 +1687,7 @@ fn ensure_cli_advisor_monitor(
     let (_sub_id, sink) = cli_subsession_store().create(&cli_session_id(), "advisor");
     let engine = engine.with_subsession_sink(sink);
     AdvisorMonitor::spawn_on_host(cli_advisor_host(), cfg, engine, watched_role.to_string());
+    true
 }
 
 /// 顶层 runner 的 sink：既有的 trace sink（CliRenderer / jsonl / index）
@@ -3461,14 +3438,14 @@ fn print_help() {
          /fork [file]         Export a resumable snapshot (forks the session)\n\
          /tasks               List the task board\n\
          /planmode [on|off]   Toggle plan mode (read-only planning; output via plan approval)\n\
-         /code2book <topic>    Generate a reviewed outline and propose book tasks\n\
+         /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\
          /book-write --incremental <id> Recheck articles in book order\n\
          /book-export <id> <md|html|both> Export reviewed articles\n\
-         /wf <name> <topic>   Run a named workflow directly\n\
+         /wf <name> [topic]   Run a named workflow (topic required except for code2book)\n\
          /wf-runs             List resumable workflow checkpoints\n\
          /wf-resume <wf_id>   Resume a failed workflow from its checkpoint\n\
          /help                Show this help\n\
@@ -3782,6 +3759,33 @@ fn cli_stream_mode() -> Arc<std::sync::atomic::AtomicBool> {
     static M: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> = std::sync::OnceLock::new();
     M.get_or_init(|| Arc::new(std::sync::atomic::AtomicBool::new(true)))
         .clone()
+}
+
+// Resolve aliases before validating the topic. Preserve whitespace inside
+// the topic, including paths and literal examples supplied by the user.
+fn workflow_invocation(line: &str) -> Result<(&str, &str), String> {
+    fn split(input: &str) -> (&str, &str) {
+        let input = input.trim();
+        input.split_once(char::is_whitespace)
+            .map_or((input, ""), |(head, tail)| (head, tail.trim_start()))
+    }
+    let (cmd, args) = split(line);
+    let (name, topic) = if cmd == "/wf" {
+        split(args)
+    } else {
+        (book_workflow_command(cmd).ok_or_else(|| format!("未知工作流命令 {cmd}"))?, args)
+    };
+    if name.is_empty() {
+        return Err("usage: /wf <name> [topic…]".into());
+    }
+    if topic.is_empty() && name != "code2book" {
+        return Err(if cmd == "/wf" {
+            format!("usage: /wf {name} <topic…>（topic 不能为空）")
+        } else {
+            format!("{cmd} 需要目标或已审核的大纲引用")
+        });
+    }
+    Ok((name, topic))
 }
 
 fn book_workflow_command(command: &str) -> Option<&'static str> {
@@ -4977,10 +4981,7 @@ mod tests {
 
     /// 防回归：`ensure_cli_advisor_monitor` 必须真的拉起 monitor。
     ///
-    /// 判据用 subsession 计数：函数内部会给 advisor 分配一个子会话
-    /// （每次 review 的模型往返落 `advisor-<micros>.jsonl`），拉起了就
-    /// 一定 +1。不用"检查日志文件是否存在"——`create()` 在没有事件写入
-    /// 时不落文件，实机验证时我就是被这点误导过一次。
+    /// 其他并发测试会创建 delegate 子会话，不能用全局子会话总数判断。
     #[tokio::test]
     async fn ensure_cli_advisor_monitor_actually_spawns() {
         let cfg = AgentConfig {
@@ -5020,32 +5021,11 @@ mod tests {
             "advisor 默认应开启（enabled() 缺省 true）"
         );
         let resolver = ModelResolver::from_config(&cfg).unwrap();
-        let before = cli_subsession_store().len();
-        ensure_cli_advisor_monitor(
-            &cfg,
-            &resolver,
-            GenerateParams::default(),
-            &std::env::temp_dir(),
-            "manager",
+        let start = || ensure_cli_advisor_monitor(
+            &cfg, &resolver, GenerateParams::default(), &std::env::temp_dir(), "manager",
         );
-        assert_eq!(
-            cli_subsession_store().len(),
-            before + 1,
-            "monitor 应已拉起并为 advisor 分配子会话"
-        );
-        // 幂等：进程内只跑一份，重复调用不再新增。
-        ensure_cli_advisor_monitor(
-            &cfg,
-            &resolver,
-            GenerateParams::default(),
-            &std::env::temp_dir(),
-            "manager",
-        );
-        assert_eq!(
-            cli_subsession_store().len(),
-            before + 1,
-            "重复调用必须幂等（否则每次切角色都多拉一个 monitor）"
-        );
+        assert!(start(), "monitor 应已拉起");
+        assert!(!start(), "重复调用必须幂等");
     }
 
     /// 防回归：REPL 必须用**局部**守卫恢复终端，不能依赖
@@ -5318,6 +5298,20 @@ mod tests {
                 "`{cmd}` 在 /help 里登记了但找不到实现分支"
             );
         }
+    }
+
+    #[test]
+    fn workflow_alias_and_named_invocation_share_topic_rules() {
+        for line in ["/code2book", " /wf  code2book  ", "/wf\tcode2book"] {
+            assert_eq!(workflow_invocation(line).unwrap(), ("code2book", ""));
+        }
+        for line in ["/wf", "/wf other", "/book-write", "/wf code2book_write_article", "/book-outline"] {
+            assert!(workflow_invocation(line).is_err(), "{line}");
+        }
+        for line in ["/book-outline  a  b", "/wf book_outline a  b  "] {
+            assert_eq!(workflow_invocation(line).unwrap(), ("book_outline", "a  b"));
+        }
+        assert_eq!(workflow_invocation("/wf custom topic").unwrap(), ("custom", "topic"));
     }
 
     /// ask 拒收误输入的判据：只认**已知命令**。
