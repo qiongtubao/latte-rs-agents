@@ -11,6 +11,9 @@
 //! `crate::handlers`，本文件的 `*_task` 函数返回 `Result<_, ApiError>`，
 //! 与 `crate::api` 的函数同级复用。
 
+mod import_journal;
+use import_journal::Journal;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -323,6 +326,7 @@ pub struct TaskStore {
     /// 文档，回滚后就会留下没有任何任务指向的孤儿大纲。成功提交时清空，
     /// 否则下一次失败的导入会拿旧记录去删上一份文档。
     import_published_outline: Option<PublishedOutline>,
+    import_journal: Option<Journal>,
     /// 本次导入改写过的**已存在**任务的 `(id, 导入前 outline_path)`。
     ///
     /// 为什么单独记：拆分时大纲挂在"被拆的那个大任务"上，它比本次导入更早
@@ -364,7 +368,7 @@ struct ImportSnapshot {
 
 /// Empty sessions denote a global import, as does the legacy "imported"
 /// file. Only independently verified proposals can share a role-local ID.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct PlanImportMarker {
     plan_id: String,
     sessions: Vec<String>,
@@ -401,7 +405,9 @@ impl TaskStore {
             ),
             std::fs::TryLockError::Error(error) => error,
         })?;
-        Ok(AllocationGuard(file))
+        let guard = AllocationGuard(file);
+        import_journal::recover(cwd).map_err(|e| std::io::Error::other(format!("恢复中断的任务导入失败：{e}")))?;
+        Ok(guard)
     }
 
     // Refresh before taking the rollback snapshot. Otherwise a failed import
@@ -533,6 +539,7 @@ impl TaskStore {
                 s
             },
             import_published_outline: None,
+            import_journal: None,
             import_outline_owners: Vec::new(),
             import_modified_outline: None,
         })
@@ -662,7 +669,7 @@ impl TaskStore {
         // 前的原文写回，再撤发布（删掉 / 还原上一轮内容）。反过来时那次写回会
         // 把已发布的内容留在一个本该被删掉的路径上，回滚就成了假动作。
         if let Some(modified) = self.import_modified_outline.take() {
-            if let Err(error) = std::fs::write(&modified.path, &modified.previous) {
+            if let Err(error) = import_journal::atomic(&modified.path, modified.previous.as_bytes()) {
                 errors.push(format!(
                     "restore outline {}: {error}",
                     modified.path.display()
@@ -675,7 +682,7 @@ impl TaskStore {
         // 不能被这次失败的导入连坐删除）。
         if let Some(published) = self.import_published_outline.take() {
             let result = match &published.previous {
-                Some(previous) => std::fs::write(&published.path, previous),
+                Some(previous) => import_journal::atomic(&published.path, previous.as_bytes()),
                 None => match std::fs::remove_file(&published.path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                     _ => Ok(()),
@@ -702,6 +709,9 @@ impl TaskStore {
                 continue;
             };
             task.outline_path = previous;
+            if !self.notion_dirty.contains_after_take(&id) {
+                crate::notion_sync::clear_dirty_on_disk(self.project_root(), &id);
+            }
             let restored = self.tasks.get(&id).cloned().expect("上面刚改");
             // 用 `save_task` 而不是 `persist`：回滚是把状态退回导入前，不需要
             // 向 Notion 推一遍（推了等于把"没发生过的变更"发出去）。
@@ -1760,7 +1770,7 @@ fn preflight_import_dependencies(
     store: &TaskStore,
     cwd: &Path,
     req: &ImportTasksRequest,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     #[derive(Debug)]
     struct Candidate {
         title: String,
@@ -1901,7 +1911,7 @@ fn preflight_import_dependencies(
     for node in 0..nodes.len() {
         visit(node, &nodes, &edges, &mut states, &mut stack)?;
     }
-    Ok(())
+    Ok(nodes.len())
 }
 
 /// 导入单个任务（`subtasks` 可任意深度嵌套）的校验 + 落库：递归
@@ -2033,7 +2043,7 @@ fn import_tasks_into_inner(
     req: &ImportTasksRequest,
 ) -> Result<Vec<String>, String> {
     let draft = resolve_outline_draft(cwd, req)?;
-    import_tasks_with_draft(store, cwd, req, draft.as_deref())
+    import_tasks_with_draft(store, cwd, req, draft.as_deref(), None)
 }
 
 fn import_tasks_with_draft(
@@ -2041,11 +2051,13 @@ fn import_tasks_with_draft(
     cwd: &Path,
     req: &ImportTasksRequest,
     draft: Option<&Path>,
+    marker: Option<&PlanImportMarker>,
 ) -> Result<Vec<String>, String> {
     // 在分配 id / 写任务文件前完成整批字段与依赖图 preflight。
     // 悬空、歧义、自依赖、父子依赖和环都必须保持零副作用。
     validate_book_import(store, cwd, req)?;
-    preflight_import_dependencies(store, cwd, req)?;
+    let count = preflight_import_dependencies(store, cwd, req)?;
+    Journal::begin(store, count, marker).map_err(|e| format!("记录导入前状态失败：{e}"))?;
     let mut created: Vec<String> = Vec::new();
     // 第一趟：建全部任务（含任意深度 subtasks），记录 id → 声明的依赖
     // 引用，以及标题 → id 的索引（同名标题记多个，解析时判歧义）。
@@ -2224,10 +2236,11 @@ fn finalize_outline_from_draft(
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     // 发布前就有的同名文档（上一轮的成果）要能原样还原：回滚不能连坐删掉
     // 它，也不该把这次失败的内容留在盘上。
-    let previous = final_path
-        .is_file()
-        .then(|| std::fs::read_to_string(&final_path).ok())
-        .flatten();
+    let previous = match std::fs::read_to_string(&final_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("读取原大纲 {} 失败：{e}", final_path.display())),
+    };
     // 记下挂载任务导入前的 `outline_path`（包含"原本指向另一份大纲"的情况），
     // 必须在改动任何任务**之前**记：已存在的挂载任务（拆分前就有的大任务）
     // 不在回滚的 seq 区间里，只有这份快照能让它退回原值。
@@ -2235,8 +2248,10 @@ fn finalize_outline_from_draft(
         .iter()
         .filter_map(|id| store.get(id).map(|t| (id.clone(), t.outline_path.clone())))
         .collect();
+    let rendered = render_outline(&doc);
+    Journal::outline(store, &rel, previous.as_deref(), &rendered).map_err(|e| e.to_string())?;
     let tmp = final_path.with_extension("md.tmp");
-    std::fs::write(&tmp, render_outline(&doc))
+    std::fs::write(&tmp, rendered)
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &final_path) {
         let _ = std::fs::remove_file(&tmp);
@@ -2333,6 +2348,7 @@ fn insert_child_outline_anchors(
         return Ok(());
     }
     // 写盘约定同 `finalize_outline_from_draft`：tmp + rename，不留半篇文档。
+    Journal::outline(store, &rel, Some(&previous), &rendered).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("md.tmp");
     std::fs::write(&tmp, &rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
@@ -2445,7 +2461,11 @@ fn run_import_transaction<T>(
     operation: impl FnOnce(&mut TaskStore) -> Result<T, String>,
 ) -> Result<T, String> {
     let snapshot = store.import_snapshot();
-    match operation(store) {
+    let result = operation(store).and_then(|value| {
+        Journal::finish(store, true)?;
+        Ok(value)
+    });
+    match result {
         Ok(value) => {
             // 提交成功：已发布的大纲就是最终产物，清掉撤销信息——否则下一次
             // 失败的导入会拿这条旧记录去删上一份好好的文档 / 把这条记录的
@@ -2463,9 +2483,10 @@ fn run_import_transaction<T>(
                 && store.import_outline_owners.is_empty()
                 && store.import_modified_outline.is_none() =>
         {
+            Journal::finish(store, false)?;
             Err(error)
         }
-        Err(error) => match store.rollback_import(snapshot) {
+        Err(error) => match store.rollback_import(snapshot).and_then(|()| Journal::finish(store, false)) {
             Ok(()) => Err(format!("{error}（本次导入已回滚）")),
             Err(rollback_error) => Err(format!("{error}；导入回滚未完全成功：{rollback_error}")),
         },
@@ -2496,6 +2517,19 @@ fn import_tasks_as_todo_into(
     import_todo_with_draft(store, cwd, req, marker, draft.as_deref())
 }
 
+fn persist_import_todo(store: &mut TaskStore, created: &[String]) -> Result<(), String> {
+    let now = now_ms();
+    for id in created {
+        if let Some(task) = store.get_mut(id) {
+            task.set_state("todo", "import", Some("已导入，待派发".into()), now);
+        }
+        store
+            .persist(id)
+            .map_err(|error| format!("导入任务 {id} 的 todo 状态落盘失败：{error}"))?;
+    }
+    Ok(())
+}
+
 fn import_todo_with_draft(
     store: &mut TaskStore,
     cwd: &Path,
@@ -2504,16 +2538,8 @@ fn import_todo_with_draft(
     draft: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     run_import_transaction(store, |store| {
-        let created = import_tasks_with_draft(store, cwd, req, draft)?;
-        let now = now_ms();
-        for id in &created {
-            if let Some(task) = store.get_mut(id) {
-                task.set_state("todo", "import", Some("已导入，待派发".into()), now);
-            }
-            store
-                .persist(id)
-                .map_err(|error| format!("导入任务 {id} 的 todo 状态落盘失败：{error}"))?;
-        }
+        let created = import_tasks_with_draft(store, cwd, req, draft, marker)?;
+        persist_import_todo(store, &created)?;
         if let Some(marker) = marker {
             store.mark_plan_imported(marker)?;
         }
@@ -7382,6 +7408,93 @@ mod tests {
         assert_eq!(a.id, "LAT-100");
         assert_eq!(b.id, "LAT-101");
         assert_eq!(store.meta().next_seq, 102);
+    }
+
+    #[test]
+    fn import_crash_worker() {
+        let Some(root) = std::env::var_os("LATTE_TEST_IMPORT_CRASH_ROOT") else { return };
+        let cwd = Path::new(&root);
+        let mut store = TaskStore::load(cwd).unwrap();
+        let _guard = store.begin_allocation().unwrap();
+        let req = import_req(serde_json::json!({
+            "plan_id":"crash", "parent_id":"LAT-100",
+            "tasks":[{"title":"child","subtasks":[{"title":"leaf"}]}]
+        }));
+        let marker = PlanImportMarker::global("crash");
+        let draft = resolve_outline_draft(cwd, &req).unwrap();
+        run_import_transaction(&mut store, |store| -> Result<(), String> {
+            let marker = (!cwd.join("unmarked").exists()).then_some(&marker);
+            let created = import_tasks_with_draft(store, cwd, &req, draft.as_deref(), marker)?;
+            persist_import_todo(store, &created)?;
+            if cwd.join("commit").exists() {
+                store.mark_plan_imported(marker.unwrap())?;
+            }
+            std::fs::write(cwd.join("ready"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            panic!("parent failed to stop worker");
+        }).unwrap();
+    }
+
+    #[test]
+    fn import_crash_recovery_respects_commit_boundary() {
+        for mode in ["before-marker", "commit", "unmarked", "manual-edit"] {
+            let committed = mode == "commit";
+            let (dir, mut store) = tmp_store();
+            let cwd = dir.path();
+            let parent = make_task(&mut store, "parent");
+            let old = attach_parent_outline(cwd, &mut store, &parent);
+            let target = cwd.join("docs/outlines/replacement.md");
+            if mode != "unmarked" {
+                std::fs::write(&target, "original text").unwrap();
+            }
+            write_draft(cwd, "crash", "---\nschema: 1\ntask_id: LAT-100\ntitle: replacement\n---\n\
+                <!-- node:LAT-100 -->\n<!-- children:start -->\n\
+                <!-- node:tmp:child -->\n### child\n<!-- children:end -->\n");
+            std::fs::write(cwd.join(mode), "").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tasks::tests::import_crash_worker"])
+                .env("LATTE_TEST_IMPORT_CRASH_ROOT", cwd)
+                .spawn().unwrap();
+            let start = std::time::Instant::now();
+            while !cwd.join("ready").exists() && start.elapsed().as_secs() < 10 {
+                assert!(child.try_wait().unwrap().is_none(), "import worker exited early");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(cwd.join("ready").exists());
+            assert!(cwd.join(".latte/tasks/LAT-102.json").exists());
+            let published = std::fs::read_to_string(&target).unwrap();
+            assert!(published.contains("LAT-101"));
+            if mode == "manual-edit" {
+                std::fs::write(&target, "manual edit").unwrap();
+                assert!(TaskStore::load(cwd).err().unwrap().to_string().contains("已被外部修改"));
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "manual edit");
+                assert!(cwd.join(".latte/tasks/LAT-102.json").exists());
+                std::fs::write(&target, published).unwrap();
+            }
+            for _ in 0..2 {
+                let restored = TaskStore::load(cwd).unwrap();
+                assert!(!cwd.join(".latte/tasks/.import-undo").exists());
+                assert_eq!(restored.list().len(), if committed { 3 } else { 1 });
+                assert_eq!(restored.meta().next_seq, if committed { 103 } else { 101 });
+                assert_eq!(restored.plan_already_imported("crash"), committed);
+                assert_eq!(restored.notion_dirty_contains("LAT-102"), committed);
+                let path = restored.get(&parent.id).unwrap().outline_path.as_deref();
+                if committed {
+                    assert_eq!(restored.get("LAT-102").unwrap().state, "todo");
+                    assert_eq!(path, Some("docs/outlines/replacement.md"));
+                    assert!(std::fs::read_to_string(&target).unwrap().contains("LAT-101"));
+                } else {
+                    assert_eq!(path, Some(old.as_str()));
+                    if mode == "unmarked" {
+                        assert!(!target.exists());
+                    } else {
+                        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original text");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
