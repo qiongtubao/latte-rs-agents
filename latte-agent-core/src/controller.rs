@@ -8299,7 +8299,7 @@ pub fn default_ask_timeout() -> std::time::Duration {
 fn clear_persisted_ask(answer_log: Option<&crate::workflow::AnswerLog>, choice_id: &str) {
     if let Some(log) = answer_log {
         if log.session_id().is_some() {
-            crate::pending_ask::remove(log.cwd(), choice_id);
+            crate::pending_ask::remove_unanswered(log.cwd(), choice_id);
         }
     }
 }

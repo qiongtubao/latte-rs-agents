@@ -6895,8 +6895,8 @@ impl AnswerLog {
             self.answer_error.send_replace(Some(reason.clone()));
             return Err(reason);
         }
-        if crate::pending_ask::load(&self.cwd, id).is_none_or(|record| record.answer.is_none()) {
-            crate::pending_ask::remove(&self.cwd, id);
+        if self.session_id().is_some() {
+            crate::pending_ask::remove_unanswered(&self.cwd, id);
         }
         Ok(())
     }
@@ -30042,6 +30042,9 @@ hard_timeout_secs = 1
         // A crash between the checkpoint write and UI update must not let
         // a conflicting answer replace the committed one.
         std::fs::write(&path, original).unwrap();
+        assert!(crate::pending_ask::save_timeout_analysis(
+            dir.path(), &pending.choice_id, "late analysis",
+        ).is_err());
         assert!(crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "abort").is_err());
         crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "continue").unwrap();
         let accepted = std::fs::read(&path).unwrap();

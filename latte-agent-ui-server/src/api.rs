@@ -800,7 +800,10 @@ async fn advise_on_timeout(
     let digest = format!("检查点 {}\n工作流 {}\n{}", record.wf_id, checkpoint.workflow_name, record.question);
     let analysis = run_timeout_advisor(backend, cwd, request, &digest, "workflow_timeout_decision").await?;
     latte_agent_core::pending_ask::save_timeout_analysis(cwd, &record.choice_id, &analysis)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::WouldBlock => ApiError { status: 409, message: error.to_string() },
+            _ => ApiError::internal(error.to_string()),
+        })?;
     Ok(analysis)
 }
 

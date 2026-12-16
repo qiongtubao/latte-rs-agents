@@ -156,6 +156,51 @@ const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
 static RECOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+type RecoveryGuard = (std::fs::File, std::sync::MutexGuard<'static, ()>);
+
+// Keep same-process submissions queued (including multi-question dialogs).
+// Lock a stable file: the JSON file itself is replaced on every write.
+fn lock_recovery(cwd: &Path) -> std::io::Result<RecoveryGuard> {
+    let local = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let root = dir(cwd);
+    std::fs::create_dir_all(&root)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(root.join(".recovery.lock"))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock, "其他进程正在更新工作流待办，请重试",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok((file, local))
+}
+
+// Internal writes have no interactive caller to retry a conflict. Allow a
+// short wait for another process to finish without sleeping under RECOVERY.
+fn lock_for_workflow(cwd: &Path) -> std::io::Result<RecoveryGuard> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        match lock_recovery(cwd) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                && start.elapsed() < Duration::from_millis(250) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn lock_cleanup(cwd: &Path) -> Option<RecoveryGuard> {
+    if !dir(cwd).exists() {
+        return None;
+    }
+    lock_for_workflow(cwd).map_err(|error| {
+        tracing::warn!(%error, "无法锁定工作流待办，保留原记录");
+    }).ok()
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -225,6 +270,7 @@ pub fn persist(
 ) -> std::io::Result<()> {
     let path = path_for(cwd, choice_id)
         .ok_or_else(|| std::io::Error::other("无效的问答编号"))?;
+    let _guard = lock_for_workflow(cwd)?;
     let rec = PendingAsk {
         choice_id: choice_id.to_string(),
         session_id: session_id.to_string(),
@@ -275,17 +321,26 @@ pub(crate) fn persist_timeout(
             additional_step_retries: grants.get(1..).unwrap_or_default().to_vec(),
         }),
     };
+    let _guard = lock_for_workflow(cwd)?;
     let receipt = TimeoutReceipt::from_record(&record).expect("timeout record");
     crate::workflow::record_timeout_receipt(cwd, wf_id, receipt)?;
     write_record(&path, &record)
 }
 
+fn open_timeout(cwd: &Path, choice_id: &str) -> std::io::Result<PendingAsk> {
+    let record = load(cwd, choice_id)
+        .filter(|rec| rec.timeout.is_some() && rec.answer.is_none() && !rec.recovery_done)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "超时决定已处理"))?;
+    if check_timeout_policy(cwd, &record)?.is_some_and(|receipt| receipt.answer.is_some()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "超时决定已提交"));
+    }
+    Ok(record)
+}
+
 /// Verify current files and recover saved tool replies without starting a run.
 pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usize> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
-        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
-    check_timeout_policy(cwd, &record)?;
+    let _guard = lock_recovery(cwd)?;
+    let mut record = open_timeout(cwd, choice_id)?;
     let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
     let step = timeout.write_verification_step.as_deref()
         .ok_or_else(|| std::io::Error::other("此工作流暂不支持写入核实后续跑"))?;
@@ -308,10 +363,8 @@ pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usi
 
 /// Record the operator's disposition and preserve the original call result.
 pub fn confirm_timeout_command(cwd: &Path, choice_id: &str) -> std::io::Result<()> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|error| error.into_inner());
-    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
-        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
-    check_timeout_policy(cwd, &record)?;
+    let _guard = lock_recovery(cwd)?;
+    let mut record = open_timeout(cwd, choice_id)?;
     let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
     let step = timeout.command_review_step.as_deref()
         .ok_or_else(|| std::io::Error::other("此超时记录不支持人工处置后续跑"))?;
@@ -334,9 +387,8 @@ pub fn confirm_timeout_command(cwd: &Path, choice_id: &str) -> std::io::Result<(
 }
 
 pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std::io::Result<()> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
-        .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    let _guard = lock_recovery(cwd)?;
+    let mut record = open_timeout(cwd, choice_id)?;
     record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?
         .analysis = Some(analysis.to_string());
     let mut event: serde_json::Value = serde_json::from_str(&record.event_json)?;
@@ -503,7 +555,7 @@ pub fn accept_answer(
     question_id: Option<&str>,
     answer: &str,
 ) -> std::io::Result<Option<PendingAsk>> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_recovery(cwd)?;
     let Some(mut rec) = load(cwd, choice_id).filter(|rec| !rec.wf_id.is_empty()) else {
         return Ok(None);
     };
@@ -512,6 +564,9 @@ pub fn accept_answer(
             || (answer == "continue" && !timeout.can_resume)
         {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "该超时操作不可用"));
+        }
+        if rec.answer.as_deref().is_some_and(|saved| saved != answer) {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "超时决定已提交"));
         }
         let saved = if rec.answer.is_none() {
             let receipt = check_timeout_policy(cwd, &rec)?;
@@ -690,7 +745,7 @@ fn follow_handoffs(cwd: &Path, rec: &mut PendingAsk) -> std::io::Result<()> {
 pub(crate) fn advance_recoveries(
     cwd: &Path, records: &[PendingAsk], successor: &str,
 ) -> std::io::Result<()> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_for_workflow(cwd)?;
     let Some(first) = records.first() else { return Ok(()) };
     if crate::workflow::validate_checkpoint_id(&first.wf_id).is_err()
         || crate::workflow::validate_checkpoint_id(successor).is_err()
@@ -725,7 +780,7 @@ pub(crate) fn advance_recoveries(
 }
 
 pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str, wf_id: &str) {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = lock_cleanup(cwd) else { return };
     if let Some(mut rec) = load(cwd, choice_id).filter(|rec| rec.wf_id == wf_id) {
         rec.recovery_done = true;
         if let Err(error) = write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
@@ -738,6 +793,18 @@ pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str, wf_id: &str) {
 /// 删掉一条挂起记录（幂等）。答案送达（活着的 run）或补写进 checkpoint
 /// （孤儿恢复）之后调用。
 pub fn remove(cwd: &Path, choice_id: &str) {
+    let Some(_guard) = lock_cleanup(cwd) else { return };
+    remove_locked(cwd, choice_id);
+}
+
+pub(crate) fn remove_unanswered(cwd: &Path, choice_id: &str) {
+    let Some(_guard) = lock_cleanup(cwd) else { return };
+    if load(cwd, choice_id).is_some_and(|rec| rec.answer.is_none()) {
+        remove_locked(cwd, choice_id);
+    }
+}
+
+fn remove_locked(cwd: &Path, choice_id: &str) {
     if let Some(path) = path_for(cwd, choice_id) {
         let _ = std::fs::remove_file(path);
     }
@@ -748,6 +815,7 @@ pub fn remove(cwd: &Path, choice_id: &str) {
 /// 记录是按 `session_id` 归属被 [`load_for_session`] 读回来补发弹框的，
 /// session 都没了还留着，它们既补不到任何地方，又会一直躺在盘上。
 pub fn remove_for_session(cwd: &Path, session_id: &str) {
+    let Some(_guard) = lock_cleanup(cwd) else { return };
     let Ok(rd) = std::fs::read_dir(dir(cwd)) else {
         return;
     };
@@ -896,10 +964,10 @@ pub fn answered_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
 }
 
 pub(crate) fn cancel_unanswered_run(cwd: &Path, session_id: &str, wf_id: &str) {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = lock_cleanup(cwd) else { return };
     for rec in records_for_session(cwd, session_id) {
         if rec.wf_id == wf_id && rec.answer.is_none() {
-            remove(cwd, &rec.choice_id);
+            remove_locked(cwd, &rec.choice_id);
         }
     }
 }
@@ -922,6 +990,44 @@ mod tests {
             std::fs::rename(path, dir(cwd).join(format!("{prefix}-other.json"))).unwrap();
             assert!(resume_choices(cwd, None, "wf-test", &state).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn timeout_answer_excludes_a_competing_process() {
+        const CHILD: &str = "LATTE_TEST_TIMEOUT_ANSWER_DIR";
+        let id = "timeout-wf-race";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let cwd = Path::new(&root);
+            let error = accept_answer(cwd, id, None, "abort").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        seed_checkpoint(cwd, "wf-race");
+        let event = crate::controller::ChatEvent::ChoiceRequested {
+            role_id: "writer".into(), choice_id: id.into(),
+            question: "retry?".into(), layout: "workflow-timeout".into(),
+            wait: true, multi: false, allow_upload: false, options: vec![],
+            document_path: String::new(), document_markdown: String::new(), questions: vec![],
+        };
+        persist_timeout(cwd, "ui-race", "wf-race", true, false, None, None, &[], &event).unwrap();
+        let lock = std::fs::File::create(dir(cwd).join(".recovery.lock")).unwrap();
+        lock.lock().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{}::timeout_answer_excludes_a_competing_process",
+                module_path!().split_once("::").unwrap().1)])
+            .env(CHILD, cwd).output().unwrap();
+        drop(lock);
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert!(load(cwd, id).unwrap().answer.is_none());
+        let approved = accept_answer(cwd, id, None, "continue").unwrap().unwrap();
+        assert_eq!(approved.answer.as_deref(), Some("continue"));
+        assert!(accept_answer(cwd, id, None, "abort").is_err());
+        assert!(accept_answer(cwd, id, None, "continue").is_ok());
+        let state = crate::workflow::load_checkpoint(cwd, "wf-race").unwrap();
+        assert_eq!(resume_choices(cwd, Some("ui-race"), "wf-race", &state).unwrap().len(), 1);
     }
 
     #[test]
@@ -1048,6 +1154,22 @@ mod tests {
         std::fs::write(&p, serde_json::to_string(&rec).unwrap()).unwrap();
 
         assert_eq!(load_for_session(cwd, "sess-a").len(), 1);
+    }
+
+    #[test]
+    fn cancellation_cleans_only_unanswered_dialogs() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        seed_checkpoint(cwd, "wf-1");
+        for choice in ["answered", "pending"] {
+            persist_one(cwd, choice, "sess-a", "wf-1", choice);
+        }
+        accept_answer(cwd, "answered", None, "A").unwrap().unwrap();
+        remove_unanswered(cwd, "answered");
+        remove_unanswered(cwd, "pending");
+        cancel_unanswered_run(cwd, "sess-a", "wf-1");
+        assert!(load(cwd, "pending").is_none());
+        assert_eq!(load(cwd, "answered").unwrap().answer.as_deref(), Some("A"));
     }
 
     #[test]
