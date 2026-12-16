@@ -235,6 +235,29 @@ impl DispatchTimeBudget {
         Some(next.model.id.clone())
     }
 
+    // A transport watchdog can expire before the dispatch's reserved
+    // fallback slot. Only advance a private, retry-safe request with no
+    // meaningful output. Idle timeouts after progress remain terminal.
+    fn first_event_handoff(&self, chain: &[ModelClient], from: &str, error: &AiError) -> bool {
+        if !first_event_timed_out(error) || self.remaining().is_zero()
+            || latte_ai::stream_probe::StreamProbe::current_snapshot().is_some_and(|s| {
+                s.model_id != from || s.tool_deltas != 0 || s.content_bytes != 0
+                    || s.reasoning_bytes != 0 || s.phase == "waiting_end"
+            })
+        {
+            return false;
+        }
+        self.timeout_handoff(chain, from).is_some()
+    }
+
+    fn timeout_handoff(&self, chain: &[ModelClient], from: &str) -> Option<String> {
+        let model = chain.iter().find(|mc| mc.model.id == from)?;
+        let to = self.handoff(chain, from)?;
+        let _ = self.progress_timeout.set(from.to_owned());
+        model.set_cooldown(self.remaining());
+        Some(to)
+    }
+
     async fn admit_model_request(&self) -> AgentResult<()> {
         self.clock.wait_until_active().await;
         self.admit(Duration::ZERO, "model/admission", String::new())?;
@@ -598,7 +621,11 @@ impl Agent {
                     return Ok(c);
                 }
                 Err(error) if budget.is_some_and(|budget| budget.stop_on_timeout) && model_read_timed_out(&error) => {
-                    return Err(error.into());
+                    if !budget.is_some_and(|b| b.first_event_handoff(&self.model_chain, &mc.model.id, &error)) {
+                        return Err(error.into());
+                    }
+                    previous = None; // handoff has already advanced the window
+                    trace.previous = Some((mc.model.id.clone(), crate::trace::ModelErrorKind::Timeout));
                 }
                 Err(e) => {
                     trace.failed(&mc.model.id, &e);
@@ -1765,10 +1792,14 @@ fn is_request_rejection(e: &AiError) -> bool {
     }
 }
 
-pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
+fn first_event_timed_out(error: &AiError) -> bool {
     matches!(error, AiError::Stream(message) if
-        (message.starts_with("等待首个事件超时") && message.ends_with("model/first_event）"))
-        || (message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）")))
+        message.starts_with("等待首个事件超时") && message.ends_with("model/first_event）"))
+}
+
+pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
+    first_event_timed_out(error) || matches!(error, AiError::Stream(message) if
+        message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）"))
 }
 
 /// 失败清单里的一行：请求被拒的条目加前缀点名病灶，其余保持原样。
@@ -5289,14 +5320,10 @@ impl AgentRunner {
             };
             budget.clock.wait_for_budget(next).await;
         };
-        let Some(from) = self.agent.model_chain.iter().find(|mc| mc.model.id == snapshot.model_id) else {
+        let from = snapshot.model_id.clone();
+        let Some(to) = budget.timeout_handoff(&self.agent.model_chain, &from) else {
             return std::future::pending().await;
         };
-        let Some(to) = budget.handoff(&self.agent.model_chain, &snapshot.model_id) else {
-            return std::future::pending().await;
-        };
-        let _ = budget.progress_timeout.set(from.model.id.clone());
-        from.set_cooldown(budget.remaining());
         StreamProbe::finish_current();
         self.sink.emit(TraceEvent::ModelProgress {
             meta: meta.refreshed(),
@@ -5305,7 +5332,7 @@ impl AgentRunner {
         });
         self.sink.emit(TraceEvent::FallbackTriggered {
             meta: meta.refreshed(),
-            from_model: from.model.id.clone(),
+            from_model: from,
             to_model: Some(to),
             reason: FallbackReason::RetryableFailure,
             cause_kind: Some(ModelErrorKind::Timeout),
@@ -6115,16 +6142,19 @@ impl AgentRunner {
                 // 错误喂回去之后厂商回 400，链上还有 MiniMax-M3 /
                 // deepseek-v4-flash / deepseek-v4-pro 三个健康模型，全没轮到。
                 let mut stream_fallbacks = 0u8;
+                let mut pending_timeout = None;
                 const MAX_STREAM_FALLBACKS: u8 = 3;
                 'stream_attempt: loop {
                     let mut rx = loop {
+                        let mut trace = ChainTrace::new(self.sink.as_ref(), &meta);
+                        trace.previous = pending_timeout.take();
                         match self
                             .agent
                             .chat_stream_with_budget(
                                 &messages,
                                 chat_params.as_ref(),
                                 self.dispatch_deadline.as_ref(),
-                                ChainTrace::new(self.sink.as_ref(), &meta),
+                                trace,
                             )
                             .await
                         {
@@ -6222,6 +6252,13 @@ impl AgentRunner {
                             Some(StreamEvent::Error(e)) => {
                                 let err = AiError::Stream(e);
                                 if self.stops_on_workflow_timeout() && model_read_timed_out(&err) {
+                                    let from = self.agent.served_model_id();
+                                    if !streamed_any && self.dispatch_deadline.as_ref().is_some_and(|b|
+                                        b.first_event_handoff(&self.agent.model_chain, &from, &err))
+                                    {
+                                        pending_timeout = Some((from, crate::trace::ModelErrorKind::Timeout));
+                                        continue 'stream_attempt;
+                                    }
                                     return Err(err.into());
                                 }
                                 if let Some((from, next)) = self.try_stream_fallback(
@@ -10550,6 +10587,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_first_event_timeout_uses_only_safe_available_backups() {
+        use crate::trace::{MemorySink, ModelErrorKind, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let stalled = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+            .mount(&stalled).await;
+        let backup = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&["recovered"])))
+            .mount(&backup).await;
+
+        for stream in [false, true] {
+            for (safe, available) in [(true, true), (false, true), (true, false)] {
+                let mut first = model_at(&stalled, "slow");
+                first.timeout_secs = Some(1);
+                let mut models = vec![first];
+                if available {
+                    models.push(model_at(&backup, "backup"));
+                }
+                let agent = Agent::new_with_chain(
+                    "test".into(), test_role(), models, GenerateParams::default(),
+                ).unwrap();
+                let sink = Arc::new(MemorySink::new());
+                let mut runner = AgentRunner::new(agent)
+                    .with_sink(sink.clone())
+                    .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+                // The transport watchdog fires well before the reserved slot.
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(15));
+                runner.stop_on_workflow_timeout(safe);
+                let probe = latte_ai::stream_probe::StreamProbe::default();
+                let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
+                let events = sink.snapshot();
+                let switches = events.iter().filter(|e| matches!(e,
+                    TraceEvent::FallbackTriggered {
+                        from_model, to_model: Some(to), cause_kind: Some(ModelErrorKind::Timeout), ..
+                    } if from_model == "slow" && to == "backup"
+                )).count();
+                assert_eq!(switches, usize::from(safe && available));
+                if safe && available {
+                    assert_eq!(result.unwrap(), "recovered");
+                    assert_eq!(runner.progress_timeout_model(), Some("slow"));
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("model/first_event"));
+                    assert_eq!(runner.progress_timeout_model(), None);
+                }
+            }
+        }
+        assert_eq!(stalled.received_requests().await.unwrap().len(), 6);
+        assert_eq!(backup.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn workflow_reserves_time_only_for_safe_reasoning_only_calls() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -10756,7 +10849,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
         #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Case { Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing }
+        enum Case { Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout }
         use Case::*;
 
         let backup = MockServer::start().await;
@@ -10767,9 +10860,12 @@ mod tests {
             .expect(1)
             .mount(&backup).await;
 
-        for case in [Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing] {
+        for case in [Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut first = model_at(&backup, "writer");
+            if case == IdleTimeout {
+                first.timeout_secs = Some(1);
+            }
             first.base_url = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -10786,6 +10882,10 @@ mod tests {
                     chunk["choices"][0]["finish_reason"] = serde_json::json!("stop");
                 }
                 socket.write_all(format!("{headers}data: {chunk}\n\n").as_bytes()).await.unwrap();
+                if case == IdleTimeout {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    return;
+                }
                 for _ in 0..5 {
                     tokio::time::sleep(Duration::from_millis(75)).await;
                     let update = if case == Active {
@@ -10813,7 +10913,7 @@ mod tests {
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(case == Visible)));
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
             runner.stop_on_workflow_timeout(case != Unsafe);
-            runner.dispatch_deadline.as_mut().unwrap().content_idle = if case == Disabled {
+            runner.dispatch_deadline.as_mut().unwrap().content_idle = if matches!(case, Disabled | IdleTimeout) {
                 Duration::ZERO
             } else {
                 Duration::from_millis(250)
@@ -10827,6 +10927,7 @@ mod tests {
             assert_eq!(switched, case == Stalled, "{case:?} {result:?}");
             assert_eq!(runner.progress_timeout_model(), switched.then_some("writer"));
             match case {
+                IdleTimeout => assert!(result.unwrap_err().to_string().contains("model/stream_idle")),
                 Stalled => assert_eq!(result.unwrap(), "replacement"),
                 Active => assert_eq!(result.unwrap(), "texttexttexttexttexttextdone"),
                 _ => assert_eq!(result.unwrap(), "textdone"),
