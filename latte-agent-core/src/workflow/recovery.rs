@@ -64,6 +64,13 @@ impl CheckpointLog {
                     }
                 }
             }
+            if !state.retry_pending.is_empty() {
+                append(CheckpointRecord::SerialRetry {
+                    wf_id: id.clone(),
+                    pending: state.retry_pending.clone(),
+                    feedback: state.retry_feedback.clone(),
+                })?;
+            }
             // Routes bind to the last matching Step. A completed Step also
             // clears its child binding, so both record types must follow Steps.
             for (step_id, progress) in &state.loop_iters {

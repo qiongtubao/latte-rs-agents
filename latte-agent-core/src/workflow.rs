@@ -5943,6 +5943,12 @@ enum CheckpointRecord {
         step_id: String,
         files: Vec<rework::RejectedFile>,
     },
+    /// Written after inherited steps. Only subsequent Step records retire work.
+    SerialRetry {
+        wf_id: String,
+        pending: BTreeSet<String>,
+        feedback: Option<CheckpointFailure>,
+    },
     /// Terminal workflow failure. This is diagnostic state only: it never
     /// counts as a completed step. Resume reads it as targeted repair context,
     /// but does not copy the old terminal record into the new run.
@@ -6042,7 +6048,7 @@ fn write_checkpoint_line(
 
 /// Last terminal failure recovered from a checkpoint. It remains diagnostic
 /// state, not a completed step, and is consumed only as targeted resume input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckpointFailure {
     failed_at: u64,
     step_id: Option<String>,
@@ -6079,6 +6085,9 @@ pub struct CheckpointState {
     /// Last terminal failure, if the run reached a structured failure path.
     /// It does not count as completion; resume uses it only to target repair.
     last_failure: Option<CheckpointFailure>,
+    // Inherited obligations are not a terminal failure of this run.
+    retry_pending: BTreeSet<String>,
+    retry_feedback: Option<CheckpointFailure>,
     /// Meta 里的 session。旧文件没有这一栏。
     session_id: Option<String>,
     /// Persisted task-level write boundary. Old checkpoints are unscoped.
@@ -6297,6 +6306,8 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut nested = HashMap::new();
     let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
+    let mut retry_pending = BTreeSet::new();
+    let mut retry_feedback: Option<CheckpointFailure> = None;
     let mut last_failure: Option<CheckpointFailure> = None;
     let mut rework_routes = HashMap::new();
     let mut assembly_repairs = HashMap::new();
@@ -6325,6 +6336,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
@@ -6367,6 +6379,10 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
+                retry_pending.remove(&step_id);
+                if retry_feedback.as_ref().and_then(|f| f.step_id.as_ref()) == Some(&step_id) {
+                    retry_feedback = None;
+                }
                 assembly_repairs.remove(&step_id);
                 rework_routes.remove(&step_id);
                 if let Some(decision) = decision {
@@ -6398,6 +6414,10 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 // 后写覆盖：同一问题被问了两次（重试）时保留最后一次
                 // 的回答。
                 answers.insert(question, answer);
+            }
+            CheckpointRecord::SerialRetry { pending, feedback, .. } => {
+                retry_pending = pending;
+                retry_feedback = feedback;
             }
             CheckpointRecord::Invalidation { step_id, files, .. } => {
                 if files.is_empty() {
@@ -6498,6 +6518,8 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         fan_out_inputs,
         failed_fan_out,
         fan_out_positions,
+        retry_pending,
+        retry_feedback,
         last_failure,
         session_id,
         artifact_paths,
@@ -12492,6 +12514,15 @@ async fn run_workflow_inner(
             }
             state.retain_completed(|id, key| !invalid.contains(id)
                 && wf.steps.iter().any(|step| step.id == id && step.output_key == *key));
+        } else if let Some(failure) = &state.last_failure {
+            // Keep historical outputs for feedback, but invalidate old successes
+            // from the failed step onward, including across another interruption.
+            if let Some(index) = failure.step_id.as_ref()
+                .and_then(|id| wf.steps.iter().position(|step| &step.id == id))
+            {
+                state.retry_pending.extend(wf.steps[index..].iter().map(|step| step.id.clone()));
+                state.retry_feedback = Some(failure.clone());
+            }
         }
         if wf.name == "book_outline" {
             if let Some(progress) = state.loop_iters.get_mut("review") {
@@ -15513,7 +15544,7 @@ async fn run_workflow_serial(
     // （不重跑、不重发 WorkflowStep/Turn 事件）。
     // learn_loop：QUIZ_FAIL / SUPPLEMENT 之后还没有新的 doc_review
     // 完成记录时，doc_review 不算做完，续跑必须再写一轮。
-    let rework_pending = resume
+    let mut rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
     // A recorded review output alone is not proof of approval. Only reuse
@@ -15521,39 +15552,20 @@ async fn run_workflow_serial(
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let reservation = resume.and_then(|state| rework::serial_reservation(wf, state));
     if let Some(state) = resume {
-        // **从失败点起，之后的所有步都不算完成**。
-        //
-        // 为什么：checkpoint 是「成功过就记一条」，而续跑会从失败步重跑。
-        // 失败步之后那些步的产出依赖它——它们记在 checkpoint 里，但输入已
-        // 变了，绝不能跳过。
-        //
-        // 实测 2026-11-23：learn_plan 的 audit 步失败后续跑，audit 重新执行
-        // 成功（20 章证据重取），但 `verdict` 仍在 done_steps 里被跳过 →
-        // `[step 4/7] audit → [step 6/7] gate` 中间没有 verdict → gate 拿到
-        // 上一轮的旧裁决，返工等于没发生。
-        // `None` = checkpoint 里没有结构化失败记录（手工裁剪、旧格式、或
-        // 用户主动中断）——这种情形沿用旧语义「已完成的都跳过」，不要凭空
-        // 重跑。只有明确记录了失败步，才从它开始重跑。
-        let resume_idx: Option<usize> = state
-            .last_failure
-            .as_ref()
-            .and_then(|f| f.step_id.as_deref())
-            .and_then(|id| wf.steps.iter().position(|s| s.id == id));
+        rework_pending.extend(state.retry_pending.iter().cloned());
         let prefix_end = reservation.and_then(|jump| {
             jump.completed_prefix_end(wf, state, &rework_pending)
         });
         for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             let at = wf.steps.iter().position(|s| s.id == *step_id);
             let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
-            let before_failure =
-                resume_idx.is_none_or(|r| at.is_some_and(|i| i < r));
             let reusable = match (reservation, at) {
                 (Some(jump), Some(i)) if i >= jump.target => {
                     index > jump.record && prefix_end.map_or(!looping, |end| i < end)
                 }
                 _ => !looping,
             };
-            if reusable && !rework_pending.contains(step_id.as_str()) && before_failure {
+            if reusable && !rework_pending.contains(step_id.as_str()) {
                 done_steps.insert(step_id.as_str());
                 state.restore_exports(index, &mut vars);
             }
@@ -15654,7 +15666,7 @@ async fn run_workflow_serial(
     // Terminal failure is consumed once by the exact failed step/speaker.
     // It is separate from loop feedback so resume cannot leak it into a
     // neighboring step when the old checkpoint lacks a precise target.
-    let mut resume_failure = resume.and_then(|state| state.last_failure.clone());
+    let mut resume_failure = resume.and_then(|state| state.retry_feedback.clone());
 
     for round in 0..wf.effective_max_rounds() {
         let mut feedback_history: HashMap<usize, Vec<String>> = HashMap::new();
@@ -39134,6 +39146,61 @@ max_iterations = 3
             "重跑必须带 gate 的驳回理由：{}",
             skeleton_calls[1]
         );
+    }
+
+    #[tokio::test]
+    async fn serial_failure_survives_interruptions_before_and_after_replacement() {
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "serial_failure_copy"
+[[steps]]
+id = "audit"
+role = "worker"
+task = "AUDIT"
+output_key = "evidence"
+[[steps]]
+id = "review"
+role = "worker"
+task = "REVIEW {{evidence}}"
+output_key = "result"
+"#).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("fresh evidence")))
+            .mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ctx = ctx_at(&server.uri(), root.to_owned());
+        let log = CheckpointLog::new(root, "wf-original", &wf.name, "topic", vec![], None);
+        log.record_step("audit", Some("evidence"), "old evidence");
+        log.record_step("review", Some("result"), "old approval");
+        log.record_failure(Some("audit"), Some("worker"), "missing symbol", None);
+        run_workflow_resume(&wf, "", &ctx, "wf-original").await.unwrap();
+        let path = std::fs::read_dir(checkpoint_dir(root)).unwrap().flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("wf-serial_failure_copy-"))
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let steps: Vec<_> = raw.lines().enumerate().filter_map(|(i, line)| {
+            (serde_json::from_str::<serde_json::Value>(line).unwrap()["type"] == "step").then_some(i)
+        }).collect();
+        assert_eq!(steps.len(), 4);
+        for (cut, expected) in [(steps[2], 2), (steps[3], 1), (raw.lines().count(), 0)] {
+            let prefix: String = raw.lines().take(cut).map(|line| format!("{line}\n")).collect();
+            std::fs::write(&path, prefix).unwrap();
+            let before = server.received_requests().await.unwrap().len();
+            run_workflow_resume(&wf, "", &ctx, id).await.unwrap();
+            let calls = server.received_requests().await.unwrap();
+            let calls = &calls[before..];
+            assert_eq!(calls.len(), expected, "cut={cut}");
+            if expected == 2 {
+                assert!(String::from_utf8_lossy(&calls[0].body).contains("missing symbol"));
+            }
+            if let Some(review) = calls.last() {
+                let body = String::from_utf8_lossy(&review.body);
+                assert!(body.contains("REVIEW fresh evidence") && !body.contains("missing symbol"));
+            }
+        }
     }
 
     /// 续跑必须从**失败点**重跑，其下游的旧产出不能跳过。
