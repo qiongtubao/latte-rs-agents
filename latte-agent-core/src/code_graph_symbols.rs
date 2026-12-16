@@ -11,7 +11,8 @@ pub(crate) enum Kind {
     Definition,
     Call,
     // Source locations only. Neither implies a resolved runtime target.
-    Callback(usize),
+    Callback { line: usize, declaration: usize },
+    Assignment(usize),
     Macro(usize),
     Declaration,
 }
@@ -83,6 +84,13 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
                 field("value")?.child_by_field_name("body"),
             )
         }
+        "assignment_expression"
+            if lang == "c"
+                && field("left")?.kind() == "identifier"
+                && field("operator")?.kind() == "=" =>
+        {
+            (Kind::Assignment(0), field("left")?, None)
+        }
         "call_expression" | "call" => (Kind::Call, field("function")?, None),
         "declaration" if field("declarator")?.kind() == "function_declarator" => {
             (Kind::Declaration, field("declarator")?, None)
@@ -145,7 +153,7 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
 // after a block. Preprocessor definitions instead follow source order.
 #[derive(Default)]
 struct CBindings<'a> {
-    variables: HashMap<&'a str, Vec<(usize, usize)>>,
+    variables: HashMap<&'a str, Vec<(usize, usize, usize)>>,
     macros: HashMap<&'a str, usize>,
 }
 
@@ -208,7 +216,11 @@ impl<'a> CBindings<'a> {
             self.variables
                 .entry(&text[id.byte_range()])
                 .or_default()
-                .push((scope.end_byte(), id.start_position().row + 1));
+                .push((
+                    scope.end_byte(),
+                    id.start_position().row + 1,
+                    id.start_byte(),
+                ));
         }
     }
 
@@ -217,9 +229,9 @@ impl<'a> CBindings<'a> {
             return Kind::Macro(line);
         }
         if let Some(stack) = self.variables.get_mut(call.name.as_str()) {
-            while let Some(&(end, line)) = stack.last() {
+            while let Some(&(end, line, declaration)) = stack.last() {
                 if call.bytes.start < end {
-                    return Kind::Callback(line);
+                    return Kind::Callback { line, declaration };
                 }
                 stack.pop();
             }
@@ -251,7 +263,12 @@ fn collect_sites(
             bindings.observe(node, text);
         }
         if let Some(mut s) = site(node, text, lang) {
-            if lang == "c" && s.kind == Kind::Call {
+            if matches!(s.kind, Kind::Assignment(_)) {
+                if let Kind::Callback { declaration, .. } = bindings.classify(&s) {
+                    s.kind = Kind::Assignment(declaration);
+                    sites.push(s);
+                }
+            } else if lang == "c" && s.kind == Kind::Call {
                 if !node
                     .parent()
                     .is_some_and(|p| p.kind() == "function_declarator")
@@ -271,6 +288,18 @@ fn collect_sites(
                 break 'visit;
             }
         }
+    }
+    // Only keep writes to variables actually invoked as callbacks. Match
+    // declaration offsets, not spelling or line: even one line can shadow.
+    if lang == "c" {
+        let callbacks: std::collections::HashSet<_> = sites
+            .iter()
+            .filter_map(|s| match s.kind {
+                Kind::Callback { declaration, .. } => Some(declaration),
+                _ => None,
+            })
+            .collect();
+        sites.retain(|s| !matches!(s.kind, Kind::Assignment(id) if !callbacks.contains(&id)));
     }
     (sites, candidates)
 }
@@ -329,8 +358,14 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
             continue;
         }
         for item in &mut recovered {
-            if let Kind::Callback(line) | Kind::Macro(line) = &mut item.kind {
-                *line += row;
+            match &mut item.kind {
+                Kind::Callback { line, declaration } => {
+                    *line += row;
+                    *declaration += offset;
+                }
+                Kind::Assignment(declaration) => *declaration += offset,
+                Kind::Macro(line) => *line += row,
+                _ => {}
             }
             item.start += row;
             item.end += row;
@@ -375,7 +410,7 @@ pub(crate) fn binding_hints(
             continue;
         }
         let (kind, line) = match site.kind {
-            Kind::Callback(line) => ("callback_declaration", line),
+            Kind::Callback { line, .. } => ("callback_declaration", line),
             Kind::Macro(line) => ("macro_definition", line),
             _ => continue,
         };
@@ -402,6 +437,30 @@ pub(crate) fn binding_hints(
                 }
             }
             hint["candidate_source"] = json!(snippet);
+        }
+        if let Kind::Callback { declaration, .. } = site.kind {
+            // Setters may be defined after the caller. Source order does
+            // not imply execution order, so never select a "last" target.
+            let mut writes = sites
+                .iter()
+                .filter(|s| s.kind == Kind::Assignment(declaration));
+            let assignments: Vec<_> = writes
+                .by_ref()
+                .take(3)
+                .map(|s| {
+                    let mut write = json!({"line":s.start, "end":s.end});
+                    if s.bytes.len() <= 160 {
+                        write["source"] = json!(&text[s.bytes.clone()]);
+                    }
+                    write
+                })
+                .collect();
+            if !assignments.is_empty() {
+                hint["possible_writes"] = json!(assignments);
+                if writes.next().is_some() {
+                    hint["writes_truncated"] = json!(true);
+                }
+            }
         }
         hints.push(hint);
         if hints.len() == 4 {
@@ -554,6 +613,27 @@ void next(void) { DROP(4); }";
                 .map(|s| s.start)
                 .collect::<Vec<_>>(),
             [9]
+        );
+    }
+
+    #[test]
+    fn callback_writes_are_scoped_bounded_and_do_not_resolve_runtime_targets() {
+        let src = "static hook_t hook;
+void setter(hook_t f) { hook = f; }
+void run(void) { hook(1); { hook_t hook; hook = shadow; hook(2); } }
+void reset(void) { hook = NULL; obj.hook = other; hook = second; hook = third; }";
+        let result = functions("hooks.c", "c", src, &["run"], false).unwrap();
+        let hints = &result["definitions"][0]["binding_hints"];
+        let writes = hints[0]["possible_writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0]["source"], "hook = f");
+        assert_eq!(writes[1]["source"], "hook = NULL");
+        assert_eq!(writes[2]["source"], "hook = second");
+        assert_eq!(hints[0]["writes_truncated"], true);
+        assert_eq!(hints[0]["target_verified"], false);
+        assert_eq!(
+            hints[1]["possible_writes"],
+            json!([{"line":3,"end":3,"source":"hook = shadow"}])
         );
     }
 

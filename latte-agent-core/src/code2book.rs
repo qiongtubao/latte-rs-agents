@@ -3332,14 +3332,15 @@ fn add_binding_hints(entry: &mut Value, source: &Source, raw: &str, remaining: &
     }
     let Ok(sites) = symbols::index("c", raw) else { return };
     let Some(owner) = defining_site(&sites, source) else { return };
-    let hints = symbols::binding_hints(&sites, raw, source.start, source.end, owner);
-    if hints.is_empty() {
-        return;
-    }
-    let value = json!(hints);
-    if let Some(left) = remaining.checked_sub(value.to_string().len() + 17) {
-        *remaining = left;
-        entry["binding_hints"] = value;
+    let mut hints = symbols::binding_hints(&sites, raw, source.start, source.end, owner);
+    while !hints.is_empty() {
+        let cost = json!({"binding_hints": hints}).to_string().len() - 1;
+        if let Some(left) = remaining.checked_sub(cost) {
+            *remaining = left;
+            entry["binding_hints"] = Value::Array(hints);
+            break;
+        }
+        hints.pop();
     }
 }
 
@@ -5510,6 +5511,21 @@ mod outline_repair_tests {
         book.outline.parts[0].chapters[0].articles[0].source.end = 4;
         m.coverage.as_mut().unwrap().condition = "从 other_forward 调用".into();
         assert!(caller_context(cwd,&book,&m).is_empty());
+    }
+
+    #[test]
+    fn callback_setter_survives_partial_review_budget() {
+        let raw = "static hook_t hook;\nvoid set(hook_t f){ hook = f; }\n#define OTHER() other()\nvoid run(void){ hook(); OTHER(); }";
+        let source = Source {
+            path: "hooks.c".into(), symbol: "run".into(), start: 4, end: 4, definition: None,
+        };
+        let mut entry = json!({});
+        let mut remaining = 300;
+        add_binding_hints(&mut entry, &source, raw, &mut remaining);
+        let hints = entry["binding_hints"].as_array().unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["possible_writes"][0]["source"], "hook = f");
+        assert_eq!(300 - remaining, entry.to_string().len() - 1);
     }
 
     #[test]
