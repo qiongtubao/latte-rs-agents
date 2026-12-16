@@ -6176,7 +6176,7 @@ impl CheckpointState {
     }
 }
 
-fn validate_checkpoint_id(wf_id: &str) -> Result<(), String> {
+pub(crate) fn validate_checkpoint_id(wf_id: &str) -> Result<(), String> {
     if wf_id.is_empty() || wf_id.contains('/') || wf_id.contains('\\') || wf_id.contains("..") {
         return Err(format!("invalid resume wf_id '{wf_id}'"));
     }
@@ -12828,9 +12828,9 @@ async fn run_workflow_inner(
             if rec.timeout.is_none() && checkpoint.answers.get(&rec.question) != rec.answer.as_ref() {
                 return Err(format!("续跑检查点没有保存选择 {} 的答案", rec.choice_id));
             }
-            crate::pending_ask::advance_recovery(&ctx.cwd, &rec.choice_id, &wf_id)
-                .map_err(|error| format!("无法保存选择 {} 的续跑位置: {error}", rec.choice_id))?;
         }
+        crate::pending_ask::advance_recoveries(&ctx.cwd, &choice_recoveries, &wf_id)
+            .map_err(|error| format!("无法保存问答续跑位置：{error}"))?;
         if let Some(previous) = resume_wf_id {
             crate::step_journal::remove_root(&ctx.cwd, previous);
         }
@@ -13205,7 +13205,7 @@ fn finish_choice_recoveries(ctx: &WorkflowRunContext, wf_id: &str) {
         if let Some(session_id) = ctx.session_id.as_deref() {
             for record in crate::pending_ask::answered_for_session(&ctx.cwd, session_id) {
                 if record.wf_id == wf_id {
-                    crate::pending_ask::finish_recovery(&ctx.cwd, &record.choice_id);
+                    crate::pending_ask::finish_recovery(&ctx.cwd, &record.choice_id, wf_id);
                 }
             }
         }
@@ -29882,6 +29882,11 @@ task = "review the sources"
         assert!(server.received_requests().await.unwrap().is_empty());
         ctx.session_id = Some(session.into());
         assert_eq!(run_workflow_resume(&wf, "", &ctx, id).await.unwrap(), "review complete");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The original checkpoint must not replay the interview after handoff.
+        ctx.session_id = None;
+        let error = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
+        assert!(error.contains("已有后继运行"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 

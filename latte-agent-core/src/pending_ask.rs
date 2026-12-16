@@ -333,9 +333,17 @@ pub fn resume_choices(
     wf_id: &str,
     state: &crate::workflow::CheckpointState,
 ) -> Result<Vec<PendingAsk>, String> {
+    crate::workflow::validate_checkpoint_id(wf_id)?;
     let records = matching_records(cwd, Some(wf_id), |rec| {
         rec.wf_id == wf_id || rec.timeout.as_ref().is_some_and(|t| t.original_wf_id == wf_id)
     }).map_err(|error| format!("无法读取工作流待办记录：{error}"))?;
+    // Check after scanning: a concurrent handoff can move the records away
+    // during the scan. An empty result must not authorize the old checkpoint.
+    if handoff_path(cwd, wf_id).try_exists()
+        .map_err(|error| format!("无法检查工作流续跑位置：{error}"))?
+    {
+        return Err("此检查点已有后继运行".into());
+    }
     if let Some(reason) = records.iter().find_map(|rec| timeout_block(rec, wf_id)) {
         return Err(reason.into());
     }
@@ -400,7 +408,9 @@ pub fn persist_prompt(cwd: &Path, choice_id: &str, session_id: &str, event_json:
 pub fn load(cwd: &Path, choice_id: &str) -> Option<PendingAsk> {
     let path = path_for(cwd, choice_id)?;
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut record = serde_json::from_str(&raw).ok()?;
+    follow_handoffs(cwd, &mut record).ok()?;
+    Some(record)
 }
 
 /// Store the first orphan answer and leave its recovery intent on disk.
@@ -489,21 +499,78 @@ pub fn accept_answer(
     Ok(Some(rec))
 }
 
-/// Point a recovery intent at the successor checkpoint before it runs work.
-pub(crate) fn advance_recovery(cwd: &Path, choice_id: &str, wf_id: &str) -> std::io::Result<()> {
-    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rec = load(cwd, choice_id)
-        .filter(|rec| rec.answer.is_some())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "pending choice recovery")
-        })?;
-    rec.wf_id = wf_id.to_string();
-    write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
+// One immutable file moves every accepted answer together. The original
+// checkpoint stays retired even after the successor itself has been resumed.
+#[derive(Serialize, Deserialize)]
+struct Handoff {
+    session_id: String,
+    successor: String,
+    choices: Vec<String>,
 }
 
-pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str) {
+fn handoff_path(cwd: &Path, id: &str) -> PathBuf {
+    dir(cwd).join(format!("{id}.handoff"))
+}
+
+fn follow_handoffs(cwd: &Path, rec: &mut PendingAsk) -> std::io::Result<()> {
+    if rec.answer.is_none() || rec.recovery_done {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if crate::workflow::validate_checkpoint_id(&rec.wf_id).is_err() || !seen.insert(rec.wf_id.clone()) {
+            return Err(std::io::Error::other("无效的工作流续跑位置"));
+        }
+        let bytes = match std::fs::read(handoff_path(cwd, &rec.wf_id)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let handoff: Handoff = serde_json::from_slice(&bytes)?;
+        if handoff.session_id != rec.session_id || !handoff.choices.contains(&rec.choice_id) {
+            return Err(std::io::Error::other("工作流续跑记录与待办不匹配"));
+        }
+        rec.wf_id = handoff.successor;
+    }
+}
+
+pub(crate) fn advance_recoveries(
+    cwd: &Path, records: &[PendingAsk], successor: &str,
+) -> std::io::Result<()> {
     let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut rec) = load(cwd, choice_id) {
+    let Some(first) = records.first() else { return Ok(()) };
+    if crate::workflow::validate_checkpoint_id(&first.wf_id).is_err()
+        || crate::workflow::validate_checkpoint_id(successor).is_err()
+        || first.wf_id == successor
+    {
+        return Err(std::io::Error::other("无效的工作流续跑位置"));
+    }
+    for expected in records {
+        let current = load(cwd, &expected.choice_id);
+        if !current.is_some_and(|rec| {
+            rec.wf_id == first.wf_id && rec.session_id == first.session_id
+                && rec.choice_id == expected.choice_id && !rec.recovery_done
+                && rec.answer.is_some() && rec.answer == expected.answer
+        }) {
+            return Err(std::io::Error::other("待办已变更，无法转交给后继运行"));
+        }
+    }
+    let handoff = Handoff {
+        session_id: first.session_id.clone(),
+        successor: successor.into(),
+        choices: records.iter().map(|rec| rec.choice_id.clone()).collect(),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir(cwd))?;
+    serde_json::to_writer(tmp.as_file_mut(), &handoff)?;
+    tmp.as_file().sync_all()?;
+    // Competing processes must never overwrite the first successful handoff.
+    tmp.persist_noclobber(handoff_path(cwd, &first.wf_id)).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(crate) fn finish_recovery(cwd: &Path, choice_id: &str, wf_id: &str) {
+    let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut rec) = load(cwd, choice_id).filter(|rec| rec.wf_id == wf_id) {
         rec.recovery_done = true;
         if let Err(error) = write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)
         {
@@ -530,6 +597,14 @@ pub fn remove_for_session(cwd: &Path, session_id: &str) {
     };
     for entry in rd.flatten() {
         let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("handoff") {
+            if std::fs::read(&path).ok().and_then(|data| serde_json::from_slice::<Handoff>(&data).ok())
+                .is_some_and(|link| link.session_id == session_id)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
@@ -598,7 +673,7 @@ fn matching_records(
         let decision = name.to_str().and_then(|name| name.strip_suffix(".json"))
             .and_then(|id| id.strip_prefix("timeout-").or_else(|| id.strip_prefix("book-review-")))
             .filter(|id| Some(*id) == resume_id);
-        let rec = match std::fs::read(entry.path()).and_then(|bytes| {
+        let mut rec = match std::fs::read(entry.path()).and_then(|bytes| {
             serde_json::from_slice::<PendingAsk>(&bytes).map_err(std::io::Error::other)
         }) {
             Ok(rec) => rec,
@@ -609,6 +684,12 @@ fn matching_records(
             if rec.timeout.as_ref().is_none_or(|t| t.original_wf_id != id) {
                 return Err(std::io::Error::other("工作流处置记录与检查点不匹配"));
             }
+        }
+        if let Err(error) = follow_handoffs(cwd, &mut rec) {
+            if resume_id == Some(rec.wf_id.as_str()) {
+                return Err(error);
+            }
+            continue;
         }
         if !matches(&rec) {
             continue;
@@ -829,10 +910,49 @@ mod tests {
         let records = answered_for_session(cwd, "sess-a");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].answer.as_deref(), Some("A"));
-        advance_recovery(cwd, "choice-tutor-0", "wf-2").unwrap();
+        advance_recoveries(cwd, &records, "wf-2").unwrap();
         assert_eq!(answered_for_session(cwd, "sess-a")[0].wf_id, "wf-2");
-        finish_recovery(cwd, "choice-tutor-0");
+        finish_recovery(cwd, "choice-tutor-0", "wf-2");
         assert!(answered_for_session(cwd, "sess-a").is_empty());
+    }
+
+    #[test]
+    fn handoff_keeps_answers_together_and_rejects_stale_owners() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path();
+        for id in ["wf-1", "wf-2", "wf-3"] {
+            seed_checkpoint(cwd, id);
+        }
+        for choice in ["choice-a", "choice-b"] {
+            persist_one(cwd, choice, "sess-a", "wf-1", choice);
+            accept_answer(cwd, choice, None, "A").unwrap();
+        }
+        let resume = |id| {
+            let state = crate::workflow::load_checkpoint(cwd, id).unwrap();
+            resume_choices(cwd, Some("sess-a"), id, &state)
+        };
+        let first = resume("wf-1").unwrap();
+        let mut stale = first.clone();
+        stale[1].answer = Some("changed".into());
+        assert!(advance_recoveries(cwd, &stale, "wf-2").is_err());
+        assert_eq!(resume("wf-1").unwrap().len(), 2);
+        advance_recoveries(cwd, &first, "wf-2").unwrap();
+        assert!(advance_recoveries(cwd, &first, "wf-other").is_err());
+        let next = resume("wf-2").unwrap();
+        assert_eq!(next.len(), 2);
+        advance_recoveries(cwd, &next, "wf-3").unwrap();
+        finish_recovery(cwd, "choice-a", "wf-2");
+        assert_eq!(resume("wf-3").unwrap().len(), 2);
+        for id in ["wf-1", "wf-2"] {
+            assert!(resume(id).unwrap_err().contains("已有后继运行"));
+        }
+        for rec in &first {
+            finish_recovery(cwd, &rec.choice_id, "wf-3");
+        }
+        assert!(answered_for_session(cwd, "sess-a").is_empty());
+        assert!(resume("wf-1").is_err());
+        remove_for_session(cwd, "sess-a");
+        assert!(!handoff_path(cwd, "wf-1").exists());
     }
 
     #[test]
