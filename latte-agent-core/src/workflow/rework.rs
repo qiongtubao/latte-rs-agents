@@ -423,6 +423,52 @@ pub(super) struct SerialReservation {
 }
 
 impl SerialReservation {
+    /// Only reuse a contiguous sequence of replacements under a checked
+    /// workflow policy. An older PASS cannot approve a newer input.
+    pub(super) fn completed_prefix_end(
+        self,
+        wf: &WorkflowDef,
+        state: &CheckpointState,
+        invalidated: &std::collections::HashSet<String>,
+    ) -> Option<usize> {
+        let gate = &wf.steps[self.gate].id;
+        if !state.assembly_repairs.contains_key(gate)
+            && !state.rework_routes.get(gate).is_some_and(|route| route.policy.is_some())
+        {
+            return None;
+        }
+        let latest: HashMap<_, _> = state.completed.iter().enumerate()
+            .skip(self.record + 1)
+            .map(|(index, (id, _, _))| (id.as_str(), index))
+            .collect();
+        let mut previous = self.record;
+        for index in self.target..self.gate {
+            let step = &wf.steps[index];
+            let Some(&record) = latest.get(step.id.as_str()) else { return Some(index) };
+            let (_, key, output) = &state.completed[record];
+            if record <= previous || key != &step.output_key || invalidated.contains(&step.id) {
+                return Some(index);
+            }
+            if let Some(marker) = &step.loop_until {
+                let passed = state.loop_iters.get(&step.id).is_some_and(|p| p.iters == 0)
+                    && !state.rework_routes.contains_key(&step.id)
+                    && control_text(wf, step, output).is_ok_and(|text| {
+                        loop_verdict(step, text).is_ok_and(|verdict| {
+                            matches_loop_marker(text, verdict, marker)
+                                && !step.loop_abort_on.as_ref().is_some_and(|abort| {
+                                    matches_loop_marker(text, verdict, abort)
+                                })
+                        })
+                    });
+                if !passed {
+                    return Some(index);
+                }
+            }
+            previous = record;
+        }
+        Some(self.gate)
+    }
+
     pub(super) fn restore_feedback(
         self,
         wf: &WorkflowDef,

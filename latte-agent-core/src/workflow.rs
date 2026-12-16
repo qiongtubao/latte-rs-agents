@@ -15516,14 +15516,8 @@ async fn run_workflow_serial(
     let rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
-    // 带 `loop_until` 的裁决步（learn_plan 的 gate）**永远不进跳过集**：
-    // 它在判定之前就已写进 checkpoint，续跑时若被当成「已完成」直接越过，
-    // 那份 `VERDICT: REJECT` 就成了最终结论——返工永远不会发生，后面
-    // `pending_feedback` 也没人消费。每轮重跑它只是重新读一次上游裁决
-    // 再判定，零模型调用，代价可忽略。
-    //
-    // 2026-11-22 linux 学习书实测：`/wf-resume` 后 gate 被跳过，骨架一次
-    // 没重写，BLOCKING 从 2 涨到 7 直到轮次耗尽。
+    // A recorded review output alone is not proof of approval. Only reuse
+    // passed gates inside the verified prefix of an outstanding repair.
     let mut done_steps: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let reservation = resume.and_then(|state| rework::serial_reservation(wf, state));
     if let Some(state) = resume {
@@ -15545,15 +15539,21 @@ async fn run_workflow_serial(
             .as_ref()
             .and_then(|f| f.step_id.as_deref())
             .and_then(|id| wf.steps.iter().position(|s| s.id == id));
+        let prefix_end = reservation.and_then(|jump| {
+            jump.completed_prefix_end(wf, state, &rework_pending)
+        });
         for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
             let at = wf.steps.iter().position(|s| s.id == *step_id);
             let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
             let before_failure =
                 resume_idx.is_none_or(|r| at.is_some_and(|i| i < r));
-            let stale = reservation.is_some_and(|jump| {
-                index <= jump.record && at.is_some_and(|i| i >= jump.target)
-            });
-            if !stale && !rework_pending.contains(step_id.as_str()) && !looping && before_failure {
+            let reusable = match (reservation, at) {
+                (Some(jump), Some(i)) if i >= jump.target => {
+                    index > jump.record && prefix_end.map_or(!looping, |end| i < end)
+                }
+                _ => !looping,
+            };
+            if reusable && !rework_pending.contains(step_id.as_str()) && before_failure {
                 done_steps.insert(step_id.as_str());
                 state.restore_exports(index, &mut vars);
             }
@@ -30954,20 +30954,20 @@ max_iterations = 2
             "draft", "VERDICT: FAIL\n规格新问题",
             "draft", pass, "VERDICT: FAIL\n质量第二处", "draft", pass, pass,
         ];
-        for resume in [true, false] {
+        // Interrupt both before the replacement and after its inner review passed.
+        for start in [9, 7, 6, 0] {
             let server = wiremock::MockServer::start().await;
             let dir = tempfile::tempdir().unwrap();
             let (mut ctx, _rx) = test_ctx(test_config_at(&server.uri()));
             ctx.cwd = dir.path().to_owned();
-            let start = if resume { 7 } else { 0 };
             for reply in &replies[start..] {
                 Mock::given(method("POST"))
                     .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
                     .up_to_n_times(1).mount(&server).await;
             }
-            if resume {
+            if start > 0 {
                 let log = CheckpointLog::new(&ctx.cwd, "wf-two-gates", &wf.name, "测试", vec![], None);
-                for (idx, output) in [0, 1, 0, 1, 2, 0, 1].into_iter().zip(replies) {
+                for (idx, output) in [0, 1, 0, 1, 2, 0, 1, 0, 1].into_iter().take(start).zip(replies) {
                     if idx == 0 {
                         log.record_step("implement", Some("impl"), output);
                     } else {
@@ -30976,18 +30976,38 @@ max_iterations = 2
                         ).await.unwrap();
                     }
                 }
-                let state = load_checkpoint(&ctx.cwd, "wf-two-gates").unwrap();
+                let mut state = load_checkpoint(&ctx.cwd, "wf-two-gates").unwrap();
                 CheckpointLog::resume_for_test(&ctx.cwd, "wf-two-copy", &state);
+                if start == 9 {
+                    // A marker alone, a stale approval or a missing progress record
+                    // must not skip the review of the most recent draft.
+                    let jump = rework::serial_reservation(&wf, &state).unwrap();
+                    let end = |state: &CheckpointState| jump.completed_prefix_end(&wf, state, &Default::default());
+                    assert_eq!(end(&state), Some(2));
+                    state.completed.swap(7, 8);
+                    assert_eq!(end(&state), Some(1));
+                    state.completed.swap(7, 8);
+                    state.completed[8].2 = "VERDICT: FAIL".into();
+                    assert_eq!(end(&state), Some(1));
+                    state.completed[8].2 = pass.into();
+                    state.loop_iters.remove("spec_review");
+                    assert_eq!(end(&state), Some(1));
+                }
                 run_workflow_resume(&wf, "", &ctx, "wf-two-copy").await.unwrap();
             } else {
                 run_workflow(&wf, "测试", &ctx).await.unwrap();
             }
             let calls = server.received_requests().await.unwrap();
             let prompts = bodies_containing(&calls, "实现任务");
-            let spec = &prompts[prompts.len() - 2];
+            assert_eq!(calls.len(), replies.len() - start, "start={start}");
+            if start == 9 {
+                assert!(String::from_utf8_lossy(&calls[0].body).contains("质量审查"));
+            } else {
+                let spec = &prompts[prompts.len() - 2];
+                assert!(spec.contains("规格新问题") && !spec.contains("规格旧问题"), "start={start}");
+            }
             let quality = prompts.last().unwrap();
-            assert!(spec.contains("规格新问题") && !spec.contains("规格旧问题"), "resume={resume}");
-            assert!(quality.contains("质量第二处") && quality.contains("质量第一处"), "resume={resume}");
+            assert!(quality.contains("质量第二处") && quality.contains("质量第一处"), "start={start}");
             assert!(!quality.contains("规格新问题"));
         }
     }
