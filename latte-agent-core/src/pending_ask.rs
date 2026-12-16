@@ -1043,13 +1043,14 @@ pub fn remove_for_session(cwd: &Path, session_id: &str) {
 // including legacy filenames without a session suffix.
 fn owned_prompt_files<'a>(
     cwd: &'a Path, choice_id: &'a str, session_id: &'a str,
-) -> impl Iterator<Item = PathBuf> + 'a {
+) -> impl Iterator<Item = (PathBuf, PendingAsk)> + 'a {
     path_for_prompt(cwd, choice_id, session_id).into_iter()
         .flat_map(move |path| [path, dir(cwd).join(format!("{choice_id}.prompt.json"))])
-        .filter(move |file| {
-            std::fs::read(file).ok()
+        .filter_map(move |file| {
+            std::fs::read(&file).ok()
                 .and_then(|bytes| serde_json::from_slice::<PendingAsk>(&bytes).ok())
-                .is_some_and(|rec| rec.wf_id.is_empty() && rec.session_id == session_id && rec.choice_id == choice_id)
+                .filter(|rec| rec.wf_id.is_empty() && rec.session_id == session_id && rec.choice_id == choice_id)
+                .map(|rec| (file, rec))
         })
 }
 
@@ -1057,8 +1058,18 @@ pub fn has_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) -> bool
     owned_prompt_files(cwd, choice_id, session_id).next().is_some()
 }
 
+/// A plain choice with a matching ID is not a second plan proposal.
+pub fn has_session_plan(cwd: &Path, plan_id: &str, session_id: &str) -> bool {
+    owned_prompt_files(cwd, plan_id, session_id).any(|(_, rec)| {
+        rec.answer.is_none() && !rec.recovery_done
+            && now_secs().saturating_sub(rec.created_at) <= MAX_AGE_SECS
+            && serde_json::from_str::<serde_json::Value>(&rec.event_json)
+                .is_ok_and(|event| event["type"] == "PlanProposed" && event["plan_id"] == plan_id)
+    })
+}
+
 pub fn remove_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) {
-    for file in owned_prompt_files(cwd, choice_id, session_id) {
+    for (file, _) in owned_prompt_files(cwd, choice_id, session_id) {
         let _ = std::fs::remove_file(file);
     }
 }

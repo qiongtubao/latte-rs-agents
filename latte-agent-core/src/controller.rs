@@ -7046,6 +7046,18 @@ fn extract_plan_tasks(summary: &str) -> Option<Vec<PlanTask>> {
     None
 }
 
+// Claim the stage after validation but before exposing the prompt. Concurrent
+// proposals cannot replace a waiter, and a fast approval is never overwritten.
+fn reserve_plan_approval(stage: &SharedPlanStage, role_id: &str) -> Result<String, String> {
+    let mut current = stage.write();
+    if let PlanStage::PendingApproval { plan_id } = &*current {
+        return Err(format!("上一份任务清单还在等待用户批准（plan_id={plan_id}）。"));
+    }
+    let id = next_plan_id(role_id);
+    *current = PlanStage::PendingApproval { plan_id: id.clone() };
+    Ok(id)
+}
+
 /// slash 命令路径的自动提案：workflow 成功且产出带任务清单时，代
 /// manager 广播 `PlanProposed`（slash 路径不经 manager 的 agent loop，
 /// 没人会调 `plan` 工具——现场实锤两次会话 0 次 PlanProposed，
@@ -7068,10 +7080,7 @@ pub(crate) fn propose_plan_from_summary(
         });
         return false;
     }
-    let plan_id = next_plan_id(role_id);
-    *plan_stage.write() = PlanStage::PendingApproval {
-        plan_id: plan_id.clone(),
-    };
+    let Ok(plan_id) = reserve_plan_approval(plan_stage, role_id) else { return false };
     let proposed = ChatEvent::PlanProposed {
         role_id: role_id.to_string(),
         plan_id: plan_id.clone(),
@@ -8175,7 +8184,7 @@ pub(crate) fn submit_plan_proposal(
         )
     };
 
-    let plan_id = next_plan_id(role_id);
+    let plan_id = reserve_plan_approval(plan_stage, role_id)?;
     let n = tasks.len();
     let total_tasks = plan_task_count(&tasks);
     let dependency_edges = plan_dependency_edge_count(&tasks);
@@ -8200,11 +8209,6 @@ pub(crate) fn submit_plan_proposal(
         (!session_id.is_empty()).then_some((cwd, session_id)),
     );
     let _ = event_tx.send(proposed);
-    // plan 阶段门：任务清单已提交，等用户在弹窗导入任务看板；
-    // 批准前 delegate 实现类角色会被工具层拒绝。
-    *plan_stage.write() = PlanStage::PendingApproval {
-        plan_id: plan_id.clone(),
-    };
     let dependency_note = if book_plan { String::new() } else if dependency_edges == 0 && total_tasks > 1 {
         "⚠️ 本清单声明 0 条依赖边，同层任务默认可并行；若存在先修顺序，请补 depends_on 后重新提交。"
             .to_string()
@@ -13700,6 +13704,8 @@ pub(crate) mod tests {
         };
         assert_eq!(role_id, "manager");
         assert_eq!(tasks.len(), 2);
+        assert!(!propose_plan_from_summary(&event_tx, &stage, "manager", summary, None));
+        assert!(rx.try_recv().is_err(), "pending plan must not be replaced");
         assert_eq!(stage.read().clone(), PlanStage::PendingApproval { plan_id });
 
         // 无任务清单的产出：不提案、不动阶段门（复位后验证）。

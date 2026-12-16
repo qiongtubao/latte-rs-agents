@@ -362,6 +362,20 @@ struct ImportSnapshot {
     notion_dirty: crate::notion_sync::DirtySet,
 }
 
+/// Empty sessions denote a global import, as does the legacy "imported"
+/// file. Only independently verified proposals can share a role-local ID.
+#[derive(Serialize, Deserialize)]
+struct PlanImportMarker {
+    plan_id: String,
+    sessions: Vec<String>,
+}
+
+impl PlanImportMarker {
+    fn global(plan_id: &str) -> Self {
+        Self { plan_id: plan_id.into(), sessions: Vec::new() }
+    }
+}
+
 impl TaskStore {
     /// 加载 `<cwd>/.latte/tasks/`：目录不存在则创建；`board.json`
     /// 缺失时按默认值新建（project 取 cwd 目录名）。
@@ -470,10 +484,7 @@ impl TaskStore {
     }
 
     /// 项目根（dirty 标记目录 `.latte/.tasks-dirty/` 所在）：
-    /// `self.dir` = `<cwd>/.latte/tasks`，上溯两级。
-    /// `<cwd>/.latte/tasks/imported-plans/<plan_id>` 目录：plan_id 已被
-    /// import_tasks 成功消费的标记。两 tab 同 origin 各自 import 同
-    /// plan_id 时，第二个看到 marker 就在 409 拒绝，避免重复造任务。
+    /// 每个计划编号保存一份导入记录。旧版标记和无归属的导入按编号全局判重。
     pub(crate) fn imported_plans_dir(&self) -> std::path::PathBuf {
         self.dir.join("imported-plans")
     }
@@ -481,14 +492,14 @@ impl TaskStore {
     fn imported_plan_marker(&self, plan_id: &str) -> Result<PathBuf, String> {
         let mut components = Path::new(plan_id).components();
         match (components.next(), components.next()) {
-            (Some(std::path::Component::Normal(name)), None) if !name.is_empty() => {
+            (Some(std::path::Component::Normal(name)), None) if name.to_str() == Some(plan_id) => {
                 Ok(self.imported_plans_dir().join(name))
             }
             _ => Err(format!("plan_id {plan_id:?} 不是安全的文件名")),
         }
     }
 
-    /// plan_id 是否已成功 import（落盘标记存在）。跨重启稳定——服务
+    /// 至少一个会话已导入该编号（落盘标记存在）。跨重启稳定——服务
     /// 进程死了 marker 也仍在，下次重启起来仍然判重。非法 plan_id
     /// 不参与路径拼接，后续提交阶段会返回明确的 400。
     pub fn plan_already_imported(&self, plan_id: &str) -> bool {
@@ -496,22 +507,43 @@ impl TaskStore {
             .is_ok_and(|path| path.is_file())
     }
 
-    fn mark_plan_imported(&self, plan_id: &str) -> Result<(), String> {
-        let marker = self.imported_plan_marker(plan_id)?;
-        let dir = self.imported_plans_dir();
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("create plan marker dir {}: {e}", dir.display()))?;
-        let tmp = marker.with_extension("tmp");
-        std::fs::write(&tmp, b"imported")
-            .map_err(|e| format!("write plan-import marker {}: {e}", tmp.display()))?;
-        if let Err(error) = std::fs::rename(&tmp, &marker) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "rename plan-import marker {}: {error}",
-                marker.display()
-            ));
+    // Called under the board write lock, before any task or outline changes.
+    fn next_import_marker(&self, id: &str, owner: Option<&str>) -> Result<PlanImportMarker, ApiError> {
+        let path = self.imported_plan_marker(id).map_err(ApiError::bad_request)?;
+        let mut marker = match std::fs::read(&path) {
+            Ok(raw) => {
+                let previous = serde_json::from_slice::<PlanImportMarker>(&raw).ok()
+                    .filter(|m| m.plan_id == id && !m.sessions.is_empty());
+                match (previous, owner) {
+                    (Some(m), Some(sid)) if !m.sessions.iter().any(|s| s == sid) => m,
+                    _ => return Err(ApiError {
+                        status: 409,
+                        message: format!("plan {id:?} 已导入或无法区分原会话（重复导入防护）"),
+                    }),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlanImportMarker::global(id),
+            Err(e) => return Err(ApiError::internal(format!("读取计划导入标记失败：{e}"))),
+        };
+        if let Some(sid) = owner {
+            marker.sessions.push(sid.into());
         }
-        Ok(())
+        Ok(marker)
+    }
+
+    fn mark_plan_imported(&self, record: &PlanImportMarker) -> Result<(), String> {
+        let marker = self.imported_plan_marker(&record.plan_id)?;
+        let dir = self.imported_plans_dir();
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            // A deterministic .tmp extension could itself be another plan ID.
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer(tmp.as_file_mut(), record)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&marker).map_err(|e| e.error)?;
+            Ok(())
+        };
+        write().map_err(|e| format!("write plan-import marker {}: {e}", marker.display()))
     }
 
     fn import_snapshot(&self) -> ImportSnapshot {
@@ -2348,7 +2380,7 @@ fn import_tasks_as_todo_into(
     store: &mut TaskStore,
     cwd: &Path,
     req: &ImportTasksRequest,
-    plan_id: Option<&str>,
+    marker: Option<&PlanImportMarker>,
 ) -> Result<Vec<String>, String> {
     run_import_transaction(store, |store| {
         let created = import_tasks_into_inner(store, cwd, req)?;
@@ -2361,8 +2393,8 @@ fn import_tasks_as_todo_into(
                 .persist(id)
                 .map_err(|error| format!("导入任务 {id} 的 todo 状态落盘失败：{error}"))?;
         }
-        if let Some(plan_id) = plan_id {
-            store.mark_plan_imported(plan_id)?;
+        if let Some(marker) = marker {
+            store.mark_plan_imported(marker)?;
         }
         Ok(created)
     })
@@ -2423,35 +2455,60 @@ pub fn import_tasks_standalone(
     import_tasks_as_todo_into(&mut store, cwd, req, None)
 }
 
+fn owns_pending_plan(b: &UiBackend, sid: &str, plan_id: &str) -> bool {
+    use latte_agent_core::{controller::PlanStage, pending_ask};
+    let Some(handle) = b.sessions.read().get(sid).cloned() else { return false };
+    let controller = handle.try_controller();
+    if controller.as_ref().is_some_and(|c| {
+        matches!(c.plan_stage(), PlanStage::PendingApproval { plan_id: id } if id == plan_id)
+    }) {
+        return true;
+    }
+    let cwd = handle.agent_cwd();
+    pending_ask::has_session_plan(&cwd, plan_id, sid)
+        || (cwd != b.cwd && pending_ask::has_session_plan(&b.cwd, plan_id, sid))
+        // Workflow submit steps have their own stage. The live dialog may
+        // be the only copy when best-effort snapshot persistence failed.
+        || controller.is_some_and(|c| {
+            latte_agent_core::choice::pending_prompts_for_channel(&c.event_sender())
+                .iter().any(|event| matches!(event,
+                    latte_agent_core::controller::ChatEvent::PlanProposed { plan_id: id, .. } if id == plan_id
+                ))
+        })
+}
+
 pub async fn import_tasks(
     b: &UiBackend,
     req: ImportTasksRequest,
 ) -> Result<ImportTasksResponse, ApiError> {
-    // plan_id 幂等：两 tab 同 origin 各自 import 同 plan_id 时，
-    // 第二个看到 marker 就在 409 拒绝，避免重复造任务。检查在拿写
-    // 锁之前可降低拒绝时的成本，但同进程并发导入仍需锁内检查—见下。
     let mut req = req;
-    let plan_id_owned: Option<String> = req.plan_id.clone().filter(|p| !p.is_empty());
-    if let Some(plan_id) = plan_id_owned.as_deref() {
-        let already_imported = b
-            .tasks
-            .read()
-            .imported_plan_marker(plan_id)
-            .map_err(ApiError::bad_request)?
-            .is_file();
-        if already_imported {
-            return Err(ApiError {
-                status: 409,
-                message: format!("plan {plan_id:?} 已经被本次 server 导入过一次（重复导入防护）"),
-            });
+    let plan_id_owned = req.plan_id.clone().filter(|p| !p.is_empty());
+    if let Some(id) = plan_id_owned.as_deref() {
+        if id.trim() != id {
+            return Err(ApiError::bad_request("plan_id 首尾不能包含空白"));
         }
+        latte_agent_core::workflow::outline_draft_path(&b.cwd, id).map_err(ApiError::bad_request)?;
     }
-    // Check ownership before creating tasks or consuming the import marker.
-    // Inferred ownership must not change the caller's parent-task mapping.
     let owner = match plan_id_owned.as_deref() {
         Some(plan) => api::prompt_owner(b, plan, req.session_id.as_deref())?,
         None => None,
     };
+    // Never let an inferred owner turn a retry into another session's import.
+    // Automatically discovered drafts also share a single path per plan ID.
+    let mut scoped_owner = None;
+    if let (Some(plan), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
+        if !owns_pending_plan(b, sid, plan) {
+            return Err(ApiError { status: 409, message: "该待办不是可导入的计划".into() });
+        }
+        let automatic = req.outline_draft_path.as_deref().is_none_or(|p| p.trim().is_empty());
+        if automatic && resolve_outline_draft(&b.cwd, &req).map_err(ApiError::bad_request)?.is_some() {
+            if api::prompt_owner(b, plan, None).is_err() {
+                return Err(ApiError { status: 409, message: "同编号计划共用大纲草案，无法判断草案归属".into() });
+            }
+        } else if req.session_id.is_some() {
+            scoped_owner = Some(sid);
+        }
+    }
     // 父任务三态解析：显式 parent_id（含 ""=显式根任务）优先；
     // 缺省时按 session_id 查拆分会话映射（refine 登记，页面刷新不丢）。
     match req.parent_id.as_deref().map(str::trim) {
@@ -2468,23 +2525,10 @@ pub async fn import_tasks(
     // 写锁作用域收口在块内：guard 不 Send，不能活过下面的 .await。
     let created = {
         let mut store = b.tasks.write();
-        // 同进程并发二次检查（读锁检查到拿写锁之间有人抢跑的可能）：
-        // 持写锁再查一次，命中则放弃。
-        if let Some(plan_id) = plan_id_owned.as_deref() {
-            let already_imported = store
-                .imported_plan_marker(plan_id)
-                .map_err(ApiError::bad_request)?
-                .is_file();
-            if already_imported {
-                return Err(ApiError {
-                    status: 409,
-                    message: format!(
-                        "plan {plan_id:?} 已经被本次 server 导入过一次（重复导入防护）"
-                    ),
-                });
-            }
-        }
-        import_tasks_as_todo_into(&mut store, &b.cwd, &req, plan_id_owned.as_deref())
+        let marker = plan_id_owned.as_deref()
+            .map(|id| store.next_import_marker(id, scoped_owner))
+            .transpose()?;
+        import_tasks_as_todo_into(&mut store, &b.cwd, &req, marker.as_ref())
             .map_err(ApiError::bad_request)?
     };
     if let (Some(plan_id), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
@@ -6199,7 +6243,7 @@ mod tests {
             "plan_id": "p5",
             "tasks": [{ "title": "模块一" }]
         }));
-        let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some("p5"))
+        let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some(&PlanImportMarker::global("p5")))
             .expect_err("marker 写不进去 → 整单失败");
         assert!(err.contains("marker"), "报错要点明 marker 落盘失败：{err}");
         assert!(store.list().is_empty(), "回滚后看板必须为空：{:?}", store.list());
@@ -6246,7 +6290,7 @@ mod tests {
                 "plan_id": "p7",
                 "tasks": [{ "title": "模块一" }]
             }));
-            let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some("p7"))
+            let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some(&PlanImportMarker::global("p7")))
                 .expect_err("marker 写不进去 → 整单失败");
             assert!(err.contains("marker"), "报错要点明 marker 落盘失败：{err}");
             assert_eq!(store.list().len(), 1, "新建任务必须回滚，只剩原来那个大任务");
@@ -6357,7 +6401,7 @@ mod tests {
             "parent_id": parent.id,
             "tasks": [{ "title": "子甲", "description": "子甲要做的事" }]
         }));
-        let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some("pc1"))
+        let err = import_tasks_as_todo_into(&mut store, cwd, &req, Some(&PlanImportMarker::global("pc1")))
             .expect_err("marker 写不进去 → 整单失败");
         assert!(err.contains("marker"), "报错要点明 marker 落盘失败：{err}");
         assert_eq!(store.list().len(), 1, "子任务必须回滚，只剩原来的父任务");
@@ -6438,7 +6482,7 @@ mod tests {
             "parent_id": parent2.id,
             "tasks": [{ "title": "甲", "description": "甲要做的事" }]
         }));
-        let err = import_tasks_as_todo_into(&mut store2, cwd2, &req2, Some("pc3"))
+        let err = import_tasks_as_todo_into(&mut store2, cwd2, &req2, Some(&PlanImportMarker::global("pc3")))
             .expect_err("marker 写不进去 → 整单失败");
         assert!(err.contains("marker"), "报错要点明 marker 落盘失败：{err}");
 
@@ -6930,6 +6974,21 @@ mod tests {
         import_tasks(&b, req).await.unwrap();
         assert_eq!(controllers[0].plan_stage(), PlanStage::Approved { plan_id: "same-plan".into() });
         assert_eq!(controllers[1].plan_stage(), PlanStage::PendingApproval { plan_id: "same-plan".into() });
+
+        // A retry without identity must not consume the other session's plan.
+        for sid in [None, Some("ui-s1"), Some("ui-other")] {
+            let retry = import_req(serde_json::json!({
+                "plan_id":"same-plan", "session_id":sid, "tasks":[{"title":"duplicate"}]
+            }));
+            assert_eq!(import_tasks(&b, retry).await.unwrap_err().status, 409);
+        }
+        let second = import_req(serde_json::json!({
+            "plan_id":"same-plan", "session_id":"ui-s2", "tasks":[{"title":"second"}]
+        }));
+        import_tasks(&b, second.clone()).await.expect("distinct pending plan");
+        assert_eq!(controllers[1].plan_stage(), PlanStage::Approved { plan_id:"same-plan".into() });
+        assert_eq!(import_tasks(&b, second).await.unwrap_err().status, 409);
+        assert_eq!(b.tasks.read().list().len(), before + 2);
 
         // 不带 plan_id 导入 → stage 不动。
         controllers[1].set_plan_stage(PlanStage::Normal);
@@ -9625,6 +9684,86 @@ mod tests {
         assert_eq!(n, 2, "重复防护后任务数应是一次导入的 2 条，不是 4 条");
         // marker 落盘存在。
         assert!(b.tasks.read().plan_already_imported("plan-manager-dup"));
+    }
+
+    #[tokio::test]
+    async fn live_workflow_plan_can_import_without_a_disk_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = test_backend(&dir);
+        let sid = api::create_session(&b).await.unwrap().session_id;
+        let tx = api::session_event_sender(&b, &sid).await.unwrap();
+        let id = "live-workflow-import";
+        let event = latte_agent_core::controller::ChatEvent::PlanProposed {
+            role_id: "workflow".into(), plan_id: id.into(), tasks: vec![],
+        };
+        latte_agent_core::choice::register_prompt(id, event, tx.clone(), None);
+        let req = import_req(serde_json::json!({
+            "plan_id":id, "session_id":sid, "tasks":[{"title":"live"}]
+        }));
+        import_tasks(&b, req.clone()).await.unwrap();
+        assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
+        assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+    }
+
+    #[tokio::test]
+    async fn plan_import_sessions_survive_restart_and_legacy_markers_stay_global() {
+        use latte_agent_core::pending_ask::{has_session_plan, persist_prompt};
+        let dir = tempfile::tempdir().unwrap();
+        let b = test_backend(&dir);
+        let mut sessions = Vec::new();
+        let id = "plan-manager-0";
+        let proposal = serde_json::json!({"type":"PlanProposed","plan_id":id}).to_string();
+        for _ in 0..2 {
+            let sid = api::create_session(&b).await.unwrap().session_id;
+            api::materialize_session(&b, &sid).await.unwrap();
+            persist_prompt(dir.path(), id, &sid, &proposal);
+            sessions.push(sid);
+        }
+        let request = |sid: &str| import_req(serde_json::json!({
+            "plan_id":id, "session_id":sid, "tasks":[{"title":sid}]
+        }));
+        // One implicit draft cannot be attributed to either pending plan.
+        let draft = write_draft(dir.path(), id, "shared");
+        assert_eq!(import_tasks(&b, request(&sessions[0])).await.unwrap_err().status, 409);
+        assert!(b.tasks.read().list().is_empty());
+        std::fs::remove_file(draft).unwrap();
+        import_tasks(&b, request(&sessions[0])).await.unwrap();
+        drop(b);
+
+        let b = test_backend(&dir);
+        assert!(has_session_plan(dir.path(), id, &sessions[1]));
+        let marker = b.tasks.read().imported_plan_marker(id).unwrap();
+        let original = std::fs::read(&marker).unwrap();
+        for raw in [b"imported".as_slice(), b"{"] {
+            std::fs::write(&marker, raw).unwrap();
+            assert_eq!(import_tasks(&b, request(&sessions[1])).await.unwrap_err().status, 409);
+            assert_eq!(std::fs::read(&marker).unwrap(), raw);
+            assert!(has_session_plan(dir.path(), id, &sessions[1]));
+        }
+        std::fs::write(&marker, original).unwrap();
+        persist_prompt(dir.path(), id, &sessions[1], r#"{"type":"ChoiceRequested"}"#);
+        assert_eq!(import_tasks(&b, request(&sessions[1])).await.unwrap_err().status, 409);
+        persist_prompt(dir.path(), id, &sessions[1], &proposal);
+        import_tasks(&b, request(&sessions[1])).await.unwrap();
+        assert!(!has_session_plan(dir.path(), id, &sessions[1]));
+        // Simulate stale pending files after a crash between commit and dismissal.
+        for sid in &sessions {
+            persist_prompt(dir.path(), id, sid, &proposal);
+            assert_eq!(import_tasks(&b, request(sid)).await.unwrap_err().status, 409);
+        }
+        assert_eq!(b.tasks.read().list().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn importing_dotted_plan_never_overwrites_another_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = test_backend(&dir);
+        for id in ["plan.tmp", "plan.other"] {
+            let req = import_req(serde_json::json!({"plan_id":id, "tasks":[{"title":id}]}));
+            import_tasks(&b, req).await.unwrap();
+        }
+        assert!(b.tasks.read().plan_already_imported("plan.tmp"));
+        assert!(b.tasks.read().plan_already_imported("plan.other"));
     }
 
     /// 同 plan_id 串行二次导入：第二次必须 409，**不**重新造任务。
