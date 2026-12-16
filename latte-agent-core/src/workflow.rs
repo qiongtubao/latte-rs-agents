@@ -13073,10 +13073,11 @@ async fn run_workflow_inner_report(
     // 「关掉拦截」就等于把用量变成不可见的成本。只由计量器的创建者
     // （顶层 run）发，嵌套 run 共用同一个计数器，各报一次会重复四倍。
     if let Some(budget) = &created_token_budget {
-        let used = budget.used();
-        let missing = budget.missing_calls();
+        let (used, missing, estimated_gap) = budget.usage_summary();
         if used > 0 || missing > 0 {
-            let mode = if budget.enforcing() {
+            let mode = if estimated_gap > 0 {
+                format!("硬上限 {}，预算另计估算差额 {estimated_gap} token", budget.budget())
+            } else if budget.enforcing() {
                 format!("硬上限 {}", budget.budget())
             } else {
                 format!("参考上限 {}，只统计未拦截", budget.budget())

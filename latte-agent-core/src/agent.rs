@@ -2209,7 +2209,20 @@ pub struct SharedTokenBudget {
 struct SharedTokenBudgetState {
     missing_calls: u64,
     used: u64,
+    // Portion of settled reservations not covered by provider counts.
+    // Only enforced budgets reserve tokens. Never include this in usage.
+    estimated_gap: u64,
     reserved: u64,
+}
+
+impl SharedTokenBudgetState {
+    fn committed(&self) -> u64 {
+        self.used.saturating_add(self.estimated_gap)
+    }
+
+    fn occupied(&self) -> u64 {
+        self.committed().saturating_add(self.reserved)
+    }
 }
 
 /// Admission permit for one provider request. Dropping an unsettled permit
@@ -2234,6 +2247,12 @@ impl SharedTokenReservation {
         let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
         state.reserved = state.reserved.saturating_sub(self.reserved);
         state.used = state.used.saturating_add(actual);
+        if missing_calls > 0 {
+            // A partial count and the reservation describe the same request.
+            // Retain max(actual, reserved) for admission, never their sum.
+            state.estimated_gap = state.estimated_gap
+                .saturating_add(self.reserved.saturating_sub(actual));
+        }
         state.missing_calls = state.missing_calls.saturating_add(u64::from(missing_calls));
         self.settled = true;
         state.used
@@ -2289,11 +2308,9 @@ impl SharedTokenBudget {
         }
         let ceiling = ceiling.min(self.budget);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let projected = state
-            .used
-            .saturating_add(state.reserved)
-            .saturating_add(tokens);
-        if projected > ceiling {
+        let occupied = state.occupied();
+        let projected = occupied.saturating_add(tokens);
+        if occupied > ceiling || tokens > ceiling.saturating_sub(occupied) {
             // 报 projected 而不是 used：拒绝的直接原因是「这一发请求的
             // 估算放不进剩余额度」，而 used 往往还明显小于 ceiling。
             // 实测报错 `已用完（764742/800000）` 就自相矛盾——用户按数字
@@ -2328,10 +2345,17 @@ impl SharedTokenBudget {
         }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ceiling = ceiling.min(self.budget);
-        (state.used.saturating_add(state.reserved) >= ceiling)
-            .then_some((state.used.saturating_add(state.reserved), ceiling))
+        let occupied = state.occupied();
+        (occupied >= ceiling).then_some((occupied, ceiling))
     }
 
+    /// Final report fields from one consistent snapshot, excluding in-flight calls.
+    pub(crate) fn usage_summary(&self) -> (u64, u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.used, state.missing_calls, state.estimated_gap)
+    }
+
+    /// Provider-reported tokens only, including any partial counts.
     pub fn used(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).used
     }
@@ -2347,7 +2371,7 @@ impl SharedTokenBudget {
         if !self.enforcing() || repair {
             return self.budget;
         }
-        let used = self.used();
+        let used = self.state.lock().unwrap_or_else(|e| e.into_inner()).committed();
         let remaining = self.budget.saturating_sub(used);
         let reserve_ratio = reserve_ratio.clamp(0.05, 0.5);
         let spendable = ((remaining as f64) * (1.0 - reserve_ratio)) as u64;
@@ -7980,6 +8004,64 @@ mod tests {
         assert!(budget.exceeded_at(1).is_none());
         permit.settle(50_000);
         assert_eq!(budget.used(), 50_000, "放行不等于不记账");
+    }
+
+    #[test]
+    fn incomplete_counts_keep_only_the_unreported_part_of_the_reservation() {
+        let budget = Arc::new(SharedTokenBudget::with_enforcement(1_000, true));
+        let inflight = budget.try_reserve(200, 1_000).unwrap();
+        budget.try_reserve(400, 1_000).unwrap().record(90, 1);
+        assert_eq!(budget.usage_summary(), (90, 1, 310));
+        assert_eq!(budget.exceeded_at(600), Some((600, 600)));
+        assert_eq!(budget.try_reserve(401, 1_000).err(), Some((1_001, 1_000)));
+        drop(inflight);
+        assert_eq!(budget.attempt_ceiling(false, 0.2), 880);
+        assert_eq!(budget.attempt_ceiling(true, 0.2), 1_000);
+        budget.try_reserve(600, 1_000).unwrap().settle(0);
+        assert_eq!(budget.usage_summary(), (90, 1, 310));
+        budget.try_reserve(100, 1_000).unwrap().record(150, 1);
+        assert_eq!(budget.usage_summary(), (240, 2, 310));
+        budget.try_reserve(450, 1_000).unwrap().record(0, 1);
+        assert_eq!(budget.exceeded(), Some((1_000, 1_000)));
+        assert_eq!(budget.used(), 240);
+        assert!(budget.try_reserve(1, 1_000).is_err());
+
+        let counting = Arc::new(SharedTokenBudget::new(1));
+        counting.try_reserve(500, 1).unwrap().record(9, 1);
+        assert_eq!(counting.usage_summary(), (9, 1, 0));
+        assert!(counting.try_reserve(500, 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn missing_usage_blocks_another_request_before_it_reaches_the_provider() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            let server = MockServer::start().await;
+            let body = concat!(
+                r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                "\n\ndata: [DONE]\n\n"
+            );
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream").set_body_string(body))
+                .expect(1).mount(&server).await;
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), vec![model_at(&server, "fixture")],
+                GenerateParams { max_tokens: Some(4096), ..Default::default() },
+            ).unwrap();
+            let budget = Arc::new(SharedTokenBudget::with_enforcement(7000, true));
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)))
+                .with_shared_token_budget(budget.clone());
+            assert_eq!(runner.run_turn(&[Message::user("hi")], None).await.unwrap(), "ok");
+            let (reported, missing, gap) = budget.usage_summary();
+            assert_eq!((reported, missing), (0, 1));
+            assert!(gap >= 4096);
+            let error = runner.run_turn(&[Message::user("again")], None).await.unwrap_err();
+            assert!(matches!(error, AgentError::TokenBudgetExceeded { .. }), "{error}");
+            assert_eq!(budget.usage_summary(), (0, 1, gap));
+        }
     }
 
     /// 显式打开才拦，且拒绝时报的是**这一发请求**的估算用量，不是 used。
