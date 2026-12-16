@@ -1039,17 +1039,27 @@ pub fn remove_for_session(cwd: &Path, session_id: &str) {
     }
 }
 
-/// A role-local prompt ID may repeat in another session. Check the record
-/// itself, including for legacy files whose names have no session suffix.
+// A role-local ID may repeat. Check the owner in the record itself,
+// including legacy filenames without a session suffix.
+fn owned_prompt_files<'a>(
+    cwd: &'a Path, choice_id: &'a str, session_id: &'a str,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    path_for_prompt(cwd, choice_id, session_id).into_iter()
+        .flat_map(move |path| [path, dir(cwd).join(format!("{choice_id}.prompt.json"))])
+        .filter(move |file| {
+            std::fs::read(file).ok()
+                .and_then(|bytes| serde_json::from_slice::<PendingAsk>(&bytes).ok())
+                .is_some_and(|rec| rec.wf_id.is_empty() && rec.session_id == session_id && rec.choice_id == choice_id)
+        })
+}
+
+pub fn has_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) -> bool {
+    owned_prompt_files(cwd, choice_id, session_id).next().is_some()
+}
+
 pub fn remove_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) {
-    let Some(path) = path_for_prompt(cwd, choice_id, session_id) else { return };
-    for file in [path, dir(cwd).join(format!("{choice_id}.prompt.json"))] {
-        let owned = std::fs::read(&file).ok()
-            .and_then(|bytes| serde_json::from_slice::<PendingAsk>(&bytes).ok())
-            .is_some_and(|rec| rec.wf_id.is_empty() && rec.session_id == session_id && rec.choice_id == choice_id);
-        if owned {
-            let _ = std::fs::remove_file(file);
-        }
+    for file in owned_prompt_files(cwd, choice_id, session_id) {
+        let _ = std::fs::remove_file(file);
     }
 }
 

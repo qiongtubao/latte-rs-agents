@@ -155,6 +155,8 @@ describe("prompt-dismissed 跨 tab 通知", () => {
       api.persistSessionId("sess-a");
       const listener = vi.fn();
       const unsubscribe = api.onPromptDismissed(listener);
+      receive({ data: "same" });
+      receive({ data: { promptId: "same" } });
       receive({ data: { sessionId: "sess-b", promptId: "same" } });
       expect(listener).not.toHaveBeenCalled();
       receive({ data: { sessionId: "sess-a", promptId: "same" } });
@@ -164,6 +166,9 @@ describe("prompt-dismissed 跨 tab 通知", () => {
       await request;
       expect(calls.at(-1)?.body).toEqual({ session_id: "sess-a", prompt_id: "same" });
       expect(post).toHaveBeenCalledWith({ sessionId: "sess-a", promptId: "same" });
+      post.mockClear();
+      await api.importTasks([{ title: "x" }], "legacy-plan");
+      expect(post).not.toHaveBeenCalled();
       unsubscribe();
     } finally {
       vi.unstubAllGlobals();

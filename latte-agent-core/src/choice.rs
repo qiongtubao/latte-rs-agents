@@ -388,6 +388,14 @@ pub fn pending_dialogs_for_channel(chan: &broadcast::Sender<ChatEvent>) -> Vec<C
     out
 }
 
+/// Check a single ID without cloning dialog payloads or consuming a waiter.
+pub fn has_dialog_for_channel(id: &str, chan: &broadcast::Sender<ChatEvent>) -> bool {
+    if PENDING.lock().unwrap().get(id).is_some_and(|p| p.chan.same_channel(chan)) {
+        return true;
+    }
+    PROMPTS.lock().unwrap().iter().any(|p| p.id == id && p.chan.same_channel(chan))
+}
+
 /// 丢弃该通道所有未处理的非阻塞弹框（session 删除 / 归档时调用，
 /// 防止随进程生命周期泄漏）。
 pub fn clear_prompts_for_channel(chan: &broadcast::Sender<ChatEvent>) {

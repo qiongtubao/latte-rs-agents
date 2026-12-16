@@ -245,7 +245,11 @@ pub(crate) async fn chat_prompt_dismiss(
     if let Some(sid) = req.session_id {
         api::dismiss_session_prompt(&state.backend, &sid, &req.prompt_id);
     } else {
-        api::dismiss_prompt(&state.backend, &req.prompt_id);
+        match api::prompt_owner(&state.backend, &req.prompt_id, None) {
+            Ok(Some(sid)) => { api::dismiss_session_prompt(&state.backend, &sid, &req.prompt_id); }
+            Ok(None) => {}
+            Err(_) => return StatusCode::CONFLICT,
+        }
     }
     StatusCode::OK
 }

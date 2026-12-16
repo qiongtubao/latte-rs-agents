@@ -1777,6 +1777,14 @@ impl ChatController {
         *self.plan_stage.write() = stage;
     }
 
+    /// An import may finish after another turn has replaced the proposal.
+    pub fn approve_pending_plan(&self, id: &str) {
+        let mut stage = self.plan_stage.write();
+        if matches!(&*stage, PlanStage::PendingApproval { plan_id } if plan_id == id) {
+            *stage = PlanStage::Approved { plan_id: id.into() };
+        }
+    }
+
     /// 当前是否处于 plan mode（只读规划模式）。
     pub fn is_plan_mode(&self) -> bool {
         self.plan_mode.load(Ordering::SeqCst)
@@ -2901,7 +2909,7 @@ async fn run_multi_role_loop(
             // plan 阶段门复位：新的用户消息 = 新的决策周期，上一轮
             // 未批准的 plan 不再约束 delegate（同时销账它的弹窗补发）。
             // 丢弃不静默：告知用户它失效了、以及怎么补救。
-            if let Some(dropped) = reset_plan_stage(&plan_stage) {
+            if let Some(dropped) = reset_plan_stage(&plan_stage, &event_tx) {
                 let _ = event_tx.send(ChatEvent::Status {
                     message: discarded_plan_notice(&dropped),
                 });
@@ -3929,7 +3937,7 @@ async fn run_single_role_loop(
                                 let is_goal_round =
                                     trimmed.starts_with(crate::goal::GOAL_ROUND_MARKER);
                                 if !is_goal_round {
-                                    if let Some(dropped) = reset_plan_stage(&plan_stage) {
+                                    if let Some(dropped) = reset_plan_stage(&plan_stage, &event_tx) {
                                         let _ = event_tx.send(ChatEvent::Status {
                                             message: discarded_plan_notice(&dropped),
                                         });
@@ -6981,10 +6989,13 @@ fn session_has_workflow_run(cwd: &std::path::Path, session_id: &str) -> bool {
 /// 发了下一条消息——清单在这里被静默销账，看板至今 0 条任务。整条流水线
 /// 22.19M 输入 token 的产出，就这么无声无息地作废了，事后翻日志才发现。
 /// 丢弃可以，但必须让用户看见「刚才那份清单没导入、现在失效了、还能补救」。
-fn reset_plan_stage(plan_stage: &SharedPlanStage) -> Option<String> {
+fn reset_plan_stage(
+    plan_stage: &SharedPlanStage, event_tx: &broadcast::Sender<ChatEvent>,
+) -> Option<String> {
     let prev = std::mem::replace(&mut *plan_stage.write(), PlanStage::Normal);
     if let PlanStage::PendingApproval { plan_id } = prev {
-        crate::choice::dismiss_prompt(&plan_id);
+        let scope = crate::choice::AnswerScope::Session(Some(event_tx.clone()));
+        crate::choice::dismiss_prompt_in(&scope, &plan_id);
         return Some(plan_id);
     }
     None
@@ -12992,7 +13003,7 @@ pub(crate) mod tests {
         *stage.write() = PlanStage::PendingApproval {
             plan_id: "plan-manager-7".into(),
         };
-        let dropped = reset_plan_stage(&stage);
+        let dropped = reset_plan_stage(&stage, &broadcast::channel(1).0);
         assert_eq!(
             dropped.as_deref(),
             Some("plan-manager-7"),
@@ -13008,13 +13019,13 @@ pub(crate) mod tests {
     #[test]
     fn reset_plan_stage_is_silent_when_nothing_pending() {
         let stage = fresh_plan_stage();
-        assert!(reset_plan_stage(&stage).is_none(), "Normal 态不该报");
+        assert!(reset_plan_stage(&stage, &broadcast::channel(1).0).is_none(), "Normal 态不该报");
 
         *stage.write() = PlanStage::Approved {
             plan_id: "plan-manager-8".into(),
         };
         assert!(
-            reset_plan_stage(&stage).is_none(),
+            reset_plan_stage(&stage, &broadcast::channel(1).0).is_none(),
             "已批准（已导入看板）的清单不是丢弃，不该报"
         );
     }
@@ -13046,7 +13057,7 @@ pub(crate) mod tests {
         let src = full.split("#[cfg(test)]").next().expect("非测试部分");
         // 排除定义本身（`fn reset_plan_stage`）。
         let call_sites: Vec<&str> = src
-            .split("reset_plan_stage(&plan_stage)")
+            .split("reset_plan_stage(&plan_stage, &event_tx)")
             .skip(1) // 第一段是首个调用点之前的内容
             .collect();
         assert!(

@@ -2446,6 +2446,12 @@ pub async fn import_tasks(
             });
         }
     }
+    // Check ownership before creating tasks or consuming the import marker.
+    // Inferred ownership must not change the caller's parent-task mapping.
+    let owner = match plan_id_owned.as_deref() {
+        Some(plan) => api::prompt_owner(b, plan, req.session_id.as_deref())?,
+        None => None,
+    };
     // 父任务三态解析：显式 parent_id（含 ""=显式根任务）优先；
     // 缺省时按 session_id 查拆分会话映射（refine 登记，页面刷新不丢）。
     match req.parent_id.as_deref().map(str::trim) {
@@ -2481,44 +2487,13 @@ pub async fn import_tasks(
         import_tasks_as_todo_into(&mut store, &b.cwd, &req, plan_id_owned.as_deref())
             .map_err(ApiError::bad_request)?
     };
-    // plan 阶段门：带 plan_id 的导入 = 用户批准该任务清单。找到持有
-    // 该 PendingApproval 的 session（plan 弹窗属于某个 session，stage
-    // 按 session 存），置 Approved 解除实现类 delegate 拦截。
-    if let Some(plan_id) = plan_id_owned.as_ref() {
-        approve_plan_stage(b, plan_id, req.session_id.as_deref());
-        // 清单已导入 = 弹窗已处理：从补发表销账，否则用户下次重连
-        // 又被弹一遍同一份清单。
-        if let Some(sid) = req.session_id.as_deref() {
-            api::dismiss_session_prompt(b, sid, plan_id);
-        } else {
-            latte_agent_core::choice::dismiss_prompt(plan_id);
+    if let (Some(plan_id), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
+        if let Some(controller) = b.sessions.read().get(sid).and_then(|h| h.try_controller()) {
+            controller.approve_pending_plan(plan_id);
         }
+        api::dismiss_session_prompt(b, sid, plan_id);
     }
     Ok(ImportTasksResponse { created })
-}
-
-/// 把持有 `PendingApproval { plan_id }` 的 session 的 plan 阶段门置为
-/// `Approved`。只迁移精确匹配该 plan_id 且仍在等批准的 session——
-/// 已被下一条用户消息复位（Normal）或批准的是别的 plan 的不动。
-fn approve_plan_stage(b: &UiBackend, plan_id: &str, session_id: Option<&str>) {
-    use latte_agent_core::controller::PlanStage;
-    for handle in b.sessions.read().values() {
-        if session_id.is_some_and(|sid| sid != handle.session_id) {
-            continue;
-        }
-        let Some(controller) = handle.try_controller() else {
-            continue;
-        };
-        if controller.plan_stage()
-            == (PlanStage::PendingApproval {
-                plan_id: plan_id.to_string(),
-            })
-        {
-            controller.set_plan_stage(PlanStage::Approved {
-                plan_id: plan_id.to_string(),
-            });
-        }
-    }
 }
 
 // ─── 大纲 → 看板：结构同步 ────────────────────────────────────────
@@ -6935,6 +6910,19 @@ mod tests {
 
         for controller in &controllers {
             controller.set_plan_stage(PlanStage::PendingApproval { plan_id: "same-plan".into() });
+        }
+        let before = b.tasks.read().list().len();
+        for sid in [None, Some("ui-other")] {
+            let req = serde_json::from_value(serde_json::json!({
+                "plan_id":"same-plan", "session_id":sid, "tasks":[{"title":"ambiguous"}]
+            })).unwrap();
+            let result = import_tasks(&b, req).await;
+            assert!(matches!(result, Err(ApiError { status: 409, .. })));
+            assert_eq!(b.tasks.read().list().len(), before);
+            assert!(!b.tasks.read().plan_already_imported("same-plan"));
+            for controller in &controllers {
+                assert_eq!(controller.plan_stage(), PlanStage::PendingApproval { plan_id:"same-plan".into() });
+            }
         }
         let req = serde_json::from_value(serde_json::json!({
             "plan_id": "same-plan", "session_id":"ui-s1", "tasks":[{"title":"scoped"}]

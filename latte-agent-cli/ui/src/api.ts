@@ -477,11 +477,11 @@ function getPromptDismissBus(): BroadcastChannel | null {
     return null;
   }
   _promptDismissBus.onmessage = (e) => {
-    const data: unknown = e.data;
-    // Older tabs sent just the ID. New tabs include the originating session.
-    const msg = typeof data === "string" ? { promptId: data } : data;
+    // A legacy bare ID can refer to a different session. Leave that card
+    // for the next server replay instead of hiding it in every tab.
+    const msg: unknown = e.data;
     if (!msg || typeof msg !== "object" || !("promptId" in msg)) return;
-    if ("sessionId" in msg && msg.sessionId !== currentSessionId) return;
+    if (!currentSessionId || !("sessionId" in msg) || msg.sessionId !== currentSessionId) return;
     const id = msg.promptId;
     if (typeof id !== "string") return;
     for (const fn of _promptDismissListeners) fn(id);
@@ -490,7 +490,7 @@ function getPromptDismissBus(): BroadcastChannel | null {
 }
 /** 通知其他 tab：「promptId」这条弹框刚被 dismiss/import 了，请摘卡。 */
 export function announcePromptDismissed(promptId: string, sessionId = currentSessionId): void {
-  getPromptDismissBus()?.postMessage({ promptId, sessionId });
+  if (sessionId) getPromptDismissBus()?.postMessage({ promptId, sessionId });
 }
 /** 订阅跨 tab prompt-dismissed 事件，返回退订函数。 */
 export function onPromptDismissed(fn: (promptId: string) => void): () => void {
@@ -1894,7 +1894,7 @@ export async function importTasks(
 ): Promise<{ created: string[] }> {
   const resp = await getTransport().request<{ created: string[] }>("POST", "/api/tasks/import", { tasks, plan_id: planId, parent_id: parentId, session_id: sessionId });
   // 跨 tab 通知：导入完成 → 另一 tab 的 plan 弹窗也要关闭。
-  if (planId) announcePromptDismissed(planId, sessionId);
+  if (planId && sessionId) announcePromptDismissed(planId, sessionId);
   return resp;
 }
 

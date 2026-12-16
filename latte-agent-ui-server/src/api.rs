@@ -1042,6 +1042,55 @@ pub async fn deliver_choice_answer_for(
     deliver_session_choice_answer(b, None, choice_id, question_id, answer).await
 }
 
+/// Legacy clients send only a role-local ID. Determine ownership before
+/// mutating a prompt, accepting an answer, or writing to the task board.
+/// Unbound manual imports remain valid but cannot approve any session.
+pub(crate) fn prompt_owner(
+    b: &UiBackend, id: &str, requested: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    use latte_agent_core::{choice, controller::PlanStage, pending_ask};
+    let owns = |session: &SessionHandle| {
+        let sid = &session.session_id;
+        let live = session.try_controller().is_some_and(|controller| {
+            choice::has_dialog_for_channel(id, &controller.event_sender())
+                || matches!(controller.plan_stage(), PlanStage::PendingApproval { plan_id } if plan_id == id)
+        });
+        if live {
+            return true;
+        }
+        let on_disk = |cwd: &std::path::Path| {
+            pending_ask::has_session_prompt(cwd, id, sid)
+                || pending_ask::load(cwd, id).is_some_and(|rec| rec.choice_id == id && rec.session_id == *sid)
+        };
+        let cwd = session.agent_cwd();
+        on_disk(&cwd) || (cwd != b.cwd && on_disk(&b.cwd))
+    };
+
+    // Normal UI traffic targets one session. Never hold the session map
+    // lock during a disk lookup, including on the legacy fallback path.
+    if let Some(sid) = requested {
+        let session = b.sessions.read().get(sid).cloned();
+        if session.as_deref().is_some_and(owns) {
+            return Ok(Some(sid.into()));
+        }
+    }
+    let sessions: Vec<_> = b.sessions.read().values().cloned().collect();
+    let mut owner = None;
+    for session in sessions {
+        if requested == Some(session.session_id.as_str()) || !owns(&session) {
+            continue;
+        }
+        if requested.is_some() {
+            return Err(ApiError { status: 409, message: "该待办不属于当前会话".into() });
+        }
+        if owner.is_some() {
+            return Err(ApiError { status: 409, message: "多个会话有同编号待办，请指定 session_id".into() });
+        }
+        owner = Some(session.session_id.clone());
+    }
+    Ok(owner)
+}
+
 pub async fn deliver_session_choice_answer(
     b: &UiBackend,
     session_id: Option<&str>,
@@ -1054,16 +1103,17 @@ pub async fn deliver_session_choice_answer(
             .await.unwrap_or_else(ChoiceAnswerOutcome::ResumeFailed);
     }
     use latte_agent_core::choice::{self, AnswerScope};
-    let (session_cwd, scope) = match session_id {
-        Some(id) => match resolve_session(b, Some(id)) {
-            Ok(session) => (
-                session.agent_cwd(),
-                AnswerScope::Session(session.try_controller().map(|c| c.event_sender())),
-            ),
-            Err(error) => return ChoiceAnswerOutcome::ResumeFailed(error),
-        },
-        None => (b.cwd.clone(), AnswerScope::Unscoped),
+    let owner = match prompt_owner(b, choice_id, session_id) {
+        Ok(Some(id)) => id,
+        Ok(None) => return ChoiceAnswerOutcome::NotFound,
+        Err(error) => return ChoiceAnswerOutcome::ResumeFailed(error),
     };
+    let session = match resolve_session(b, Some(&owner)) {
+        Ok(session) => session,
+        Err(error) => return ChoiceAnswerOutcome::ResumeFailed(error),
+    };
+    let session_cwd = session.agent_cwd();
+    let scope = AnswerScope::Session(session.try_controller().map(|c| c.event_sender()));
     if scope.conflicts_with_waiter(choice_id) {
         return ChoiceAnswerOutcome::ResumeFailed(ApiError {
             status: 409, message: "该提问不属于当前会话".into(),
@@ -1075,7 +1125,7 @@ pub async fn deliver_session_choice_answer(
     }
     let persisted = [&session_cwd, &b.cwd].into_iter().find_map(|cwd| {
         latte_agent_core::pending_ask::load(cwd, choice_id)
-            .filter(|record| !record.wf_id.is_empty() && session_id.is_none_or(|id| id == record.session_id))
+            .filter(|record| !record.wf_id.is_empty() && record.choice_id == choice_id && record.session_id == owner)
             .map(|record| (cwd, record))
     });
     if let Some((cwd, record)) = persisted {
@@ -1185,17 +1235,18 @@ pub async fn deliver_session_choice_answer(
     ChoiceAnswerOutcome::NotFound
 }
 
-pub(crate) fn dismiss_session_prompt(b: &UiBackend, session_id: &str, prompt_id: &str) {
-    let Ok(session) = resolve_session(b, Some(session_id)) else { return };
+pub(crate) fn dismiss_session_prompt(b: &UiBackend, session_id: &str, prompt_id: &str) -> bool {
+    let Ok(session) = resolve_session(b, Some(session_id)) else { return false };
     let scope = latte_agent_core::choice::AnswerScope::Session(
         session.try_controller().map(|controller| controller.event_sender()),
     );
-    latte_agent_core::choice::dismiss_prompt_in(&scope, prompt_id);
+    let hit = latte_agent_core::choice::dismiss_prompt_in(&scope, prompt_id);
     let cwd = session.agent_cwd();
     latte_agent_core::pending_ask::remove_session_prompt(&cwd, prompt_id, session_id);
     if cwd != b.cwd {
         latte_agent_core::pending_ask::remove_session_prompt(&b.cwd, prompt_id, session_id);
     }
+    hit
 }
 
 /// 用户已处理某个非阻塞弹框（提交选择 / 跳过 / 关掉不再需要）→ 从
@@ -1205,10 +1256,8 @@ pub(crate) fn dismiss_session_prompt(b: &UiBackend, session_id: &str, prompt_id:
 /// 内存表 + 落盘**两处都销账**：重启后 `PROMPTS` 是空的，用户处理的
 /// 正是从盘上补发出来的那条 —— 只清内存会让它下次刷新又冒出来。
 pub fn dismiss_prompt(b: &UiBackend, prompt_id: &str) -> bool {
-    let hit = latte_agent_core::choice::dismiss_prompt(prompt_id);
-    // 内存未命中也要删盘：重启后补发的弹框只在盘上有记录。
-    latte_agent_core::choice::dismiss_persisted_prompt(&b.cwd, prompt_id);
-    hit
+    prompt_owner(b, prompt_id, None).ok().flatten()
+        .is_some_and(|sid| dismiss_session_prompt(b, &sid, prompt_id))
 }
 
 /// 拿 session controller 的事件 broadcast **sender**（懒 spawn 同
@@ -5591,13 +5640,38 @@ mod workflow_resume_tests {
             latte_agent_core::choice::register_prompt(id, event, tx, Some((dir.path(), sid)));
         }
         let peer = session_event_sender(&b, &other).await.unwrap();
+        let answer = deliver_choice_answer(&b, id, "ambiguous".into()).await;
+        assert!(matches!(answer, ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, .. })));
+        assert!(!dismiss_prompt(&b, id));
+        assert_eq!(pending_dialog_events_json(&b, &a).await.unwrap().len(), 1);
         dismiss_session_prompt(&b, &a, id);
         assert!(pending_dialog_events_json(&b, &a).await.unwrap().is_empty());
         assert_eq!(latte_agent_core::choice::pending_prompts_for_channel(&peer).len(), 1);
         latte_agent_core::choice::clear_prompts_for_channel(&peer);
         assert_eq!(pending_dialog_events_json(&b, &other).await.unwrap().len(), 1);
-        dismiss_session_prompt(&b, &other, id);
+        // A unique disk-only owner remains routable to older clients.
+        dismiss_prompt(&b, id);
         assert!(pending_dialog_events_json(&b, &other).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disk_only_prompts_require_an_unambiguous_owner_before_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let a = add_session(&b, "ui-disk-a").await;
+        let peer = add_session(&b, "ui-disk-b").await;
+        let id = "shared-disk-prompt";
+        for sid in [&a, &peer] {
+            latte_agent_core::pending_ask::persist_prompt(dir.path(), id, sid, "{}");
+        }
+        assert!(!dismiss_prompt(&b, id));
+        assert_eq!(prompt_owner(&b, id, None).unwrap_err().status, 409);
+        dismiss_session_prompt(&b, &a, id);
+        let wrong = deliver_session_choice_answer(&b, Some(&a), id, None, "wrong".into()).await;
+        assert!(matches!(wrong, ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 409, .. })));
+        assert_eq!(prompt_owner(&b, id, None).unwrap(), Some(peer.clone()));
+        dismiss_prompt(&b, id);
+        assert!(prompt_owner(&b, id, None).unwrap().is_none());
     }
 
     #[tokio::test]
