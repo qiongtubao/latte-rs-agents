@@ -5515,7 +5515,7 @@ mod workflow_resume_tests {
         pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string());
         let mut record = pending_ask::load(dir.path(), choice_id).unwrap();
         record.timeout = Some(pending_ask::TimeoutDecision {
-            original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, command_review_step: None, analysis: None, step_retry: None,
+            original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, command_review_step: None, analysis: None, step_retry: None, additional_step_retries: vec![],
         });
         std::fs::write(dir.path().join(format!(".latte/pending-asks/{choice_id}.json")),
             serde_json::to_vec(&record).unwrap()).unwrap();

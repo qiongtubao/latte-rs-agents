@@ -5378,7 +5378,7 @@ struct WorkflowTimeout {
     reason: String,
     can_resume: bool,
     write_verification_step: Option<String>,
-    step_retry: Option<crate::pending_ask::StepTimeoutRetry>,
+    step_retries: Vec<crate::pending_ask::StepTimeoutRetry>,
 }
 
 const STEP_RETRY_MAX_SECS: u64 = 1200;
@@ -5446,13 +5446,52 @@ impl StepTimeouts {
     }
 }
 
+fn retry_budget_for(
+    retries: &[crate::pending_ask::StepTimeoutRetry],
+    workflow: &str, step: &str, speaker: &str, item: Option<&str>,
+) -> Option<u64> {
+    retries.iter().find(|r| {
+        r.workflow == workflow && r.step == step && r.speaker == speaker && r.item.as_deref() == item
+    }).map(|r| r.budget_secs)
+}
+
+fn approved_retries(records: &[crate::pending_ask::PendingAsk]) -> Vec<crate::pending_ask::StepTimeoutRetry> {
+    records.iter()
+        .filter(|record| record.answer.as_deref() == Some("continue"))
+        .filter_map(|record| Some((record, record.timeout.as_ref()?)))
+        .max_by_key(|(record, _)| (record.created_at, &record.choice_id))
+        .filter(|(_, timeout)| timeout.can_resume)
+        .map(|(_, timeout)| timeout.step_retry.iter()
+            .chain(&timeout.additional_step_retries).cloned().collect())
+        .unwrap_or_default()
+}
+
+// Only workers that actually returned a timeout contribute a grant. A
+// cancelled sibling must not inherit another item's increased time budget.
+fn collect_wave_timeout(
+    wave: &mut Option<(String, WorkflowTimeout)>,
+    step: String,
+    item: &str,
+    mut timeout: WorkflowTimeout,
+) {
+    let label = if item.is_empty() { step.clone() } else { format!("{step}[{item}]") };
+    timeout.reason = format!("{label}：{}", timeout.reason);
+    if let Some((_, first)) = wave {
+        first.reason.push_str("\n");
+        first.reason.push_str(&timeout.reason);
+        first.step_retries.extend(timeout.step_retries);
+    } else {
+        *wave = Some((step, timeout));
+    }
+}
+
 fn remember_timeout(log: &AnswerLog, error: WorkflowTimeout, independent_resume: bool) {
     let mut slot = log.timeout.lock();
     slot.get_or_insert_with(|| WorkflowTimeout {
         can_resume: error.can_resume && independent_resume,
         reason: error.reason,
         write_verification_step: error.write_verification_step.filter(|_| independent_resume),
-        step_retry: error.step_retry.filter(|_| independent_resume),
+        step_retries: if independent_resume { error.step_retries } else { Vec::new() },
     });
 }
 
@@ -5718,7 +5757,7 @@ fn validate_reconciled_command(
 }
 
 fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed: usize, command_review: bool) -> ChatEvent {
-    let retry_step = timeout.can_resume && timeout.step_retry.is_some();
+    let retry_step = timeout.can_resume && !timeout.step_retries.is_empty();
     let extra = if retry_step {
         "当前请求已结束。是否重试未完成步骤？重试会重新请求模型，复用检查点中已保存的草稿、证据或其他步骤结果。"
     } else if timeout.can_resume {
@@ -5730,9 +5769,14 @@ fn timeout_dialog(wf_id: &str, name: &str, timeout: &WorkflowTimeout, completed:
     } else {
         "执行结果需要核实，当前暂停续跑。可请 Advisor 分析或中止。"
     };
-    let retry_budget = timeout.step_retry.as_ref().filter(|_| retry_step)
-        .map(|retry| format!("本步骤下次有效工作上限为 {} 秒。", retry.budget_secs))
-        .unwrap_or_default();
+    let retry_budget = if retry_step {
+        timeout.step_retries.iter().map(|retry| {
+            let item = retry.item.as_ref().map(|id| format!("[{id}]")).unwrap_or_default();
+            format!("{}{} 下次有效工作上限为 {} 秒。", retry.step, item, retry.budget_secs)
+        }).collect::<String>()
+    } else {
+        String::new()
+    };
     let mut options = vec![ChoiceOption { label: "让 Advisor 分析".into(), ..Default::default() }];
     if timeout.can_resume {
         options.push(ChoiceOption {
@@ -6671,7 +6715,7 @@ pub struct AnswerLog {
     seen: std::sync::Mutex<std::collections::HashMap<String, String>>,
     ask_wait: crate::choice::AskWaitScope,
     timeout: Arc<parking_lot::Mutex<Option<WorkflowTimeout>>>,
-    step_retry: Arc<parking_lot::Mutex<Option<crate::pending_ask::StepTimeoutRetry>>>,
+    step_retries: Arc<Vec<crate::pending_ask::StepTimeoutRetry>>,
     // Fresh runners otherwise pay the same model timeout on every
     // evidence/revision pass. Never persist or share this across runs.
     recovered_models: parking_lot::Mutex<HashMap<String, (u64, String)>>,
@@ -6714,7 +6758,7 @@ impl AnswerLog {
             seen: std::sync::Mutex::new(preloaded),
             ask_wait: crate::choice::AskWaitScope::default(),
             timeout: Default::default(),
-            step_retry: Default::default(),
+            step_retries: Default::default(),
             recovered_models: Default::default(),
             resumed: false,
             review_pause: Default::default(),
@@ -12826,18 +12870,14 @@ async fn run_workflow_inner(
     );
     answer_log.resumed = resume_wf_id.is_some();
     if let Some(parent) = parent_answers {
-        answer_log.step_retry = parent.step_retry.clone();
+        answer_log.step_retries = parent.step_retries.clone();
         answer_log.ask_wait = parent.ask_wait.clone();
         answer_log.timeout = parent.timeout.clone();
         answer_log.review_pause = parent.review_pause.clone();
         answer_log.running_speakers = parent.running_speakers.clone();
     } else {
         answer_log.ask_wait = crate::choice::AskWaitScope::new(ctx.agent_pause_gate.clone());
-        *answer_log.step_retry.lock() = choice_recoveries.iter()
-            .filter(|record| record.answer.as_deref() == Some("continue"))
-            .filter_map(|record| Some((record, record.timeout.as_ref()?.step_retry.as_ref()?)))
-            .max_by_key(|(record, _)| (record.created_at, &record.choice_id))
-            .map(|(_, retry)| retry.clone());
+        answer_log.step_retries = Arc::new(approved_retries(&choice_recoveries));
     }
     answer_log.reconciled_command_step = reconciled_command_step;
     answer_log.verified_write_steps = verified_write_steps;
@@ -12970,7 +13010,7 @@ async fn run_workflow_inner(
                     questions: Vec::new(),
                 };
                 match crate::pending_ask::persist_timeout(
-                    &ctx.cwd, session_id, &wf_id, true, false, None, None, None, &prompt,
+                    &ctx.cwd, session_id, &wf_id, true, false, None, None, &[], &prompt,
                 ) {
                     Ok(()) => {
                         let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
@@ -13074,7 +13114,7 @@ async fn run_workflow_inner(
                 let recorded = ctx.root_wf_id.is_some() || match crate::pending_ask::persist_timeout(
                     &ctx.cwd, session_id, &wf_id, timeout.can_resume, parallel_resume,
                     timeout.write_verification_step.clone(), command_review_step,
-                    timeout.step_retry.clone().filter(|_| timeout.can_resume), &prompt,
+                    &timeout.step_retries, &prompt,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -14609,9 +14649,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     // The grant belongs to the resumed step, including receipt correction and
     // subsequent passes in this run. Other workflows, steps and roles cannot use it.
     let retry_secs = if retry_enabled && inp.answer_log.resumed {
-        inp.answer_log.step_retry.lock().as_ref()
-            .filter(|r| r.workflow == workflow_name && r.step == inp.step_id && r.speaker == speaker && r.item == inp.fan_out_item)
-            .map(|r| r.budget_secs)
+        retry_budget_for(
+            &inp.answer_log.step_retries, workflow_name, &inp.step_id, &speaker, inp.fan_out_item.as_deref(),
+        )
     } else {
         None
     };
@@ -14770,7 +14810,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             speaker: speaker.clone(),
             item: inp.fan_out_item.clone(),
             budget_secs: policy.next_retry(),
-        });
+        }).into_iter().collect::<Vec<_>>();
         if dispatch_clock.get().is_none() && policy.window >= step_timeout_s {
             let _ = inp.event_tx.send(ChatEvent::Status {
                 message: format!(
@@ -15052,10 +15092,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     reason: format!("workflow/dispatch_budget: subagent '{speaker}' 执行超时（已用 {elapsed_secs}s，上限 {step_timeout_s}s，完成了 {tool_rounds} 轮工具调用{last_info}）"),
                                     can_resume: timeout_can_resume,
                                     write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
-                                    step_retry: if attempt_clock.active_elapsed() >= step_budget {
+                                    step_retries: if attempt_clock.active_elapsed() >= step_budget {
                                         next_step_retry()
                                     } else {
-                                        None
+                                        Vec::new()
                                     },
                                 }));
                                 break;
@@ -15070,10 +15110,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                     reason: e.to_string(),
                                     can_resume: timeout_can_resume,
                                     write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
-                                    step_retry: if matches!(&e, crate::error::AgentError::DispatchTimeBudget { .. }) {
+                                    step_retries: if matches!(&e, crate::error::AgentError::DispatchTimeBudget { .. }) {
                                         next_step_retry()
                                     } else {
-                                        None
+                                        Vec::new()
                                     },
                                 }));
                                 break;
@@ -15111,7 +15151,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     );
                     attempt = Err(StepFail::TimedOut(WorkflowTimeout { reason: summary, can_resume: timeout_can_resume,
                         write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
-                        step_retry: next_step_retry(),
+                        step_retries: next_step_retry(),
                     }));
                     break;
                 }
@@ -15206,7 +15246,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                                 reason: format!("workflow/stall: step '{}' speaker '{}' 停滞：{report}", inp.step_id, speaker),
                                 can_resume: timeout_can_resume,
                                 write_verification_step: (verify_local_write && redo == 0).then(|| journal_key.clone()),
-                                step_retry: None,
+                                step_retries: Vec::new(),
                             }));
                             break;
                         }
@@ -19345,15 +19385,18 @@ async fn run_workflow_dag(
                         let reason = match error {
                             StepFail::Failed(msg) => msg,
                             StepFail::ContextOverflow(detail) => format!("context overflow: {detail}"),
-                            StepFail::Cancelled | StepFail::TimedOut(_) if stopping => continue,
+                            StepFail::Cancelled if stopping => continue,
                             StepFail::Cancelled => {
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                                 set.abort_all();
                                 return WfOutcome::Cancelled;
                             }
+                            StepFail::TimedOut(timeout) if wave_failure.is_some() => timeout.reason,
                             StepFail::TimedOut(timeout) => {
-                                set.abort_all();
-                                wave_timeout = Some((step_id, timeout));
+                                if !stopping {
+                                    set.abort_all();
+                                }
+                                collect_wave_timeout(&mut wave_timeout, step_id, &item_id, timeout);
                                 continue;
                             }
                         };
@@ -26497,6 +26540,10 @@ task = "FINAL {{peer_result}} {{items_result}}"
         let record = &pending[0];
         assert!(record.timeout.as_ref().unwrap().parallel_resume);
         assert!(record.timeout.as_ref().unwrap().can_resume, "{}", record.question);
+        assert!(record.question.contains("each[slow]"), "{}", record.question);
+        let decision = record.timeout.as_ref().unwrap();
+        assert_eq!(decision.step_retry.as_ref().unwrap().item.as_deref(), Some("slow"));
+        assert!(decision.additional_step_retries.is_empty());
         let checkpoint = load_checkpoint(dir.path(), &record.wf_id).unwrap();
         assert!(checkpoint.completed.iter().any(|(id, _, _)| id == "peer"));
         assert_eq!(std::fs::read_to_string(dir.path().join("peer.md")).unwrap(), "peer output");
@@ -29800,6 +29847,54 @@ hard_timeout_secs = 1
     /// run_step_speaker → build_role_runner → AskBlocking 六层。
     /// 任何一层传成 `None`，单元测试全绿而线上照样让用户重答 —— 本轮
     /// 早前就踩过同型的坑（`dataset.wfId` 从未被赋值，判断恒 false）。
+    #[test]
+    fn simultaneous_timeouts_share_one_decision_but_keep_their_own_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let id = "wf-book-1";
+        let session = "ui-wave";
+        let _log = CheckpointLog::new(cwd, id, "book", "topic", [], Some(session.into()));
+        let mut wave = None;
+        for (item, seconds) in [("alpha", Some(40)), ("beta", Some(80)), ("idle", None)] {
+            let timeout = WorkflowTimeout {
+                reason: format!("timeout {item}"),
+                can_resume: true,
+                write_verification_step: None,
+                step_retries: seconds.map(|budget_secs| crate::pending_ask::StepTimeoutRetry {
+                    workflow: "book".into(), step: "draft".into(), speaker: "writer".into(),
+                    item: Some(item.into()), budget_secs,
+                }).into_iter().collect(),
+            };
+            collect_wave_timeout(&mut wave, "draft".into(), item, timeout);
+        }
+        let (_, timeout) = wave.unwrap();
+        let event = timeout_dialog(id, "book", &timeout, 1, false);
+        crate::pending_ask::persist_timeout(
+            cwd, session, id, true, true, None, None, &timeout.step_retries, &event,
+        ).unwrap();
+        let pending = crate::pending_ask::load_for_session(cwd, session);
+        assert_eq!(pending.len(), 1);
+        assert!(approved_retries(&pending).is_empty());
+        for item in ["alpha", "beta", "idle"] {
+            assert!(pending[0].question.contains(&format!("draft[{item}]：timeout {item}")));
+        }
+        crate::pending_ask::accept_answer(cwd, &pending[0].choice_id, None, "continue").unwrap();
+        let records = crate::pending_ask::answered_for_session(cwd, session);
+        let grants = approved_retries(&records);
+        assert_eq!(grants.len(), 2);
+        let budget = |item: &str, role: &str| retry_budget_for(&grants, "book", "draft", role, Some(item));
+        assert_eq!(budget("alpha", "writer"), Some(40));
+        assert_eq!(budget("beta", "writer"), Some(80));
+        assert_eq!(budget("beta", "reviewer"), None);
+        assert_eq!(budget("idle", "writer"), None);
+        assert_eq!(budget("cancelled", "writer"), None);
+        let mut legacy = serde_json::to_value(&records[0]).unwrap();
+        legacy["timeout"].as_object_mut().unwrap().remove("additional_step_retries");
+        let old = approved_retries(&[serde_json::from_value(legacy).unwrap()]);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].budget_secs, 40);
+    }
+
     #[test]
     fn step_timeout_retry_doubles_up_to_the_cap() {
         let retries: Vec<_> = std::iter::successors(Some(300), |seconds| {

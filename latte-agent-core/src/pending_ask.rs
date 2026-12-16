@@ -57,6 +57,9 @@ pub struct TimeoutDecision {
     pub analysis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_retry: Option<StepTimeoutRetry>,
+    // Keep the first grant in the legacy field for existing decision files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_step_retries: Vec<StepTimeoutRetry>,
 }
 
 /// 一条落盘的挂起阻塞 ask。
@@ -198,7 +201,7 @@ pub(crate) fn persist_timeout(
     parallel_resume: bool,
     write_verification_step: Option<String>,
     command_review_step: Option<String>,
-    step_retry: Option<StepTimeoutRetry>,
+    retries: &[StepTimeoutRetry],
     event: &crate::controller::ChatEvent,
 ) -> std::io::Result<()> {
     let crate::controller::ChatEvent::ChoiceRequested { choice_id, question, role_id, .. } = event else {
@@ -207,6 +210,7 @@ pub(crate) fn persist_timeout(
     let path = path_for(cwd, choice_id).ok_or_else(|| std::io::Error::other("invalid timeout choice ID"))?;
     let event_json = crate::event_json::chat_event_to_frontend_json(event)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let grants = if can_resume { retries } else { &[] };
     let record = PendingAsk {
         choice_id: choice_id.clone(),
         session_id: session_id.to_string(),
@@ -218,7 +222,10 @@ pub(crate) fn persist_timeout(
         answer: None,
         partial_answers: Default::default(),
         recovery_done: false,
-        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, command_review_step, analysis: None, step_retry }),
+        timeout: Some(TimeoutDecision { original_wf_id: wf_id.to_string(), can_resume, parallel_resume, write_verification_step, command_review_step, analysis: None,
+            step_retry: grants.first().cloned(),
+            additional_step_retries: grants.get(1..).unwrap_or_default().to_vec(),
+        }),
     };
     write_record(&path, &record)
 }
@@ -627,7 +634,7 @@ mod tests {
             wait: true, multi: false, allow_upload: false, options: vec![],
             document_path: String::new(), document_markdown: String::new(), questions: vec![],
         };
-        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, None, None, &event).unwrap();
+        persist_timeout(cwd, "ui-timeout-test", "wf-timeout", false, false, None, None, &[], &event).unwrap();
         assert!(accept_answer(cwd, "timeout-wf-timeout", None, "continue").is_err());
         assert_eq!(load_for_session(cwd, "ui-timeout-test").len(), 1);
         let aborted = accept_answer(cwd, "timeout-wf-timeout", None, "abort").unwrap().unwrap();
