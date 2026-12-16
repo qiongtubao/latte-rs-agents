@@ -246,7 +246,7 @@ impl ReviewRound {
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
-        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，每项填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
+        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，逐项复制 $supplement_pending 中的请求（保留 article、symbol、path 及已有的 lines 或 anchor），增加 reason 说明撤销理由。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
         focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。");
         if !self.fixed.is_empty() {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",

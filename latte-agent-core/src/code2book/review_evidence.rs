@@ -1,6 +1,94 @@
 //! Reuse adjacent pinned excerpts and prefetch complete, bounded definitions.
 use super::*;
 
+// Within one draft the normalized request is its own replay-stable key.
+type Pending = BTreeSet<EvidenceRequest>;
+
+pub(super) fn summary(pending: &Pending) -> PendingEvidence {
+    let mut result = PendingEvidence::new();
+    for request in pending {
+        let symbols = result.entry(request.article.clone()).or_default();
+        if symbols.last() != Some(&request.symbol) {
+            symbols.push(request.symbol.clone());
+        }
+    }
+    result
+}
+
+pub(super) fn restore_pending(
+    details: Option<&Value>,
+    legacy: Option<&Value>,
+) -> Result<Pending, String> {
+    let symbols: PendingEvidence = legacy
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    if let Some(details) = details {
+        let pending = serde_json::from_value(details.clone()).map_err(|error| error.to_string())?;
+        if summary(&pending) != symbols {
+            return Err("补证检查点中的待办请求与符号摘要不一致，请重新取证".into());
+        }
+        return Ok(pending);
+    }
+    // Older checkpoints retained only article and symbol. History also
+    // contains successful lookups, so it cannot identify the failed ranges.
+    let mut pending = Pending::new();
+    for (article, names) in symbols {
+        for symbol in names {
+            pending.insert(EvidenceRequest {
+                article: article.clone(),
+                symbol,
+                path: None,
+                lines: None,
+                anchor: None,
+            });
+        }
+    }
+    Ok(pending)
+}
+
+impl EvidenceRequest {
+    fn unqualified(&self) -> bool {
+        self.path.is_none() && self.lines.is_none() && self.anchor.is_none()
+    }
+}
+
+impl OutlineReview {
+    pub(super) fn apply_withdrawals(&self, pending: &mut Pending) -> Result<(), String> {
+        // Resolve against the original set so list order cannot turn an
+        // ambiguous withdrawal into a unique match.
+        let mut removed = BTreeSet::new();
+        for withdrawal in &self.withdraw {
+            let item = &withdrawal.request();
+            let shorthand = item.unqualified() && !pending.contains(item);
+            let mut candidates = pending.iter().filter(|r| {
+                r.article == item.article && r.symbol == item.symbol && (shorthand || *r == item)
+            });
+            let Some(found) = candidates.next() else {
+                return Err(format!(
+                    "{} 的 {} 不在当前草稿待补证清单中",
+                    item.article, item.symbol
+                ));
+            };
+            if candidates.next().is_some()
+                || !removed.insert(found.clone())
+                || self.requests.contains(found)
+                || (item.unqualified()
+                    && self
+                        .requests
+                        .iter()
+                        .any(|r| r.article == item.article && r.symbol == item.symbol))
+            {
+                return Err("withdraw 请逐项复制 $supplement_pending 的定位字段，不能重复、含糊或同时重提同一请求".into());
+            }
+        }
+        pending.retain(|r| !removed.contains(r));
+        Ok(())
+    }
+}
+
 fn contiguous_end(
     entries: &[Value],
     path: &str,
@@ -141,6 +229,25 @@ pub(super) fn complete_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_checkpoint_and_withdrawals_reject_inconsistent_data() {
+        let summary = json!({"a":["run"]});
+        assert!(restore_pending(Some(&json!([])), Some(&summary)).is_err());
+        assert!(
+            restore_pending(None, Some(&summary))
+                .unwrap()
+                .first()
+                .unwrap()
+                .unqualified()
+        );
+        assert!(
+            serde_json::from_value::<Withdrawal>(json!({
+                "article":"a","symbol":"run","reason":"误提","linez":{"start":4,"end":6}
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn coverage_requires_contiguous_windows_of_the_same_definition() {

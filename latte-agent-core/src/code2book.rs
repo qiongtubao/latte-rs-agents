@@ -298,7 +298,25 @@ pub(crate) struct EvidenceInventory(BTreeMap<String, Vec<Source>>);
 struct Withdrawal {
     article: String,
     symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<Definition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
     reason: String,
+}
+
+impl Withdrawal {
+    fn request(&self) -> EvidenceRequest {
+        EvidenceRequest {
+            article: self.article.clone(),
+            symbol: self.symbol.clone(),
+            path: self.path.clone(),
+            lines: self.lines.clone(),
+            anchor: self.anchor.clone(),
+        }
+    }
 }
 
 type PendingEvidence = BTreeMap<String, Vec<String>>;
@@ -560,19 +578,22 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
                 .is_some_and(|m| m.is_empty())
             {
                 evidence.remove("$supplement_unresolved");
+                evidence.remove("$supplement_pending");
             }
             if let Some(keys) = targets {
                 evidence.retain(|article, _| {
                     matches!(
                         article.as_str(),
-                        "$supplemental" | "$supplement_status" | "$supplement_unresolved"
+                        "$supplemental" | "$supplement_status" | "$supplement_unresolved" | "$supplement_pending"
                     ) || keys.contains(article)
                 });
-                if let Some(supplemental) = evidence
-                    .get_mut("$supplemental")
-                    .and_then(Value::as_object_mut)
-                {
-                    supplemental.retain(|article, _| keys.contains(article));
+                if let Some(items) = evidence.get_mut("$supplement_pending").and_then(Value::as_array_mut) {
+                    items.retain(|r| keys.iter().any(|key| r["article"] == *key));
+                }
+                for field in ["$supplemental", "$supplement_unresolved"] {
+                    if let Some(by_article) = evidence.get_mut(field).and_then(Value::as_object_mut) {
+                        by_article.retain(|article, _| keys.contains(article));
+                    }
                 }
             }
             evidence.values_mut().for_each(number_excerpts);
@@ -1004,17 +1025,16 @@ fn parse_review(
         }
     }
     let mut withdrawn = BTreeSet::new();
-    for item in &withdraw {
+    for withdrawal in &withdraw {
+        let item = withdrawal.request();
         if !in_review(&item.article)
             || !identifier(&item.symbol)
-            || item.reason.trim().is_empty()
-            || !withdrawn.insert((&item.article, &item.symbol))
-            || requests
-                .iter()
-                .any(|r| r.article == item.article && r.symbol == item.symbol)
+            || withdrawal.reason.trim().is_empty()
+            || requests.contains(&item)
+            || !withdrawn.insert(item)
         {
             return Err(
-                "withdraw 必须逐项说明撤销理由，不能重复、超出范围或同时请求同一符号".into(),
+                "withdraw 必须逐项说明撤销理由，不能重复、超出范围或同时提交同一请求".into(),
             );
         }
     }
@@ -1442,7 +1462,8 @@ async fn supplement_review_evidence(
     let version = json!(outline_version(draft));
     let review_version = json!(outline_version(review_record));
     let mut previous = previous
-        .and_then(|raw| decode::<BTreeMap<String, Value>>(raw).ok())
+        .map(decode::<BTreeMap<String, Value>>)
+        .transpose()?
         .filter(|data| data.get("$supplement_version") == Some(&version))
         .unwrap_or_default();
     if previous.get("$supplement_review") == Some(&review_version)
@@ -1450,6 +1471,7 @@ async fn supplement_review_evidence(
             .get("$supplement_unresolved")
             .and_then(Value::as_object)
             .is_some_and(|m| m.is_empty())
+        && previous.get("$supplement_pending").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && previous.contains_key("$neighbor_bytes")
     {
         previous.remove("$graph");
@@ -1464,16 +1486,13 @@ async fn supplement_review_evidence(
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
 
-    let mut unresolved: PendingEvidence = previous
-        .remove("$supplement_unresolved")
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default();
+    let mut pending = review_evidence::restore_pending(
+        previous.get("$supplement_pending"), previous.get("$supplement_unresolved"),
+    )?;
     // A checkpoint can replay the very same receipt after its withdrawals
     // have already been applied. Do not remove any other pending symbol.
     if previous.get("$supplement_review") != Some(&review_version) {
-        review.apply_withdrawals(&mut unresolved)?;
+        review.apply_withdrawals(&mut pending)?;
     }
     // Keep failures separate until every range has been tried. A sibling
     // request for the same symbol must not mask a failure in either order.
@@ -1482,6 +1501,10 @@ async fn supplement_review_evidence(
     let mut supplemental = previous
         .remove("$supplemental")
         .unwrap_or_else(|| json!({}));
+    let already_covered: BTreeSet<_> = pending.iter()
+        .filter(|request| covered_request(request, &supplemental))
+        .cloned()
+        .collect();
     let mut remaining = MAX_REVIEW_SOURCE_BYTES.saturating_sub(compact(&supplemental)?.len());
     let mut roots = Vec::new();
     let mut prefixes = BTreeMap::new();
@@ -1489,9 +1512,7 @@ async fn supplement_review_evidence(
     let mut reused = 0;
     for request in &review.requests {
         let repeated = !history.insert(request.clone());
-        let previously_failed = unresolved
-            .get(&request.article)
-            .is_some_and(|set| set.contains(&request.symbol));
+        let previously_failed = pending.contains(request);
         if covered_request(request, &supplemental)
             || (repeated
                 && !previously_failed
@@ -1556,7 +1577,7 @@ async fn supplement_review_evidence(
                             "{} 的 {} 超出审阅输入上限，请指定所需行段或修订承诺。",
                             request.article, request.symbol
                         ));
-                        failed.insert((&request.article, &request.symbol));
+                        failed.insert(request.clone());
                         break;
                     }
                     remaining -= size;
@@ -1583,7 +1604,7 @@ async fn supplement_review_evidence(
                     snippets.remove(&request.article);
                 }
                 if added && !over_limit {
-                    supplied.insert((&request.article, &request.symbol));
+                    supplied.insert(request);
                 }
                 if truncated {
                     notes.push(format!("{} 的 {} 只展示前 {MAX_REPAIR_FUNCTION_LINES} 行，后续分支请用 lines 或 anchor 补取。",request.article,request.symbol));
@@ -1599,25 +1620,20 @@ async fn supplement_review_evidence(
                     "{} 的 {} 无法取证：{error}。请校正路径或行段，或要求修订承诺。",
                     request.article, request.symbol
                 ));
-                failed.insert((&request.article, &request.symbol));
+                failed.insert(request.clone());
             }
         }
     }
 
     // Reusing an old excerpt is not a correction. Only new explicit
     // evidence or a scoped withdrawal can close an earlier blocker.
-    for (article, symbol) in supplied {
-        if let Some(symbols) = unresolved.get_mut(article) {
-            symbols.retain(|pending| pending != symbol);
-        }
-    }
-    unresolved.retain(|_, symbols| !symbols.is_empty());
-    for (article, symbol) in failed {
-        let symbols = unresolved.entry(article.clone()).or_default();
-        if !symbols.contains(symbol) {
-            symbols.push(symbol.clone());
-        }
-    }
+    // Multiple adjacent windows can jointly close one gap. Compare actual
+    // pinned coverage before speculative prefetch, not the requested bounds.
+    pending.retain(|missing| {
+        !supplied.contains(missing)
+            && (already_covered.contains(missing) || !covered_request(missing, &supplemental))
+    });
+    pending.extend(failed);
 
     // Requested snippets always take priority. Bound prefetch across the draft,
     // including resumed runs, separately from the total evidence budget.
@@ -1651,7 +1667,8 @@ async fn supplement_review_evidence(
         json!(used.saturating_add(budget - available)),
     );
     evidence.insert("$supplement_requests".into(), json!(history));
-    evidence.insert("$supplement_unresolved".into(), json!(unresolved));
+    evidence.insert("$supplement_unresolved".into(), json!(review_evidence::summary(&pending)));
+    evidence.insert("$supplement_pending".into(), json!(pending));
     evidence.insert("$supplement_version".into(), version);
     evidence.insert("$supplement_review".into(), review_version);
     evidence.insert("$supplemental".into(), supplemental);
@@ -1677,16 +1694,12 @@ pub(crate) fn validate_outline_approval_evidence(
         .transpose()?
         .filter(|value| value["$supplement_version"] == json!(outline_version(draft)))
         .unwrap_or_default();
-    let mut pending: PendingEvidence = evidence
-        .get("$supplement_unresolved")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let mut pending = review_evidence::restore_pending(
+        evidence.get("$supplement_pending"), evidence.get("$supplement_unresolved"),
+    )?;
     review.apply_withdrawals(&mut pending)?;
     if let Some(ledger) = &review.ledger {
-        if let Some(key) = pending.keys().find(|key| ledger.approved(key)) {
+        if let Some(key) = pending.iter().map(|r| &r.article).find(|key| ledger.approved(key)) {
             return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过"));
         }
     }
@@ -1713,13 +1726,9 @@ pub(crate) fn validate_outline_approval_evidence(
     if !review.approved() || pending.is_empty() {
         return Ok(());
     }
-    let missing = pending
-        .iter()
-        .map(|(article, symbols)| format!("{article} {symbols:?}"))
-        .collect::<Vec<_>>()
-        .join("、");
+    let missing = compact(&pending)?;
     Err(format!(
-        "当前草稿仍有阻断性补证未取得（{missing}），请选择 need_evidence 请求更准确的位置，或选择 revise 修订相应篇目"
+        "当前草稿仍有阻断性补证未取得（{missing}），请补取缺失行段；误提时用 withdraw 复制对应请求并说明原因，或用 revise 修订相应篇目"
     ))
 }
 
@@ -1933,25 +1942,6 @@ pub(crate) fn display_outline_review(raw: &str) -> &str {
 }
 
 impl OutlineReview {
-    fn apply_withdrawals(&self, pending: &mut PendingEvidence) -> Result<(), String> {
-        for item in &self.withdraw {
-            let symbols = pending
-                .get_mut(&item.article)
-                .filter(|symbols| symbols.contains(&item.symbol))
-                .ok_or_else(|| {
-                    format!(
-                        "{} 的 {} 不在当前草稿待补证清单中",
-                        item.article, item.symbol
-                    )
-                })?;
-            symbols.retain(|symbol| symbol != &item.symbol);
-            if symbols.is_empty() {
-                pending.remove(&item.article);
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn approved(&self) -> bool {
         self.approved
     }
@@ -5310,7 +5300,7 @@ mod outline_repair_tests {
     }
 
     #[tokio::test]
-    async fn failed_sibling_ranges_block_approval_until_new_evidence_arrives() {
+    async fn failed_sibling_ranges_survive_unrelated_new_evidence_and_replay() {
         let (repo, revision) = pinned_c_fixture();
         let survey: Survey = serde_json::from_value(json!({
             "revision":revision, "format":"md", "topic":"purge", "files":{}
@@ -5321,12 +5311,30 @@ mod outline_repair_tests {
         let request = |line: usize| json!({"article":"purge","symbol":"pac_purge",
             "path":"src/pac.c","lines":{"start":line,"end":line}});
         let pass = bind_outline_review("VERDICT: PASS\n已核实", &draft).unwrap();
+        let mut gap = request(3);
+        gap["lines"]["end"] = json!(4);
+        let mut partial = json!({
+            "$supplement_version": outline_version(&draft),
+            "$supplement_pending": [gap],
+            "$supplement_unresolved": {"purge":["pac_purge"]},
+        });
+        for line in [3, 4] {
+            let receipt = json!({"status":"need_evidence","reason":"核实分支","requests":[request(line)]});
+            let record = bind_outline_review(&receipt.to_string(), &draft).unwrap();
+            let review = outline_review_for(&draft, &record).unwrap();
+            let mut out = BTreeMap::new();
+            supplement_review_evidence(
+                repo.path(), &draft, &record, &review, &survey,
+                Some(&partial.to_string()), &mut out,
+            ).await.unwrap();
+            partial = json!(out);
+            assert_eq!(validate_outline_approval_evidence(
+                &draft, &pass, Some(&partial.to_string()),
+            ).is_ok(), line == 4);
+        }
         for order in [[3, 10, 11], [10, 11, 3]] {
-            let mut evidence = Value::Null;
-            for (requests, resolved) in [
-                (json!(order.map(request)), false),
-                (json!([request(4)]), true),
-            ] {
+            let mut evidence = json!({});
+            for requests in [json!(order.map(request)), json!([request(4)]), json!([request(4)])] {
                 let receipt = json!({"status":"need_evidence","reason":"核实分支","requests":requests});
                 let record = bind_outline_review(&receipt.to_string(), &draft).unwrap();
                 let review = outline_review_for(&draft, &record).unwrap();
@@ -5336,14 +5344,26 @@ mod outline_repair_tests {
                     Some(&evidence.to_string()), &mut out,
                 ).await.unwrap();
                 evidence = json!(out);
-                if !resolved {
-                    assert_eq!(evidence["$supplement_unresolved"], json!({"purge":["pac_purge"]}));
-                }
-                assert_eq!(
-                    validate_outline_approval_evidence(&draft, &pass, Some(&evidence.to_string())).is_ok(),
-                    resolved,
-                );
+                assert_eq!(evidence["$supplement_unresolved"], json!({"purge":["pac_purge"]}));
+                assert!(validate_outline_approval_evidence(
+                    &draft, &pass, Some(&evidence.to_string()),
+                ).is_err());
             }
+            let check = |withdraw: Value| {
+                let receipt = json!({"status":"pass","reason":"已核实","withdraw":withdraw});
+                let record = bind_outline_review(&receipt.to_string(), &draft)?;
+                validate_outline_approval_evidence(&draft, &record, Some(&evidence.to_string()))
+            };
+            let mut first = request(10);
+            first["reason"] = json!("误提");
+            let mut second = request(11);
+            second["reason"] = json!("位于函数体外");
+            assert!(check(json!([{"article":"purge","symbol":"pac_purge","reason":"误提"}])).is_err());
+            assert!(check(json!([first])).is_err());
+            assert!(check(json!([first,first])).is_err());
+            assert!(check(json!([first,second])).is_ok());
+            let view: Value = decode(&evidence_for_review(&evidence.to_string(), Some(&["purge".into()]))).unwrap();
+            assert_eq!(view["$supplement_pending"], json!([request(10), request(11)]));
         }
     }
 
