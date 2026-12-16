@@ -5603,7 +5603,11 @@ fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::coll
         invalid.insert(step_id.clone());
     }
     for step in &wf.steps {
-        if step.loop_until.is_some() {
+        // A secondary failure has no terminal Failure row of its own.
+        // Fan-out items have separate receipts, including completed siblings.
+        if step.loop_until.is_some()
+            || (step.fan_out.is_none() && state.branch_retries.contains_key(&step.id))
+        {
             invalid.insert(step.id.clone());
         }
     }
@@ -19287,18 +19291,17 @@ async fn run_workflow_dag(
                                 continue;
                             }
                             if fan_out_failures.get(&step_idx) == Some(&expected) {
-                                if wave_timeout.is_some() {
-                                    continue;
+                                if wave_timeout.is_none() && wave_failure.is_none() {
+                                    set.abort_all();
+                                    wave_failure = Some(WfOutcome::step_failed(
+                                        &step_id,
+                                        format!(
+                                            "step '{step_id}' fan_out 全部 {expected} 个元素都失败：{}",
+                                            got.first().map(|(_, output)| output.as_str()).unwrap_or("")
+                                        ),
+                                    ));
                                 }
-                                restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
-                                set.abort_all();
-                                return WfOutcome::step_failed(
-                                    &step_id,
-                                    format!(
-                                        "step '{step_id}' fan_out 全部 {expected} 个元素都失败：{}",
-                                        got.first().map(|(_, output)| output.as_str()).unwrap_or("")
-                                    ),
-                                );
+                                continue;
                             }
                             got.sort_by_key(|(id, _)| fan_out_order[&step_idx].get(id).copied());
                             let joined = got.iter().map(|(_, output)| output.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -19326,33 +19329,43 @@ async fn run_workflow_dag(
                             wave_results.push(step_idx);
                         }
                     }
-                    _ if wave_timeout.is_some() || wave_failure.is_some() => {
-                        // Join cancellation and other terminal results still need draining.
-                    }
-                    Ok(Err((_step_id, _, StepFail::Cancelled))) => {
-                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
-                        set.abort_all();
-                        return WfOutcome::Cancelled;
-                    }
-                    Ok(Err((step_id, _, StepFail::ContextOverflow(detail)))) => {
-                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
-                        set.abort_all();
-                        return WfOutcome::step_failed(
-                            step_id,
-                            format!("context overflow: {detail}"),
-                        );
-                    }
-                    Ok(Err((step_id, _, StepFail::TimedOut(timeout)))) => {
-                        set.abort_all();
-                        wave_timeout = Some((step_id, timeout));
-                    }
-                    Ok(Err((step_id, item_id, StepFail::Failed(msg)))) => {
+                    Ok(Err((step_id, item_id, error))) => {
+                        // Abort unfinished work on the first failure, but drain results
+                        // already produced by siblings without replacing the first cause.
+                        let stopping = wave_timeout.is_some() || wave_failure.is_some();
+                        let reason = match error {
+                            StepFail::Failed(msg) => msg,
+                            StepFail::ContextOverflow(detail) => format!("context overflow: {detail}"),
+                            StepFail::Cancelled | StepFail::TimedOut(_) if stopping => continue,
+                            StepFail::Cancelled => {
+                                restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
+                                set.abort_all();
+                                return WfOutcome::Cancelled;
+                            }
+                            StepFail::TimedOut(timeout) => {
+                                set.abort_all();
+                                wave_timeout = Some((step_id, timeout));
+                                continue;
+                            }
+                        };
                         if !item_id.is_empty() {
-                            ckpt.record_fan_out_item(&step_id, &item_id, &msg, true);
+                            ckpt.record_fan_out_item(&step_id, &item_id, &reason, true);
+                        } else if stopping {
+                            append_checkpoint(&ctx.cwd, wf_id, &CheckpointRecord::BranchRetry {
+                                wf_id: wf_id.into(),
+                                feedback: CheckpointFailure {
+                                    step_id: Some(step_id), role: None, reason,
+                                    tokens_used: None, failed_at: now_secs(),
+                                },
+                            });
+                            continue;
                         }
-                        set.abort_all();
-                        wave_failure = Some(WfOutcome::step_failed(step_id, msg));
+                        if !stopping {
+                            set.abort_all();
+                            wave_failure = Some(WfOutcome::step_failed(step_id, reason));
+                        }
                     }
+                    Err(_) if wave_timeout.is_some() || wave_failure.is_some() => continue,
                     Err(join_err) => {
                         restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                         set.abort_all();
@@ -27645,6 +27658,61 @@ require = ["DONE"]
                 .find(|body| body.contains("CHECK ")).unwrap();
             assert!(check.contains(good) && check.contains("GOOD_b") && !check.contains("FAILED b:"), "{check}");
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_item_errors_survive_the_first_wave_failure() {
+        // Both workers fail locally in the same scheduler turn, before any HTTP request.
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "concurrent_errors"
+[[steps]]
+id = "parts"
+role = "worker"
+task = "MAKE {{item_id}}"
+read_path_allowlist = ["{{missing}}/{{item_id}}"]
+[steps.fan_out]
+file = "items.json"
+[[steps]]
+id = "join"
+role = "worker"
+task = "JOIN"
+depends_on = ["parts"]
+"#).unwrap();
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("items.json"), r#"{"knowledge_points":[{"id":"a"},{"id":"b"}]}"#).unwrap();
+        let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+        let err = run_workflow(&wf, "topic", &ctx).await.unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        let state = load_checkpoint(cwd, &extract_wf_id(&err)).unwrap();
+        assert_eq!(state.failed_fan_out["parts"].len(), 2);
+        assert!(state.completed.is_empty());
+
+        let mut branches = wf.clone();
+        let mut left = branches.steps[0].clone();
+        left.fan_out = None;
+        left.task = "left".into();
+        left.read_path_allowlist = vec!["{{missing_left}}".into()];
+        let mut right = left.clone();
+        right.id = "peer".into();
+        right.task = "right".into();
+        right.read_path_allowlist = vec!["{{missing_right}}".into()];
+        let mut join = branches.steps[1].clone();
+        join.depends_on.push(right.id.clone());
+        branches.steps = vec![left, right, join];
+        let err = run_workflow(&branches, "topic", &ctx).await.unwrap_err();
+        let state = load_checkpoint(cwd, &extract_wf_id(&err)).unwrap();
+        let first = state.last_failure.as_ref().unwrap();
+        let other = if first.step_id.as_deref() == Some("parts") { "peer" } else { "parts" };
+        assert_eq!(state.branch_retries.len(), 1);
+        assert!(state.branch_retries[other].reason.contains(if other == "peer" {
+            "missing_right"
+        } else {
+            "missing_left"
+        }));
+        assert!(state.completed.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// tolerate_failures：一章契约耗尽失败，其余章节照常完成，下游仍运行并能看到失败标记；
