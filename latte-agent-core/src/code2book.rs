@@ -362,6 +362,63 @@ fn outline_articles(outline: &Outline) -> impl Iterator<Item = &Article> {
         .flat_map(|chapter| &chapter.articles)
 }
 
+// Repair one delimiter error in a fresh draft. Never complete a string,
+// invent a field, or drop trailing content. Approval receipts stay strict.
+fn repair_outline_delimiters(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let error = serde_json::from_str::<Value>(text).err()?;
+    let tail = text.trim_end_matches(['}', ']']);
+    let ending = &text[tail.len()..];
+    let mut repaired = text.to_owned();
+    if error.is_eof() {
+        if ending.ends_with("}]}]}") {
+            repaired.push_str("]}");
+        } else if ending.ends_with("}]}]}]") {
+            repaired.push('}');
+        } else {
+            return None;
+        }
+    } else {
+        // serde_json columns are byte offsets within the reported line.
+        let line = text
+            .split_inclusive('\n')
+            .take(error.line().checked_sub(1)?)
+            .map(str::len)
+            .sum::<usize>();
+        let pos = line.checked_add(error.column().checked_sub(1)?)?;
+        let (before, after) = text.split_at_checked(pos)?;
+        if before.ends_with('}') && after.starts_with("}]") {
+            repaired.remove(pos);
+        } else if pos >= tail.len() && after == "]}]}]}" {
+            repaired.insert(pos, '}');
+        } else {
+            return None;
+        }
+    }
+    let mut value: Value = serde_json::from_str(&repaired).ok()?;
+    let parts = value.get_mut("parts")?.as_array_mut()?;
+    let chapters = parts.last_mut()?.get_mut("chapters")?.as_array_mut()?;
+    // A missing "]}" before the final part can put that entire part
+    // inside the preceding chapters array. Only lift an unambiguous part.
+    if error.is_eof() && chapters.len() > 1 {
+        let last = chapters.last()?.as_object()?;
+        if last.len() == 3
+            && last.get("title")?.is_string()
+            && last.get("goal")?.is_string()
+            && last
+                .get("chapters")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    !items.is_empty() && items.iter().all(|c| c["articles"].is_array())
+                })
+        {
+            let part = chapters.pop()?;
+            parts.push(part);
+        }
+    }
+    Some(value)
+}
+
 // Canonicalize only fresh model output or a rejected, unparseable draft.
 // Existing books and approved drafts keep their identities.
 pub(crate) fn normalize_outline_draft(
@@ -370,30 +427,7 @@ pub(crate) fn normalize_outline_draft(
     survey: &str,
     evidence: &EvidenceInventory,
 ) -> String {
-    let Ok(mut value) = decode::<Value>(raw).or_else(|_| {
-        // Only insert delimiters after a complete final article. Keep
-        // invalid fields and trailing text visible to the regular validator.
-        let text = raw.trim();
-        let tail = text.trim_end_matches(['}', ']']);
-        let ending = &text[tail.len()..];
-        let mut repaired = text.to_owned();
-        if ending.ends_with("]}]}]}") {
-            // The final article itself is missing its closing brace.
-            repaired.insert(tail.len() + ending.find(']').ok_or(())?, '}');
-        } else if ending.ends_with("}]}]}") {
-            repaired.push_str("]}");
-        } else if ending.ends_with("}]}]}]") {
-            repaired.push('}');
-        } else {
-            return Err(());
-        }
-        let value: Value = serde_json::from_str(&repaired).map_err(|_| ())?;
-        let parts = value.get("parts").and_then(Value::as_array).ok_or(())?;
-        if !parts.last().is_some_and(|p| p["chapters"].is_array()) {
-            return Err(());
-        }
-        Ok(value)
-    }) else {
+    let Some(mut value) = decode::<Value>(raw).ok().or_else(|| repair_outline_delimiters(raw)) else {
         return raw.to_owned();
     };
     let Some(parts) = value.get_mut("parts").and_then(Value::as_array_mut) else {
@@ -5129,6 +5163,21 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod outline_repair_tests {
     use super::*;
+
+    #[test]
+    fn outline_delimiters_preserve_articles_and_reject_truncated_content() {
+        let first = json!({"title":"一","goal":"验证","chapters":[{"articles":[{"key":"一"}]}]});
+        let last = json!({"title":"二","goal":"验证","chapters":[{"articles":[{"key":"二"}]}]});
+        let expected = json!({"parts":[first,last]});
+        let mut nested = json!({"parts":[first]});
+        nested["parts"][0]["chapters"].as_array_mut().unwrap().push(last);
+        let text = nested.to_string();
+        assert_eq!(repair_outline_delimiters(text.strip_suffix("]}").unwrap()), Some(expected.clone()));
+        let extra = expected.to_string().replacen("}]", "}}]", 1);
+        assert_eq!(repair_outline_delimiters(&extra), Some(expected.clone()));
+        assert!(repair_outline_delimiters(&format!("{expected} trailing")).is_none());
+        assert!(repair_outline_delimiters(r#"{"parts":[{"title":"cut"#).is_none());
+    }
 
     #[test]
     fn repair_only_extra_patch_item_closers_and_preserve_quoted_text() {
