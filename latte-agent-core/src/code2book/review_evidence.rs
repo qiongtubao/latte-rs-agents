@@ -209,9 +209,10 @@ async fn verify_link(
     }
     let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
     let sites = symbols::index("c", &raw).ok()?;
+    let def = defining_site(&sites, &source)?;
     let mut windows: Vec<Source> = Vec::new();
     for call in sites.iter().filter(|call| {
-        call.kind == Kind::Call
+        def.contains_call(call)
             && call.start >= source.start
             && call.end <= source.end
             && hints.contains(&(source.path.as_str(), call.start, call.name.as_str()))
@@ -274,11 +275,12 @@ fn present(entry: Option<&Value>, entries: &[Value], source: &Source) -> bool {
 }
 
 fn calls<'a>(sites: &'a [symbols::Site], root: &Source) -> Vec<&'a str> {
+    let Some(def) = defining_site(sites, root) else { return Vec::new() };
     let mut names = HashSet::new();
     sites
         .iter()
         .filter(move |s| {
-            s.kind == Kind::Call
+            def.contains_call(s)
                 && root.start <= s.start
                 && s.end <= root.end
                 && s.name != root.symbol

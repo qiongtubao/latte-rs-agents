@@ -3353,19 +3353,23 @@ fn excerpt(cwd: &Path, revision: &str, source: &Source) -> Result<Vec<String>, S
     )
 }
 
-fn covering_definition(raw: &str, source: &Source) -> Result<Option<Definition>, String> {
-    let sites = symbols::index(graph_language(&source.path)?, raw)?;
+fn defining_site<'a>(sites: &'a [symbols::Site], source: &Source) -> Option<&'a symbols::Site> {
     let mut matches = sites.iter().filter(|site| {
         site.kind == Kind::Definition
             && site.name == source.symbol
             && site.start <= source.start
             && source.end <= site.end
     });
-    let span = matches.next().map(|s| Definition {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn covering_definition(raw: &str, source: &Source) -> Result<Option<Definition>, String> {
+    let sites = symbols::index(graph_language(&source.path)?, raw)?;
+    Ok(defining_site(&sites, source).map(|s| Definition {
         start: s.start,
         end: s.end,
-    });
-    Ok(if matches.next().is_none() { span } else { None })
+    }))
 }
 
 fn validate_citation_range(source: &Source) -> Result<(), String> {
@@ -3452,7 +3456,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":3,"revision":revision,"roots":roots});
+    let key = json!({"version":4,"revision":revision,"roots":roots});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -3602,7 +3606,7 @@ async fn caller_hints(
                 }
                 let Some(caller) = defs
                     .iter()
-                    .filter(|d| d.start <= call.start && d.end >= call.end)
+                    .filter(|d| d.contains_call(call))
                     .min_by_key(|d| d.end - d.start)
                 else {
                     continue;
@@ -3629,9 +3633,7 @@ async fn caller_hints(
                     let siblings = sites
                         .iter()
                         .filter(|s| {
-                            s.kind == Kind::Call
-                                && s.start >= caller.start
-                                && s.end <= caller.end
+                            caller.contains_call(s)
                                 && s.name != call.name
                                 && !matches!(s.name.as_str(), "assert" | "likely" | "unlikely")
                         })
@@ -4435,11 +4437,11 @@ fn caller_context(cwd: &Path, book: &Book, material: &Material) -> Vec<call_fact
         if seen.len() > 4 { break; }
         let Ok(raw) = pinned_source_text(cwd, &book.revision, &source.path, MAX_TARGET_SOURCE_BYTES)
             else { continue };
-        let Ok(Some(_)) = covering_definition(&raw, source) else { continue };
         let Ok(sites) = graph_language(&source.path).and_then(|lang| symbols::index(lang, &raw))
             else { continue };
+        let Some(def) = defining_site(&sites, source) else { continue };
         let lines: Vec<_> = sites.iter()
-            .filter(|s| s.kind == Kind::Call && s.name == material.symbol
+            .filter(|s| def.contains_call(s) && s.name == material.symbol
                 && source.start <= s.start && s.end <= source.end)
             .map(|s| s.start).collect();
         if lines.is_empty() { continue; }
@@ -5492,6 +5494,23 @@ mod outline_repair_tests {
     }
 
     #[tokio::test]
+    async fn graph_separates_same_line_callers_and_ignores_c_dispatch() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::write(cwd.join("hooks.c"),
+            "void hook(ops *self) { self->alloc(); }\nvoid left(void) { other(); } void right(void) { alloc(); }").unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(cwd, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let (hints, _) = review_graph(cwd, revision.trim(), vec!["alloc".into()], None).await;
+        assert_eq!(hints["alloc"].len(), 1, "{hints:?}");
+        assert_eq!(hints["alloc"][0]["caller"], "right");
+        assert_eq!(hints["alloc"][0]["other_calls"], json!([]));
+    }
+
+    #[tokio::test]
     async fn direct_callers_get_a_bounded_second_search_before_deeper_hops() {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
@@ -5508,7 +5527,7 @@ mod outline_repair_tests {
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let roots = vec!["common".to_string(), "rare".to_string()];
         let stale = json!({"$graph":{
-            "key":{"version":2,"revision":revision.trim(),"roots":roots},
+            "key":{"version":3,"revision":revision.trim(),"roots":roots},
             "retry":false,"covered":0
         }}).to_string();
         let (hints, report) = review_graph(cwd, revision.trim(), roots, Some(&stale)).await;

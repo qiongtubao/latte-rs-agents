@@ -2,7 +2,7 @@
 //! Cache only ranges and identifiers, never file contents or working-tree paths.
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
@@ -24,6 +24,13 @@ pub(crate) struct Site {
 }
 
 impl Site {
+    pub(crate) fn contains_call(&self, call: &Site) -> bool {
+        self.kind == Kind::Definition
+            && call.kind == Kind::Call
+            && self.head_end <= call.bytes.start
+            && call.bytes.end <= self.bytes.end
+    }
+
     pub(crate) fn byte_end(&self) -> usize {
         self.bytes.end
     }
@@ -82,7 +89,24 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
         }
         _ => return None,
     };
-    let id = declarator(target)?;
+    // A C member is a callback slot, even if a function has the same name.
+    let id = if lang == "c" && kind == Kind::Call {
+        let mut callee = target;
+        while callee.kind() == "parenthesized_expression" {
+            if callee.has_error() {
+                return None;
+            }
+            callee = callee
+                .named_children(&mut callee.walk())
+                .find(|n| !n.is_extra())?;
+        }
+        if callee.kind() != "identifier" {
+            return None;
+        }
+        callee
+    } else {
+        declarator(target)?
+    };
     let mut name = text.get(id.byte_range())?;
     // In C, stacked prefix attributes can consume the declarator. Tree-sitter
     // then parses the typed parameter list as a malformed trailing call.
@@ -114,6 +138,39 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
     })
 }
 
+// Walked in source order. Once a variable shadows a function, calls through
+// that name stay unresolved until the end of its lexical scope. Nested
+// bindings of the same name cannot shorten an outer binding.
+fn record_c_bindings<'a>(node: Node<'_>, text: &'a str, bindings: &mut HashMap<&'a str, usize>) {
+    let params = node.kind() == "parameter_declaration";
+    let mut scope = node;
+    loop {
+        let Some(parent) = scope.parent() else { return };
+        scope = parent;
+        match scope.kind() {
+            "function_definition" if params => break,
+            "parameter_declaration" | "declaration" | "type_definition" | "field_declaration" => {
+                return;
+            }
+            "compound_statement" | "for_statement" | "translation_unit" if !params => break,
+            _ => {}
+        }
+    }
+    for d in node.children_by_field_name("declarator", &mut node.walk()) {
+        let Some(id) = declarator(d) else { continue };
+        // Block and file scope function prototypes still denote functions.
+        if !params
+            && id
+                .parent()
+                .is_some_and(|p| p.kind() == "function_declarator")
+        {
+            continue;
+        }
+        let end = bindings.entry(&text[id.byte_range()]).or_default();
+        *end = (*end).max(scope.end_byte());
+    }
+}
+
 fn collect_sites(
     tree: &tree_sitter::Tree,
     text: &str,
@@ -122,6 +179,7 @@ fn collect_sites(
     let mut cursor = tree.walk();
     let mut sites = Vec::new();
     let mut candidates = Vec::new();
+    let mut bindings = HashMap::new();
     'visit: loop {
         let node = cursor.node();
         if lang == "c"
@@ -132,13 +190,18 @@ fn collect_sites(
         {
             candidates.push((node.start_byte(), node.start_position().row));
         }
-        if let Some(s) = site(cursor.node(), text, lang) {
+        if lang == "c" && matches!(node.kind(), "declaration" | "parameter_declaration") {
+            record_c_bindings(node, text, &mut bindings);
+        }
+        if let Some(s) = site(node, text, lang) {
             if !(lang == "c"
                 && s.kind == Kind::Call
-                && cursor
-                    .node()
-                    .parent()
-                    .is_some_and(|p| p.kind() == "function_declarator"))
+                && (bindings
+                    .get(s.name.as_str())
+                    .is_some_and(|end| node.start_byte() < *end)
+                    || node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "function_declarator")))
             {
                 sites.push(s)
             }
@@ -319,6 +382,25 @@ mod tests {
         );
         let normal = index("c", "int API(int n) AFTER(n) { return n; }").unwrap();
         assert_eq!(normal[0].name, "API");
+    }
+
+    #[test]
+    fn c_dispatch_does_not_create_direct_edges() {
+        let src = "void hook(ops *self, void (*alloc)(int), callback release) {
+    self->alloc(1); (table.alloc)(2); (*alloc)(3); alloc(4); release(5);
+    (direct)(nested());
+}
+void other(void) { alloc(6); { callback alloc = fallback; alloc(7); } alloc(8); }";
+        let sites = index("c", src).unwrap();
+        let calls: Vec<_> = sites
+            .iter()
+            .filter(|s| s.kind == Kind::Call)
+            .map(|s| &src[s.bytes.clone()])
+            .collect();
+        assert_eq!(
+            calls,
+            ["(direct)(nested())", "nested()", "alloc(6)", "alloc(8)"]
+        );
     }
 
     #[test]
