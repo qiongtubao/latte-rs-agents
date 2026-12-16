@@ -309,12 +309,12 @@ depends_on = ["peer", "child"]
 "#).unwrap();
         let id = "wf-outer-1";
         let log = CheckpointLog::new(dir.path(), id, "outer", "source=initial", [], None);
-        log.record_step("peer", Some("source"), "later");
+        log.record_step("peer", Some("source"), "later").unwrap();
         let vars = HashMap::from([("source".into(), "initial".into())]);
         log.record_result(
             "child", Some("result"), "done",
             StepExports::capture(&wf, &wf.steps[1], &vars, "done", Some(&BTreeMap::new())),
-        );
+        ).unwrap();
         let mut state = load_checkpoint(dir.path(), id).unwrap();
         state.recover_legacy_exports(dir.path(), &wf, "").unwrap();
     }
@@ -349,13 +349,13 @@ output_key = "proposal"
         );
         let id = "wf-outer-1";
         let log = CheckpointLog::new(dir.path(), id, "outer", "project", [], None);
-        log.record_step("scan", Some("source"), &vars["source"]);
+        log.record_step("scan", Some("source"), &vars["source"]).unwrap();
         log.record_result(
             "plan",
             Some("proposal"),
             "summary",
             StepExports::capture(&wf, step, &vars, "summary", Some(&BTreeMap::new())),
-        );
+        ).unwrap();
         let mut state = load_checkpoint(dir.path(), id).unwrap();
         state.validate_exports(&wf).unwrap();
         state.recover_legacy_exports(dir.path(), &wf, "").unwrap();
@@ -385,7 +385,7 @@ export = { survey = "evidence" }
         .unwrap();
         let step = &wf.steps[0];
         let log = CheckpointLog::new(dir.path(), "wf-outer-1", "outer", "", [], None);
-        log.record_step("obsolete", None, "discarded");
+        log.record_step("obsolete", None, "discarded").unwrap();
         let values = BTreeMap::from([(
             "survey".into(),
             "extent.c:88\n\n---\n⚠️ [监察审查]note".into(),
@@ -395,7 +395,7 @@ export = { survey = "evidence" }
             Some("proposal"),
             "summary",
             StepExports::capture(&wf, step, &HashMap::new(), "summary", Some(&values)),
-        );
+        ).unwrap();
         let mut state = load_checkpoint(dir.path(), "wf-outer-1").unwrap();
         state.retain_completed(|id, _| id != "obsolete");
         state.validate_exports(&wf).unwrap();

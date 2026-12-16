@@ -239,7 +239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         let original = CheckpointLog::new(cwd, "wf-original", "book", "topic", vec![], None);
-        original.record_step("write", Some("draft"), "draft");
+        original.record_step("write", Some("draft"), "draft").unwrap();
         let source = checkpoint_path(cwd, "wf-original");
         let bytes = std::fs::read(&source).unwrap();
         let dest = checkpoint_path(cwd, "wf-next");
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(checkpoint_dir(cwd)).unwrap().count(), 1);
         let state = load_checkpoint(cwd, "wf-original").unwrap();
         let next = CheckpointLog::resume_for_test(cwd, "wf-next", &state);
-        next.record_step("review", None, "pass");
+        next.record_step("review", None, "pass").unwrap();
         assert_eq!(load_checkpoint(cwd, "wf-next").unwrap().completed.len(), 2);
     }
 
@@ -266,7 +266,7 @@ mod tests {
         let cwd = dir.path();
         let id = "wf-existing";
         let original = CheckpointLog::new(cwd, id, "book", "topic", vec![], None);
-        original.record_step("write", None, "kept");
+        original.record_step("write", None, "kept").unwrap();
         let before = std::fs::read(checkpoint_path(cwd, id)).unwrap();
         let err = publish(cwd, id, |writer| writer.write_all(b"replacement")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);

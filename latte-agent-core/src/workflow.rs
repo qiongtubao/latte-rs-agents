@@ -5778,6 +5778,7 @@ enum WfOutcome {
     Ok(String, std::collections::HashMap<String, String>),
     Cancelled,
     Failed(WfFailure),
+    CheckpointError(std::io::Error),
 }
 
 impl WfOutcome {
@@ -5828,7 +5829,7 @@ impl WfOutcome {
 // （首行 meta，之后一行一个 step 记录）。step 失败时已完成成果不丢：
 // [`run_workflow_resume`] 读取 checkpoint、把已完成 step 的
 // output_key→output 注入 `vars` 并跳过这些 step，从断点继续。
-// 普通进度写盘失败只 warn；返工裁决等需要可靠恢复的记录写盘失败会停止调度。
+// 步骤与扇出结果写盘失败时停止调度。
 
 /// One line in a workflow-run checkpoint file (JSONL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6025,9 +6026,8 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
     removed
 }
 
-/// Append one record to the run's checkpoint file (creating the
-/// directory on first use). Failures only warn — a checkpoint is a
-/// recovery aid, never a reason to fail the run.
+/// Best-effort answer mirroring and test fixtures only. Execution progress
+/// must use the checked writer so a failed append stops dispatch.
 fn append_checkpoint(cwd: &Path, wf_id: &str, record: &CheckpointRecord) {
     if let Err(error) = write_checkpoint_line(cwd, wf_id, record, false) {
         tracing::warn!(wf_id, %error, "workflow checkpoint write failed (run continues)");
@@ -6044,8 +6044,10 @@ fn write_checkpoint_line(
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
     std::fs::create_dir_all(checkpoint_dir(cwd))?;
+    // A missing log must not turn into a new file without metadata.
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
+        .create(!durable)
+        .create_new(durable && matches!(record, CheckpointRecord::Meta { .. }))
         .append(true)
         .open(checkpoint_path(cwd, wf_id))?;
     file.write_all(&line)?;
@@ -6875,20 +6877,15 @@ impl CheckpointLog {
         (log, meta)
     }
 
-    /// Persist one completed step's output and bump the counter.
-    fn record_step(&self, step_id: &str, output_key: Option<&str>, output: &str) {
-        self.record_result(step_id, output_key, output, None);
+    /// Publish completion only after the record is durable.
+    fn record_step(&self, step_id: &str, output_key: Option<&str>, output: &str) -> std::io::Result<()> {
+        self.record_result(step_id, output_key, output, None)
     }
 
-    fn record_result(&self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>) {
-        if let Err(error) = self.write_result(step_id, output_key, output, exports, None, false) {
-            tracing::warn!(wf_id = %self.wf_id, %error, "workflow checkpoint write failed (run continues)");
-            self.completed.lock().insert(step_id.to_string());
-        }
-    }
-
-    fn write_step(&self, step_id: &str, output_key: Option<&str>, output: &str, durable: bool) -> std::io::Result<()> {
-        self.write_result(step_id, output_key, output, None, None, durable)
+    fn record_result(
+        &self, step_id: &str, output_key: Option<&str>, output: &str, exports: Option<StepExports>,
+    ) -> std::io::Result<()> {
+        self.write_result(step_id, output_key, output, exports, None, true)
     }
 
     fn write_result(
@@ -6917,8 +6914,8 @@ impl CheckpointLog {
 
     /// 已完成的不同 step 数（返工重跑不重复计）。
     /// 扇出元素单独落盘，不计入「已完成 step」——step 仍等整波收齐。
-    fn record_fan_out_item(&self, step_id: &str, item_id: &str, output: &str, failed: bool) {
-        append_checkpoint(
+    fn record_fan_out_item(&self, step_id: &str, item_id: &str, output: &str, failed: bool) -> std::io::Result<()> {
+        write_checkpoint_line(
             &self.cwd,
             &self.wf_id,
             &CheckpointRecord::FanOutItem {
@@ -6931,7 +6928,8 @@ impl CheckpointLog {
                 failed: Some(failed),
                 finished_at: now_secs(),
             },
-        );
+            true,
+        )
     }
 
     /// Persist terminal failure diagnostics without changing completion count.
@@ -6941,8 +6939,8 @@ impl CheckpointLog {
         role: Option<&str>,
         reason: &str,
         tokens_used: Option<u64>,
-    ) {
-        append_checkpoint(
+    ) -> std::io::Result<()> {
+        write_checkpoint_line(
             &self.cwd,
             &self.wf_id,
             &CheckpointRecord::Failure {
@@ -6953,7 +6951,8 @@ impl CheckpointLog {
                 tokens_used,
                 failed_at: now_secs(),
             },
-        );
+            true,
+        )
     }
 
     fn completed(&self) -> usize {
@@ -12742,7 +12741,8 @@ async fn run_workflow_inner(
             ),
         });
     } else {
-        append_checkpoint(&ctx.cwd, &wf_id, &meta);
+        write_checkpoint_line(&ctx.cwd, &wf_id, &meta, true)
+            .map_err(|error| format!("工作流检查点创建失败：{error}"))?;
         if let Some(policy) = policy {
             write_checkpoint_line(&ctx.cwd, &wf_id, &policy, true)
                 .map_err(|error| format!("无法保存工作流恢复策略：{error}"))?;
@@ -12750,15 +12750,15 @@ async fn run_workflow_inner(
     }
     // Neither parent binding may refer to a partially inherited checkpoint.
     if let Some(link) = &nested_link {
-        crate::step_journal::save_nested_link(&ctx.cwd, &link.root, &link.key, &wf_id);
-        append_checkpoint(&ctx.cwd, &link.parent, &CheckpointRecord::Nested {
+        write_checkpoint_line(&ctx.cwd, &link.parent, &CheckpointRecord::Nested {
             wf_id: link.parent.clone(),
             step_id: link.step.clone(),
             binding: NestedCheckpoint {
                 child_wf_id: wf_id.clone(),
                 input_digest: Some(link.input_digest.clone()),
             },
-        });
+        }, true).map_err(|error| format!("嵌套工作流检查点绑定失败：{error}"))?;
+        crate::step_journal::save_nested_link(&ctx.cwd, &link.root, &link.key, &wf_id);
     }
     if !choice_recoveries.is_empty() {
         let checkpoint = load_checkpoint(&ctx.cwd, &wf_id)?;
@@ -12932,6 +12932,13 @@ async fn run_workflow_inner(
             });
             Err(summary)
         }
+        WfOutcome::CheckpointError(error) => {
+            let summary = format!("工作流检查点写入失败，已停止后续派发。请先核对已执行的操作（wf_id={wf_id}）：{error}");
+            let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
+                name, wf_id: wf_id.clone(), status: "failed".into(), summary: summary.clone(),
+            });
+            Err(summary)
+        }
         WfOutcome::Failed(failure) => {
             if failure.review_pause {
                 answer_log.review_pause.lock().get_or_insert_with(|| failure.reason.clone());
@@ -13092,20 +13099,20 @@ async fn run_workflow_inner(
             // Failure 是终态诊断，不计入 completed，也不会被 resume 抄入
             // 新 checkpoint。step/role 来自执行引擎的结构化上下文，不能
             // 从面向用户的错误文案反向解析。
-            ckpt.record_failure(
+            let saved = ckpt.record_failure(
                 failure.step_id.as_deref(),
                 failure.role.as_deref(),
                 &failure.reason,
                 ctx.token_budget.as_ref().map(|budget| budget.used()),
             );
-            // 失败不丢成果：已完成 step 都落了 checkpoint，消息尾部
-            // 带上进度与 wf_id，manager 可直接用 resume 续跑。
             let total = wf.steps.len() * wf.effective_max_rounds();
-            let msg = format!(
-                "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",
-                failure.reason,
-                ckpt.completed()
-            );
+            let msg = match saved {
+                Ok(()) => format!(
+                    "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",
+                    failure.reason, ckpt.completed()
+                ),
+                Err(error) => format!("{}（失败检查点未能保存，需核对已执行的操作：{error}）", failure.reason),
+            };
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name,
                 wf_id: wf_id.clone(),
@@ -15537,6 +15544,13 @@ async fn run_workflow_serial(
     resume: Option<&CheckpointState>,
     answer_log: &Arc<AnswerLog>,
 ) -> WfOutcome {
+    macro_rules! save_progress {
+        ($write:expr) => {
+            if let Err(error) = $write {
+                return WfOutcome::CheckpointError(error);
+            }
+        };
+    }
     // Advisor 启用时构建 delegate-return 审查引擎（整个 run 共享
     // 一个，仿 controller 的 register_delegate_tool）。有 session
     // 时挂 subsession sink：审查的 LLM 调用也落日志（观测盲区修复）。
@@ -15781,7 +15795,7 @@ async fn run_workflow_serial(
                     Ok(Some(output)) => {
                         last_output = output.clone();
                         if !rework::records_verdict(wf, step) {
-                            ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                            save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &output));
                         }
                         // 确定性产出同样参与 loop_until 返工判定（与模型步
                         // 共用 loop_decision，语义必须保持一致、同步
@@ -15851,7 +15865,7 @@ async fn run_workflow_serial(
                         vars.insert(key.clone(), String::new());
                         keyed.insert(key.clone(), String::new());
                     }
-                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
+                    save_progress!(ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports));
                     idx += 1;
                     continue;
                 }
@@ -15874,7 +15888,7 @@ async fn run_workflow_serial(
                         keyed.insert(key.clone(), output.clone());
                     }
                     if !rework::records_verdict(wf, step) {
-                        ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                        save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &output));
                     }
                     match loop_decision(
                         wf,
@@ -15926,7 +15940,7 @@ async fn run_workflow_serial(
                     && matches!(action, crate::code2book::Action::LoadArticle)
                     && output.starts_with("BOOK_ARTICLE: ")
                 {
-                    ckpt.record_step("publish", Some("published_article"), &output);
+                    save_progress!(ckpt.record_step("publish", Some("published_article"), &output));
                     keyed.insert("published_article".into(), output.clone());
                     let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
                         wf_id: wf_id.to_string(), step_id: "publish".into(),
@@ -15938,12 +15952,8 @@ async fn run_workflow_serial(
                     vars.insert(key.clone(), output.clone());
                     keyed.insert(key.clone(), output.clone());
                 }
-                if wf.name == "book_outline" && step.id == "review_evidence" {
-                    if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &output, true) {
-                        return WfOutcome::step_failed(&step.id, format!("审阅证据未能写入检查点：{error}"));
-                    }
-                } else if !rework::records_verdict(wf, step) {
-                    ckpt.record_step(&step.id, step.output_key.as_deref(), &output);
+                if !rework::records_verdict(wf, step) {
+                    save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &output));
                 }
                 let event = ChatEvent::WorkflowTurn {
                     wf_id: wf_id.to_string(),
@@ -16083,7 +16093,7 @@ async fn run_workflow_serial(
                     keyed.insert(key.clone(), last_output.clone());
                 }
                 if !rework::records_verdict(wf, step) {
-                    ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                    save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
                 }
                 match loop_decision(
                     wf,
@@ -16170,7 +16180,7 @@ async fn run_workflow_serial(
                             vars.insert(key.clone(), last_output.clone());
                             keyed.insert(key.clone(), last_output.clone());
                         }
-                        ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                        save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
                         idx += 1;
                         continue;
                     }
@@ -16349,7 +16359,7 @@ async fn run_workflow_serial(
                             vars.insert(key.clone(), last_output.clone());
                             keyed.insert(key.clone(), last_output.clone());
                         }
-                        ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                        save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
                         idx += 1;
                         continue;
                     }
@@ -16389,15 +16399,7 @@ async fn run_workflow_serial(
                 {
                     Ok((output, exported)) => {
                         let exports = StepExports::capture(wf, step, &vars, &output, Some(&exported));
-                        if wf.name == "learn_loop" && step.id == "doc_review" {
-                            if let Err(error) = ckpt.write_result(
-                                &step.id, step.output_key.as_deref(), &output, exports, None, true,
-                            ) {
-                                return WfOutcome::step_failed(&step.id, format!("无法保存学习文档版本：{error}"));
-                            }
-                        } else {
-                            ckpt.record_result(&step.id, step.output_key.as_deref(), &output, exports);
-                        }
+                        save_progress!(ckpt.record_result(&step.id, step.output_key.as_deref(), &output, exports));
                         // export：子 workflow 的中间产物进父级 vars，
                         // 下游 step 用 {{父级变量名}} 取用。只进 vars
                         // 不进 keyed（见 `WorkflowStepDef::export`）。
@@ -17603,15 +17605,13 @@ async fn run_workflow_serial(
                 if rework::records_verdict(wf, step) {
                     after_save = event;
                 } else {
-                    if let Err(error) = ckpt.write_step(&step.id, step.output_key.as_deref(), &last_output, true) {
-                        return WfOutcome::step_failed(&step.id, format!("步骤结果未能写入检查点：{error}"));
-                    }
+                    save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
                     if let Some(event) = event {
                         let _ = ctx.event_tx.send(event);
                     }
                 }
             } else if !rework::records_verdict(wf, step) {
-                ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output);
+                save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
             }
             if wf.name == "book_outline" && step.id == "review"
                 && vars.get("outline_draft").and_then(|draft| crate::code2book::outline_review_for(draft, &last_output))
@@ -18942,6 +18942,15 @@ async fn run_workflow_dag(
             let mut completed_branches = Vec::new();
             // outline 开跑前的引擎返工单。模型改成 FULL 时，本 wave 收口前写回。
             let mut feedback_guards: Vec<EngineFeedbackGuard> = Vec::new();
+            macro_rules! save_wave {
+                ($write:expr) => {
+                    if let Err(error) = $write {
+                        set.abort_all();
+                        restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
+                        return WfOutcome::CheckpointError(error);
+                    }
+                };
+            }
             for &idx in wave {
                 if done_steps.contains(wf.steps[idx].id.as_str()) || settled.contains(&idx) {
                     continue;
@@ -18959,7 +18968,7 @@ async fn run_workflow_dag(
                     });
                     let exports = StepExports::capture(wf, step, &vars, "", None);
                     outputs.insert(step.id.clone(), String::new());
-                    ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports);
+                    save_wave!(ckpt.record_result(&step.id, step.output_key.as_deref(), "", exports));
                     continue;
                 }
                 if wf.name == "doc_review_loop" && wf.steps[idx].id == "outline" {
@@ -18974,11 +18983,11 @@ async fn run_workflow_dag(
                             let _ = ctx.event_tx.send(ChatEvent::Status {
                                 message: format!("[workflow '{}'] {note}", wf.name),
                             });
-                            ckpt.record_step(
+                            save_wave!(ckpt.record_step(
                                 &wf.steps[idx].id,
                                 wf.steps[idx].output_key.as_deref(),
                                 &note,
-                            );
+                            ));
                             outputs.insert(wf.steps[idx].id.clone(), note);
                             wave_results.push(idx);
                             continue;
@@ -19082,11 +19091,11 @@ async fn run_workflow_dag(
                 }
                 if patch_skipped {
                     let note = "MODE: PATCH 没有点名的章节、或本阶段负责的节对所有章都已省略，引擎未派发 writer。".to_string();
-                    ckpt.record_step(
+                    save_wave!(ckpt.record_step(
                         &wf.steps[idx].id,
                         wf.steps[idx].output_key.as_deref(),
                         &note,
-                    );
+                    ));
                     outputs.insert(wf.steps[idx].id.clone(), note);
                     wave_results.push(idx);
                     continue;
@@ -19102,7 +19111,7 @@ async fn run_workflow_dag(
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     let step = &wf.steps[idx];
-                    ckpt.record_step(&step.id, step.output_key.as_deref(), &joined);
+                    save_wave!(ckpt.record_step(&step.id, step.output_key.as_deref(), &joined));
                     outputs.insert(step.id.clone(), joined);
                     wave_results.push(idx);
                     continue;
@@ -19274,7 +19283,7 @@ async fn run_workflow_dag(
                     Ok(Ok((step_idx, step_id, output_key, out, exported, item_label, failed))) => {
                         if let Some(&expected) = fan_out_expected.get(&step_idx) {
                             if !item_label.is_empty() {
-                                ckpt.record_fan_out_item(&step_id, &item_label, &out, failed);
+                                save_wave!(ckpt.record_fan_out_item(&step_id, &item_label, &out, failed));
                                 if failed {
                                     rejected_files.entry(step_idx).or_default().insert(item_label.clone());
                                     *fan_out_failures.entry(step_idx).or_default() += 1;
@@ -19305,7 +19314,7 @@ async fn run_workflow_dag(
                             }
                             got.sort_by_key(|(id, _)| fan_out_order[&step_idx].get(id).copied());
                             let joined = got.iter().map(|(_, output)| output.as_str()).collect::<Vec<_>>().join("\n\n");
-                            ckpt.record_step(&step_id, output_key.as_deref(), &joined);
+                            save_wave!(ckpt.record_step(&step_id, output_key.as_deref(), &joined));
                             completed_branches.push((step_id.clone(), None));
                             outputs.insert(step_id, joined);
                             wave_results.push(step_idx);
@@ -19316,8 +19325,8 @@ async fn run_workflow_dag(
                             // A model-only gate commits its result with the navigation
                             // decision once all siblings have joined.
                             if !rework::records_verdict(wf, &wf.steps[step_idx]) {
-                                ckpt.record_result(&step_id, output_key.as_deref(), &out,
-                                    StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported)));
+                                save_wave!(ckpt.record_result(&step_id, output_key.as_deref(), &out,
+                                    StepExports::capture(wf, &wf.steps[step_idx], &vars, &out, Some(&exported))));
                                 completed_branches.push((step_id.clone(), None));
                             }
                             if !exported.is_empty() {
@@ -19349,15 +19358,15 @@ async fn run_workflow_dag(
                             }
                         };
                         if !item_id.is_empty() {
-                            ckpt.record_fan_out_item(&step_id, &item_id, &reason, true);
+                            save_wave!(ckpt.record_fan_out_item(&step_id, &item_id, &reason, true));
                         } else if stopping {
-                            append_checkpoint(&ctx.cwd, wf_id, &CheckpointRecord::BranchRetry {
+                            save_wave!(write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::BranchRetry {
                                 wf_id: wf_id.into(),
                                 feedback: CheckpointFailure {
                                     step_id: Some(step_id), role: None, reason,
                                     tokens_used: None, failed_at: now_secs(),
                                 },
-                            });
+                            }, true));
                             continue;
                         }
                         if !stopping {
@@ -25739,6 +25748,62 @@ output_key = "out_c"
 
     /// checkpoint 写入：2-step workflow 跑完 → jsonl = meta + 2 条 step 记录，
     /// 字段齐全（workflow_name/topic/step_id/output_key/output/finished_at）。
+    #[test]
+    fn missing_checkpoint_cannot_be_recreated_by_a_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = CheckpointLog::new(dir.path(), "wf-missing", "test", "topic", [], None);
+        let path = checkpoint_path(dir.path(), &log.wf_id);
+        std::fs::remove_file(&path).unwrap();
+        assert!(log.record_step("draft", None, "draft").is_err());
+        assert_eq!(log.completed(), 0);
+        assert!(log.record_fan_out_item("parts", "a", "draft", false).is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_write_failure_stops_before_downstream_dispatch() {
+        for mode in ["serial", "dag", "fan_out"] {
+            let mut wf: WorkflowDef = toml::from_str(r#"
+name = "checkpoint_io"
+[[steps]]
+id = "produce"
+role = "worker"
+task = "produce"
+output_key = "draft"
+[steps.fan_out]
+file = "items.json"
+[[steps]]
+id = "consume"
+role = "worker"
+task = "consume {{draft}}"
+depends_on = ["produce"]
+"#).unwrap();
+            if mode != "fan_out" { wf.steps[0].fan_out = None; }
+            if mode == "serial" { wf.steps[1].depends_on.clear(); }
+            wf.validate().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path();
+            std::fs::write(cwd.join("items.json"), r#"{"knowledge_points":[{"id":"a"}]}"#).unwrap();
+            let runs = checkpoint_dir(cwd);
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+                // Keep the original file for inspection and force subsequent appends to fail.
+                for path in std::fs::read_dir(&runs).unwrap().flatten().map(|e| e.path()) {
+                    if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                        std::fs::rename(&path, path.with_extension("before")).unwrap();
+                        std::fs::create_dir(&path).unwrap();
+                    }
+                }
+                ResponseTemplate::new(200).set_body_string(openai_body("draft"))
+            }).mount(&server).await;
+            let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
+            let result = run_workflow(&wf, "topic", &ctx).await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 1, "{mode}: {result:?}");
+            let error = result.unwrap_err();
+            assert!(error.contains("检查点") && !error.contains("可用 resume"), "{mode}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn checkpoint_written_per_step() {
         let server = wiremock::MockServer::start().await;
@@ -26221,8 +26286,8 @@ task = "JOIN {{recovered}} {{saved_peer}}"
         let cwd = tempfile::tempdir().unwrap();
         let wf_id = "wf-old_peer-100";
         let log = CheckpointLog::new(cwd.path(), wf_id, &wf.name, "saved_peer=initial", [], None);
-        log.record_step("prep", None, "prepared");
-        log.record_step("peer", Some("saved_peer"), "peer kept");
+        log.record_step("prep", None, "prepared").unwrap();
+        log.record_step("peer", Some("saved_peer"), "peer kept").unwrap();
         append_checkpoint(cwd.path(), wf_id, &CheckpointRecord::Failure {
             wf_id: wf_id.into(), step_id: Some("failed".into()), role: None,
             reason: "interrupted".into(), tokens_used: None, failed_at: 0,
@@ -26252,7 +26317,7 @@ task = "JOIN {{recovered}} {{saved_peer}}"
         // through a second snapshot without leaking either into the join.
         let id = "wf-old_peer-200";
         let log = CheckpointLog::new(cwd.path(), id, &wf.name, "topic", [], None);
-        log.record_step("prep", None, "prepared");
+        log.record_step("prep", None, "prepared").unwrap();
         append_checkpoint(cwd.path(), id, &CheckpointRecord::BranchRetry {
             wf_id: id.into(),
             feedback: CheckpointFailure {
@@ -26263,7 +26328,7 @@ task = "JOIN {{recovered}} {{saved_peer}}"
         let copy = CheckpointLog::resume_for_test(
             cwd.path(), "wf-old_peer-201", &load_checkpoint(cwd.path(), id).unwrap(),
         );
-        copy.record_failure(Some("peer"), Some("worker"), "second correction", None);
+        copy.record_failure(Some("peer"), Some("worker"), "second correction", None).unwrap();
         let retry = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("done")))
@@ -26826,9 +26891,9 @@ workflow = "child"
         let wf = load_workflow("book_outline", cwd).unwrap();
         for id in ["wf-book_outline-1", "wf-book_outline-2"] {
             let child = CheckpointLog::new(cwd, id, &wf.name, "jemalloc", [], Some("original".into()));
-            child.record_step("survey", Some("survey"), "source");
-            child.record_step("survey", Some("survey"), "updated");
-            child.record_failure(Some("draft"), Some("writer"), "invalid draft", None);
+            child.record_step("survey", Some("survey"), "source").unwrap();
+            child.record_step("survey", Some("survey"), "updated").unwrap();
+            child.record_failure(Some("draft"), Some("writer"), "invalid draft", None).unwrap();
         }
         let mut parent = CheckpointFailure {
             step_id: Some("outline".into()), role: None, tokens_used: None,
@@ -27364,10 +27429,10 @@ output_key = "report"
         let (ctx, _rx) = test_ctx_at(test_config_at(&server.uri()), cwd.to_owned());
         let id = "wf-completed";
         let log = CheckpointLog::new(cwd, id, &wf.name, "suffix=txt", vec![], None);
-        log.record_step("seed", Some("folder"), "out");
-        log.record_step("peer", Some("suffix"), "other");
-        log.record_step("detail", Some("collected"), "A\n\nB");
-        log.record_step("summary", Some("report"), "original");
+        log.record_step("seed", Some("folder"), "out").unwrap();
+        log.record_step("peer", Some("suffix"), "other").unwrap();
+        log.record_step("detail", Some("collected"), "A\n\nB").unwrap();
+        log.record_step("summary", Some("report"), "original").unwrap();
         let (_, same) = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap();
         assert_eq!(same["report"], "original");
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -27391,15 +27456,15 @@ output_key = "report"
         }
         let id = "wf-generic";
         let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
-        log.record_step("seed", Some("folder"), "out");
+        log.record_step("seed", Some("folder"), "out").unwrap();
         let vars = HashMap::from([("folder".to_string(), "out".to_string())]);
         let items = load_fan_out_items(wf.steps[1].fan_out.as_ref().unwrap(), &vars, cwd).unwrap();
         write_checkpoint_line(cwd, id, &CheckpointRecord::FanOutInput {
             wf_id: id.into(), step_id: "detail".into(),
             digest: crate::step_journal::parallel_input_digest(&items),
         }, true).unwrap();
-        log.record_step("peer", Some("suffix"), "other");
-        log.record_step("detail", Some("collected"), "A\n\nB");
+        log.record_step("peer", Some("suffix"), "other").unwrap();
+        log.record_step("detail", Some("collected"), "A\n\nB").unwrap();
         std::fs::write(out.join("items.json"), r#"{"knowledge_points":[{"id":"b"},{"id":"a"}]}"#).unwrap();
         let err = run_workflow_inner(&wf, "", &ctx, Some(id), None, None).await.unwrap_err();
         assert!(err.contains("扇出输入已变化"), "{err}");
@@ -27435,9 +27500,9 @@ tolerate_failures = true
         std::fs::write(cwd.join("out/c.txt"), "  \n").unwrap();
         std::fs::write(cwd.join("out/d.txt"), [0xff]).unwrap();
         let log = CheckpointLog::new(cwd, "wf-original", &wf.name, "topic", vec![], None);
-        log.record_step("seed", None, "seeded");
-        log.record_fan_out_item("detail", "b", "failure", true);
-        log.record_fan_out_item("detail", "e", "deleted", false);
+        log.record_step("seed", None, "seeded").unwrap();
+        log.record_fan_out_item("detail", "b", "failure", true).unwrap();
+        log.record_fan_out_item("detail", "e", "deleted", false).unwrap();
         let state = load_checkpoint(cwd, "wf-original").unwrap();
         CheckpointLog::resume_for_test(cwd, "wf-copy", &state);
 
@@ -27557,7 +27622,7 @@ skip_fresh = "tasks/{{item_id}}.json"
         let cwd = dir.path();
         let id = "wf-legacy_items-1";
         let log = CheckpointLog::new(cwd, id, "legacy_items", "topic", vec![], None);
-        log.record_fan_out_item("parts", "a", "initial", false);
+        log.record_fan_out_item("parts", "a", "initial", false).unwrap();
         let marker = "FAN_OUT_ITEM_FAILED a: failed";
         write_checkpoint_line(cwd, id, &CheckpointRecord::FanOutItem {
             wf_id: id.into(),
@@ -27573,7 +27638,7 @@ skip_fresh = "tasks/{{item_id}}.json"
         assert!(state.fan_out["parts"].is_empty());
         assert!(state.failed_fan_out["parts"].contains_key("a"));
 
-        log.record_fan_out_item("parts", "a", marker, false);
+        log.record_fan_out_item("parts", "a", marker, false).unwrap();
         let state = load_checkpoint(cwd, id).unwrap();
         assert_eq!(state.fan_out["parts"][0].1, marker);
         assert!(state.failed_fan_out["parts"].is_empty());
@@ -28067,14 +28132,14 @@ max_iterations = 3
             wf_id: id.into(), step_id: "parts".into(),
             digest: crate::step_journal::parallel_input_digest(&items),
         }, true).unwrap();
-        log.record_fan_out_item("parts", "a", "old-a", false);
-        log.record_fan_out_item("parts", "b", "old-b", false);
-        log.record_step("parts", Some("draft"), "old-a\n\nold-b");
+        log.record_fan_out_item("parts", "a", "old-a", false).unwrap();
+        log.record_fan_out_item("parts", "b", "old-b", false).unwrap();
+        log.record_step("parts", Some("draft"), "old-a\n\nold-b").unwrap();
         loop_decision(
             &wf, &wf.steps[1], "VERDICT: REJECT\nfirst-fix", &log,
             &HashMap::new(), &None, &ctx, "topic", None,
         ).await.unwrap();
-        log.record_fan_out_item("parts", "a", "second-a", false);
+        log.record_fan_out_item("parts", "a", "second-a", false).unwrap();
 
         // A crash leaves a mix of old and new results for the same item IDs.
         std::fs::write(&file, original.replace(r#""a""#, r#""a","value":2"#)).unwrap();
@@ -28179,8 +28244,8 @@ loop_back_to = "draft"
             wf_id: id.into(), digest: parallel_policy(&wf),
             inherited_tools: Some(parallel_role_tools(&wf, &config)),
         }, true).unwrap();
-        log.record_step("draft", Some("draft"), "old");
-        log.record_step("peer", Some("peer"), "preserved");
+        log.record_step("draft", Some("draft"), "old").unwrap();
+        log.record_step("peer", Some("peer"), "preserved").unwrap();
         loop_decision(
             &wf, &wf.steps[2], "VERDICT: REJECT\ninspect draft.txt",
             &log, &HashMap::new(), &None, &ctx, "topic", None,
@@ -29299,7 +29364,7 @@ task = "draft"
 "#).unwrap();
         let root = "wf-staged_resume-100";
         let checkpoint = CheckpointLog::new(cwd.path(), root, "staged_resume", "draft", [], None);
-        checkpoint.record_step("draft", None, "accepted");
+        checkpoint.record_step("draft", None, "accepted").unwrap();
         let (ctx, _) = test_ctx_at(test_config_at(&server.uri()), cwd.path().into());
         let staging = crate::staging::Staging::new(cwd.path(), root);
         let tm = crate::controller::build_tool_manager_at(cwd.path(), &["write".into()]).await.unwrap();
@@ -31171,7 +31236,7 @@ max_iterations = 2
                 let log = CheckpointLog::new(&ctx.cwd, "wf-two-gates", &wf.name, "测试", vec![], None);
                 for (idx, output) in [0, 1, 0, 1, 2, 0, 1, 0, 1].into_iter().take(start).zip(replies) {
                     if idx == 0 {
-                        log.record_step("implement", Some("impl"), output);
+                        log.record_step("implement", Some("impl"), output).unwrap();
                     } else {
                         loop_decision(
                             &wf, &wf.steps[idx], output, &log, &HashMap::new(), &None, &ctx, "测试", None,
@@ -31226,7 +31291,7 @@ max_iterations = 2
         gate.loop_back_routes.insert("FIX".into(), "implement".into());
         let log = CheckpointLog::new(&ctx.cwd, "wf-first", &wf.name, "测试", vec![], None);
         for feedback in ["FIX 第一处", "FIX 第二处"] {
-            log.record_step("implement", Some("impl"), "草稿");
+            log.record_step("implement", Some("impl"), "草稿").unwrap();
             loop_decision(
                 &wf, &wf.steps[1], feedback, &log, &HashMap::new(), &None, &ctx, "测试", None,
             ).await.unwrap();
@@ -31255,7 +31320,7 @@ max_iterations = 2
         let wf = loop_wf(3);
         let id = "wf-repair-guard";
         let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "原主题", vec![], None);
-        log.record_step("implement", Some("impl"), "草稿");
+        log.record_step("implement", Some("impl"), "草稿").unwrap();
         loop_decision(
             &wf, &wf.steps[1], "FAIL", &log, &HashMap::new(), &None, &ctx, "原主题", None,
         ).await.unwrap();
@@ -31304,7 +31369,7 @@ max_iterations = 2
             let id = format!("wf-learn-{gate}");
             let log = CheckpointLog::new(cwd, &id, &wf.name, "topic", vec![], None);
             for step in wf.steps.iter().take_while(|s| s.id != gate) {
-                log.record_step(&step.id, step.output_key.as_deref(), "previous");
+                log.record_step(&step.id, step.output_key.as_deref(), "previous").unwrap();
             }
             let step = wf.steps.iter().find(|s| s.id == gate).unwrap();
             assert_eq!(step.loop_no_release_on.as_deref(), Some(failure));
@@ -31318,7 +31383,7 @@ max_iterations = 2
             assert_eq!(state.loop_iters[gate].total, 1);
             assert_eq!(jump.restore_feedback(&wf, &state, &mut HashMap::new()).unwrap(), text);
             let copy = CheckpointLog::resume_for_test(cwd, &format!("{id}-copy"), &state);
-            copy.record_step("doc_review", Some("doc_review_out"), "revised");
+            copy.record_step("doc_review", Some("doc_review_out"), "revised").unwrap();
             let revised = load_checkpoint(cwd, &format!("{id}-copy")).unwrap();
             assert!(rework::serial_reservation(&wf, &revised).unwrap()
                 .restore_feedback(&wf, &revised, &mut HashMap::new()).is_none());
@@ -31341,12 +31406,12 @@ max_iterations = 2
         let log = CheckpointLog::new(cwd, id, "learn_loop", "topic", vec![], None);
         let mut ledger = serde_json::json!({"round": 0});
         let mut reading = ReadingRevision::default();
-        log.record_step("doc_review", None, "draft");
+        log.record_step("doc_review", None, "draft").unwrap();
         reading.completed("doc_review");
         assert_eq!(reading.confirm(cwd, &mut ledger).unwrap(), 1);
-        log.record_step("read_confirm", None, "ok");
-        log.record_step("quiz", None, "QUIZ_FAIL");
-        log.record_step("doc_review", None, "revised");
+        log.record_step("read_confirm", None, "ok").unwrap();
+        log.record_step("quiz", None, "QUIZ_FAIL").unwrap();
+        log.record_step("doc_review", None, "revised").unwrap();
         // Crash before read_confirm runs, then again with the prompt open.
         let state = load_checkpoint(cwd, id).unwrap();
         for _ in 0..2 {
@@ -31365,8 +31430,8 @@ max_iterations = 2
         let (ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
         let check = wf.steps.iter().find(|step| step.id == "check").unwrap();
         let log = CheckpointLog::new(cwd, "wf-check", &wf.name, "topic", vec![], None);
-        log.record_step("survey", Some("survey"), "survey");
-        log.record_step("draft", Some("outline_draft"), "draft");
+        log.record_step("survey", Some("survey"), "survey").unwrap();
+        log.record_step("draft", Some("outline_draft"), "draft").unwrap();
         let rejected = "VERDICT: REJECT\n章节标题重复";
         loop_decision(
             &wf, check, rejected, &log, &HashMap::new(), &None, &ctx, "topic", None,
@@ -31378,7 +31443,7 @@ max_iterations = 2
         assert_eq!(jump.restore_feedback(&wf, &state, &mut HashMap::new()).unwrap(), rejected);
         let copy = CheckpointLog::resume_for_test(cwd, "wf-check-copy", &state);
         assert_eq!(copy.progress("check").total, 1);
-        copy.record_step("draft", Some("outline_draft"), "corrected");
+        copy.record_step("draft", Some("outline_draft"), "corrected").unwrap();
         let state = load_checkpoint(cwd, "wf-check-copy").unwrap();
         assert!(rework::serial_reservation(&wf, &state).is_none());
     }
@@ -31417,7 +31482,7 @@ max_iterations = 2
         let wf = loop_wf(3);
         let id = "wf-torn";
         let log = CheckpointLog::new(cwd, id, &wf.name, "topic", vec![], None);
-        log.record_step("implement", Some("impl"), "draft");
+        log.record_step("implement", Some("impl"), "draft").unwrap();
         let path = checkpoint_path(cwd, id);
         let prefix = std::fs::read(&path).unwrap();
         loop_decision(
@@ -31477,7 +31542,7 @@ max_iterations = 2
         let wf = loop_wf(2);
         let id = "wf-loop_demo-1";
         let log = CheckpointLog::new(&ctx.cwd, id, &wf.name, "测试", vec![], None);
-        log.record_step("implement", Some("impl"), "旧稿");
+        log.record_step("implement", Some("impl"), "旧稿").unwrap();
         let rejection = "VERDICT: FAIL\n补上边界测试";
         let nav = loop_decision(
             &wf, &wf.steps[1], rejection, &log, &HashMap::new(), &None, &ctx, "测试", None,
@@ -31494,7 +31559,7 @@ max_iterations = 2
         assert!(bodies_containing(&first, "旧稿").is_empty());
 
         // Crash one step later. Keep the revision and resume at review.
-        log.record_step("implement", Some("impl"), "落盘修订");
+        log.record_step("implement", Some("impl"), "落盘修订").unwrap();
         run_workflow_resume(&wf, "", &ctx, id).await.unwrap();
         let all = server.received_requests().await.unwrap();
         let second = &all[first.len()..];
@@ -37708,7 +37773,7 @@ task = "TAIL_STEP"
             None,
         );
         for (id, key, output) in steps {
-            log.record_step(id, *key, output);
+            log.record_step(id, *key, output).unwrap();
         }
     }
 
@@ -39361,9 +39426,9 @@ output_key = "result"
         let root = dir.path();
         let ctx = ctx_at(&server.uri(), root.to_owned());
         let log = CheckpointLog::new(root, "wf-original", &wf.name, "topic", vec![], None);
-        log.record_step("audit", Some("evidence"), "old evidence");
-        log.record_step("review", Some("result"), "old approval");
-        log.record_failure(Some("audit"), Some("worker"), "missing symbol", None);
+        log.record_step("audit", Some("evidence"), "old evidence").unwrap();
+        log.record_step("review", Some("result"), "old approval").unwrap();
+        log.record_failure(Some("audit"), Some("worker"), "missing symbol", None).unwrap();
         run_workflow_resume(&wf, "", &ctx, "wf-original").await.unwrap();
         let path = std::fs::read_dir(checkpoint_dir(root)).unwrap().flatten()
             .map(|entry| entry.path())
