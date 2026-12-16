@@ -5900,6 +5900,10 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_paths: Option<Vec<String>>,
     },
+    TimeoutReceipt {
+        wf_id: String,
+        receipt: crate::pending_ask::TimeoutReceipt,
+    },
     /// Direct child of a running step. A subsequent Step closes this binding.
     Nested {
         wf_id: String,
@@ -6166,6 +6170,7 @@ pub struct CheckpointState {
     retry_pending: BTreeSet<String>,
     branch_retries: HashMap<String, CheckpointFailure>,
     retry_feedback: Option<CheckpointFailure>,
+    pub(crate) timeout_receipt: Option<crate::pending_ask::TimeoutReceipt>,
     pub(crate) recovery_source: Option<crate::pending_ask::RecoverySource>,
     /// Meta 里的 session。旧文件没有这一栏。
     session_id: Option<String>,
@@ -6385,6 +6390,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             path.display()
         )
     })?;
+    let mut timeout_receipt = None;
     let mut meta = None;
     let mut completed = Vec::new();
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -6424,6 +6430,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         };
         let owner = match &rec {
             CheckpointRecord::Meta { wf_id, .. } | CheckpointRecord::Step { wf_id, .. }
+            | CheckpointRecord::TimeoutReceipt { wf_id, .. }
             | CheckpointRecord::BranchRetry { wf_id, .. }
             | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
@@ -6437,6 +6444,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             return Err(format!("checkpoint '{wf_id}' line {}: run ID mismatch", lineno + 1));
         }
         match rec {
+            CheckpointRecord::TimeoutReceipt { receipt, .. } => timeout_receipt = Some(receipt),
             CheckpointRecord::Nested { step_id, binding, .. } => {
                 validate_checkpoint_id(&binding.child_wf_id)?;
                 nested.insert(step_id, binding);
@@ -6618,6 +6626,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         retry_pending,
         retry_feedback,
         last_failure,
+        timeout_receipt,
         recovery_source,
         session_id,
         artifact_paths,
@@ -6926,6 +6935,15 @@ pub fn record_answer_for_run(
         },
         true,
     )
+}
+
+pub(crate) fn record_timeout_receipt(
+    cwd: &Path, wf_id: &str, receipt: crate::pending_ask::TimeoutReceipt,
+) -> std::io::Result<()> {
+    validate_checkpoint_id(wf_id).map_err(std::io::Error::other)?;
+    write_checkpoint_line(cwd, wf_id, &CheckpointRecord::TimeoutReceipt {
+        wf_id: wf_id.into(), receipt,
+    }, true)
 }
 
 /// Per-run checkpoint writer shared by both engines. Bundles the file
@@ -12548,14 +12566,14 @@ async fn run_workflow_inner(
     // the same workflow, and carry over its completed steps.
     let mut resume: Option<CheckpointState> = None;
     let mut topic = topic.to_string();
-    let mut choice_recoveries = Vec::new();
+    let mut decisions = crate::pending_ask::ResumeDecisions::default();
     let mut reconciled_command_step = None;
     let mut verified_write_steps = std::collections::HashSet::new();
     let mut resumed_staging = None;
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
-            choice_recoveries = crate::pending_ask::resume_choices(
+            decisions = crate::pending_ask::resume_decisions(
                 &ctx.cwd, ctx.session_id.as_deref(), rid, &state,
             )?;
         }
@@ -12596,21 +12614,15 @@ async fn run_workflow_inner(
         if ctx.root_wf_id.is_none() {
             reconciled_command_step = validate_reconciled_command(&ctx.cwd, rid, wf, &state, &topic)?;
             verified_write_steps = prepare_nonpublication_tool_effects(&ctx.cwd, rid, wf, &state, &topic)?;
-            if let Some(session_id) = ctx.session_id.as_deref() {
-                if let Some(approved_step) =
-                    crate::pending_ask::verified_step_for_resume(&ctx.cwd, session_id, rid)
-                {
-                    if !verified_write_steps.contains(&approved_step) {
-                        return Err("已核实写入的步骤或工具配置已变化，无法续跑".into());
-                    }
-                }
-                if choice_recoveries.iter().any(|rec| rec.timeout.is_some()) {
-                    state.last_failure = None;
-                }
-                for rec in &choice_recoveries {
-                    if let Some(answer) = rec.answer.as_ref().filter(|_| rec.timeout.is_none()) {
-                        state.answers.entry(rec.question.clone()).or_insert_with(|| answer.clone());
-                    }
+            if !decisions.verified_steps.is_subset(&verified_write_steps) {
+                return Err("已核实写入的步骤或工具配置已变化，无法续跑".into());
+            }
+            if decisions.answers.iter().any(|rec| rec.timeout.is_some()) {
+                state.last_failure = None;
+            }
+            for rec in &decisions.answers {
+                if let Some(answer) = rec.answer.as_ref().filter(|_| rec.timeout.is_none()) {
+                    state.answers.entry(rec.question.clone()).or_insert_with(|| answer.clone());
                 }
             }
         }
@@ -12660,15 +12672,12 @@ async fn run_workflow_inner(
         }
         resume = Some(state);
     }
-    if let Some((rid, session_id)) = resume_wf_id.zip(ctx.session_id.as_deref()) {
-        if crate::pending_ask::is_parallel_resume(&ctx.cwd, session_id, rid)
-            && resume.as_ref().is_none_or(|state| {
-                state.topic != topic || !parallel_checkpoint_can_resume(wf, state, &ctx.merged)
-            })
-        {
-            return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
-        }
+    if decisions.parallel && resume.as_ref().is_none_or(|state| {
+        state.topic != topic || !parallel_checkpoint_can_resume(wf, state, &ctx.merged)
+    }) {
+        return Err("并行工作流的主题或只读执行条件已变化，无法安全续跑".into());
     }
+    let choice_recoveries = decisions.answers;
     let name = wf.name.clone();
     let wf_id = format!(
         "wf-{}-{}",
@@ -30021,11 +30030,42 @@ hard_timeout_secs = 1
             .unwrap();
         assert!(crate::pending_ask::load_for_session(dir.path(), session_id)[0]
             .event_json.contains("inspect previous step"));
+        let path = dir.path().join(".latte/pending-asks").join(format!("{}.json", pending.choice_id));
+        let original = std::fs::read(&path).unwrap();
+        let mut fabricated: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        fabricated["answer"] = serde_json::json!("continue");
+        std::fs::write(&path, serde_json::to_vec(&fabricated).unwrap()).unwrap();
+        let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        std::fs::write(&path, &original).unwrap();
         crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "continue").unwrap();
+        // A crash between the checkpoint write and UI update must not let
+        // a conflicting answer replace the committed one.
+        std::fs::write(&path, original).unwrap();
+        assert!(crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "abort").is_err());
+        crate::pending_ask::accept_answer(dir.path(), &pending.choice_id, None, "continue").unwrap();
+        let accepted = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        let mut altered: serde_json::Value = serde_json::from_slice(&accepted).unwrap();
+        altered["timeout"]["parallel_resume"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
+        assert!(error.contains("超时"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        std::fs::write(&path, accepted).unwrap();
         let response = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap();
         assert_eq!(response, "review complete");
         assert!(crate::pending_ask::load(dir.path(), &pending.choice_id).unwrap().recovery_done);
         assert!(crate::pending_ask::timeout_resume_block(dir.path(), session_id, &pending.wf_id).is_some());
+        let mut moved = crate::pending_ask::load(dir.path(), &pending.choice_id).unwrap();
+        let state = load_checkpoint(dir.path(), &moved.wf_id).unwrap();
+        let check = || crate::pending_ask::resume_choices(dir.path(), Some(session_id), &moved.wf_id, &state);
+        assert!(check().unwrap().is_empty());
+        moved.timeout.as_mut().unwrap().parallel_resume = true;
+        std::fs::write(&path, serde_json::to_vec(&moved).unwrap()).unwrap();
+        assert!(check().unwrap_err().contains("超时"));
         ctx.session_id = None;
         let error = run_workflow_resume(&wf, "review", &ctx, &pending.wf_id).await.unwrap_err();
         assert!(error.contains("已有后继运行"), "{error}");
@@ -30081,6 +30121,12 @@ hard_timeout_secs = 1
         assert_eq!(budget("beta", "reviewer"), None);
         assert_eq!(budget("idle", "writer"), None);
         assert_eq!(budget("cancelled", "writer"), None);
+        let state = load_checkpoint(cwd, id).unwrap();
+        let path = cwd.join(".latte/pending-asks").join(format!("{}.json", pending[0].choice_id));
+        let mut altered = serde_json::to_value(&records[0]).unwrap();
+        altered["timeout"]["additional_step_retries"][0]["budget_secs"] = serde_json::json!(9999);
+        std::fs::write(path, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(crate::pending_ask::resume_choices(cwd, Some(session), id, &state).unwrap_err().contains("超时"));
         let mut legacy = serde_json::to_value(&records[0]).unwrap();
         legacy["timeout"].as_object_mut().unwrap().remove("additional_step_retries");
         let old = approved_retries(&[serde_json::from_value(legacy).unwrap()]);

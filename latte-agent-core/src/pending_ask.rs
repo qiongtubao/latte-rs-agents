@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepTimeoutRetry {
     pub(crate) workflow: String,
     pub(crate) step: String,
@@ -43,7 +43,7 @@ pub struct StepTimeoutRetry {
     pub(crate) budget_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutDecision {
     pub original_wf_id: String,
     pub can_resume: bool,
@@ -60,6 +60,58 @@ pub struct TimeoutDecision {
     // Keep the first grant in the legacy field for existing decision files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_step_retries: Vec<StepTimeoutRetry>,
+}
+
+// Keep execution grants independent of the UI snapshot. Advisor text can
+// change while a decision is open and never grants permission to resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimeoutReceipt {
+    choice_id: String,
+    session_id: String,
+    created_at: u64,
+    policy: TimeoutDecision,
+    answer: Option<String>,
+}
+
+impl TimeoutReceipt {
+    fn from_record(rec: &PendingAsk) -> Option<Self> {
+        let mut policy = rec.timeout.clone()?;
+        policy.analysis = None;
+        Some(Self {
+            choice_id: rec.choice_id.clone(),
+            session_id: rec.session_id.clone(),
+            created_at: rec.created_at,
+            policy,
+            answer: rec.answer.clone(),
+        })
+    }
+
+    fn matches_policy(&self, rec: &PendingAsk) -> bool {
+        let Some(mut current) = Self::from_record(rec) else { return false };
+        // Manual reconciliation is checked again by accept_answer before
+        // committing a continue decision. Only that transition can enable it.
+        if self.answer.is_none() && !self.policy.can_resume
+            && (self.policy.write_verification_step.is_some() || self.policy.command_review_step.is_some())
+        {
+            current.policy.can_resume = false;
+        }
+        current.answer.clone_from(&self.answer);
+        current == *self
+    }
+
+    fn matches(&self, rec: &PendingAsk) -> bool {
+        self.answer == rec.answer && self.matches_policy(rec)
+    }
+}
+
+fn check_timeout_policy(cwd: &Path, rec: &PendingAsk) -> std::io::Result<Option<TimeoutReceipt>> {
+    let state = crate::workflow::load_checkpoint(cwd, &rec.wf_id).map_err(std::io::Error::other)?;
+    if let Some(receipt) = &state.timeout_receipt {
+        if !receipt.matches_policy(rec) {
+            return Err(std::io::Error::other("超时处置策略与检查点不匹配"));
+        }
+    }
+    Ok(state.timeout_receipt)
 }
 
 /// 一条落盘的挂起阻塞 ask。
@@ -223,6 +275,8 @@ pub(crate) fn persist_timeout(
             additional_step_retries: grants.get(1..).unwrap_or_default().to_vec(),
         }),
     };
+    let receipt = TimeoutReceipt::from_record(&record).expect("timeout record");
+    crate::workflow::record_timeout_receipt(cwd, wf_id, receipt)?;
     write_record(&path, &record)
 }
 
@@ -231,6 +285,7 @@ pub fn verify_timeout_writes(cwd: &Path, choice_id: &str) -> std::io::Result<usi
     let _guard = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
     let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
         .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    check_timeout_policy(cwd, &record)?;
     let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
     let step = timeout.write_verification_step.as_deref()
         .ok_or_else(|| std::io::Error::other("此工作流暂不支持写入核实后续跑"))?;
@@ -256,6 +311,7 @@ pub fn confirm_timeout_command(cwd: &Path, choice_id: &str) -> std::io::Result<(
     let _guard = RECOVERY.lock().unwrap_or_else(|error| error.into_inner());
     let mut record = load(cwd, choice_id).filter(|record| record.answer.is_none())
         .ok_or_else(|| std::io::Error::other("超时决定已处理"))?;
+    check_timeout_policy(cwd, &record)?;
     let timeout = record.timeout.as_mut().ok_or_else(|| std::io::Error::other("无超时决定"))?;
     let step = timeout.command_review_step.as_deref()
         .ok_or_else(|| std::io::Error::other("此超时记录不支持人工处置后续跑"))?;
@@ -289,22 +345,11 @@ pub fn save_timeout_analysis(cwd: &Path, choice_id: &str, analysis: &str) -> std
     write_record(&path_for(cwd, choice_id).expect("loaded choice ID"), &record)
 }
 
-pub(crate) fn verified_step_for_resume(cwd: &Path, session_id: &str, wf_id: &str) -> Option<String> {
-    records_for_session(cwd, session_id).into_iter().find_map(|record| {
-        if record.wf_id == wf_id && record.answer.as_deref() == Some("continue") {
-            record.timeout?.write_verification_step
-        } else {
-            None
-        }
-    })
-}
-
-pub(crate) fn is_parallel_resume(cwd: &Path, session_id: &str, wf_id: &str) -> bool {
-    records_for_session(cwd, session_id).iter().any(|record| {
-        record.wf_id == wf_id
-            && record.answer.as_deref() == Some("continue")
-            && record.timeout.as_ref().is_some_and(|timeout| timeout.parallel_resume)
-    })
+#[derive(Default)]
+pub(crate) struct ResumeDecisions {
+    pub(crate) answers: Vec<PendingAsk>,
+    pub(crate) verified_steps: std::collections::HashSet<String>,
+    pub(crate) parallel: bool,
 }
 
 fn timeout_block(rec: &PendingAsk, wf_id: &str) -> Option<&'static str> {
@@ -333,6 +378,15 @@ pub fn resume_choices(
     wf_id: &str,
     state: &crate::workflow::CheckpointState,
 ) -> Result<Vec<PendingAsk>, String> {
+    Ok(resume_decisions(cwd, session_id, wf_id, state)?.answers)
+}
+
+pub(crate) fn resume_decisions(
+    cwd: &Path,
+    session_id: Option<&str>,
+    wf_id: &str,
+    state: &crate::workflow::CheckpointState,
+) -> Result<ResumeDecisions, String> {
     crate::workflow::validate_checkpoint_id(wf_id)?;
     let records = matching_records(cwd, Some(wf_id), |rec| {
         rec.wf_id == wf_id || rec.timeout.as_ref().is_some_and(|t| t.original_wf_id == wf_id)
@@ -348,11 +402,36 @@ pub fn resume_choices(
         source.verify(cwd, wf_id, state, &records)
             .map_err(|error| format!("无法核实工作流问答转交：{error}"))?;
     }
+    if let Some(receipt) = &state.timeout_receipt {
+        let mut decisions = records.iter().filter(|rec| rec.timeout.as_ref()
+            .is_some_and(|t| t.original_wf_id == wf_id));
+        if !decisions.next().is_some_and(|rec| {
+            rec.wf_id == wf_id && receipt.matches(rec)
+                && rec.recovery_done == (rec.answer.as_deref() == Some("abort"))
+        }) || decisions.next().is_some() {
+            return Err("超时处置记录缺失或与检查点不匹配".into());
+        }
+    }
     if let Some(reason) = records.iter().find_map(|rec| timeout_block(rec, wf_id)) {
         return Err(reason.into());
     }
-    let mut answers = Vec::new();
-    for rec in records.into_iter().filter(|rec| !rec.recovery_done) {
+    let mut decisions = ResumeDecisions::default();
+    for rec in records {
+        if let Some(timeout) = &rec.timeout {
+            if timeout.original_wf_id != wf_id && (state.timeout_receipt.is_some()
+                || state.recovery_source.as_ref().is_some_and(|s| s.timeouts.is_some()))
+                && !state.recovery_source.as_ref().is_some_and(|s| s.choices.contains(&rec.choice_id))
+            {
+                return Err("超时处置记录不属于此检查点".into());
+            }
+            if rec.answer.as_deref() == Some("continue") {
+                decisions.parallel |= timeout.parallel_resume;
+                decisions.verified_steps.extend(timeout.write_verification_step.iter().cloned());
+            }
+        }
+        if rec.recovery_done {
+            continue;
+        }
         if rec.answer.is_none() {
             if !state.has_answer(&rec.question) {
                 return Err("工作流正在等待用户回答，请先在原会话中完成问答".into());
@@ -360,10 +439,10 @@ pub fn resume_choices(
         } else if Some(rec.session_id.as_str()) != session_id {
             return Err("工作流有待恢复的用户决定，请在原会话中续跑".into());
         } else {
-            answers.push(rec);
+            decisions.answers.push(rec);
         }
     }
-    Ok(answers)
+    Ok(decisions)
 }
 
 /// 落盘一条**非阻塞弹框**快照（fire-and-forget 的 ask、`PlanProposed`）。
@@ -434,6 +513,15 @@ pub fn accept_answer(
         {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "该超时操作不可用"));
         }
+        let saved = if rec.answer.is_none() {
+            let receipt = check_timeout_policy(cwd, &rec)?;
+            if receipt.as_ref().and_then(|r| r.answer.as_deref()).is_some_and(|a| a != answer) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "超时决定已提交"));
+            }
+            receipt
+        } else {
+            None
+        };
         if rec.answer.is_none() && answer == "continue" {
             if let Some(step) = &timeout.command_review_step {
                 if crate::tool_effects::reconciled_command_step(cwd, &rec.wf_id)?.as_ref() != Some(step) {
@@ -448,6 +536,12 @@ pub fn accept_answer(
         if rec.answer.is_none() {
             rec.answer = Some(answer.to_string());
             rec.recovery_done = answer == "abort";
+            // If updating the UI file fails, retrying the same decision can
+            // finish the write, but a different decision cannot replace it.
+            if saved.is_none_or(|receipt| receipt.answer.is_none()) {
+                let receipt = TimeoutReceipt::from_record(&rec).expect("timeout record");
+                crate::workflow::record_timeout_receipt(cwd, &rec.wf_id, receipt)?;
+            }
             write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)?;
             if rec.recovery_done {
                 for mut related in records_for_session(cwd, &rec.session_id) {
@@ -508,6 +602,8 @@ pub fn accept_answer(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RecoverySource {
     wf_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeouts: Option<Vec<TimeoutReceipt>>,
     choices: Vec<String>,
 }
 
@@ -515,6 +611,7 @@ impl RecoverySource {
     pub(crate) fn from_records(records: &[PendingAsk]) -> Option<Self> {
         Some(Self {
             wf_id: records.first()?.wf_id.clone(),
+            timeouts: Some(records.iter().filter_map(TimeoutReceipt::from_record).collect()),
             choices: records.iter().map(|rec| rec.choice_id.clone()).collect(),
         })
     }
@@ -535,6 +632,13 @@ impl RecoverySource {
         let link: Handoff = serde_json::from_slice(&bytes)?;
         if link.successor != successor || self.choices.is_empty() || link.choices != self.choices {
             return Err(std::io::Error::other("后继运行或待办编号不匹配"));
+        }
+        if let Some(expected) = &self.timeouts {
+            let actual: Vec<_> = records.iter().filter(|rec| self.choices.contains(&rec.choice_id))
+                .filter_map(TimeoutReceipt::from_record).collect();
+            if &actual != expected {
+                return Err(std::io::Error::other("超时处置策略与转交记录不匹配"));
+            }
         }
         for id in &self.choices {
             if !records.iter().any(|rec| {
@@ -600,6 +704,7 @@ pub(crate) fn advance_recoveries(
             rec.wf_id == first.wf_id && rec.session_id == first.session_id
                 && rec.choice_id == expected.choice_id && !rec.recovery_done
                 && rec.answer.is_some() && rec.answer == expected.answer
+                && TimeoutReceipt::from_record(&rec) == TimeoutReceipt::from_record(expected)
         }) {
             return Err(std::io::Error::other("待办已变更，无法转交给后继运行"));
         }
