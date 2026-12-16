@@ -1470,18 +1470,15 @@ async fn supplement_review_evidence(
         .transpose()
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
-    let previous_pending = unresolved.clone();
     // A checkpoint can replay the very same receipt after its withdrawals
     // have already been applied. Do not remove any other pending symbol.
     if previous.get("$supplement_review") != Some(&review_version) {
         review.apply_withdrawals(&mut unresolved)?;
     }
-    for request in &review.requests {
-        if let Some(symbols) = unresolved.get_mut(&request.article) {
-            symbols.retain(|symbol| symbol != &request.symbol);
-        }
-    }
-    unresolved.retain(|_, symbols| !symbols.is_empty());
+    // Keep failures separate until every range has been tried. A sibling
+    // request for the same symbol must not mask a failure in either order.
+    let mut failed = BTreeSet::new();
+    let mut supplied = BTreeSet::new();
     let mut supplemental = previous
         .remove("$supplemental")
         .unwrap_or_else(|| json!({}));
@@ -1492,7 +1489,7 @@ async fn supplement_review_evidence(
     let mut reused = 0;
     for request in &review.requests {
         let repeated = !history.insert(request.clone());
-        let previously_failed = previous_pending
+        let previously_failed = unresolved
             .get(&request.article)
             .is_some_and(|set| set.contains(&request.symbol));
         if covered_request(request, &supplemental)
@@ -1559,10 +1556,7 @@ async fn supplement_review_evidence(
                             "{} 的 {} 超出审阅输入上限，请指定所需行段或修订承诺。",
                             request.article, request.symbol
                         ));
-                        unresolved
-                            .entry(request.article.clone())
-                            .or_default()
-                            .push(request.symbol.clone());
+                        failed.insert((&request.article, &request.symbol));
                         break;
                     }
                     remaining -= size;
@@ -1588,6 +1582,9 @@ async fn supplement_review_evidence(
                 if new_article && !added {
                     snippets.remove(&request.article);
                 }
+                if added && !over_limit {
+                    supplied.insert((&request.article, &request.symbol));
+                }
                 if truncated {
                     notes.push(format!("{} 的 {} 只展示前 {MAX_REPAIR_FUNCTION_LINES} 行，后续分支请用 lines 或 anchor 补取。",request.article,request.symbol));
                 } else if !added && !over_limit {
@@ -1602,11 +1599,23 @@ async fn supplement_review_evidence(
                     "{} 的 {} 无法取证：{error}。请校正路径或行段，或要求修订承诺。",
                     request.article, request.symbol
                 ));
-                unresolved
-                    .entry(request.article.clone())
-                    .or_default()
-                    .push(request.symbol.clone());
+                failed.insert((&request.article, &request.symbol));
             }
+        }
+    }
+
+    // Reusing an old excerpt is not a correction. Only new explicit
+    // evidence or a scoped withdrawal can close an earlier blocker.
+    for (article, symbol) in supplied {
+        if let Some(symbols) = unresolved.get_mut(article) {
+            symbols.retain(|pending| pending != symbol);
+        }
+    }
+    unresolved.retain(|_, symbols| !symbols.is_empty());
+    for (article, symbol) in failed {
+        let symbols = unresolved.entry(article.clone()).or_default();
+        if !symbols.contains(symbol) {
+            symbols.push(symbol.clone());
         }
     }
 
@@ -5244,8 +5253,7 @@ mod outline_repair_tests {
         assert!(remaining < MAX_REVIEW_NEIGHBOR_BYTES);
     }
 
-    #[tokio::test]
-    async fn c_review_finds_the_pinned_definition_after_a_wrong_path_hint() {
+    fn pinned_c_fixture() -> (tempfile::TempDir, String) {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
         git(cwd, &["init", "-q"]).unwrap();
@@ -5298,6 +5306,52 @@ mod outline_repair_tests {
             "int pac_purge(void) { return 200; }\n",
         )
         .unwrap();
+        (repo, revision.to_owned())
+    }
+
+    #[tokio::test]
+    async fn failed_sibling_ranges_block_approval_until_new_evidence_arrives() {
+        let (repo, revision) = pinned_c_fixture();
+        let survey: Survey = serde_json::from_value(json!({
+            "revision":revision, "format":"md", "topic":"purge", "files":{}
+        })).unwrap();
+        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"purge",
+                "title":"回收","question":"何时回收？","source":{"path":"src/pac.c","symbol":"pac_purge","start":1,"end":2},"after":[]}]}]}]}).to_string();
+        let request = |line: usize| json!({"article":"purge","symbol":"pac_purge",
+            "path":"src/pac.c","lines":{"start":line,"end":line}});
+        let pass = bind_outline_review("VERDICT: PASS\n已核实", &draft).unwrap();
+        for order in [[3, 10, 11], [10, 11, 3]] {
+            let mut evidence = Value::Null;
+            for (requests, resolved) in [
+                (json!(order.map(request)), false),
+                (json!([request(4)]), true),
+            ] {
+                let receipt = json!({"status":"need_evidence","reason":"核实分支","requests":requests});
+                let record = bind_outline_review(&receipt.to_string(), &draft).unwrap();
+                let review = outline_review_for(&draft, &record).unwrap();
+                let mut out = BTreeMap::new();
+                supplement_review_evidence(
+                    repo.path(), &draft, &record, &review, &survey,
+                    Some(&evidence.to_string()), &mut out,
+                ).await.unwrap();
+                evidence = json!(out);
+                if !resolved {
+                    assert_eq!(evidence["$supplement_unresolved"], json!({"purge":["pac_purge"]}));
+                }
+                assert_eq!(
+                    validate_outline_approval_evidence(&draft, &pass, Some(&evidence.to_string())).is_ok(),
+                    resolved,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn c_review_finds_the_pinned_definition_after_a_wrong_path_hint() {
+        let (repo, revision) = pinned_c_fixture();
+        let cwd = repo.path();
+        let revision = revision.as_str();
         for path in [Some("src/arena.c".to_owned()), None] {
             let request = EvidenceRequest {
                 article: "purge".into(),
@@ -6128,6 +6182,24 @@ mod outline_repair_tests {
             files: BTreeMap::new(),
         };
         let dir = tempfile::tempdir().unwrap();
+        // A withdrawal for one symbol may accompany an already cached range
+        // for another. Replaying that range cannot resolve its missing branch.
+        let mut cached = pending.clone();
+        cached["$supplemental"] = json!({"arena-decay":[{
+            "source":{"path":"src/arena.c","symbol":"arena_decay","start":1,"end":2},
+            "code":["void arena_decay() {", "    prepare();"]
+        }]});
+        for _ in 0..2 {
+            let mut out = BTreeMap::new();
+            supplement_review_evidence(
+                dir.path(), &draft, &record, &review, &survey,
+                Some(&cached.to_string()), &mut out,
+            ).await.unwrap();
+            cached = json!(out);
+            assert_eq!(cached["$reused_requests"], 1);
+            assert!(validate(&pass(json!([])), &cached).is_err());
+            assert!(validate(&pass(json!([other])), &cached).is_ok());
+        }
         let mut evidence = pending;
         for _ in 0..2 {
             let mut out = BTreeMap::new();
