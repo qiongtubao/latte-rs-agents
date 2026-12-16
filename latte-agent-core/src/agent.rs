@@ -151,15 +151,16 @@ struct DispatchTimeBudget {
     limit: Duration,
     requests_started: std::sync::atomic::AtomicUsize,
     stop_on_timeout: bool,
-    fallback_window: Option<parking_lot::Mutex<FallbackWindow>>,
+    fallback_window: Option<tokio::sync::watch::Sender<FallbackWindow>>,
     progress_timeout: std::sync::OnceLock<String>,
     content_idle: Duration,
 }
 
-// Only a watchdog-initiated switch advances this window. A subsequent tool
+// Only a switch within the current model chain advances this window. A subsequent tool
 // round, contract correction or internal HTTP retry must not inherit it.
 #[derive(Clone, Copy)]
 struct FallbackWindow {
+    start: usize,
     request: usize,
     reserve_at: Duration,
 }
@@ -171,7 +172,7 @@ impl FallbackWindow {
         let shares = available.max(1) as u32;
         let remaining = limit.saturating_sub(elapsed);
         let unit = remaining / (shares + u32::from(request == 1));
-        Self { request, reserve_at: limit - unit * (shares - 1) }
+        Self { start: 0, request, reserve_at: limit - unit * (shares - 1) }
     }
 }
 
@@ -192,6 +193,46 @@ impl DispatchTimeBudget {
             });
         }
         Ok(())
+    }
+
+    // A restarted stream must skip earlier models even if their cooldown
+    // expired while another model was running. Consume the skip on admission.
+    fn chain_start(&self) -> usize {
+        let Some(window) = &self.fallback_window else { return 0 };
+        let next = *window.borrow();
+        if next.request == self.requests_started.load(std::sync::atomic::Ordering::Relaxed) + 1 {
+            next.start
+        } else {
+            0
+        }
+    }
+
+    // A provider can finish normally with an empty answer. Its short retry
+    // stays in the same slot, including the original absolute cutoff.
+    fn retry_empty_stream(&self) {
+        let Some(window) = &self.fallback_window else { return };
+        let mut current = *window.borrow();
+        if current.request == self.requests_started.load(std::sync::atomic::Ordering::Relaxed) {
+            current.request += 1;
+            window.send_replace(current);
+        }
+    }
+
+    fn handoff(&self, chain: &[ModelClient], from: &str) -> Option<String> {
+        let window = self.fallback_window.as_ref()?;
+        let current = *window.borrow();
+        if current.request != self.requests_started.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let start = chain.iter().position(|mc| mc.model.id == from)? + 1;
+        let mut available = chain[start..].iter().filter(|mc| mc.is_available());
+        let next = available.next()?;
+        let mut slot = FallbackWindow::new(
+            current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(),
+        );
+        slot.start = start;
+        window.send_replace(slot);
+        Some(next.model.id.clone())
     }
 
     async fn admit_model_request(&self) -> AgentResult<()> {
@@ -493,7 +534,9 @@ impl Agent {
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
         let mut failures: Vec<(String, String)> = Vec::with_capacity(self.model_chain.len());
 
-        for mc in &self.model_chain {
+        let start = budget.map_or(0, DispatchTimeBudget::chain_start);
+        let mut previous: Option<&str> = None;
+        for mc in self.model_chain.iter().skip(start) {
             if let Some(msg) = crate::billing::blocked(&mc.model) {
                 // 账户没钱：本进程内所有模型链都跳过它，不发请求。
                 tried.push(mc.model.id.clone());
@@ -531,7 +574,11 @@ impl Agent {
                 continue;
             }
             if let Some(budget) = budget {
+                if let Some(from) = previous {
+                    budget.handoff(&self.model_chain, from);
+                }
                 budget.admit_model_request().await?;
+                previous = Some(&mc.model.id);
             }
             trace.starting(&mc.model.id);
             match mc.client.chat(messages, p).await {
@@ -686,7 +733,9 @@ impl Agent {
         let mut tried: Vec<String> = Vec::with_capacity(self.model_chain.len());
         let mut failures: Vec<(String, String)> = Vec::with_capacity(self.model_chain.len());
 
-        for mc in &self.model_chain {
+        let start = budget.map_or(0, DispatchTimeBudget::chain_start);
+        let mut previous: Option<&str> = None;
+        for mc in self.model_chain.iter().skip(start) {
             if let Some(msg) = crate::billing::blocked(&mc.model) {
                 tried.push(mc.model.id.clone());
                 failures.push((
@@ -723,7 +772,11 @@ impl Agent {
                 continue;
             }
             if let Some(budget) = budget {
+                if let Some(from) = previous {
+                    budget.handoff(&self.model_chain, from);
+                }
                 budget.admit_model_request().await?;
+                previous = Some(&mc.model.id);
             }
             trace.starting(&mc.model.id);
             match mc.client.chat_stream(messages, p).await {
@@ -4946,7 +4999,9 @@ impl AgentRunner {
             let cd = cooldown_for_error(err)?;
             self.agent.cooldown_serving_model(cd)?
         };
-        let to = self.agent.next_available_model_after(&from);
+        let to = self.dispatch_deadline.as_ref()
+            .and_then(|budget| budget.handoff(&self.agent.model_chain, &from))
+            .or_else(|| self.agent.next_available_model_after(&from));
         *fallbacks += 1;
         self.sink.emit(crate::trace::TraceEvent::FallbackTriggered {
             meta: meta.refreshed(),
@@ -5145,9 +5200,9 @@ impl AgentRunner {
             budget.stop_on_timeout = true;
             budget.fallback_window = retry_safe.then(|| {
                 let available = self.agent.model_chain.iter().filter(|mc| mc.is_available()).count();
-                parking_lot::Mutex::new(FallbackWindow::new(
+                tokio::sync::watch::channel(FallbackWindow::new(
                     1, budget.clock.active_elapsed(), budget.limit, available,
-                ))
+                )).0
             });
         }
     }
@@ -5155,16 +5210,34 @@ impl AgentRunner {
     // Dropping the old receiver is safe only while its partial answer is
     // private. The streaming caller separately guards already emitted text.
     async fn progress_fallback(&self, meta: &crate::trace::TraceMeta, buffered: bool) {
-        use crate::trace::{FallbackReason, ModelErrorKind, TraceEvent};
-        use latte_ai::stream_probe::StreamProbe;
-
         let Some(budget) = self.dispatch_deadline.as_ref() else {
             return std::future::pending().await;
         };
         let Some(window) = &budget.fallback_window else {
             return std::future::pending().await;
         };
-        let FallbackWindow { request, reserve_at } = *window.lock();
+        // The buffered client can switch models without returning to run_turn.
+        let mut windows = window.subscribe();
+        loop {
+            let slot = *windows.borrow_and_update();
+            tokio::select! {
+                biased;
+                _ = windows.changed() => continue,
+                () = self.monitor_window(meta, buffered, budget, slot) => return,
+            }
+        }
+    }
+
+    async fn monitor_window(
+        &self,
+        meta: &crate::trace::TraceMeta,
+        buffered: bool,
+        budget: &DispatchTimeBudget,
+        FallbackWindow { request, reserve_at, .. }: FallbackWindow,
+    ) {
+        use crate::trace::{FallbackReason, ModelErrorKind, TraceEvent};
+        use latte_ai::stream_probe::StreamProbe;
+
         if reserve_at >= budget.limit {
             return std::future::pending().await;
         }
@@ -5219,15 +5292,11 @@ impl AgentRunner {
         let Some(from) = self.agent.model_chain.iter().find(|mc| mc.model.id == snapshot.model_id) else {
             return std::future::pending().await;
         };
-        let Some(to) = self.agent.next_available_model_after(&snapshot.model_id) else {
+        let Some(to) = budget.handoff(&self.agent.model_chain, &snapshot.model_id) else {
             return std::future::pending().await;
         };
         let _ = budget.progress_timeout.set(from.model.id.clone());
         from.set_cooldown(budget.remaining());
-        let available = self.agent.model_chain.iter().filter(|mc| mc.is_available()).count();
-        *window.lock() = FallbackWindow::new(
-            request + 1, budget.clock.active_elapsed(), budget.limit, available,
-        );
         StreamProbe::finish_current();
         self.sink.emit(TraceEvent::ModelProgress {
             meta: meta.refreshed(),
@@ -6219,10 +6288,13 @@ impl AgentRunner {
                         // 短重试两次；缺失 stop reason 是协议/传输不完整，直接
                         // 沿模型链 fallback。已经流给用户的内容不可整流重放，
                         // `try_stream_fallback` 会据 `streamed_any` 拒绝。
-                        if !c.stop_reason.trim().is_empty()
+                        if !streamed_any && !c.stop_reason.trim().is_empty()
                             && is_empty_completion(&c)
                             && empty_retries < 2
                         {
+                            if let Some(budget) = &self.dispatch_deadline {
+                                budget.retry_empty_stream();
+                            }
                             empty_retries += 1;
                             continue 'stream_attempt;
                         }
@@ -10551,6 +10623,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_handoff_skips_recovered_models_only_for_the_current_chain() {
+        let server = wiremock::MockServer::start().await;
+        let models = ["first", "second", "third"].map(|id| model_at(&server, id));
+        let agent = Agent::new_with_chain(
+            "test".into(), test_role(), models.into(), GenerateParams::default(),
+        ).unwrap();
+        let mut runner = AgentRunner::new(agent);
+        runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(90));
+        runner.stop_on_workflow_timeout(true);
+        let budget = runner.dispatch_deadline.as_ref().unwrap();
+        let chain = &runner.agent.model_chain;
+
+        // All earlier entries are available again when the stream restarts.
+        for (index, from, to) in [(1, "first", "second"), (2, "second", "third")] {
+            budget.admit_model_request().await.unwrap();
+            assert_eq!(budget.handoff(chain, from).as_deref(), Some(to));
+            assert_eq!(budget.chain_start(), index);
+        }
+        budget.admit_model_request().await.unwrap();
+        assert_eq!(budget.chain_start(), 0);
+        // A subsequent tool round cannot rearm the original watchdog.
+        budget.admit_model_request().await.unwrap();
+        assert!(budget.handoff(chain, "first").is_none());
+    }
+
+    #[tokio::test]
     async fn workflow_third_model_can_recover_two_unproductive_requests() {
         use crate::trace::{MemorySink, TraceEvent};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10561,13 +10659,33 @@ mod tests {
             .respond_with(ResponseTemplate::new(200)
                 .insert_header("Content-Type", "text/event-stream")
                 .set_body_string(openai_sse_body(&["third succeeded"])))
-            .expect(2)
+            .expect(5)
             .mount(&backup).await;
 
-        for stream in [false, true] {
+        let empty = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&[])))
+            .expect(3)
+            .mount(&empty).await;
+        let rejected = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":{"message":"unsupported payload"}}"#))
+            .expect(2)
+            .mount(&rejected).await;
+
+        for (stream, first) in [
+            (false, Some(&rejected)), (true, Some(&rejected)), (true, Some(&empty)),
+            (false, None), (true, None),
+        ] {
             let mut models = Vec::new();
             let mut servers = Vec::new();
             for id in ["primary", "second"] {
+                if let Some(server) = first.filter(|_| id == "primary") {
+                    models.push(model_at(server, id));
+                    continue;
+                }
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut model = model_at(&backup, id);
                 model.base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -10601,18 +10719,25 @@ mod tests {
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = tokio::time::timeout(limit, probe.scope(
                 runner.run_turn(&[Message::user("hi")], None)
-            )).await.unwrap().unwrap();
+            )).await.expect("third model lost its reserved time").unwrap();
             assert_eq!(result, "third succeeded");
             let events = sink.snapshot();
             let attempts: Vec<_> = events.iter().filter_map(|e| match e {
-                TraceEvent::ModelProgress { event, snapshot, .. } if event.ends_with("_fallback") =>
+                TraceEvent::ModelProgress { event, snapshot, .. } if matches!(event.as_str(),
+                    "reasoning_only_fallback" | "no_output_fallback") =>
                     Some((event.as_str(), snapshot.model_id.as_str())),
                 _ => None,
             }).collect();
-            assert_eq!(attempts, [
+            let expected = [
                 ("reasoning_only_fallback", "primary"),
                 (if stream { "no_output_fallback" } else { "reasoning_only_fallback" }, "second"),
-            ]);
+            ];
+            assert_eq!(attempts, expected[usize::from(first.is_some())..]);
+            if first.is_some() {
+                assert!(events.iter().any(|e| matches!(e,
+                    TraceEvent::FallbackTriggered { from_model, to_model: Some(to), .. }
+                        if from_model == "primary" && to == "second")));
+            }
             // The HTTP connection may not observe cancellation until its
             // next write. End the two deliberately silent peers explicitly.
             for server in servers {

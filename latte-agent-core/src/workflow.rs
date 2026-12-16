@@ -32658,14 +32658,6 @@ require_needs_split = true
         assert!(check_plan_task_shape(r#"{"tasks":[{"title":"甲"}]}"#).is_err());
     }
 
-    /// `require_symbols_resolvable` 的引擎侧接线：产出里查不到的符号要被
-    /// 打回，真实符号要放行。判据细节在
-    /// `latte_rs_agent_tools::utils::symbol_check` 自己的测试里。
-    ///
-    /// 回归 2026-09 jemalloc 会话：`require_tools_any`（调没调工具）与
-    /// `require_plan_tasks`（路径存在性）都管不到「文件对、函数名假」，
-    /// 而那 74 个幻觉符号里 39 个出自模型压根没打开过的文件。
-    #[test]
     /// 新门禁必须**默认关**，且 learn 的 write 步真的开了。
     ///
     /// 默认关是刻意的：设计型 step 谈的是还不存在的代码，行号引用校验开了只会
@@ -32714,6 +32706,13 @@ require_citations_observed = true
         );
     }
 
+    /// `require_symbols_resolvable` 的引擎侧接线：产出里查不到的符号要被
+    /// 打回，真实符号要放行。判据细节在
+    /// `latte_rs_agent_tools::utils::symbol_check` 自己的测试里。
+    ///
+    /// 回归 2026-09 jemalloc 会话：`require_tools_any`（调没调工具）与
+    /// `require_plan_tasks`（路径存在性）都管不到「文件对、函数名假」，
+    /// 而那 74 个幻觉符号里 39 个出自模型压根没打开过的文件。
     #[test]
     fn check_symbols_output_rejects_unresolvable_names() {
         let dir = tempfile::tempdir().unwrap();
