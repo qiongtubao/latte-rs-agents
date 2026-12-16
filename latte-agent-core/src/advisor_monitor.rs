@@ -2569,6 +2569,7 @@ mod tests {
         ChatEvent::PlanProposed {
             role_id: "manager".into(),
             plan_id: "plan-test".into(),
+            requires_outline: false,
             tasks: Vec::new(),
         }
     }

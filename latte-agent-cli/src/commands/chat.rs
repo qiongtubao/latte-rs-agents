@@ -2431,11 +2431,12 @@ fn spawn_cli_workflow_event_consumer_with(
                 // 的直接写进 <cwd>/.latte/tasks/（与 ui-server 同一份
                 // board.json，见 task_import 闭环）。
                 Ok(ChatEvent::PlanProposed {
+                    requires_outline,
                     role_id,
                     plan_id,
                     tasks,
                 }) => {
-                    cli_plan_proposed_import(&role_id, &plan_id, &tasks).await;
+                    cli_plan_proposed_import(&role_id, &plan_id, &tasks, requires_outline).await;
                 }
                 // `task_report` 工具的回报（同上，CLI 侧新接的工具）。
                 Ok(ChatEvent::TaskReport {
@@ -2644,6 +2645,7 @@ async fn cli_plan_proposed_import(
     role_id: &str,
     plan_id: &str,
     tasks: &[latte_agent_core::controller::PlanTask],
+    requires_outline: bool,
 ) {
     let mut rendered = format!(
         "\n📋 [{role_id}] 提交 {} 个任务候选（{plan_id}）：\n",
@@ -2718,12 +2720,23 @@ async fn cli_plan_proposed_import(
         }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let outline_draft_path = if requires_outline {
+        match latte_agent_core::workflow::outline_draft_path(std::path::Path::new(""), plan_id) {
+            Ok(path) => Some(path.to_string_lossy().into_owned()),
+            Err(error) => {
+                ui_emit(&format!("  ✗ 无法定位大纲草案：{error}"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let req = latte_agent_ui_server::tasks::ImportTasksRequest {
         tasks: items,
         plan_id: Some(plan_id.to_string()),
         parent_id: None,
         session_id: None,
-        outline_draft_path: None,
+        outline_draft_path,
     };
     match latte_agent_ui_server::tasks::import_tasks_standalone(&cwd, &req) {
         Ok(created) => {

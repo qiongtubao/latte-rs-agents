@@ -1933,6 +1933,16 @@ fn import_tasks_into_inner(
     cwd: &Path,
     req: &ImportTasksRequest,
 ) -> Result<Vec<String>, String> {
+    let draft = resolve_outline_draft(cwd, req)?;
+    import_tasks_with_draft(store, cwd, req, draft.as_deref())
+}
+
+fn import_tasks_with_draft(
+    store: &mut TaskStore,
+    cwd: &Path,
+    req: &ImportTasksRequest,
+    draft: Option<&Path>,
+) -> Result<Vec<String>, String> {
     // 在分配 id / 写任务文件前完成整批字段与依赖图 preflight。
     // 悬空、歧义、自依赖、父子依赖和环都必须保持零副作用。
     validate_book_import(store, cwd, req)?;
@@ -1982,7 +1992,9 @@ fn import_tasks_into_inner(
     }
     // 第三趟：把 workflow 落下的大纲草案定稿（必须在 `created` / `by_title`
     // 都齐了之后——草案的锚点是 `tmp:<标题>`，真实 id 此刻才存在）。
-    finalize_outline_from_draft(store, cwd, req, &created)?;
+    if let Some(path) = draft {
+        finalize_outline_from_draft(store, cwd, req, &created, path)?;
+    }
     // 第四趟：子任务拆分时，把本次导入的直接子任务挂到父任务大纲的父节点下。
     // 必须排在定稿之后：两者可能落在同一份文档上（草案先发布、再往里插锚点），
     // 这个顺序也正好让回滚能简单逆序撤销。
@@ -2003,11 +2015,9 @@ fn finalize_outline_from_draft(
     cwd: &Path,
     req: &ImportTasksRequest,
     created: &[String],
+    draft_path: &Path,
 ) -> Result<(), String> {
-    let Some(draft_path) = resolve_outline_draft(cwd, req)? else {
-        return Ok(());
-    };
-    let raw = std::fs::read_to_string(&draft_path)
+    let raw = std::fs::read_to_string(draft_path)
         .map_err(|e| format!("读取大纲草案 {} 失败：{e}", draft_path.display()))?;
     let mut doc = parse_outline(&raw).map_err(|e| {
         // 解析错误必须带上路径和行号：用户手改过大纲时，只有这两样能定位。
@@ -2382,8 +2392,19 @@ fn import_tasks_as_todo_into(
     req: &ImportTasksRequest,
     marker: Option<&PlanImportMarker>,
 ) -> Result<Vec<String>, String> {
+    let draft = resolve_outline_draft(cwd, req)?;
+    import_todo_with_draft(store, cwd, req, marker, draft.as_deref())
+}
+
+fn import_todo_with_draft(
+    store: &mut TaskStore,
+    cwd: &Path,
+    req: &ImportTasksRequest,
+    marker: Option<&PlanImportMarker>,
+    draft: Option<&Path>,
+) -> Result<Vec<String>, String> {
     run_import_transaction(store, |store| {
-        let created = import_tasks_into_inner(store, cwd, req)?;
+        let created = import_tasks_with_draft(store, cwd, req, draft)?;
         let now = now_ms();
         for id in &created {
             if let Some(task) = store.get_mut(id) {
@@ -2455,26 +2476,73 @@ pub fn import_tasks_standalone(
     import_tasks_as_todo_into(&mut store, cwd, req, None)
 }
 
-fn owns_pending_plan(b: &UiBackend, sid: &str, plan_id: &str) -> bool {
-    use latte_agent_core::{controller::PlanStage, pending_ask};
-    let Some(handle) = b.sessions.read().get(sid).cloned() else { return false };
-    let controller = handle.try_controller();
-    if controller.as_ref().is_some_and(|c| {
-        matches!(c.plan_stage(), PlanStage::PendingApproval { plan_id: id } if id == plan_id)
-    }) {
-        return true;
-    }
+struct PlanSource {
+    root: PathBuf,
+    requires_outline: bool,
+}
+
+// A workflow saves its draft next to the proposal. A restored session may
+// have no controller yet, and older versions also saved prompts in the project.
+fn pending_plan_source(b: &UiBackend, sid: &str, plan_id: &str) -> Option<PlanSource> {
+    use latte_agent_core::{controller::{ChatEvent, PlanStage}, pending_ask};
+    let handle = b.sessions.read().get(sid).cloned()?;
     let cwd = handle.agent_cwd();
-    pending_ask::has_session_plan(&cwd, plan_id, sid)
-        || (cwd != b.cwd && pending_ask::has_session_plan(&b.cwd, plan_id, sid))
-        // Workflow submit steps have their own stage. The live dialog may
-        // be the only copy when best-effort snapshot persistence failed.
-        || controller.is_some_and(|c| {
-            latte_agent_core::choice::pending_prompts_for_channel(&c.event_sender())
-                .iter().any(|event| matches!(event,
-                    latte_agent_core::controller::ChatEvent::PlanProposed { plan_id: id, .. } if id == plan_id
-                ))
-        })
+    if let Some(requires_outline) = pending_ask::plan_requires_outline(&cwd, plan_id, sid) {
+        return Some(PlanSource { root: cwd, requires_outline });
+    }
+    if cwd != b.cwd {
+        if let Some(requires_outline) = pending_ask::plan_requires_outline(&b.cwd, plan_id, sid) {
+            return Some(PlanSource { root: b.cwd.clone(), requires_outline });
+        }
+    }
+    // A live workflow has its own stage and may lack a persisted snapshot.
+    let controller = handle.try_controller()?;
+    for event in latte_agent_core::choice::pending_prompts_for_channel(&controller.event_sender()) {
+        if let ChatEvent::PlanProposed { plan_id: id, requires_outline, .. } = event {
+            if id == plan_id {
+                return Some(PlanSource { root: cwd, requires_outline });
+            }
+        }
+    }
+    matches!(controller.plan_stage(), PlanStage::PendingApproval { plan_id: id } if id == plan_id)
+        .then_some(PlanSource { root: b.cwd.clone(), requires_outline: false })
+}
+
+fn session_outline_draft(
+    b: &UiBackend, plan: &str, sid: &str, req: &ImportTasksRequest,
+) -> Result<Option<PathBuf>, ApiError> {
+    let source = pending_plan_source(b, sid, plan)
+        .ok_or_else(|| ApiError { status: 409, message: "该待办不是可导入的计划".into() })?;
+    // Explicit client paths remain project-relative. Never accept a workspace
+    // path from a request as a substitute for the session's stored directory.
+    if req.outline_draft_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return resolve_outline_draft(&b.cwd, req).map_err(ApiError::bad_request);
+    }
+    let Some(path) = resolve_outline_draft(&source.root, req).map_err(ApiError::bad_request)? else {
+        if source.requires_outline {
+            return Err(ApiError { status: 409, message: "计划所需的大纲草案缺失，请恢复草案后重试".into() });
+        }
+        return Ok(None);
+    };
+    // Two worktrees can link to the same .latte. Compare resolved paths
+    // before accepting a reused legacy ID.
+    let actual = path.canonicalize().map_err(|e| ApiError::internal(e.to_string()))?;
+    let sessions: Vec<_> = b.sessions.read().keys().cloned().collect();
+    for other in sessions {
+        if other == sid { continue; }
+        let Some(peer) = pending_plan_source(b, &other, plan) else { continue };
+        let other_path = latte_agent_core::workflow::outline_draft_path(&peer.root, plan)
+            .map_err(ApiError::bad_request)?;
+        match other_path.canonicalize() {
+            Ok(p) if p == actual => return Err(ApiError {
+                status: 409, message: "同编号计划共用大纲草案，无法判断草案归属".into(),
+            }),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ApiError::internal(e.to_string())),
+        }
+    }
+    Ok(Some(path))
 }
 
 pub async fn import_tasks(
@@ -2493,22 +2561,12 @@ pub async fn import_tasks(
         Some(plan) => api::prompt_owner(b, plan, req.session_id.as_deref())?,
         None => None,
     };
-    // Never let an inferred owner turn a retry into another session's import.
-    // Automatically discovered drafts also share a single path per plan ID.
-    let mut scoped_owner = None;
-    if let (Some(plan), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
-        if !owns_pending_plan(b, sid, plan) {
-            return Err(ApiError { status: 409, message: "该待办不是可导入的计划".into() });
-        }
-        let automatic = req.outline_draft_path.as_deref().is_none_or(|p| p.trim().is_empty());
-        if automatic && resolve_outline_draft(&b.cwd, &req).map_err(ApiError::bad_request)?.is_some() {
-            if api::prompt_owner(b, plan, None).is_err() {
-                return Err(ApiError { status: 409, message: "同编号计划共用大纲草案，无法判断草案归属".into() });
-            }
-        } else if req.session_id.is_some() {
-            scoped_owner = Some(sid);
-        }
-    }
+    let draft = match (plan_id_owned.as_deref(), owner.as_deref()) {
+        (Some(plan), Some(sid)) => session_outline_draft(b, plan, sid, &req)?,
+        _ => resolve_outline_draft(&b.cwd, &req).map_err(ApiError::bad_request)?,
+    };
+    // An inferred owner must not turn a retry into another session's import.
+    let scoped_owner = owner.as_deref().filter(|_| req.session_id.is_some());
     // 父任务三态解析：显式 parent_id（含 ""=显式根任务）优先；
     // 缺省时按 session_id 查拆分会话映射（refine 登记，页面刷新不丢）。
     match req.parent_id.as_deref().map(str::trim) {
@@ -2528,7 +2586,7 @@ pub async fn import_tasks(
         let marker = plan_id_owned.as_deref()
             .map(|id| store.next_import_marker(id, scoped_owner))
             .transpose()?;
-        import_tasks_as_todo_into(&mut store, &b.cwd, &req, marker.as_ref())
+        import_todo_with_draft(&mut store, &b.cwd, &req, marker.as_ref(), draft.as_deref())
             .map_err(ApiError::bad_request)?
     };
     if let (Some(plan_id), Some(sid)) = (plan_id_owned.as_deref(), owner.as_deref()) {
@@ -9694,6 +9752,7 @@ mod tests {
         let tx = api::session_event_sender(&b, &sid).await.unwrap();
         let id = "live-workflow-import";
         let event = latte_agent_core::controller::ChatEvent::PlanProposed {
+            requires_outline: false,
             role_id: "workflow".into(), plan_id: id.into(), tasks: vec![],
         };
         latte_agent_core::choice::register_prompt(id, event, tx.clone(), None);
@@ -9703,6 +9762,49 @@ mod tests {
         import_tasks(&b, req.clone()).await.unwrap();
         assert!(latte_agent_core::choice::pending_prompts_for_channel(&tx).is_empty());
         assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+    }
+
+    #[tokio::test]
+    async fn isolated_plan_import_uses_the_owners_draft_and_publishes_to_the_board() {
+        let project = tempfile::tempdir().unwrap();
+        let workspaces = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let b = test_backend(&project);
+        let id = "plan-workflow:split-0";
+        let mut sessions = Vec::new();
+        for (i, ws) in workspaces.iter().enumerate() {
+            let sid = api::create_session_in(&b, Some(ws.path())).await.unwrap().session_id;
+            api::materialize_session(&b, &sid).await.unwrap();
+            let proposal = serde_json::json!({"type":"PlanProposed","plan_id":id,"requires_outline":true}).to_string();
+            latte_agent_core::pending_ask::persist_prompt(ws.path(), id, &sid, &proposal);
+            sessions.push(sid);
+            write_draft(ws.path(), id, &format!(
+                "---\nschema: 1\ntask_id: LAT-ROOT\ntitle: session {i}\n---\n\
+                 <!-- node:LAT-ROOT -->\n<!-- children:start -->\n\
+                 <!-- node:tmp:module -->\n### module\n<!-- children:end -->\n"
+            ));
+        }
+        drop(b);
+        let b = test_backend(&project);
+        for (i, sid) in sessions.iter().enumerate() {
+            let req = import_req(serde_json::json!({
+                "plan_id":id, "session_id":sid, "tasks":[{"title":"module"}]
+            }));
+            let draft = latte_agent_core::workflow::outline_draft_path(workspaces[i].path(), id).unwrap();
+            let saved = std::fs::read(&draft).unwrap();
+            std::fs::remove_file(&draft).unwrap();
+            assert_eq!(import_tasks(&b, req.clone()).await.unwrap_err().status, 409);
+            assert_eq!(b.tasks.read().list().len(), i);
+            assert!(latte_agent_core::pending_ask::has_session_plan(workspaces[i].path(), id, sid));
+            std::fs::write(&draft, saved).unwrap();
+            let imported = import_tasks(&b, req.clone()).await.unwrap();
+            let rel = format!("docs/outlines/session-{i}.md");
+            let task = b.tasks.read().get(&imported.created[0]).unwrap().clone();
+            assert_eq!(task.outline_path.as_deref(), Some(rel.as_str()));
+            let text = std::fs::read_to_string(project.path().join(&rel)).unwrap();
+            assert!(text.contains(&imported.created[0]));
+            assert!(!workspaces[i].path().join(&rel).exists());
+            assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+        }
     }
 
     #[tokio::test]

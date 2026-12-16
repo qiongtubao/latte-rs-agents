@@ -1655,7 +1655,7 @@ fn safe_plan_id(plan_id: &str) -> Result<&str, String> {
 /// 导入端永远读不到半截文件（它只按 `<plan_id>.md` 取名，tmp 名对不上）。
 /// 目录按需创建；任何 I/O 失败都返回错误——草案静默缺失 = 用户导入了任务
 /// 却永远拿不到大纲，比 step 失败难发现得多。
-fn write_outline_draft(cwd: &Path, plan_id: &str, draft: &str) -> Result<PathBuf, String> {
+pub(crate) fn write_outline_draft(cwd: &Path, plan_id: &str, draft: &str) -> Result<PathBuf, String> {
     let path = outline_draft_path(cwd, plan_id)?;
     let dir = path
         .parent()
@@ -16452,10 +16452,16 @@ async fn run_workflow_serial(
             // 已两道硬校验，这里失败说明有未知路径，响亮报错不静默。
             if let Some(src_key) = &step.submit_plan_from {
                 let src = vars.get(src_key).cloned().unwrap_or_default();
-                // stage 自己持有再传进去：`submit_plan_proposal` 成功时把
-                // `PendingApproval { plan_id }` 写进这个 handle，而它的返回值
-                // 只是给人看的摘要、不含 plan_id——大纲草案要按 plan_id 取名，
-                // 只能从这里读。
+                // A configured draft is mandatory, including after checkpoint replay.
+                let draft = match step.outline_draft_from.as_ref() {
+                    Some(key) => match vars.get(key) {
+                        Some(value) => Some(value.as_str()),
+                        None => return WfOutcome::step_failed(
+                            &step.id, format!("step '{}' 缺少大纲草案 {key}", step.id),
+                        ),
+                    },
+                    None => None,
+                };
                 let plan_stage: crate::controller::SharedPlanStage = Arc::new(
                     parking_lot::RwLock::new(crate::controller::PlanStage::Normal),
                 );
@@ -16474,44 +16480,11 @@ async fn run_workflow_serial(
                         &ctx.cwd,
                         ctx.session_id.as_deref().unwrap_or(""),
                         &ctx.event_tx,
+                        draft,
                     )
                 });
                 match result {
                     Ok(summary) => {
-                        // 大纲草案落盘（`outline_draft_from`）：真实 task id 要
-                        // 等用户导入才分配，所以这里只按 plan_id 存草案，导入端
-                        // 回填 id 后再发布（布局见 `outline_draft_path`）。
-                        // 写失败必须让 step 失败——草案静默缺失 = 用户导入了任务
-                        // 却永远拿不到大纲。
-                        if let Some(draft_key) = &step.outline_draft_from {
-                            let plan_id = match &*plan_stage.read() {
-                                crate::controller::PlanStage::PendingApproval { plan_id } => {
-                                    plan_id.clone()
-                                }
-                                other => {
-                                    return WfOutcome::step_failed(
-                                        &step.id,
-                                        format!(
-                                            "step '{}': 机械提交返回成功，但 plan 阶段不是 \
-                                             PendingApproval（实为 {other:?}），无法按 plan_id \
-                                             落盘大纲草案",
-                                            step.id
-                                        ),
-                                    )
-                                }
-                            };
-                            let draft = vars.get(draft_key).cloned().unwrap_or_default();
-                            if let Err(e) = write_outline_draft(&ctx.cwd, &plan_id, &draft) {
-                                return WfOutcome::step_failed(
-                                    &step.id,
-                                    format!(
-                                        "step '{}': 大纲草案（{draft_key}，plan_id={plan_id}）\
-                                         落盘失败：{e}",
-                                        step.id
-                                    ),
-                                );
-                            }
-                        }
                         let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
                             wf_id: wf_id.to_string(),
                             step_id: step.id.clone(),
@@ -22923,10 +22896,7 @@ task = "t"
     /// 指向**更早** step 的 output_key（同 step / 未来 step 在串行执行下永远
     /// 是空串，落盘的会是一份空大纲）。
     ///
-    /// 为什么这就够了（不跑 runner）：真正落盘只依赖两个纯函数——
-    /// [`outline_draft_path`]（下面单独测）与 `write_outline_draft`（顺手测
-    /// 原子写）；runner 分支只是「读 vars → 读 plan_stage → 调 helper」。
-    /// 起一条完整 workflow 需要 mock provider，收益全在测 mock 上。
+    /// 实际保存与提案发布的顺序由 required_outline_must_be_saved_before_plan_delivery 覆盖。
     #[test]
     fn outline_draft_from_requires_submit_and_earlier_source() {
         let wf = |body: &str| -> WorkflowDef { toml::from_str(body).expect("解析") };

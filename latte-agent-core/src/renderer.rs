@@ -227,6 +227,7 @@ pub trait ChatRenderer: Send + Sync {
                 role_id,
                 plan_id,
                 tasks,
+                ..
             } => {
                 self.on_status(&format!(
                     "📋 {role_id} 提交 {}（{plan_id}），请在 UI 弹窗勾选导入任务看板",

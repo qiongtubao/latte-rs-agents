@@ -1060,11 +1060,20 @@ pub fn has_session_prompt(cwd: &Path, choice_id: &str, session_id: &str) -> bool
 
 /// A plain choice with a matching ID is not a second plan proposal.
 pub fn has_session_plan(cwd: &Path, plan_id: &str, session_id: &str) -> bool {
-    owned_prompt_files(cwd, plan_id, session_id).any(|(_, rec)| {
-        rec.answer.is_none() && !rec.recovery_done
-            && now_secs().saturating_sub(rec.created_at) <= MAX_AGE_SECS
-            && serde_json::from_str::<serde_json::Value>(&rec.event_json)
-                .is_ok_and(|event| event["type"] == "PlanProposed" && event["plan_id"] == plan_id)
+    plan_requires_outline(cwd, plan_id, session_id).is_some()
+}
+
+/// None means no matching pending proposal. A legacy proposal has no flag.
+pub fn plan_requires_outline(cwd: &Path, plan_id: &str, session_id: &str) -> Option<bool> {
+    owned_prompt_files(cwd, plan_id, session_id).find_map(|(_, rec)| {
+        if rec.answer.is_some() || rec.recovery_done
+            || now_secs().saturating_sub(rec.created_at) > MAX_AGE_SECS
+        {
+            return None;
+        }
+        let event: serde_json::Value = serde_json::from_str(&rec.event_json).ok()?;
+        (event["type"] == "PlanProposed" && event["plan_id"] == plan_id)
+            .then(|| event["requires_outline"] == true)
     })
 }
 

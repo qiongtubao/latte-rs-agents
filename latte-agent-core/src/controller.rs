@@ -663,6 +663,8 @@ pub enum ChatEvent {
     PlanProposed {
         role_id: String,
         plan_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requires_outline: bool,
         tasks: Vec<PlanTask>,
     },
     /// 角色调用 `ask` 工具向用户抛出一道选择题（含可选图片 / 图片
@@ -7048,12 +7050,15 @@ fn extract_plan_tasks(summary: &str) -> Option<Vec<PlanTask>> {
 
 // Claim the stage after validation but before exposing the prompt. Concurrent
 // proposals cannot replace a waiter, and a fast approval is never overwritten.
-fn reserve_plan_approval(stage: &SharedPlanStage, role_id: &str) -> Result<String, String> {
+fn reserve_plan_approval(
+    stage: &SharedPlanStage, role_id: &str, prepare: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
     let mut current = stage.write();
     if let PlanStage::PendingApproval { plan_id } = &*current {
         return Err(format!("上一份任务清单还在等待用户批准（plan_id={plan_id}）。"));
     }
     let id = next_plan_id(role_id);
+    prepare(&id)?;
     *current = PlanStage::PendingApproval { plan_id: id.clone() };
     Ok(id)
 }
@@ -7080,8 +7085,9 @@ pub(crate) fn propose_plan_from_summary(
         });
         return false;
     }
-    let Ok(plan_id) = reserve_plan_approval(plan_stage, role_id) else { return false };
+    let Ok(plan_id) = reserve_plan_approval(plan_stage, role_id, |_| Ok(())) else { return false };
     let proposed = ChatEvent::PlanProposed {
+        requires_outline: false,
         role_id: role_id.to_string(),
         plan_id: plan_id.clone(),
         tasks,
@@ -8105,6 +8111,7 @@ pub(crate) fn submit_plan_proposal(
     cwd: &std::path::Path,
     session_id: &str,
     event_tx: &broadcast::Sender<ChatEvent>,
+    outline_draft: Option<&str>,
 ) -> Result<String, String> {
     // 一次一清单：上一份清单还在等用户批准时拒绝再次提交。
     // 任务拆分必须把全部任务合并进一次调用的 tasks 数组——
@@ -8184,7 +8191,18 @@ pub(crate) fn submit_plan_proposal(
         )
     };
 
-    let plan_id = reserve_plan_approval(plan_stage, role_id)?;
+    // A reconnect can import as soon as register_prompt writes the event.
+    // Finish required draft I/O before either the stage or the event is visible.
+    let plan_id = reserve_plan_approval(plan_stage, role_id, |id| {
+        if let Some(draft) = outline_draft {
+            if draft.trim().is_empty() {
+                return Err("大纲草案为空，未提交计划".into());
+            }
+            crate::workflow::write_outline_draft(cwd, id, draft)
+                .map_err(|error| format!("大纲草案（plan_id={id}）落盘失败：{error}"))?;
+        }
+        Ok(())
+    })?;
     let n = tasks.len();
     let total_tasks = plan_task_count(&tasks);
     let dependency_edges = plan_dependency_edge_count(&tasks);
@@ -8192,6 +8210,7 @@ pub(crate) fn submit_plan_proposal(
     let book_plan = book_summary.is_some();
     let candidate_summary = book_summary.unwrap_or_else(|| format!("{n} 个任务候选"));
     let proposed = ChatEvent::PlanProposed {
+        requires_outline: outline_draft.is_some(),
         role_id: role_id.to_string(),
         plan_id: plan_id.clone(),
         tasks,
@@ -8249,7 +8268,7 @@ pub fn register_plan_tool(
         Box::pin(async move {
             // 全部逻辑在共享实现里（校验/广播/落盘/置门），与 workflow
             // 引擎的 `submit_plan_from` 机械步同一条路径。
-            submit_plan_proposal(&input, &role_id, &plan_stage, &cwd, &session_id, &event_tx)
+            submit_plan_proposal(&input, &role_id, &plan_stage, &cwd, &session_id, &event_tx, None)
                 .map(serde_json::Value::String)
                 .map_err(latte_rs_agent_tools::error::ToolError::Other)
         })
@@ -12924,6 +12943,7 @@ pub(crate) mod tests {
         // 前端 internally-tagged 形态：{"type":"PlanProposed",...}，
         // 字段 snake_case；tasks 里空字段被 skip_serializing_if 省略。
         let event = ChatEvent::PlanProposed {
+            requires_outline: false,
             role_id: "manager".into(),
             plan_id: "plan-manager-0".into(),
             tasks: vec![
@@ -13684,6 +13704,35 @@ pub(crate) mod tests {
         assert_ne!(first(), first());
     }
 
+    #[test]
+    fn required_outline_must_be_saved_before_plan_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let (tx, mut rx) = broadcast::channel(8);
+        let stage = fresh_plan_stage();
+        let sid = "ui-draft";
+        let submit = |draft: &str| submit_plan_proposal(
+            &serde_json::json!({"tasks":[{"title":"module"}]}),
+            "workflow:split", &stage, cwd, sid, &tx, Some(draft),
+        );
+        let blocked = cwd.join(".latte/outline-drafts");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, "blocked").unwrap();
+        assert!(submit("  ").unwrap_err().contains("草案为空"));
+        assert!(submit("draft").unwrap_err().contains("落盘失败"));
+        assert_eq!(*stage.read(), PlanStage::Normal);
+        assert!(rx.try_recv().is_err());
+        assert!(crate::choice::pending_prompts_for_channel(&tx).is_empty());
+        assert!(crate::pending_ask::load_for_session(cwd, sid).is_empty());
+        std::fs::remove_file(blocked).unwrap();
+        submit("draft").unwrap();
+        let ChatEvent::PlanProposed { plan_id, requires_outline: true, .. } = rx.try_recv().unwrap() else { panic!("no plan") };
+        let path = crate::workflow::outline_draft_path(cwd, &plan_id).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "draft");
+        assert_eq!(crate::pending_ask::plan_requires_outline(cwd, &plan_id, sid), Some(true));
+        crate::choice::clear_prompts_for_channel(&tx);
+    }
+
     #[tokio::test]
     async fn propose_plan_from_summary_broadcasts_and_sets_stage() {
         let (event_tx, mut rx) = broadcast::channel(8);
@@ -13695,6 +13744,7 @@ pub(crate) mod tests {
 
         let ev = rx.try_recv().expect("PlanProposed event");
         let ChatEvent::PlanProposed {
+            requires_outline: false,
             role_id,
             plan_id,
             tasks,

@@ -217,7 +217,7 @@ export type ChatEvent =
   | { type: "ImageGenerated"; role_id: string; path: string; prompt: string }
   // plan 工具提交的任务候选：manager 调 plan 后广播，UI 弹窗勾选导入
   // 看板。tasks 与 POST /api/tasks/import 的 ImportTask 同构。
-  | { type: "PlanProposed"; role_id: string; plan_id: string; tasks: ImportTask[] }
+  | { type: "PlanProposed"; role_id: string; plan_id: string; requires_outline?: boolean; tasks: ImportTask[] }
   // ask 工具抛出的选择题：manager/角色调 ask 后广播，UI 弹出选择框。
   // wait=false（顶层 turn）：用户提交后把选择结果作为下一条 user 消息
   // （sendMessage）回喂角色；wait=true（workflow/delegate 子代理阻塞
