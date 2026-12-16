@@ -299,6 +299,96 @@ pub fn persist(
     create_record(&path, &rec)
 }
 
+// Keep only outstanding deliveries in this index. Reconnecting a session
+// must not require parsing every historical workflow checkpoint.
+fn delivery_dir(cwd: &Path) -> PathBuf {
+    crate::workflow::checkpoint_dir(cwd).join("pending-decisions")
+}
+
+pub(crate) fn delivery_path(cwd: &Path, wf_id: &str) -> PathBuf {
+    delivery_dir(cwd).join(format!("{wf_id}.json"))
+}
+
+fn publish_decision(cwd: &Path, record: &PendingAsk) -> std::io::Result<()> {
+    let path = path_for(cwd, &record.choice_id)
+        .ok_or_else(|| std::io::Error::other("无效的处置待办编号"))?;
+    match create_record(&path, record) {
+        Ok(()) => {}
+        // A concurrent reconnect may already have published this prompt.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let current: PendingAsk = serde_json::from_slice(&std::fs::read(path)?)?;
+            if current.choice_id != record.choice_id || current.session_id != record.session_id
+                || current.wf_id != record.wf_id || current.answer.is_some()
+                || current.event_json != record.event_json
+                || TimeoutReceipt::from_record(&current) != TimeoutReceipt::from_record(record)
+            {
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let _ = std::fs::remove_file(delivery_path(cwd, &record.wf_id));
+    Ok(())
+}
+
+fn restore_decision(
+    cwd: &Path, session: Option<&str>, wf_id: &str, state: &crate::workflow::CheckpointState,
+) -> std::io::Result<()> {
+    let marker = delivery_path(cwd, wf_id);
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    let Some(receipt) = &state.timeout_receipt else {
+        return Err(std::io::Error::other("待办缺少超时处置检查点"));
+    };
+    if Some(receipt.session_id.as_str()) != session || receipt.policy.original_wf_id != wf_id {
+        return Ok(());
+    }
+    if receipt.answer.is_some() || handoff_path(cwd, wf_id).try_exists()?
+        || crate::workflow::retirement_path(cwd, wf_id).try_exists()?
+    {
+        let _ = std::fs::remove_file(marker);
+        return Ok(());
+    }
+    let event_json = state.timeout_event.as_ref()
+        .ok_or_else(|| std::io::Error::other("检查点缺少待办快照"))?;
+    let event: serde_json::Value = serde_json::from_str(event_json)?;
+    if event["type"] != "ChoiceRequested" || event["choice_id"] != receipt.choice_id {
+        return Err(std::io::Error::other("处置待办快照与检查点不匹配"));
+    }
+    let field = |key: &str| event[key].as_str().map(String::from)
+        .ok_or_else(|| std::io::Error::other("处置待办快照不完整"));
+    publish_decision(cwd, &PendingAsk {
+        choice_id: receipt.choice_id.clone(),
+        session_id: receipt.session_id.clone(),
+        wf_id: wf_id.into(),
+        role_id: field("role_id")?,
+        question: field("question")?,
+        event_json: event_json.clone(),
+        created_at: receipt.created_at,
+        answer: None,
+        partial_answers: Default::default(),
+        recovery_done: false,
+        timeout: Some(receipt.policy.clone()),
+    })
+}
+
+fn retry_deliveries(cwd: &Path, session: &str) {
+    let Ok(entries) = std::fs::read_dir(delivery_dir(cwd)) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if std::fs::read(&path).ok().and_then(|data| serde_json::from_slice::<String>(&data).ok())
+            .as_deref() != Some(session) { continue; }
+        if let Ok(state) = crate::workflow::load_checkpoint(cwd, id) {
+            if let Err(error) = restore_decision(cwd, Some(session), id, &state) {
+                tracing::warn!(wf_id = id, %error, "could not restore pending workflow decision");
+            }
+        }
+    }
+}
+
 pub(crate) fn persist_timeout(
     cwd: &Path,
     session_id: &str,
@@ -340,8 +430,16 @@ pub(crate) fn persist_timeout(
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "超时处置记录已存在"));
     }
     let receipt = TimeoutReceipt::from_record(&record).expect("timeout record");
-    crate::workflow::record_timeout_receipt(cwd, wf_id, receipt)?;
-    create_record(&path, &record)
+    // Reserve delivery first so a crash after the checkpoint append is discoverable.
+    let marker = create_record(&delivery_path(cwd, wf_id), &session_id);
+    if marker.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+        return marker;
+    }
+    crate::workflow::record_timeout_receipt(cwd, wf_id, receipt, Some(record.event_json.clone()))?;
+    if let Err(error) = marker {
+        tracing::warn!(%wf_id, %error, "could not index workflow decision");
+    }
+    publish_decision(cwd, &record)
 }
 
 fn open_timeout(cwd: &Path, choice_id: &str) -> std::io::Result<PendingAsk> {
@@ -457,6 +555,8 @@ pub(crate) fn resume_decisions(
     state: &crate::workflow::CheckpointState,
 ) -> Result<ResumeDecisions, String> {
     crate::workflow::validate_checkpoint_id(wf_id)?;
+    restore_decision(cwd, session_id, wf_id, state)
+        .map_err(|error| format!("无法恢复超时处置待办：{error}"))?;
     let records = matching_records(cwd, Some(wf_id), |rec| {
         rec.wf_id == wf_id || rec.timeout.as_ref().is_some_and(|t| t.original_wf_id == wf_id)
     }).map_err(|error| format!("无法读取工作流待办记录：{error}"))?;
@@ -612,7 +712,7 @@ pub fn accept_answer(
             // finish the write, but a different decision cannot replace it.
             if saved.is_none_or(|receipt| receipt.answer.is_none()) {
                 let receipt = TimeoutReceipt::from_record(&rec).expect("timeout record");
-                crate::workflow::record_timeout_receipt(cwd, &rec.wf_id, receipt)?;
+                crate::workflow::record_timeout_receipt(cwd, &rec.wf_id, receipt, None)?;
             }
             write_record(&path_for(cwd, choice_id).expect("loaded choice id"), &rec)?;
             if rec.recovery_done {
@@ -971,6 +1071,7 @@ fn matching_records(
 ///   记的还是重启后补写的，它都会成为 checkpoint 里的一条 `Answer` 行，
 ///   于是这条挂起记录自动失效，不会重复弹给用户。
 pub fn load_for_session(cwd: &Path, session_id: &str) -> Vec<PendingAsk> {
+    retry_deliveries(cwd, session_id);
     let now = now_secs();
     records_for_session(cwd, session_id)
         .into_iter()
@@ -1028,6 +1129,57 @@ mod tests {
             std::fs::rename(path, dir(cwd).join(format!("{prefix}-other.json"))).unwrap();
             assert!(resume_choices(cwd, None, "wf-test", &state).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn interrupted_review_delivery_restores_only_the_original_unanswered_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let session = "ui-review";
+        let wf = "wf-review";
+        let id = "book-review-wf-review";
+        seed_checkpoint(cwd, wf);
+        let event = crate::controller::ChatEvent::ChoiceRequested {
+            role_id: "book_outline".into(), choice_id: id.into(),
+            question: "review?".into(), layout: "workflow-review".into(),
+            wait: true, multi: false, allow_upload: false, options: vec![],
+            document_path: String::new(), document_markdown: String::new(), questions: vec![],
+        };
+        let marker = delivery_path(cwd, wf);
+        let path = path_for(cwd, id).unwrap();
+        std::fs::write(dir(cwd), "blocked").unwrap();
+        assert!(persist_timeout(cwd, session, wf, true, false, None, None, &[], &event).is_err());
+        assert!(marker.exists());
+        std::fs::remove_file(dir(cwd)).unwrap();
+        let state = crate::workflow::load_checkpoint(cwd, wf).unwrap();
+        assert!(resume_choices(cwd, None, wf, &state).is_err());
+        assert!(!path.exists());
+        assert!(resume_choices(cwd, Some(session), wf, &state).unwrap_err().contains("等待超时处置决定"));
+        assert!(!marker.exists());
+        let record = load(cwd, id).unwrap();
+        assert_eq!(record.event_json, crate::event_json::chat_event_to_frontend_json(&event).unwrap());
+
+        // Simulate a crash after publishing the file but before deleting the index.
+        create_record(&marker, &session).unwrap();
+        accept_answer(cwd, id, None, "abort").unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(load_for_session(cwd, session).is_empty());
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(load(cwd, id).unwrap().recovery_done);
+    }
+
+    #[test]
+    fn delivery_without_a_checkpoint_receipt_cannot_authorize_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        seed_checkpoint(cwd, "wf-orphan");
+        create_record(&delivery_path(cwd, "wf-orphan"), &"ui-test").unwrap();
+        let state = crate::workflow::load_checkpoint(cwd, "wf-orphan").unwrap();
+        for session in [None, Some("ui-test"), Some("other")] {
+            assert!(resume_choices(cwd, session, "wf-orphan", &state).unwrap_err().contains("缺少超时处置检查点"));
+        }
+        assert!(load_for_session(cwd, "ui-test").is_empty());
     }
 
     #[test]

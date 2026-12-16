@@ -5902,6 +5902,8 @@ enum CheckpointRecord {
     },
     TimeoutReceipt {
         wf_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_json: Option<String>,
         receipt: crate::pending_ask::TimeoutReceipt,
     },
     /// Direct child of a running step. A subsequent Step closes this binding.
@@ -6034,7 +6036,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn checkpoint_dir(cwd: &Path) -> PathBuf {
+pub(crate) fn checkpoint_dir(cwd: &Path) -> PathBuf {
     cwd.join(".latte").join("workflow-runs")
 }
 
@@ -6091,6 +6093,9 @@ pub fn remove_session_runs(cwd: &Path, session_id: &str) -> usize {
         }
         if std::fs::remove_file(&path).is_ok() {
             let _ = std::fs::remove_file(path.with_extension("retired"));
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                let _ = std::fs::remove_file(crate::pending_ask::delivery_path(cwd, id));
+            }
             removed += 1;
         }
     }
@@ -6170,6 +6175,7 @@ pub struct CheckpointState {
     retry_pending: BTreeSet<String>,
     branch_retries: HashMap<String, CheckpointFailure>,
     retry_feedback: Option<CheckpointFailure>,
+    pub(crate) timeout_event: Option<String>,
     pub(crate) timeout_receipt: Option<crate::pending_ask::TimeoutReceipt>,
     pub(crate) recovery_source: Option<crate::pending_ask::RecoverySource>,
     /// Meta 里的 session。旧文件没有这一栏。
@@ -6390,6 +6396,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             path.display()
         )
     })?;
+    let mut timeout_event = None;
     let mut timeout_receipt = None;
     let mut meta = None;
     let mut completed = Vec::new();
@@ -6444,7 +6451,10 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             return Err(format!("checkpoint '{wf_id}' line {}: run ID mismatch", lineno + 1));
         }
         match rec {
-            CheckpointRecord::TimeoutReceipt { receipt, .. } => timeout_receipt = Some(receipt),
+            CheckpointRecord::TimeoutReceipt { receipt, event_json, .. } => {
+                timeout_event = event_json;
+                timeout_receipt = Some(receipt);
+            }
             CheckpointRecord::Nested { step_id, binding, .. } => {
                 validate_checkpoint_id(&binding.child_wf_id)?;
                 nested.insert(step_id, binding);
@@ -6626,6 +6636,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
         retry_pending,
         retry_feedback,
         last_failure,
+        timeout_event,
         timeout_receipt,
         recovery_source,
         session_id,
@@ -6938,11 +6949,11 @@ pub fn record_answer_for_run(
 }
 
 pub(crate) fn record_timeout_receipt(
-    cwd: &Path, wf_id: &str, receipt: crate::pending_ask::TimeoutReceipt,
+    cwd: &Path, wf_id: &str, receipt: crate::pending_ask::TimeoutReceipt, event_json: Option<String>,
 ) -> std::io::Result<()> {
     validate_checkpoint_id(wf_id).map_err(std::io::Error::other)?;
     write_checkpoint_line(cwd, wf_id, &CheckpointRecord::TimeoutReceipt {
-        wf_id: wf_id.into(), receipt,
+        wf_id: wf_id.into(), receipt, event_json,
     }, true)
 }
 
@@ -30029,10 +30040,25 @@ hard_timeout_secs = 1
                 ChatEvent::WorkflowFinished { wf_id, status, .. } if status == "failed" => Some(wf_id),
                 _ => None,
             }).unwrap();
-            std::fs::remove_file(pending_dir).unwrap();
+            std::fs::remove_file(&pending_dir).unwrap();
+            assert!(crate::pending_ask::load_for_session(dir.path(), "other").is_empty());
+            assert!(!pending_dir.exists());
+            let recovered = crate::pending_ask::load_for_session(dir.path(), session_id);
+            assert_eq!(recovered.len(), 1);
+            let record = &recovered[0];
+            assert_eq!(record.wf_id, id);
+            assert!(record.answer.is_none());
+            let event: serde_json::Value = serde_json::from_str(&record.event_json).unwrap();
+            assert_eq!(event["choice_id"], record.choice_id);
+            assert_eq!(event["layout"], "workflow-timeout");
+            assert_eq!(crate::pending_ask::load_for_session(dir.path(), session_id).len(), 1);
             let error = run_workflow_resume(&wf, "", &ctx, &id).await.unwrap_err();
-            assert!(error.contains("超时处置记录缺失"), "{error}");
+            assert!(error.contains("等待超时处置决定"), "{error}");
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            crate::pending_ask::accept_answer(dir.path(), &record.choice_id, None, "continue").unwrap();
+            assert!(crate::pending_ask::load_for_session(dir.path(), session_id).is_empty());
+            assert_eq!(run_workflow_resume(&wf, "", &ctx, &id).await.unwrap(), "review complete");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
             return;
         }
         assert!(result.unwrap_err().contains("workflow/dispatch_budget"));
