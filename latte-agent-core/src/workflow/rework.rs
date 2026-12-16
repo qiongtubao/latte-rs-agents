@@ -429,24 +429,29 @@ impl SerialReservation {
         state: &CheckpointState,
         history: &mut HashMap<usize, Vec<String>>,
     ) -> Option<String> {
+        // A later review can send execution back through an earlier gate.
+        // Restore every open streak, even when assembly owns the latest jump.
+        for (index, gate) in wf.steps.iter().enumerate().filter(|(_, s)| s.loop_carry_history) {
+            let Some(route) = state.rework_routes.get(&gate.id) else { continue };
+            let Some(progress) = state.loop_iters.get(&gate.id) else { continue };
+            // The active gate's latest verdict is appended by rework_feedback below.
+            let active = usize::from(index == self.gate);
+            let count = progress.iters.saturating_sub(active).min(4);
+            let mut messages: Vec<_> = state.completed.iter()
+                .take(route.record + 1 - active)
+                .rev()
+                .filter(|(id, _, _)| id == &gate.id)
+                .take(count)
+                .map(|(_, _, output)| output.clone())
+                .collect();
+            messages.reverse();
+            history.insert(index, messages);
+        }
         let step = &wf.steps[self.gate];
         if let Some((_, repair)) = state.assembly_repairs.get(&step.id) {
             return (self.record + 1 == state.completed.len()
                 && !state.nested.contains_key(&repair.target))
                 .then(|| repair.feedback.clone());
-        }
-        if step.loop_carry_history {
-            // Only the current rejection streak belongs to this repair.
-            let prior = state.loop_iters[&step.id].iters.saturating_sub(1).min(4);
-            let mut messages: Vec<_> = state.completed[..self.record]
-                .iter()
-                .rev()
-                .filter(|(id, _, _)| id == &step.id)
-                .take(prior)
-                .map(|(_, _, output)| output.clone())
-                .collect();
-            messages.reverse();
-            history.insert(self.gate, messages);
         }
         let message = rework_feedback(step, self.gate, &state.completed[self.record].2, history);
         // An active child already owns its rendered topic, including feedback.

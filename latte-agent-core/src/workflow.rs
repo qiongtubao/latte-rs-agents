@@ -15704,6 +15704,15 @@ async fn run_workflow_serial(
                 pending_feedback = jump.restore_feedback(wf, state, &mut feedback_history);
             }
         }
+        let mut feedback_for = |index: usize, output: &str| {
+            let gate = &wf.steps[index];
+            // Use the same rejection streak as recovery. A pass (or a reset
+            // after measurable progress) closes the previous feedback window.
+            if gate.loop_carry_history && ckpt.progress(&gate.id).iters == 1 {
+                feedback_history.remove(&index);
+            }
+            rework_feedback(gate, index, output, &mut feedback_history)
+        };
         while idx < wf.steps.len() {
             // A skipped or mechanical target must not forward feedback to the next role.
             let mut step_feedback = pending_feedback.take();
@@ -15757,12 +15766,7 @@ async fn run_workflow_serial(
                         {
                             Ok(LoopNav::Advance) => idx += 1,
                             Ok(LoopNav::Rework(target)) => {
-                                pending_feedback = Some(rework_feedback(
-                                    step,
-                                    idx,
-                                    &last_output,
-                                    &mut feedback_history,
-                                ));
+                                pending_feedback = Some(feedback_for(idx, &last_output));
                                 // 清从目标到本步的全部 done_steps（同 gate 分支：
                                 // 中间确定性步的产出随上游失效）。
                                 for i in target..idx {
@@ -15849,7 +15853,7 @@ async fn run_workflow_serial(
                     {
                         Ok(LoopNav::Advance) => idx += 1,
                         Ok(LoopNav::Rework(target)) => {
-                            pending_feedback = Some(last_output.clone());
+                            pending_feedback = Some(feedback_for(idx, &last_output));
                             for i in target..idx {
                                 done_steps.remove(wf.steps[i].id.as_str());
                             }
@@ -15932,12 +15936,7 @@ async fn run_workflow_serial(
                 {
                     Ok(LoopNav::Advance) => idx += 1,
                     Ok(LoopNav::Rework(target)) => {
-                        pending_feedback = Some(rework_feedback(
-                            step,
-                            idx,
-                            &last_output,
-                            &mut feedback_history,
-                        ));
+                        pending_feedback = Some(feedback_for(idx, &last_output));
                         for entry in &wf.steps[target..=idx] {
                             done_steps.remove(entry.id.as_str());
                         }
@@ -16063,12 +16062,7 @@ async fn run_workflow_serial(
                 {
                     Ok(LoopNav::Advance) => idx += 1,
                     Ok(LoopNav::Rework(target)) => {
-                        pending_feedback = Some(rework_feedback(
-                            step,
-                            idx,
-                            &last_output,
-                            &mut feedback_history,
-                        ));
+                        pending_feedback = Some(feedback_for(idx, &last_output));
                         // 跳回目标必须**重新执行**：目标步（learn_plan 的
                         // pages）早就记进 `done_steps`，不清掉就会被循环顶部
                         // 「已完成跳过」静默越过。且这里必须 `continue`——
@@ -17628,12 +17622,7 @@ async fn run_workflow_serial(
             {
                 Ok(LoopNav::Advance) => {}
                 Ok(LoopNav::Rework(target_idx)) => {
-                    pending_feedback = Some(rework_feedback(
-                        step,
-                        idx,
-                        &last_output,
-                        &mut feedback_history,
-                    ));
+                    pending_feedback = Some(feedback_for(idx, &last_output));
                     for i in target_idx..idx {
                         done_steps.remove(wf.steps[i].id.as_str());
                     }
@@ -30949,6 +30938,58 @@ max_iterations = 2
                 .any(|m| m.contains("第 1 轮返工") && m.contains("implement")),
             "应有返工 Status: {status_msgs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn serial_feedback_keeps_each_open_gate_and_drops_passed_history() {
+        let mut wf = loop_wf(3);
+        wf.steps[1].loop_carry_history = true;
+        wf.steps[2].loop_carry_history = true;
+        wf.steps[2].loop_until = Some("VERDICT: PASS".into());
+        wf.steps[2].loop_back_to = Some("implement".into());
+        wf.validate().unwrap();
+        let pass = "VERDICT: PASS";
+        let replies = [
+            "draft", "VERDICT: FAIL\n规格旧问题", "draft", pass, "VERDICT: FAIL\n质量第一处",
+            "draft", "VERDICT: FAIL\n规格新问题",
+            "draft", pass, "VERDICT: FAIL\n质量第二处", "draft", pass, pass,
+        ];
+        for resume in [true, false] {
+            let server = wiremock::MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let (mut ctx, _rx) = test_ctx(test_config_at(&server.uri()));
+            ctx.cwd = dir.path().to_owned();
+            let start = if resume { 7 } else { 0 };
+            for reply in &replies[start..] {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(reply)))
+                    .up_to_n_times(1).mount(&server).await;
+            }
+            if resume {
+                let log = CheckpointLog::new(&ctx.cwd, "wf-two-gates", &wf.name, "测试", vec![], None);
+                for (idx, output) in [0, 1, 0, 1, 2, 0, 1].into_iter().zip(replies) {
+                    if idx == 0 {
+                        log.record_step("implement", Some("impl"), output);
+                    } else {
+                        loop_decision(
+                            &wf, &wf.steps[idx], output, &log, &HashMap::new(), &None, &ctx, "测试", None,
+                        ).await.unwrap();
+                    }
+                }
+                let state = load_checkpoint(&ctx.cwd, "wf-two-gates").unwrap();
+                CheckpointLog::resume_for_test(&ctx.cwd, "wf-two-copy", &state);
+                run_workflow_resume(&wf, "", &ctx, "wf-two-copy").await.unwrap();
+            } else {
+                run_workflow(&wf, "测试", &ctx).await.unwrap();
+            }
+            let calls = server.received_requests().await.unwrap();
+            let prompts = bodies_containing(&calls, "实现任务");
+            let spec = &prompts[prompts.len() - 2];
+            let quality = prompts.last().unwrap();
+            assert!(spec.contains("规格新问题") && !spec.contains("规格旧问题"), "resume={resume}");
+            assert!(quality.contains("质量第二处") && quality.contains("质量第一处"), "resume={resume}");
+            assert!(!quality.contains("规格新问题"));
+        }
     }
 
     #[tokio::test]
