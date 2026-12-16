@@ -22,6 +22,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_A = "latte-agent-ui-server/src/handlers.rs"
 SOURCE_B = "latte-agent-ui-server/src/tasks.rs"
+IMPORT_CALL = "import_todo_with_draft(&mut store"
 TITLE = "从 Chat 到看板：读懂 Latte Agent 的一次任务执行"
 LESSONS = (
     ("chat-entry", "receive-command", "Chat 如何收到一条工作流命令", "发送 /learn-plan 后，为什么 HTTP 202 不能用来判断工作流已经完成？", SOURCE_A, "chat_command", 9),
@@ -50,9 +51,9 @@ def source(path, symbol, size):
 def import_implementation():
     lines = git_source(SOURCE_B)
     definition = source(SOURCE_B, "import_tasks", 1)["start"]
-    call = next(i for i, line in enumerate(lines, 1)
-                if i > definition and "import_tasks_as_todo_into(&mut store" in line)
-    end = next(i for i, line in enumerate(lines, 1) if i > call and line == "}")
+    end = next(i for i, line in enumerate(lines, 1) if i > definition and line == "}")
+    call = next((i for i in range(definition + 1, end) if IMPORT_CALL in lines[i - 1]), None)
+    assert call is not None, f"{SOURCE_B}: import_tasks no longer calls {IMPORT_CALL}"
     return dict(path=SOURCE_B, symbol="import_tasks", start=call, end=call + 2), dict(start=definition, end=end)
 
 
@@ -240,7 +241,7 @@ class Mock(BaseHTTPRequestHandler):
             lesson = LESSONS[1]
             assert "待修文章" in prompt and "scope fixture" in prompt
             assert LESSONS[3][3] not in prompt
-            assert 'import_tasks_as_todo_into(&mut store' in prompt
+            assert IMPORT_CALL in prompt
             if getattr(self.server, "timeout_first_patch", False):
                 # A complete body replaces just the duplicate excerpt. Metadata
                 # and secondary evidence still belong to the selected article.
@@ -312,7 +313,7 @@ class Mock(BaseHTTPRequestHandler):
             elif "复审文章 import-plan。" in prompt or "复审文章 import-plan, index, readme。" in prompt:
                 self.counts["scoped-review"] += 1
                 assert "async fn import_tasks(" in prompt and "async fn chat_command(" not in prompt
-                assert "import_tasks_as_todo_into(&mut store" in prompt
+                assert IMPORT_CALL in prompt
                 assert "后端又在哪一行" in prompt and "未授权变动" not in prompt
                 if self.counts["scoped-review"] == 1:
                     assert "复审文章 import-plan, index, readme。" in prompt
@@ -437,7 +438,7 @@ def verify(book, web, measured=False):
         assert unescape(html.split("<pre><code>", 1)[1].split("</code></pre>", 1)[0]) == annotated
         if article == "import-plan":
             assert "### 补充源码" in md and "<h3>补充源码</h3>" in html
-            assert "import_tasks_as_todo_into(&mut store" in md
+            assert IMPORT_CALL in md
             assert 'post(import_tasks)' in md and 'post(import_tasks)' in html
         assert f"]({md_name})" in (root / "README.md").read_text()
         assert f'href="{html_name}"' in (root / "index.html").read_text()
@@ -666,7 +667,15 @@ def web_flow(binary, cwd, models, env, book_store):
                 assert "完整书籍任务树" in str(error), error
             else:
                 raise AssertionError("an incomplete book plan was accepted")
-            ids = api("/api/tasks/import",dict(plan_id=plan["plan_id"],tasks=plan["tasks"],session_id=sid))["created"]
+            proposal = dict(plan_id=plan["plan_id"], tasks=plan["tasks"], session_id=sid)
+            ids = api("/api/tasks/import", proposal)["created"]
+            # Only a confirmed retry may dismiss the plan in another tab.
+            try:
+                api("/api/tasks/import", proposal)
+            except AssertionError as error:
+                assert str(error) == "/api/tasks/import: 409 PLAN_ALREADY_IMPORTED", error
+            else:
+                raise AssertionError("an approved plan was imported twice")
             try:
                 api("/api/tasks/import", dict(tasks=plan["tasks"]))
             except AssertionError as error:

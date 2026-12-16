@@ -27,6 +27,7 @@ export class HttpError extends Error {
   readonly method: string;
   readonly path: string;
   readonly status: number;
+  readonly bodyText: string;
 
   constructor(method: string, path: string, status: number, bodyText: string) {
     super(`${method} ${path} ${status}${bodyText ? `: ${bodyText}` : ""}`);
@@ -34,6 +35,7 @@ export class HttpError extends Error {
     this.method = method;
     this.path = path;
     this.status = status;
+    this.bodyText = bodyText;
   }
 }
 

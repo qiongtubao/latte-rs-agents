@@ -508,13 +508,26 @@ impl TaskStore {
     }
 
     // Called under the board write lock, before any task or outline changes.
-    fn next_import_marker(&self, id: &str, owner: Option<&str>) -> Result<PlanImportMarker, ApiError> {
+    fn next_import_marker(
+        &self,
+        id: &str,
+        requested: Option<&str>,
+        verified: Option<&str>,
+    ) -> Result<PlanImportMarker, ApiError> {
         let path = self.imported_plan_marker(id).map_err(ApiError::bad_request)?;
         let mut marker = match std::fs::read(&path) {
             Ok(raw) => {
                 let previous = serde_json::from_slice::<PlanImportMarker>(&raw).ok()
                     .filter(|m| m.plan_id == id && !m.sessions.is_empty());
-                match (previous, owner) {
+                // A dismissed prompt no longer has a live owner. Its committed
+                // session can still prove a retry, but only a verified pending
+                // proposal may append a new session to this marker.
+                if let (Some(marker), Some(sid)) = (&previous, requested) {
+                    if marker.sessions.iter().any(|s| s == sid) {
+                        return Err(ApiError { status: 409, message: "PLAN_ALREADY_IMPORTED".into() });
+                    }
+                }
+                match (previous, verified) {
                     (Some(m), Some(sid)) if !m.sessions.iter().any(|s| s == sid) => m,
                     _ => return Err(ApiError {
                         status: 409,
@@ -525,7 +538,7 @@ impl TaskStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlanImportMarker::global(id),
             Err(e) => return Err(ApiError::internal(format!("读取计划导入标记失败：{e}"))),
         };
-        if let Some(sid) = owner {
+        if let Some(sid) = verified {
             marker.sessions.push(sid.into());
         }
         Ok(marker)
@@ -2584,7 +2597,7 @@ pub async fn import_tasks(
     let created = {
         let mut store = b.tasks.write();
         let marker = plan_id_owned.as_deref()
-            .map(|id| store.next_import_marker(id, scoped_owner))
+            .map(|id| store.next_import_marker(id, req.session_id.as_deref(), scoped_owner))
             .transpose()?;
         import_todo_with_draft(&mut store, &b.cwd, &req, marker.as_ref(), draft.as_deref())
             .map_err(ApiError::bad_request)?
@@ -9803,7 +9816,14 @@ mod tests {
             let text = std::fs::read_to_string(project.path().join(&rel)).unwrap();
             assert!(text.contains(&imported.created[0]));
             assert!(!workspaces[i].path().join(&rel).exists());
-            assert_eq!(import_tasks(&b, req).await.unwrap_err().status, 409);
+            let retry = import_tasks(&b, req).await.unwrap_err();
+            assert_eq!(retry.status, 409);
+            // While another session still owns this ID, ownership is ambiguous.
+            if i == 1 {
+                assert_eq!(retry.message, "PLAN_ALREADY_IMPORTED");
+            } else {
+                assert_ne!(retry.message, "PLAN_ALREADY_IMPORTED");
+            }
         }
     }
 
@@ -9838,7 +9858,9 @@ mod tests {
         let original = std::fs::read(&marker).unwrap();
         for raw in [b"imported".as_slice(), b"{"] {
             std::fs::write(&marker, raw).unwrap();
-            assert_eq!(import_tasks(&b, request(&sessions[1])).await.unwrap_err().status, 409);
+            let conflict = import_tasks(&b, request(&sessions[1])).await.unwrap_err();
+            assert_eq!(conflict.status, 409);
+            assert_ne!(conflict.message, "PLAN_ALREADY_IMPORTED");
             assert_eq!(std::fs::read(&marker).unwrap(), raw);
             assert!(has_session_plan(dir.path(), id, &sessions[1]));
         }
@@ -9851,7 +9873,9 @@ mod tests {
         // Simulate stale pending files after a crash between commit and dismissal.
         for sid in &sessions {
             persist_prompt(dir.path(), id, sid, &proposal);
-            assert_eq!(import_tasks(&b, request(sid)).await.unwrap_err().status, 409);
+            let retry = import_tasks(&b, request(sid)).await.unwrap_err();
+            assert_eq!(retry.status, 409);
+            assert_eq!(retry.message, "PLAN_ALREADY_IMPORTED");
         }
         assert_eq!(b.tasks.read().list().len(), 2);
     }

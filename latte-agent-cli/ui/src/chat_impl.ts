@@ -18,15 +18,11 @@ import { parentOptions, getBoardTasksSnapshot, onBoardTasksUpdated } from "./tas
 import type { CodeRef } from "./host";
 import { HttpError } from "./transport";
 
-/** importTasks 409（= plan_id 重复导入防护）的判定：跨 realm 也稳，
- *  不依赖 instanceof，复用 workflows_panel 的 httpStatusOf 思路。 */
+// 409 也可能表示草案缺失或归属不明。只接受服务端确认的同会话导入记录。
 function isPlanAlreadyImported(err: unknown): boolean {
-  if (err instanceof HttpError) return err.status === 409;
-  if (typeof err === "object" && err !== null) {
-    const s = (err as { status?: unknown }).status;
-    return typeof s === "number" && s === 409;
-  }
-  return false;
+  if (typeof err !== "object" || err === null) return false;
+  const { status, bodyText } = err as Partial<HttpError>;
+  return status === 409 && bodyText === "PLAN_ALREADY_IMPORTED";
 }
 
 export { renderMarkdown };
@@ -2206,18 +2202,17 @@ export function mountChat(opts: {
           ? `✅ 已导入 ${resp.created.length} 个子任务到 ${effectiveParent}（todo），请到任务看板派发执行`
           : `✅ 已导入 ${resp.created.length} 个任务到看板（todo），请到任务看板派发执行`;
         addMessage({ kind: "system", content });
+        overlay.remove();
         // 通知调用方（WorkflowFinished 那条支需要）：这份清单已经
         // 导入过，避免同一个 wf 后续事件再自动弹窗。
         onClose?.(planId, "imported");
       } catch (err) {
         importBtn.disabled = false;
         importBtn.textContent = "导入选中项";
-        // 409 = 另一 tab 已经成功导入过同 plan_id（import_tasks 落盘
-        // 幂等 marker 触发）。视为成功：清本地卡 + 关弹窗 + 提示。
         if (isPlanAlreadyImported(err)) {
           addMessage({
             kind: "system",
-            content: `ℹ️ 另一个 tab 已经成功导入过这份清单；本地卡已摘除，请到任务看板查看。`,
+            content: `ℹ️ 当前会话已导入这份清单，请到任务看板查看。`,
           });
           if (planId) removePrompt(planId);
           onClose?.(planId, "imported");

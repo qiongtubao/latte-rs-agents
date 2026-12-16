@@ -12,23 +12,14 @@
 //      恢复可交互；
 //   3. 提交/跳过后调 prompt-dismiss 销账，重连不再补出僵尸框。
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { HttpError } from "./transport";
 import { mountChat } from "./chat_impl";
 import type { ChatEvent } from "./api";
 
 const sendMessage = vi.fn(async (_text: string) => {});
 const dismissPrompt = vi.fn(async (_promptId: string) => {});
-// plan import 重复防护：服务器返回 409 时前端应降级为「另一 tab 已经成功」
-// 而不是弹 alert 报错。
-class HttpError409 extends Error {
-  readonly status = 409;
-  constructor(msg = "plan x 已经被本次 server 导入过一次（重复导入防护）") {
-    super(msg);
-    this.name = "HttpError";
-  }
-}
-let importTasksMock = vi.fn(async () => {
-  throw new HttpError409();
-});
+const importTasksMock = vi.fn<unknown[], Promise<{ created: string[] }>>();
+const conflict = (body: string) => new HttpError("POST", "/api/tasks/import", 409, body);
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
   return {
@@ -121,6 +112,7 @@ const cards = (root: HTMLElement | Document, id: string): HTMLElement[] =>
 
 describe("弹框补齐与去重", () => {
   beforeEach(() => {
+    importTasksMock.mockReset();
     dismissPrompt.mockClear();
     sendMessage.mockClear();
     vi.useRealTimers();
@@ -240,12 +232,39 @@ describe("弹框补齐与去重", () => {
     expect(sendMessage).toHaveBeenCalledWith("我的选择：先重构");
   });
 
-describe("plan import 重复防护：409 降级", () => {
-  it("服务器 409 时不弹 alert：本地 plan 卡摘除 + 系统消息提示 + 关弹窗", async () => {
+describe("plan import 冲突处理", () => {
+  it.each(["计划所需的大纲草案缺失，请恢复草案后重试", "该待办不属于当前会话", "无法区分原会话（重复导入防护）"])(
+    "冲突保留编辑并允许重试：%s", async (reason) => {
+      vi.useFakeTimers();
+      importTasksMock.mockRejectedValueOnce(conflict(reason)).mockResolvedValueOnce({ created: ["LAT-1"] });
+      const { chat } = mount();
+      chat.handleEvent(plan("plan-retry"));
+      vi.advanceTimersByTime(2000);
+      const modal = document.getElementById("plan-import-modal")!;
+      const title = modal.querySelector<HTMLInputElement>(".plan-import-title")!;
+      title.value = "修改后的标题";
+      const button = modal.querySelector<HTMLButtonElement>(".plan-import-go")!;
+      const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+      try {
+        button.click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(alertSpy).toHaveBeenCalledWith(expect.stringContaining(reason));
+        expect(modal.isConnected).toBe(true);
+        expect(button.disabled).toBe(false);
+        expect(dismissPrompt).not.toHaveBeenCalled();
+        button.click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(importTasksMock.mock.lastCall?.[0]).toMatchObject([{ title: "修改后的标题" }]);
+        expect(modal.isConnected).toBe(false);
+      } finally {
+        alertSpy.mockRestore();
+      }
+    },
+  );
+
+  it("确认同一会话已导入时摘除卡片并关闭弹窗", async () => {
     vi.useFakeTimers();
-    importTasksMock.mockImplementation(() => {
-      throw new HttpError409();
-    });
+    importTasksMock.mockRejectedValueOnce(conflict("PLAN_ALREADY_IMPORTED"));
     const { chat } = mount();
     // 触发实时 PlanProposed → setTimeout(1500ms) 自动弹窗。
     chat.handleEvent(plan("plan-dup-1"));
@@ -263,13 +282,12 @@ describe("plan import 重复防护：409 降级", () => {
     try {
       importBtn!.click();
       // flush microtasks：importTasks 抛 → catch 里的 addMessage + removePrompt。
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
       // 弹窗已关、本地 prompt 卡已摘。
       expect(document.getElementById("plan-import-modal")).toBeNull();
       // 系统消息：降级提示出现。
       expect(document.body.textContent).toContain(
-        "另一个 tab 已经成功导入过这份清单",
+        "当前会话已导入这份清单",
       );
       // dismissPrompt 没被调（重复防护是 409 路径，不走 broadcast）。
       expect(dismissPrompt).not.toHaveBeenCalled();
