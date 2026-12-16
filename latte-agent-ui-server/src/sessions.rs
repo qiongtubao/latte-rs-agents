@@ -140,21 +140,9 @@ impl SessionPersist {
         if self.deleted {
             return Ok(());
         }
-        if !self.path.exists() {
-            std::fs::create_dir_all(self.path.parent().expect("dir_for 确保有父目录"))?;
-            let mut f = std::fs::File::create(&self.path)?;
-            let meta = self.meta_line();
-            f.write_all(meta.as_bytes())?;
-            f.write_all(b"\n")?;
-            f.write_all(line.as_bytes())?;
-            f.write_all(b"\n")?;
-            // ── promote：移到 ui-sessions/ ──
-            std::fs::create_dir_all(self.final_path.parent().expect("dir_for 确保有父目录"))?;
-            std::fs::rename(&self.path, &self.final_path)?;
-            self.path = self.final_path.clone();
-            self.lines = 2;
-            self.bytes = (meta.len() + 1 + line.len() + 1) as u64;
-            Ok(())
+        if self.path != self.final_path || !self.final_path.try_exists()? {
+            let staged = self.stage_history(&[line.to_owned()])?;
+            self.publish_history(staged)
         } else {
             let mut f = std::fs::OpenOptions::new().append(true).open(&self.path)?;
             f.write_all(line.as_bytes())?;
@@ -165,7 +153,7 @@ impl SessionPersist {
         }
     }
 
-    fn write_fork_history(&self, mut writer: impl Write, event_lines: &[String]) -> io::Result<()> {
+    fn write_history(&self, mut writer: impl Write, event_lines: &[String]) -> io::Result<()> {
         writeln!(writer, "{}", self.meta_line())?;
         for line in event_lines {
             writeln!(writer, "{line}")?;
@@ -173,20 +161,20 @@ impl SessionPersist {
         writer.flush()
     }
 
-    fn stage_fork_history(&mut self, event_lines: &[String]) -> io::Result<tempfile::NamedTempFile> {
+    fn stage_history(&mut self, event_lines: &[String]) -> io::Result<tempfile::NamedTempFile> {
         let staging_dir = self.path.parent().expect("session file has a parent");
         std::fs::create_dir_all(staging_dir)?;
         let mut staged = tempfile::Builder::new()
-            .suffix(".jsonl")
+            .suffix(".jsonl.tmp")
             .tempfile_in(staging_dir)?;
-        self.write_fork_history(BufWriter::new(staged.as_file_mut()), event_lines)?;
+        self.write_history(BufWriter::new(staged.as_file_mut()), event_lines)?;
         staged.as_file().sync_all()?;
         self.bytes = staged.as_file().metadata()?.len();
         self.lines = 1 + event_lines.len() as u64;
         Ok(staged)
     }
 
-    fn publish_fork_history(&mut self, staged: tempfile::NamedTempFile) -> io::Result<()> {
+    fn publish_history(&mut self, staged: tempfile::NamedTempFile) -> io::Result<()> {
         let final_dir = self.final_path.parent().expect("session file has a parent");
         std::fs::create_dir_all(final_dir)?;
         staged.persist_noclobber(&self.final_path).map_err(|e| e.error)?;
@@ -200,25 +188,17 @@ impl SessionPersist {
     /// 重启必须恢复得回来，否则任务 runs[] 指向一个 404）。
     ///
     /// 带上当前 label（`set_label` 在文件未落盘时只改了内存缓存）。
-    /// 已落盘 / final 已存在 / deleted → no-op。
-    fn materialize(&mut self, label: &Option<String>) -> std::io::Result<()> {
-        if self.deleted || self.path.exists() || self.final_path.exists() {
+    /// 仅在发布成功后才持有最终文件，失败时允许原会话重试。
+    fn materialize(&mut self, label: &Option<String>) -> io::Result<()> {
+        if self.deleted {
+            return Err(io::Error::other("会话已删除"));
+        }
+        if self.path == self.final_path && self.final_path.try_exists()? {
             return Ok(());
         }
-        if let Some(l) = label {
-            self.last_label = Some(l.clone());
-        }
-        std::fs::create_dir_all(self.final_path.parent().expect("dir_for 确保有父目录"))?;
-        // 只写 meta 行：事件仍由 archiver 经 append_raw 追加（那时
-        // path 已是 final_path，走 append 分支，不会再 promote）。
-        let mut f = std::fs::File::create(&self.final_path)?;
-        let meta = self.meta_line();
-        f.write_all(meta.as_bytes())?;
-        f.write_all(b"\n")?;
-        self.path = self.final_path.clone();
-        self.lines = 1;
-        self.bytes = (meta.len() + 1) as u64;
-        Ok(())
+        self.last_label.clone_from(label);
+        let staged = self.stage_history(&[])?;
+        self.publish_history(staged)
     }
 
     /// archiver 每归档一个事件调一次：追加 + 按需 compaction。
@@ -246,7 +226,7 @@ impl SessionPersist {
             return;
         }
         self.last_label = label.clone();
-        if self.path.exists() {
+        if self.path == self.final_path && self.path.exists() {
             let line = self.meta_line();
             if let Err(e) = self.append_raw(&line) {
                 eprintln!("[ui-sessions] write label {}: {e}", self.path.display());
@@ -277,14 +257,12 @@ impl SessionPersist {
 
     fn remove_file(&mut self) {
         self.deleted = true;
+        // A failed publish may have collided with another session's file.
+        if self.path != self.final_path { return; }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("[ui-sessions] remove {}: {e}", self.path.display()),
-        }
-        // 如果文件还在 tmp 路径（从未 promote），也删残余。
-        if self.path != self.final_path {
-            let _ = std::fs::remove_file(&self.final_path);
         }
     }
 }
@@ -707,14 +685,11 @@ impl SessionHandle {
 
     /// 把本 session 立即落盘到 ui-sessions/（meta-only），携带当前
     /// label。派发任务等「session 已有工作负载」的调用方用——普通
-    /// 空 tab 仍走 lazy tmp→promote，不落盘。失败只告警不阻断派发。
-    pub(crate) fn materialize(&self) {
-        if let Some(p) = &self.persist {
-            let label = self.label.lock().clone();
-            if let Err(e) = p.lock().materialize(&label) {
-                eprintln!("[ui-sessions] materialize {}: {e}", self.session_id);
-            }
-        }
+    /// 空 tab 仍按需落盘。首个任务必须能在重启后定位所属会话。
+    pub(crate) fn materialize(&self) -> io::Result<()> {
+        let persist = self.persist.as_ref().ok_or_else(|| io::Error::other("会话未配置持久化"))?;
+        let label = self.label.lock().clone();
+        persist.lock().materialize(&label)
     }
 
     /// spawn controller + advisor 监察 + event_log 归档（tee 落盘）。
@@ -772,7 +747,7 @@ impl SessionHandle {
                 .as_ref()
                 .expect("staged history has a persistence state")
                 .lock()
-                .publish_fork_history(staged);
+                .publish_history(staged);
             if let Err(e) = result {
                 controller.abort().await;
                 if e.kind() != io::ErrorKind::AlreadyExists {
@@ -1033,7 +1008,7 @@ pub(crate) async fn create_forked_handle(
     } else {
         Some(
             persist
-                .stage_fork_history(&event_lines)
+                .stage_history(&event_lines)
                 .map_err(|e| format!("stage fork history for '{session_id}': {e}"))?,
         )
     };
@@ -1179,7 +1154,7 @@ mod tests {
             remaining: persist.meta_line().len() + "\nfirst\nsec".len(),
             bytes: Vec::new(),
         };
-        let result = persist.write_fork_history(&mut writer, &events);
+        let result = persist.write_history(&mut writer, &events);
         assert_eq!(result.unwrap_err().to_string(), "injected write failure");
         assert!(writer.bytes.ends_with(b"\nfirst\nsec"));
         assert!(!persist.final_path.exists());
@@ -1190,7 +1165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut persist = SessionPersist::create(dir.path(), "fork", "manager", None).unwrap();
         let staged = persist
-            .stage_fork_history(&["fork event".to_string()])
+            .stage_history(&["fork event".to_string()])
             .unwrap();
         let staging_path = staged.path().to_path_buf();
         assert!(staging_path.is_file());
@@ -1198,13 +1173,31 @@ mod tests {
 
         std::fs::create_dir_all(SessionPersist::dir_for(dir.path())).unwrap();
         std::fs::write(&persist.final_path, "original").unwrap();
-        let error = persist.publish_fork_history(staged).unwrap_err();
+        let error = persist.publish_history(staged).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(
             std::fs::read_to_string(&persist.final_path).unwrap(),
             "original"
         );
         assert!(!staging_path.exists());
+        persist.remove_file();
+        assert_eq!(std::fs::read_to_string(&persist.final_path).unwrap(), "original");
+    }
+
+    #[test]
+    fn failed_first_session_write_can_retry_without_losing_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut persist = SessionPersist::create(dir.path(), "retry", "manager", None).unwrap();
+        let sessions = SessionPersist::dir_for(dir.path());
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        std::fs::write(&sessions, "blocked").unwrap();
+        assert!(persist.append_raw("first").is_err());
+        std::fs::remove_file(&sessions).unwrap();
+        persist.materialize(&Some("retry label".into())).unwrap();
+        persist.append_raw(r#"{"type":"Done"}"#).unwrap();
+        let loaded = load_session_file(persist.final_path).expect("retry must publish the session");
+        assert_eq!(loaded.label.as_deref(), Some("retry label"));
+        assert_eq!(loaded.event_log, [r#"{"type":"Done"}"#]);
     }
 
     #[test]
@@ -1214,9 +1207,9 @@ mod tests {
         persist.last_label = Some("branch".into());
         let initial = r#"{"type":"UserMessage","text":"first"}"#;
         let next = r#"{"type":"UserMessage","text":"next"}"#;
-        let staged = persist.stage_fork_history(&[initial.into()]).unwrap();
+        let staged = persist.stage_history(&[initial.into()]).unwrap();
         assert!(load_session_file(persist.final_path.clone()).is_none());
-        persist.publish_fork_history(staged).unwrap();
+        persist.publish_history(staged).unwrap();
         persist.append_raw(next).unwrap();
 
         let loaded = load_session_file(persist.final_path).unwrap();

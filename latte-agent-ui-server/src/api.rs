@@ -574,8 +574,15 @@ pub fn set_session_label(b: &UiBackend, session_id: &str, label: &str) -> Result
 /// 元数据（label、agent_cwd），查看对话正常。
 pub async fn materialize_session(b: &UiBackend, id: &str) -> Result<(), ApiError> {
     let h = resolve_session(b, Some(id))?;
-    h.materialize();
-    Ok(())
+    ensure_session_persisted(&h).await
+}
+
+async fn ensure_session_persisted(h: &Arc<SessionHandle>) -> Result<(), ApiError> {
+    let session = h.clone();
+    tokio::task::spawn_blocking(move || session.materialize())
+        .await
+        .map_err(|e| ApiError::internal(format!("保存会话任务失败：{e}")))?
+        .map_err(|e| ApiError::internal(format!("无法保存会话 {}：{e}", h.session_id)))
 }
 
 /// 订阅某 session 的 ChatEvent broadcast（只拿得到订阅之后的事件；
@@ -1208,8 +1215,7 @@ pub async fn session_record_user_input(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
-    // A prompt can reach disk before the asynchronous event archiver.
-    h.materialize();
+    ensure_session_persisted(&h).await?;
     controller.record_user_input(text);
     Ok(())
 }
@@ -1967,17 +1973,16 @@ pub async fn chat_send(
 ) -> Result<(), ApiError> {
     let h = resolve_session(b, session_id)?;
     h.touch();
+    let controller = h
+        .controller_or_spawn()
+        .await
+        .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
+    ensure_session_persisted(&h).await?;
     // First-message preview for the sidebar entry. Cheap + bounded.
     if h.first_user_msg.lock().is_none() {
         let preview = message.chars().take(80).collect::<String>();
         *h.first_user_msg.lock() = Some(preview);
     }
-    let controller = h
-        .controller_or_spawn()
-        .await
-        .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
-    // A prompt can reach disk before the asynchronous event archiver.
-    h.materialize();
     controller.submit_input(message).await;
     Ok(())
 }
@@ -1994,8 +1999,7 @@ pub async fn chat_command(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
-    // A prompt can reach disk before the asynchronous event archiver.
-    h.materialize();
+    ensure_session_persisted(&h).await?;
     controller.submit_input(command).await;
     Ok(())
 }
@@ -2797,6 +2801,7 @@ async fn spawn_workflow_resume_for_choice(
     // 检查：拒绝空 / 含路径分隔符 / `..`），workflow 定义可加载。
     // 校验失败要释放刚注册的 guard，否则会永久堵住这个 session。
     let cwd = h.agent_cwd();
+    ensure_session_persisted(&h).await?;
     if let Some(choice_id) = choice_id {
         let current = latte_agent_core::pending_ask::load(&cwd, choice_id);
         if !current.is_some_and(|record| record.wf_id == wf_id && record.answer.is_some() && !record.recovery_done)
@@ -5540,6 +5545,23 @@ mod workflow_resume_tests {
             deliver_session_choice_answer(&backend, Some(&sid), &choice_id, None, "continue".into()).await,
             ChoiceAnswerOutcome::ResumeFailed(ApiError { status: 404, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_session_publish_does_not_submit_chat_or_claim_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let sid = add_session(&b, "ui-blocked").await;
+        let session = resolve_session(&b, Some(&sid)).unwrap();
+        let target = dir.path().join(".latte/ui-sessions/ui-blocked.jsonl");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "existing").unwrap();
+        assert_eq!(chat_send(&b, Some(&sid), "blocked").await.unwrap_err().status, 500);
+        assert!(session.first_user_msg.lock().is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
+        std::fs::remove_file(&target).unwrap();
+        materialize_session(&b, &sid).await.unwrap();
+        assert!(target.is_file());
     }
 
     #[tokio::test]

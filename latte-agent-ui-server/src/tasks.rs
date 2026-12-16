@@ -3795,9 +3795,11 @@ pub async fn dispatch_task(
     // 派发出去的 session 已有工作负载（label + 待跑的派发消息），立即
     // 落盘 meta：否则服务器在「首个可归档事件落盘前」重启，tmp 壳被
     // clean_tmp 清掉，runs[] 里的 session_id 变成 404——「查看对话」
-    // 点开报错、又要重新点立即执行。materialize 是 best-effort（失败
-    // 只 eprintln），不阻断派发。
-    api::materialize_session(b, &info.session_id).await.ok();
+    // 写入失败时保留原任务状态，回收尚未派发的会话。
+    if let Err(error) = api::materialize_session(b, &info.session_id).await {
+        let _ = api::delete_session(b, &info.session_id).await;
+        return Err(error);
+    }
     let base_msg = build_dispatch_message(
         id,
         &title,
@@ -8893,6 +8895,27 @@ mod tests {
             .clone();
         let handle = b.sessions.read().get(&sid).cloned().expect("session");
         assert_eq!(handle.agent_cwd_for_test(), root, "agent 必须跑在工作树里");
+    }
+
+    #[tokio::test]
+    async fn dispatch_requires_recoverable_session_before_recording_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = git_backend(&dir);
+        let ids = import_as_todo(&b, serde_json::json!({"tasks":[{"title":"retry"}]})).await;
+        let sessions = b.cwd.join(".latte/ui-sessions");
+        if sessions.is_dir() { std::fs::remove_dir(&sessions).unwrap(); }
+        std::fs::write(&sessions, "blocked").unwrap();
+        let before = b.sessions.read().len();
+        let err = dispatch_task(&b, &ids[0], "user", "redo").await.err().expect("dispatch must stop");
+        assert_eq!(err.status, 500);
+        assert!(err.message.contains("会话"));
+        assert_eq!(b.sessions.read().len(), before);
+        let task = b.tasks.read().get(&ids[0]).unwrap().clone();
+        assert_eq!(task.state, "todo");
+        assert!(task.runs.is_empty());
+        std::fs::remove_file(sessions).unwrap();
+        dispatch_task(&b, &ids[0], "user", "redo").await.unwrap();
+        assert_eq!(b.tasks.read().get(&ids[0]).unwrap().runs.len(), 1);
     }
 
     /// 「立即执行」后、首个可归档事件落盘前服务器重启：派发出的
