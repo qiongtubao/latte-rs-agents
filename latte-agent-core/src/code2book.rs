@@ -1598,7 +1598,7 @@ async fn supplement_review_evidence(
         .min(remaining);
     let mut available = budget;
     evidence.insert("$reused_requests".into(), json!(reused));
-    review_evidence::prefetch_neighbors(cwd, &survey.revision, roots, evidence, snippets, &mut available);
+    review_evidence::prefetch_neighbors(cwd, &survey.revision, roots, evidence, snippets, &mut available).await;
     evidence.insert(
         "$neighbor_bytes".into(),
         json!(used.saturating_add(budget - available)),
@@ -2589,6 +2589,15 @@ async fn resolve_requested_definition(
     revision: &str,
     request: &EvidenceRequest,
 ) -> Result<Source, String> {
+    resolve_definition(cwd, revision, request, false).await
+}
+
+async fn resolve_definition(
+    cwd: &Path,
+    revision: &str,
+    request: &EvidenceRequest,
+    prefetch: bool,
+) -> Result<Source, String> {
     if !identifier(&request.symbol) || request.path.as_ref().is_some_and(|path| !safe_path(path)) {
         return Err("取证请求含无效符号或路径".into());
     }
@@ -2599,7 +2608,8 @@ async fn resolve_requested_definition(
     let mut visited = HashSet::new();
     let mut candidates = Vec::new();
     let mut searched = false;
-    let mut remaining = 64 * 1024 * 1024usize;
+    let limit_mib = if prefetch { 2 } else { 64 };
+    let mut remaining = limit_mib * 1024 * 1024usize;
     loop {
         let Some((path, symbol)) = pending.pop_front() else {
             if searched || !candidates.is_empty() {
@@ -2609,17 +2619,18 @@ async fn resolve_requested_definition(
             // Word occurrences are only an accelerator. Never infer uniqueness
             // from a truncated list of callers, prototypes or other references.
             let pattern = format!(r"(^|[^[:alnum:]_]){}([^[:alnum:]_]|$)", request.symbol);
-            let paths = pinned_matching_paths(
-                cwd,
-                revision,
-                &pattern,
-                false,
+            let scope: &[&str] = if prefetch {
+                &["*.c", "*.h"]
+            } else {
                 &[
                     "*.c", "*.h", "*.cpp", "*.cc", "*.hpp", "*.rs", "*.py", "*.go", "*.ts",
                     "*.tsx", "*.js", "*.jsx",
-                ],
-            )
-            .await?;
+                ]
+            };
+            let paths = pinned_matching_paths(cwd, revision, &pattern, false, scope).await?;
+            if prefetch && paths.len() > 12 {
+                return Err("跨文件预取候选过多".into());
+            }
             pending.extend(paths.into_iter().map(|p| (p, request.symbol.clone())));
             continue;
         };
@@ -2631,7 +2642,8 @@ async fn resolve_requested_definition(
         let rev = revision.to_owned();
         let file = path.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let text = pinned_source_text(&root, &rev, &file, MAX_TARGET_SOURCE_BYTES)?;
+            let max_bytes = if prefetch { remaining } else { MAX_TARGET_SOURCE_BYTES };
+            let text = pinned_source_text(&root, &rev, &file, max_bytes)?;
             let sites = symbols::index(lang, &text)?;
             Ok::<_, String>((text, sites))
         })
@@ -2649,7 +2661,7 @@ async fn resolve_requested_definition(
         };
         remaining = remaining.checked_sub(text.len()).ok_or_else(|| {
             format!(
-                "{} 搜索超过 64 MiB 解析预算，无法确认唯一性，请指定实现文件",
+                "{} 搜索超过 {limit_mib} MiB 解析预算，无法确认唯一性，请指定实现文件",
                 request.symbol
             )
         })?;
@@ -5170,17 +5182,17 @@ mod outline_repair_tests {
             .await
             .unwrap();
         let mut snippets = json!({"page":[]});
-        let mut prefetch = |remaining: &mut usize| {
+        let mut prefetch = async |remaining: &mut usize| {
             review_evidence::prefetch_neighbors(
                 cwd, revision.trim(), vec![("page".into(), root.clone())], &BTreeMap::new(),
                 snippets.as_object_mut().unwrap(), remaining,
-            );
+            ).await;
         };
         let mut tiny = 1;
-        prefetch(&mut tiny);
+        prefetch(&mut tiny).await;
         assert_eq!(tiny, 1);
         let mut remaining = MAX_REVIEW_NEIGHBOR_BYTES;
-        prefetch(&mut remaining);
+        prefetch(&mut remaining).await;
         let entries = snippets["page"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["source"]["symbol"], "middle");
@@ -5200,7 +5212,7 @@ mod outline_repair_tests {
             review_evidence::prefetch_neighbors(
                 cwd, revision.trim(), vec![("page".into(), root.clone()), ("page".into(), top.clone())],
                 &evidence, page.as_object_mut().unwrap(), &mut available,
-            );
+            ).await;
             let names: Vec<_> = page["page"].as_array().unwrap().iter()
                 .map(|s| s["source"]["symbol"].as_str().unwrap()).collect();
             assert_eq!(names, if shown { vec!["middle", "outer", "decay"] }
@@ -5245,6 +5257,11 @@ mod outline_repair_tests {
                 "  ;\n".repeat(22)
             ),
         ).unwrap();
+        std::fs::write(cwd.join("src/bridge.h"),
+            "static inline void bridge(void) { target(); }\nstatic inline void duplicate(void) { target(); }\n").unwrap();
+        std::fs::write(cwd.join("src/other.h"), "void duplicate(void) { target(); }\n").unwrap();
+        std::fs::write(cwd.join("src/start.c"),
+            "#include \"bridge.h\"\nvoid noise(void) {}\nvoid parallel(void) { noise(); }\nvoid through(void) { bridge(); }\nvoid start(void) { noise(); through(); duplicate(); }\n").unwrap();
         git(cwd, &["add", "src"]).unwrap();
         git(
             cwd,
@@ -5269,6 +5286,45 @@ mod outline_repair_tests {
         )
         .unwrap();
         (repo, revision.to_owned())
+    }
+
+    #[tokio::test]
+    async fn graph_prefetch_verifies_pinned_cross_file_edges() {
+        let (repo, revision) = pinned_c_fixture();
+        std::fs::write(repo.path().join("src/bridge.h"), "void bridge(void) { changed(); }").unwrap();
+        let survey: Survey = serde_json::from_value(json!({
+            "revision":revision, "format":"md", "topic":"calls", "files":{}
+        })).unwrap();
+        let draft = line_review_draft();
+        let receipt = json!({"status":"need_evidence","reason":"核实分支","requests":[
+            {"article":"arena-dalloc-entry","symbol":"parallel","path":"src/start.c"},
+            {"article":"arena-dalloc-entry","symbol":"start","path":"src/start.c"}
+        ]});
+        let record = bind_outline_review(&receipt.to_string(), &draft).unwrap();
+        let review = outline_review_for(&draft, &record).unwrap();
+        for (caller, line, valid) in [("bridge",1,true), ("bridge",2,false), ("duplicate",2,false)] {
+            let mut out = BTreeMap::from([("another".into(), json!({
+                "source":{"symbol":"target"},
+                "caller_hints":[{"depth":1,"path":"src/bridge.h","caller":caller,"callee":"target","line":line}]
+            }))]);
+            // With one KiB left the graph link takes priority over an earlier
+            // unrelated root. Stale or ambiguous hints still allow local reads.
+            let prior = json!({"$supplement_version":outline_version(&draft),
+                "$neighbor_bytes":MAX_REVIEW_NEIGHBOR_BYTES - 1024}).to_string();
+            supplement_review_evidence(repo.path(), &draft, &record, &review, &survey, Some(&prior), &mut out)
+                .await.unwrap();
+            let entries = out["$supplemental"]["arena-dalloc-entry"].as_array().unwrap();
+            let cross = entries.iter().find(|e| e["source"]["path"] == "src/bridge.h");
+            assert_eq!(cross.is_some(), valid, "{entries:?}");
+            if let Some(e) = cross {
+                assert!(e["code"][0].as_str().unwrap().contains("target();"));
+                assert_eq!(entries[2]["source"]["symbol"], "through");
+                assert_eq!(entries.len(), 4);
+            } else {
+                assert!(entries.iter().any(|e| e["source"]["symbol"] == "noise"));
+            }
+            assert!(out["$neighbor_bytes"].as_u64().unwrap() <= MAX_REVIEW_NEIGHBOR_BYTES as u64);
+        }
     }
 
     #[tokio::test]

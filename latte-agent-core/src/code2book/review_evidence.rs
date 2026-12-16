@@ -125,9 +125,126 @@ fn already_shown(entry: &Value, source: &Source) -> bool {
     })
 }
 
-// Spend the shared budget on direct calls across all requests before
-// considering a second hop. No speculative repository-wide lookups.
-pub(super) fn prefetch_neighbors(
+// Join a forward call with a direct caller hint for another reviewed entry.
+// Hints nominate candidates only. Recheck both the definition and its outgoing
+// call against the pinned tree before spending any of the excerpt budget.
+struct Links<'a> {
+    hints: BTreeMap<&'a str, &'a Value>,
+    attempts: usize,
+    deadline: tokio::time::Instant,
+}
+
+impl<'a> Links<'a> {
+    fn new(evidence: &'a BTreeMap<String, Value>) -> Self {
+        let mut hints = BTreeMap::new();
+        for entry in evidence.values() {
+            for hint in entry["caller_hints"].as_array().into_iter().flatten() {
+                if hint["depth"] == 1 && hint["callee"] == entry["source"]["symbol"] {
+                    if let Some(name) = hint["caller"].as_str() {
+                        hints.insert(name, hint);
+                    }
+                }
+            }
+        }
+        Self {
+            hints,
+            attempts: 2,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        }
+    }
+
+    async fn verified(
+        &mut self,
+        cwd: &Path,
+        revision: &str,
+        name: &str,
+    ) -> Option<(Source, String)> {
+        let hint = *self.hints.get(name)?;
+        if self.attempts == 0 || tokio::time::Instant::now() >= self.deadline {
+            return None;
+        }
+        self.attempts -= 1;
+        let request = EvidenceRequest {
+            article: String::new(),
+            symbol: name.into(),
+            path: None,
+            lines: None,
+            anchor: None,
+        };
+        let source = tokio::time::timeout_at(
+            self.deadline,
+            resolve_definition(cwd, revision, &request, true),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if hint["path"] != source.path || source.end - source.start >= 2 * MAX_EXCERPT {
+            return None;
+        }
+        let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
+        let sites = symbols::index("c", &raw).ok()?;
+        sites
+            .iter()
+            .any(|call| {
+                call.kind == Kind::Call
+                    && call.start >= source.start
+                    && call.end <= source.end
+                    && hint["line"] == call.start
+                    && hint["callee"] == call.name
+            })
+            .then_some((source, raw))
+    }
+}
+
+fn local_definition(path: &str, sites: &[symbols::Site], name: &str) -> Option<Source> {
+    let mut defs = sites
+        .iter()
+        .filter(|s| s.kind == Kind::Definition && s.name == name);
+    let def = defs.next()?;
+    if defs.next().is_some() || def.end - def.start >= 2 * MAX_EXCERPT {
+        return None;
+    }
+    Some(Source {
+        path: path.into(),
+        symbol: name.into(),
+        start: def.start,
+        end: def.end,
+        definition: Some(Definition {
+            start: def.start,
+            end: def.end,
+        }),
+    })
+}
+
+fn present(entry: Option<&Value>, entries: &[Value], source: &Source) -> bool {
+    entry.is_some_and(|e| already_shown(e, source))
+        || entries.iter().any(|e| {
+            e["source"]["path"] == source.path
+                && e["source"]["symbol"] == source.symbol
+                && e["source"]["definition"] == json!(source.definition)
+        })
+}
+
+fn calls<'a>(sites: &'a [symbols::Site], root: &Source) -> Vec<&'a str> {
+    let mut names = HashSet::new();
+    sites
+        .iter()
+        .filter(move |s| {
+            s.kind == Kind::Call
+                && root.start <= s.start
+                && s.end <= root.end
+                && s.name != root.symbol
+                && identifier(&s.name)
+                && names.insert(s.name.as_str())
+        })
+        .map(|s| s.name.as_str())
+        .take(23)
+        .collect()
+}
+
+// Prefer a verified path back to a cited function. Otherwise keep local
+// breadth-first expansion, even when graph hints are missing or stale.
+pub(super) async fn prefetch_neighbors(
     cwd: &Path,
     revision: &str,
     roots: Vec<(String, Source)>,
@@ -146,11 +263,25 @@ pub(super) fn prefetch_neighbors(
             level.push(key);
         }
     }
-    for depth in 0..2 {
-        let mut cached = None;
-        for (article, root) in std::mem::take(&mut level) {
+    enum Pass {
+        Link,
+        Direct,
+        Second,
+    }
+    let mut links = Links::new(evidence);
+    let mut cached = None;
+    let mut reserve = 0;
+    for pass in [Pass::Link, Pass::Direct, Pass::Second] {
+        if matches!(pass, Pass::Link) && links.hints.is_empty() {
+            continue;
+        }
+        'root: for (article, root) in std::mem::take(&mut level) {
             if *remaining == 0 {
                 return;
+            }
+            if matches!(pass, Pass::Link) && links.attempts == 0 {
+                level.push((article, root));
+                continue;
             }
             let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) else {
                 continue;
@@ -169,51 +300,83 @@ pub(super) fn prefetch_neighbors(
             let Some((_, raw, sites)) = &cached else {
                 continue;
             };
-            let mut names = HashSet::from([root.symbol.as_str()]);
-            for call in sites
-                .iter()
-                .filter(|s| s.kind == Kind::Call && root.start <= s.start && s.end <= root.end)
-            {
-                if !identifier(&call.name) || !names.insert(&call.name) {
+            let entry = evidence.get(&article);
+            let direct = calls(sites, &root);
+            if matches!(pass, Pass::Link) {
+                let mut paths: Vec<_> = direct.iter().map(|name| (*name, None)).collect();
+                for name in &direct {
+                    if let Some(local) = local_definition(&root.path, sites, name) {
+                        for next in calls(sites, &local) {
+                            if links.hints.contains_key(next) {
+                                paths.push((next, Some(local.clone())));
+                            }
+                        }
+                    }
+                }
+                for (name, via) in paths {
+                    if !links
+                        .hints
+                        .get(name)
+                        .is_some_and(|hint| hint["path"] != root.path)
+                    {
+                        continue;
+                    }
+                    let Some((target, text)) = links.verified(cwd, revision, name).await else {
+                        continue;
+                    };
+                    if target.path == root.path || present(entry, entries, &target) {
+                        continue;
+                    }
+                    // Never leave half of a speculative chain in the checkpoint.
+                    let mut batch = Vec::new();
+                    let mut left = *remaining;
+                    if let Some(local) = via {
+                        if present(entry, entries, &local) {
+                            if !entry.is_some_and(|e| already_shown(e, &local))
+                                && contiguous_end(
+                                    entries,
+                                    &local.path,
+                                    &local.symbol,
+                                    local.start,
+                                    local.definition.as_ref(),
+                                ) < local.end
+                            {
+                                continue;
+                            }
+                        } else if !append_windows(raw, local, &mut batch, &mut left)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                    }
+                    if append_windows(&text, target, &mut batch, &mut left).unwrap_or(false) {
+                        entries.extend(batch);
+                        *remaining = left;
+                        // After a verified link, leave a quarter of the draft
+                        // budget for later review rounds. Other links may use it.
+                        reserve = MAX_REVIEW_NEIGHBOR_BYTES / 4;
+                        continue 'root;
+                    }
+                }
+                level.push((article, root));
+                continue;
+            }
+            if *remaining <= reserve {
+                return;
+            }
+            for name in direct {
+                let Some(source) = local_definition(&root.path, sites, name) else {
                     continue;
-                }
-                if names.len() > 24 {
-                    break;
-                }
-                let mut defs = sites
-                    .iter()
-                    .filter(|s| s.kind == Kind::Definition && s.name == call.name);
-                let Some(def) = defs.next() else { continue };
-                if defs.next().is_some() || def.end - def.start >= 2 * MAX_EXCERPT {
-                    continue;
-                }
-                let source = Source {
-                    path: root.path.clone(),
-                    symbol: def.name.clone(),
-                    start: def.start,
-                    end: def.end,
-                    definition: Some(Definition {
-                        start: def.start,
-                        end: def.end,
-                    }),
                 };
-                if evidence
-                    .get(&article)
-                    .is_some_and(|entry| already_shown(entry, &source))
-                {
+                if present(entry, entries, &source) {
                     continue;
                 }
-                if entries.iter().any(|e| {
-                    e["source"]["path"] == source.path
-                        && e["source"]["symbol"] == source.symbol
-                        && e["source"]["definition"] == json!(source.definition)
-                }) {
-                    continue;
-                }
-                if append_windows(raw, source.clone(), entries, remaining).unwrap_or(false)
-                    && depth == 0
-                {
-                    level.push((article.clone(), source));
+                let mut left = *remaining - reserve;
+                if append_windows(raw, source.clone(), entries, &mut left).unwrap_or(false) {
+                    *remaining = left + reserve;
+                    if matches!(pass, Pass::Direct) {
+                        level.push((article.clone(), source));
+                    }
                 }
             }
         }
