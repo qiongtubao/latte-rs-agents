@@ -89,13 +89,143 @@ impl OutlineReview {
     }
 }
 
-fn contiguous_end(
+// Storage windows are not syntax boundaries. Join only adjacent verified
+// ranges in the same definition; never inspect a call across a missing line.
+fn joined_root(mut root: Source, entries: &[Value]) -> Source {
+    let ranges = matching_ranges(entries, &root.path, &root.symbol, root.definition.as_ref());
+    for &(lo, hi) in ranges.iter().rev() {
+        if hi.saturating_add(1) >= root.start {
+            root.start = root.start.min(lo);
+        }
+    }
+    for (lo, hi) in ranges {
+        if lo > root.end.saturating_add(1) {
+            break;
+        }
+        root.end = root.end.max(hi);
+    }
+    root
+}
+
+// The main citation and supporting excerpts are already visible to this
+// article. Do not spend the draft's neighbor budget showing them again.
+fn already_shown(entry: &Value, source: &Source) -> bool {
+    let supporting = entry["supporting_evidence"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    std::iter::once(entry).chain(supporting).any(|snippet| {
+        let s = &snippet["source"];
+        s["path"] == source.path
+            && s["symbol"] == source.symbol
+            && s["start"]
+                .as_u64()
+                .is_some_and(|lo| lo <= source.start as u64)
+            && s["end"].as_u64().is_some_and(|hi| hi >= source.end as u64)
+    })
+}
+
+// Spend the shared budget on direct calls across all requests before
+// considering a second hop. No speculative repository-wide lookups.
+pub(super) fn prefetch_neighbors(
+    cwd: &Path,
+    revision: &str,
+    roots: Vec<(String, Source)>,
+    evidence: &BTreeMap<String, Value>,
+    snippets: &mut serde_json::Map<String, Value>,
+    remaining: &mut usize,
+) {
+    let mut seen = BTreeSet::new();
+    let mut level = Vec::new();
+    for (article, root) in roots {
+        let Some(entries) = snippets.get(&article).and_then(Value::as_array) else {
+            continue;
+        };
+        let key = (article, joined_root(root, entries));
+        if seen.insert(key.clone()) {
+            level.push(key);
+        }
+    }
+    for depth in 0..2 {
+        let mut cached = None;
+        for (article, root) in std::mem::take(&mut level) {
+            if *remaining == 0 {
+                return;
+            }
+            let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if !matches!(&cached, Some((path, _, _)) if path == &root.path) {
+                let Ok(raw) =
+                    pinned_source_text(cwd, revision, &root.path, MAX_TARGET_SOURCE_BYTES)
+                else {
+                    continue;
+                };
+                let Ok(sites) = symbols::index("c", &raw) else {
+                    continue;
+                };
+                cached = Some((root.path.clone(), raw, sites));
+            }
+            let Some((_, raw, sites)) = &cached else {
+                continue;
+            };
+            let mut names = HashSet::from([root.symbol.as_str()]);
+            for call in sites
+                .iter()
+                .filter(|s| s.kind == Kind::Call && root.start <= s.start && s.end <= root.end)
+            {
+                if !identifier(&call.name) || !names.insert(&call.name) {
+                    continue;
+                }
+                if names.len() > 24 {
+                    break;
+                }
+                let mut defs = sites
+                    .iter()
+                    .filter(|s| s.kind == Kind::Definition && s.name == call.name);
+                let Some(def) = defs.next() else { continue };
+                if defs.next().is_some() || def.end - def.start >= 2 * MAX_EXCERPT {
+                    continue;
+                }
+                let source = Source {
+                    path: root.path.clone(),
+                    symbol: def.name.clone(),
+                    start: def.start,
+                    end: def.end,
+                    definition: Some(Definition {
+                        start: def.start,
+                        end: def.end,
+                    }),
+                };
+                if evidence
+                    .get(&article)
+                    .is_some_and(|entry| already_shown(entry, &source))
+                {
+                    continue;
+                }
+                if entries.iter().any(|e| {
+                    e["source"]["path"] == source.path
+                        && e["source"]["symbol"] == source.symbol
+                        && e["source"]["definition"] == json!(source.definition)
+                }) {
+                    continue;
+                }
+                if append_windows(raw, source.clone(), entries, remaining).unwrap_or(false)
+                    && depth == 0
+                {
+                    level.push((article.clone(), source));
+                }
+            }
+        }
+    }
+}
+
+fn matching_ranges(
     entries: &[Value],
     path: &str,
     symbol: &str,
-    start: usize,
     span: Option<&Definition>,
-) -> usize {
+) -> Vec<(usize, usize)> {
     let mut ranges: Vec<_> = entries
         .iter()
         .filter_map(|entry| {
@@ -110,6 +240,17 @@ fn contiguous_end(
         })
         .collect();
     ranges.sort_unstable();
+    ranges
+}
+
+fn contiguous_end(
+    entries: &[Value],
+    path: &str,
+    symbol: &str,
+    start: usize,
+    span: Option<&Definition>,
+) -> usize {
+    let ranges = matching_ranges(entries, path, symbol, span);
     let mut through = start.saturating_sub(1);
     for (lo, hi) in ranges {
         if lo > through.saturating_add(1) {

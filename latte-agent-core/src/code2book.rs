@@ -1390,66 +1390,6 @@ fn review_windows(
     Ok((windows, limit < end))
 }
 
-// Follow short, unambiguous definitions in the same pinned translation unit.
-// No repository-wide searches for speculative calls. Never use a partial body
-// or count a neighbor as satisfying an outstanding explicit request.
-fn review_neighbors(
-    cwd: &Path,
-    revision: &str,
-    root: &Source,
-    snippets: &mut Vec<Value>,
-    remaining: &mut usize,
-) -> Result<(), String> {
-    if !root.path.ends_with(".c") || root.definition.is_none() || *remaining == 0 {
-        return Ok(());
-    }
-    let raw = pinned_source_text(cwd, revision, &root.path, MAX_TARGET_SOURCE_BYTES)?;
-    let sites = symbols::index(graph_language(&root.path)?, &raw)?;
-    let mut queue = VecDeque::from([(root.start, root.end, 0)]);
-    let mut seen = HashSet::from([root.symbol.as_str()]);
-    while let Some((start, end, depth)) = queue.pop_front() {
-        for call in sites
-            .iter()
-            .filter(|s| s.kind == Kind::Call && start <= s.start && s.end <= end)
-        {
-            if !identifier(&call.name) || !seen.insert(&call.name) {
-                continue;
-            }
-            if seen.len() > 24 {
-                return Ok(());
-            }
-            let mut defs = sites
-                .iter()
-                .filter(|s| s.kind == Kind::Definition && s.name == call.name);
-            let Some(def) = defs.next() else { continue };
-            if defs.next().is_some() || def.end - def.start >= 2 * MAX_EXCERPT {
-                continue;
-            }
-            let source = Source {
-                path: root.path.clone(),
-                symbol: def.name.clone(),
-                start: def.start,
-                end: def.end,
-                definition: Some(Definition {
-                    start: def.start,
-                    end: def.end,
-                }),
-            };
-            if snippets.iter().any(|entry| {
-                entry["source"]["path"] == source.path
-                    && entry["source"]["symbol"] == source.symbol
-                    && entry["source"]["definition"] == json!(source.definition)
-            }) || !review_evidence::append_windows(&raw, source, snippets, remaining)? {
-                continue;
-            }
-            if depth == 0 {
-                queue.push_back((def.start, def.end, depth + 1));
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn supplement_review_evidence(
     cwd: &Path,
     draft: &str,
@@ -1585,9 +1525,10 @@ async fn supplement_review_evidence(
                     if request.anchor.is_none() {
                         let source: Source = serde_json::from_value(snippet["source"].clone())
                             .map_err(|e| e.to_string())?;
-                        if request.lines.is_none() {
-                            roots.push((request.article.clone(), source));
-                        } else if let Some(span) = &source.definition {
+                        if source.definition.is_some() && source.path.ends_with(".c") {
+                            roots.push((request.article.clone(), source.clone()));
+                        }
+                        if let (Some(_), Some(span)) = (&request.lines, &source.definition) {
                             let key = (
                                 request.article.clone(),
                                 source.path.clone(),
@@ -1657,11 +1598,7 @@ async fn supplement_review_evidence(
         .min(remaining);
     let mut available = budget;
     evidence.insert("$reused_requests".into(), json!(reused));
-    for (article, root) in roots {
-        if let Some(entries) = snippets.get_mut(&article).and_then(Value::as_array_mut) {
-            let _ = review_neighbors(cwd, &survey.revision, &root, entries, &mut available);
-        }
-    }
+    review_evidence::prefetch_neighbors(cwd, &survey.revision, roots, evidence, snippets, &mut available);
     evidence.insert(
         "$neighbor_bytes".into(),
         json!(used.saturating_add(budget - available)),
@@ -5232,15 +5169,43 @@ mod outline_repair_tests {
         let (root, _) = fetch_review_evidence(cwd, revision.trim(), &request)
             .await
             .unwrap();
-        let mut entries = vec![];
-        review_neighbors(cwd, revision.trim(), &root, &mut entries, &mut 1).unwrap();
-        assert!(entries.is_empty());
+        let mut snippets = json!({"page":[]});
+        let mut prefetch = |remaining: &mut usize| {
+            review_evidence::prefetch_neighbors(
+                cwd, revision.trim(), vec![("page".into(), root.clone())], &BTreeMap::new(),
+                snippets.as_object_mut().unwrap(), remaining,
+            );
+        };
+        let mut tiny = 1;
+        prefetch(&mut tiny);
+        assert_eq!(tiny, 1);
         let mut remaining = MAX_REVIEW_NEIGHBOR_BYTES;
-        review_neighbors(cwd, revision.trim(), &root, &mut entries, &mut remaining).unwrap();
+        prefetch(&mut remaining);
+        let entries = snippets["page"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["source"]["symbol"], "middle");
         assert_eq!(entries[1]["source"]["symbol"], "leaf");
         assert!(remaining < MAX_REVIEW_NEIGHBOR_BYTES);
+
+        let (top, _) = fetch_review_evidence(cwd, revision.trim(), &EvidenceRequest {
+            symbol: "top".into(), ..request
+        }).await.unwrap();
+        for shown in [false, true] {
+            let mut page = json!({"page":[]});
+            let mut evidence = BTreeMap::new();
+            if shown {
+                evidence.insert("page".into(), json!({"supporting_evidence":[entries[1]]}));
+            }
+            let mut available = MAX_REVIEW_NEIGHBOR_BYTES;
+            review_evidence::prefetch_neighbors(
+                cwd, revision.trim(), vec![("page".into(), root.clone()), ("page".into(), top.clone())],
+                &evidence, page.as_object_mut().unwrap(), &mut available,
+            );
+            let names: Vec<_> = page["page"].as_array().unwrap().iter()
+                .map(|s| s["source"]["symbol"].as_str().unwrap()).collect();
+            assert_eq!(names, if shown { vec!["middle", "outer", "decay"] }
+                              else { vec!["middle", "outer", "leaf", "decay"] });
+        }
     }
 
     fn pinned_c_fixture() -> (tempfile::TempDir, String) {
@@ -5273,6 +5238,13 @@ mod outline_repair_tests {
             ),
         )
         .unwrap();
+        std::fs::write(
+            cwd.join("src/split.c"),
+            format!(
+                "void leaf(int n) {{}}\nvoid branch(int n) {{ leaf(n); }}\nvoid entry(void) {{\n{}  branch(\n    1);\n}}\n",
+                "  ;\n".repeat(22)
+            ),
+        ).unwrap();
         git(cwd, &["add", "src"]).unwrap();
         git(
             cwd,
@@ -5297,6 +5269,41 @@ mod outline_repair_tests {
         )
         .unwrap();
         (repo, revision.to_owned())
+    }
+
+    #[tokio::test]
+    async fn review_follows_calls_across_windows_and_explicit_ranges() {
+        let (repo, revision) = pinned_c_fixture();
+        let survey: Survey = serde_json::from_value(json!({
+            "revision":revision, "format":"md", "topic":"calls", "files":{}
+        })).unwrap();
+        let draft = line_review_draft();
+        let outline: Outline = decode(&draft).unwrap();
+        let article = &outline_articles(&outline).next().unwrap().key;
+        let request = |lines: Value| json!({"article":article, "path":"src/split.c",
+            "symbol":"entry","lines":lines});
+        for (requests, expected) in [
+            (json!([request(Value::Null)]), vec!["branch", "leaf"]),
+            (json!([request(json!({"start":26,"end":27}))]), vec!["branch", "leaf"]),
+            (json!([request(json!({"start":26,"end":26}))]), vec![]),
+        ] {
+            let receipt = json!({"status":"need_evidence","reason":"核实分支","requests":requests});
+            let record = bind_outline_review(&receipt.to_string(), &draft).unwrap();
+            let review = outline_review_for(&draft, &record).unwrap();
+            let mut out = BTreeMap::new();
+            supplement_review_evidence(repo.path(), &draft, &record, &review, &survey, None, &mut out)
+                .await.unwrap();
+            let result = json!(out);
+            let calls = result["$supplemental"][article].as_array().unwrap().iter()
+                .filter_map(|s| s["source"]["symbol"].as_str().filter(|name| *name != "entry"))
+                .collect::<Vec<_>>();
+            assert_eq!(calls, expected, "{result}");
+            assert!(result["$neighbor_bytes"].as_u64().unwrap() <= MAX_REVIEW_NEIGHBOR_BYTES as u64);
+            let mut replay = BTreeMap::new();
+            supplement_review_evidence(repo.path(), &draft, &record, &review, &survey,
+                Some(&result.to_string()), &mut replay).await.unwrap();
+            assert_eq!(result, json!(replay));
+        }
     }
 
     #[tokio::test]
