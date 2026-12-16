@@ -167,11 +167,7 @@ pub(super) fn repair_dag_shape(wf: &WorkflowDef) -> bool {
 // A gate invalidates every earlier item on the affected paths. A later
 // interruption may leave only some replacements, even with identical IDs.
 // Compare positions before retain_completed renumbers the Step records.
-pub(super) fn prune_fan_out(
-    wf: &WorkflowDef,
-    state: &mut CheckpointState,
-    invalid: &std::collections::HashSet<String>,
-) {
+pub(super) fn item_cutoffs(wf: &WorkflowDef, state: &CheckpointState) -> HashMap<String, usize> {
     let mut cutoffs = HashMap::new();
     for route in state.rework_routes.values() {
         for id in dag_descendants(wf, std::collections::HashSet::from([route.target.clone()])) {
@@ -179,22 +175,37 @@ pub(super) fn prune_fan_out(
             *cutoff = (*cutoff).max(route.record);
         }
     }
+    cutoffs
+}
+
+pub(super) fn current_item(
+    positions: &HashMap<String, HashMap<String, usize>>,
+    cutoffs: &HashMap<String, usize>, step: &str, id: &str,
+) -> bool {
+    cutoffs.get(step).is_none_or(|cutoff| {
+        positions.get(step).and_then(|p| p.get(id)).is_some_and(|p| p > cutoff)
+    })
+}
+
+pub(super) fn prune_fan_out(
+    wf: &WorkflowDef,
+    state: &mut CheckpointState,
+    invalid: &std::collections::HashSet<String>,
+) {
+    let cutoffs = item_cutoffs(wf, state);
     for step in wf.steps.iter().filter(|s| s.fan_out.is_some()) {
         // A pending prerequisite may still change the rendered task.
         if step.depends_on.iter().any(|id| invalid.contains(id)) {
             state.fan_out.remove(&step.id);
+            state.failed_fan_out.remove(&step.id);
             continue;
         }
-        let Some(cutoff) = cutoffs.get(&step.id) else {
-            continue;
-        };
+        let keep = |id: &str| current_item(&state.fan_out_positions, &cutoffs, &step.id, id);
         if let Some(items) = state.fan_out.get_mut(&step.id) {
-            let positions = state.fan_out_positions.get(&step.id);
-            items.retain(|(id, _)| {
-                positions
-                    .and_then(|p| p.get(id))
-                    .is_some_and(|p| p > cutoff)
-            });
+            items.retain(|(id, _)| keep(id));
+        }
+        if let Some(items) = state.failed_fan_out.get_mut(&step.id) {
+            items.retain(|id, _| keep(id));
         }
     }
 }

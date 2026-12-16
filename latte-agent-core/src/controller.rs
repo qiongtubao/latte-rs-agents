@@ -8828,46 +8828,20 @@ fn register_ask_tool_inner(
             // 同时把弹框快照存进挂起项：broadcast 是"没订阅者就丢弃"
             // 的，发的这一刻用户可能没开着这个 session 的 SSE。新连接
             // 会经 `choice::pending_for_channel` 把它补发一遍。
+            let _waiting = wait_scope.as_ref().map(crate::choice::AskWaitScope::enter);
+            // SSE 重连也会枚举内存中的挂起项，所以必须先落盘再注册。
+            if let Some(log) = &blk.answer_log {
+                if let Err(error) = log.persist_choice(&requested) {
+                    log.wait_for_checkpoint_stop().await;
+                    return Err(tool_err(error));
+                }
+            }
             let rx = crate::choice::register_with_cancel_notice(
                 &choice_id,
                 requested.clone(),
                 event_tx.clone(),
                 wait_scope.is_some() && blk.answer_log.is_none(),
             );
-            let _waiting = wait_scope.as_ref().map(crate::choice::AskWaitScope::enter);
-            // 跨进程落盘：内存表只能救"弹框事件丢了"，救不了"进程没了"。
-            // 服务器一重启，这个 oneshot、正 park 的 workflow future、
-            // 整个 runner 一起消失，答案再也没有接收方 —— 那一步永远不
-            // 会继续。落一条 (session_id, wf_id, question) 记录，重启后
-            // 用户回答就能补写进 checkpoint 并触发断点续跑
-            // （见 crate::pending_ask）。只有 workflow run 的 ask 有
-            // 这三元组；顶层 turn / CLI / 测试没有，跳过。
-            if let Some(log) = blk.answer_log.as_ref() {
-                if let Some(sid) = log.session_id() {
-                    match crate::event_json::chat_event_to_frontend_json(&requested) {
-                        Ok(json) => crate::pending_ask::persist(
-                            log.cwd(),
-                            &choice_id,
-                            sid,
-                            // 用**根** run 的 id，不是发出提问的那一层：
-                            // 嵌套场景下只 resume 子 run 是不够的——父
-                            // 流水线不知道自己在等谁，永远醒不过来
-                            // （实测现场：requirements_review 的
-                            // decide 弹窗答了也只能让子流程跑完，顶层
-                            // design_and_plan 依旧卡死）。
-                            log.resume_wf_id(),
-                            &role_id,
-                            &question,
-                            &json,
-                        ),
-                        Err(e) => tracing::warn!(
-                            choice_id = %choice_id,
-                            error = %e,
-                            "挂起 ask 快照序列化失败，跳过落盘（本进程内仍可回答）"
-                        ),
-                    }
-                }
-            }
             // 等待 future 被 drop（外层超时熔断 / workflow 中止）时自动
             // 清理 PENDING，防泄漏——否则 has_any_pending 永远为真，
             // advisor 被永久静音。

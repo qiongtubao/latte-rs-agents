@@ -161,7 +161,7 @@ fn path_for_prompt(cwd: &Path, choice_id: &str, session_id: &str) -> Option<Path
 /// [`crate::choice::register`]：反序时用户秒答会先来查表，查不到就
 /// 走不到孤儿恢复路径）。
 ///
-/// 失败只 warn：挂起记录是恢复辅助，从不作为让 run 失败的理由。
+/// 写入失败时调用方必须停止工作流，避免展示重启后无法恢复的问答。
 pub fn persist(
     cwd: &Path,
     choice_id: &str,
@@ -170,11 +170,9 @@ pub fn persist(
     role_id: &str,
     question: &str,
     event_json: &str,
-) {
-    let Some(path) = path_for(cwd, choice_id) else {
-        tracing::warn!(choice_id, "pending ask id 不合法，跳过落盘");
-        return;
-    };
+) -> std::io::Result<()> {
+    let path = path_for(cwd, choice_id)
+        .ok_or_else(|| std::io::Error::other("无效的问答编号"))?;
     let rec = PendingAsk {
         choice_id: choice_id.to_string(),
         session_id: session_id.to_string(),
@@ -188,9 +186,7 @@ pub fn persist(
         recovery_done: false,
         timeout: None,
     };
-    if let Err(e) = write_record(&path, &rec) {
-        tracing::warn!(choice_id, error = %e, "pending ask 落盘失败（run 继续）");
-    }
+    write_record(&path, &rec)
 }
 
 pub(crate) fn persist_timeout(
@@ -664,7 +660,7 @@ mod tests {
             "tutor",
             question,
             r#"{"type":"ChoiceRequested"}"#,
-        );
+        ).unwrap();
     }
 
     #[test]
@@ -780,7 +776,7 @@ mod tests {
             "tutor",
             "两道题",
             r#"{"type":"ChoiceRequested","questions":[{"id":"q1"},{"id":"q2"}]}"#,
-        );
+        ).unwrap();
         let first = accept_answer(cwd, "choice-tutor-0", Some("q2"), "B")
             .unwrap()
             .unwrap();

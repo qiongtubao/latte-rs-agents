@@ -5666,14 +5666,15 @@ fn dag_invalidated_steps(wf: &WorkflowDef, state: &CheckpointState) -> std::coll
     }
     if rework::repair_dag_shape(wf) {
         // Rebuild partial aggregates and their consumers, retaining successful siblings.
-        invalid.extend(state.failed_fan_out.iter()
-            .filter(|(_, items)| !items.is_empty()).map(|(step, _)| step.clone()));
-        for route in state.rework_routes.values() {
-            let affected = dag_descendants(wf, std::collections::HashSet::from([route.target.clone()]));
-            for id in affected {
-                if !state.completed[route.record + 1..].iter().any(|(done, _, _)| *done == id) {
-                    invalid.insert(id);
-                }
+        let cutoffs = rework::item_cutoffs(wf, state);
+        for (step, items) in &state.failed_fan_out {
+            if items.keys().any(|id| rework::current_item(&state.fan_out_positions, &cutoffs, step, id)) {
+                invalid.insert(step.clone());
+            }
+        }
+        for (id, record) in cutoffs {
+            if !state.completed[record + 1..].iter().any(|(done, _, _)| *done == id) {
+                invalid.insert(id);
             }
         }
     }
@@ -6542,6 +6543,8 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 failed,
                 ..
             } => {
+                fan_out_positions.entry(step_id.clone()).or_default()
+                    .insert(item_id.clone(), completed.len());
                 // Older checkpoints encoded failure only in the rendered output.
                 // A failed replacement must also supersede an earlier success.
                 if failed.unwrap_or_else(|| output.starts_with(&format!("{FAN_OUT_ITEM_FAILED} {item_id}: "))) {
@@ -6554,8 +6557,6 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 if let Some(failed) = failed_fan_out.get_mut(&step_id) {
                     failed.remove(&item_id);
                 }
-                fan_out_positions.entry(step_id.clone()).or_default()
-                    .insert(item_id.clone(), completed.len());
                 let slot = fan_out.entry(step_id).or_default();
                 if let Some(existing) = slot.iter_mut().find(|(id, _)| id == &item_id) {
                     existing.1 = output;
@@ -6817,6 +6818,26 @@ impl AnswerLog {
         Ok(())
     }
 
+    pub(crate) fn persist_choice(&self, event: &ChatEvent) -> Result<(), String> {
+        let Some(session) = self.session_id() else { return Ok(()) };
+        let save = || -> std::io::Result<()> {
+            let ChatEvent::ChoiceRequested { choice_id, role_id, question, .. } = event else {
+                return Err(std::io::Error::other("无效的问答事件"));
+            };
+            let json = crate::event_json::chat_event_to_frontend_json(event)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            // Nested prompts must resume the entire workflow from its root.
+            crate::pending_ask::persist(
+                &self.cwd, choice_id, session, self.resume_wf_id(), role_id, question, &json,
+            )
+        };
+        save().map_err(|error| {
+            let reason = format!("无法保存待处理问答，未发送弹框：{error}");
+            self.answer_error.send_replace(Some(reason.clone()));
+            reason
+        })
+    }
+
     pub(crate) fn record_choice(
         &self, id: &str, role: &str, question: &str, answer: &str,
     ) -> Result<(), String> {
@@ -7044,21 +7065,8 @@ async fn deterministic_learning_ask(
         document_markdown: std::fs::read_to_string(ctx.cwd.join(&doc)).unwrap_or_default(),
         questions,
     };
+    log.persist_choice(&event)?;
     let rx = crate::choice::register(&id, event.clone(), ctx.event_tx.clone());
-    if let (Some(sid), Ok(json)) = (
-        log.session_id(),
-        crate::event_json::chat_event_to_frontend_json(&event),
-    ) {
-        crate::pending_ask::persist(
-            log.cwd(),
-            &id,
-            sid,
-            log.resume_wf_id(),
-            "tutor",
-            &question,
-            &json,
-        );
-    }
     let _guard = crate::choice::ChoiceGuard(id.clone());
     let _ = ctx.event_tx.send(event);
     let answer = rx.await.map_err(|_| "学习问答等待通道已关闭".to_string())?;
@@ -28168,6 +28176,12 @@ file = "nope.json"
 
     #[tokio::test]
     async fn dag_fan_out_resume_keeps_only_replacements_from_the_current_repair() {
+        for (old_failed, current_failed) in [(false, false), (true, false), (true, true)] {
+            check_dag_fan_out_resume(old_failed, current_failed).await;
+        }
+    }
+
+    async fn check_dag_fan_out_resume(old_failed: bool, current_failed: bool) {
         use wiremock::matchers::body_string_contains;
         let wf: WorkflowDef = toml::from_str(r#"
 name = "review_items"
@@ -28210,7 +28224,7 @@ max_iterations = 3
             digest: crate::step_journal::parallel_input_digest(&items),
         }, true).unwrap();
         log.record_fan_out_item("parts", "a", "old-a", false).unwrap();
-        log.record_fan_out_item("parts", "b", "old-b", false).unwrap();
+        log.record_fan_out_item("parts", "b", "old-b", old_failed).unwrap();
         log.record_step("parts", Some("draft"), "old-a\n\nold-b").unwrap();
         loop_decision(
             &wf, &wf.steps[1], "VERDICT: REJECT\nfirst-fix", &log,
@@ -28218,6 +28232,9 @@ max_iterations = 3
         ).await.unwrap();
         log.record_fan_out_item("parts", "a", "second-a", false).unwrap();
 
+        if current_failed {
+            log.record_fan_out_item("parts", "b", "current-b-error", true).unwrap();
+        }
         // A crash leaves a mix of old and new results for the same item IDs.
         std::fs::write(&file, original.replace(r#""a""#, r#""a","value":2"#)).unwrap();
         let err = run_workflow_resume(&wf, "", &ctx, id).await.unwrap_err();
@@ -28241,6 +28258,8 @@ max_iterations = 3
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 5);
         assert!(requests.iter().all(|r| !String::from_utf8_lossy(&r.body).contains("old-b")));
+        assert_eq!(requests.iter().filter(|r| String::from_utf8_lossy(&r.body)
+            .contains("current-b-error")).count(), usize::from(current_failed));
     }
 
     #[test]
@@ -29956,15 +29975,20 @@ hard_timeout_secs = 1
 
     #[tokio::test]
     async fn ask_answer_lands_in_run_checkpoint_end_to_end() {
-        run_interview(false).await;
+        run_interview(false, false).await;
     }
 
     #[tokio::test]
     async fn ask_checkpoint_error_preserves_recovery_and_stops_before_model_retry() {
-        run_interview(true).await;
+        run_interview(true, false).await;
     }
 
-    async fn run_interview(break_checkpoint: bool) {
+    #[tokio::test]
+    async fn interview_never_shows_a_dialog_without_a_recovery_record() {
+        run_interview(false, true).await;
+    }
+
+    async fn run_interview(break_checkpoint: bool, break_pending: bool) {
         fn tool_call_body(args: &str) -> String {
             serde_json::json!({
                 "id": "chatcmpl-tc",
@@ -30030,7 +30054,12 @@ hard_timeout_secs = 1
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, mut rx) = test_ctx_at(config, dir.path().to_path_buf());
         let session = "ui-interview";
-        if break_checkpoint {
+        if break_pending {
+            std::fs::create_dir_all(dir.path().join(".latte")).unwrap();
+            std::fs::write(dir.path().join(".latte/pending-asks"), "not a directory").unwrap();
+        }
+        let mut observed = ctx.event_tx.subscribe();
+        if break_checkpoint || break_pending {
             ctx.session_id = Some(session.into());
         }
         let cwd = dir.path().to_owned();
@@ -30057,6 +30086,15 @@ hard_timeout_secs = 1
         });
 
         let out = run_workflow(&wf, "学某个 C 项目", &ctx).await;
+        if break_pending {
+            answerer.abort();
+            while let Ok(event) = observed.try_recv() {
+                assert!(!matches!(event, ChatEvent::ChoiceRequested { .. }), "unrecoverable dialog");
+            }
+            assert!(out.unwrap_err().contains("问答"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            return;
+        }
         if break_checkpoint {
             assert!(out.unwrap_err().contains("检查点"));
             assert!(answerer.await.unwrap());

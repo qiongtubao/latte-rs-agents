@@ -5512,7 +5512,7 @@ mod workflow_resume_tests {
             "options": [{"label": "让 Advisor 分析"}, {"label": "中止"}],
         });
         use latte_agent_core::pending_ask;
-        pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string());
+        pending_ask::persist(dir.path(), choice_id, &sid, run_id, "fixture", question, &event.to_string()).unwrap();
         let mut record = pending_ask::load(dir.path(), choice_id).unwrap();
         record.timeout = Some(pending_ask::TimeoutDecision {
             original_wf_id: run_id.into(), can_resume: false, parallel_resume: false, write_verification_step: None, command_review_step: None, analysis: None, step_retry: None, additional_step_retries: vec![],
@@ -6051,7 +6051,7 @@ mod workflow_resume_tests {
             "tutor",
             "选哪个？",
             r#"{"type":"ChoiceRequested"}"#,
-        );
+        ).unwrap();
         assert!(latte_agent_core::pending_ask::load(dir.path(), "choice-tutor-0").is_some());
 
         delete_session(&b, &sid).await.expect("delete");

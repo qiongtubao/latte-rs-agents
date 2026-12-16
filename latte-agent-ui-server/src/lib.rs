@@ -1375,7 +1375,7 @@ mod tests {
             "tutor",
             question,
             &event_json,
-        );
+        ).unwrap();
 
         // ① 孤儿弹框必须被补出来 —— 否则重启后用户连"可答"的入口都没有。
         let pending = crate::api::pending_dialog_events_json(&backend, &sid)
