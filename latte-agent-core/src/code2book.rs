@@ -632,6 +632,7 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
             evidence.remove("$neighbor_bytes");
             evidence.remove("$tail_bytes");
             evidence.remove("$graph");
+            evidence.remove(argument_paths::RETAINED);
             evidence.remove("$reused_requests");
             if evidence
                 .get("$supplement_unresolved")
@@ -5045,6 +5046,12 @@ pub(crate) async fn execute(
                 // invalidates prior verdicts, not the underlying source ranges.
                 seed_revised_evidence(cwd, &survey.revision, draft, Some(&targets), &mut evidence)?;
             }
+            argument_paths::retain_approved(
+                vars.get("outline_evidence").map(String::as_str),
+                &survey.revision,
+                &round.ledger,
+                &mut evidence,
+            );
             encode(&evidence)
         }
         Action::Export => {

@@ -272,15 +272,54 @@ pub(super) async fn for_plan(
         .collect()
 }
 
+pub(super) const RETAINED: &str = "$retained_argument_calls";
+
+// Carry only the locations of articles still approved by the dependency
+// ledger. A missing path on a reopened article invalidates its old hints.
+pub(super) fn retain_approved(
+    previous: Option<&str>,
+    revision: &str,
+    ledger: &crate::workflow::review::Ledger,
+    evidence: &mut BTreeMap<String, Value>,
+) {
+    evidence.remove(RETAINED);
+    let Some(entries) = previous.and_then(|s| decode::<BTreeMap<String, Value>>(s).ok()) else {
+        return;
+    };
+    if entries
+        .get("$graph")
+        .and_then(|g| g["key"]["revision"].as_str())
+        != Some(revision)
+    {
+        return;
+    }
+    let mut saved = collect_calls(entries);
+    saved.retain(|id, _| ledger.approved(id) && !evidence.contains_key(id));
+    if !saved.is_empty() {
+        evidence.insert(RETAINED.into(), json!(saved));
+    }
+}
+
 // Keep only locations and the exact expressions used for revalidation.
 // Saved model-facing conclusions are never authoritative writer inputs.
 pub(super) fn reviewed_calls(evidence: Option<&str>) -> BTreeMap<String, Vec<Value>> {
-    let mut saved = BTreeMap::new();
-    let Some(entries) = evidence.and_then(|s| decode::<BTreeMap<String, Value>>(s).ok()) else {
-        return saved;
-    };
+    evidence
+        .and_then(|s| decode(s).ok())
+        .map(collect_calls)
+        .unwrap_or_default()
+}
+
+fn collect_calls(mut entries: BTreeMap<String, Value>) -> BTreeMap<String, Vec<Value>> {
+    let mut saved: BTreeMap<String, Vec<Value>> = entries
+        .remove(RETAINED)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     for (id, entry) in entries {
-        if !key(&id) || !entry["argument_paths"].is_object() {
+        if !key(&id) {
+            continue;
+        }
+        saved.remove(&id);
+        if !entry["argument_paths"].is_object() {
             continue;
         }
         let calls: Vec<_> = entry["caller_hints"]

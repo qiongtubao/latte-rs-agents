@@ -128,7 +128,7 @@ pub(crate) struct ReviewRound {
     fixed: BTreeSet<String>,
     retained: Vec<Issue>,
     issues: IssueLedger,
-    ledger: Ledger,
+    pub(super) ledger: Ledger,
     base: Vec<u8>,
     pub(crate) targets: Vec<String>,
 }
@@ -651,6 +651,24 @@ mod tests {
         value["parts"][0]["chapters"][0]["articles"][1]["title"] = json!("另一项发生变化");
         let altered = ReviewRound::new(&value.to_string(), Some(&record)).unwrap();
         assert_eq!(altered.targets.len(), 11);
+        let graph = json!({"key":{"revision":"fixed"}});
+        let entry = json!({"argument_paths":{}, "caller_hints":[
+            {"depth":1,"caller":"relay","callee":"leaf","path":"chain.c","line":2,"callsite":"leaf(x)"}
+        ]});
+        let previous = json!({"$graph":graph,"page-0":entry,"page-1":entry,
+            "page-2":entry,"page-3":entry}).to_string();
+        let carry = |round: &ReviewRound, previous: &str, revision: &str| {
+            let mut evidence = BTreeMap::from([("$graph".into(),graph.clone())]);
+            argument_paths::retain_approved(Some(previous), revision, &round.ledger, &mut evidence);
+            encode(&evidence).unwrap()
+        };
+        let keys = |raw: &str| argument_paths::reviewed_calls(Some(raw)).into_keys().collect::<Vec<_>>();
+        let second = carry(&next, &previous, "fixed");
+        assert_eq!(keys(&second), ["page-1", "page-2"]);
+        assert_eq!(evidence_for_review(&second, None), "{}");
+        assert_eq!(keys(&carry(&altered, &second, "fixed")), ["page-2"]);
+        assert!(keys(&carry(&next, &second, "different")).is_empty());
+        assert!(keys(&carry(&first, &second, "fixed")).is_empty());
         value[REVIEW_PARENT] = json!([]);
         assert_eq!(
             ReviewRound::new(&value.to_string(), Some(&record))
