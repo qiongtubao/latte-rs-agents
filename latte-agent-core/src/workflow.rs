@@ -12,6 +12,7 @@
 //!   2. `$LATTE_HOME/workflows.d/<name>.toml` (or `~/.latte/workflows.d/`)
 
 pub(crate) mod submission;
+mod draft_batches;
 mod rework;
 mod recovery;
 mod exports;
@@ -5898,11 +5899,22 @@ impl WfOutcome {
 // 步骤与扇出结果写盘失败时停止调度。
 
 /// A validated intermediate response, never a step verdict. Only the exact
-/// contiguous prefix may be replayed against a newly constructed review.
+/// contiguous prefix may be replayed against a newly constructed draft or review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReviewBatchReceipt {
+struct BatchReceipt {
     digest: Vec<u8>,
     response: String,
+}
+
+impl BatchReceipt {
+    // Rechecking a batch invalidates the entire suffix. A gap cannot
+    // establish success of any subsequent batch.
+    fn restore(self, prefix: &mut Vec<Self>, index: usize) {
+        if index <= prefix.len() {
+            prefix.truncate(index);
+            prefix.push(self);
+        }
+    }
 }
 
 fn review_batch_digest(
@@ -5957,10 +5969,15 @@ enum CheckpointRecord {
         event_json: Option<String>,
         receipt: crate::pending_ask::TimeoutReceipt,
     },
+    DraftBatch {
+        wf_id: String,
+        index: usize,
+        receipt: BatchReceipt,
+    },
     ReviewBatch {
         wf_id: String,
         index: usize,
-        receipt: ReviewBatchReceipt,
+        receipt: BatchReceipt,
     },
     /// Direct child of a running step. A subsequent Step closes this binding.
     Nested {
@@ -6243,7 +6260,8 @@ struct CheckpointFailure {
 /// pub 是给 UI-server 的 `POST /api/workflows/resume` 做启动前校验
 /// （404 检查 + 读 workflow 名）用；`completed` 仅引擎内部使用。
 pub struct CheckpointState {
-    review_batches: Vec<ReviewBatchReceipt>,
+    draft_batches: Vec<BatchReceipt>,
+    review_batches: Vec<BatchReceipt>,
     pub workflow_name: String,
     pub topic: String,
     nested: HashMap<String, NestedCheckpoint>,
@@ -6500,6 +6518,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    let mut draft_batches = Vec::new();
     let mut review_batches = Vec::new();
     let mut nested = HashMap::new();
     let mut completed_children = HashMap::new();
@@ -6540,6 +6559,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
+            | CheckpointRecord::DraftBatch { wf_id, .. }
             | CheckpointRecord::ReviewBatch { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
             | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
@@ -6554,13 +6574,11 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 timeout_event = event_json;
                 timeout_receipt = Some(receipt);
             }
+            CheckpointRecord::DraftBatch { index, receipt, .. } => {
+                receipt.restore(&mut draft_batches, index);
+            }
             CheckpointRecord::ReviewBatch { index, receipt, .. } => {
-                // A rechecked batch replaces its entire stale suffix. A gap
-                // cannot establish approval of any subsequent article.
-                if index <= review_batches.len() {
-                    review_batches.truncate(index);
-                    review_batches.push(receipt);
-                }
+                receipt.restore(&mut review_batches, index);
             }
             CheckpointRecord::Nested { step_id, binding, .. } => {
                 validate_checkpoint_id(&binding.child_wf_id)?;
@@ -6594,6 +6612,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
+                if step_id == "draft" { draft_batches.clear(); }
                 if matches!(step_id.as_str(), "review" | "draft") {
                     review_batches.clear();
                 }
@@ -6729,6 +6748,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
+        draft_batches,
         review_batches,
         nested,
         completed_children,
@@ -7136,7 +7156,7 @@ impl CheckpointLog {
         write_checkpoint_line(&self.cwd, &self.wf_id, &CheckpointRecord::ReviewBatch {
             wf_id: self.wf_id.clone(),
             index,
-            receipt: ReviewBatchReceipt { digest, response: response.to_owned() },
+            receipt: BatchReceipt { digest, response: response.to_owned() },
         }, true)
     }
 
@@ -16912,6 +16932,32 @@ async fn run_workflow_serial(
                         pin.instruction(&learn_root_rel(ctx))
                     );
                 }
+                let planning = book_draft && !outline_patch && one_speaker
+                    && step.max_tool_calls == Some(0) && step.output_contract.schema.is_none();
+                let mut details: Option<draft_batches::Active> = None;
+                let survey = vars.get("survey").map(String::as_str).unwrap_or_default();
+                let mut draft_digest = Vec::new();
+                if planning {
+                    draft_digest = nested_input_digest(&clean_prompt, survey);
+                    if let Some(state) = batch_resume {
+                        for saved in &state.draft_batches {
+                            if saved.digest != draft_digest || details.as_ref().is_some_and(|d| d.lock().final_batch()) {
+                                break;
+                            }
+                            let Ok(Some(next)) = draft_batches::advance(&mut details, &saved.response, survey, &ctx.cwd) else {
+                                break;
+                            };
+                            batch_index += 1;
+                            clean_prompt = next;
+                            draft_digest = nested_input_digest(&clean_prompt, survey);
+                        }
+                        if batch_index > 0 {
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: format!("已恢复目录和 {} 批实验，继续补全大纲", batch_index - 1),
+                            });
+                        }
+                    }
+                }
                 let targeted_resume = resume_failure.as_ref().is_some_and(|failure| {
                     resume_failure_targets(failure, &step.id, &speaker, speaker_index == 0)
                 });
@@ -17031,7 +17077,9 @@ async fn run_workflow_serial(
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
-                    if outline_patch {
+                    if let Some(current) = details.clone() {
+                        dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
+                    } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
                         let draft = prior_outline.expect("scoped draft").clone();
                         let survey = vars["survey"].clone();
@@ -17044,6 +17092,15 @@ async fn run_workflow_serial(
                     } else {
                         dispatch.result_check = submission::upstream_check(step, &vars, &ctx.cwd);
                         if book_draft && step.output_contract.schema.is_none() {
+                            if planning {
+                                let cwd = ctx.cwd.clone();
+                                let survey = survey.to_owned();
+                                let upstream = dispatch.result_check.take();
+                                dispatch.result_check = Some(Arc::new(move |text| {
+                                    if let Some(check) = &upstream { check(text)?; }
+                                    crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop)
+                                }));
+                            }
                             dispatch.record_decoder = vars.get("survey")
                                 .and_then(|survey| crate::code2book::records::decoder(survey));
                         }
@@ -17774,6 +17831,34 @@ async fn run_workflow_serial(
                             Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
                         }
                     } else if book_draft {
+                        if planning {
+                            match draft_batches::advance(&mut details, &response, survey, &ctx.cwd) {
+                                Ok(Some(next)) => {
+                                    save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::DraftBatch {
+                                        wf_id: wf_id.to_owned(), index: batch_index,
+                                        receipt: BatchReceipt { digest: draft_digest, response },
+                                    }, true));
+                                    batch_index += 1;
+                                    draft_digest = nested_input_digest(&next, survey);
+                                    full_prompt = next;
+                                    prompt = full_prompt.clone();
+                                    attempt = 0;
+                                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                                        message: format!("目录已确定，补全第 {batch_index} 批文章实验"),
+                                    });
+                                    continue;
+                                }
+                                Ok(None) => {
+                                    if let Some(current) = &details {
+                                        response = match current.lock().finish() {
+                                            Ok(outline) => outline,
+                                            Err(e) => return WfOutcome::step_failed(&step.id, e),
+                                        };
+                                    }
+                                }
+                                Err(e) => return WfOutcome::speaker_failed(&step.id, &speaker, e),
+                            }
+                        }
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
@@ -26098,6 +26183,29 @@ output_key = "out_c"
         raw.lines()
             .map(|l| serde_json::from_str(l).expect("每行都是合法 JSON"))
             .collect()
+    }
+
+    #[test]
+    fn intermediate_draft_batches_survive_resume_until_the_complete_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let log = CheckpointLog::new(cwd, "wf-original", "book_outline", "topic", [], None);
+        for (index, response) in ["plan", "details"].into_iter().enumerate() {
+            write_checkpoint_line(cwd, &log.wf_id, &CheckpointRecord::DraftBatch {
+                wf_id: log.wf_id.clone(),
+                index,
+                receipt: BatchReceipt { digest: vec![1], response: response.into() },
+            }, true).unwrap();
+        }
+        let state = load_checkpoint(cwd, "wf-original").unwrap();
+        assert!(state.completed.is_empty());
+        let next = CheckpointLog::resume_for_test(cwd, "wf-next", &state);
+        let resumed = load_checkpoint(cwd, "wf-next").unwrap();
+        assert_eq!(resumed.draft_batches.len(), 2);
+        assert!(resumed.review_batches.is_empty());
+        assert_eq!(resumed.draft_batches[1].response, "details");
+        next.record_step("draft", Some("outline_draft"), "complete").unwrap();
+        assert!(load_checkpoint(cwd, "wf-next").unwrap().draft_batches.is_empty());
     }
 
     #[test]

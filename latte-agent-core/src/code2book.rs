@@ -3808,11 +3808,18 @@ fn validate_experiments<'a>(
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
+    validate_experiment_articles(outline_articles(outline), survey)
+}
+
+fn validate_experiment_articles<'a>(
+    articles: impl Iterator<Item = &'a Article>,
+    survey: Option<&Survey>,
+) -> Result<(), String> {
     let fixed = survey.and_then(|s| {
         s.route.as_ref().map(|route| (route, planning::indexed_definitions(s)))
     });
     let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
-    for article in outline_articles(outline) {
+    for article in articles {
         let c = article
             .coverage
             .as_ref()
@@ -3927,6 +3934,17 @@ fn validate_outline_articles(
     inventory: &EvidenceInventory,
     checked: &mut CheckedCitations,
 ) -> Result<(), String> {
+    validate_outline_structure(cwd, survey, outline, inventory, checked)?;
+    validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
+}
+
+fn validate_outline_structure(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    inventory: &EvidenceInventory,
+    checked: &mut CheckedCitations,
+) -> Result<(), String> {
     let mut verify = |article: &str, source: &mut Source| -> Result<(), String> {
         let key = (article.to_owned(), source.clone());
         if let Some(verified) = checked.get(&key) {
@@ -4008,7 +4026,7 @@ fn validate_outline_articles(
     if article_keys.len() < 2 || article_keys.len() > 24 {
         return Err("首版每本书需要 2–24 篇文章".into());
     }
-    validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
+    Ok(())
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
