@@ -102,7 +102,13 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
             let Some((key, field)) = issue.target.strip_prefix("articles.").and_then(|s| s.split_once('.')) else {
                 return Err("修订全书字段需要 scope 为 all".into());
             };
-            if !keys.iter().any(|k| k == key) || matches!(field, "after" | "write_after") {
+            if matches!(field, "after" | "write_after") {
+                return Err(format!(
+                    r#"阻断字段 {} 涉及依赖，超出局部修订范围。请保留该问题并将 scope 改为 "all"，仍只修改 issues 点名的字段"#,
+                    issue.target
+                ));
+            }
+            if !keys.iter().any(|k| k == key) {
                 return Err(format!("阻断字段 {} 超出局部修订范围", issue.target));
             }
             covered.insert(key);
@@ -247,7 +253,7 @@ impl ReviewRound {
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
         let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，逐项复制 $supplement_pending 中的请求（保留 article、symbol、path 及已有的 lines 或 anchor），增加 reason 说明撤销理由。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
-        focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。");
+        focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。只要包含 after 或 write_after，即使只改一篇也必须用 \"scope\":\"all\"。");
         if !self.fixed.is_empty() {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
@@ -471,6 +477,22 @@ mod tests {
         reply["approved_articles"] = json!(&round.targets[1..]);
         let narrowed = round.bind(&reply.to_string(), &text).unwrap();
         assert!(review_narrowed(&text, &narrowed));
+    }
+
+    #[test]
+    fn dependency_findings_require_explicit_all_scope_even_for_one_article() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        for field in ["after", "write_after"] {
+            let target = format!("articles.page-1.{field}");
+            let mut receipt = json!({"status":"revise","reason":"补齐依赖",
+                "scope":["page-1"],"approved_articles":[],
+                "issues":[{"target":target,"requirement":"依赖 page-0"}]});
+            let error = round.bind(&receipt.to_string(), &text).unwrap_err();
+            assert!(error.contains(&target) && error.contains(r#"scope 改为 "all""#));
+            receipt["scope"] = json!("all");
+            round.bind(&receipt.to_string(), &text).unwrap();
+        }
     }
 
     #[test]
