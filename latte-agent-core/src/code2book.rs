@@ -16,6 +16,7 @@ mod review;
 mod review_evidence;
 mod return_facts;
 mod call_facts;
+mod argument_paths;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
@@ -4953,6 +4954,7 @@ pub(crate) async fn execute(
             evidence.insert("$graph".into(), report);
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
             let mut binding_remaining = 2048;
+            let mut paths = argument_paths::Paths::new(cwd, &survey.revision);
             for article in outline
                 .parts
                 .iter()
@@ -4998,6 +5000,9 @@ pub(crate) async fn execute(
                 }
                 if let Some(calls) = hints.get(&article.source.symbol) {
                     entry["caller_hints"] = json!(calls);
+                    if let Some(paths) = paths.for_source(&source, &raw, calls) {
+                        entry["argument_paths"] = paths;
+                    }
                 }
                 let mut risks = Vec::new();
                 if article.question.matches(['？', '?']).count() > 1 {

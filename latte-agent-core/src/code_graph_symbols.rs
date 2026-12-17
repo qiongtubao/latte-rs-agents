@@ -44,6 +44,11 @@ impl Site {
         source.get(self.bytes.clone())
     }
 
+    pub(crate) fn syntax_node<'a>(&self, tree: &'a tree_sitter::Tree) -> Option<Node<'a>> {
+        let node = tree.root_node().descendant_for_byte_range(self.bytes.start, self.bytes.end)?;
+        (node.byte_range() == self.bytes).then_some(node)
+    }
+
     pub(crate) fn byte_end(&self) -> usize {
         self.bytes.end
     }
