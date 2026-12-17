@@ -7,7 +7,7 @@ pub(super) type Active = Arc<Mutex<Draft>>;
 
 // Live submissions and saved receipts must pass exactly the same checks.
 // A complete legacy outline has no plan and follows the original gate.
-pub(super) fn advance(
+pub(super) async fn advance(
     state: &mut Option<Active>,
     response: &str,
     survey: &str,
@@ -20,9 +20,10 @@ pub(super) fn advance(
         }
         return Ok(Some(draft.prompt(cwd)));
     }
-    let Some(draft) = Draft::start(cwd, response, survey)? else {
+    let Some(mut draft) = Draft::start(cwd, response, survey)? else {
         return Ok(None);
     };
+    draft.prepare_paths(cwd).await;
     let prompt = draft.prompt(cwd);
     *state = Some(Arc::new(Mutex::new(draft)));
     Ok(Some(prompt))

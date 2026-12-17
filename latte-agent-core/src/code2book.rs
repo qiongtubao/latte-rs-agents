@@ -2123,6 +2123,9 @@ impl OutlineReview {
         let order = outline_articles(&outline)
             .map(|article| (&article.key, &article.title))
             .collect::<Vec<_>>();
+        let path_guide = if snippets.values().any(|e| e["argument_paths"].is_object()) {
+            argument_paths::GUIDE
+        } else { "" };
         let (instructions, input) = if self.article_scope().is_none() {
             (r#"全书增量修订。仅按审阅意见返回补丁，不要重写整份大纲。顶层 articles 必填，只列变动的文章，无变动填 []。可选顶层 title、promise 修改书名和全书目标。原篇可按 key 修改 after 和 write_after，两者只可引用修改后排在前面的文章，未变字段省略。调整编章或顺序时才提供顶层 layout，格式与原 parts 相同，但每章 articles 仅填原文章 key 字符串数组。所有原篇必须各出现一次，新增文章另用 insertions。全书将重新审阅。"#, compact(&outline)?)
         } else if self.articles.is_none() {
@@ -2131,7 +2134,7 @@ impl OutlineReview {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
         Ok(Some(format!(
-            "{instructions}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             input,
@@ -2472,6 +2475,8 @@ struct Book {
     /// None identifies books saved before the reviewed evidence was persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_sources: Option<ReviewSources>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    argument_calls: BTreeMap<String, Vec<Value>>,
 }
 
 impl Book {
@@ -3554,7 +3559,7 @@ async fn review_graph(
         }
     }
     let mut limits = BTreeSet::new();
-    let mut hints = caller_hints(cwd, revision, &roots, cited, &mut limits).await;
+    let mut hints = caller_hints(cwd, revision, &roots, cited, &mut limits, 5).await;
     hints.retain(|_, calls| !calls.is_empty());
     let missing = roots
         .iter()
@@ -3575,6 +3580,7 @@ async fn caller_hints(
     roots: &[String],
     cited: &BTreeSet<String>,
     limits: &mut BTreeSet<&'static str>,
+    max_depth: usize,
 ) -> BTreeMap<String, Vec<Value>> {
     let mut hints = BTreeMap::<String, Vec<Value>>::new();
     let mut frontier = BTreeMap::<String, BTreeSet<String>>::new();
@@ -3589,7 +3595,7 @@ async fn caller_hints(
     let mut borrowed = 0;
     let mut budget = 8192usize;
     let mut visited = HashSet::new();
-    for depth in 1..=5 {
+    for depth in 1..=max_depth {
         frontier.retain(|name, origins| {
             origins.retain(|root| visited.insert((root.clone(), name.clone())));
             !origins.is_empty()
@@ -3757,7 +3763,7 @@ async fn caller_hints(
         if !files.is_empty() {
             limits.insert("files");
         }
-        if depth == 5 && !next.is_empty() {
+        if depth == max_depth && !next.is_empty() {
             limits.insert("depth");
         }
         frontier = next;
@@ -5090,6 +5096,7 @@ pub(crate) async fn execute(
                 format: survey.format,
                 outline,
                 review_sources,
+                argument_calls: argument_paths::reviewed_calls(vars.get("outline_evidence").map(String::as_str)),
             };
             validate_book_materials(cwd, &book)?;
             let _guard = publication::lock(cwd, wf_id)?;
@@ -5144,7 +5151,11 @@ pub(crate) async fn execute(
                 material.experiment =
                     Experiment::load(Path::new(&dir), &reference, &book.revision)?;
             }
-            let facts = call_facts::writer_context(&material);
+            let mut facts = call_facts::writer_context(&material);
+            if let Some(paths) = argument_paths::for_writer(cwd, &book, article) {
+                facts.insert("argument_paths", paths);
+                facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
+            }
             let mut policy = format!("{:?}", workflow.steps);
             if !facts.is_empty() {
                 policy.push_str(&compact(&facts)?);
@@ -6301,6 +6312,7 @@ mod outline_repair_tests {
             format: Format::Md,
             outline: after,
             review_sources: None,
+            argument_calls: BTreeMap::new(),
         };
         let material = material(cwd, "fixture/chat/deliver", &book).unwrap();
         assert_eq!(

@@ -16944,7 +16944,7 @@ async fn run_workflow_serial(
                             if saved.digest != draft_digest || details.as_ref().is_some_and(|d| d.lock().final_batch()) {
                                 break;
                             }
-                            let Ok(Some(next)) = draft_batches::advance(&mut details, &saved.response, survey, &ctx.cwd) else {
+                            let Ok(Some(next)) = draft_batches::advance(&mut details, &saved.response, survey, &ctx.cwd).await else {
                                 break;
                             };
                             batch_index += 1;
@@ -17832,7 +17832,7 @@ async fn run_workflow_serial(
                         }
                     } else if book_draft {
                         if planning {
-                            match draft_batches::advance(&mut details, &response, survey, &ctx.cwd) {
+                            match draft_batches::advance(&mut details, &response, survey, &ctx.cwd).await {
                                 Ok(Some(next)) => {
                                     save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::DraftBatch {
                                         wf_id: wf_id.to_owned(), index: batch_index,

@@ -205,6 +205,7 @@ pub(crate) struct Draft {
     plan: Plan,
     survey: Survey,
     completed: usize,
+    paths: BTreeMap<String, Value>,
 }
 
 impl Draft {
@@ -244,6 +245,7 @@ impl Draft {
             plan,
             survey,
             completed: 0,
+            paths: BTreeMap::new(),
         }))
     }
 
@@ -253,6 +255,10 @@ impl Draft {
             .take(BATCH)
     }
 
+    pub(crate) async fn prepare_paths(&mut self, cwd: &Path) {
+        self.paths = argument_paths::for_plan(cwd, &self.survey.revision, &self.plan.outline).await;
+    }
+
     pub(crate) fn prompt(&self, cwd: &Path) -> String {
         let mut remaining = MAX_REPAIR_SOURCE_BYTES;
         let mut items: Vec<_> = self
@@ -260,6 +266,9 @@ impl Draft {
             .map(|article| {
                 let mut item = json!(article);
                 item["stages"] = json!(self.plan.stages[&article.key]);
+                if let Some(paths) = self.paths.get(&article.key) {
+                    item["argument_paths"] = paths.clone();
+                }
                 if let Some(cases) = self
                     .survey
                     .route
@@ -304,7 +313,15 @@ impl Draft {
 {}
 本批文章与证据：{}"#,
             self.plan.outline.title,
-            self.survey.coverage_contract.as_deref().unwrap_or_default(),
+            if items.iter().any(|item| item["argument_paths"].is_object()) {
+                format!(
+                    "{}\n{}",
+                    self.survey.coverage_contract.as_deref().unwrap_or_default(),
+                    argument_paths::GUIDE
+                )
+            } else {
+                self.survey.coverage_contract.clone().unwrap_or_default()
+            },
             json!(items)
         )
     }
@@ -434,6 +451,10 @@ mod tests {
         let raw = assemble(&rows, None).unwrap().to_string();
         let start = || Draft::start(cwd, &raw, &survey).unwrap().unwrap();
         let mut draft = start();
+        draft
+            .paths
+            .insert("page-4".into(), json!({"guard_line":42}));
+        assert!(!draft.prompt(cwd).contains("argument_paths"));
         let first = json!({"articles":items[..4]}).to_string();
         let last = json!({"articles":items[4..]}).to_string();
         assert!(draft.apply(&last).is_err());
@@ -444,6 +465,8 @@ mod tests {
         assert!(!draft.apply(&first).unwrap());
         assert!(draft.apply(&first).is_err());
         assert!(draft.finish().is_err());
+        assert!(draft.prompt(cwd).contains("argument_paths"));
+        draft.paths.clear();
         let mut resumed = start();
         assert!(!resumed.apply(&first).unwrap());
         assert_eq!(resumed.prompt(cwd), draft.prompt(cwd));

@@ -58,7 +58,13 @@ struct Guard {
 }
 
 fn guard(source: &Source, raw: &str) -> Option<Guard> {
-    if graph_language(&source.path).ok()? != "c" || !raw.contains("NULL") {
+    if graph_language(&source.path).ok()? != "c"
+        || !raw
+            .lines()
+            .skip(source.start.saturating_sub(1))
+            .take(source.end.saturating_sub(source.start).saturating_add(1))
+            .any(|line| line.contains("NULL"))
+    {
         return None;
     }
     let sites = symbols::index("c", raw).ok()?;
@@ -215,6 +221,95 @@ impl File {
     }
 }
 
+pub(super) const GUIDE: &str = "argument_paths 是固定版本的静态线索。from 为外层调用者、行号、实参位置（从 1 起）和表达式，via 为转发函数、行号和形参。先核对同名目标和 prior_returns 提前返回条件。if_reached 只表示沿该链抵达 guard_line 时条件的值，不能证明实际执行，也不能用来新增引文。";
+
+// Limit discovery to the two edges that Paths can verify. Run once per
+// accepted plan (including cold replay), never inside a submission check.
+pub(super) async fn for_plan(
+    cwd: &Path,
+    revision: &str,
+    outline: &Outline,
+) -> BTreeMap<String, Value> {
+    let mut guards = BTreeMap::new();
+    let mut cited = BTreeSet::new();
+    let mut by_file = BTreeMap::<_, Vec<_>>::new();
+    for article in outline_articles(outline) {
+        let source = &article.source;
+        cited.insert(source.path.clone());
+        if graph_language(&source.path).ok() != Some("c") {
+            continue;
+        }
+        by_file
+            .entry(source.path.as_str())
+            .or_default()
+            .push(article);
+    }
+    for (path, articles) in by_file {
+        let Ok(raw) = source_text(cwd, revision, path) else {
+            continue;
+        };
+        for article in articles {
+            let source = &article.source;
+            if let Some(g) = guard(source, &raw) {
+                guards.insert(&article.key, (&source.symbol, g));
+            }
+        }
+    }
+    if guards.is_empty() {
+        return BTreeMap::new();
+    }
+    let roots = guards
+        .values()
+        .map(|(symbol, _)| (*symbol).clone())
+        .collect::<Vec<_>>();
+    let hints = caller_hints(cwd, revision, &roots, &cited, &mut BTreeSet::new(), 2).await;
+    let mut paths = Paths::new(cwd, revision);
+    guards
+        .into_iter()
+        .filter_map(|(key, (symbol, g))| {
+            Some((key.clone(), paths.trace(symbol, g, hints.get(symbol)?)?))
+        })
+        .collect()
+}
+
+// Keep only locations and the exact expressions used for revalidation.
+// Saved model-facing conclusions are never authoritative writer inputs.
+pub(super) fn reviewed_calls(evidence: Option<&str>) -> BTreeMap<String, Vec<Value>> {
+    let mut saved = BTreeMap::new();
+    let Some(entries) = evidence.and_then(|s| decode::<BTreeMap<String, Value>>(s).ok()) else {
+        return saved;
+    };
+    for (id, entry) in entries {
+        if !key(&id) || !entry["argument_paths"].is_object() {
+            continue;
+        }
+        let calls: Vec<_> = entry["caller_hints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(10)
+            .filter(|h| (h["depth"] == 1 || h["depth"] == 2) && h["callsite"].is_string())
+            .map(|h| {
+                json!({"path":h["path"],"line":h["line"],"depth":h["depth"],
+                "caller":h["caller"],"callee":h["callee"],"callsite":h["callsite"]})
+            })
+            .collect();
+        if !calls.is_empty() {
+            saved.insert(id, calls);
+        }
+    }
+    saved
+}
+
+pub(super) fn for_writer(cwd: &Path, book: &Book, article: &str) -> Option<Value> {
+    let hints = book.argument_calls.get(article)?;
+    let source = &outline_articles(&book.outline)
+        .find(|a| a.key == article)?
+        .source;
+    let raw = source_text(cwd, &book.revision, &source.path).ok()?;
+    Paths::new(cwd, &book.revision).for_source(source, &raw, &hints[..hints.len().min(10)])
+}
+
 pub(super) struct Paths<'a> {
     cwd: &'a Path,
     revision: &'a str,
@@ -251,14 +346,17 @@ impl<'a> Paths<'a> {
         if self.remaining < 100 || !hints.iter().any(|h| h["depth"] == 2) {
             return None;
         }
-        let g = guard(source, raw)?;
+        self.trace(&source.symbol, guard(source, raw)?, hints)
+    }
+
+    fn trace(&mut self, symbol: &str, g: Guard, hints: &[Value]) -> Option<Value> {
         let mut result = json!({"parameter":g.name, "position":g.index+1,
             "guard_line":g.line, "prior_returns":g.prior_returns, "paths":[]});
         let mut budget = self.remaining.checked_sub(result.to_string().len())?;
         let rows = result["paths"].as_array_mut()?;
         for via in hints
             .iter()
-            .filter(|h| h["depth"] == 1 && h["callee"] == source.symbol)
+            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
         {
             let Some((param, index, arity)) = self.file(via).and_then(|f| f.forward(via, &g))
             else {
@@ -275,6 +373,7 @@ impl<'a> Paths<'a> {
                 };
                 let row = json!({"from":[from["caller"],from["line"],index+1,expr],
                     "via":[via["caller"],via["line"],param],
+                    "from_path":from["path"],"via_path":via["path"],
                     "if_reached":address==g.not_equal});
                 if let Some(left) = budget.checked_sub(row.to_string().len() + 1) {
                     budget = left;
@@ -294,8 +393,8 @@ impl<'a> Paths<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rechecks_pinned_calls_and_preserves_positions_across_comments_and_reordering() {
+    #[tokio::test]
+    async fn rechecks_pinned_calls_and_preserves_positions_across_comments_and_reordering() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         git(cwd, &["init", "-q"]).unwrap();
@@ -340,6 +439,16 @@ mod tests {
         assert_eq!(result["paths"][0]["from"], json!(["entry", 6, 1, "&n"]));
         assert_eq!(result["paths"][0]["if_reached"], true);
         assert_eq!(result["paths"][1]["if_reached"], false);
+        let mut book:Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":revision.trim(),"format":"md","outline":{"title":"书","promise":"目标","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"章","goal":"阅读","articles":[{"key":"page","title":"文章","question":"观察什么","source":source}]}]}]}})).unwrap();
+        assert!(for_writer(cwd, &book, "page").is_none());
+        let planned = for_plan(cwd, revision.trim(), &book.outline).await;
+        assert_eq!(planned["page"], result);
+        let evidence=json!({"page":{"caller_hints":hints,"argument_paths":{"untrusted":true}},"unrelated":{"caller_hints":hints}}).to_string();
+        book.argument_calls = reviewed_calls(Some(&evidence));
+        assert_eq!(book.argument_calls.len(), 1);
+        assert_eq!(for_writer(cwd, &book, "page").unwrap(), result);
+        book.argument_calls.get_mut("page").unwrap()[0]["callsite"] = json!("leaf(flag, stale)");
+        assert!(for_writer(cwd, &book, "page").is_none());
         hints[0]["callsite"] = json!("leaf(flag, other)");
         assert!(paths.for_source(&source, raw, &hints).is_none());
         hints[0]["callsite"] = json!("leaf(flag, /* value */ x)");
