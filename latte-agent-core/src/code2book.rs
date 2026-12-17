@@ -3519,12 +3519,13 @@ fn chapters(book: &Book) -> impl Iterator<Item = &Chapter> {
 }
 
 // Keep cache metadata in the checkpoint, outside the reviewer's token budget.
-// Reuse hints only for the same pinned revision and identical set of roots:
+// Reuse hints only for the same pinned revision and identical roots and source paths:
 // limits are shared across roots, so a subset deserves a fresh search.
 async fn review_graph(
     cwd: &Path,
     revision: &str,
     roots: Vec<String>,
+    cited: &BTreeSet<String>,
     previous: Option<&str>,
 ) -> (BTreeMap<String, Vec<Value>>, Value) {
     let roots = roots
@@ -3532,7 +3533,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":5,"revision":revision,"roots":roots});
+    let key = json!({"version":6,"revision":revision,"roots":roots,"cited":cited});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -3552,7 +3553,7 @@ async fn review_graph(
         }
     }
     let mut limits = BTreeSet::new();
-    let mut hints = caller_hints(cwd, revision, &roots, &mut limits).await;
+    let mut hints = caller_hints(cwd, revision, &roots, cited, &mut limits).await;
     hints.retain(|_, calls| !calls.is_empty());
     let missing = roots
         .iter()
@@ -3571,6 +3572,7 @@ async fn caller_hints(
     cwd: &Path,
     revision: &str,
     roots: &[String],
+    cited: &BTreeSet<String>,
     limits: &mut BTreeSet<&'static str>,
 ) -> BTreeMap<String, Vec<Value>> {
     let mut hints = BTreeMap::<String, Vec<Value>>::new();
@@ -3611,6 +3613,9 @@ async fn caller_hints(
         });
         files.sort_by_key(|p| {
             (
+                // At the second hop, unrelated short paths can consume
+                // every caller slot before we reach the cited entry point.
+                depth == 2 && !cited.contains(p),
                 !p.starts_with("include/") && !p.starts_with("src/"),
                 p.len(),
             )
@@ -3713,14 +3718,14 @@ async fn caller_hints(
                                 && s.name != call.name
                                 && !matches!(s.name.as_str(), "assert" | "likely" | "unlikely")
                         })
-                        .take(if depth <= 2 { 8 } else { 3 })
+                        .take(if depth == 1 { 8 } else { 3 })
                         .map(|s| format!("{}@{}", s.name, s.start))
                         .collect::<Vec<_>>();
                     let mut hint = json!({"depth":depth,"path":path,"caller":caller.name,"callee":call.name,
                         "line":call.start,"other_calls":siblings});
                     // Preserve direct arguments such as callback bindings. A
                     // parameter name need not be a searchable definition.
-                    if depth == 1 {
+                    if depth == 1 || (depth == 2 && cited.contains(&path)) {
                         if let Some(line) = raw.lines().nth(call.start.saturating_sub(1))
                             .map(str::trim).filter(|line| line.len() <= 240)
                         {
@@ -3731,7 +3736,14 @@ async fn caller_hints(
                         }
                     }
                     let size = hint.to_string().len();
-                    if size > budget {
+                    // Leave room to follow a caller further before adding
+                    // more siblings to an already represented second hop.
+                    let reserve = if depth == 2 && entries.iter().any(|e| e["depth"] == depth) {
+                        512
+                    } else {
+                        0
+                    };
+                    if size + reserve > budget {
                         limits.insert("bytes");
                         continue;
                     }
@@ -4911,10 +4923,14 @@ pub(crate) async fn execute(
                 .filter(|a| targets.contains(&a.key))
                 .map(|a| a.source.symbol.clone())
                 .collect::<Vec<_>>();
+            let cited = outline_articles(&outline)
+                .map(|a| a.source.path.clone())
+                .collect();
             let (hints, report) = review_graph(
                 cwd,
                 &survey.revision,
                 roots,
+                &cited,
                 vars.get("outline_evidence").map(String::as_str),
             )
             .await;
@@ -5393,6 +5409,27 @@ mod outline_repair_tests {
     }
 
     #[tokio::test]
+    async fn cited_second_hop_survives_unrelated_callers_and_file_limits() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::write(cwd.join("bridge.c"), "void bridge(int x) { leaf(x); }").unwrap();
+        for n in 0..15 {
+            std::fs::write(cwd.join(format!("a{n}.c")), format!("void f{n}(void) {{ bridge(0); }}")).unwrap();
+        }
+        let path = "long_entry_point.c";
+        std::fs::write(cwd.join(path), "void entry(void) { bridge(42); }").unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=t@example.org",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
+        let cited = BTreeSet::from([path.to_owned()]);
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let (hints, _) = review_graph(cwd, revision.trim(), vec!["leaf".into()], &cited, None).await;
+        assert_eq!(hints["leaf"][1]["caller"], "entry");
+        assert!(hints["leaf"][1]["callsite"].as_str().unwrap().contains("bridge(42)"));
+    }
+
+    #[tokio::test]
     async fn c_review_expands_two_pinned_hops_and_respects_budget() {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
@@ -5418,7 +5455,7 @@ mod outline_repair_tests {
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         std::fs::write(file, "void decay(void) { changed(); }").unwrap();
         let roots = vec!["leaf".to_string(), "leaf".to_string()];
-        let (hints, report) = review_graph(cwd, revision.trim(), roots.clone(), None).await;
+        let (hints, report) = review_graph(cwd, revision.trim(), roots.clone(), &BTreeSet::new(), None).await;
         assert_eq!(report["covered"], 1);
         assert_eq!(report["total"], 1);
         assert_eq!(report["max_depth"], 5);
@@ -5427,11 +5464,16 @@ mod outline_repair_tests {
         assert_eq!(report["limits"], json!(["depth"]));
         let checkpoint=json!({"$graph":report,"entry":{"source":{"symbol":"leaf"},"caller_hints":hints["leaf"]}}).to_string();
         let (from_cache, hit) =
-            review_graph(cwd, revision.trim(), roots.clone(), Some(&checkpoint)).await;
+            review_graph(cwd, revision.trim(), roots.clone(), &BTreeSet::new(), Some(&checkpoint)).await;
         assert_eq!(from_cache, hints);
         assert_eq!(hit["cached"], true);
         assert!(!evidence_for_review(&checkpoint, None).contains("$graph"));
-        let (_, miss) = review_graph(cwd, "unavailable", roots, Some(&checkpoint)).await;
+        let cited = BTreeSet::from(["decay.c".to_owned()]);
+        let (preferred, changed) =
+            review_graph(cwd, revision.trim(), roots.clone(), &cited, Some(&checkpoint)).await;
+        assert_eq!(changed["cached"], false);
+        assert!(preferred["leaf"][1]["callsite"].as_str().unwrap().contains("middle("));
+        let (_, miss) = review_graph(cwd, "unavailable", roots, &BTreeSet::new(), Some(&checkpoint)).await;
         assert_eq!(miss["cached"], false);
         assert_eq!(hints["leaf"].len(), 5);
         assert_eq!(hints["leaf"][4]["caller"], "entry");
@@ -5637,7 +5679,7 @@ mod outline_repair_tests {
         git(cwd, &["-c", "user.name=test", "-c", "user.email=test@example.com",
             "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
-        let (hints, _) = review_graph(cwd, revision.trim(), vec!["alloc".into()], None).await;
+        let (hints, _) = review_graph(cwd, revision.trim(), vec!["alloc".into()], &BTreeSet::new(), None).await;
         assert_eq!(hints["alloc"].len(), 1, "{hints:?}");
         assert_eq!(hints["alloc"][0]["caller"], "right");
         assert_eq!(hints["alloc"][0]["other_calls"], json!([]));
@@ -5663,7 +5705,7 @@ mod outline_repair_tests {
             "key":{"version":4,"revision":revision.trim(),"roots":roots},
             "retry":false,"covered":0
         }}).to_string();
-        let (hints, report) = review_graph(cwd, revision.trim(), roots, Some(&stale)).await;
+        let (hints, report) = review_graph(cwd, revision.trim(), roots, &BTreeSet::new(), Some(&stale)).await;
         assert_eq!(report["cached"], false);
         assert_eq!(report["covered"], 2);
         assert_eq!(hints["rare"][0]["caller"], "main");
