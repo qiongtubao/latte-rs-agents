@@ -17713,6 +17713,13 @@ async fn run_workflow_serial(
                         match bound {
                             Ok(bound) => response = bound,
                             Err(error) if receipt_retry.is_none() => {
+                                let reason = output_excerpt(&error, 240);
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: format!(
+                                        "大纲审阅回执未通过校验，正在原步骤时限内修正一次。{}",
+                                        serde_json::json!(reason)
+                                    ),
+                                });
                                 receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
                                 prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
                                 prompt.push_str(&round.prepare_correction(&response, draft));

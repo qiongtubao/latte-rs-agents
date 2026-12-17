@@ -235,7 +235,7 @@ impl Session {
             let _ = std::fs::remove_file(path);
         }
         let mut note = json!({"status":"needs_correction","errors":output_excerpt(&error,2000),"draft":output_excerpt(&draft.text,8000)});
-        self.candidate.describe(&mut note);
+        self.describe_correction(&mut note, &error);
         Some(format!("\n以下是上次未通过校验的候选数据，可能已截短。请重新提交完整结果或以正文 JSON 替换已有字段。不要重复已完成的操作。\n{note}"))
     }
 
@@ -497,6 +497,25 @@ impl Session {
         self.validator.is_some()
     }
 
+    fn describe_correction(&self, feedback: &mut Value, error: &str) {
+        self.candidate.describe(feedback);
+        if self.record_decoder.is_none() { return; }
+        let Some(value) = &self.candidate.value else { return };
+        let mut replacements = json!({});
+        for pointer in error.lines().filter_map(|line| line.split_once(' ').map(|p| p.0)).take(24) {
+            if pointer.strip_prefix("/records/").is_some_and(|id| id.parse::<usize>().is_ok())
+                && value.pointer(pointer).is_some()
+            {
+                replacements[pointer] = json!({"record":"填写类型及其全部字段"});
+            }
+        }
+        if replacements != json!({}) {
+            feedback["update_example"] = json!({"$workflow_update":{
+                "revision":self.candidate.revision, "replace":replacements
+            }});
+        }
+    }
+
     pub(crate) fn retry(&self, error: &str) -> Option<String> {
         // One in-turn format correction even for gates without a
         // redispatch budget. The outer loop still validates the final reply.
@@ -509,7 +528,7 @@ impl Session {
             .ok()?;
         let diagnostics = output_excerpt(error, 4000);
         let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":limit-used});
-        self.candidate.describe(&mut feedback);
+        self.describe_correction(&mut feedback, error);
         Some(format!(
             "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有候选版本时直接以正文 JSON 按示例替换已有字段（JSON Pointer）。\n{feedback}"
         ))
@@ -697,6 +716,14 @@ mod tests {
 {"record":"chapter","key":"second","title":"第二章","goal":"返回"}
 {"record":"article","key":"broken"
 {"record":"end"}"#;
+        let mut invalid = create();
+        let bad = batch.replacen("article", "wrong", 1);
+        let errors = invalid.submit(&bad, false).unwrap_err();
+        let retry = invalid.retry(&errors).unwrap();
+        let feedback: Value = serde_json::from_str(retry.lines().last().unwrap()).unwrap();
+        let replace = &feedback["update_example"]["$workflow_update"]["replace"];
+        assert!(replace.get("/records/3").is_some() && replace.get("/records/5").is_some(), "{retry}");
+        assert!(replace.get("/records").is_none());
         let mut first = create();
         first.bind("old", "writer", "prompt", Default::default());
         let error = first.submit(batch, false).unwrap_err();
