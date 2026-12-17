@@ -154,10 +154,11 @@ struct DispatchTimeBudget {
     fallback_window: Option<tokio::sync::watch::Sender<FallbackWindow>>,
     progress_timeout: std::sync::OnceLock<String>,
     content_idle: Duration,
+    first_content: Duration,
 }
 
-// Only a switch within the current model chain advances this window. A subsequent tool
-// round, contract correction or internal HTTP retry must not inherit it.
+// Only a model switch gets a new slot. A private submission correction
+// shares its slot. Ordinary tool rounds cannot rearm the monitor.
 #[derive(Clone, Copy)]
 struct FallbackWindow {
     start: usize,
@@ -166,13 +167,17 @@ struct FallbackWindow {
 }
 
 impl FallbackWindow {
-    fn new(request: usize, elapsed: Duration, limit: Duration, available: usize) -> Self {
+    fn new(request: usize, elapsed: Duration, limit: Duration, available: usize, first_content: Duration) -> Self {
         // Give the primary two shares and each backup one. Recalculate on
         // handoff so unused time (e.g. an early content stall) stays available.
         let shares = available.max(1) as u32;
         let remaining = limit.saturating_sub(elapsed);
         let unit = remaining / (shares + u32::from(request == 1));
-        Self { start: 0, request, reserve_at: limit - unit * (shares - 1) }
+        let mut reserve_at = limit - unit * (shares - 1);
+        if shares > 1 && !first_content.is_zero() {
+            reserve_at = reserve_at.min(elapsed.saturating_add(first_content));
+        }
+        Self { start: 0, request, reserve_at }
     }
 }
 
@@ -207,9 +212,9 @@ impl DispatchTimeBudget {
         }
     }
 
-    // A provider can finish normally with an empty answer. Its short retry
-    // stays in the same slot, including the original absolute cutoff.
-    fn retry_empty_stream(&self) {
+    // Empty completions and rejected private submissions can retry without
+    // executing tools. Keep the chain position and absolute cutoff.
+    fn retry_in_slot(&self) {
         let Some(window) = &self.fallback_window else { return };
         let mut current = *window.borrow();
         if current.request == self.requests_started.load(std::sync::atomic::Ordering::Relaxed) {
@@ -228,7 +233,7 @@ impl DispatchTimeBudget {
         let mut available = chain[start..].iter().filter(|mc| mc.is_available());
         let next = available.next()?;
         let mut slot = FallbackWindow::new(
-            current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(),
+            current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(), self.first_content,
         );
         slot.start = start;
         window.send_replace(slot);
@@ -3153,6 +3158,16 @@ Do NOT include markdown formatting, backticks, or any explanation.";
     }
 }
 
+/// Bound continuous reasoning and silence alike, only with a safe backup.
+fn workflow_first_content() -> Duration {
+    Duration::from_secs(
+        std::env::var("LATTE_AGENT_WORKFLOW_FIRST_CONTENT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(180),
+    )
+}
+
 /// Only private workflow responses use this early fallback. Zero disables it.
 fn workflow_content_idle() -> Duration {
     Duration::from_secs(
@@ -5351,6 +5366,7 @@ impl AgentRunner {
             fallback_window: None,
             progress_timeout: Default::default(),
             content_idle: workflow_content_idle(),
+            first_content: workflow_first_content(),
         });
     }
 
@@ -5360,7 +5376,7 @@ impl AgentRunner {
             budget.fallback_window = retry_safe.then(|| {
                 let available = self.agent.model_chain.iter().filter(|mc| mc.is_available()).count();
                 tokio::sync::watch::channel(FallbackWindow::new(
-                    1, budget.clock.active_elapsed(), budget.limit, available,
+                    1, budget.clock.active_elapsed(), budget.limit, available, budget.first_content,
                 )).0
             });
         }
@@ -6496,7 +6512,7 @@ impl AgentRunner {
                             && empty_retries < 2
                         {
                             if let Some(budget) = &self.dispatch_deadline {
-                                budget.retry_empty_stream();
+                                budget.retry_in_slot();
                             }
                             empty_retries += 1;
                             continue 'stream_attempt;
@@ -6780,6 +6796,9 @@ impl AgentRunner {
                         let Some(feedback) = session.retry(&error) else {
                             return Err(AgentError::InvalidParam(error));
                         };
+                        if let Some(budget) = &self.dispatch_deadline {
+                            budget.retry_in_slot();
+                        }
                         messages.push(Message::assistant_with_tool_calls(final_response.clone(),tool_calls));
                         for call in &parsed_calls {
                             messages.push(Message::tool_result(call.id.clone(),feedback.clone()));
@@ -6985,6 +7004,9 @@ impl AgentRunner {
                                 // On exhaustion retain existing step-specific
                                 // final diagnostics and review/approval gates.
                                 if let Some(feedback) = session.retry(&error) {
+                                    if let Some(budget) = &self.dispatch_deadline {
+                                        budget.retry_in_slot();
+                                    }
                                     messages.push(Message::assistant(if final_response.is_empty() {
                                         "（空结果）".into()
                                     } else { final_response.clone() }));
@@ -11208,7 +11230,9 @@ mod tests {
             ).unwrap();
             let mut runner = AgentRunner::new(agent)
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
-            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_millis(750));
+            // The uncapped primary would still be waiting at 650ms.
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
+            runner.dispatch_deadline.as_mut().unwrap().first_content = Duration::from_millis(400);
             runner.stop_on_workflow_timeout(safe);
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
@@ -11225,7 +11249,7 @@ mod tests {
     fn fallback_windows_share_one_deadline_and_reuse_unused_time() {
         let limit = Duration::from_secs(900);
         let at = |request, elapsed, available| {
-            FallbackWindow::new(request, Duration::from_secs(elapsed), limit, available).reserve_at
+            FallbackWindow::new(request, Duration::from_secs(elapsed), limit, available, Duration::ZERO).reserve_at
         };
         assert_eq!(at(1, 0, 1), limit);
         assert_eq!(at(1, 0, 2), Duration::from_secs(600));
@@ -11233,6 +11257,14 @@ mod tests {
         assert_eq!(at(2, 450, 2), Duration::from_secs(675));
         assert_eq!(at(2, 60, 2), Duration::from_secs(480));
         assert_eq!(at(3, 675, 1), limit);
+        let capped = |request, elapsed, available| {
+            FallbackWindow::new(request, Duration::from_secs(elapsed), limit, available,
+                Duration::from_secs(180)).reserve_at
+        };
+        assert_eq!(capped(1, 0, 3), Duration::from_secs(180));
+        assert_eq!(capped(2, 180, 2), Duration::from_secs(360));
+        assert_eq!(capped(3, 360, 1), limit);
+        assert_eq!(capped(2, 800, 2), Duration::from_secs(850));
     }
 
     #[tokio::test]
@@ -11482,6 +11514,7 @@ mod tests {
             fallback_window: None,
             progress_timeout: Default::default(),
             content_idle: workflow_content_idle(),
+            first_content: workflow_first_content(),
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(), RequestMeter::default(),

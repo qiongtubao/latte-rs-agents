@@ -29443,6 +29443,48 @@ max_iterations = 3
     }
 
     #[tokio::test]
+    async fn private_submission_correction_keeps_backup_and_feedback() {
+        let primary = wiremock::MockServer::start().await;
+        let backup = wiremock::MockServer::start().await;
+        let mut config = test_config_at(&primary.uri());
+        let cfg = Arc::get_mut(&mut config).unwrap();
+        let mut alternate = cfg.models.models[0].clone();
+        alternate.name = "Backup".into();
+        alternate.base_url = backup.uri();
+        cfg.models.models.push(alternate);
+        cfg.roles.get_mut("worker").unwrap().model_chain = vec!["Test Premium".into(), "Backup".into()];
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(r#"{"count":"bad"}"#)))
+            .with_priority(1).up_to_n_times(1).expect(1).mount(&primary).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("late"))
+                .set_delay(std::time::Duration::from_secs(8)))
+            .expect(1).mount(&primary).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(r#"{"count":3}"#)))
+            .expect(1).mount(&backup).await;
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "private_correction"
+[[steps]]
+id = "result"
+role = "worker"
+task = "count the items"
+max_tool_calls = 0
+hard_timeout_secs = 3
+max_retries = 1
+[steps.output_contract.schema]
+type = "object"
+properties.count.type = "integer"
+"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = test_ctx_at(config, dir.path().to_path_buf());
+        run_workflow(&wf, "test", &ctx).await.unwrap();
+        let requests = backup.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("needs_correction") && body.contains("bad"), "{body}");
+    }
+
+    #[tokio::test]
     async fn repeated_review_reuses_reasoning_fallback_only_for_that_step() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
