@@ -35,6 +35,15 @@ impl Site {
             && call.bytes.end <= self.bytes.end
     }
 
+    // Use the parser's complete expression, even when arguments span lines.
+    // The caller must supply the same snapshot used to build this index.
+    pub(crate) fn call_expression<'a>(&self, source: &'a str) -> Option<&'a str> {
+        if self.kind != Kind::Call {
+            return None;
+        }
+        source.get(self.bytes.clone())
+    }
+
     pub(crate) fn byte_end(&self) -> usize {
         self.bytes.end
     }

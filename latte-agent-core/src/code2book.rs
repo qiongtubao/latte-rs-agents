@@ -3533,7 +3533,7 @@ async fn review_graph(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let key = json!({"version":6,"revision":revision,"roots":roots,"cited":cited});
+    let key = json!({"version":7,"revision":revision,"roots":roots,"cited":cited});
     if let Some(prior) = previous.and_then(|raw| decode::<Value>(raw).ok()) {
         let mut report = prior["$graph"].clone();
         if report["key"] == key && report["retry"].as_bool() == Some(false) {
@@ -3718,7 +3718,7 @@ async fn caller_hints(
                                 && s.name != call.name
                                 && !matches!(s.name.as_str(), "assert" | "likely" | "unlikely")
                         })
-                        .take(if depth == 1 { 8 } else { 3 })
+                        .take(if depth == 1 { 5 } else { 3 })
                         .map(|s| format!("{}@{}", s.name, s.start))
                         .collect::<Vec<_>>();
                     let mut hint = json!({"depth":depth,"path":path,"caller":caller.name,"callee":call.name,
@@ -3726,10 +3726,8 @@ async fn caller_hints(
                     // Preserve direct arguments such as callback bindings. A
                     // parameter name need not be a searchable definition.
                     if depth == 1 || (depth == 2 && cited.contains(&path)) {
-                        if let Some(line) = raw.lines().nth(call.start.saturating_sub(1))
-                            .map(str::trim).filter(|line| line.len() <= 240)
-                        {
-                            hint["callsite"] = json!(line);
+                        if let Some(expr) = call.call_expression(&raw).filter(|expr| expr.len() <= 240) {
+                            hint["callsite"] = json!(expr);
                             if hint.to_string().len() > budget {
                                 hint.as_object_mut().unwrap().remove("callsite");
                             }
@@ -5418,7 +5416,7 @@ mod outline_repair_tests {
             std::fs::write(cwd.join(format!("a{n}.c")), format!("void f{n}(void) {{ bridge(0); }}")).unwrap();
         }
         let path = "long_entry_point.c";
-        std::fs::write(cwd.join(path), "void entry(void) { bridge(42); }").unwrap();
+        std::fs::write(cwd.join(path), "void entry(void) { unrelated(); bridge(\n    42); other(); }").unwrap();
         git(cwd, &["add", "."]).unwrap();
         git(cwd, &["-c", "user.name=Test", "-c", "user.email=t@example.org",
             "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
@@ -5426,7 +5424,7 @@ mod outline_repair_tests {
         let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let (hints, _) = review_graph(cwd, revision.trim(), vec!["leaf".into()], &cited, None).await;
         assert_eq!(hints["leaf"][1]["caller"], "entry");
-        assert!(hints["leaf"][1]["callsite"].as_str().unwrap().contains("bridge(42)"));
+        assert_eq!(hints["leaf"][1]["callsite"], "bridge(\n    42)");
     }
 
     #[tokio::test]
