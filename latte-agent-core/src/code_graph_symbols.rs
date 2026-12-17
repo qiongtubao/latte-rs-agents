@@ -390,6 +390,79 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
     Ok(sites)
 }
 
+// A registration table can name a function via CTL(foo) -> foo_ctl.
+// Only recognize a single identifier argument pasted to a literal suffix
+// in the last initializer slot. This does not establish a direct caller.
+fn pasted_reference(sites: &[Site], text: &str, target: &str) -> Option<Value> {
+    if !target.contains('_') || !text.contains("##") {
+        return None;
+    }
+    for site in sites {
+        let Kind::Macro(line) = site.kind else {
+            continue;
+        };
+        if site.start != site.end || site.bytes.len() > 200 {
+            continue;
+        }
+        let Some(arg) = text[site.bytes.clone()]
+            .strip_prefix(&site.name)
+            .and_then(|s| s.trim().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let Some(suffix) = target.strip_prefix(arg) else {
+            continue;
+        };
+        if !suffix.starts_with('_')
+            || arg.is_empty()
+            || !arg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            continue;
+        }
+        let Some(def) = text.lines().nth(line - 1).map(str::trim) else {
+            continue;
+        };
+        if def.len() > 200 || def.matches('#').count() != 3 {
+            continue;
+        }
+        let Some((param, body)) = def
+            .strip_prefix("#define ")
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix(&site.name))
+            .and_then(|s| s.strip_prefix('('))
+            .and_then(|s| s.split_once(')'))
+        else {
+            continue;
+        };
+        let param = param.trim();
+        if param.is_empty()
+            || !param
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || body.contains(['/', '"', '\''])
+        {
+            continue;
+        }
+        let Some((_, slot)) = body.rsplit_once(',') else {
+            continue;
+        };
+        if slot.trim() != format!("{param}##{suffix}") {
+            continue;
+        }
+        let source = text.lines().nth(site.start - 1)?.trim();
+        if source.len() <= 200 {
+            return Some(
+                json!({"kind":"macro_reference","name":target,"macro":site.name,
+                "candidate_line":line,"candidate_source":def,"reference_line":site.start,
+                "reference_source":source,"target_verified":false}),
+            );
+        }
+    }
+    None
+}
+
 /// Keep navigation hints separate from direct call facts. The declaration
 /// can show an initializer, but assignments and build flags may change it.
 pub(crate) fn binding_hints(
@@ -400,6 +473,9 @@ pub(crate) fn binding_hints(
     owner: &Site,
 ) -> Vec<Value> {
     let mut hints = Vec::new();
+    if let Some(hint) = pasted_reference(sites, text, &owner.name) {
+        hints.push(hint);
+    }
     let mut seen = Vec::new();
     for site in sites {
         if site.start < start
@@ -635,6 +711,34 @@ void reset(void) { hook = NULL; obj.hook = other; hook = second; hook = third; }
             hints[1]["possible_writes"],
             json!([{"line":3,"end":3,"source":"hook = shadow"}])
         );
+    }
+
+    #[test]
+    fn registration_macro_is_a_reference_and_never_a_direct_call() {
+        let src = "#define CTL(c) 0, NULL, c##_ctl\nnode table[] = {{CTL(flush)}};\nvoid flush_ctl(void) { done(); }";
+        let lookup = |text: &str| functions("ctl.c", "c", text, &["flush_ctl"], false).unwrap();
+        let hints = &lookup(src)["definitions"][0]["binding_hints"];
+        assert_eq!(hints[0]["reference_line"], 2);
+        assert_eq!(hints[0]["candidate_line"], 1);
+        assert_eq!(hints[0]["target_verified"], false);
+        assert!(
+            !index("c", src)
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == Kind::Call && s.name == "flush_ctl")
+        );
+        for changed in [
+            src.replace("c##_ctl", "c##_other"),
+            src.replace("CTL(flush)", "CTL(flush, x)"),
+            src.replace("node table", "#undef CTL\nnode table"),
+            src.replace("CTL(flush)", "/* CTL(flush) */ 0"),
+        ] {
+            assert!(
+                lookup(&changed)["definitions"][0]
+                    .get("binding_hints")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
