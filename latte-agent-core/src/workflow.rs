@@ -5897,6 +5897,36 @@ impl WfOutcome {
 // output_key→output 注入 `vars` 并跳过这些 step，从断点继续。
 // 步骤与扇出结果写盘失败时停止调度。
 
+/// A validated intermediate response, never a step verdict. Only the exact
+/// contiguous prefix may be replayed against a newly constructed review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReviewBatchReceipt {
+    digest: Vec<u8>,
+    response: String,
+}
+
+fn review_batch_digest(
+    wf: &WorkflowDef,
+    step: &WorkflowStepDef,
+    vars: &HashMap<String, String>,
+    draft: &str,
+    topic: &str,
+    speaker: &str,
+) -> Vec<u8> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for value in [
+        "book-review-v1", draft, topic, speaker, &wf.render_task(step, vars),
+        &crate::code2book::review_constraints(),
+        vars.get("outline_review_focus").map_or("", String::as_str),
+        vars.get("outline_evidence").map_or("", String::as_str),
+        vars.get("outline_review").map_or("", String::as_str),
+    ] {
+        hash.update(&(value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.finish().as_ref().to_vec()
+}
+
 /// One line in a workflow-run checkpoint file (JSONL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -5926,6 +5956,11 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_json: Option<String>,
         receipt: crate::pending_ask::TimeoutReceipt,
+    },
+    ReviewBatch {
+        wf_id: String,
+        index: usize,
+        receipt: ReviewBatchReceipt,
     },
     /// Direct child of a running step. A subsequent Step closes this binding.
     Nested {
@@ -6208,6 +6243,7 @@ struct CheckpointFailure {
 /// pub 是给 UI-server 的 `POST /api/workflows/resume` 做启动前校验
 /// （404 检查 + 读 workflow 名）用；`completed` 仅引擎内部使用。
 pub struct CheckpointState {
+    review_batches: Vec<ReviewBatchReceipt>,
     pub workflow_name: String,
     pub topic: String,
     nested: HashMap<String, NestedCheckpoint>,
@@ -6464,6 +6500,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
+    let mut review_batches = Vec::new();
     let mut nested = HashMap::new();
     let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
@@ -6503,6 +6540,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
+            | CheckpointRecord::ReviewBatch { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
             | CheckpointRecord::Answer { wf_id, .. } | CheckpointRecord::Failure { wf_id, .. }
             | CheckpointRecord::FanOutItem { wf_id, .. } | CheckpointRecord::LoopIter { wf_id, .. }
@@ -6515,6 +6553,14 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             CheckpointRecord::TimeoutReceipt { receipt, event_json, .. } => {
                 timeout_event = event_json;
                 timeout_receipt = Some(receipt);
+            }
+            CheckpointRecord::ReviewBatch { index, receipt, .. } => {
+                // A rechecked batch replaces its entire stale suffix. A gap
+                // cannot establish approval of any subsequent article.
+                if index <= review_batches.len() {
+                    review_batches.truncate(index);
+                    review_batches.push(receipt);
+                }
             }
             CheckpointRecord::Nested { step_id, binding, .. } => {
                 validate_checkpoint_id(&binding.child_wf_id)?;
@@ -6548,6 +6594,9 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
+                if matches!(step_id.as_str(), "review" | "draft") {
+                    review_batches.clear();
+                }
                 branch_retries.remove(&step_id);
                 retry_pending.remove(&step_id);
                 if retry_feedback.as_ref().and_then(|f| f.step_id.as_ref()) == Some(&step_id) {
@@ -6680,6 +6729,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
+        review_batches,
         nested,
         completed_children,
         exports,
@@ -7080,6 +7130,14 @@ impl CheckpointLog {
             completed: parking_lot::Mutex::new(resumed.into_iter().collect()),
         };
         (log, meta)
+    }
+
+    fn record_review_batch(&self, index: usize, digest: Vec<u8>, response: &str) -> std::io::Result<()> {
+        write_checkpoint_line(&self.cwd, &self.wf_id, &CheckpointRecord::ReviewBatch {
+            wf_id: self.wf_id.clone(),
+            index,
+            receipt: ReviewBatchReceipt { digest, response: response.to_owned() },
+        }, true)
     }
 
     /// Publish completion only after the record is durable.
@@ -16799,6 +16857,8 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
+                let batch_resume = resume.filter(|_| entry == 0 && round == 0);
+                let mut batch_index = 0;
                 let mut review_round = if book_review {
                     let Some(draft) = prior_outline else {
                         return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
@@ -16816,6 +16876,22 @@ async fn run_workflow_serial(
                         }
                     }
                     round.prompt_vars(draft, evidence, &mut step_vars);
+                    if let Some(state) = batch_resume {
+                        for saved in &state.review_batches {
+                            if saved.digest != review_batch_digest(wf, step, &step_vars, draft, topic, &speaker)
+                                || !matches!(round.advance_batch(&saved.response, draft, None), Ok(true))
+                            {
+                                break;
+                            }
+                            batch_index += 1;
+                            round.prompt_vars(draft, evidence, &mut step_vars);
+                        }
+                        if batch_index > 0 {
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: format!("已复核并恢复 {batch_index} 批审阅，继续核验 {}", round.targets.join(", ")),
+                            });
+                        }
+                    }
                     Some(round)
                 } else {
                     None
@@ -17703,6 +17779,9 @@ async fn run_workflow_serial(
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
                         let bound = match round.advance_batch(&response, draft, receipt_retry.as_ref()) {
                             Ok(true) => {
+                                let digest = review_batch_digest(wf, step, &step_vars, draft, topic, &speaker);
+                                save_progress!(ckpt.record_review_batch(batch_index, digest, &response));
+                                batch_index += 1;
                                 // A new delegate receives only this batch's evidence. Keep
                                 // the speaker clock and token accounting across batches.
                                 round.prompt_vars(draft, vars.get("outline_evidence").map(String::as_str), &mut step_vars);
@@ -26021,6 +26100,57 @@ output_key = "out_c"
             .collect()
     }
 
+    #[test]
+    fn intermediate_review_batches_survive_successors_without_completing_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let log = CheckpointLog::new(cwd, "wf-original", "book_outline", "topic", [], None);
+        log.record_step("draft", Some("outline_draft"), "draft").unwrap();
+        log.record_review_batch(0, vec![1], "first").unwrap();
+        log.record_review_batch(1, vec![2], "second").unwrap();
+        let state = load_checkpoint(cwd, "wf-original").unwrap();
+        assert_eq!(state.completed.len(), 1);
+        assert_eq!(state.review_batches.len(), 2);
+        let copy = CheckpointLog::resume_for_test(cwd, "wf-copy", &state);
+        assert_eq!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches[1].response, "second");
+        copy.record_review_batch(0, vec![3], "changed").unwrap();
+        copy.record_review_batch(2, vec![4], "gap").unwrap();
+        let state = load_checkpoint(cwd, "wf-copy").unwrap();
+        assert_eq!(state.review_batches.len(), 1);
+        assert_eq!(state.review_batches[0].digest, [3]);
+        copy.record_step("review", Some("outline_review"), "rejected").unwrap();
+        assert!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches.is_empty());
+        copy.record_review_batch(0, vec![5], "rechecked").unwrap();
+        copy.record_step("draft", Some("outline_draft"), "changed").unwrap();
+        assert!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches.is_empty());
+    }
+
+    #[test]
+    fn review_batch_identity_includes_evidence_draft_and_policy() {
+        let wf: WorkflowDef = toml::from_str(r#"
+name = "book_outline"
+[[steps]]
+id = "review"
+role = "reviewer"
+task = "check {{outline_review_focus}}"
+"#).unwrap();
+        let vars = HashMap::from([
+            ("outline_review_focus".into(), "page-a".into()),
+            ("outline_evidence".into(), "excerpt".into()),
+        ]);
+        let digest = |vars: &HashMap<String, String>, draft: &str, role: &str| {
+            review_batch_digest(&wf, &wf.steps[0], vars, draft, "read", role)
+        };
+        let original = digest(&vars, "draft", "reviewer");
+        assert_ne!(original, digest(&vars, "changed", "reviewer"));
+        assert_ne!(original, digest(&vars, "draft", "alternate"));
+        for key in ["outline_evidence", "outline_review_focus", "outline_review"] {
+            let mut changed = vars.clone();
+            changed.insert(key.to_owned(), "changed".into());
+            assert_ne!(original, digest(&changed, "draft", "reviewer"));
+        }
+    }
+
     /// checkpoint 写入：2-step workflow 跑完 → jsonl = meta + 2 条 step 记录，
     /// 字段齐全（workflow_name/topic/step_id/output_key/output/finished_at）。
     #[test]
@@ -26030,6 +26160,7 @@ output_key = "out_c"
         let path = checkpoint_path(dir.path(), &log.wf_id);
         std::fs::remove_file(&path).unwrap();
         assert!(log.record_step("draft", None, "draft").is_err());
+        assert!(log.record_review_batch(0, vec![1], "first").is_err());
         assert_eq!(log.completed(), 0);
         assert!(log.record_fan_out_item("parts", "a", "draft", false).is_err());
         assert!(!path.exists());
