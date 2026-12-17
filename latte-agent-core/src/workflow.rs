@@ -14274,6 +14274,7 @@ struct SpeakerDispatch {
     gate_step: Option<Arc<WorkflowStepDef>>,
     direct_verdict: bool,
     result_check: Option<submission::Check>,
+    record_decoder: Option<submission::RecordDecoder>,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
     // Corrections of one speaker's result share the first dispatch deadline.
@@ -14340,6 +14341,7 @@ impl SpeakerDispatch {
             gate_step: None,
             direct_verdict: false,
             result_check: None,
+            record_decoder: None,
             corrections: Default::default(),
             prior_attempts: 0,
             clock: Default::default(),
@@ -14925,6 +14927,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
+                    session.record_decoder = inp.record_decoder.clone();
                     restored_result = session.bind(
                         &journal_root, &journal_key, &prompt_for_turn,
                         (inp.session_id.clone().unwrap_or_default(), speaker.clone()),
@@ -16963,6 +16966,10 @@ async fn run_workflow_serial(
                         }));
                     } else {
                         dispatch.result_check = submission::upstream_check(step, &vars, &ctx.cwd);
+                        if book_draft && step.output_contract.schema.is_none() {
+                            dispatch.record_decoder = vars.get("survey")
+                                .and_then(|survey| crate::code2book::records::decoder(survey));
+                        }
                     }
                     let corrections = dispatch.corrections.clone();
                     let outcome = run_step_speaker(dispatch).await;
@@ -18562,6 +18569,7 @@ async fn run_dag_step(
                 gate_step: Some(Arc::new(step.clone())),
                 direct_verdict: one_speaker,
                 result_check: None,
+                record_decoder: None,
                 corrections: Default::default(),
                 prior_attempts: attempt,
                 clock: clock.clone(),

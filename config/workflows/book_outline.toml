@@ -28,8 +28,13 @@ task = '''你为初学者规划一本中文代码书。把一个真实操作从�
 调查材料：
 {{survey}}
 
-遵守调查材料的 coverage_contract，逐篇写清 coverage 中的触发条件和可观察结果。仅输出 JSON，格式如下。所有描述字段用单行中文，不要嵌套 Markdown、反引号或尖括号。每章和每篇都要填写唯一 key，使用小写 ASCII。contrast 只放在 coverage 内。每篇 supporting_sources 最多 3 处，更多引文请按机制拆篇。文章 key 与标题总计最多 77 个字符。source.start/end 是包含起止行的行号，范围最多 24 行并包含该符号。图谱中的定义跨度供定位使用。长函数只引用其中能证明本篇问题的连续片段，不能照抄整个跨度。after 表示阅读先修。write_after 表示写作时必须等待完成的文章，能依据固定材料独立写作时填空数组，勿复制阅读顺序。两者都只引用此前文章的 key，第一篇均为空。
-{"title":"书名","promise":"读完可验证的能力","parts":[{"title":"编标题","goal":"读者目标","chapters":[{"key":"chapter-key","title":"章标题","goal":"章目标","articles":[{"key":"article-key","title":"文章标题","question":"可验证的问题","source":{"path":"src/file.rs","symbol":"function_name","start":10,"end":15},"after":[],"write_after":[],"coverage":{"stages":["entry"],"condition":"提交待处理请求","observe":"核对返回的受理状态码"}}]}]}]}
+遵守调查材料的 coverage_contract，逐篇写清 coverage 中的触发条件和可观察结果。仅输出 JSONL，每行一个完整 JSON 对象，禁止代码围栏。所有描述字段用单行中文，不要嵌套 Markdown、反引号或尖括号。每章和每篇都要填写唯一 key，使用小写 ASCII。contrast 只放在 coverage 内。每篇 supporting_sources 最多 3 处，更多引文请按机制拆篇。文章 key 与标题总计最多 77 个字符。source.start/end 是包含起止行的行号，范围最多 24 行并包含该符号。图谱中的定义跨度供定位使用。长函数只引用其中能证明本篇问题的连续片段，不能照抄整个跨度。after 表示阅读先修。write_after 表示写作时必须等待完成的文章，能依据固定材料独立写作时填空数组，勿复制阅读顺序。两者都只引用此前文章的 key，第一篇均为空。
+全书共 2–24 篇。第一行 book，随后每编先写 part，每章先写 chapter，再逐行写该章全部 article。新章直接另起一行 chapter，新编另起一行 part。每篇独占一行，不要嵌套 parts、chapters、articles 数组。整本书完成后单独一行 end。格式示例省略其他文章，实际必须覆盖全书。
+{"record":"book","title":"书名","promise":"读完可验证的能力"}
+{"record":"part","title":"编标题","goal":"读者目标"}
+{"record":"chapter","key":"chapter-key","title":"章标题","goal":"章目标"}
+{"record":"article","key":"article-key","title":"文章标题","question":"可验证的问题","source":{"path":"src/file.rs","symbol":"function_name","start":10,"end":15},"after":[],"write_after":[],"coverage":{"stages":["entry"],"condition":"提交待处理请求","observe":"核对返回的受理状态码"}}
+{"record":"end"}
 '''
 
 [[steps]]

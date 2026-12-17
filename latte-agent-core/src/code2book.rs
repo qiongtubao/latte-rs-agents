@@ -21,6 +21,7 @@ pub(crate) use review::ReviewRound;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
+pub(crate) mod records;
 pub(crate) use planning::{gap_review, pending_gap_repair};
 
 const SCHEMA: u32 = 1;

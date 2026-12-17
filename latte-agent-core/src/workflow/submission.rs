@@ -6,6 +6,26 @@ use serde_json::{json, Value};
 use std::sync::atomic::AtomicU32;
 
 pub(crate) const NAME: &str = "structured_output";
+pub(crate) type RecordDecoder = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
+
+// Keep a malformed line at its original index for atomic JSON Pointer edits.
+// A complete legacy object remains on the existing submission path.
+fn record_batch(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    let body = raw.strip_prefix("```jsonl").or_else(|| raw.strip_prefix("```json"))
+        .and_then(|s| s.strip_suffix("```")).unwrap_or(raw).trim();
+    if !body.contains(r#""record""#) { return None; }
+    let mut records = Vec::new();
+    let mut recognized = false;
+    for line in body.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if records.len() >= 74 { return None; }
+        let row: Value = serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.into()));
+        recognized |= row.get("record").is_some();
+        records.push(row);
+    }
+    recognized.then(|| json!({"records":records}))
+}
+
 pub(super) type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 // Capture only the upstream values actually used by mechanical checks.
@@ -130,6 +150,7 @@ pub(crate) struct Session {
     used: Arc<AtomicU32>,
     limit: u32,
     pub(super) direct_verdict: bool,
+    pub(super) record_decoder: Option<RecordDecoder>,
     verdict_error: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
@@ -167,6 +188,7 @@ impl Session {
             used,
             limit,
             direct_verdict: false,
+            record_decoder: None,
             verdict_error: false,
             candidate: Default::default(),
             journal: None,
@@ -433,6 +455,9 @@ impl Session {
                 value = Some(v);
             }
         }
+        if value.is_none() && self.record_decoder.is_some() {
+            value = record_batch(&text);
+        }
         if value.is_none()
             && (text.trim_start().starts_with('{') || text.trim_start().starts_with("```json"))
         {
@@ -440,6 +465,15 @@ impl Session {
         }
         if let Some(value) = value {
             self.candidate.stage(value, surrounding)?;
+            if let (Some(decode), Some(candidate)) = (&self.record_decoder, &self.candidate.value) {
+                if let Some(records) = candidate.get("records") {
+                    let rows = records.as_array().ok_or("records 必须是记录数组")?;
+                    if rows.len() > 74 || candidate.as_object().unwrap().len() != 1 {
+                        return Err("记录批次应仅包含 records，最多 74 条".into());
+                    }
+                    text = decode(rows)?.to_string();
+                }
+            }
             if let Some(validator) = &self.validator {
                 let value = self.candidate.value.as_ref().expect("just staged");
                 validate(validator, value)?;
@@ -643,6 +677,54 @@ mod tests {
         assert_eq!(session("").tool(true).strict, Some(true));
         assert_eq!(session("").tool(false).strict, None);
         assert!(plan.tool(true).strict.is_none());
+    }
+
+    #[test]
+    fn article_record_repair_survives_resume_without_replacing_other_chapters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let create = || {
+            let mut s = session("");
+            s.cwd = tmp.path().into();
+            s.record_decoder = crate::code2book::records::decoder(
+                r#"{"revision":"abc","format":"md","topic":"test","files":{}}"#,
+            );
+            s
+        };
+        let batch = r#"{"record":"book","title":"书","promise":"验证操作"}
+{"record":"part","title":"开始","goal":"运行"}
+{"record":"chapter","key":"first","title":"第一章","goal":"进入"}
+{"record":"article","key":"start","title":"入口","question":"调用谁","source":{"path":"a.c","symbol":"start","start":1,"end":2}}
+{"record":"chapter","key":"second","title":"第二章","goal":"返回"}
+{"record":"article","key":"broken"
+{"record":"end"}"#;
+        let mut first = create();
+        first.bind("old", "writer", "prompt", Default::default());
+        let error = first.submit(batch, false).unwrap_err();
+        assert!(error.contains("/records/5"), "{error}");
+        crate::step_journal::adopt(tmp.path(), "old", "new");
+        let mut next = create();
+        let note = next.bind("new", "writer", "prompt", Default::default()).unwrap();
+        assert!(note.contains("/records/5"));
+        let mut patch = json!({"$workflow_update":{"revision":0,"replace":{"/records/5":{
+            "record":"article","key":"finish","title":"结束","question":"返回什么",
+            "source":{"path":"b.c","symbol":"finish","start":1,"end":2}
+        }}}});
+        assert!(next.submit(&patch.to_string(), false).is_err());
+        patch["$workflow_update"]["revision"] = json!(1);
+        let result = next.submit(&patch.to_string(), false).unwrap();
+        let outline = object(&result).unwrap();
+        let chapters = &outline["parts"][0]["chapters"];
+        assert_eq!(chapters[0]["articles"][0]["key"], "start");
+        assert_eq!(chapters[1]["articles"][0]["key"], "finish");
+        assert!(outline.get("records").is_none());
+        assert_eq!(create().submit(&result, false).unwrap(), result);
+        let valid = batch.replace(r#"{"record":"article","key":"broken""#,
+            &patch["$workflow_update"]["replace"]["/records/5"].to_string());
+        assert_eq!(create().submit(&valid, false).unwrap(), result);
+        assert!(create().submit(valid.rsplit_once('\n').unwrap().0, false).is_err());
+        assert!(create().submit(&format!("{valid}\n{{}}"), false).is_err());
+        assert!(create().submit(&valid.replace("\"article\"", "\"wrong\""), false).is_err());
+        assert_eq!(session("").submit(batch, false).unwrap(), batch);
     }
 
     #[test]
