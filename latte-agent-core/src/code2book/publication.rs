@@ -36,16 +36,40 @@ fn journal(id: &str) -> String {
     format!(".latte/code2book/{id}/pending-publication.json")
 }
 
-// Bind reuse to the writer/reviewer policy and the actual upstream receipts.
-// Reading prerequisites only supply titles (already captured in Material).
-pub(super) fn write_inputs(
-    cwd: &Path,
-    id: &str,
-    book: &Book,
-    key: &str,
-    m: &Material,
-    policy: &str,
+// The model supplies only the verdict. The serial runner binds it to the
+// inputs it actually presented before saving the review checkpoint.
+fn review_pass(material: &str, draft: &str) -> Result<String, String> {
+    let hash = sha256(compact(&(material, draft))?.as_bytes());
+    Ok(format!("VERDICT: PASS\nBOOK_REVIEW_SHA256: {hash}"))
+}
+
+pub(crate) fn bind_article_review(
+    response: &str,
+    prompt: &str,
+    vars: &std::collections::HashMap<String, String>,
 ) -> Result<String, String> {
+    let verdict = crate::workflow::parse_verdict_field(response, "VERDICT", &["PASS", "REJECT"])?;
+    if verdict == "REJECT" {
+        return Ok(response.into());
+    }
+    let presented = |key: &str| {
+        vars.get(key)
+            .filter(|text| !text.trim().is_empty() && prompt.contains(text.as_str()))
+            .ok_or_else(|| format!("正文审阅缺少完整的 {key}，不能批准"))
+    };
+    review_pass(presented("material")?, presented("article_draft")?)
+}
+
+pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Result<(), String> {
+    if receipt != review_pass(material, draft)? {
+        return Err("当前正文或材料缺少匹配的审阅通过记录，请重新审阅".into());
+    }
+    Ok(())
+}
+
+type Dependencies = BTreeMap<String, String>;
+
+fn dependencies(cwd: &Path, id: &str, book: &Book, key: &str) -> Result<Dependencies, String> {
     let article = outline_articles(&book.outline)
         .find(|a| a.key == key)
         .ok_or("找不到文章")?;
@@ -56,14 +80,87 @@ pub(super) fn write_inputs(
                 .find(|c| c.articles.iter().any(|a| a.key == *dep))
                 .ok_or_else(|| format!("缺少写作依赖 {dep}"))?;
             let path = published_draft(id, &chapter.key, dep);
-            let digest = match std::fs::read(cwd.join(&path)) {
-                Ok(bytes) => Some(sha256(&bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("读取写作依赖 {path} 失败：{e}")),
-            };
-            dependencies.insert(dep, digest);
+            let bytes = std::fs::read(cwd.join(&path)).map_err(|e| {
+                format!(
+                    "文章 {key} 需要上游验收稿 {dep}：{e}，请运行 /book-write --incremental {id}"
+                )
+            })?;
+            dependencies.insert(dep.clone(), sha256(&bytes));
         }
     }
+    Ok(dependencies)
+}
+
+// Offline export cannot assume the same workflow configuration is installed.
+// Bind the approved inputs and content to the upstream versions at publication.
+fn seal(receipt: &Value, deps: &Dependencies) -> Result<String, String> {
+    let data = (
+        &receipt["_write_inputs"],
+        &receipt["_approval_sha256"],
+        deps,
+    );
+    Ok(sha256(compact(&data)?.as_bytes()))
+}
+
+fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> Result<(), String> {
+    let deps = dependencies(cwd, id, book, key)?;
+    if receipt.get("_review_seal").is_none() && deps.is_empty() {
+        return Ok(());
+    }
+    if receipt["_review_seal"] != seal(receipt, &deps)? {
+        return Err(format!(
+            "文章 {key} 的验收记录或上游版本已变化，请运行 /book-write --incremental {id}"
+        ));
+    }
+    Ok(())
+}
+
+// A single-article command can skip intermediate chapters. Walk just its
+// upstream closure under the same book lock. Export already visits every page.
+pub(super) fn check_upstream(cwd: &Path, id: &str, book: &Book, key: &str) -> Result<(), String> {
+    let index: BTreeMap<_, _> = chapters(book)
+        .flat_map(|chapter| {
+            chapter
+                .articles
+                .iter()
+                .map(move |a| (a.key.as_str(), (chapter.key.as_str(), a)))
+        })
+        .collect();
+    let mut pending = vec![key];
+    let mut visited = HashSet::new();
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        let &(chapter, article) = index
+            .get(current)
+            .ok_or_else(|| format!("缺少写作依赖 {current}"))?;
+        if current != key {
+            let topic = format!("{id}/{chapter}/{current}");
+            let raw = std::fs::read_to_string(cwd.join(published_draft(id, chapter, current)))
+                .map_err(|e| format!("文章 {key} 缺少上游验收稿 {current}：{e}，请运行 /book-write --incremental {id}"))?;
+            check_seal(cwd, id, book, current, &decode(&raw)?)?;
+            let mut m = material(cwd, &topic, book)?;
+            approved(&topic, &mut m, &raw)?;
+        }
+        if legacy_check(article).is_none() {
+            pending.extend(article.writing_dependencies().iter().map(String::as_str));
+        }
+    }
+    Ok(())
+}
+
+// Bind reuse to the writer/reviewer policy and the actual upstream receipts.
+// Reading prerequisites only supply titles (already captured in Material).
+pub(super) fn write_inputs(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    key: &str,
+    m: &Material,
+    policy: &str,
+) -> Result<String, String> {
+    let dependencies = dependencies(cwd, id, book, key)?;
     Ok(sha256(
         compact(&(id, key, m, dependencies, sha256(policy.as_bytes())))?.as_bytes(),
     ))
@@ -85,9 +182,10 @@ pub(super) fn reuse(
         Err(e) => return Err(format!("读取验收稿 {path} 失败：{e}")),
     };
     let receipt: Value = decode(&raw)?;
-    if receipt["_write_inputs"] != inputs {
+    if receipt["_write_inputs"] != inputs || receipt.get("_review_seal").is_none() {
         return Ok(false);
     }
+    check_seal(cwd, id, book, article, &receipt)?;
     let draft = validate_draft(&raw, m)?;
     if receipt["_approval_sha256"] != approval(m, &draft)?
         || receipt["_verified_experiment"] != json!(m.experiment)
@@ -115,6 +213,7 @@ pub(super) fn publish(
     let mut receipt = json!(draft);
     receipt["_write_inputs"] = json!(inputs);
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
+    receipt["_review_seal"] = json!(seal(&receipt, &dependencies(cwd, id, book, article)?)?);
     if let Some(record) = &material.experiment {
         receipt["_verified_experiment"] = json!(record);
     }
@@ -135,6 +234,9 @@ pub(super) fn recover(cwd: &Path, id: &str, book: &Book) -> Result<(), String> {
     };
     let pending: Pending =
         serde_json::from_slice(&raw).map_err(|e| format!("读取未完成发布失败：{e}"))?;
+    let (_, _, key) = article_ref(&pending.topic)?;
+    check_upstream(cwd, id, book, key)?;
+    check_seal(cwd, id, book, key, &pending.receipt)?;
     let mut m = material(cwd, &pending.topic, book)?;
     let (draft, signature) = approved(&pending.topic, &mut m, &encode(&pending.receipt)?)?;
     if pending.receipt["_approval_sha256"] != signature {
@@ -365,6 +467,7 @@ impl Edition {
                     &article.key,
                 )))
                 .map_err(|e| format!("文章 {input} 还没有可导出的审核稿：{e}"))?;
+                check_seal(cwd, id, book, &article.key, &decode(&raw)?)?;
                 let (draft, signature) = approved(&input, &mut material, &raw)?;
                 edition.articles.insert(input.clone(), signature);
                 let mut sources = Vec::new();
@@ -584,6 +687,91 @@ mod tests {
             expected_html
         );
         recover(cwd, "book", &book).unwrap();
+
+        // The first page predates dependency seals. Independent legacy pages
+        // still export, but changing one invalidates the dependent edition.
+        let mut book = book;
+        let articles = &mut book.outline.parts[0].chapters[0].articles;
+        let mut child = articles[0].clone();
+        child.key = "child".into();
+        child.write_after = Some(vec!["alloc".into()]);
+        articles.push(child);
+        let child_m = material(cwd, "book/sample/child", &book).unwrap();
+        let inputs = write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap();
+        publish(
+            cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs,
+        )
+        .unwrap();
+        Edition::assemble(cwd, "book", &book).unwrap();
+        let mut leaf = book.outline.parts[0].chapters[0].articles[1].clone();
+        leaf.key = "leaf".into();
+        leaf.write_after = Some(vec!["child".into()]);
+        book.outline.parts[0].chapters[0].articles.push(leaf);
+        check_upstream(cwd, "book", &book, "leaf").unwrap();
+        let mut changed = draft;
+        changed.recap = "新的总结必须使旧的下游审阅失效".into();
+        publish(
+            cwd,
+            "book",
+            &book,
+            "sample",
+            "alloc",
+            &m,
+            &changed,
+            "new-input",
+        )
+        .unwrap();
+        assert!(
+            check_upstream(cwd, "book", &book, "leaf")
+                .unwrap_err()
+                .contains("child")
+        );
+        check_upstream(cwd, "book", &book, "child").unwrap();
+        book.outline.parts[0].chapters[0].articles.pop();
+        assert!(
+            Edition::assemble(cwd, "book", &book)
+                .err()
+                .unwrap()
+                .contains("child")
+        );
+        assert!(
+            !reuse(
+                cwd,
+                "book",
+                &book,
+                "sample",
+                "child",
+                &child_m,
+                &write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap()
+            )
+            .unwrap()
+        );
+        std::fs::remove_file(receipt).unwrap();
+        assert!(write_inputs(cwd, "book", &book, "child", &child_m, "policy").is_err());
+    }
+
+    #[test]
+    fn only_a_pass_on_the_current_material_and_draft_authorizes_publication() {
+        let vars = std::collections::HashMap::from([
+            ("material".to_string(), "source snapshot".to_string()),
+            ("article_draft".to_string(), "draft text".to_string()),
+        ]);
+        let prompt = "source snapshot / draft text";
+        let pass = "VERDICT: PASS\n核验通过";
+        let bound = bind_article_review(pass, prompt, &vars).unwrap();
+        assert!(require_review(&bound, "source snapshot", "draft text").is_ok());
+        assert!(require_review(pass, "source snapshot", "draft text").is_err());
+        assert!(require_review(&bound, "new source", "draft text").is_err());
+        assert!(require_review(&bound, "source snapshot", "edited").is_err());
+        assert!(bind_article_review(pass, "draft text", &vars).is_err());
+        for invalid in [
+            "VERDICT: REJECT",
+            "VERDICT: PASS\nVERDICT: REJECT",
+            "无结论",
+        ] {
+            let output = bind_article_review(invalid, prompt, &vars).unwrap_or_default();
+            assert!(require_review(&output, "source snapshot", "draft text").is_err());
+        }
     }
 
     #[test]
@@ -598,6 +786,7 @@ mod tests {
             "chapter_goal":"观察","previous":[],"code":["alloc()"],"start_line":1,"source_path":"a.c","symbol":"alloc"})).unwrap();
         let signature =
             |key, policy, m: &Material| write_inputs(cwd, "book", &book, key, m, policy).unwrap();
+        atomic_write(cwd, &published_draft("book", "sample", "first"), "original").unwrap();
         let downstream = signature("second", "v1", &m);
         let independent = signature("third", "v1", &m);
         atomic_write(cwd, &published_draft("book", "sample", "first"), "changed").unwrap();

@@ -4784,6 +4784,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
 }
 
 mod publication;
+pub(crate) use publication::bind_article_review;
 
 fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String> {
     for (path, text) in index_pages(cwd, book_id, book, |_| false) {
@@ -5153,6 +5154,7 @@ pub(crate) async fn execute(
             if !matches!(action, Action::CheckArticle) {
                 publication::recover(cwd, id, &book)?;
             }
+            publication::check_upstream(cwd, id, &book, article)?;
             let mut material = material(cwd, topic, &book)?;
             if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
                 material.experiment =
@@ -5168,45 +5170,46 @@ pub(crate) async fn execute(
                 policy.push_str(&compact(&facts)?);
             }
             let inputs = publication::write_inputs(cwd, id, &book, article, &material, &policy)?;
-            if matches!(action, Action::LoadArticle) {
-                if workflow.name == ARTICLE_WORKFLOW
-                    && matches!(
-                        workflow.steps.last().and_then(|step| step.book_action),
-                        Some(Action::PublishArticle)
-                    )
-                    && !topic.trim().starts_with("--force ")
-                    && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs)?
+            if matches!(action, Action::LoadArticle)
+                && workflow.name == ARTICLE_WORKFLOW
+                && matches!(
+                    workflow.steps.last().and_then(|step| step.book_action),
+                    Some(Action::PublishArticle)
+                )
+                && !topic.trim().starts_with("--force ")
+                && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs)?
+            {
+                return Ok(format!(
+                    "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path})",
+                    material.title
+                ));
+            }
+            let mut payload = json!(material);
+            if material.coverage.is_none() {
+                if let Some(coverage) = outline_articles(&book.outline)
+                    .find(|a| a.key == article)
+                    .and_then(legacy_check)
                 {
-                    return Ok(format!(
-                        "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path})",
-                        material.title
-                    ));
+                    payload["coverage"] = json!(coverage);
                 }
-                if material.coverage.is_none() {
-                    material.coverage = outline_articles(&book.outline)
-                        .find(|a| a.key == article)
-                        .and_then(legacy_check);
-                }
-                let mut payload = json!(material);
-                for (key, value) in facts {
-                    payload[key] = value;
-                }
-                payload["_write_inputs"] = json!(inputs);
+            }
+            for (key, value) in facts {
+                payload[key] = value;
+            }
+            payload["_write_inputs"] = json!(inputs);
+            if matches!(action, Action::LoadArticle) {
                 return encode(&payload);
             }
-            if let Some(raw) = vars.get("material") {
-                if decode::<Value>(raw)?
-                    .get("_write_inputs")
-                    .is_some_and(|expected| expected != &inputs)
-                {
-                    return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
-                }
+            let loaded = get("material")?;
+            if decode::<Value>(loaded)? != payload {
+                return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
             }
             let checked = validate_draft(get("article_draft")?, &material);
             if matches!(action, Action::CheckArticle) {
                 return Ok(verdict(checked.map(|_| ())));
             }
             let draft = checked?;
+            publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs)?;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",

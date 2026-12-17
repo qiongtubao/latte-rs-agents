@@ -17909,6 +17909,14 @@ async fn run_workflow_serial(
                             Err(error) => return WfOutcome::review_paused(error),
                         }
                     }
+                    if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                        && step.output_key.as_deref() == Some("article_review")
+                    {
+                        response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars) {
+                            Ok(bound) => bound,
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        };
+                    }
                     // A single writer's accepted result is published after its checkpoint.
                     if !checkpoint_before_publish {
                         let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
