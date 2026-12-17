@@ -120,7 +120,11 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
     Ok(())
 }
 
+const REVIEW_BATCH: usize = 4;
+
 pub(crate) struct ReviewRound {
+    remaining: Vec<String>,
+    batched: bool,
     fixed: BTreeSet<String>,
     retained: Vec<Issue>,
     issues: IssueLedger,
@@ -196,6 +200,8 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         let mut round = Self {
+            remaining: Vec::new(),
+            batched: false,
             fixed,
             retained: Vec::new(),
             issues: issue_ledger(draft)?,
@@ -250,6 +256,87 @@ impl ReviewRound {
         review.issues.iter().any(|issue| self.fixed.contains(&issue.target))
     }
 
+    // Keep outstanding cross-article findings and withdrawals atomic. Otherwise
+    // use reading order (the ledger itself is keyed lexicographically).
+    pub(crate) fn split_review(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
+        if self.targets.len() <= REVIEW_BATCH || !self.issues.is_empty() || !self.retained.is_empty() {
+            return Ok(());
+        }
+        let evidence = decode::<Value>(evidence)?;
+        if ["$supplement_unresolved", "$supplement_pending"].iter().any(|key| {
+            match &evidence[*key] {
+                Value::Null => false,
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => true,
+            }
+        }) {
+            return Ok(());
+        }
+        let outline = decode::<Outline>(draft)?;
+        let mut keys: Vec<_> = outline_articles(&outline)
+            .filter(|a| self.targets.contains(&a.key))
+            .map(|a| a.key.clone())
+            .collect();
+        if keys.len() != self.targets.len() || self.base != outline_version(draft) {
+            return Err("分批前草稿或待审范围已变化，请重新核对".into());
+        }
+        self.remaining = keys.split_off(REVIEW_BATCH);
+        self.targets = keys;
+        self.batched = true;
+        Ok(())
+    }
+
+    pub(crate) fn prompt_vars(&self, draft: &str, evidence: Option<&str>, vars: &mut std::collections::HashMap<String, String>) {
+        let overview = if self.batched {
+            decode::<Outline>(draft).and_then(|mut outline| {
+                for part in &mut outline.parts {
+                    for chapter in &mut part.chapters {
+                        for article in &mut chapter.articles {
+                            if !self.targets.contains(&article.key) {
+                                article.coverage = None;
+                                article.supporting_sources.clear();
+                            }
+                        }
+                    }
+                }
+                compact(&outline)
+            }).unwrap_or_else(|_| outline_for_review(draft))
+        } else {
+            outline_for_review(draft)
+        };
+        vars.insert("outline_draft".into(), overview);
+        if let Some(raw) = evidence {
+            vars.insert("outline_evidence".into(), evidence_for_review(raw, Some(&self.targets)));
+        }
+        vars.insert("outline_review_focus".into(), self.focus());
+    }
+
+    // Never serialize an intermediate PASS. Only the final binder may release
+    // a receipt, after checking the complete ledger against the same draft.
+    pub(crate) fn advance_batch(&mut self, raw: &str, draft: &str, retry: Option<&ReviewRetry>) -> Result<bool, String> {
+        if self.remaining.is_empty() {
+            return Ok(false);
+        }
+        let (review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        if !review.approved {
+            return Ok(false);
+        }
+        if self.base != outline_version(draft) || matches!(retry, Some(ReviewRetry::Revision)) {
+            return Err("草稿已变化或上次要求修订，不能通过本批".into());
+        }
+        if !self.retained.is_empty() || !review.withdraw.is_empty() {
+            return Err("本批不能忽略待修问题或撤销补证请求".into());
+        }
+        self.issues.verify(&review.resolutions)?;
+        if approved.len() != self.targets.len() || !self.targets.iter().all(|key| approved.contains(key)) {
+            return Err(format!("本批 pass 必须逐一且仅列出 {}", self.targets.join(", ")));
+        }
+        self.ledger = self.ledger.decide(approved.iter().map(|k| (k.as_str(), Status::Approved)), false)?;
+        self.targets = self.remaining.drain(..REVIEW_BATCH.min(self.remaining.len())).collect();
+        Ok(true)
+    }
+
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
         let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，逐项复制 $supplement_pending 中的请求（保留 article、symbol、path 及已有的 lines 或 anchor），增加 reason 说明撤销理由。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
@@ -257,6 +344,9 @@ impl ReviewRound {
         if !self.fixed.is_empty() {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
+        }
+        if self.batched {
+            focus.push_str("\n按阅读顺序分批核实。本批仅核验上列文章及其衔接。全书大纲供检查结构与依赖，其他文章的源码另批核实。不得因未提供其他批次的引文而要求补证。");
         }
         focus.push_str(&self.retained_prompt());
         if !self.issues.is_empty() {
@@ -270,6 +360,9 @@ impl ReviewRound {
             return Err("审阅期间草稿已变化，请重新核对".into());
         }
         let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        if self.batched && approved.iter().any(|key| !self.targets.contains(key)) {
+            return Err("approved_articles 只能列出本批待审文章".into());
+        }
         if !self.retained.is_empty() {
             if review.approved || review.needs_evidence() {
                 return Err("草稿尚未修改，必须保留可写问题并提交 revise".into());
@@ -356,6 +449,50 @@ mod tests {
 
     fn pass(ids: &[String]) -> String {
         json!({"status":"pass","approved_articles":ids,"reason":"已核对"}).to_string()
+    }
+
+    #[test]
+    fn batch_approval_is_ordered_scoped_and_never_releases_an_incomplete_book() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.split_review(&text, "{}").unwrap();
+        assert_eq!(round.targets, ["page-0", "page-1", "page-2", "page-3"]);
+        let mut vars = std::collections::HashMap::new();
+        round.prompt_vars(&text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
+        assert_eq!(vars["outline_evidence"], r#"{"page-0":"current"}"#);
+        let first = pass(&round.targets);
+        assert!(round.bind(&first, &text).is_err());
+        assert!(round.advance_batch(&first, &text, Some(&ReviewRetry::Revision)).is_err());
+        assert!(round.advance_batch(&pass(&round.targets[1..]), &text, None).is_err());
+        assert!(round.advance_batch(&first, &text, None).unwrap());
+        assert!(round.advance_batch(&first, &text, None).is_err());
+        assert_eq!(round.targets[0], "page-4");
+        round.prompt_vars(&text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
+        assert_eq!(vars["outline_evidence"], r#"{"page-4":"later"}"#);
+        let mut rejection = json!({"status":"revise","reason":"目标不明","scope":["page-4"],
+            "issues":[{"target":"articles.page-4.question","requirement":"说明预期结果"}],
+            "approved_articles":["page-9"]});
+        assert!(round.bind(&rejection.to_string(), &text).is_err());
+        rejection["approved_articles"] = json!([]);
+        let bound = round.bind(&rejection.to_string(), &text).unwrap();
+        let review = outline_review_for(&text, &bound).unwrap();
+        assert!(!review.approved());
+        assert!(review.ledger.unwrap().approved("page-0"));
+        let second = pass(&round.targets);
+        assert!(round.advance_batch(&second, &text, None).unwrap());
+        assert_eq!(round.targets, ["page-8", "page-9", "page-10", "page-11"]);
+        let last = pass(&round.targets);
+        assert!(!round.advance_batch(&last, &text, None).unwrap());
+        let bound = round.bind(&last, &text).unwrap();
+        assert!(outline_review_for(&text, &bound).unwrap().approved());
+    }
+
+    #[test]
+    fn pending_evidence_keeps_one_atomic_review() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.split_review(&text, r#"{"$supplement_unresolved":{"page-11":["entry"]}}"#).unwrap();
+        assert_eq!(round.targets.len(), 12);
     }
 
     #[test]

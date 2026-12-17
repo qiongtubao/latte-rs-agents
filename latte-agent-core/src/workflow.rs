@@ -16803,18 +16803,19 @@ async fn run_workflow_serial(
                     let Some(draft) = prior_outline else {
                         return WfOutcome::step_failed(&step.id, "找不到本轮审阅的大纲");
                     };
-                    let round = match crate::code2book::ReviewRound::for_survey(
+                    let mut round = match crate::code2book::ReviewRound::for_survey(
                         draft, vars.get("outline_review").map(String::as_str), vars.get("survey").map(String::as_str),
                     ) {
                         Ok(round) => round,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
-                    step_vars.insert("outline_draft".into(), crate::code2book::outline_for_review(draft));
-                    if let Some(evidence) = vars.get("outline_evidence") {
-                        step_vars.insert("outline_evidence".into(),
-                            crate::code2book::evidence_for_review(evidence, Some(&round.targets)));
+                    let evidence = vars.get("outline_evidence").map(String::as_str);
+                    if let Some(raw) = evidence.filter(|_| one_speaker && step.max_tool_calls == Some(0)) {
+                        if let Err(error) = round.split_review(draft, raw) {
+                            return WfOutcome::step_failed(&step.id, error);
+                        }
                     }
-                    step_vars.insert("outline_review_focus".into(), round.focus());
+                    round.prompt_vars(draft, evidence, &mut step_vars);
                     Some(round)
                 } else {
                     None
@@ -16882,7 +16883,7 @@ async fn run_workflow_serial(
                         base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{feedback}");
                     }
                 }
-                let full_prompt = if step_transcript.is_empty() {
+                let mut full_prompt = if step_transcript.is_empty() {
                     base_prompt
                 } else {
                     format!("{base_prompt}\n\n--- Preceding discussion in this step ---\n{step_transcript}")
@@ -17700,16 +17701,32 @@ async fn run_workflow_serial(
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
-                        let bound = round.bind(&response, draft)
-                            .and_then(|bound| {
-                                if let Some(retry) = &receipt_retry {
-                                    retry.check(draft, &bound)?;
-                                }
-                                crate::code2book::validate_outline_approval_evidence(
-                                    draft, &bound, vars.get("outline_evidence").map(String::as_str),
-                                )?;
-                                Ok(bound)
-                            });
+                        let bound = match round.advance_batch(&response, draft, receipt_retry.as_ref()) {
+                            Ok(true) => {
+                                // A new delegate receives only this batch's evidence. Keep
+                                // the speaker clock and token accounting across batches.
+                                round.prompt_vars(draft, vars.get("outline_evidence").map(String::as_str), &mut step_vars);
+                                full_prompt = wf.render_task(step, &step_vars);
+                                full_prompt.push_str(&crate::code2book::review_constraints());
+                                prompt = full_prompt.clone();
+                                receipt_retry = None;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: format!("本批审阅通过，继续核验 {}", round.targets.join(", ")),
+                                });
+                                continue;
+                            }
+                            Ok(false) => round.bind(&response, draft),
+                            Err(error) => Err(error),
+                        };
+                        let bound = bound.and_then(|bound| {
+                            if let Some(retry) = &receipt_retry {
+                                retry.check(draft, &bound)?;
+                            }
+                            crate::code2book::validate_outline_approval_evidence(
+                                draft, &bound, vars.get("outline_evidence").map(String::as_str),
+                            )?;
+                            Ok(bound)
+                        });
                         match bound {
                             Ok(bound) => response = bound,
                             Err(error) if receipt_retry.is_none() => {
