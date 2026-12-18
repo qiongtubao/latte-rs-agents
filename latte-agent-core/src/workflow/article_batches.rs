@@ -15,14 +15,25 @@ pub(super) struct Writing {
 }
 
 impl Writing {
-    pub fn start(
+    #[cfg(test)]
+    fn start(
         step: &WorkflowStepDef,
         vars: &HashMap<String, String>,
         speaker: &str,
         saved: &[BatchReceipt],
     ) -> Result<(Self, String), String> {
+        Self::start_with_prior(step, vars, speaker, saved, None)
+    }
+
+    pub fn start_with_prior(
+        step: &WorkflowStepDef,
+        vars: &HashMap<String, String>,
+        speaker: &str,
+        saved: &[BatchReceipt],
+        prior: Option<crate::code2book::article_batches::Prior>,
+    ) -> Result<(Self, String), String> {
         let material = vars.get("material").ok_or("分批写作缺少文章材料")?;
-        let batch = Batch::start(material)?;
+        let batch = Batch::start(material, step, prior)?;
         let mut state = Self {
             batch,
             index: 0,
@@ -56,11 +67,14 @@ impl Writing {
         let prompt = if self.batch.notes_only() {
             instruction
         } else {
-            render_workflow_template(
-                step.task_text(),
-                vars,
-                Some(("article_batch", &instruction)),
-            )
+            interpolate_workflow(step.task_text(), |key| match key {
+                "article_batch" => Some(instruction.as_str()),
+                "material" => self
+                    .batch
+                    .example_context()
+                    .or_else(|| vars.get(key).map(String::as_str)),
+                _ => vars.get(key).map(String::as_str),
+            })
         };
         self.digest = nested_input_digest(&prompt, speaker);
         self.digest.extend_from_slice(&self.binding);

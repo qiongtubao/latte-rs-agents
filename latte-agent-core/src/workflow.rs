@@ -16975,7 +16975,11 @@ async fn run_workflow_serial(
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {
                     let saved = batch_resume.map_or(&[][..], |state| state.draft_batches.as_slice());
-                    let (state, next) = match article_batches::Writing::start(step, &step_vars, &speaker, saved) {
+                    let prior = match crate::code2book::article_batches::prior(&ctx.cwd, topic) {
+                        Ok(prior) => prior,
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    };
+                    let (state, next) = match article_batches::Writing::start_with_prior(step, &step_vars, &speaker, saved, prior) {
                         Ok(value) => value,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
@@ -16983,6 +16987,13 @@ async fn run_workflow_serial(
                         let _ = ctx.event_tx.send(ChatEvent::Status {
                             message: format!("已复核并恢复 {} 批文章内容", state.index),
                         });
+                    } else {
+                        let (notes, example) = state.batch.reused();
+                        if notes > 0 || example {
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: format!("已复用上次验收的 {notes} 行讲解{}，组装后重新审阅", if example { "和示例" } else { "" }),
+                            });
+                        }
                     }
                     writing = Some(state);
                     clean_prompt = next;

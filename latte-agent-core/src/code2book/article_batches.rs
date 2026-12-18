@@ -40,6 +40,7 @@ struct Prose {
 #[derive(Clone)]
 pub(crate) struct Batch {
     material: Arc<Material>,
+    example_material: Arc<str>,
     lines: Vec<usize>,
     notes: BTreeMap<usize, String>,
     example: Option<Example>,
@@ -50,8 +51,94 @@ pub(crate) enum Output {
     Complete(String),
 }
 
+// The example explains the local experiment. Cross-article transitions belong
+// to the prose. Hash the same projection that the example writer receives.
+fn example_material(payload: &Value) -> Value {
+    let mut local = payload.clone();
+    if let Some(fields) = local.as_object_mut() {
+        fields.remove("_write_inputs");
+        if let Some(contract) = fields
+            .get_mut("article_contract")
+            .and_then(Value::as_object_mut)
+        {
+            contract.remove("upstream");
+        }
+    }
+    local
+}
+
+// Bind each block to both its inputs and its *final*, possibly patched output.
+// A receipt is only a source of candidates; it never replaces current review.
+pub(super) fn signatures(
+    payload: &Value,
+    draft: &Draft,
+    step: &crate::workflow::WorkflowStepDef,
+) -> Result<Value, String> {
+    let policy = publication::sha256(format!("{step:?}").as_bytes());
+    let notes = publication::sha256(
+        compact(&(
+            "notes-v1",
+            &policy,
+            &payload["article_contract"]["article"],
+            &payload["revision"],
+            &payload["question"],
+            &payload["source_path"],
+            &payload["symbol"],
+            &payload["start_line"],
+            &payload["code"],
+            &draft.notes,
+        ))?
+        .as_bytes(),
+    );
+    let example = publication::sha256(
+        compact(&(
+            "example-v1",
+            &notes,
+            example_material(payload),
+            &draft.example_input,
+            &draft.example_result,
+            &draft.example_reason,
+        ))?
+        .as_bytes(),
+    );
+    Ok(json!({"notes":notes,"example":example}))
+}
+
+pub(crate) struct Prior {
+    draft: Draft,
+    signatures: Value,
+}
+
+pub(crate) fn prior(cwd: &Path, topic: &str) -> Result<Option<Prior>, String> {
+    if topic.trim().starts_with("--force ") {
+        return Ok(None);
+    }
+    let (id, chapter, article) = article_ref(topic)?;
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let _guard = publication::lock(&root, id)?;
+    let path = root.join(published_draft(id, chapter, article));
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取历史验收稿失败：{e}")),
+    };
+    let receipt: Value = decode(&raw)?;
+    if !publication::verified_blocks(&receipt)? {
+        return Ok(None);
+    }
+    Ok(Some(Prior {
+        draft: decode(&raw)?,
+        signatures: receipt["_blocks"].clone(),
+    }))
+}
+
 impl Batch {
-    pub(crate) fn start(raw: &str) -> Result<Arc<Self>, String> {
+    pub(crate) fn start(
+        raw: &str,
+        step: &crate::workflow::WorkflowStepDef,
+        prior: Option<Prior>,
+    ) -> Result<Arc<Self>, String> {
         let payload: Value = decode(raw)?;
         let mut m: Material = decode(raw)?;
         // These are engine-produced pinned snippets. Material excludes derived
@@ -60,12 +147,68 @@ impl Batch {
             m.callers = serde_json::from_value(callers.clone()).map_err(|e| e.to_string())?;
         }
         let lines = article_contract::required_note_lines(&m).collect();
-        Ok(Arc::new(Self {
+        let mut batch = Self {
             material: Arc::new(m),
+            example_material: compact(&example_material(&payload))?.into(),
             lines,
             notes: BTreeMap::new(),
             example: None,
-        }))
+        };
+        if let Some(previous) = prior {
+            batch.restore(&payload, step, previous)?;
+        }
+        Ok(Arc::new(batch))
+    }
+
+    fn restore(
+        &mut self,
+        payload: &Value,
+        step: &crate::workflow::WorkflowStepDef,
+        previous: Prior,
+    ) -> Result<(), String> {
+        let draft = previous.draft;
+        let current = signatures(payload, &draft, step)?;
+        if previous.signatures["notes"] != current["notes"]
+            || !draft.notes.keys().copied().eq(self.lines.iter().copied())
+            || draft
+                .notes
+                .iter()
+                .any(|(&n, t)| article_contract::note_error(&self.material, n, t).is_some())
+        {
+            return Ok(());
+        }
+        self.notes = draft.notes;
+        if previous.signatures["example"] == current["example"] {
+            let example = Example {
+                example_input: draft.example_input,
+                example_result: draft.example_result,
+                example_reason: draft.example_reason,
+            };
+            if self.validate_example(&example).is_ok() {
+                self.example = Some(example);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_example(&self, example: &Example) -> Result<(), String> {
+        let mut issues = article_repair::Failure::default();
+        check_example(
+            &self.material,
+            &example.example_input,
+            &example.example_result,
+            &example.example_reason,
+            &mut issues,
+        );
+        issues.finish().map_err(|e| e.reason())
+    }
+
+    pub(crate) fn reused(&self) -> (usize, bool) {
+        (self.notes.len(), self.example.is_some())
+    }
+
+    pub(crate) fn example_context(&self) -> Option<&str> {
+        (self.example.is_none() && !self.notes_only()).then_some(&self.example_material)
     }
 
     fn pending(&self) -> &[usize] {
@@ -136,15 +279,7 @@ impl Batch {
         let mut next = self.clone();
         if self.pending().is_empty() {
             let example: Example = decode(raw)?;
-            let mut issues = article_repair::Failure::default();
-            check_example(
-                &self.material,
-                &example.example_input,
-                &example.example_result,
-                &example.example_reason,
-                &mut issues,
-            );
-            issues.finish().map_err(|e| e.reason())?;
+            self.validate_example(&example)?;
             next.example = Some(example);
         } else {
             let rows: Notes = decode(raw)?;
@@ -163,5 +298,70 @@ impl Batch {
             }
         }
         Ok(Output::Next(Arc::new(next)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::WorkflowDef;
+
+    #[test]
+    fn only_reuse_verified_final_blocks_with_unchanged_inputs() {
+        let workflow: WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let step = &workflow.steps[0];
+        let raw = json!({"revision":"abc","title":"分配","question":"何时释放","chapter_goal":"比较分支",
+            "previous":["入口"],"code":["free(x);"],"start_line":40,"source_path":"a.c","symbol":"alloc",
+            "_write_inputs":"old","article_contract":{"article":"demo/ch/alloc","upstream":{"recaps":{"entry":"旧总结"}}}});
+        let text = "核对源码与返回结果是否一致";
+        let reviewed = json!({"introduction":text,"terms":{"对象":"分配的内存"},"explanation":text,
+            "recap":text,"self_check":text,"answer":text,"notes":{"40":"审阅后修正的讲解"},
+            "example_input":text,"example_result":text,"example_reason":text});
+        let digest = signatures(&raw, &decode(&reviewed.to_string()).unwrap(), step).unwrap();
+        let restore = |payload: &Value, draft: &Value| {
+            let previous = Prior {
+                draft: decode(&draft.to_string()).unwrap(),
+                signatures: digest.clone(),
+            };
+            Batch::start(&payload.to_string(), step, Some(previous)).unwrap()
+        };
+        let mut next = raw.clone();
+        next["_write_inputs"] = json!("new");
+        next["article_contract"]["upstream"]["recaps"]["entry"] = json!("新总结");
+        let batch = restore(&next, &reviewed);
+        assert_eq!(batch.reused(), (1, true));
+        assert!(batch.instruction().contains("审阅后修正的讲解"));
+        let mut tampered = reviewed.clone();
+        tampered["notes"]["40"] = json!("未经审阅的讲解");
+        assert_eq!(restore(&next, &tampered).reused(), (0, false));
+        tampered = reviewed.clone();
+        tampered["example_reason"] = json!("替换了原有的推演");
+        assert_eq!(restore(&next, &tampered).reused(), (1, false));
+        next["fixed_arguments"] = json!({"n":42});
+        let batch = restore(&next, &reviewed);
+        assert_eq!(batch.reused(), (1, false));
+        let context = batch.example_context().unwrap();
+        assert!(!context.contains("新总结") && context.contains("fixed_arguments"));
+        next.as_object_mut().unwrap().remove("fixed_arguments");
+        next["experiment"] = json!({"article":"demo/ch/alloc","revision":"abc","probe_sha256":"a".repeat(64),"input":"1","result":"64"});
+        assert_eq!(restore(&next, &reviewed).reused(), (1, false));
+        for (field, change) in [
+            ("code", json!(["free(y);"])),
+            ("revision", json!("def")),
+            ("question", json!("如何释放")),
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = change;
+            assert_eq!(restore(&changed, &reviewed).reused(), (0, false));
+        }
     }
 }

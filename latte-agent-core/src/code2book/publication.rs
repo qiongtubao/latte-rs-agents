@@ -60,7 +60,10 @@ pub(crate) fn bind_article_review(
         article_repair::check_rejection(response, material, draft)?;
         return Ok(response.into());
     }
-    if response.lines().any(|line| line.trim().starts_with("TARGETS:")) {
+    if response
+        .lines()
+        .any(|line| line.trim().starts_with("TARGETS:"))
+    {
         return Err("通过回执不能同时指定待修字段".into());
     }
     review_pass(material, draft)
@@ -105,7 +108,23 @@ fn seal(receipt: &Value, deps: &Dependencies) -> Result<String, String> {
         &receipt["_approval_sha256"],
         deps,
     );
+    if let Some(blocks) = receipt.get("_blocks") {
+        return Ok(sha256(compact(&(data, blocks))?.as_bytes()));
+    }
     Ok(sha256(compact(&data)?.as_bytes()))
+}
+
+// Verify against the original dependencies only for extracting candidate
+// blocks. Publication, recovery and export still require current dependencies.
+pub(super) fn verified_blocks(receipt: &Value) -> Result<bool, String> {
+    let Some(blocks) = receipt.get("_blocks") else {
+        return Ok(false);
+    };
+    let Ok(original) = serde_json::from_value::<Dependencies>(blocks["dependencies"].clone())
+    else {
+        return Ok(false);
+    };
+    Ok(receipt["_review_seal"] == seal(receipt, &original)?)
 }
 
 fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> Result<(), String> {
@@ -229,11 +248,17 @@ pub(super) fn publish(
     material: &Material,
     draft: &Draft,
     inputs: &str,
+    blocks: Option<Value>,
 ) -> Result<(), String> {
     let mut receipt = json!(draft);
     receipt["_write_inputs"] = json!(inputs);
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
-    receipt["_review_seal"] = json!(seal(&receipt, &dependencies(cwd, id, book, article)?)?);
+    let deps = dependencies(cwd, id, book, article)?;
+    if let Some(mut signatures) = blocks {
+        signatures["dependencies"] = json!(deps);
+        receipt["_blocks"] = signatures;
+    }
+    receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
     if let Some(record) = &material.experiment {
         receipt["_verified_experiment"] = json!(record);
     }
@@ -686,7 +711,12 @@ mod tests {
         let (md, html) = paths("book", "sample", "alloc");
         let index = cwd.join("docs/books/book/index.html");
         std::fs::create_dir_all(&index).unwrap();
-        assert!(publish(cwd, "book", &book, "sample", "alloc", &m, &draft, "test").is_err());
+        assert!(
+            publish(
+                cwd, "book", &book, "sample", "alloc", &m, &draft, "test", None
+            )
+            .is_err()
+        );
         assert!(!receipt.exists() && !cwd.join(&md).exists() && !cwd.join(&html).exists());
         std::fs::remove_dir(&index).unwrap();
         let mut saved = json!(draft);
@@ -719,7 +749,7 @@ mod tests {
         let child_m = material(cwd, "book/sample/child", &book).unwrap();
         let inputs = write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap();
         publish(
-            cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs,
+            cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs, None,
         )
         .unwrap();
         Edition::assemble(cwd, "book", &book).unwrap();
@@ -741,6 +771,7 @@ mod tests {
             &m,
             &changed,
             "new-input",
+            None,
         )
         .unwrap();
         assert!(
@@ -795,6 +826,24 @@ mod tests {
             let output = bind_article_review(invalid, prompt, &vars).unwrap_or_default();
             assert!(require_review(&output, "source snapshot", "draft text").is_err());
         }
+    }
+
+    #[test]
+    fn block_receipt_checks_the_original_seal_without_approving_stale_dependencies() {
+        let deps = Dependencies::from([("upstream".into(), "before".into())]);
+        let mut receipt = json!({"_approval_sha256":"approved","_write_inputs":"policy",
+            "_blocks":{"notes":"v1","example":"v2","dependencies":deps}});
+        receipt["_review_seal"] = json!(seal(&receipt, &deps).unwrap());
+        assert!(verified_blocks(&receipt).unwrap());
+        let current = Dependencies::from([("upstream".into(), "after".into())]);
+        assert_ne!(receipt["_review_seal"], seal(&receipt, &current).unwrap());
+        for key in ["notes", "example", "dependencies"] {
+            let mut modified = receipt.clone();
+            modified["_blocks"][key] = json!("changed");
+            assert!(!verified_blocks(&modified).unwrap());
+        }
+        receipt.as_object_mut().unwrap().remove("_blocks");
+        assert!(!verified_blocks(&receipt).unwrap());
     }
 
     #[test]

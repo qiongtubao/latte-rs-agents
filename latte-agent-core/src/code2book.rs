@@ -5249,7 +5249,11 @@ pub(crate) async fn execute(
             }
             checked.map_err(|issue| issue.reason())?;
             publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
-            publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs)?;
+            let blocks = workflow.steps.iter()
+                .find(|step| step.id == "write" && step.task_text().contains("{{article_batch}}"))
+                .map(|step| article_batches::signatures(&payload, &draft, step))
+                .transpose()?;
+            publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks)?;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",
                 material.title
