@@ -16975,7 +16975,10 @@ async fn run_workflow_serial(
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {
                     let saved = batch_resume.map_or(&[][..], |state| state.draft_batches.as_slice());
-                    let prior = match crate::code2book::article_batches::prior(&ctx.cwd, topic) {
+                    let Some(material) = step_vars.get("material") else {
+                        return WfOutcome::step_failed(&step.id, "分批写作缺少文章材料".to_string());
+                    };
+                    let prior = match crate::code2book::article_batches::prior(&ctx.cwd, topic, material) {
                         Ok(prior) => prior,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };

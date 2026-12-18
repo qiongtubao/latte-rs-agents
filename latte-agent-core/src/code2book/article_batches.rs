@@ -57,6 +57,7 @@ fn example_material(payload: &Value) -> Value {
     let mut local = payload.clone();
     if let Some(fields) = local.as_object_mut() {
         fields.remove("_write_inputs");
+        fields.remove("_article_base");
         if let Some(contract) = fields
             .get_mut("article_contract")
             .and_then(Value::as_object_mut)
@@ -109,20 +110,23 @@ pub(crate) struct Prior {
     signatures: Value,
 }
 
-pub(crate) fn prior(cwd: &Path, topic: &str) -> Result<Option<Prior>, String> {
-    if topic.trim().starts_with("--force ") {
-        return Ok(None);
-    }
+pub(crate) fn prior(cwd: &Path, topic: &str, material: &str) -> Result<Option<Prior>, String> {
+    let payload: Value = decode(material)?;
+    let base = payload["_article_base"]
+        .as_str()
+        .ok_or("缺少本篇验收稿版本，请重新加载文章材料")?;
     let (id, chapter, article) = article_ref(topic)?;
     let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf());
     let _guard = publication::lock(&root, id)?;
-    let path = root.join(published_draft(id, chapter, article));
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("读取历史验收稿失败：{e}")),
+    let (current, bytes) = publication::snapshot(&root, id, chapter, article)?;
+    if current != base {
+        return Err(publication::STALE_ARTICLE.into());
+    }
+    let Some(bytes) = bytes.filter(|_| !topic.trim().starts_with("--force ")) else {
+        return Ok(None);
     };
+    let raw = String::from_utf8(bytes).map_err(|e| format!("读取历史验收稿失败：{e}"))?;
     let receipt: Value = decode(&raw)?;
     if !publication::verified_blocks(&receipt)? {
         return Ok(None);
@@ -336,6 +340,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         };
         let mut next = raw.clone();
         next["_write_inputs"] = json!("new");
+        next["_article_base"] = json!("another version");
         next["article_contract"]["upstream"]["recaps"]["entry"] = json!("新总结");
         let batch = restore(&next, &reviewed);
         assert_eq!(batch.reused(), (1, true));

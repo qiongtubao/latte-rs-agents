@@ -239,6 +239,34 @@ pub(super) fn reuse(
     Ok(true)
 }
 
+pub(super) const STALE_ARTICLE: &str =
+    "写作期间本篇验收稿已变化，已保留当前版本，请重新加载文章材料";
+
+// The book lock is released during generation and review. Track the observed
+// revision separately from write_inputs so publication never invalidates itself.
+pub(super) fn article_base(
+    cwd: &Path,
+    id: &str,
+    chapter: &str,
+    article: &str,
+) -> Result<String, String> {
+    Ok(snapshot(cwd, id, chapter, article)?.0)
+}
+
+pub(super) fn snapshot(
+    cwd: &Path,
+    id: &str,
+    chapter: &str,
+    article: &str,
+) -> Result<(String, Option<Vec<u8>>), String> {
+    let path = published_draft(id, chapter, article);
+    match std::fs::read(cwd.join(&path)) {
+        Ok(bytes) => Ok((sha256(&bytes), Some(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(("absent".into(), None)),
+        Err(e) => Err(format!("读取验收稿 {path} 失败：{e}")),
+    }
+}
+
 pub(super) fn publish(
     cwd: &Path,
     id: &str,
@@ -249,6 +277,7 @@ pub(super) fn publish(
     draft: &Draft,
     inputs: &str,
     blocks: Option<Value>,
+    base: &str,
 ) -> Result<(), String> {
     let mut receipt = json!(draft);
     receipt["_write_inputs"] = json!(inputs);
@@ -261,6 +290,12 @@ pub(super) fn publish(
     receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
     if let Some(record) = &material.experiment {
         receipt["_verified_experiment"] = json!(record);
+    }
+    // A replay after journal recovery may already have installed exactly
+    // this receipt. Never substitute a different draft or review policy.
+    let current = article_base(cwd, id, chapter, article)?;
+    if current != base && current != sha256(encode(&receipt)?.as_bytes()) {
+        return Err(STALE_ARTICLE.into());
     }
     let pending = Pending {
         topic: format!("{id}/{chapter}/{article}"),
@@ -713,7 +748,7 @@ mod tests {
         std::fs::create_dir_all(&index).unwrap();
         assert!(
             publish(
-                cwd, "book", &book, "sample", "alloc", &m, &draft, "test", None
+                cwd, "book", &book, "sample", "alloc", &m, &draft, "test", None, "absent"
             )
             .is_err()
         );
@@ -749,7 +784,7 @@ mod tests {
         let child_m = material(cwd, "book/sample/child", &book).unwrap();
         let inputs = write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap();
         publish(
-            cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs, None,
+            cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs, None, "absent",
         )
         .unwrap();
         Edition::assemble(cwd, "book", &book).unwrap();
@@ -760,6 +795,7 @@ mod tests {
         let upstream = json!(check_upstream(cwd, "book", &book, "leaf").unwrap());
         assert_eq!(upstream["recaps"], json!({"child":draft.recap}));
         assert_eq!(upstream["omitted"], json!([]));
+        let base = article_base(cwd, "book", "sample", "alloc").unwrap();
         let mut changed = draft;
         changed.recap = "新的总结必须使旧的下游审阅失效".into();
         publish(
@@ -772,8 +808,21 @@ mod tests {
             &changed,
             "new-input",
             None,
+            &base,
         )
         .unwrap();
+        let accepted = std::fs::read(&receipt).unwrap();
+        let retry = |inputs: &str, observed: &str| {
+            publish(
+                cwd, "book", &book, "sample", "alloc", &m, &changed, inputs, None, observed,
+            )
+        };
+        retry("new-input", &base).unwrap();
+        for stale in ["absent", &base] {
+            assert_eq!(retry("other", stale).unwrap_err(), STALE_ARTICLE);
+            assert_eq!(std::fs::read(&receipt).unwrap(), accepted);
+            assert!(!cwd.join(journal("book")).exists());
+        }
         assert!(
             check_upstream(cwd, "book", &book, "leaf")
                 .unwrap_err()
@@ -800,7 +849,25 @@ mod tests {
             )
             .unwrap()
         );
-        std::fs::remove_file(receipt).unwrap();
+        let last = article_base(cwd, "book", "sample", "alloc").unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        assert_eq!(
+            publish(
+                cwd,
+                "book",
+                &book,
+                "sample",
+                "alloc",
+                &m,
+                &changed,
+                "new-input",
+                None,
+                &last
+            )
+            .unwrap_err(),
+            STALE_ARTICLE
+        );
+        assert!(!receipt.exists());
         assert!(write_inputs(cwd, "book", &book, "child", &child_m, "policy").is_err());
     }
 

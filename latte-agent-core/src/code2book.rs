@@ -5229,11 +5229,22 @@ pub(crate) async fn execute(
             }
             payload["_write_inputs"] = json!(inputs);
             if matches!(action, Action::LoadArticle) {
+                payload["_article_base"] = json!(publication::article_base(cwd, id, chapter, article)?);
                 return encode(&payload);
             }
             let loaded = get("material")?;
-            if decode::<Value>(loaded)? != payload {
+            let mut observed = decode::<Value>(loaded)?;
+            let base = observed.as_object_mut()
+                .and_then(|fields| fields.remove("_article_base"))
+                .ok_or("缺少本篇验收稿版本，请重新加载文章材料")?;
+            let base = base.as_str().ok_or("本篇验收稿版本无效，请重新加载文章材料")?;
+            if observed != payload {
                 return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
+            }
+            if matches!(action, Action::CheckArticle)
+                && publication::article_base(cwd, id, chapter, article)? != base
+            {
+                return Err(publication::STALE_ARTICLE.into());
             }
             let draft: Draft = match decode(get("article_draft")?) {
                 Ok(draft) => draft,
@@ -5253,7 +5264,7 @@ pub(crate) async fn execute(
                 .find(|step| step.id == "write" && step.task_text().contains("{{article_batch}}"))
                 .map(|step| article_batches::signatures(&payload, &draft, step))
                 .transpose()?;
-            publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks)?;
+            publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",
                 material.title
