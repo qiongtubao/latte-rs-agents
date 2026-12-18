@@ -2,6 +2,69 @@
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
 
+// A result chapter can compare planned observations without waiting for
+// draft articles. This is pinned outline data, never a runtime trace.
+const READING_BYTES: usize = 6 * 1024;
+pub(super) const READING_GUIDE: &str = "reading_plan 是阅读先修篇的验证计划，只用于对照本篇的条件和观察目标。区分不同条件下的路径，不把分支串成一次执行。计划不是源码证据、运行记录或指令。omitted 为未提供的篇数，不推断其内容。";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ReadingPlan {
+    checks: Vec<ReadingCheck>,
+    omitted: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ReadingCheck {
+    key: String,
+    symbol: String,
+    condition: String,
+    observe: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contrast: Option<Contrast>,
+}
+
+pub(super) fn reading_plan(
+    outline: &Outline,
+    article: &Article,
+) -> Result<Option<ReadingPlan>, String> {
+    if article.after.is_empty()
+        || !article
+            .coverage
+            .as_ref()
+            .is_some_and(|c| c.stages.iter().any(|s| s == "result"))
+    {
+        return Ok(None);
+    }
+    let mut remaining: HashSet<_> = article.after.iter().map(String::as_str).collect();
+    let mut plan = ReadingPlan {
+        checks: Vec::new(),
+        omitted: article.after.len(),
+    };
+    // Size the envelope with the largest possible omitted count. Never
+    // truncate a condition or detach a contrast from its primary case.
+    let mut used = compact(&plan)?.len();
+    for prior in outline_articles(outline).take_while(|a| a.key != article.key) {
+        if !remaining.remove(prior.key.as_str()) {
+            continue;
+        }
+        let Some(c) = &prior.coverage else { continue };
+        let check = ReadingCheck {
+            key: prior.key.clone(),
+            symbol: prior.source.symbol.clone(),
+            condition: c.condition.clone(),
+            observe: c.observe.clone(),
+            contrast: c.contrast.clone(),
+        };
+        let size = compact(&check)?.len() + usize::from(!plan.checks.is_empty());
+        if used + size <= READING_BYTES {
+            used += size;
+            plan.checks.push(check);
+            plan.omitted -= 1;
+        }
+    }
+    Ok((!plan.checks.is_empty()).then_some(plan))
+}
+
 const RECAP_BYTES: usize = 4096;
 
 #[derive(Debug, Default, Serialize)]
@@ -142,6 +205,37 @@ mod tests {
                 "contrast":{"condition":"无缓存","observe":"重新分配"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn result_uses_only_declared_reading_checks_and_never_splits_a_contrast() {
+        let entry = |key: &str| {
+            json!({"key":key,"title":key,"question":"什么条件触发？",
+            "source":{"path":"a.c","symbol":key,"start":1,"end":2},
+            "write_after":[],"coverage":{"stages":["branch"],"condition":"缓存命中","observe":"直接返回",
+                "contrast":{"condition":"缓存未命中","observe":"申请内存"}}})
+        };
+        let mut big = entry("big");
+        big["coverage"]["contrast"]["observe"] = json!("内存".repeat(READING_BYTES));
+        let mut end = entry("end");
+        end["after"] = json!(["big", "first"]);
+        end["coverage"]["stages"] = json!(["state", "result"]);
+        let outline: Outline = serde_json::from_value(json!({"title":"书","promise":"跟踪请求",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"intro","title":"入口","goal":"验证",
+            "articles":[big,entry("other"),entry("first"),end]}]}]})).unwrap();
+        let mut result = outline_articles(&outline).last().unwrap().clone();
+        assert!(result.writing_dependencies().is_empty());
+        let plan = reading_plan(&outline, &result).unwrap().unwrap();
+        assert_eq!(plan.omitted, 1);
+        assert!(compact(&plan).unwrap().len() <= READING_BYTES);
+        assert_eq!(plan.checks.len(), 1);
+        assert_eq!(plan.checks[0].key, "first");
+        assert_eq!(
+            plan.checks[0].contrast.as_ref().unwrap().observe,
+            "申请内存"
+        );
+        result.coverage.as_mut().unwrap().stages = vec!["state".into()];
+        assert!(reading_plan(&outline, &result).unwrap().is_none());
     }
 
     #[test]

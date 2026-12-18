@@ -1680,11 +1680,7 @@ pub(super) fn insert(
     for chapter in outline.parts.iter_mut().flat_map(|p| &mut p.chapters) {
         for mut article in std::mem::take(&mut chapter.articles) {
             if let Some(keys) = prerequisites.remove(&article.key) {
-                // Older drafts inherit write_after from after. Freeze that
-                // original schedule before appending reading prerequisites.
-                if article.write_after.is_none() {
-                    article.write_after = Some(article.after.clone());
-                }
+                article.freeze_writing_dependencies();
                 article.after.extend(keys);
             }
             let key = &article.key;
@@ -1778,6 +1774,8 @@ mod tests {
         let survey = survey(cwd, "").await.unwrap();
         let mut first = article("open", 0, &["entry", "branch"]);
         first["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"读取后端"});
+        let mut second = article("next", 8, &["state"]);
+        second.as_object_mut().unwrap().remove("write_after");
         let mut reader = article("reader", 2, &["state"]);
         reader["after"] = json!(["next"]);
         let mut writer = article("writer", 3, &["state"]);
@@ -1785,7 +1783,7 @@ mod tests {
         let draft = json!({"title":"跟踪请求","promise":"跟踪入口","parts":[
             {"title":"开始","goal":"运行","chapters":[
                 {"key":"chapter-1","title":"第一章","goal":"复现","articles":[
-                    first,article("next", 8, &["state"]),reader,writer,article("last", 1, &["result"])]}
+                    first,second,reader,writer,article("last", 1, &["result"])]}
             ]}
         ]}).to_string();
         let round = ReviewRound::new(&draft, None).unwrap();
@@ -1805,6 +1803,10 @@ mod tests {
         bad["title"] = json!("无关改动");
         assert!(apply(bad).is_err());
         let next = apply(patch).unwrap();
+        let revised: Outline = decode(&next).unwrap();
+        let second = outline_articles(&revised).nth(1).unwrap();
+        assert_eq!(second.after, ["open"]);
+        assert_eq!(second.write_after.as_deref(), Some(&[][..]));
         let resumed = ReviewRound::new(&next, Some(&receipt)).unwrap();
         assert_eq!(resumed.targets, ["next", "reader", "writer"]);
         assert_eq!(ReviewRound::new(&next, None).unwrap().targets.len(), 5);

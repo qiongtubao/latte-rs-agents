@@ -249,6 +249,14 @@ impl Article {
     }
 
 
+    // A legacy outline can inherit its writing schedule from the reading
+    // order. A reading-only repair must not silently reschedule the writers.
+    fn freeze_writing_dependencies(&mut self) {
+        if self.write_after.is_none() {
+            self.write_after = Some(self.after.clone());
+        }
+    }
+
     fn writing_dependencies(&self) -> &[String] {
         self.write_after.as_deref().unwrap_or(&self.after)
     }
@@ -2292,13 +2300,17 @@ impl OutlineReview {
                         issue.target == format!("articles.{}.{field}", article.key)
                     }))
                 };
+                let allow_write_after = allowed_dependency("write_after");
                 if allowed_dependency("after") {
                     if let Some(after) = edit.after.take() {
-                        changed_dependencies = after != article.after;
-                        article.after = after;
+                        if after != article.after {
+                            changed_dependencies = true;
+                            article.freeze_writing_dependencies();
+                            article.after = after;
+                        }
                     }
                 }
-                if allowed_dependency("write_after") {
+                if allow_write_after {
                     if let Some(write_after) = edit.write_after.take() {
                         changed_dependencies |= article.write_after.as_ref() != Some(&write_after);
                         article.write_after = Some(write_after);
@@ -2549,6 +2561,8 @@ struct Material {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     experiment: Option<Experiment>,
     previous: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reading_plan: Option<article_contract::ReadingPlan>,
     code: Vec<String>,
     start_line: usize,
     source_path: String,
@@ -4514,6 +4528,7 @@ fn article_material(
         coverage: article.coverage.clone(),
         experiment: None,
         previous,
+        reading_plan: article_contract::reading_plan(&book.outline, article)?,
         code: excerpt(cwd, &book.revision, &article.source)?,
         start_line: article.source.start,
         source_path: article.source.path.clone(),
@@ -4967,6 +4982,9 @@ fn article_inputs(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if material.reading_plan.is_some() {
+        facts.insert("reading_plan_guide", json!(article_contract::READING_GUIDE));
+    }
     if let Some(paths) = argument_paths::for_writer(cwd, book, article) {
         facts.insert("argument_paths", paths);
         facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
