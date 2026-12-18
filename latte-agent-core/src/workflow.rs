@@ -17032,7 +17032,7 @@ async fn run_workflow_serial(
                         let (notes, example) = state.batch.reused();
                         if notes > 0 || example {
                             let _ = ctx.event_tx.send(ChatEvent::Status {
-                                message: format!("已复用上次验收的 {notes} 行讲解{}，组装后重新审阅", if example { "和示例" } else { "" }),
+                                message: format!("已复用上次验收的 {notes} 行讲解{}，组装后重新审阅", if state.batch.framing_only() { "、示例、术语、实现讲解和自测" } else if example { "和示例" } else { "" }),
                             });
                         }
                     }

@@ -64,14 +64,14 @@ impl Writing {
         speaker: &str,
     ) -> String {
         let instruction = self.batch.instruction();
-        let prompt = if self.batch.notes_only() {
+        let prompt = if self.batch.notes_only() || self.batch.framing_only() {
             instruction
         } else {
             interpolate_workflow(step.task_text(), |key| match key {
                 "article_batch" => Some(instruction.as_str()),
                 "material" => self
                     .batch
-                    .example_context()
+                    .local_context()
                     .or_else(|| vars.get(key).map(String::as_str)),
                 _ => vars.get(key).map(String::as_str),
             })
@@ -199,6 +199,62 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                 .index,
             0
         );
+    }
+
+    #[test]
+    fn dependent_body_is_checkpointed_and_only_framing_can_change() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let mut vars = vars(1);
+        let mut payload: serde_json::Value = serde_json::from_str(&vars["material"]).unwrap();
+        payload["article_contract"] = json!({"upstream":{"recaps":{"entry":"上游总结标识"}}});
+        vars.insert("material".into(), payload.to_string());
+        let (mut state, _) = Writing::start(step, &vars, "writer", &[]).unwrap();
+        let text = "验证当前返回值与源码是否一致";
+        let example = json!({"example_input":text,"example_result":text,"example_reason":text});
+        let body =
+            json!({"terms":{"指针":"内存地址"},"explanation":text,"self_check":text,"answer":text});
+        let mut saved = Vec::new();
+        for response in [notes([40]), example.to_string(), body.to_string()] {
+            if state.index == 2 {
+                for (field, invalid) in [
+                    ("terms", json!({})),
+                    ("answer", json!("短")),
+                    ("recap", json!(text)),
+                ] {
+                    let mut modified = body.clone();
+                    modified[field] = invalid;
+                    assert!(state.batch.accept(&modified.to_string()).is_err());
+                }
+            }
+            let Progress::Continue(record, prompt) = state
+                .advance(&response, step, &vars, "writer", "wf")
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(prompt.contains("上游总结标识"), state.index == 3);
+            let CheckpointRecord::DraftBatch { receipt, .. } = *record else {
+                panic!()
+            };
+            saved.push(receipt);
+        }
+        let (restored, prompt) = Writing::start(step, &vars, "writer", &saved).unwrap();
+        assert_eq!(restored.index, 3);
+        assert!(prompt.contains("上游总结标识") && !prompt.contains("free(x)"));
+        let mut framing = json!({"introduction":text,"recap":text});
+        for key in ["terms", "answer", "explanation", "example_result", "notes"] {
+            framing[key] = json!("不要覆盖");
+            assert!(restored.batch.accept(&framing.to_string()).is_err());
+            framing.as_object_mut().unwrap().remove(key);
+        }
+        let Output::Complete(result) = restored.batch.accept(&framing.to_string()).unwrap() else {
+            panic!()
+        };
+        let draft: serde_json::Value = serde_json::from_str(&result).unwrap();
+        for (key, value) in body.as_object().unwrap() {
+            assert_eq!(&draft[key], value);
+        }
     }
 
     #[test]

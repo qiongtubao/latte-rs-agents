@@ -4662,25 +4662,30 @@ fn check_example(
     }
 }
 
-fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
-    let mut failures = article_repair::Failure::default();
-    check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
-    for (field, text) in [
-        ("introduction", &d.introduction),
-        ("explanation", &d.explanation),
-        ("recap", &d.recap),
-        ("self_check", &d.self_check),
-        ("answer", &d.answer),
-    ] {
-        check_paragraph(field, text, material, &mut failures);
+fn check_body(
+    material: &Material,
+    terms: &BTreeMap<String, String>,
+    explanation: &str,
+    self_check: &str,
+    answer: &str,
+    failures: &mut article_repair::Failure,
+) {
+    for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
+        check_paragraph(field, text, material, failures);
     }
-    if d.terms.is_empty()
-        || d.terms
-            .iter()
-            .any(|(term, meaning)| term.trim().is_empty() || article_text_error(meaning).is_some())
+    if terms.is_empty()
+        || terms.iter().any(|(term, meaning)| term.trim().is_empty() || article_text_error(meaning).is_some())
     {
         failures.add("terms", "请用日常语言解释在文章首次出现的术语");
     }
+}
+
+fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
+    let mut failures = article_repair::Failure::default();
+    check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
+    check_paragraph("introduction", &d.introduction, material, &mut failures);
+    check_paragraph("recap", &d.recap, material, &mut failures);
+    check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
     for number in article_contract::required_note_lines(material) {
         if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             failures.add(&format!("notes.{number}"), "源码讲解缺失或格式无效");
