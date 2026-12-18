@@ -1,0 +1,221 @@
+//! Reuse the serial draft checkpoint log without publishing partial articles.
+use super::*;
+use crate::code2book::article_batches::{Batch, Output};
+
+pub(super) enum Progress {
+    Complete(String),
+    Continue(Box<CheckpointRecord>, String),
+}
+
+pub(super) struct Writing {
+    pub batch: Arc<Batch>,
+    pub index: usize,
+    digest: Vec<u8>,
+    binding: Vec<u8>,
+}
+
+impl Writing {
+    pub fn start(
+        step: &WorkflowStepDef,
+        vars: &HashMap<String, String>,
+        speaker: &str,
+        saved: &[BatchReceipt],
+    ) -> Result<(Self, String), String> {
+        let material = vars.get("material").ok_or("分批写作缺少文章材料")?;
+        let batch = Batch::start(material)?;
+        let mut state = Self {
+            batch,
+            index: 0,
+            digest: Vec::new(),
+            // The compact notes prompt omits most of the material. Bind
+            // replay to the full input, even if the visible lines are equal.
+            binding: nested_input_digest(material, step.task_text()),
+        };
+        let mut prompt = state.render(step, vars, speaker);
+        for receipt in saved {
+            if state.digest != receipt.digest {
+                break;
+            }
+            let Ok(Output::Next(next)) = state.batch.accept(&receipt.response) else {
+                break;
+            };
+            state.batch = next;
+            state.index += 1;
+            prompt = state.render(step, vars, speaker);
+        }
+        Ok((state, prompt))
+    }
+
+    fn render(
+        &mut self,
+        step: &WorkflowStepDef,
+        vars: &HashMap<String, String>,
+        speaker: &str,
+    ) -> String {
+        let instruction = self.batch.instruction();
+        let prompt = if self.batch.notes_only() {
+            instruction
+        } else {
+            render_workflow_template(
+                step.task_text(),
+                vars,
+                Some(("article_batch", &instruction)),
+            )
+        };
+        self.digest = nested_input_digest(&prompt, speaker);
+        self.digest.extend_from_slice(&self.binding);
+        prompt
+    }
+
+    pub fn advance(
+        &mut self,
+        raw: &str,
+        step: &WorkflowStepDef,
+        vars: &HashMap<String, String>,
+        speaker: &str,
+        wf_id: &str,
+    ) -> Result<Progress, String> {
+        match self.batch.accept(raw)? {
+            Output::Complete(draft) => Ok(Progress::Complete(draft)),
+            Output::Next(next) => {
+                let record = CheckpointRecord::DraftBatch {
+                    wf_id: wf_id.into(),
+                    index: self.index,
+                    receipt: BatchReceipt {
+                        digest: std::mem::take(&mut self.digest),
+                        response: raw.into(),
+                    },
+                };
+                self.batch = next;
+                self.index += 1;
+                Ok(Progress::Continue(
+                    Box::new(record),
+                    self.render(step, vars, speaker),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vars(count: usize) -> HashMap<String, String> {
+        HashMap::from([(
+            "material".into(),
+            json!({
+                "revision":"abc","title":"分配","question":"何时释放","chapter_goal":"比较分支",
+                "previous":[],"code":vec!["free(x);"; count],
+                "start_line":40,"source_path":"a.c","symbol":"alloc","_write_inputs":"old"
+            })
+            .to_string(),
+        )])
+    }
+
+    fn workflow() -> WorkflowDef {
+        toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn notes(lines: impl IntoIterator<Item = usize>) -> String {
+        json!({"notes":lines.into_iter().map(|line|json!({"line":line,"text":"释放当前对象"})).collect::<Vec<_>>()}).to_string()
+    }
+
+    #[test]
+    fn only_a_valid_matching_prefix_is_restored() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let vars = vars(10);
+        let (mut writing, first) = Writing::start(step, &vars, "writer", &[]).unwrap();
+        assert!(!first.contains("_write_inputs"));
+        for bad in [notes(40..47), notes(40..49), notes((40..48).chain([40]))] {
+            assert!(writing.batch.accept(&bad).is_err());
+        }
+        let mut saved = Vec::new();
+        for response in [notes(40..48), notes(48..50)] {
+            let Progress::Continue(record, _) = writing
+                .advance(&response, step, &vars, "writer", "wf")
+                .unwrap()
+            else {
+                panic!()
+            };
+            let CheckpointRecord::DraftBatch { receipt, .. } = *record else {
+                panic!()
+            };
+            saved.push(receipt);
+        }
+        let (restored, example) = Writing::start(step, &vars, "writer", &saved).unwrap();
+        assert_eq!(restored.index, 2);
+        assert!(example.contains("example_reason"));
+        assert_eq!(
+            Writing::start(step, &vars, "different", &saved)
+                .unwrap()
+                .0
+                .index,
+            0
+        );
+        let mut changed = vars.clone();
+        changed.insert("material".into(), vars["material"].replace("old", "new"));
+        let (new, prompt) = Writing::start(step, &changed, "writer", &saved).unwrap();
+        assert_eq!(first, prompt);
+        assert_eq!(new.index, 0);
+        saved[1].response = notes([40, 41]);
+        assert_eq!(
+            Writing::start(step, &vars, "writer", &saved)
+                .unwrap()
+                .0
+                .index,
+            1
+        );
+        saved[0].digest.clear();
+        assert_eq!(
+            Writing::start(step, &vars, "writer", &saved)
+                .unwrap()
+                .0
+                .index,
+            0
+        );
+    }
+
+    #[test]
+    fn prose_cannot_replace_the_validated_example_or_notes() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let vars = vars(1);
+        let (mut state, _) = Writing::start(step, &vars, "writer", &[]).unwrap();
+        state
+            .advance(&notes([40]), step, &vars, "writer", "wf")
+            .unwrap();
+        let text = "核对源码与返回结果是否一致";
+        let example = json!({"example_input":text,"example_result":text,"example_reason":text});
+        let mut bad = example.clone();
+        bad["example_result"] = json!("实测已经释放内存");
+        assert!(state.batch.accept(&bad.to_string()).is_err());
+        state
+            .advance(&example.to_string(), step, &vars, "writer", "wf")
+            .unwrap();
+        let mut prose = json!({"introduction":text,"terms":{"对象":"分配的内存"},"explanation":text,
+            "recap":text,"self_check":text,"answer":text});
+        for key in ["notes", "example_result"] {
+            prose[key] = json!("不允许覆盖");
+            assert!(state.batch.accept(&prose.to_string()).is_err());
+            prose.as_object_mut().unwrap().remove(key);
+        }
+        let Output::Complete(raw) = state.batch.accept(&prose.to_string()).unwrap() else {
+            panic!()
+        };
+        let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["notes"]["40"], "释放当前对象");
+        assert_eq!(result["example_result"], text);
+    }
+}

@@ -2,7 +2,7 @@
 //! Dynamic values and hypothetical self-checks are left to semantic review.
 use super::*;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Caller {
     pub source: Source,
     pub code: Vec<String>,

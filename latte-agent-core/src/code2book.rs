@@ -18,6 +18,7 @@ mod return_facts;
 mod call_facts;
 mod argument_paths;
 mod article_contract;
+pub(crate) mod article_batches;
 pub(crate) mod article_repair;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
@@ -4614,44 +4615,64 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
     Ok(draft)
 }
 
-fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
-    let mut failures = article_repair::Failure::default();
+fn check_paragraph(
+    field: &str,
+    text: &str,
+    material: &Material,
+    failures: &mut article_repair::Failure,
+) {
+    if material.experiment.is_none() && field != "self_check" {
+        if let Some(mark) = measurement_claim(text) {
+            failures.add(field, format!(
+                "其中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
+            ));
+        }
+    }
+    if let Some(error) = article_text_error(text) {
+        failures.add(field, error);
+    }
+    if text.chars().count() < 8 {
+        failures.add(field, "需要具体的中文段落，至少 8 个字符");
+    }
+}
+
+fn check_example(
+    material: &Material,
+    input: &str,
+    result: &str,
+    reason: &str,
+    failures: &mut article_repair::Failure,
+) {
     if let Some(record) = &material.experiment {
         for (field, actual, expected) in [
-            ("example_input", &d.example_input, &record.input),
-            ("example_result", &d.example_result, &record.result),
+            ("example_input", input, &record.input),
+            ("example_result", result, &record.result),
         ] {
             if actual != expected {
                 failures.add(field, "必须原样复制实验记录中的值");
             }
         }
+    } else {
+        check_paragraph("example_input", input, material, failures);
+        check_paragraph("example_result", result, material, failures);
     }
+    check_paragraph("example_reason", reason, material, failures);
+    if let Err(reason) = call_facts::check_input(material, input) {
+        failures.add("example_input", reason);
+    }
+}
+
+fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
+    let mut failures = article_repair::Failure::default();
+    check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
     for (field, text) in [
         ("introduction", &d.introduction),
         ("explanation", &d.explanation),
-        ("example_input", &d.example_input),
-        ("example_result", &d.example_result),
-        ("example_reason", &d.example_reason),
         ("recap", &d.recap),
         ("self_check", &d.self_check),
         ("answer", &d.answer),
     ] {
-        if material.experiment.is_some() && matches!(field, "example_input" | "example_result") {
-            continue;
-        }
-        if material.experiment.is_none() && field != "self_check" {
-            if let Some(mark) = measurement_claim(text) {
-                failures.add(field, format!(
-                    "其中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
-                ));
-            }
-        }
-        if let Some(error) = article_text_error(text) {
-            failures.add(field, error);
-        }
-        if text.chars().count() < 8 {
-            failures.add(field, "需要具体的中文段落，至少 8 个字符");
-        }
+        check_paragraph(field, text, material, &mut failures);
     }
     if d.terms.is_empty()
         || d.terms
@@ -4664,9 +4685,6 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
         if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             failures.add(&format!("notes.{number}"), "源码讲解缺失或格式无效");
         }
-    }
-    if let Err(reason) = call_facts::check_input(material, &d.example_input) {
-        failures.add("example_input", reason);
     }
     failures
 }

@@ -27,8 +27,8 @@ task = '''为只写过简单程序的读者写一篇文章，解释材料中的 
 
 固定源码与章节位置：{{material}}
 
-只输出 JSON，值为单行中文，字段如下：
-{"introduction":"开场","terms":{"术语":"白话释义"},"explanation":"串起源码与结论的讲解","example_input":"具体输入","example_result":"可观察结果","example_reason":"一步步推演","notes":{"1":"实际源码行的中文解释"},"recap":"小结","self_check":"换个输入以后会怎样","answer":"解释答案"}
+以上要求适用于最终文章。本轮只提交下列批次，不要重复其他批次。只输出 JSON，讲解用单行中文。
+{{article_batch}}
 '''
 
 [[steps]]

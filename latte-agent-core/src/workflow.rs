@@ -13,6 +13,7 @@
 
 pub(crate) mod submission;
 mod draft_batches;
+mod article_batches;
 mod rework;
 mod recovery;
 mod exports;
@@ -6612,7 +6613,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
-                if step_id == "draft" { draft_batches.clear(); }
+                if matches!(step_id.as_str(), "draft" | "write") { draft_batches.clear(); }
                 if matches!(step_id.as_str(), "review" | "draft") {
                     review_batches.clear();
                 }
@@ -16969,6 +16970,23 @@ async fn run_workflow_serial(
                         }
                     }
                 }
+                let mut writing = None;
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
+                    && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
+                {
+                    let saved = batch_resume.map_or(&[][..], |state| state.draft_batches.as_slice());
+                    let (state, next) = match article_batches::Writing::start(step, &step_vars, &speaker, saved) {
+                        Ok(value) => value,
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    };
+                    if state.index > 0 {
+                        let _ = ctx.event_tx.send(ChatEvent::Status {
+                            message: format!("已复核并恢复 {} 批文章内容", state.index),
+                        });
+                    }
+                    writing = Some(state);
+                    clean_prompt = next;
+                }
                 let targeted_resume = resume_failure.as_ref().is_some_and(|failure| {
                     resume_failure_targets(failure, &step.id, &speaker, speaker_index == 0)
                 });
@@ -17089,7 +17107,10 @@ async fn run_workflow_serial(
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
-                    if let Some(repair) = article_patch.clone() {
+                    if let Some(state) = &writing {
+                        let batch = state.batch.clone();
+                        dispatch.result_check = Some(Arc::new(move |text| batch.accept(text).map(drop)));
+                    } else if let Some(repair) = article_patch.clone() {
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply(text).map(drop)));
                     } else if let Some(current) = details.clone() {
                         dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
@@ -17831,7 +17852,28 @@ async fn run_workflow_serial(
                             }
                         }
                     }
-                    if let Some(repair) = &article_patch {
+                    if let Some(state) = &mut writing {
+                        match state.advance(&response, step, &step_vars, &speaker, wf_id) {
+                            Ok(article_batches::Progress::Complete(draft)) => response = draft,
+                            Ok(article_batches::Progress::Continue(record, next)) => {
+                                save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &record, true));
+                                clean_prompt = next;
+                                full_prompt = clean_prompt.clone();
+                                prompt = full_prompt.clone();
+                                attempt = 0;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: format!("文章第 {} 批通过机械校验，继续写作", state.index),
+                                });
+                                continue;
+                            }
+                            Err(error) if attempt < step.max_retries => {
+                                attempt += 1;
+                                prompt = format!("{full_prompt}\n本批未通过校验：{error}。请重新提交本批内容。");
+                                continue;
+                            }
+                            Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
+                        }
+                    } else if let Some(repair) = &article_patch {
                         match repair.apply(&response) {
                             Ok(merged) => response = merged,
                             Err(error) if attempt < step.max_retries => {
