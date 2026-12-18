@@ -19,6 +19,7 @@ mod call_facts;
 mod argument_paths;
 mod article_contract;
 mod impact;
+mod migration;
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
 pub(crate) mod article_repair;
@@ -3062,6 +3063,9 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
 }
 
 fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
+    if let Some(id) = topic.trim().strip_prefix("--migrate ") {
+        return migration::survey(cwd, id.trim());
+    }
     let (format, mut paths, outline, goal) = topic_parts(topic)?;
     let revision = String::from_utf8_lossy(&git(cwd, &["rev-parse", "HEAD"])?)
         .trim()

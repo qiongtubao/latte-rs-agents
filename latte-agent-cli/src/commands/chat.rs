@@ -3440,6 +3440,7 @@ fn print_help() {
          /planmode [on|off]   Toggle plan mode (read-only planning; output via plan approval)\n\
          /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
+         /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\

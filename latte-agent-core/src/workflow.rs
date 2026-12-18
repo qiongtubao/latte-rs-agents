@@ -16267,6 +16267,22 @@ async fn run_workflow_serial(
                 role_id: first_role,
                 task: step.task_text().to_string(),
             });
+            // Migration seeds only the initial draft. A rejected candidate
+            // follows the usual scoped patch route, never the seed again.
+            if wf.name == "book_outline" && step.id == "draft"
+                && topic.trim().starts_with("--migrate ") && !vars.contains_key("outline_draft")
+                && step.output_key.as_deref() == Some("outline_draft")
+            {
+                let Some(draft) = vars.get("survey")
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|survey| survey["prior_outline"].as_str().map(str::to_owned))
+                else { return WfOutcome::step_failed(&step.id, "缺少迁移草稿"); };
+                save_progress!(ckpt.record_step(&step.id, Some("outline_draft"), &draft));
+                vars.insert("outline_draft".into(), draft.clone());
+                keyed.insert("outline_draft".into(), draft);
+                idx += 1;
+                continue;
+            }
             if let Some(action) = step.book_action {
                 let output = match crate::code2book::execute(action, wf_id, topic, &vars, ctx, wf).await
                 {
