@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 latte-ai = { workspace = true }
 latte-rs-agent-tools = { workspace = true }
+latte-doc-review-graph = { workspace = true }
 
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }

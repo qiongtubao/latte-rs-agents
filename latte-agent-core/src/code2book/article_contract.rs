@@ -13,6 +13,12 @@ pub(super) struct ReadingPlan {
     omitted: usize,
 }
 
+impl ReadingPlan {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.checks.iter().map(|check| check.key.as_str())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ReadingCheck {
     key: String,

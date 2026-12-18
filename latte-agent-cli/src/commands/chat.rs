@@ -3443,6 +3443,7 @@ fn print_help() {
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\
+         /book-write --impact <id> Compare pinned sources with HEAD without writing\n\
          /book-write --incremental <id> Recheck articles in book order\n\
          /book-export <id> <md|html|both> Export reviewed articles\n\
          /wf <name> [topic]   Run a named workflow (topic required except for code2book)\n\

@@ -18,6 +18,8 @@ mod return_facts;
 mod call_facts;
 mod argument_paths;
 mod article_contract;
+mod impact;
+pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
 pub(crate) mod article_repair;
 use review_evidence::covered_request;

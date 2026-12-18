@@ -12626,6 +12626,15 @@ pub(crate) async fn run_workflow_report(
 ) -> Result<String, String> {
     *recoverable = false;
     if wf.name == crate::code2book::ARTICLE_WORKFLOW {
+        if let Some(id) = topic.trim().strip_prefix("--impact ") {
+            if ctx.artifact_paths.is_some() {
+                return Err("单篇看板任务不能切换到整书影响分析".into());
+            }
+            let cwd = ctx.cwd.clone();
+            let id = id.trim().to_owned();
+            return tokio::task::spawn_blocking(move || crate::code2book::book_impact(&cwd, &id))
+                .await.map_err(|e| format!("影响分析中断：{e}"))?;
+        }
         if let Some(id) = topic.trim().strip_prefix("--incremental ") {
             if ctx.artifact_paths.is_some() {
                 return Err("单篇看板任务不能切换到整书重跑".into());

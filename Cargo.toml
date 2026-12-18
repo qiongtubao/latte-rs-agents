@@ -25,6 +25,7 @@ license = "MIT"
 latte-ai = { path = "../latte-rs-model-router/latte-ai" }
 latte-rs-agent-tools = { path = "../latte-rs-agent-tools" }
 latte-rs-graph = { path = "../latte-rs-graph" }
+latte-doc-review-graph = { path = "../latte-rs-doc-graph" }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
