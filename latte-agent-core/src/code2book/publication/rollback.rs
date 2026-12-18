@@ -63,7 +63,9 @@ pub(super) fn recover(cwd: &Path, id: &str) -> Result<(), String> {
     let mut restored = Vec::new();
     let mut created = Vec::new();
     for (i, (path, prior, incoming)) in undo.files.iter().enumerate() {
-        if !path.starts_with(&format!("docs/books/{id}/")) || !safe_path(path) {
+        if !(path.starts_with(&format!("docs/books/{id}/")) || path == &page_manifest(id))
+            || !safe_path(path)
+        {
             return Err("导出回滚路径越界".into());
         }
         let target = output_target(cwd, path)?;
@@ -158,10 +160,16 @@ mod tests {
         let old = "docs/books/test/README.md";
         let new = "docs/books/test/index.html";
         atomic_write(cwd, old, "old").unwrap();
+        let manifest = page_manifest("test");
+        atomic_write(cwd, &manifest, "old map").unwrap();
         let pages = || {
             stage_all(
                 cwd,
-                vec![(old.into(), "new".into()), (new.into(), "added".into())],
+                vec![
+                    (old.into(), "new".into()),
+                    (new.into(), "added".into()),
+                    (manifest.clone(), "new map".into()),
+                ],
             )
             .unwrap()
         };
@@ -181,6 +189,7 @@ mod tests {
         drop(_guard);
         let _guard = lock(cwd, "test").unwrap();
         assert_eq!(fs::read_to_string(cwd.join(old)).unwrap(), "old");
+        assert_eq!(fs::read_to_string(cwd.join(manifest)).unwrap(), "old map");
         assert!(!cwd.join(new).exists() && !location(cwd, "test").exists());
     }
 }

@@ -325,6 +325,50 @@ pub(super) fn recover(cwd: &Path, id: &str, book: &Book) -> Result<(), String> {
     commit(cwd, id, book, &pending, &m, &draft)
 }
 
+fn page_manifest(id: &str) -> String {
+    format!(".latte/code2book/{id}/page-hashes.json")
+}
+
+// Both publication paths hold the book lock. Install this manifest last:
+// after an interruption a page can match the old digest or the incoming
+// bytes. Unknown existing pages are adopted only if reproduced exactly.
+fn guard_pages(
+    cwd: &Path,
+    id: &str,
+    pages: &[(String, String)],
+) -> Result<(String, String), String> {
+    let path = page_manifest(id);
+    let mut hashes: BTreeMap<String, String> = match read_regular(cwd, &path)? {
+        Some(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("读取页面摘要 {path} 失败：{e}"))?
+        }
+        None => BTreeMap::new(),
+    };
+    for (page, body) in pages {
+        let incoming = sha256(body.as_bytes());
+        if let Some(bytes) = read_regular(cwd, page)? {
+            if bytes != body.as_bytes() && hashes.get(page) != Some(&sha256(&bytes)) {
+                return Err(format!(
+                    "页面已被修改或缺少发布记录，已保留原文件：{page}。请将该文件移出后重试"
+                ));
+            }
+        }
+        hashes.insert(page.clone(), incoming);
+    }
+    Ok((path, encode(&hashes)?))
+}
+
+fn read_regular(cwd: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let target = output_target(cwd, path)?;
+    match target.symlink_metadata() {
+        Ok(meta) if meta.is_file() => std::fs::read(target)
+            .map(Some)
+            .map_err(|e| format!("读取 {path} 失败：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(format!("发布目标不是可读取的普通文件：{path}")),
+    }
+}
+
 fn commit(
     cwd: &Path,
     id: &str,
@@ -350,17 +394,20 @@ fn commit(
     let indexes = index_pages(cwd, id, book, |path| {
         path == md_path || (book.format != Format::Md && path == html_path)
     });
-    let mut pages = vec![
-        (
-            published_draft(id, chapter, article),
-            encode(&pending.receipt)?,
-        ),
-        (md_path, md),
-    ];
+    let mut pages = vec![(md_path, md)];
     if book.format != Format::Md {
         pages.push((html_path, html));
     }
     pages.extend(indexes);
+    let manifest = guard_pages(cwd, id, &pages)?;
+    pages.insert(
+        0,
+        (
+            published_draft(id, chapter, article),
+            encode(&pending.receipt)?,
+        ),
+    );
+    pages.push(manifest);
     // Keep unchanged pages and approval receipts stable on incremental runs.
     // Check ancestors before reading so a symlink cannot bypass staging.
     let mut changed = Vec::new();
@@ -653,11 +700,15 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
                 .map(|(p, s)| (p, sha256(s.as_bytes())))
                 .collect::<BTreeMap<_, _>>()
         );
+        let manifest = guard_pages(cwd, id, &edition.pages)?;
         let mut staged = Vec::new();
         for (path, bytes) in edition.assets {
             staged.push((path.clone(), stage_bytes(cwd, &path, &bytes)?));
         }
-        staged.extend(stage_all(cwd, edition.pages)?);
+        staged.extend(stage_all(
+            cwd,
+            edition.pages.into_iter().chain([manifest]).collect(),
+        )?);
         record["status"] = json!("completed");
         rollback::publish(cwd, id, name, staged, &encode(&record)?)
     })();
@@ -711,6 +762,34 @@ mod tests {
         assert!(status.success());
         drop(held);
         let _again = lock(dir.path(), "sample").unwrap();
+    }
+
+    #[test]
+    fn page_guard_requires_known_bytes_and_preserves_other_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let md = "docs/books/book/README.md";
+        let html = "docs/books/book/index.html";
+        let pages = [
+            (md.into(), "header A footer".into()),
+            (html.into(), "html".into()),
+        ];
+        atomic_write(cwd, md, "header B footer").unwrap();
+        assert!(guard_pages(cwd, "book", &pages).is_err());
+        atomic_write(cwd, md, &pages[0].1).unwrap();
+        let (path, data) = guard_pages(cwd, "book", &pages).unwrap();
+        atomic_write(cwd, &path, &data).unwrap();
+        atomic_write(cwd, html, "html").unwrap();
+        let (_, md_only) = guard_pages(cwd, "book", &pages[..1]).unwrap();
+        assert_eq!(md_only, data);
+        atomic_write(cwd, md, "header B footer").unwrap();
+        assert!(guard_pages(cwd, "book", &pages).unwrap_err().contains(md));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(md)).unwrap(),
+            "header B footer"
+        );
+        std::fs::remove_file(cwd.join(md)).unwrap();
+        guard_pages(cwd, "book", &pages).unwrap();
     }
 
     #[test]
@@ -776,6 +855,9 @@ mod tests {
             receipt: saved,
         };
         atomic_write(cwd, &marker, &encode(&pending).unwrap()).unwrap();
+        let (hash_path, hashes) =
+            guard_pages(cwd, "book", &[(md.clone(), "interrupted".into())]).unwrap();
+        atomic_write(cwd, &hash_path, &hashes).unwrap();
         atomic_write(cwd, &md, "interrupted").unwrap();
         recover(cwd, "book", &book).unwrap();
         assert!(receipt.is_file() && index.is_file() && !cwd.join(marker).exists());
