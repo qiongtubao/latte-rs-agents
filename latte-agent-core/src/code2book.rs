@@ -4837,13 +4837,6 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
 mod publication;
 pub(crate) use publication::bind_article_review;
 
-fn refresh_indices(cwd: &Path, book_id: &str, book: &Book) -> Result<(), String> {
-    for (path, text) in index_pages(cwd, book_id, book, |_| false) {
-        atomic_write(cwd, &path, &text)?;
-    }
-    Ok(())
-}
-
 // An explicit export has already loaded every approved article. Its navigation
 // must not depend on which files survived a previous export.
 fn index_pages(
@@ -5239,8 +5232,7 @@ pub(crate) async fn execute(
             validate_book_materials(cwd, &book)?;
             let _guard = publication::lock(cwd, wf_id)?;
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
-            atomic_write(cwd, &rel, &outline_markdown(&book))?;
-            refresh_indices(cwd, wf_id, &book)?;
+            publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
             Ok(format!(
                 "已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\nBOOK_OUTLINE: {wf_id}"

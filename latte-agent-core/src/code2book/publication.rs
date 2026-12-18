@@ -329,6 +329,19 @@ fn page_manifest(id: &str) -> String {
     format!(".latte/code2book/{id}/page-hashes.json")
 }
 
+pub(super) fn initialize_pages(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    outline: &str,
+) -> Result<(), String> {
+    let mut pages = index_pages(cwd, id, book, |_| false);
+    pages.push((outline.to_owned(), outline_markdown(book)));
+    let manifest = guard_pages(cwd, id, &pages, None)?;
+    pages.push(manifest);
+    install(cwd, stage_all(cwd, pages)?)
+}
+
 // Both publication paths hold the book lock. Install this manifest last:
 // after an interruption a page can match the old digest or the incoming
 // bytes. Unknown existing pages are adopted only if reproduced exactly.
@@ -336,6 +349,7 @@ fn guard_pages(
     cwd: &Path,
     id: &str,
     pages: &[(String, String)],
+    book: Option<&Book>,
 ) -> Result<(String, String), String> {
     let path = page_manifest(id);
     let mut hashes: BTreeMap<String, String> = match read_regular(cwd, &path)? {
@@ -344,13 +358,25 @@ fn guard_pages(
         }
         None => BTreeMap::new(),
     };
+    let mut legacy_indexes = None;
     for (page, body) in pages {
         let incoming = sha256(body.as_bytes());
         if let Some(bytes) = read_regular(cwd, page)? {
             if bytes != body.as_bytes() && hashes.get(page) != Some(&sha256(&bytes)) {
-                return Err(format!(
-                    "页面已被修改或缺少发布记录，已保留原文件：{page}。请将该文件移出后重试"
-                ));
+                // Older outline saves wrote pending indexes before the first
+                // manifest. Reproduce the old index from the current file set.
+                let known_index = !hashes.contains_key(page)
+                    && book.is_some_and(|book| {
+                        legacy_indexes
+                            .get_or_insert_with(|| index_pages(cwd, id, book, |_| false))
+                            .iter()
+                            .any(|(path, original)| path == page && original.as_bytes() == bytes)
+                    });
+                if !known_index {
+                    return Err(format!(
+                        "页面已被修改或缺少发布记录，已保留原文件：{page}。请将该文件移出后重试"
+                    ));
+                }
             }
         }
         hashes.insert(page.clone(), incoming);
@@ -399,7 +425,7 @@ fn commit(
         pages.push((html_path, html));
     }
     pages.extend(indexes);
-    let manifest = guard_pages(cwd, id, &pages)?;
+    let manifest = guard_pages(cwd, id, &pages, Some(book))?;
     pages.insert(
         0,
         (
@@ -700,7 +726,7 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
                 .map(|(p, s)| (p, sha256(s.as_bytes())))
                 .collect::<BTreeMap<_, _>>()
         );
-        let manifest = guard_pages(cwd, id, &edition.pages)?;
+        let manifest = guard_pages(cwd, id, &edition.pages, Some(&book))?;
         let mut staged = Vec::new();
         for (path, bytes) in edition.assets {
             staged.push((path.clone(), stage_bytes(cwd, &path, &bytes)?));
@@ -765,6 +791,41 @@ mod tests {
     }
 
     #[test]
+    fn first_publication_recognizes_pending_indexes_but_preserves_user_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let book: Book = serde_json::from_value(json!({"schema_version":SCHEMA,"revision":"abc","format":"both",
+            "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[
+            {"key":"ch","title":"入口","goal":"验证","articles":[{"key":"alloc","title":"分配","question":"返回多少？",
+            "source":{"path":"a.c","symbol":"alloc","start":1,"end":1}}]}]}]}})).unwrap();
+        let outline = "docs/books/demo/OUTLINE.md";
+        initialize_pages(cwd, "demo", &book, outline).unwrap();
+        let path = "docs/books/demo/chapters/ch/README.md";
+        let manifest = cwd.join(page_manifest("demo"));
+        let hashes: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        for file in [outline, path, "docs/books/demo/chapters/ch/index.html"] {
+            assert_eq!(
+                hashes[file],
+                sha256(&std::fs::read(cwd.join(file)).unwrap())
+            );
+        }
+        let pages = index_pages(cwd, "demo", &book, |_| true);
+        guard_pages(cwd, "demo", &pages, Some(&book)).unwrap();
+        std::fs::remove_file(manifest).unwrap();
+        guard_pages(cwd, "demo", &pages, Some(&book)).unwrap();
+        atomic_write(cwd, path, "保留我的目录").unwrap();
+        assert!(
+            guard_pages(cwd, "demo", &pages, Some(&book))
+                .unwrap_err()
+                .contains(path)
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(path)).unwrap(),
+            "保留我的目录"
+        );
+    }
+
+    #[test]
     fn page_guard_requires_known_bytes_and_preserves_other_formats() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -775,21 +836,25 @@ mod tests {
             (html.into(), "html".into()),
         ];
         atomic_write(cwd, md, "header B footer").unwrap();
-        assert!(guard_pages(cwd, "book", &pages).is_err());
+        assert!(guard_pages(cwd, "book", &pages, None).is_err());
         atomic_write(cwd, md, &pages[0].1).unwrap();
-        let (path, data) = guard_pages(cwd, "book", &pages).unwrap();
+        let (path, data) = guard_pages(cwd, "book", &pages, None).unwrap();
         atomic_write(cwd, &path, &data).unwrap();
         atomic_write(cwd, html, "html").unwrap();
-        let (_, md_only) = guard_pages(cwd, "book", &pages[..1]).unwrap();
+        let (_, md_only) = guard_pages(cwd, "book", &pages[..1], None).unwrap();
         assert_eq!(md_only, data);
         atomic_write(cwd, md, "header B footer").unwrap();
-        assert!(guard_pages(cwd, "book", &pages).unwrap_err().contains(md));
+        assert!(
+            guard_pages(cwd, "book", &pages, None)
+                .unwrap_err()
+                .contains(md)
+        );
         assert_eq!(
             std::fs::read_to_string(cwd.join(md)).unwrap(),
             "header B footer"
         );
         std::fs::remove_file(cwd.join(md)).unwrap();
-        guard_pages(cwd, "book", &pages).unwrap();
+        guard_pages(cwd, "book", &pages, None).unwrap();
     }
 
     #[test]
@@ -856,7 +921,7 @@ mod tests {
         };
         atomic_write(cwd, &marker, &encode(&pending).unwrap()).unwrap();
         let (hash_path, hashes) =
-            guard_pages(cwd, "book", &[(md.clone(), "interrupted".into())]).unwrap();
+            guard_pages(cwd, "book", &[(md.clone(), "interrupted".into())], None).unwrap();
         atomic_write(cwd, &hash_path, &hashes).unwrap();
         atomic_write(cwd, &md, "interrupted").unwrap();
         recover(cwd, "book", &book).unwrap();
