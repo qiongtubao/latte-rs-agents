@@ -4945,6 +4945,82 @@ async fn configured_experiment(cwd: &Path, reference: &str) -> Result<(), String
     Ok(())
 }
 
+// Compute the same input snapshot for first load, resume, check and publish.
+// No experiments, journal recovery or publication during resume preflight.
+fn article_inputs(
+    cwd: &Path,
+    topic: &str,
+    book: &Book,
+    workflow: &crate::workflow::WorkflowDef,
+) -> Result<(Material, Value, String), String> {
+    let (id, chapter, article) = article_ref(topic)?;
+    let reference = format!("{id}/{chapter}/{article}");
+    let upstream = publication::check_upstream(cwd, id, book, article)?;
+    let mut material = material(cwd, topic, book)?;
+    if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
+        material.experiment =
+            Experiment::load(Path::new(&dir), &reference, &book.revision)?;
+    }
+    let mut facts = call_facts::writer_context(&material);
+    if let Some(paths) = argument_paths::for_writer(cwd, book, article) {
+        facts.insert("argument_paths", paths);
+        facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
+    }
+    let legacy = outline_articles(&book.outline)
+        .find(|a| a.key == article)
+        .and_then(legacy_check);
+    let contract = article_contract::ArticleContract::new(
+        &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
+    );
+    facts.insert("article_contract", json!(contract));
+    let mut policy = format!("{:?}", workflow.steps);
+    if !facts.is_empty() {
+        policy.push_str(&compact(&facts)?);
+    }
+    let inputs = publication::write_inputs(cwd, id, book, article, &material, &policy)?;
+    let mut payload = json!(material);
+    if let Some(coverage) = legacy {
+        payload["coverage"] = json!(coverage);
+    }
+    for (key, value) in facts {
+        payload[key] = value;
+    }
+    payload["_write_inputs"] = json!(inputs);
+    Ok((material, payload, inputs))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ArticleResume {
+    Continue,
+    Reload,
+    PublicationChanged,
+}
+
+pub(crate) fn article_resume(
+    cwd: &Path,
+    topic: &str,
+    workflow: &crate::workflow::WorkflowDef,
+    loaded: &str,
+) -> Result<ArticleResume, String> {
+    let (id, chapter, article) = article_ref(topic)?;
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let _guard = publication::lock(&root, id)?;
+    let observed: Value = decode(loaded)?;
+    let base = publication::article_base(&root, id, chapter, article)?;
+    if observed["_article_base"] != base {
+        return Ok(ArticleResume::PublicationChanged);
+    }
+    let book = snapshot(&root, id)?;
+    let (_, mut latest, _) = article_inputs(&root, topic, &book, workflow)?;
+    latest["_article_base"] = json!(base);
+    Ok(if observed == latest {
+        ArticleResume::Continue
+    } else {
+        ArticleResume::Reload
+    })
+}
+
 pub(crate) async fn execute(
     action: Action,
     wf_id: &str,
@@ -5183,29 +5259,7 @@ pub(crate) async fn execute(
             if !matches!(action, Action::CheckArticle) {
                 publication::recover(cwd, id, &book)?;
             }
-            let upstream = publication::check_upstream(cwd, id, &book, article)?;
-            let mut material = material(cwd, topic, &book)?;
-            if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
-                material.experiment =
-                    Experiment::load(Path::new(&dir), &reference, &book.revision)?;
-            }
-            let mut facts = call_facts::writer_context(&material);
-            if let Some(paths) = argument_paths::for_writer(cwd, &book, article) {
-                facts.insert("argument_paths", paths);
-                facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
-            }
-            let legacy = outline_articles(&book.outline)
-                .find(|a| a.key == article)
-                .and_then(legacy_check);
-            let contract = article_contract::ArticleContract::new(
-                &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
-            );
-            facts.insert("article_contract", json!(contract));
-            let mut policy = format!("{:?}", workflow.steps);
-            if !facts.is_empty() {
-                policy.push_str(&compact(&facts)?);
-            }
-            let inputs = publication::write_inputs(cwd, id, &book, article, &material, &policy)?;
+            let (material, mut payload, inputs) = article_inputs(cwd, topic, &book, workflow)?;
             if matches!(action, Action::LoadArticle)
                 && workflow.name == ARTICLE_WORKFLOW
                 && matches!(
@@ -5220,14 +5274,6 @@ pub(crate) async fn execute(
                     material.title
                 ));
             }
-            let mut payload = json!(material);
-            if let Some(coverage) = legacy {
-                payload["coverage"] = json!(coverage);
-            }
-            for (key, value) in facts {
-                payload[key] = value;
-            }
-            payload["_write_inputs"] = json!(inputs);
             if matches!(action, Action::LoadArticle) {
                 payload["_article_base"] = json!(publication::article_base(cwd, id, chapter, article)?);
                 return encode(&payload);

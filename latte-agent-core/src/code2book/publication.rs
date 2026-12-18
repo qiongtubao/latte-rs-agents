@@ -738,6 +738,20 @@ mod tests {
             "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[{"key":"alloc","title":"分配","question":"返回多少？验证：读取返回值","source":{"path":"a.c","symbol":"alloc","start":1,"end":1}}]}]}]}})).unwrap();
         let topic = "book/sample/alloc";
+        atomic_write(cwd, &book_store("book"), &encode(&book).unwrap()).unwrap();
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let (_, mut inputs, _) = article_inputs(cwd, topic, &book, &wf).unwrap();
+        let resume =
+            |inputs: &Value| article_resume(cwd, topic, &wf, &encode(inputs).unwrap()).unwrap();
+        assert_eq!(resume(&inputs), ArticleResume::PublicationChanged);
+        inputs["_article_base"] = json!("absent");
+        assert_eq!(resume(&inputs), ArticleResume::Continue);
+        let mut stale = inputs.clone();
+        stale["_write_inputs"] = json!("old policy");
+        assert_eq!(resume(&stale), ArticleResume::Reload);
         let m = material(cwd, topic, &book).unwrap();
         let text = "核对源码与返回的结果是否一致";
         let draft=validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"1":text},"introduction":text,"explanation":text,
@@ -765,6 +779,7 @@ mod tests {
         atomic_write(cwd, &md, "interrupted").unwrap();
         recover(cwd, "book", &book).unwrap();
         assert!(receipt.is_file() && index.is_file() && !cwd.join(marker).exists());
+        assert_eq!(resume(&inputs), ArticleResume::PublicationChanged);
         let (expected_md, expected_html) = render_article(&m, &draft);
         assert_eq!(std::fs::read_to_string(cwd.join(md)).unwrap(), expected_md);
         assert_eq!(

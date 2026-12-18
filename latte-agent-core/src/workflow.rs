@@ -6310,6 +6310,20 @@ pub struct CheckpointState {
 }
 
 impl CheckpointState {
+    // All five serial article steps depend on the material. Preserve task
+    // scope and recovery decisions, never stale review or retry obligations.
+    fn reset_article_progress(&mut self) {
+        self.retain_completed(|_, _| false);
+        self.draft_batches.clear();
+        self.review_batches.clear();
+        self.last_failure = None;
+        self.retry_pending.clear();
+        self.retry_feedback = None;
+        self.loop_iters.clear();
+        self.assembly_repairs.clear();
+        self.pending_invalidation.clear();
+    }
+
     pub(crate) fn output(&self, key: &str) -> Option<&str> {
         self.completed.iter().rev()
             .find(|(_, output_key, _)| output_key.as_deref() == Some(key))
@@ -12733,6 +12747,7 @@ async fn run_workflow_inner_report(
     let mut reconciled_command_step = None;
     let mut verified_write_steps = std::collections::HashSet::new();
     let mut resumed_staging = None;
+    let mut article_reloaded = false;
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
@@ -12786,6 +12801,29 @@ async fn run_workflow_inner_report(
             for rec in &decisions.answers {
                 if let Some(answer) = rec.answer.as_ref().filter(|_| rec.timeout.is_none()) {
                     state.answers.entry(rec.question.clone()).or_insert_with(|| answer.clone());
+                }
+            }
+        }
+        if !uses_dag && wf.name == crate::code2book::ARTICLE_WORKFLOW
+            && matches!(wf.steps.first().and_then(|s| s.book_action), Some(crate::code2book::Action::LoadArticle))
+            && state.output("published_article").is_none()
+        {
+            if let Some(loaded) = state.output("material") {
+                use crate::code2book::ArticleResume;
+                let plan = crate::code2book::article_resume(&ctx.cwd, &topic, wf, loaded)?;
+                if plan != ArticleResume::Continue {
+                    // A forced rewrite was authorized against the old version.
+                    // Give a concurrent publication the normal verified reuse path.
+                    if plan == ArticleResume::PublicationChanged {
+                        if let Some(reference) = topic.trim().strip_prefix("--force ") {
+                            topic = reference.to_owned();
+                        }
+                    }
+                    state.reset_article_progress();
+                    article_reloaded = true;
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: "文章材料或验收稿已变化，重新加载并核对可复用的验收内容".into(),
+                    });
                 }
             }
         }
@@ -12853,7 +12891,7 @@ async fn run_workflow_inner_report(
         .as_deref()
         .and_then(|session_id| track_session_workflow(session_id, wf_id.clone()));
     // Keep the source journal available until the entire successor is on disk.
-    let adopt_from = resume_wf_id.filter(|_| ctx.root_wf_id.is_none());
+    let adopt_from = resume_wf_id.filter(|_| ctx.root_wf_id.is_none() && !article_reloaded);
     let move_journal = choice_recoveries.is_empty() && verified_write_steps.is_empty()
         && reconciled_command_step.is_none() && resumed_staging.is_none()
         && !generic_parallel_recovery(wf);
@@ -26282,6 +26320,24 @@ output_key = "out_c"
         raw.lines()
             .map(|l| serde_json::from_str(l).expect("每行都是合法 JSON"))
             .collect()
+    }
+
+    #[test]
+    fn article_reload_discards_old_review_and_retry_but_preserves_task_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let log = CheckpointLog::new(cwd, "wf-original", "code2book_write_article", "book/ch/article", [], None);
+        log.record_step("evidence", Some("material"), "old").unwrap();
+        log.record_step("review", Some("article_review"), "pass").unwrap();
+        log.record_failure(Some("publish"), None, "stale", None).unwrap();
+        let mut state = load_checkpoint(cwd, "wf-original").unwrap();
+        state.artifact_paths = Some(vec!["article.md".to_string()]);
+        state.draft_batches.push(BatchReceipt { digest: vec![1], response: "old".into() });
+        state.retry_pending.insert("publish".into());
+        state.reset_article_progress();
+        assert!(state.completed.is_empty() && state.last_failure.is_none());
+        assert!(state.retry_pending.is_empty() && state.draft_batches.is_empty());
+        assert_eq!(state.artifact_paths.unwrap(), ["article.md"]);
     }
 
     #[test]
