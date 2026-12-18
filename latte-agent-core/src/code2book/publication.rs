@@ -49,15 +49,21 @@ pub(crate) fn bind_article_review(
     vars: &std::collections::HashMap<String, String>,
 ) -> Result<String, String> {
     let verdict = crate::workflow::parse_verdict_field(response, "VERDICT", &["PASS", "REJECT"])?;
-    if verdict == "REJECT" {
-        return Ok(response.into());
-    }
     let presented = |key: &str| {
         vars.get(key)
             .filter(|text| !text.trim().is_empty() && prompt.contains(text.as_str()))
             .ok_or_else(|| format!("正文审阅缺少完整的 {key}，不能批准"))
     };
-    review_pass(presented("material")?, presented("article_draft")?)
+    let material = presented("material")?;
+    let draft = presented("article_draft")?;
+    if verdict == "REJECT" {
+        article_repair::check_rejection(response, material, draft)?;
+        return Ok(response.into());
+    }
+    if response.lines().any(|line| line.trim().starts_with("TARGETS:")) {
+        return Err("通过回执不能同时指定待修字段".into());
+    }
+    review_pass(material, draft)
 }
 
 pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Result<(), String> {
@@ -339,7 +345,7 @@ fn install(cwd: &Path, staged: Staged) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
         .as_ref()
         .iter()

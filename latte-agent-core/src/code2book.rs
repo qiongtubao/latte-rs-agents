@@ -18,6 +18,7 @@ mod return_facts;
 mod call_facts;
 mod argument_paths;
 mod article_contract;
+pub(crate) mod article_repair;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
@@ -4608,13 +4609,21 @@ fn measurement_claim(text: &str) -> Option<&str> {
 }
 
 fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
-    let d: Draft = decode(text)?;
+    let draft: Draft = decode(text)?;
+    check_fields(&draft, material).finish().map_err(|issue| issue.reason())?;
+    Ok(draft)
+}
+
+fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
+    let mut failures = article_repair::Failure::default();
     if let Some(record) = &material.experiment {
-        if d.example_input != record.input || d.example_result != record.result {
-            return Err(
-                "example_input 和 example_result 必须原样复制 experiment 中的 input 和 result"
-                    .into(),
-            );
+        for (field, actual, expected) in [
+            ("example_input", &d.example_input, &record.input),
+            ("example_result", &d.example_result, &record.result),
+        ] {
+            if actual != expected {
+                failures.add(field, "必须原样复制实验记录中的值");
+            }
         }
     }
     for (field, text) in [
@@ -4632,16 +4641,16 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
         }
         if material.experiment.is_none() && field != "self_check" {
             if let Some(mark) = measurement_claim(text) {
-                return Err(format!(
-                    "{field} 中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
+                failures.add(field, format!(
+                    "其中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
                 ));
             }
         }
         if let Some(error) = article_text_error(text) {
-            return Err(format!("{field} {error}"));
+            failures.add(field, error);
         }
         if text.chars().count() < 8 {
-            return Err(format!("{field} 需要具体的中文段落，至少 8 个字符"));
+            failures.add(field, "需要具体的中文段落，至少 8 个字符");
         }
     }
     if d.terms.is_empty()
@@ -4649,15 +4658,17 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
             .iter()
             .any(|(term, meaning)| term.trim().is_empty() || article_text_error(meaning).is_some())
     {
-        return Err("请用日常语言解释在文章首次出现的术语".into());
+        failures.add("terms", "请用日常语言解释在文章首次出现的术语");
     }
     for number in article_contract::required_note_lines(material) {
         if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
-            return Err(format!("源码第 {number} 行缺少中文讲解"));
+            failures.add(&format!("notes.{number}"), "源码讲解缺失或格式无效");
         }
     }
-    call_facts::check_input(material, &d.example_input)?;
-    Ok(d)
+    if let Err(reason) = call_facts::check_input(material, &d.example_input) {
+        failures.add("example_input", reason);
+    }
+    failures
 }
 
 fn sections(d: &Draft, experiment: Option<&Experiment>) -> Vec<(&'static str, String)> {
@@ -5206,14 +5217,19 @@ pub(crate) async fn execute(
             if decode::<Value>(loaded)? != payload {
                 return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
             }
-            let checked = validate_draft(get("article_draft")?, &material).and_then(|draft| {
-                article_contract::check_submission(&draft, &material)?;
-                Ok(draft)
-            });
+            let draft: Draft = match decode(get("article_draft")?) {
+                Ok(draft) => draft,
+                Err(error) if matches!(action, Action::CheckArticle) => return Ok(verdict(Err(error))),
+                Err(error) => return Err(error),
+            };
+            let checked = article_contract::check_submission(&draft, &material);
             if matches!(action, Action::CheckArticle) {
-                return Ok(verdict(checked.map(|_| ())));
+                return Ok(match checked {
+                    Ok(()) => verdict(Ok(())),
+                    Err(issue) => issue.rejection(),
+                });
             }
-            let draft = checked?;
+            checked.map_err(|issue| issue.reason())?;
             publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs)?;
             Ok(format!(

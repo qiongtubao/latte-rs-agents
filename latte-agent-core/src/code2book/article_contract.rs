@@ -109,19 +109,19 @@ impl<'a> ArticleContract<'a> {
 
 // Apply additional submission rules before review and again at publication.
 // Existing offline receipts continue to use their original draft checks.
-pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), String> {
+pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
+    let mut failures = check_fields(draft, m);
     for (&line, note) in &draft.notes {
+        let field = format!("notes.{line}");
         if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
-            return Err(format!("notes.{line} 不在主引文内，请移除该行讲解"));
-        }
-        if let Some(error) = article_text_error(note) {
-            return Err(format!("notes.{line} {error}"));
-        }
-        if m.experiment.is_none() && measurement_claim(note).is_some() {
-            return Err(format!("notes.{line} 缺少实测记录，请按源码解释"));
+            failures.add(&field, "不在主引文内，请移除该行讲解");
+        } else if let Some(error) = article_text_error(note) {
+            failures.add(&field, error);
+        } else if m.experiment.is_none() && measurement_claim(note).is_some() {
+            failures.add(&field, "缺少实测记录，请按源码解释");
         }
     }
-    Ok(())
+    failures.finish()
 }
 
 #[cfg(test)]
@@ -203,6 +203,7 @@ mod tests {
         assert!(
             check_submission(&draft, &m)
                 .unwrap_err()
+                .reason()
                 .contains("notes.46")
         );
         draft.notes.remove(&46);
@@ -210,6 +211,7 @@ mod tests {
         assert!(
             check_submission(&draft, &m)
                 .unwrap_err()
+                .reason()
                 .contains("notes.42")
         );
         draft.notes.insert(42, "未实测的预期返回值".into());

@@ -16916,12 +16916,23 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
+                let article_patch = if let Some(feedback) = step_feedback.as_deref().filter(|_| {
+                    wf.name == crate::code2book::ARTICLE_WORKFLOW
+                        && step.output_key.as_deref() == Some("article_draft")
+                }) {
+                    match crate::code2book::article_repair::Repair::prepare(&step_vars, feedback) {
+                        Ok(patch) => patch.map(Arc::new),
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    }
+                } else { None };
                 let outline_patch = patch_prompt.is_some();
                 let mut clean_prompt = wf.render_task(step, &step_vars);
                 if book_review {
                     clean_prompt.push_str(&crate::code2book::review_constraints());
                 }
-                if let Some(patch_prompt) = patch_prompt {
+                if let Some(repair) = &article_patch {
+                    clean_prompt = repair.prompt(&step_vars["material"]);
+                } else if let Some(patch_prompt) = patch_prompt {
                     clean_prompt = patch_prompt;
                 } else if outline_review.is_some() {
                     return WfOutcome::step_failed(&step.id, "缺少大纲修订所需的原稿或源码快照");
@@ -17017,6 +17028,7 @@ async fn run_workflow_serial(
                 let mut prompt = full_prompt.clone();
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(std::sync::OnceLock::new());
+                let mut rejected_article = false;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
@@ -17077,7 +17089,9 @@ async fn run_workflow_serial(
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
-                    if let Some(current) = details.clone() {
+                    if let Some(repair) = article_patch.clone() {
+                        dispatch.result_check = Some(Arc::new(move |text| repair.apply(text).map(drop)));
+                    } else if let Some(current) = details.clone() {
                         dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
@@ -17817,7 +17831,17 @@ async fn run_workflow_serial(
                             }
                         }
                     }
-                    if outline_patch {
+                    if let Some(repair) = &article_patch {
+                        match repair.apply(&response) {
+                            Ok(merged) => response = merged,
+                            Err(error) if attempt < step.max_retries => {
+                                attempt += 1;
+                                prompt = format!("{full_prompt}\n补丁未写入：{error}。请按原范围重新提交补丁。");
+                                continue;
+                            }
+                            Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
+                        }
+                    } else if outline_patch {
                         let repair = outline_review.as_ref().expect("scoped outline review");
                         let draft = prior_outline.expect("scoped outline draft");
                         let survey = vars.get("survey").expect("scoped outline survey");
@@ -17912,8 +17936,19 @@ async fn run_workflow_serial(
                     if wf.name == crate::code2book::ARTICLE_WORKFLOW
                         && step.output_key.as_deref() == Some("article_review")
                     {
+                        let rejected = parse_verdict_field(&response, "VERDICT", &["REJECT"]).is_ok();
+                        if rejected_article && !rejected {
+                            return WfOutcome::step_failed(&step.id, "修正拒绝回执时不能改判通过，请保留拒绝意见并指定待修字段");
+                        }
                         response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars) {
                             Ok(bound) => bound,
+                            Err(error) if attempt < step.max_retries => {
+                                attempt += 1;
+                                rejected_article = rejected;
+                                let prior = serde_json::json!(output_excerpt(&response, 1500));
+                                prompt = format!("{full_prompt}\n上次回执：{prior}。格式无效：{error}。只修正格式，原裁决为 REJECT 时仍须拒绝，并列出 TARGETS 字段。");
+                                continue;
+                            }
                             Err(error) => return WfOutcome::step_failed(&step.id, error),
                         };
                     }

@@ -13,6 +13,7 @@ id = "write"
 role = "tech_writer"
 no_advisor = true
 max_tool_calls = 0
+max_retries = 1
 output_key = "article_draft"
 task = '''为只写过简单程序的读者写一篇文章，解释材料中的 question。从一个日常或可操作例子开场，先把会用到的专业词用白话解释，再用具体输入、输出和逐步状态变化解释代码。涉及异步、状态、分支时说明什么时候发生以及还未发生什么。源码由引擎保留原文；你只给每条有语义的原始代码行补中文讲解，notes 的数字键是从 start_line 算起的文件绝对行号。示例应能按源码逐步手工复现。只解释证据支持的事实。
 
@@ -45,13 +46,14 @@ id = "review"
 role = "reviewer"
 no_advisor = true
 max_tool_calls = 0
+max_retries = 1
 output_key = "article_review"
 loop_until = "VERDICT: PASS"
 loop_verdict_values = ["PASS", "REJECT"]
 loop_back_to = "write"
 loop_no_release_on = "VERDICT: REJECT"
 max_iterations = 3
-task = '''用只写过简单程序的读者视角审读。核查正文和每条中文注释是否符合固定源码，是否把准入、开始、完成混作一步，输入能否按文中规则得到所写输出。检查陌生词是否在需要前解释，例子是否够具体，和文章先修的难度顺序是否衔接。输出唯一一行 VERDICT: PASS 或 VERDICT: REJECT。需返工时给具体字段、代码行和建议。通过时说明一个你能用文章独立回答的问题。
+task = '''用只写过简单程序的读者视角审读。核查正文和每条中文注释是否符合固定源码，是否把准入、开始、完成混作一步，输入能否按文中规则得到所写输出。检查陌生词是否在需要前解释，例子是否够具体，和文章先修的难度顺序是否衔接。输出唯一一行 VERDICT: PASS 或 VERDICT: REJECT。拒绝时另起一行给出 TARGETS: ["notes.519","example_reason"] 这样的 JSON 数组，只列出确需修改的字段，逐行讲解用 notes.实际绝对行号，术语用 terms。再逐项给出理由和建议。已有实测输入输出不能修改。通过时说明一个你能用文章独立回答的问题。
 
 有 caller_context 时核对主例子与调用行的参数、输入条件能否对应，结果相同但换了实参也应退回。若有 fixed_arguments 或 direct_return，逐一核对主例子实参和实际走到的返回分支。若有 experiment，请核对输入和输出记录，检查解释是否超出实测范围。若无 experiment，示例必须是教学推演。
 
