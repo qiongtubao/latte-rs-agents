@@ -17,6 +17,7 @@ mod review_evidence;
 mod return_facts;
 mod call_facts;
 mod argument_paths;
+mod article_contract;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
 mod citation_repair;
@@ -4650,9 +4651,8 @@ fn validate_draft(text: &str, material: &Material) -> Result<Draft, String> {
     {
         return Err("请用日常语言解释在文章首次出现的术语".into());
     }
-    for (offset, line) in material.code.iter().enumerate() {
-        let number = material.start_line + offset;
-        if needs_note(line) && !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
+    for number in article_contract::required_note_lines(material) {
+        if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             return Err(format!("源码第 {number} 行缺少中文讲解"));
         }
     }
@@ -5154,7 +5154,7 @@ pub(crate) async fn execute(
             if !matches!(action, Action::CheckArticle) {
                 publication::recover(cwd, id, &book)?;
             }
-            publication::check_upstream(cwd, id, &book, article)?;
+            let upstream = publication::check_upstream(cwd, id, &book, article)?;
             let mut material = material(cwd, topic, &book)?;
             if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
                 material.experiment =
@@ -5165,6 +5165,13 @@ pub(crate) async fn execute(
                 facts.insert("argument_paths", paths);
                 facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
             }
+            let legacy = outline_articles(&book.outline)
+                .find(|a| a.key == article)
+                .and_then(legacy_check);
+            let contract = article_contract::ArticleContract::new(
+                &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
+            );
+            facts.insert("article_contract", json!(contract));
             let mut policy = format!("{:?}", workflow.steps);
             if !facts.is_empty() {
                 policy.push_str(&compact(&facts)?);
@@ -5185,13 +5192,8 @@ pub(crate) async fn execute(
                 ));
             }
             let mut payload = json!(material);
-            if material.coverage.is_none() {
-                if let Some(coverage) = outline_articles(&book.outline)
-                    .find(|a| a.key == article)
-                    .and_then(legacy_check)
-                {
-                    payload["coverage"] = json!(coverage);
-                }
+            if let Some(coverage) = legacy {
+                payload["coverage"] = json!(coverage);
             }
             for (key, value) in facts {
                 payload[key] = value;
@@ -5204,7 +5206,10 @@ pub(crate) async fn execute(
             if decode::<Value>(loaded)? != payload {
                 return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
             }
-            let checked = validate_draft(get("article_draft")?, &material);
+            let checked = validate_draft(get("article_draft")?, &material).and_then(|draft| {
+                article_contract::check_submission(&draft, &material)?;
+                Ok(draft)
+            });
             if matches!(action, Action::CheckArticle) {
                 return Ok(verdict(checked.map(|_| ())));
             }

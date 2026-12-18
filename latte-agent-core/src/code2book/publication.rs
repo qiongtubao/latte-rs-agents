@@ -117,7 +117,12 @@ fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> 
 
 // A single-article command can skip intermediate chapters. Walk just its
 // upstream closure under the same book lock. Export already visits every page.
-pub(super) fn check_upstream(cwd: &Path, id: &str, book: &Book, key: &str) -> Result<(), String> {
+pub(super) fn check_upstream(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    key: &str,
+) -> Result<article_contract::Upstream, String> {
     let index: BTreeMap<_, _> = chapters(book)
         .flat_map(|chapter| {
             chapter
@@ -126,6 +131,8 @@ pub(super) fn check_upstream(cwd: &Path, id: &str, book: &Book, key: &str) -> Re
                 .map(move |a| (a.key.as_str(), (chapter.key.as_str(), a)))
         })
         .collect();
+    let mut upstream = article_contract::Upstream::default();
+    let direct = index.get(key).ok_or("找不到文章")?.1.writing_dependencies();
     let mut pending = vec![key];
     let mut visited = HashSet::new();
     while let Some(current) = pending.pop() {
@@ -139,15 +146,22 @@ pub(super) fn check_upstream(cwd: &Path, id: &str, book: &Book, key: &str) -> Re
             let topic = format!("{id}/{chapter}/{current}");
             let raw = std::fs::read_to_string(cwd.join(published_draft(id, chapter, current)))
                 .map_err(|e| format!("文章 {key} 缺少上游验收稿 {current}：{e}，请运行 /book-write --incremental {id}"))?;
-            check_seal(cwd, id, book, current, &decode(&raw)?)?;
+            let receipt = decode::<Value>(&raw)?;
+            check_seal(cwd, id, book, current, &receipt)?;
             let mut m = material(cwd, &topic, book)?;
-            approved(&topic, &mut m, &raw)?;
+            let (draft, digest) = approved(&topic, &mut m, &raw)?;
+            if direct.iter().any(|id| id == current) {
+                upstream.add(
+                    current,
+                    (receipt["_approval_sha256"] == digest).then_some(draft.recap),
+                )?;
+            }
         }
         if legacy_check(article).is_none() {
             pending.extend(article.writing_dependencies().iter().map(String::as_str));
         }
     }
-    Ok(())
+    Ok(upstream)
 }
 
 // Bind reuse to the writer/reviewer policy and the actual upstream receipts.
@@ -707,7 +721,9 @@ mod tests {
         leaf.key = "leaf".into();
         leaf.write_after = Some(vec!["child".into()]);
         book.outline.parts[0].chapters[0].articles.push(leaf);
-        check_upstream(cwd, "book", &book, "leaf").unwrap();
+        let upstream = json!(check_upstream(cwd, "book", &book, "leaf").unwrap());
+        assert_eq!(upstream["recaps"], json!({"child":draft.recap}));
+        assert_eq!(upstream["omitted"], json!([]));
         let mut changed = draft;
         changed.recap = "新的总结必须使旧的下游审阅失效".into();
         publish(
@@ -726,7 +742,8 @@ mod tests {
                 .unwrap_err()
                 .contains("child")
         );
-        check_upstream(cwd, "book", &book, "child").unwrap();
+        let updated = json!(check_upstream(cwd, "book", &book, "child").unwrap());
+        assert_eq!(updated["recaps"]["alloc"], changed.recap);
         book.outline.parts[0].chapters[0].articles.pop();
         assert!(
             Edition::assemble(cwd, "book", &book)
