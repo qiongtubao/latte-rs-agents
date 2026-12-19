@@ -96,6 +96,45 @@ fn fixed_arguments(m: &Material) -> Option<Arguments> {
     })
 }
 
+// An excerpt can start inside a function. Give the writer its pinned
+// declaration, not a guess about runtime argument values from the example.
+pub(super) fn enclosing_signature(cwd: &Path, m: &Material) -> Option<Value> {
+    if m.start_line <= 1 || graph_language(&m.source_path).ok()? != "c" {
+        return None;
+    }
+    let raw = source_text(cwd, &m.revision, &m.source_path).ok()?;
+    signature(&raw, &m.symbol, m.start_line, m.code.len())
+}
+
+fn signature(raw: &str, symbol: &str, first: usize, count: usize) -> Option<Value> {
+    let sites = symbols::index("c", raw).ok()?;
+    let last = first.checked_add(count.checked_sub(1)?)?;
+    let mut matching = sites.iter().filter(|s| {
+        s.kind == Kind::Definition && s.name == symbol && s.start < first && s.end >= last
+    });
+    let owner = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let header = owner.definition_header(raw)?.trim_end();
+    let line = owner.start + header.lines().count().checked_sub(1)?;
+    if line >= first {
+        return None;
+    }
+    // Skip attributes and long leading documentation. Only expose a
+    // self-contained declaration line that actually names this function.
+    let text = header.lines().last()?.trim();
+    let name = text
+        .split_once('(')?
+        .0
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|s| !s.is_empty())?;
+    if text.len() > 512 || !text.ends_with(')') || name != symbol {
+        return None;
+    }
+    Some(json!({"line":line,"declaration":text}))
+}
+
 pub(super) fn writer_context(m: &Material) -> BTreeMap<&'static str, Value> {
     let mut facts = BTreeMap::new();
     if !m.callers.is_empty() {
@@ -175,6 +214,18 @@ pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signature_must_enclose_the_entire_excerpt() {
+        let raw = "void *\nalloc(size_t size) {\n  return run(size, &default_alloc);\n}\nvoid other(void) {}";
+        assert_eq!(
+            signature(raw, "alloc", 3, 2),
+            Some(json!({"line":2,"declaration":"alloc(size_t size)"}))
+        );
+        assert!(signature(raw, "alloc", 2, 3).is_none());
+        assert!(signature(raw, "other", 3, 1).is_none());
+        assert!(signature(raw, "alloc", 3, 3).is_none());
+    }
+
     fn fixture() -> Material {
         let mut m: Material = serde_json::from_value(json!({
             "revision":"abc","source_path":"main.c","symbol":"total","start_line":3,

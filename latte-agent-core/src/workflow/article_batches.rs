@@ -300,10 +300,12 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             partial["terms"] = json!({});
             assert!(state.batch.accept(&partial.to_string()).is_err());
         }
+        prose["explanation"] = json!("先确认输入。\r\n   再按分支核对返回值。");
         let Output::Complete(raw) = state.batch.accept(&prose.to_string()).unwrap() else {
             panic!()
         };
         let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["explanation"],"先确认输入。 再按分支核对返回值。");
         assert_eq!(result["notes"]["40"], "释放当前对象");
         assert_eq!(result["example_result"], text);
     }

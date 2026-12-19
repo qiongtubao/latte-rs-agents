@@ -4987,6 +4987,9 @@ fn article_inputs(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(signature) = call_facts::enclosing_signature(cwd, &material) {
+        facts.insert("enclosing_signature", signature);
+    }
     if material.reading_plan.is_some() {
         facts.insert("reading_plan_guide", json!(article_contract::READING_GUIDE));
     }

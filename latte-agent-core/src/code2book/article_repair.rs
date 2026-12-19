@@ -284,6 +284,14 @@ impl Repair {
             if !pending.remove(&target) {
                 return Err(format!("字段 {target} 重复或超出修订范围"));
             }
+            let value = match (target.as_str(), value) {
+                (
+                    "introduction" | "explanation" | "recap" | "self_check" | "answer"
+                    | "example_reason",
+                    Value::String(text),
+                ) => Value::String(article_batches::paragraph(text)),
+                (_, value) => value,
+            };
             let slot = if let Some(line) = target.strip_prefix("notes.") {
                 &mut next["notes"][line]
             } else if let Some(term) = target.strip_prefix("terms.") {

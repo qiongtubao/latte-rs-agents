@@ -49,6 +49,13 @@ impl Site {
         (node.byte_range() == self.bytes).then_some(node)
     }
 
+    pub(crate) fn definition_header<'a>(&self, source: &'a str) -> Option<&'a str> {
+        if self.kind != Kind::Definition {
+            return None;
+        }
+        source.get(self.bytes.start..self.head_end)
+    }
+
     pub(crate) fn byte_end(&self) -> usize {
         self.bytes.end
     }
