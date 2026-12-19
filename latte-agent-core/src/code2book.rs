@@ -20,7 +20,7 @@ mod argument_paths;
 mod article_contract;
 mod impact;
 mod migration;
-pub(crate) use migration::migrated_draft;
+pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
 pub(crate) mod article_repair;

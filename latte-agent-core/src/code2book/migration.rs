@@ -195,6 +195,8 @@ pub(super) struct Origin {
     book: String,
     revision: String,
     receipts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    affected: BTreeSet<String>,
 }
 
 impl Origin {
@@ -218,23 +220,33 @@ impl Origin {
             return None;
         }
         let impact = impact::analyze(root, book, head).ok()?;
-        receipts.retain(|key, _| !impact.reasons.contains_key(key));
-        (!receipts.is_empty()).then(|| Self {
+        let affected = impact
+            .reasons
+            .into_keys()
+            .filter(|k| receipts.contains_key(k))
+            .collect();
+        Some(Self {
             book: id.to_owned(),
             revision: book.revision.clone(),
             receipts,
+            affected,
         })
     }
 }
 
+pub(crate) enum Seed {
+    Draft(String),
+    Notes(Box<article_batches::Prior>),
+}
+
 // A cache miss only costs a normal write. Never import seals, experiments or
 // approvals, even if both versions contain exactly the same code.
-pub(crate) fn migrated_draft(
+pub(crate) fn migration_seed(
     cwd: &Path,
     topic: &str,
     loaded: &str,
     wf: &crate::workflow::WorkflowDef,
-) -> Option<String> {
+) -> Option<Seed> {
     if topic.trim().starts_with("--force ") {
         return None;
     }
@@ -279,10 +291,14 @@ pub(crate) fn migrated_draft(
     previous["article_contract"]["article"] = current["article_contract"]["article"].clone();
     previous.as_object_mut()?.remove("_write_inputs");
     current.as_object_mut()?.remove("_write_inputs");
-    if previous != current {
-        return None;
+    if !origin.affected.contains(key) && previous == current {
+        return Some(Seed::Draft(compact(&draft).ok()?));
     }
-    compact(&draft).ok()
+    // Same file edits or changed upstream evidence invalidate prose. The
+    // notes prompt only sees the question and the full numbered excerpt.
+    let step = wf.steps.iter().find(|step| step.id == "write")?;
+    article_batches::migrated_notes(&previous, &current, draft, step)
+        .map(|prior| Seed::Notes(Box::new(prior)))
 }
 
 #[cfg(test)]
@@ -367,13 +383,33 @@ mod tests {
         let topic = "new/ch/entry";
         let (_, mut current, _) = article_inputs(cwd, topic, &book, &wf).unwrap();
         current["_article_base"] = json!("absent");
-        let seed = |t: &str, p: &Value| migrated_draft(cwd, t, &compact(p).unwrap(), &wf);
-        assert_eq!(seed(topic, &current), Some(compact(&draft).unwrap()));
+        let seed = |t: &str, p: &Value| migration_seed(cwd, t, &compact(p).unwrap(), &wf);
+        assert!(
+            matches!(seed(topic, &current),Some(Seed::Draft(raw)) if raw==compact(&draft).unwrap())
+        );
+        let mut updated = current.clone();
+        updated["chapter_goal"] = json!("新版目标");
+        let Some(Seed::Notes(prior)) = seed(topic, &updated) else {
+            panic!("expected notes only")
+        };
+        let batch =
+            article_batches::Batch::start(&compact(&updated).unwrap(), step, Some(*prior)).unwrap();
+        assert_eq!(batch.reused(), (1, false));
+        assert!(batch.instruction().contains("example_input"));
+        for field in ["code", "source_path", "symbol", "start_line", "question"] {
+            let mut changed = current.clone();
+            changed[field] = json!("changed");
+            assert!(seed(topic, &changed).is_none(), "{field}");
+        }
+        book.migration
+            .as_mut()
+            .unwrap()
+            .affected
+            .insert("entry".into());
+        atomic_write(cwd, &book_store("new"), &compact(&book).unwrap()).unwrap();
+        assert!(matches!(seed(topic, &current), Some(Seed::Notes(_))));
         assert!(seed("--force new/ch/entry", &current).is_none());
         let mut changed = current.clone();
-        changed["question"] = json!("changed");
-        assert!(seed(topic, &changed).is_none());
-        changed = current.clone();
         changed["_article_base"] = json!("published");
         assert!(seed(topic, &changed).is_none());
         let path = published_draft("demo", "ch", "entry");
@@ -395,7 +431,7 @@ mod tests {
         let pinned: Survey = decode(&survey(cwd, "demo").unwrap()).unwrap();
         assert_eq!(pinned.revision, head);
         assert_eq!(pinned.format, Format::Both);
-        assert!(pinned.migration.is_none());
+        assert!(pinned.migration.unwrap().affected.contains("entry"));
         let seed = pinned.prior_outline.unwrap();
         let outline: Outline = decode(&seed).unwrap();
         let first = outline_articles(&outline).next().unwrap();

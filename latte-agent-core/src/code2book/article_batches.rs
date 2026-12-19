@@ -166,6 +166,22 @@ pub(crate) struct Prior {
     signatures: Value,
 }
 
+// Both payloads use the target edition identity. Never persist a projected
+// signature or let it authorize reuse of example/body blocks.
+pub(super) fn migrated_notes(
+    previous: &Value,
+    current: &Value,
+    draft: Draft,
+    step: &crate::workflow::WorkflowStepDef,
+) -> Option<Prior> {
+    let old = signatures(previous, &draft, step).ok()?;
+    let new = signatures(current, &draft, step).ok()?;
+    (old["notes"] == new["notes"]).then(|| Prior {
+        draft,
+        signatures: json!({"notes": old["notes"]}),
+    })
+}
+
 pub(crate) fn prior(cwd: &Path, topic: &str, material: &str) -> Result<Option<Prior>, String> {
     let payload: Value = decode(material)?;
     let base = payload["_article_base"]

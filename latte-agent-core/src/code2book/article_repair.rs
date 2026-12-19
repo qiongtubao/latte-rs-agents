@@ -12,7 +12,11 @@ impl Failure {
     }
 
     pub(super) fn finish(self) -> Result<(), Self> {
-        if self.0.is_empty() { Ok(()) } else { Err(self) }
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(self)
+        }
     }
 
     pub(super) fn reason(&self) -> String {
@@ -56,7 +60,18 @@ fn note_line(key: &str) -> Option<usize> {
 }
 
 fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Result<(), String> {
+    let whole_terms = fields.iter().any(|key| key == "terms");
     for key in fields {
+        if let Some(term) = key.strip_prefix("terms.") {
+            if whole_terms {
+                return Err("terms 与单个术语不能同时修订，请只选择一种范围".into());
+            }
+            // The suffix is one literal dictionary key, even when it contains dots.
+            if !term.is_empty() && draft["terms"][term].is_string() {
+                continue;
+            }
+            return Err(format!("术语 {term} 不存在，新增术语请指定 terms"));
+        }
         if let Some(line) = note_line(key) {
             if (material.start_line..material.start_line + material.code.len()).contains(&line)
                 || draft["notes"].get(line.to_string()).is_some()
@@ -147,12 +162,15 @@ impl Repair {
         for key in &self.scope {
             let old = match key.strip_prefix("notes.") {
                 Some(line) => &self.before["notes"][line],
-                None => &self.before[key],
+                None => match key.strip_prefix("terms.") {
+                    Some(term) => &self.before["terms"][term],
+                    None => &self.before[key],
+                },
             };
             selected.insert(key, old);
         }
         format!(
-            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n待修字段：{}\n补丁格式：{}",
+            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 只提交该词条的释义字符串（删除该词条用 null），其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n待修字段：{}\n补丁格式：{}",
             json!(selected),
             json!({"base":self.base,"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
         )
@@ -171,6 +189,15 @@ impl Repair {
             }
             let slot = if let Some(line) = target.strip_prefix("notes.") {
                 &mut next["notes"][line]
+            } else if let Some(term) = target.strip_prefix("terms.") {
+                if value.is_null() {
+                    next["terms"]
+                        .as_object_mut()
+                        .ok_or("术语表无效")?
+                        .remove(term);
+                    continue;
+                }
+                &mut next["terms"][term]
             } else {
                 &mut next[&target]
             };
@@ -241,13 +268,11 @@ mod tests {
         );
         assert!(repair.apply(&expected.to_string()).is_err());
         vars.insert("article_draft".into(), expected.to_string());
-        assert!(
-            Repair::prepare(&vars, feedback)
-                .unwrap()
-                .unwrap()
-                .apply(&raw)
-                .is_err()
-        );
+        assert!(Repair::prepare(&vars, feedback)
+            .unwrap()
+            .unwrap()
+            .apply(&raw)
+            .is_err());
     }
 
     #[test]
@@ -276,24 +301,44 @@ mod tests {
     }
 
     #[test]
+    fn review_can_fix_one_literal_term_without_replacing_the_glossary() {
+        let mut vars = fixture();
+        let mut before: Value = decode(&vars["article_draft"]).unwrap();
+        before["terms"]["arena_malloc"] = json!("原始解释");
+        before["terms"]["a.b"] = json!("待删除词条");
+        vars.insert("article_draft".into(), before.to_string());
+        let feedback = r#"TARGETS: ["terms.arena_malloc","terms.a.b"]"#;
+        check_rejection(feedback, &vars["material"], &vars["article_draft"]).unwrap();
+        let repair = Repair::prepare(&vars, feedback).unwrap().unwrap();
+        assert!(repair.prompt("").contains("原始解释"));
+        let changes = json!([{"target":"terms.arena_malloc","value":"从指定区域分配内存"},{"target":"terms.a.b","value":null}]);
+        let patch = json!({"base":repair.base,"changes":changes});
+        let after: Value = decode(&repair.apply(&patch.to_string()).unwrap()).unwrap();
+        before["terms"]["arena_malloc"] = json!("从指定区域分配内存");
+        before["terms"].as_object_mut().unwrap().remove("a.b");
+        assert_eq!(after, before);
+    }
+
+    #[test]
     fn invalid_review_targets_cannot_widen_scope() {
         let vars = fixture();
         for field in [
             "[]",
+            r#"["terms.不存在"]"#,
+            r#"["terms","terms.指针"]"#,
+            r#"["terms."]"#,
             r#"["notes"]"#,
             r#"["notes.99"]"#,
             r#"["notes.042"]"#,
             r#"["notes.42","notes.42"]"#,
             r#"["_write_inputs"]"#,
         ] {
-            assert!(
-                check_rejection(
-                    &format!("TARGETS: {field}"),
-                    &vars["material"],
-                    &vars["article_draft"]
-                )
-                .is_err()
-            );
+            assert!(check_rejection(
+                &format!("TARGETS: {field}"),
+                &vars["material"],
+                &vars["article_draft"]
+            )
+            .is_err());
         }
     }
 }
