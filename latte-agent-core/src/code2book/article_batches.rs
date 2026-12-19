@@ -127,8 +127,8 @@ impl Body {
             &self.answer,
             &mut issues,
         );
-        article_contract::check_body_repetition(
-            &self.terms, &self.explanation, &self.self_check, &self.answer, &mut issues,
+        article_contract::check_body_prose(
+            material, &self.terms, &self.explanation, &self.self_check, &self.answer, &mut issues,
         );
         issues.finish().map_err(article_repair::Failure::batch_rejection)
     }
@@ -373,7 +373,7 @@ impl Batch {
             &example.example_reason,
             &mut issues,
         );
-        article_contract::check_example_repetition(
+        article_contract::check_example_prose(
             &self.material, &example.example_input, &example.example_result, &example.example_reason, &mut issues,
         );
         issues.finish().map_err(article_repair::Failure::batch_rejection)

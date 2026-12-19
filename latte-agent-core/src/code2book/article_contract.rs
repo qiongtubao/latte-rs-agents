@@ -205,7 +205,44 @@ fn repetition_error(text: &str) -> Option<&'static str> {
     None
 }
 
-pub(super) fn check_example_repetition(
+// A prose citation is actionable only if we can show the quoted expression
+// on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
+fn prose_error(m: &Material, text: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    static RECORD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"coverage\.(?:contrast\.)?observe\s*(?:记录|实测|测得)").unwrap()
+    });
+    static QUOTE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"第\s*([0-9]{1,9})\s*行\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*\(([^()\n]{0,96})\)").unwrap()
+    });
+    if let Some(error) = repetition_error(text) {
+        return Some(error.into());
+    }
+    if m.experiment.is_none() && RECORD.is_match(text) {
+        return Some("观察目标是预期结果，不能当作运行记录。请直接描述预期现象。".into());
+    }
+    for hit in QUOTE.captures_iter(text) {
+        let line = hit[1].parse::<usize>().ok()?;
+        let mut excerpts = std::iter::once((m.start_line, &m.code))
+            .chain(m.supporting_evidence.iter().map(|e| (e.source.start, &e.code)))
+            .filter(|(start, code)| line >= *start && line - *start < code.len());
+        let Some((start, code)) = excerpts.next() else { continue };
+        let idx = line - start;
+        if excerpts.next().is_some() || code[idx].contains(&hit[2]) {
+            continue;
+        }
+        let normalize = |s: &str| s.split_whitespace().collect::<String>();
+        let expr = format!("{}({})", &hit[2], normalize(&hit[3]));
+        let mut matches = [idx.checked_sub(1), Some(idx + 1)].into_iter().flatten()
+            .filter(|&i| code.get(i).is_some_and(|s| normalize(s).starts_with(&expr)));
+        if let (Some(found), None) = (matches.next(), matches.next()) {
+            return Some(format!("第{line}行没有 {expr}，相邻的第{}行有该表达式。请核对行号或直接引用表达式。", start + found));
+        }
+    }
+    None
+}
+
+pub(super) fn check_example_prose(
     material: &Material,
     input: &str,
     result: &str,
@@ -216,13 +253,14 @@ pub(super) fn check_example_repetition(
         if material.experiment.is_some() && field != "example_reason" {
             continue;
         }
-        if let Some(error) = repetition_error(text) {
+        if let Some(error) = prose_error(material, text) {
             issues.add(field, error);
         }
     }
 }
 
-pub(super) fn check_body_repetition(
+pub(super) fn check_body_prose(
+    material: &Material,
     terms: &BTreeMap<String, String>,
     explanation: &str,
     self_check: &str,
@@ -230,7 +268,7 @@ pub(super) fn check_body_repetition(
     issues: &mut article_repair::Failure,
 ) {
     for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
-        if let Some(error) = repetition_error(text) {
+        if let Some(error) = prose_error(material, text) {
             issues.add(field, error);
         }
     }
@@ -262,10 +300,10 @@ pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), articl
     if ["上一章", "前一章", "上章"].iter().any(|prefix| draft.introduction.trim_start().starts_with(prefix)) {
         failures.add("introduction", "先修关系无法证明章节相邻，请用先修篇标题或前文衔接");
     }
-    check_example_repetition(m, &draft.example_input, &draft.example_result, &draft.example_reason, &mut failures);
-    check_body_repetition(&draft.terms, &draft.explanation, &draft.self_check, &draft.answer, &mut failures);
+    check_example_prose(m, &draft.example_input, &draft.example_result, &draft.example_reason, &mut failures);
+    check_body_prose(m, &draft.terms, &draft.explanation, &draft.self_check, &draft.answer, &mut failures);
     for (field, text) in [("introduction", &draft.introduction), ("recap", &draft.recap)] {
-        if let Some(error) = repetition_error(text) {
+        if let Some(error) = prose_error(m, text) {
             failures.add(field, error);
         }
     }
@@ -388,8 +426,27 @@ mod tests {
         m.experiment = Some(serde_json::from_value(json!({"article":"book/ch/alloc","revision":"abc",
             "probe_sha256":"a".repeat(64),"input":repeated,"result":repeated})).unwrap());
         let mut failures = article_repair::Failure::default();
-        check_example_repetition(&m, &repeated, &repeated, &repeated, &mut failures);
+        check_example_prose(&m, &repeated, &repeated, &repeated, &mut failures);
         assert!(failures.rejection().contains(r#"TARGETS: ["example_reason"]"#));
+    }
+
+    #[test]
+    fn prose_cites_only_resolvable_neighboring_expressions() {
+        let mut m = material();
+        assert!(prose_error(&m, "进入第43行 if(x) 真分支").unwrap().contains("第42行"));
+        assert!(prose_error(&m, "第42行 if (x) 真分支").is_none());
+        assert!(prose_error(&m, "第43行 if(y) 真分支").is_none());
+        assert!(prose_error(&m, "第500行 if(x) 真分支").is_none());
+        assert!(prose_error(&m, "coverage.observe 记录缓存命中").is_some());
+        assert!(prose_error(&m, "检查 coverage.observe 的值").is_none());
+        m.supporting_evidence.push(serde_json::from_value(json!({
+            "source":{"path":"other.h","symbol":"test","start":43,"end":43},
+            "code":["if (x) {"]})).unwrap());
+        assert!(prose_error(&m, "进入第43行 if(x) 真分支").is_none());
+        m.supporting_evidence.push(serde_json::from_value(json!({
+            "source":{"path":"alloc.h","symbol":"fastpath","start":327,"end":328},
+            "code":["    if (tcache_success) {", "        fastpath_success_finish(tsd);"]})).unwrap());
+        assert!(prose_error(&m, "进入第328行 if(tcache_success) 真分支").unwrap().contains("第327行"));
     }
 
     #[test]

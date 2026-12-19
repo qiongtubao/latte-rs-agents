@@ -231,6 +231,11 @@ pub(super) fn reuse(
     {
         return Err("验收稿与摘要不符，请检查后使用 /book-write --force 重写".into());
     }
+    // A valid historical receipt can still fail newer submission checks.
+    // Leave it available for offline export and verified block restoration.
+    if article_contract::check_submission(&draft, m).is_err() {
+        return Ok(false);
+    }
     let pending = Pending {
         topic: format!("{id}/{chapter}/{article}"),
         receipt,
