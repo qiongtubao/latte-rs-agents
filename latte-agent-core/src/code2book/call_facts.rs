@@ -27,9 +27,18 @@ fn forwarded(raw: &str, source: &Source) -> Option<SupportingEvidence> {
     if returned != call.call_expression(raw)? || !returned.starts_with(&call.name) {
         return None;
     }
+    unique_definition(raw, &sites, &source.path, &call.name)
+}
+
+pub(super) fn unique_definition(
+    raw: &str,
+    sites: &[symbols::Site],
+    path: &str,
+    name: &str,
+) -> Option<SupportingEvidence> {
     let mut defs = sites
         .iter()
-        .filter(|s| s.kind == Kind::Definition && s.name == call.name);
+        .filter(|s| s.kind == Kind::Definition && s.name == name);
     let def = defs.next()?;
     if defs.next().is_some() || def.end - def.start >= 64 {
         return None;
@@ -42,7 +51,7 @@ fn forwarded(raw: &str, source: &Source) -> Option<SupportingEvidence> {
         .collect();
     Some(SupportingEvidence {
         source: Source {
-            path: source.path.clone(),
+            path: path.to_owned(),
             symbol: def.name.clone(),
             start: def.start,
             end: def.end,

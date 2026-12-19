@@ -15959,7 +15959,7 @@ async fn run_workflow_serial(
             }
             if let Some(key) = output_key {
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
-                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&vars, output);
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, output);
                 }
                 vars.insert(
                     key.clone(),
@@ -17033,6 +17033,9 @@ async fn run_workflow_serial(
                 }
                 if let Some(repair) = &article_patch {
                     clean_prompt = repair.prompt(&step_vars["material"]);
+                    if let Some(extra) = article_baseline.as_ref().and_then(|b| b.repair_source(&step_vars, repair)) {
+                        clean_prompt = format!("{extra}\n{clean_prompt}");
+                    }
                 } else if let Some(patch_prompt) = patch_prompt {
                     clean_prompt = patch_prompt;
                 } else if outline_review.is_some() {
@@ -17042,7 +17045,7 @@ async fn run_workflow_serial(
                     && (article_patch.is_some() || step.output_key.as_deref() == Some("article_review"))
                 {
                     if step.output_key.as_deref() == Some("article_review") {
-                        clean_prompt = format!("正文已通过结构校验，terms 是术语到释义的对象。核对术语含义、缺漏和使用时机，勿因 JSON 排版或转义要求返工。先修关系不能证明章节相邻。\n{clean_prompt}");
+                        clean_prompt = format!("正文已通过结构校验，terms 是术语到释义的对象。核对术语含义、缺漏和使用时机，勿因 JSON 排版或转义要求返工。先修关系不能证明章节相邻。若阻断原因是缺少被调函数的实现，请在理由中写出引文里的准确函数名，方便引擎补证。\n{clean_prompt}");
                         if let Some(focus) = article_baseline.as_ref().and_then(|base| base.focus(&step_vars)) {
                             clean_prompt = format!("{focus}\n{clean_prompt}");
                         }
@@ -18177,7 +18180,7 @@ async fn run_workflow_serial(
             drop(ledger_guard);
             if let Some(key) = &step.output_key {
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
-                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&vars, &last_output);
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, &last_output);
                 }
                 // 监察批注（⚠️ [监察审查]…）不进 vars：它给人看，
                 // 穿给下游 step / 嵌套 workflow 是污染。
