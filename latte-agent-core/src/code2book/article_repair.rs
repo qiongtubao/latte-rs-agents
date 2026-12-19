@@ -290,6 +290,19 @@ impl Repair {
                     | "example_reason",
                     Value::String(text),
                 ) => Value::String(article_batches::paragraph(text)),
+                (field, Value::String(text))
+                    if field.starts_with("terms.") || field.starts_with("notes.") =>
+                {
+                    Value::String(article_batches::paragraph(text))
+                }
+                ("terms", Value::Object(mut terms)) => {
+                    for meaning in terms.values_mut() {
+                        if let Value::String(text) = meaning {
+                            *text = article_batches::paragraph(std::mem::take(text));
+                        }
+                    }
+                    Value::Object(terms)
+                }
                 (_, value) => value,
             };
             let slot = if let Some(line) = target.strip_prefix("notes.") {

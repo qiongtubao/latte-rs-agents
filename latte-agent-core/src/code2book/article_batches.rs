@@ -15,6 +15,7 @@ struct Notes {
 #[serde(deny_unknown_fields)]
 struct Note {
     line: usize,
+    #[serde(deserialize_with = "read_paragraph")]
     text: String,
 }
 
@@ -30,6 +31,22 @@ struct Example {
 // Only normalize newly generated narrative fields. Experiment inputs,
 // source text, existing drafts, and receipt hashes must stay byte-exact.
 pub(super) fn paragraph(text: String) -> String {
+    // Strip only balanced inline Markdown delimiters. Preserve the contents
+    // and leave malformed or fenced code for the normal validator to reject.
+    let text = if text.contains('`')
+        && !text.contains("``")
+        && !text.contains("\\`")
+        && text.matches('`').count() % 2 == 0
+        && text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .all(|s| !s.trim().is_empty() && !s.contains(['\n', '\r']))
+    {
+        text.replace('`', "")
+    } else {
+        text
+    };
     if !text.contains(['\n', '\r']) {
         return text;
     }
@@ -44,12 +61,23 @@ fn read_paragraph<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
     String::deserialize(d).map(paragraph)
 }
 
+fn read_terms<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let mut terms = BTreeMap::<String, String>::deserialize(d)?;
+    for meaning in terms.values_mut() {
+        *meaning = paragraph(std::mem::take(meaning));
+    }
+    Ok(terms)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prose {
     #[serde(default)]
     #[serde(deserialize_with = "read_paragraph")]
     introduction: String,
+    #[serde(deserialize_with = "read_terms")]
     terms: BTreeMap<String, String>,
     #[serde(deserialize_with = "read_paragraph")]
     explanation: String,
@@ -65,6 +93,7 @@ struct Prose {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
+    #[serde(deserialize_with = "read_terms")]
     terms: BTreeMap<String, String>,
     #[serde(deserialize_with = "read_paragraph")]
     explanation: String,
@@ -489,6 +518,26 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::workflow::WorkflowDef;
+
+    #[test]
+    fn strip_only_balanced_inline_markup_from_new_narrative() {
+        assert_eq!(
+            paragraph("传入 `size` 并调用 `alloc(size)`。".into()),
+            "传入 size 并调用 alloc(size)。"
+        );
+        for bad in ["缺少 `标记", "围栏 ```code```", "多行 `a\nb`"] {
+            assert!(paragraph(bad.into()).contains('`'));
+        }
+        let example:Example = decode(r#"{"example_input":"`in`","example_result":"`out`","example_reason":"直接传入 `size`"}"#).unwrap();
+        assert_eq!(
+            (
+                example.example_input.as_str(),
+                example.example_result.as_str()
+            ),
+            ("`in`", "`out`")
+        );
+        assert_eq!(example.example_reason, "直接传入 size");
+    }
 
     #[test]
     fn only_reuse_verified_final_blocks_with_unchanged_inputs() {
