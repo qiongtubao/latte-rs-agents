@@ -219,7 +219,7 @@ impl Origin {
         if receipts.is_empty() {
             return None;
         }
-        let impact = impact::analyze(root, book, head).ok()?;
+        let impact = impact::analyze(root, id, book, head).ok()?;
         let affected = impact
             .reasons
             .into_keys()
@@ -291,7 +291,10 @@ pub(crate) fn migration_seed(
     previous["article_contract"]["article"] = current["article_contract"]["article"].clone();
     previous.as_object_mut()?.remove("_write_inputs");
     current.as_object_mut()?.remove("_write_inputs");
-    if !origin.affected.contains(key) && previous == current {
+    // A fresh review has no previous rejection to reconstruct dynamic evidence
+    // from. Do not silently detach migrated prose from its source dependencies.
+    if !origin.affected.contains(key) && previous == current
+        && receipt["_blocks"].get("review_sources").is_none() {
         return Some(Seed::Draft(compact(&draft).ok()?));
     }
     // Same file edits or changed upstream evidence invalidate prose. The
@@ -417,6 +420,34 @@ mod tests {
         atomic_write(cwd, &path, &format!("{raw} ")).unwrap();
         assert!(seed(topic, &current).is_none());
         assert!(!cwd.join(published_draft("new", "ch", "entry")).exists());
+    }
+
+    #[test]
+    fn supplemental_file_changes_reach_impact_and_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (_, commit) = demo(cwd);
+        let mut book = snapshot(cwd, "demo").unwrap();
+        let main = "int main(void) { return take(); }\n";
+        std::fs::write(cwd.join("lib.h"), "int take(void) { return 0; }").unwrap();
+        git(cwd, &["add", "lib.h"]).unwrap();
+        book.revision = commit(main);
+        atomic_write(cwd, &book_store("demo"), &compact(&book).unwrap()).unwrap();
+        let m = material(cwd, "demo/ch/entry", &book).unwrap();
+        let text = "核对源码与返回的结果是否一致";
+        let draft=validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"1":text},"introduction":text,"explanation":text,
+            "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text}).to_string(),&m).unwrap();
+        let blocks = json!({"review_sources":[{"path":"lib.h","symbol":"take","start":1,"end":1}]});
+        publication::publish(cwd, "demo", &book, "ch", "entry", &m, &draft, "policy", Some(blocks), "absent").unwrap();
+        std::fs::write(cwd.join("lib.h"), "int take(void) { return 1; }").unwrap();
+        git(cwd, &["add", "lib.h"]).unwrap();
+        let head = commit(main);
+        assert!(impact::book_impact(cwd, "demo").unwrap().contains("复审补证 lib.h:1-1 take"));
+        assert!(Origin::pin(cwd, "demo", &book, &head).unwrap().affected.contains("entry"));
+        let path = published_draft("demo", "ch", "entry");
+        let raw = std::fs::read_to_string(cwd.join(&path)).unwrap();
+        atomic_write(cwd, &path, &raw.replace("lib.h", "other.h")).unwrap();
+        assert!(impact::book_impact(cwd, "demo").is_err());
     }
 
     #[test]

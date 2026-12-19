@@ -2584,7 +2584,7 @@ struct Material {
     callers: Vec<call_facts::Caller>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct SupportingEvidence {
     source: Source,
     code: Vec<String>,
@@ -5354,11 +5354,14 @@ pub(crate) async fn execute(
                 });
             }
             checked.map_err(|issue| issue.reason())?;
-            publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
-            let blocks = workflow.steps.iter()
+            let reviewed = publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
+            let mut blocks = workflow.steps.iter()
                 .find(|step| step.id == "write" && step.task_text().contains("{{article_batch}}"))
                 .map(|step| article_batches::signatures(&payload, &draft, step))
                 .transpose()?;
+            if !reviewed.is_empty() {
+                blocks.get_or_insert_with(|| json!({}))["review_sources"] = json!(reviewed);
+            }
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",

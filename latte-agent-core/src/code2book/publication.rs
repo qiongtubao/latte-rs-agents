@@ -38,7 +38,11 @@ fn journal(id: &str) -> String {
 
 // The model supplies only the verdict. The serial runner binds it to the
 // inputs it actually presented before saving the review checkpoint.
-fn review_pass(material: &str, draft: &str) -> Result<String, String> {
+fn review_pass(material: &str, draft: &str, sources: &BTreeSet<Source>) -> Result<String, String> {
+    if !sources.is_empty() {
+        let hash = sha256(compact(&(material, draft, sources))?.as_bytes());
+        return Ok(format!("VERDICT: PASS\nBOOK_REVIEW_SHA256: {hash}\nBOOK_REVIEW_SOURCES: {}", compact(sources)?));
+    }
     let hash = sha256(compact(&(material, draft))?.as_bytes());
     Ok(format!("VERDICT: PASS\nBOOK_REVIEW_SHA256: {hash}"))
 }
@@ -47,6 +51,7 @@ pub(crate) fn bind_article_review(
     response: &str,
     prompt: &str,
     vars: &std::collections::HashMap<String, String>,
+    baseline: Option<&article_repair::ReviewBaseline>,
 ) -> Result<String, String> {
     let verdict = crate::workflow::parse_verdict_field(response, "VERDICT", &["PASS", "REJECT"])?;
     let presented = |key: &str| {
@@ -66,14 +71,17 @@ pub(crate) fn bind_article_review(
     {
         return Err("通过回执不能同时指定待修字段".into());
     }
-    review_pass(material, draft)
+    let sources = baseline.map(|b| b.reviewed_sources(vars, prompt)).transpose()?.unwrap_or_default();
+    review_pass(material, draft, &sources)
 }
 
-pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Result<(), String> {
-    if receipt != review_pass(material, draft)? {
+pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Result<BTreeSet<Source>, String> {
+    let sources = receipt.lines().find_map(|s| s.strip_prefix("BOOK_REVIEW_SOURCES: "))
+        .map(decode::<BTreeSet<Source>>).transpose()?.unwrap_or_default();
+    if receipt != review_pass(material, draft, &sources)? {
         return Err("当前正文或材料缺少匹配的审阅通过记录，请重新审阅".into());
     }
-    Ok(())
+    Ok(sources)
 }
 
 type Dependencies = BTreeMap<String, String>;
@@ -1046,18 +1054,25 @@ mod tests {
         ]);
         let prompt = "source snapshot / draft text";
         let pass = "VERDICT: PASS\n核验通过";
-        let bound = bind_article_review(pass, prompt, &vars).unwrap();
+        let bound = bind_article_review(pass, prompt, &vars, None).unwrap();
         assert!(require_review(&bound, "source snapshot", "draft text").is_ok());
+        let sources = BTreeSet::from([Source { path:"lib.h".into(), symbol:"take".into(),
+            start: 5, end: 8, definition: None }]);
+        let stamped = review_pass("source snapshot", "draft text", &sources).unwrap();
+        assert_eq!(require_review(&stamped, "source snapshot", "draft text").unwrap(), sources);
+        assert!(require_review(&stamped.replace("lib.h", "other.h"), "source snapshot", "draft text").is_err());
+        assert!(require_review(stamped.lines().take(2).collect::<Vec<_>>().join("\n").as_str(),
+            "source snapshot", "draft text").is_err());
         assert!(require_review(pass, "source snapshot", "draft text").is_err());
         assert!(require_review(&bound, "new source", "draft text").is_err());
         assert!(require_review(&bound, "source snapshot", "edited").is_err());
-        assert!(bind_article_review(pass, "draft text", &vars).is_err());
+        assert!(bind_article_review(pass, "draft text", &vars, None).is_err());
         for invalid in [
             "VERDICT: REJECT",
             "VERDICT: PASS\nVERDICT: REJECT",
             "无结论",
         ] {
-            let output = bind_article_review(invalid, prompt, &vars).unwrap_or_default();
+            let output = bind_article_review(invalid, prompt, &vars, None).unwrap_or_default();
             assert!(require_review(&output, "source snapshot", "draft text").is_err());
         }
     }

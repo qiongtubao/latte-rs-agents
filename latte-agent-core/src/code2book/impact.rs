@@ -16,7 +16,7 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
         changed,
         direct,
         mut reasons,
-    } = analyze(&root, &book, head)?;
+    } = analyze(&root, id, &book, head)?;
     let base = &book.revision;
     let mut output = format!("大纲 {id} · {base} → {head}\n变更文件 {} 个，直接关联 {direct} 篇，下游复核 {} 篇。仅比较已提交版本，未修改大纲或文章。", changed, reasons.len()-direct);
     for chapter in chapters(&book) {
@@ -41,7 +41,7 @@ pub(super) struct Impact {
     pub(super) reasons: BTreeMap<String, BTreeSet<String>>,
 }
 
-pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, String> {
+pub(super) fn analyze(root: &Path, id: &str, book: &Book, head: &str) -> Result<Impact, String> {
     let base = book.revision.as_str();
     if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("大纲缺少完整的固定版本".into());
@@ -95,6 +95,29 @@ pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, St
         }
         if changed.is_empty() {
             continue;
+        }
+        // The accepted article may depend on calls resolved only during rework.
+        if !key(&chapter.key) || !key(&article.key) {
+            return Err("章节或文章标识无效".into());
+        }
+        if let (_, Some(bytes)) = publication::snapshot(root, id, &chapter.key, &article.key)? {
+            // An unreadable historical receipt cannot establish independence.
+            let receipt: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            if !receipt.is_object() {
+                reasons.entry(article.key.clone()).or_default().insert("验收记录无法解析，需复核".into());
+            } else if let Some(extra) = receipt["_blocks"].get("review_sources") {
+                if !publication::verified_blocks(&receipt)? {
+                    return Err(format!("文章 {} 补证记录与验收摘要不符", article.key));
+                }
+                let refs: BTreeSet<Source> = serde_json::from_value(extra.clone()).map_err(|e| e.to_string())?;
+                for source in refs {
+                    if changed.contains(source.path.as_bytes()) {
+                        reasons.entry(article.key.clone()).or_default().insert(format!(
+                            "复审补证 {}:{}-{} {}（文件变更）", source.path, source.start, source.end, source.symbol
+                        ));
+                    }
+                }
+            }
         }
         let m = article_material(root, book, chapter, article)?;
         let callers = caller_context(root, book, &m);

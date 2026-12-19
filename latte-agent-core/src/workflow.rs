@@ -15959,7 +15959,7 @@ async fn run_workflow_serial(
             }
             if let Some(key) = output_key {
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
-                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, output);
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, output, article_baseline.as_ref()).await;
                 }
                 vars.insert(
                     key.clone(),
@@ -18117,7 +18117,7 @@ async fn run_workflow_serial(
                         if rejected_article && !rejected {
                             return WfOutcome::step_failed(&step.id, "修正拒绝回执时不能改判通过，请保留拒绝意见并指定待修字段");
                         }
-                        response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars) {
+                        response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars, article_baseline.as_ref()) {
                             Ok(bound) => bound,
                             Err(error) if attempt < step.max_retries => {
                                 attempt += 1;
@@ -18180,7 +18180,7 @@ async fn run_workflow_serial(
             drop(ledger_guard);
             if let Some(key) = &step.output_key {
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
-                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, &last_output);
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, &last_output, article_baseline.as_ref()).await;
                 }
                 // 监察批注（⚠️ [监察审查]…）不进 vars：它给人看，
                 // 穿给下游 step / 嵌套 workflow 是污染。
