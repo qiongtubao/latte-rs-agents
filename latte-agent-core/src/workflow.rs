@@ -17042,6 +17042,7 @@ async fn run_workflow_serial(
                     && (article_patch.is_some() || step.output_key.as_deref() == Some("article_review"))
                 {
                     if step.output_key.as_deref() == Some("article_review") {
+                        clean_prompt = format!("正文已通过结构校验，terms 是术语到释义的对象。核对术语含义、缺漏和使用时机，勿因 JSON 排版或转义要求返工。先修关系不能证明章节相邻。\n{clean_prompt}");
                         if let Some(focus) = article_baseline.as_ref().and_then(|base| base.focus(&step_vars)) {
                             clean_prompt = format!("{focus}\n{clean_prompt}");
                         }

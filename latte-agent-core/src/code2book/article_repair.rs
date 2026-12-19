@@ -277,7 +277,7 @@ impl Repair {
             selected.insert(key, field(&self.before, key));
         }
         format!(
-            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 只提交该词条的释义字符串（删除该词条用 null），其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n待修字段：{}\n补丁格式：{}",
+            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 只提交该词条的释义字符串（删除该词条用 null），其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n待修字段：{}\n补丁格式：{}",
             json!(selected),
             json!({"base":self.base,"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
         )

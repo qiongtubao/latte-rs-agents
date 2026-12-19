@@ -128,6 +128,10 @@ impl<'a> ArticleContract<'a> {
             explanation.push("supporting_evidence");
         }
         let mut reason = vec!["code"];
+        if facts.contains_key("forwarded_context") {
+            explanation.push("forwarded_context");
+            reason.push("forwarded_context");
+        }
         if coverage.is_some_and(|c| c.contrast.is_some()) {
             reason.push("coverage.contrast");
         }
@@ -254,6 +258,10 @@ pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'stat
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    // Prerequisites may be reordered or belong to this same chapter.
+    if ["上一章", "前一章", "上章"].iter().any(|prefix| draft.introduction.trim_start().starts_with(prefix)) {
+        failures.add("introduction", "先修关系无法证明章节相邻，请用先修篇标题或前文衔接");
+    }
     check_example_repetition(m, &draft.example_input, &draft.example_result, &draft.example_reason, &mut failures);
     check_body_repetition(&draft.terms, &draft.explanation, &draft.self_check, &draft.answer, &mut failures);
     for (field, text) in [("introduction", &draft.introduction), ("recap", &draft.recap)] {

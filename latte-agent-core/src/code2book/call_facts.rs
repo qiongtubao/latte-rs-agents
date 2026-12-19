@@ -1,4 +1,4 @@
-//! Only bind literal arguments of a single, named, pinned C call.
+//! Pinned C call sites, wrapper definitions and literal arguments.
 //! Dynamic values and hypothetical self-checks are left to semantic review.
 use super::*;
 
@@ -8,6 +8,103 @@ pub(super) struct Caller {
     pub code: Vec<String>,
     pub call_lines: Vec<usize>,
     pub condition: Option<String>,
+}
+
+// Treat same-file definitions as supporting source, never as proof of
+// dispatch. Follow only a direct return in an already cited C wrapper.
+fn forwarded(raw: &str, source: &Source) -> Option<SupportingEvidence> {
+    let sites = symbols::index("c", raw).ok()?;
+    let owner = defining_site(&sites, source)?;
+    let mut calls = sites
+        .iter()
+        .filter(|s| owner.contains_call(s) && source.start <= s.start && s.end <= source.end);
+    let call = calls.next()?;
+    if calls.next().is_some() || call.name == owner.name || !identifier(&call.name) {
+        return None;
+    }
+    let line = raw.lines().nth(call.start.checked_sub(1)?)?.trim();
+    let returned = line.strip_prefix("return")?.strip_suffix(';')?.trim();
+    if returned != call.call_expression(raw)? || !returned.starts_with(&call.name) {
+        return None;
+    }
+    let mut defs = sites
+        .iter()
+        .filter(|s| s.kind == Kind::Definition && s.name == call.name);
+    let def = defs.next()?;
+    if defs.next().is_some() || def.end - def.start >= 64 {
+        return None;
+    }
+    let code = raw
+        .lines()
+        .skip(def.start - 1)
+        .take(def.end - def.start + 1)
+        .map(str::to_owned)
+        .collect();
+    Some(SupportingEvidence {
+        source: Source {
+            path: source.path.clone(),
+            symbol: def.name.clone(),
+            start: def.start,
+            end: def.end,
+            definition: None,
+        },
+        code,
+    })
+}
+
+#[derive(Serialize)]
+pub(super) struct Forwarded {
+    via: String,
+    pub definition: SupportingEvidence,
+}
+
+pub(super) fn forwarded_sources(cwd: &Path, m: &Material) -> Vec<Forwarded> {
+    let mut snippets = Vec::new();
+    let mut remaining = 4096usize;
+    let mut seen = BTreeSet::new();
+    for cited in &m.supporting_evidence {
+        let source = &cited.source;
+        if syntax(&source.path).map(|s| s.0) != Some("c") {
+            continue;
+        }
+        let Ok(raw) = pinned_source_text(cwd, &m.revision, &source.path, MAX_TARGET_SOURCE_BYTES)
+        else {
+            continue;
+        };
+        let Some(extra) = forwarded(&raw, source) else {
+            continue;
+        };
+        let target = &extra.source;
+        if (target.path == m.source_path && target.symbol == m.symbol)
+            || m.supporting_evidence
+                .iter()
+                .any(|e| e.source.path == target.path && e.source.symbol == target.symbol)
+            || !seen.insert(target.clone())
+        {
+            continue;
+        }
+        let snippet = Forwarded {
+            via: source.symbol.clone(),
+            definition: extra,
+        };
+        let Ok(encoded) = compact(&snippet) else {
+            continue;
+        };
+        let Some(left) = remaining.checked_sub(encoded.len() + 1) else {
+            continue;
+        };
+        remaining = left;
+        snippets.push(snippet);
+    }
+    snippets
+}
+
+pub(super) fn forwarded_context(cwd: &Path, m: &Material) -> Option<Value> {
+    let snippets = forwarded_sources(cwd, m);
+    (!snippets.is_empty()).then(|| json!({
+        "guide":"仅为辅助引文直接转调的同文件同名定义。按传入参数核对分支，区分前提和推论，不能据此断言实际运行路径。",
+        "snippets":snippets
+    }))
 }
 
 fn decimal(s: &str) -> Option<i32> {
@@ -173,8 +270,10 @@ pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
         if expected == found {
             return Ok(());
         }
-        Err(format!("example_input 中 {name}={found} 与 {}:{} 的 {} 调用不符。主例子请按固定实参 {name}={expected} 推演，其他输入可放在 self_check。",
-            caller.source.path, caller.call_lines[0], m.symbol))
+        Err(format!(
+            "example_input 中 {name}={found} 与 {}:{} 的 {} 调用不符。主例子请按固定实参 {name}={expected} 推演，其他输入可放在 self_check。",
+            caller.source.path, caller.call_lines[0], m.symbol
+        ))
     };
     // Match whole input fields only. Never assign a value inferred from
     // part of a formula, a comparison or a nested call.
@@ -214,6 +313,25 @@ pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_follow_unique_cited_returns_without_recursion_or_truncation() {
+        let source = Source {
+            path: "cache.h".into(),
+            symbol: "easy".into(),
+            start: 2,
+            end: 4,
+            definition: None,
+        };
+        let raw = "int impl(int x) { return deeper(x); }\nint easy(int x) {\n return impl(x);\n}";
+        let extra = forwarded(raw, &source).unwrap();
+        assert_eq!(extra.source.symbol, "impl");
+        assert_eq!(extra.code, [raw.lines().next().unwrap()]);
+        assert!(forwarded(&format!("{raw}\nint impl(int x) {{ return x; }}"), &source).is_none());
+        assert!(forwarded(&raw.replace("return impl", "return 1 + impl"), &source).is_none());
+        assert!(forwarded(&raw.replace("deeper(x)", &"\n".repeat(65)), &source).is_none());
+        assert!(forwarded(raw, &Source { end: 2, ..source }).is_none());
+    }
+
     #[test]
     fn signature_must_enclose_the_entire_excerpt() {
         let raw = "void *\nalloc(size_t size) {\n  return run(size, &default_alloc);\n}\nvoid other(void) {}";

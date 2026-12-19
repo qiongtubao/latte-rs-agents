@@ -98,6 +98,7 @@ pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, St
         }
         let m = article_material(root, book, chapter, article)?;
         let callers = caller_context(root, book, &m);
+        let forwarded = call_facts::forwarded_sources(root, &m);
         let sources = std::iter::once(("主引文", &article.source, &m.code))
             .chain(m.supporting_evidence.iter().enumerate().map(|(i, e)| {
                 let role = if i < article.supporting_sources.len() {
@@ -107,6 +108,7 @@ pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, St
                 };
                 (role, &e.source, &e.code)
             }))
+            .chain(forwarded.iter().map(|f| ("转调定义", &f.definition.source, &f.definition.code)))
             .chain(callers.iter().map(|c| ("调用方", &c.source, &c.code)));
         for (role, source, prior) in sources {
             if !changed.contains(source.path.as_bytes()) {
@@ -116,9 +118,14 @@ pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, St
                 pinned_source_text(root, head, &source.path, MAX_TARGET_SOURCE_BYTES).ok()
             });
 
-            let state = match latest.as_deref().map(|raw| excerpt_from_text(raw, source)) {
+            // Only derived definitions may exceed the normal citation limit.
+            let state = match latest.as_deref() {
                 None => "文件删除或不可读",
-                Some(Ok(lines)) if &lines == prior => "同文件变更，片段未变",
+                Some(raw) if prior.len() <= MAX_EXCERPT &&
+                    excerpt_from_text(raw, source).as_ref().is_ok_and(|lines| lines == prior)
+                    => "同文件变更，片段未变",
+                Some(raw) if prior.len() > MAX_EXCERPT && raw.lines().skip(source.start - 1).take(prior.len())
+                    .eq(prior.iter().map(String::as_str)) => "同文件变更，片段未变",
                 _ => "片段变化或移位",
             };
             reasons
@@ -195,6 +202,8 @@ mod tests {
         for file in ["入口 a.c", "b.c", "c.c"] {
             std::fs::write(root.join(file), "void run(void) {}\n").unwrap();
         }
+        let wrapper = "int impl(void) { return 1; }\nint easy(void) {\n return impl();\n}";
+        std::fs::write(root.join("c.c"), format!("void run(void) {{}}\n{wrapper}")).unwrap();
         commit();
         let revision = String::from_utf8(git(root, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let source = |file: &str| json!({"path":file,"symbol":"run","start":1,"end":1});
@@ -209,6 +218,7 @@ mod tests {
         result["coverage"]["stages"] = json!(["result"]);
         let mut unchanged = article("same", vec![]);
         unchanged["source"] = source("c.c");
+        unchanged["supporting_sources"] = json!([{"path":"c.c","symbol":"easy","start":3,"end":5}]);
         let book = json!({"schema_version":SCHEMA,"revision":revision.trim(),"format":"md",
             "review_sources":{"one":[source("入口 a.c")]},
             "outline":{"title":"书","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[
@@ -216,13 +226,15 @@ mod tests {
         let saved = book.to_string();
         atomic_write(root, &book_store("demo"), &saved).unwrap();
         std::fs::rename(root.join("入口 a.c"), root.join("renamed.c")).unwrap();
-        std::fs::write(root.join("c.c"), "void run(void) {}\n// unrelated\n").unwrap();
+        std::fs::write(root.join("c.c"), format!("void run(void) {{}}\n{}", wrapper.replace("return 1", "return 2"))).unwrap();
         assert!(book_impact(root, "demo").unwrap().contains("变更文件 0 个"));
         commit();
         let report = book_impact(root, "demo").unwrap();
         for expected in [
             "直接关联 2 篇，下游复核 3 篇",
             "审阅引文 入口 a.c",
+            "转调定义 c.c:2-2 impl（片段变化或移位）",
+            "辅助引文 c.c:3-5 easy（同文件变更，片段未变）",
             "文件删除或不可读",
             "同文件变更，片段未变",
             "two · 依赖 one",

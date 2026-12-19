@@ -307,6 +307,9 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             assert!(state.batch.accept(&prose.to_string()).is_err());
             prose.as_object_mut().unwrap().remove(key);
         }
+        let mut misplaced = prose.clone();
+        misplaced["introduction"] = json!("上一章我们跟着一次调用走到了入口");
+        assert!(matches!(state.batch.accept(&misplaced.to_string()), Err(e) if e.contains("章节相邻")));
         let mut echoed = prose.clone();
         for field in ["example_input", "example_result", "example_reason"] {
             echoed[field] = json!("这段重复提交的推演不应覆盖原稿");

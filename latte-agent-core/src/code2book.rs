@@ -5001,6 +5001,9 @@ fn article_inputs(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(context) = call_facts::forwarded_context(cwd, &material) {
+        facts.insert("forwarded_context", context);
+    }
     if let Some(signature) = call_facts::enclosing_signature(cwd, &material) {
         facts.insert("enclosing_signature", signature);
     }
