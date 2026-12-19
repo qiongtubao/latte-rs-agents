@@ -15146,7 +15146,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             std::env::var("LATTE_AGENT_WORKFLOW_RETRY_UNANSWERED").ok().as_deref(),
         );
         runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);
-        runner.stop_on_workflow_timeout(allow_fallback);
+        runner.configure_workflow_timeouts(retry_enabled, allow_fallback);
         runner.set_request_budget(inp.request_budget);
         runner.set_max_tool_calls(inp.max_tool_calls);
         let transport = latte_ai::stream_probe::StreamProbe::default();
