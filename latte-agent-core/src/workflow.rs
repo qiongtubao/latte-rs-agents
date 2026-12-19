@@ -5391,21 +5391,29 @@ fn retry_safe_step(limit: Option<usize>, tools: &[String]) -> bool {
         && tools.iter().all(|tool| crate::tool_effects::write_batch_read(tool)))
 }
 
-// A repair may replace the runner and reset its request counter. Only the
-// invocation that starts the shared speaker clock gets a same-model retry.
-// Switching to an alternative provider keeps its own fallback policy.
+// The whole speaker shares a deadline. Only an accepted, checkpointed
+// batch starts a new retry slot. Rebuilding a runner for repair does not.
+#[derive(Default)]
+pub(crate) struct SpeakerClock {
+    start: std::sync::OnceLock<crate::choice::AskWaitScope>,
+    batch_started: std::sync::atomic::AtomicBool,
+}
+
+impl SpeakerClock {
+    fn advance_batch(&self) {
+        self.batch_started.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(crate) fn start_speaker_attempt(
-    clock: &std::sync::OnceLock<crate::choice::AskWaitScope>,
+    clock: &SpeakerClock,
     ask_wait: &crate::choice::AskWaitScope,
     model_count: usize,
     retry_safe: bool,
     retry_setting: Option<&str>,
 ) -> (crate::choice::AskWaitScope, bool) {
-    let mut first = false;
-    let active = clock.get_or_init(|| {
-        first = true;
-        ask_wait.since_now()
-    });
+    let active = clock.start.get_or_init(|| ask_wait.since_now());
+    let first = !clock.batch_started.swap(true, std::sync::atomic::Ordering::AcqRel);
     let enabled = retry_setting.is_none_or(|value| {
         matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
     });
@@ -14404,7 +14412,7 @@ struct SpeakerDispatch {
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
     // Corrections of one speaker's result share the first dispatch deadline.
-    clock: Arc<std::sync::OnceLock<crate::choice::AskWaitScope>>,
+    clock: Arc<SpeakerClock>,
 }
 
 impl SpeakerDispatch {
@@ -15109,7 +15117,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
             item: inp.fan_out_item.clone(),
             budget_secs: policy.next_retry(),
         }).into_iter().collect::<Vec<_>>();
-        if dispatch_clock.get().is_none() && policy.window >= step_timeout_s {
+        if dispatch_clock.start.get().is_none() && policy.window >= step_timeout_s {
             let _ = inp.event_tx.send(ChatEvent::Status {
                 message: format!(
                     "步骤 {} 的总时限为 {step_timeout_s} 秒，模型链最长等待窗口为 {} 秒。总时限可能先到，届时即使模型仍在输出也会停止。请检查步骤或全局时限配置。",
@@ -17165,7 +17173,7 @@ async fn run_workflow_serial(
                 // step_transcript，让同 step 的后续 speaker 看到返工。
                 let mut prompt = full_prompt.clone();
                 let mut attempt: u32 = 0;
-                let clock = Arc::new(std::sync::OnceLock::new());
+                let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 loop {
@@ -17977,6 +17985,7 @@ async fn run_workflow_serial(
                             Ok(article_batches::Progress::Complete(draft)) => response = draft,
                             Ok(article_batches::Progress::Continue(record, next)) => {
                                 save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &record, true));
+                                clock.advance_batch();
                                 clean_prompt = next;
                                 full_prompt = clean_prompt.clone();
                                 prompt = full_prompt.clone();
@@ -18024,6 +18033,7 @@ async fn run_workflow_serial(
                                         wf_id: wf_id.to_owned(), index: batch_index,
                                         receipt: BatchReceipt { digest: draft_digest, response },
                                     }, true));
+                                    clock.advance_batch();
                                     batch_index += 1;
                                     draft_digest = nested_input_digest(&next, survey);
                                     full_prompt = next;
@@ -18052,6 +18062,7 @@ async fn run_workflow_serial(
                             Ok(true) => {
                                 let digest = review_batch_digest(wf, step, &step_vars, draft, topic, &speaker);
                                 save_progress!(ckpt.record_review_batch(batch_index, digest, &response));
+                                clock.advance_batch();
                                 batch_index += 1;
                                 // A new delegate receives only this batch's evidence. Keep
                                 // the speaker clock and token accounting across batches.
@@ -18882,7 +18893,7 @@ async fn run_dag_step(
             format!("{base_prompt}\n\n--- Preceding discussion in this step ---\n{step_transcript}")
         };
         // Share correction time across fresh dispatches of the same speaker.
-        let clock = Arc::new(std::sync::OnceLock::new());
+        let clock = Arc::new(SpeakerClock::default());
         let mut prompt = full_prompt.clone();
         let mut attempt: u32 = 0;
         loop {
@@ -30845,8 +30856,14 @@ hard_timeout_secs = 1
         let wait = crate::choice::AskWaitScope::default();
         for (setting, expected) in [(None, true), (Some(" ON "), true), (Some("0"), false),
                                     (Some("false"), false), (Some("invalid"), false)] {
-            let clock = std::sync::OnceLock::new();
+            let clock = SpeakerClock::default();
             assert_eq!(start_speaker_attempt(&clock, &wait, 1, true, setting).1, expected);
+            assert!(!start_speaker_attempt(&clock, &wait, 1, true, None).1);
+            let start = clock.start.get().unwrap().active_elapsed();
+            clock.advance_batch();
+            let (active, retry) = start_speaker_attempt(&clock, &wait, 1, true, setting);
+            assert_eq!(retry, expected);
+            assert!(active.active_elapsed() >= start);
             assert!(!start_speaker_attempt(&clock, &wait, 1, true, None).1);
             assert!(start_speaker_attempt(&clock, &wait, 2, true, setting).1);
             assert!(!start_speaker_attempt(&clock, &wait, 2, false, setting).1);

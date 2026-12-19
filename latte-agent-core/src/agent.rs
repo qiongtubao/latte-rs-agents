@@ -157,6 +157,7 @@ struct DispatchTimeBudget {
     first_content: Duration,
     response_headers: Duration,
     first_output: Duration,
+    guard_repetition: bool,
 }
 
 // Only a model switch gets a new slot. A private submission correction
@@ -646,7 +647,7 @@ impl Agent {
             let reserved = attempt.reserved_tokens();
             let result = tokio::select! {
                 biased;
-                result = attempt.chat(&mc.client, messages, p) => result,
+                result = attempt.chat(&mc.client, messages, p, budget) => result,
                 message = response_progress_timeout(budget, &self.model_chain, meter, reserved, true) => Err(AiError::Stream(message)),
             };
             match result {
@@ -727,7 +728,7 @@ impl Agent {
                 tokio::time::sleep(d).await;
                 if let Some(mc) = self.model_chain.iter().find(|mc| mc.is_available()) {
                     let attempt = meter.admit(budget, messages, p).await?;
-                    match attempt.chat(&mc.client, messages, p).await {
+                    match attempt.chat(&mc.client, messages, p, budget).await {
                         Ok(c) => {
                             if let Some(reason) = completion_rejection_reason(&c) {
                                 mc.set_cooldown(Duration::from_secs(5));
@@ -2461,6 +2462,45 @@ impl RequestMeter<'_> {
     }
 }
 
+// A fresh window for every transport, independent of SSE chunk boundaries.
+// Require at least 16 exact periods and avoid treating tables, structured
+// arrays, repeated records or source lines as a prose generation loop.
+struct TextProgress {
+    window: Vec<u8>,
+}
+
+impl TextProgress {
+    const WINDOW: usize = 4096;
+    const STRIDE: usize = 512;
+
+    fn for_request(budget: Option<&DispatchTimeBudget>) -> Option<Self> {
+        budget.filter(|b| b.guard_repetition).map(|_| Self {
+            window: Vec::with_capacity(Self::WINDOW),
+        })
+    }
+
+    fn check(&mut self, text: &str) -> Result<(), AiError> {
+        let mut bytes = text.as_bytes();
+        while !bytes.is_empty() {
+            let count = bytes.len().min(Self::WINDOW - self.window.len());
+            self.window.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+            if self.window.len() < Self::WINDOW {
+                break;
+            }
+            let w = &self.window;
+            if !w.iter().any(|b| matches!(b, b'{' | b'}' | b'[' | b']' | b'"' | b'\n' | b'\r' | b'|'))
+                && w.iter().any(|b| !b.is_ascii() || b.is_ascii_alphabetic())
+                && (1..=Self::WINDOW / 16).any(|period| w[period..] == w[..w.len() - period])
+            {
+                return Err(AiError::Other("正文连续 4096 字节精确循环，已停止生成（model/repetitive_output）".into()));
+            }
+            self.window.drain(..Self::STRIDE);
+        }
+        Ok(())
+    }
+}
+
 /// A started request can still be billed after timeout, cancellation or EOF.
 /// A bare SharedTokenReservation, in contrast, has not yet been dispatched.
 struct ModelAttempt(Option<SharedTokenReservation>);
@@ -2470,10 +2510,13 @@ impl ModelAttempt {
         self.0.as_ref().map_or(0, |permit| permit.reserved)
     }
 
-    async fn chat(self, client: &AiClient, messages: &[Message], params: &GenerateParams)
-        -> Result<Completion, AiError>
+    async fn chat(self, client: &AiClient, messages: &[Message], params: &GenerateParams,
+        budget: Option<&DispatchTimeBudget>) -> Result<Completion, AiError>
     {
-        let result = client.chat(messages, params).await;
+        let mut guard = TextProgress::for_request(budget);
+        let result = client.chat_checked(messages, params, |text| {
+            guard.as_mut().map_or(Ok(()), |g| g.check(text))
+        }).await;
         match &result {
             Ok(completion) => self.completed(completion),
             Err(error) => self.failed(error),
@@ -5587,6 +5630,7 @@ impl AgentRunner {
             first_content: workflow_first_content(),
             response_headers: workflow_response_headers(),
             first_output: Duration::ZERO,
+            guard_repetition: false,
         });
     }
 
@@ -5597,6 +5641,8 @@ impl AgentRunner {
     pub(crate) fn configure_workflow_timeouts(&mut self, retry_safe: bool, allow_fallback: bool) {
         if let Some(budget) = &mut self.dispatch_deadline {
             budget.stop_on_timeout = true;
+            budget.guard_repetition = retry_safe
+                && std::env::var("LATTE_AGENT_WORKFLOW_REPETITION_GUARD").as_deref() != Ok("0");
             if !retry_safe {
                 budget.first_content = Duration::ZERO;
                 budget.content_idle = Duration::ZERO;
@@ -6614,6 +6660,7 @@ impl AgentRunner {
                         }
                     };
                     let mut streamed_any = false;
+                    let mut guard = TextProgress::for_request(self.dispatch_deadline.as_ref());
                     let progress = response_progress_timeout(
                         self.dispatch_deadline.as_ref(), &self.agent.model_chain, meter, attempt.reserved_tokens(), false,
                     );
@@ -6641,6 +6688,9 @@ impl AgentRunner {
                                     .collect::<Vec<_>>()
                                     .join("");
                                 if !delta_text.is_empty() {
+                                    if let Some(guard) = &mut guard {
+                                        guard.check(&delta_text)?;
+                                    }
                                     // 一旦有内容吐给用户，就不能再整流重开了
                                     // ——重开会把这段重复输出一遍。
                                     streamed_any = true;
@@ -11318,10 +11368,10 @@ mod tests {
                 let mut runner = AgentRunner::new(agent)
                     .with_sink(sink.clone())
                     .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
-                let clock = std::sync::OnceLock::new();
+                let clock = crate::workflow::SpeakerClock::default();
                 let wait = crate::choice::AskWaitScope::default();
                 if repair {
-                    clock.set(wait.since_now()).ok().unwrap();
+                    crate::workflow::start_speaker_attempt(&clock, &wait, 1, safe, setting);
                 }
                 let (active, allow_fallback) = crate::workflow::start_speaker_attempt(
                     &clock, &wait, 1, safe, setting,
@@ -11801,6 +11851,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_progress_is_bounded_and_independent_of_chunk_boundaries() {
+        let mut guard = TextProgress { window: Vec::new() };
+        for text in ["分支条件正常。".repeat(4), "{\"value\":\"示例\"}".repeat(600),
+            "缓存命中后返回。\n".repeat(400), "0,".repeat(3000)] {
+            guard.check(&text).unwrap();
+            assert!(guard.window.len() < TextProgress::WINDOW);
+        }
+        for i in 0..500 {
+            guard.check(&format!("第{i}行是不同的条件。")).unwrap();
+        }
+        let error = (0..1000).find_map(|_| guard.check("缓存命中时返回。").err()).unwrap();
+        assert!(error.to_string().contains("model/repetitive_output"));
+    }
+
+    #[tokio::test]
+    async fn only_safe_workflows_stop_a_repeating_stream_without_replay() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let primary = MockServer::builder().start().await;
+        let backup = MockServer::builder().start().await;
+        let repeated = "判断命中条件。".repeat(320);
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+            .insert_header("Content-Type", "text/event-stream")
+            .set_body_string(openai_sse_body(&["开头", &repeated])))
+            .expect(4).mount(&primary).await;
+        for stream in [true, false] {
+            for safe in [true, false] {
+                let agent = Agent::new_with_chain("test".into(), test_role(),
+                    vec![model_at(&primary, "writer"), model_at(&backup, "backup")],
+                    GenerateParams::default()).unwrap();
+                let mut runner = AgentRunner::new(agent)
+                    .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(5));
+                runner.stop_on_workflow_timeout(safe);
+                let result = runner.run_turn(&[Message::user("hi")], None).await;
+                if safe {
+                    assert!(result.unwrap_err().to_string().contains("model/repetitive_output"));
+                } else {
+                    assert_eq!(result.unwrap(), format!("开头{repeated}"));
+                }
+            }
+        }
+        assert!(backup.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn workflow_switches_only_on_stalled_private_content() {
         use crate::trace::{MemorySink, TraceEvent};
@@ -11931,6 +12026,7 @@ mod tests {
             first_content: workflow_first_content(),
             response_headers: workflow_response_headers(),
             first_output: Duration::ZERO,
+            guard_repetition: false,
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(), RequestMeter::default(),
