@@ -60,7 +60,7 @@ impl Candidate {
     }
     // Validation errors may name missing fields. Replacement must instead
     // target an existing parent. Never include candidate values in the index.
-    pub(super) fn describe(&self, feedback: &mut Value) {
+    pub(super) fn describe(&self, feedback: &mut Value, error: &str) {
         let Some(value) = self.value.as_ref() else {
             return;
         };
@@ -101,10 +101,40 @@ impl Candidate {
             }
         }
         feedback["revision"] = Value::from(self.revision);
-        if let Some(first) = paths.first() {
-            feedback["update_example"] = serde_json::json!({"$workflow_update":{
-                "revision":self.revision,"replace":{(first):"按原字段类型填写完整新值"}
-            }});
+        if !paths.is_empty() {
+            // Never teach a repair to overwrite an unrelated first field.
+            // Use only paths in the bounded index, including literal dotted
+            // dictionary keys. A missing pointer can name an existing parent.
+            let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
+            let target = error.lines().take(32).find_map(|line| {
+                let name = line.strip_prefix("候选中不存在 ").unwrap_or(line)
+                    .split_whitespace().next()?;
+                if name.len() > 1536 {
+                    return None;
+                }
+                if name.starts_with('/') {
+                    let mut pointer = name;
+                    while !pointer.is_empty() {
+                        if paths.iter().any(|p| p == pointer) {
+                            return Some(pointer.to_owned());
+                        }
+                        pointer = pointer.rsplit_once('/')?.0;
+                    }
+                    return None;
+                }
+                let literal = format!("/{}", escape(name));
+                if paths.contains(&literal) {
+                    return Some(literal);
+                }
+                let (parent, key) = name.split_once('.')?;
+                let pointer = format!("/{}/{}", escape(parent), escape(key));
+                paths.contains(&pointer).then_some(pointer)
+            });
+            if let Some(target) = target {
+                feedback["update_example"] = serde_json::json!({"$workflow_update":{
+                    "revision":self.revision,"replace":{(target):"按原字段类型填写完整新值"}
+                }});
+            }
             feedback["existing_paths_sample"] = serde_json::json!(paths);
             feedback["replace_rule"] = Value::from(
                 "只能替换候选中已有路径。缺字段时完整替换其已存在的父对象，保留其他字段，或提交完整结果。",

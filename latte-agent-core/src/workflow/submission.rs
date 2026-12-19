@@ -498,7 +498,7 @@ impl Session {
     }
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
-        self.candidate.describe(feedback);
+        self.candidate.describe(feedback, error);
         if self.record_decoder.is_none() { return; }
         let Some(value) = &self.candidate.value else { return };
         let mut replacements = json!({});
@@ -530,7 +530,7 @@ impl Session {
         let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":limit-used});
         self.describe_correction(&mut feedback, error);
         Some(format!(
-            "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有候选版本时直接以正文 JSON 按示例替换已有字段（JSON Pointer）。\n{feedback}"
+            "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有修订示例时按示例用正文 JSON 替换已有字段（JSON Pointer）。\n{feedback}"
         ))
     }
 }
@@ -545,6 +545,33 @@ mod tests {
         ))
         .unwrap();
         Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn correction_examples_point_only_to_the_reported_candidate_field() {
+        for (error, target) in [
+            ("example_reason 连续重复", Some("/example_reason")),
+            ("terms.a.b/~ 重复", Some("/terms/a.b~1~0")),
+            ("/notes/0/text 重复", Some("/notes/0/text")),
+            ("候选中不存在 /notes/0/new", Some("/notes/0")),
+            ("unknown 缺少字段", None),
+        ] {
+            let mut output = session("");
+            output.candidate.stage(json!({
+                "example_input":"原输入", "example_reason":"原解释",
+                "terms":{"a.b/~":"定义"}, "notes":[{"text":"讲解"}]
+            }), None).unwrap();
+            let note = output.retry(error).unwrap();
+            let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+            let update = &feedback["update_example"]["$workflow_update"];
+            if let Some(path) = target {
+                assert_eq!(update["replace"], json!({(path):"按原字段类型填写完整新值"}));
+                let revised = output.candidate.replace(update).unwrap();
+                assert_eq!(revised["example_input"], "原输入");
+            } else {
+                assert!(feedback.get("update_example").is_none());
+            }
+        }
     }
 
     #[test]
