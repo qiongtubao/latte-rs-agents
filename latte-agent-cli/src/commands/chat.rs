@@ -3985,6 +3985,15 @@ fn workflow_error(message: String) -> AnyResult {
     }
 }
 
+// A piped /quit can end the runtime before the local renderer sees
+// WorkflowFinished. Wait for queued events after dropping the run context.
+// A pending choice can retain a sender, so never wait for it indefinitely.
+async fn finish_local_renderer(mut renderer: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut renderer).await.is_err() {
+        renderer.abort();
+    }
+}
+
 /// 直接跑一个命名 workflow（`/wf <name> <topic>`）。
 ///
 /// 对齐 UI 的 `POST /api/workflows/run`。原来 chat 里只能靠 manager
@@ -4014,14 +4023,14 @@ async fn cmd_run_workflow(
     let local_article = name == latte_agent_core::code2book::ARTICLE_WORKFLOW
         && wf.steps.iter().all(|step| step.book_action.is_some()
             || (step.no_advisor && step.max_tool_calls == Some(0)));
-    let events = if local_article || (matches!(name, "code2book_plan" | "code2book_export")
+    let (events, local_renderer) = if local_article || (matches!(name, "code2book_plan" | "code2book_export")
         && wf.steps.iter().all(|step| step.book_action.is_some() || step.submit_plan_from.is_some()))
     {
         let (tx, rx) = tokio::sync::broadcast::channel(256);
-        spawn_cli_workflow_event_consumer_with(rx, terminal_ask_answerer());
-        tx
+        let renderer = spawn_cli_workflow_event_consumer_with(rx, terminal_ask_answerer());
+        (tx, Some(renderer))
     } else {
-        cli_session_event_tx().clone()
+        (cli_session_event_tx().clone(), None)
     };
     let ctx = cli_workflow_ctx_on(
         Arc::new(merged.clone()),
@@ -4031,7 +4040,12 @@ async fn cmd_run_workflow(
         events,
     );
     ui_out(&format!("▶ 运行 workflow '{name}'…（Ctrl-C 可中止）"));
-    match run_cancellable(latte_agent_core::workflow::run_workflow(&wf, topic, &ctx)).await {
+    let outcome = run_cancellable(latte_agent_core::workflow::run_workflow(&wf, topic, &ctx)).await;
+    drop(ctx);
+    if let Some(renderer) = local_renderer {
+        finish_local_renderer(renderer).await;
+    }
+    match outcome {
         Some(Ok(out)) => { ui_out(&out); Ok(()) },
         Some(Err(e)) => workflow_error(format!("workflow '{name}' 失败：{e}")),
         None => {
@@ -4590,6 +4604,21 @@ mod tests {
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn local_renderer_drains_queued_work_before_returning() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let (ack, mut done) = tokio::sync::oneshot::channel();
+        let renderer = tokio::spawn(async move {
+            let last = rx.recv().await.unwrap();
+            assert!(rx.recv().await.is_err());
+            ack.send(last).unwrap();
+        });
+        tx.send("published").unwrap();
+        drop(tx);
+        finish_local_renderer(renderer).await;
+        assert_eq!(done.try_recv().unwrap(), "published");
     }
 
     /// 通道关闭（workflow 跑完，sender 全 drop）→ 消费任务必须退出，
