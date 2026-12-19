@@ -647,7 +647,7 @@ impl Agent {
             let result = tokio::select! {
                 biased;
                 result = attempt.chat(&mc.client, messages, p) => result,
-                message = response_start_timeout(budget, &self.model_chain, meter, reserved) => Err(AiError::Stream(message)),
+                message = response_progress_timeout(budget, &self.model_chain, meter, reserved, true) => Err(AiError::Stream(message)),
             };
             match result {
                 Ok(c) => {
@@ -1851,6 +1851,7 @@ fn first_event_timed_out(error: &AiError) -> bool {
 pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
     first_event_timed_out(error) || matches!(error, AiError::Stream(message) if
         (message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）"))
+        || (message.starts_with("正文停滞超时") && message.ends_with("model/content_idle）"))
         || (message.starts_with("持续推理超时") && message.ends_with("model/first_content）")))
 }
 
@@ -3203,11 +3204,12 @@ fn unanswered(snapshot: &latte_ai::stream_probe::StreamSnapshot) -> bool {
 
 // One timer per admitted transport, not per chunk or slow-call notice.
 // The caller drops the transport before the regular retry/handoff path runs.
-async fn response_start_timeout(
+async fn response_progress_timeout(
     budget: Option<&DispatchTimeBudget>,
     chain: &[ModelClient],
     meter: RequestMeter<'_>,
     reserved: u64,
+    buffered: bool,
 ) -> String {
     use std::future::pending;
     let Some(budget) = budget else { return pending().await };
@@ -3215,24 +3217,28 @@ async fn response_start_timeout(
     let start = budget.clock.active_elapsed();
     tokio::select! {
         message = initial_event_timeout(budget, chain, meter, reserved, request, start) => message,
-        message = reasoning_timeout(budget, chain, request, start) => message,
+        message = terminal_progress_timeout(budget, chain, request, start, buffered) => message,
     }
 }
 
 // A terminal timeout never replays a request. With a backup, monitor_window
 // owns the handoff and checks token headroom before dropping live work.
-async fn reasoning_timeout(
+async fn terminal_progress_timeout(
     budget: &DispatchTimeBudget,
     chain: &[ModelClient],
     request: usize,
     start: Duration,
+    buffered: bool,
 ) -> String {
     use std::future::pending;
-    let limit = budget.first_content;
-    if !budget.stop_on_timeout || limit.is_zero() {
+    let Some(interval) = [budget.first_content, budget.content_idle].into_iter()
+        .filter(|limit| !limit.is_zero()).min() else {
+        return pending().await;
+    };
+    if !budget.stop_on_timeout {
         return pending().await;
     }
-    let mut wake = start.saturating_add(limit);
+    let mut wake = start.saturating_add(interval);
     while wake < budget.limit {
         budget.clock.wait_for_budget(wake).await;
         let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
@@ -3240,30 +3246,50 @@ async fn reasoning_timeout(
         };
         if snapshot.request != request as u64 || snapshot.non_stream_retry
             || request != budget.requests_started.load(std::sync::atomic::Ordering::Relaxed)
-            || budget.remaining().is_zero() || snapshot.content_bytes != 0
-            || snapshot.tool_deltas != 0 || snapshot.phase == "waiting_end"
+            || budget.remaining().is_zero() || snapshot.tool_deltas != 0 || snapshot.phase == "waiting_end"
         {
             return pending().await;
         }
         let now = budget.clock.active_elapsed();
-        let Some(first) = snapshot.first_progress_ms else {
-            // The first reasoning delta can arrive just after this check.
-            wake = now.saturating_add(limit);
-            continue;
-        };
-        if snapshot.phase != "reasoning" || snapshot.reasoning_bytes == 0 {
-            return pending().await;
-        }
-        wake = start.saturating_add(Duration::from_millis(first)).saturating_add(limit);
-        if now >= wake {
-            if chain.iter().skip_while(|mc| mc.model.id != snapshot.model_id)
-                .skip(1).any(|mc| mc.is_available())
-            {
+        let partial = snapshot.content_bytes > 0;
+        if partial {
+            if budget.content_idle.is_zero() {
                 return pending().await;
             }
-            return format!("持续推理超时（{}ms 未收到正文、工具或结束事件，model/first_content）",
-                limit.as_millis());
+            let Some(last) = snapshot.last_content_ms else { return pending().await };
+            wake = start.saturating_add(Duration::from_millis(last)).saturating_add(budget.content_idle);
+        } else {
+            // Content can start just after this check. Wake early enough to
+            // enforce the post-content deadline even with reasoning disabled.
+            wake = now.saturating_add(interval);
+            if budget.first_content.is_zero() || snapshot.reasoning_bytes == 0 {
+                continue;
+            }
+            let Some(first) = snapshot.first_progress_ms else { continue };
+            wake = wake.min(start.saturating_add(Duration::from_millis(first))
+                .saturating_add(budget.first_content));
         }
+        if now < wake {
+            continue;
+        }
+        // Only a private response can be replaced. The fallback monitor owns
+        // live slots, including the decision to preserve a tight token budget.
+        if (!partial || buffered)
+            && budget.fallback_window.as_ref().is_some_and(|window| {
+                let slot = window.borrow();
+                slot.request == request && slot.reserve_at < budget.limit
+            })
+            && chain.iter().skip_while(|mc| mc.model.id != snapshot.model_id)
+                .skip(1).any(|mc| mc.is_available())
+        {
+            return pending().await;
+        }
+        if partial {
+            return format!("正文停滞超时（{}ms 未收到新正文、工具或结束事件，model/content_idle）",
+                budget.content_idle.as_millis());
+        }
+        return format!("持续推理超时（{}ms 未收到正文、工具或结束事件，model/first_content）",
+            budget.first_content.as_millis());
     }
     pending().await
 }
@@ -3360,7 +3386,7 @@ fn workflow_first_content() -> Duration {
     )
 }
 
-/// Only private workflow responses use this early fallback. Zero disables it.
+/// Time since the last text delta in safe workflows. Zero disables it.
 fn workflow_content_idle() -> Duration {
     Duration::from_secs(
         std::env::var("LATTE_AGENT_WORKFLOW_CONTENT_IDLE_SECS")
@@ -5573,6 +5599,7 @@ impl AgentRunner {
             budget.stop_on_timeout = true;
             if !retry_safe {
                 budget.first_content = Duration::ZERO;
+                budget.content_idle = Duration::ZERO;
             }
             // Disabling a duplicate request does not disable stall detection.
             budget.first_output = if retry_safe {
@@ -5696,7 +5723,7 @@ impl AgentRunner {
                 // after the outer slow-call notice has restarted this future.
                 let partial = snapshot.content_bytes > 0
                     && matches!(snapshot.phase.as_str(), "content" | "reasoning");
-                if let (true, Some(limit), Some(last)) = (partial, idle, snapshot.last_progress_ms) {
+                if let (true, Some(limit), Some(last)) = (partial, idle, snapshot.last_content_ms) {
                     let quiet = Duration::from_millis(snapshot.elapsed_ms.saturating_sub(last));
                     if quiet >= limit {
                         break (snapshot, "buffered_content_idle_fallback");
@@ -6587,15 +6614,15 @@ impl AgentRunner {
                         }
                     };
                     let mut streamed_any = false;
-                    let startup = response_start_timeout(
-                        self.dispatch_deadline.as_ref(), &self.agent.model_chain, meter, attempt.reserved_tokens(),
+                    let progress = response_progress_timeout(
+                        self.dispatch_deadline.as_ref(), &self.agent.model_chain, meter, attempt.reserved_tokens(), false,
                     );
-                    tokio::pin!(startup);
+                    tokio::pin!(progress);
                     let c = loop {
                         let event = tokio::select! {
                             biased;
                             event = rx.recv() => event,
-                            message = &mut startup, if !streamed_any => {
+                            message = &mut progress => {
                                 rx.close();
                                 Some(StreamEvent::Error(message))
                             }
@@ -11779,7 +11806,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
         #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Case { Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout }
+        enum Case { Stalled, Thinking, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout }
         use Case::*;
 
         let backup = MockServer::start().await;
@@ -11787,10 +11814,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200)
                 .insert_header("Content-Type", "text/event-stream")
                 .set_body_string(openai_sse_body(&["replacement"])))
-            .expect(1)
+            .expect(2)
             .mount(&backup).await;
 
-        for case in [Stalled, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout] {
+        for case in [Stalled, Thinking, Active, Visible, Unsafe, Disabled, NoBackup, Tool, Finishing, IdleTimeout] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut first = model_at(&backup, "writer");
             if case == IdleTimeout {
@@ -11820,6 +11847,8 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(75)).await;
                     let update = if case == Active {
                         format!("data: {chunk}\n\n")
+                    } else if matches!(case, Thinking | Visible | NoBackup | Disabled | Unsafe) {
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}\n\n".to_string()
                     } else {
                         // Transport keepalives are not model progress.
                         ": heartbeat\n\n".to_string()
@@ -11842,23 +11871,28 @@ mod tests {
                 .with_sink(sink.clone())
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(case == Visible)));
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
-            runner.stop_on_workflow_timeout(case != Unsafe);
             runner.dispatch_deadline.as_mut().unwrap().content_idle = if matches!(case, Disabled | IdleTimeout) {
                 Duration::ZERO
             } else {
                 Duration::from_millis(250)
             };
+            runner.stop_on_workflow_timeout(case != Unsafe);
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = tokio::time::timeout(Duration::from_secs(4),
                 probe.scope(runner.run_turn(&[Message::user("hi")], None))).await.unwrap();
             let switched = sink.snapshot().iter().any(|e| matches!(e,
                 TraceEvent::ModelProgress { event, snapshot, .. }
                     if event == "buffered_content_idle_fallback" && snapshot.content_bytes == 4));
-            assert_eq!(switched, case == Stalled, "{case:?} {result:?}");
+            assert_eq!(switched, matches!(case, Stalled | Thinking), "{case:?} {result:?}");
             assert_eq!(runner.progress_timeout_model(), switched.then_some("writer"));
             match case {
                 IdleTimeout => assert!(result.unwrap_err().to_string().contains("model/stream_idle")),
-                Stalled => assert_eq!(result.unwrap(), "replacement"),
+                Visible | NoBackup => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("model/content_idle"), "{err}");
+                    assert_eq!(probe.snapshot().unwrap().request, 1);
+                }
+                Stalled | Thinking => assert_eq!(result.unwrap(), "replacement"),
                 Active => assert_eq!(result.unwrap(), "texttexttexttexttexttextdone"),
                 _ => assert_eq!(result.unwrap(), "textdone"),
             }

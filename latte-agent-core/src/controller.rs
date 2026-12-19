@@ -171,6 +171,9 @@ pub(crate) fn model_progress_detail(snapshot: &latte_ai::stream_probe::StreamSna
     if let Some(last) = snapshot.last_progress_ms {
         let _ = write!(detail, "，距上次有效进展 {}ms", snapshot.elapsed_ms.saturating_sub(last));
     }
+    if let Some(last) = snapshot.last_content_ms {
+        let _ = write!(detail, "，距上次正文 {}ms", snapshot.elapsed_ms.saturating_sub(last));
+    }
     let _ = write!(detail, "，已收到推理 {} 字节、正文 {} 字节、工具调用片段 {} 个",
         snapshot.reasoning_bytes, snapshot.content_bytes, snapshot.tool_deltas);
     detail
@@ -16452,6 +16455,10 @@ pub(crate) mod tests {
         assert!(detail.contains("首次有效进展 25ms"));
         assert!(detail.contains("距上次有效进展 180ms"));
         assert!(detail.contains("推理 41 字节、正文 0 字节、工具调用片段 2 个"));
+        assert!(!detail.contains("距上次正文"));
+        snapshot.last_content_ms = Some(120);
+        snapshot.content_bytes = 8;
+        assert!(model_progress_detail(&snapshot).contains("距上次正文 380ms"));
     }
 
     #[tokio::test]
