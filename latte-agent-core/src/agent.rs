@@ -215,6 +215,13 @@ impl DispatchTimeBudget {
         }
     }
 
+    // A validated private correction may advance this slot. A tool turn
+    // or a transport replay increments requests_started without advancing
+    // it, so neither can ever claim another same-model retry.
+    fn owns_retry_slot(&self, request: usize) -> bool {
+        self.fallback_window.as_ref().is_some_and(|window| window.borrow().request == request)
+    }
+
     // Empty completions and rejected private submissions can retry without
     // executing tools. Keep the chain position and absolute cutoff.
     fn retry_in_slot(&self) {
@@ -3349,9 +3356,8 @@ async fn initial_event_timeout(
     let remaining = budget.limit.saturating_sub(start);
     let limit = budget.response_headers;
     let headers = !limit.is_zero() && limit < remaining
-        && budget.fallback_window.as_ref().is_some_and(|window| window.borrow().request == request)
-        && (chain.len() > 1 || (request == 1
-            && limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining));
+        && budget.owns_retry_slot(request)
+        && (chain.len() > 1 || limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining);
     let output = !budget.first_output.is_zero() && budget.first_output < remaining;
     let mut wake = match (headers, output) {
         (true, true) => limit.min(budget.first_output),
@@ -5665,19 +5671,19 @@ impl AgentRunner {
 
     // With no alternative provider, allow one fresh transport only before
     // any response headers. A second request can still incur provider cost.
-    // The admission counter also rules out replay after tool or repair turns.
+    // The private correction and initial submission share a single retry.
     async fn retry_unanswered_request(&self, error: &AiError) -> bool {
         let Some(budget) = &self.dispatch_deadline else { return false };
-        if !first_event_timed_out(error) || budget.fallback_window.is_none()
+        let request = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
+        if !first_event_timed_out(error) || !budget.owns_retry_slot(request)
             || self.agent.model_chain.len() != 1
-            || budget.requests_started.load(std::sync::atomic::Ordering::Relaxed) != 1
         {
             return false;
         }
         let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
             return false;
         };
-        if snapshot.request != 1 || snapshot.model_id != self.agent.model_chain[0].model.id
+        if snapshot.request != request as u64 || snapshot.model_id != self.agent.model_chain[0].model.id
             || !unanswered(&snapshot)
         {
             return false;
@@ -11333,6 +11339,29 @@ mod tests {
             assert!(!sink.snapshot().iter().any(|e| matches!(e,
                 TraceEvent::ModelProgress { event, .. } if event == "first_event_retry")));
         }
+    }
+
+    #[tokio::test]
+    async fn private_correction_can_use_but_never_refill_an_unanswered_retry() {
+        use std::sync::atomic::Ordering;
+        let server = wiremock::MockServer::start().await;
+        let mut runner = AgentRunner::new(Agent::new_with_chain(
+            "test".into(), test_role(), vec![model_at(&server, "only")], GenerateParams::default(),
+        ).unwrap());
+        runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(300));
+        runner.stop_on_workflow_timeout(true);
+        let budget = runner.dispatch_deadline.as_ref().unwrap();
+        budget.requests_started.store(1, Ordering::Relaxed);
+        assert!(budget.owns_retry_slot(1));
+        assert!(!budget.owns_retry_slot(2));
+        budget.retry_in_slot();
+        budget.requests_started.store(2, Ordering::Relaxed);
+        assert!(budget.owns_retry_slot(2));
+        // A transport retry or a tool dispatch consumes the remaining slot.
+        budget.requests_started.store(3, Ordering::Relaxed);
+        assert!(!budget.owns_retry_slot(3));
+        budget.retry_in_slot();
+        assert!(!budget.owns_retry_slot(4));
     }
 
     #[tokio::test]

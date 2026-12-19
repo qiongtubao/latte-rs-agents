@@ -307,6 +307,27 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             assert!(state.batch.accept(&prose.to_string()).is_err());
             prose.as_object_mut().unwrap().remove(key);
         }
+        let mut echoed = prose.clone();
+        for field in ["example_input", "example_result", "example_reason"] {
+            echoed[field] = json!("这段重复提交的推演不应覆盖原稿");
+        }
+        let Output::Complete(completed) = state.batch.accept(&echoed.to_string()).unwrap() else {
+            panic!("valid prose should not require another model call")
+        };
+        let merged: serde_json::Value = serde_json::from_str(&completed).unwrap();
+        for field in ["example_input", "example_result", "example_reason"] {
+            assert_eq!(merged[field], example[field]);
+        }
+        assert_eq!(merged["explanation"], prose["explanation"]);
+        assert_eq!(merged["notes"]["40"], "释放当前对象");
+        for (field, invalid) in [
+            ("example_input", json!(null)), ("example_result", json!(true)),
+            ("answer", json!("短")), ("extra", json!("未知字段")),
+        ] {
+            let mut bad = echoed.clone();
+            bad[field] = invalid;
+            assert!(state.batch.accept(&bad.to_string()).is_err());
+        }
         for missing in ["introduction", "recap"] {
             let mut partial = prose.clone();
             partial.as_object_mut().unwrap().remove(missing);

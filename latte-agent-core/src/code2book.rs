@@ -4721,6 +4721,18 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     failures
 }
 
+// A writer may echo the evidence label ahead of a prediction. Remove
+// only the redundant leading label at render time. The reviewed payload,
+// source identifiers in prose and verified experiment bytes stay intact.
+fn prediction_text<'a>(text: &'a str, label: &str) -> &'a str {
+    text.trim_start()
+        .strip_prefix(label)
+        .and_then(|tail| tail.trim_start().strip_prefix(['：', ':']))
+        .map(str::trim_start)
+        .filter(|tail| !tail.is_empty())
+        .unwrap_or(text)
+}
+
 fn sections(d: &Draft, experiment: Option<&Experiment>) -> Vec<(&'static str, String)> {
     vec![
         ("先看一个具体问题", d.introduction.clone()),
@@ -4741,7 +4753,9 @@ fn sections(d: &Draft, experiment: Option<&Experiment>) -> Vec<(&'static str, St
                 ),
                 None => format!(
                     "教学推演（未运行）\n输入：{}\n推演：{}\n预期结果：{}",
-                    d.example_input, d.example_reason, d.example_result
+                    prediction_text(&d.example_input, "coverage.condition"),
+                    d.example_reason,
+                    prediction_text(&d.example_result, "coverage.observe")
                 ),
             },
         ),
@@ -5482,6 +5496,28 @@ mod outline_repair_tests {
         ] {
             assert!(measurement_claim(text).is_some(), "{text}");
         }
+    }
+
+    #[test]
+    fn coverage_prefixes_are_only_removed_from_prediction_labels() {
+        let input = "coverage.condition：同一线程再次申请内存";
+        let result = "coverage.observe : 命中缓存后直接返回";
+        let draft: Draft = serde_json::from_value(json!({
+            "terms":{}, "notes":{}, "introduction":"", "explanation":"",
+            "example_input":input, "example_result":result, "example_reason":"检查 coverage.observe 的值",
+            "recap":"", "self_check":"", "answer":""
+        })).unwrap();
+        let predicted = &sections(&draft, None)[2].1;
+        assert!(predicted.contains("输入：同一线程再次申请内存"));
+        assert!(predicted.contains("预期结果：命中缓存后直接返回"));
+        assert!(predicted.contains("检查 coverage.observe 的值"));
+        let experiment: Experiment = serde_json::from_value(json!({
+            "article":"book/ch/alloc", "revision":"abc", "probe_sha256":"a".repeat(64),
+            "input":input, "result":result
+        })).unwrap();
+        let measured = &sections(&draft, Some(&experiment))[2].1;
+        assert!(measured.contains(input) && measured.contains(result));
+        assert_eq!(draft.example_input, input);
     }
 
     #[test]
