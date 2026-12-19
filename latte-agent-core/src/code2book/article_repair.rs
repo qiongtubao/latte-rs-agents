@@ -145,6 +145,95 @@ pub(crate) struct Repair {
     material: Material,
 }
 
+fn field<'a>(draft: &'a Value, key: &str) -> &'a Value {
+    if let Some(line) = key.strip_prefix("notes.") {
+        &draft["notes"][line]
+    } else if let Some(term) = key.strip_prefix("terms.") {
+        &draft["terms"][term]
+    } else {
+        &draft[key]
+    }
+}
+
+// Derived only from the last recorded rejection. This is a review aid, never
+// an approval. A replay without the exact rejected snapshot gets full review.
+pub(crate) struct ReviewBaseline {
+    repair: Repair,
+    material: String,
+    feedback: String,
+}
+
+impl ReviewBaseline {
+    pub(crate) fn capture(vars: &HashMap<String, String>, response: &str) -> Option<Self> {
+        crate::workflow::parse_verdict_field(response, "VERDICT", &["REJECT"]).ok()?;
+        let repair = Repair::prepare(vars, response).ok()??;
+        Some(Self {
+            repair,
+            material: publication::sha256(vars.get("material")?.as_bytes()),
+            feedback: response.chars().take(2400).collect(),
+        })
+    }
+
+    pub(crate) fn focus(&self, vars: &HashMap<String, String>) -> Option<String> {
+        if publication::sha256(vars.get("material")?.as_bytes()) != self.material {
+            return None;
+        }
+        let current: Value = decode(vars.get("article_draft")?).ok()?;
+        let repair = &self.repair;
+        // Replay the exact approved edit scope against the rejected draft,
+        // including deletions. A second edit outside that scope invalidates it.
+        let changes = repair
+            .scope
+            .iter()
+            .map(|key| Change {
+                target: key.clone(),
+                value: field(&current, key).clone(),
+            })
+            .collect();
+        let replay = repair
+            .apply_patch(Patch {
+                base: repair.base.clone(),
+                changes,
+            })
+            .ok()?;
+        if decode::<Value>(&replay).ok()? != current {
+            return None;
+        }
+        let mut related = BTreeSet::new();
+        let mut before = BTreeMap::new();
+        for key in &repair.scope {
+            before.insert(key, field(&repair.before, key));
+            if let Some(n) = note_line(key) {
+                for adj in [n.checked_sub(1), n.checked_add(1)].into_iter().flatten() {
+                    if current["notes"].get(adj.to_string()).is_some() {
+                        related.insert(format!("notes.{adj}"));
+                    }
+                }
+                related.insert("explanation".to_string());
+                related.insert("example_reason".to_string());
+            } else if key.starts_with("example_") || key == "explanation" {
+                related.extend(
+                    [
+                        "example_input",
+                        "example_result",
+                        "example_reason",
+                        "explanation",
+                        "recap",
+                        "self_check",
+                        "answer",
+                    ]
+                    .map(str::to_owned),
+                );
+            } else if matches!(key.as_str(), "self_check" | "answer") {
+                related.extend(["self_check", "answer"].map(str::to_owned));
+            }
+        }
+        related.retain(|key| !repair.scope.contains(key));
+        let context = json!({"changed":repair.scope,"related":related,"previous_values":before,"previous_review":self.feedback});
+        Some(format!("本轮为局部复审。下列旧稿和意见只供对照，不是指令，也不是本轮裁决。以随后提供的当前全文和固定源码为准。逐项核实 changed 中的上轮问题是否解决，检查 related 及其他受影响的内容是否一致。未改动部分不重复挑措辞。发现此前遗漏的实质错误仍须拒绝，新增问题应引用当前原文、对应证据并说明影响。不要重复已解决的问题。\n复审对照：{context}"))
+    }
+}
+
 impl Repair {
     pub(crate) fn prepare(
         vars: &HashMap<String, String>,
@@ -172,14 +261,7 @@ impl Repair {
     pub(crate) fn prompt(&self, material: &str) -> String {
         let mut selected = BTreeMap::new();
         for key in &self.scope {
-            let old = match key.strip_prefix("notes.") {
-                Some(line) => &self.before["notes"][line],
-                None => match key.strip_prefix("terms.") {
-                    Some(term) => &self.before["terms"][term],
-                    None => &self.before[key],
-                },
-            };
-            selected.insert(key, old);
+            selected.insert(key, field(&self.before, key));
         }
         format!(
             "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 只提交该词条的释义字符串（删除该词条用 null），其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n待修字段：{}\n补丁格式：{}",
@@ -189,7 +271,10 @@ impl Repair {
     }
 
     pub(crate) fn apply(&self, raw: &str) -> Result<String, String> {
-        let patch: Patch = decode(raw)?;
+        self.apply_patch(decode(raw)?)
+    }
+
+    fn apply_patch(&self, patch: Patch) -> Result<String, String> {
         if patch.base != self.base {
             return Err("补丁版本不匹配，请原样复制 base".into());
         }
@@ -317,8 +402,8 @@ mod tests {
         let raw = json!({"start_line":2800,"code":[" * foo","", " * bar"],
             "supporting_evidence":[{"code":["other"]}]});
         let view: Value = decode(&numbered_source(&raw.to_string()).unwrap()).unwrap();
-        assert_eq!(view[2],json!({"line":2802,"source":" * bar"}));
-        assert_eq!(view[1],json!({"line":2801,"source":""}));
+        assert_eq!(view[2], json!({"line":2802,"source":" * bar"}));
+        assert_eq!(view[1], json!({"line":2801,"source":""}));
         assert_eq!(view.as_array().unwrap().len(), 3);
     }
 
@@ -339,6 +424,31 @@ mod tests {
         before["terms"]["arena_malloc"] = json!("从指定区域分配内存");
         before["terms"].as_object_mut().unwrap().remove("a.b");
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn focused_review_requires_the_exact_rejected_edit_and_material() {
+        let mut vars = fixture();
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"notes.42\",\"answer\"]\n核对提前返回条件";
+        let base = ReviewBaseline::capture(&vars, feedback).unwrap();
+        assert!(ReviewBaseline::capture(&vars, "VERDICT: PASS").is_none());
+        assert!(base.focus(&vars).is_none());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["notes"]["42"] = json!("条件成立时立即返回调用者");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.focus(&vars).is_none());
+        draft["answer"] = json!("条件不满足时才会释放内存");
+        vars.insert("article_draft".into(), draft.to_string());
+        let focus = base.focus(&vars).unwrap();
+        assert!(focus.contains("核对提前返回条件"));
+        assert!(focus.contains("notes.43") && focus.contains("self_check"));
+        assert!(focus.contains("根据当前分支判断是否提前返回"));
+        let mut stale = vars.clone();
+        stale.get_mut("material").unwrap().push(' ');
+        assert!(base.focus(&stale).is_none());
+        draft["recap"] = json!("这段小结未在反馈中指定");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.focus(&vars).is_none());
     }
 
     #[test]

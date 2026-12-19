@@ -15923,6 +15923,7 @@ async fn run_workflow_serial(
     // （不重跑、不重发 WorkflowStep/Turn 事件）。
     // learn_loop：QUIZ_FAIL / SUPPLEMENT 之后还没有新的 doc_review
     // 完成记录时，doc_review 不算做完，续跑必须再写一轮。
+    let mut article_baseline = None;
     let mut rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
@@ -15949,6 +15950,9 @@ async fn run_workflow_serial(
                 state.restore_exports(index, &mut vars);
             }
             if let Some(key) = output_key {
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&vars, output);
+                }
                 vars.insert(
                     key.clone(),
                     crate::controller::strip_review_annotation(output),
@@ -17029,6 +17033,11 @@ async fn run_workflow_serial(
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW
                     && (article_patch.is_some() || step.output_key.as_deref() == Some("article_review"))
                 {
+                    if step.output_key.as_deref() == Some("article_review") {
+                        if let Some(focus) = article_baseline.as_ref().and_then(|base| base.focus(&step_vars)) {
+                            clean_prompt = format!("{focus}\n{clean_prompt}");
+                        }
+                    }
                     if let Some(lines) = step_vars.get("material")
                         .and_then(|raw| crate::code2book::article_repair::numbered_source(raw))
                     {
@@ -18155,6 +18164,9 @@ async fn run_workflow_serial(
             }
             drop(ledger_guard);
             if let Some(key) = &step.output_key {
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
+                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&vars, &last_output);
+                }
                 // 监察批注（⚠️ [监察审查]…）不进 vars：它给人看，
                 // 穿给下游 step / 嵌套 workflow 是污染。
                 vars.insert(
