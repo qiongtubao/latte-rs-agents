@@ -12,6 +12,36 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
     let head = String::from_utf8(git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?)
         .map_err(|e| e.to_string())?;
     let head = head.trim();
+    let Impact {
+        changed,
+        direct,
+        mut reasons,
+    } = analyze(&root, &book, head)?;
+    let base = &book.revision;
+    let mut output = format!("大纲 {id} · {base} → {head}\n变更文件 {} 个，直接关联 {direct} 篇，下游复核 {} 篇。仅比较已提交版本，未修改大纲或文章。", changed, reasons.len()-direct);
+    for chapter in chapters(&book) {
+        for article in &chapter.articles {
+            if let Some(items) = reasons.remove(&article.key) {
+                let _ = write!(
+                    output,
+                    "\n- {id}/{}/{} · {}",
+                    chapter.key,
+                    article.key,
+                    items.into_iter().collect::<Vec<_>>().join("；")
+                );
+            }
+        }
+    }
+    Ok(output)
+}
+
+pub(super) struct Impact {
+    changed: usize,
+    direct: usize,
+    pub(super) reasons: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub(super) fn analyze(root: &Path, book: &Book, head: &str) -> Result<Impact, String> {
     let base = book.revision.as_str();
     if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("大纲缺少完整的固定版本".into());
@@ -19,7 +49,7 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
     // Preserve literal Git paths, including deleted files. A rename must also
     // invalidate references to the original path, even if the contents match.
     let diff = git(
-        &root,
+        root,
         &[
             "diff",
             "--no-ext-diff",
@@ -39,8 +69,7 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
     let mut reasons = BTreeMap::<String, BTreeSet<String>>::new();
     let mut earlier = HashSet::new();
     let mut files = BTreeMap::new();
-    for (chapter, article) in
-        chapters(&book).flat_map(|ch| ch.articles.iter().map(move |a| (ch, a)))
+    for (chapter, article) in chapters(book).flat_map(|ch| ch.articles.iter().map(move |a| (ch, a)))
     {
         check_article_plan(article, &earlier)?;
         if !earlier.insert(&article.key) {
@@ -67,8 +96,8 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
         if changed.is_empty() {
             continue;
         }
-        let m = article_material(&root, &book, chapter, article)?;
-        let callers = caller_context(&root, &book, &m);
+        let m = article_material(root, book, chapter, article)?;
+        let callers = caller_context(root, book, &m);
         let sources = std::iter::once(("主引文", &article.source, &m.code))
             .chain(m.supporting_evidence.iter().enumerate().map(|(i, e)| {
                 let role = if i < article.supporting_sources.len() {
@@ -84,7 +113,7 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
                 continue;
             }
             let latest = files.entry(source.path.clone()).or_insert_with(|| {
-                pinned_source_text(&root, head, &source.path, MAX_TARGET_SOURCE_BYTES).ok()
+                pinned_source_text(root, head, &source.path, MAX_TARGET_SOURCE_BYTES).ok()
             });
 
             let state = match latest.as_deref().map(|raw| excerpt_from_text(raw, source)) {
@@ -131,21 +160,11 @@ pub(crate) fn book_impact(cwd: &Path, id: &str) -> Result<String, String> {
                 .insert(format!("依赖 {key}"));
         }
     }
-    let mut output = format!("大纲 {id} · {base} → {head}\n变更文件 {} 个，直接关联 {direct} 篇，下游复核 {} 篇。仅比较已提交版本，未修改大纲或文章。", changed.len(), reasons.len()-direct);
-    for chapter in chapters(&book) {
-        for article in &chapter.articles {
-            if let Some(items) = reasons.remove(&article.key) {
-                let _ = write!(
-                    output,
-                    "\n- {id}/{}/{} · {}",
-                    chapter.key,
-                    article.key,
-                    items.into_iter().collect::<Vec<_>>().join("；")
-                );
-            }
-        }
-    }
-    Ok(output)
+    Ok(Impact {
+        changed: changed.len(),
+        direct,
+        reasons,
+    })
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ mod argument_paths;
 mod article_contract;
 mod impact;
 mod migration;
+pub(crate) use migration::migrated_draft;
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
 pub(crate) mod article_repair;
@@ -101,6 +102,8 @@ struct Survey {
     format: Format,
     topic: String,
     prior_outline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration: Option<migration::Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_intro: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2496,6 +2499,8 @@ struct Book {
     review_sources: Option<ReviewSources>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     argument_calls: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration: Option<migration::Origin>,
 }
 
 impl Book {
@@ -3187,6 +3192,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         topic: goal,
         route:Some(route),
         prior_outline,
+        migration: None,
         project_intro,
         coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。若 compare 配有 case_id，coverage 和 coverage.contrast 各填写一个不同的 case_id。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
         files,
@@ -5231,6 +5237,7 @@ pub(crate) async fn execute(
                 format: survey.format,
                 outline,
                 review_sources,
+                migration: survey.migration,
                 argument_calls: argument_paths::reviewed_calls(vars.get("outline_evidence").map(String::as_str)),
             };
             validate_book_materials(cwd, &book)?;
@@ -6265,6 +6272,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: "消息投递".into(),
             prior_outline: None,
+            migration: None,
             project_intro: None,
             coverage_contract: None,
             route: None,
@@ -6444,6 +6452,7 @@ mod outline_repair_tests {
             outline: after,
             review_sources: None,
             argument_calls: BTreeMap::new(),
+            migration: None,
         };
         let material = material(cwd, "fixture/chat/deliver", &book).unwrap();
         assert_eq!(
@@ -6460,6 +6469,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: String::new(),
             prior_outline: None,
+            migration: None,
             project_intro: None,
             coverage_contract: None,
             route: None,
@@ -6637,6 +6647,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: "分流".into(),
             prior_outline: None,
+            migration: None,
             project_intro: None,
             coverage_contract: None,
             route: None,
@@ -6849,6 +6860,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: String::new(),
             prior_outline: None,
+            migration: None,
             project_intro: None,
             coverage_contract: None,
             route: None,

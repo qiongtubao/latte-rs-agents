@@ -127,7 +127,7 @@ pub(super) fn verified_blocks(receipt: &Value) -> Result<bool, String> {
     Ok(receipt["_review_seal"] == seal(receipt, &original)?)
 }
 
-fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> Result<(), String> {
+pub(super) fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> Result<(), String> {
     let deps = dependencies(cwd, id, book, key)?;
     if receipt.get("_review_seal").is_none() && deps.is_empty() {
         return Ok(());

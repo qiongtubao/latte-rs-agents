@@ -116,6 +116,9 @@ pub(super) fn survey(cwd: &Path, id: &str) -> Result<String, String> {
     if survey.revision == book.revision {
         return Err("大纲已在当前版本，无需迁移".into());
     }
+    // A missing cache or an unavailable impact report must never prevent a
+    // fresh write. Only positive evidence makes an article eligible.
+    survey.migration = Origin::pin(&root, id, &book, &survey.revision);
     let mut inventory = EvidenceInventory::default();
     let mut retained = book.review_sources.unwrap_or_default();
     let mut files = BTreeMap::new();
@@ -187,6 +190,101 @@ pub(super) fn survey(cwd: &Path, id: &str) -> Result<String, String> {
     compact(&survey)
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct Origin {
+    book: String,
+    revision: String,
+    receipts: BTreeMap<String, String>,
+}
+
+impl Origin {
+    fn pin(root: &Path, id: &str, book: &Book, head: &str) -> Option<Self> {
+        let mut receipts = BTreeMap::new();
+        for chapter in chapters(book) {
+            for article in &chapter.articles {
+                if !key(&chapter.key) || !key(&article.key) {
+                    continue;
+                }
+                let Ok(base) = publication::article_base(root, id, &chapter.key, &article.key)
+                else {
+                    continue;
+                };
+                if base != "absent" {
+                    receipts.insert(article.key.clone(), base);
+                }
+            }
+        }
+        if receipts.is_empty() {
+            return None;
+        }
+        let impact = impact::analyze(root, book, head).ok()?;
+        receipts.retain(|key, _| !impact.reasons.contains_key(key));
+        (!receipts.is_empty()).then(|| Self {
+            book: id.to_owned(),
+            revision: book.revision.clone(),
+            receipts,
+        })
+    }
+}
+
+// A cache miss only costs a normal write. Never import seals, experiments or
+// approvals, even if both versions contain exactly the same code.
+pub(crate) fn migrated_draft(
+    cwd: &Path,
+    topic: &str,
+    loaded: &str,
+    wf: &crate::workflow::WorkflowDef,
+) -> Option<String> {
+    if topic.trim().starts_with("--force ") {
+        return None;
+    }
+    let mut current: Value = decode(loaded).ok()?;
+    if current.as_object_mut()?.remove("_article_base")? != "absent"
+        || !current["experiment"].is_null()
+    {
+        return None;
+    }
+    let (id, chapter, key) = article_ref(topic).ok()?;
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_owned());
+    let book = snapshot(&root, id).ok()?;
+    let origin = book.migration?;
+    let pinned = origin.receipts.get(key)?;
+    let old = snapshot(&root, &origin.book).ok()?;
+    if origin.book == id || old.revision != origin.revision || current["revision"] != book.revision
+    {
+        return None;
+    }
+    let (base, bytes) = publication::snapshot(&root, &origin.book, chapter, key).ok()?;
+    if &base != pinned {
+        return None;
+    }
+    let raw = String::from_utf8(bytes?).ok()?;
+    let receipt: Value = decode(&raw).ok()?;
+    let reference = format!("{}/{chapter}/{key}", origin.book);
+    let (material, mut previous, inputs) = article_inputs(&root, &reference, &old, wf).ok()?;
+    if material.experiment.is_some()
+        || receipt["_write_inputs"] != inputs
+        || !publication::verified_blocks(&receipt).ok()?
+    {
+        return None;
+    }
+    publication::check_seal(&root, &origin.book, &old, key, &receipt).ok()?;
+    let draft = validate_draft(&raw, &material).ok()?;
+    if receipt["_approval_sha256"] != publication::approval(&material, &draft).ok()? {
+        return None;
+    }
+    // Only the edition identity and its derived fingerprint may differ.
+    previous["revision"] = current["revision"].clone();
+    previous["article_contract"]["article"] = current["article_contract"]["article"].clone();
+    previous.as_object_mut()?.remove("_write_inputs");
+    current.as_object_mut()?.remove("_write_inputs");
+    if previous != current {
+        return None;
+    }
+    compact(&draft).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,12 +295,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn migration_pins_committed_sources_without_copying_approvals_or_writing_a_book() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path();
+    fn demo(cwd: &Path) -> (String, impl Fn(&str) -> String + '_) {
         git(cwd, &["init", "-q"]).unwrap();
-        let commit = |text: &str| {
+        let commit = move |text: &str| {
             std::fs::write(cwd.join("main.c"), text).unwrap();
             git(cwd, &["add", "main.c"]).unwrap();
             git(
@@ -226,15 +321,81 @@ mod tests {
         let old = commit("int main(void) { return 0; }\n");
         let saved = json!({"schema_version":SCHEMA,"revision":old,"format":"both","review_sources":{},
             "outline":{"title":"入口","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[
-            {"key":"ch","title":"入口","goal":"验证","articles":[{"key":"entry","title":"入口","question":"返回多少？",
+            {"key":"ch","title":"入口","goal":"验证","articles":[{"key":"entry","title":"入口","question":"返回多少？验证：读取返回值",
             "source":{"path":"main.c","symbol":"main","start":1,"end":1}}]}]}]}});
         atomic_write(cwd, &book_store("demo"), &saved.to_string()).unwrap();
+
+        (old, commit)
+    }
+
+    #[test]
+    fn migration_reuses_only_pinned_prose_with_identical_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (_, commit) = demo(cwd);
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let mut book = snapshot(cwd, "demo").unwrap();
+        let (m, payload, inputs) = article_inputs(cwd, "demo/ch/entry", &book, &wf).unwrap();
+        let text = "核对源码与返回的结果是否一致";
+        let draft=validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"1":text},"introduction":text,"explanation":text,
+            "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text}).to_string(),&m).unwrap();
+        let step = wf.steps.iter().find(|s| s.id == "write").unwrap();
+        let blocks = article_batches::signatures(&payload, &draft, step).unwrap();
+        publication::publish(
+            cwd,
+            "demo",
+            &book,
+            "ch",
+            "entry",
+            &m,
+            &draft,
+            &inputs,
+            Some(blocks),
+            "absent",
+        )
+        .unwrap();
+        std::fs::write(cwd.join("notes"), "unrelated").unwrap();
+        git(cwd, &["add", "notes"]).unwrap();
+        let head = commit("int main(void) { return 0; }\n");
+        let survey: Survey = decode(&survey(cwd, "demo").unwrap()).unwrap();
+        book.migration = survey.migration;
+        book.revision = head;
+        atomic_write(cwd, &book_store("new"), &compact(&book).unwrap()).unwrap();
+        let topic = "new/ch/entry";
+        let (_, mut current, _) = article_inputs(cwd, topic, &book, &wf).unwrap();
+        current["_article_base"] = json!("absent");
+        let seed = |t: &str, p: &Value| migrated_draft(cwd, t, &compact(p).unwrap(), &wf);
+        assert_eq!(seed(topic, &current), Some(compact(&draft).unwrap()));
+        assert!(seed("--force new/ch/entry", &current).is_none());
+        let mut changed = current.clone();
+        changed["question"] = json!("changed");
+        assert!(seed(topic, &changed).is_none());
+        changed = current.clone();
+        changed["_article_base"] = json!("published");
+        assert!(seed(topic, &changed).is_none());
+        let path = published_draft("demo", "ch", "entry");
+        let raw = std::fs::read_to_string(cwd.join(&path)).unwrap();
+        atomic_write(cwd, &path, &format!("{raw} ")).unwrap();
+        assert!(seed(topic, &current).is_none());
+        assert!(!cwd.join(published_draft("new", "ch", "entry")).exists());
+    }
+
+    #[test]
+    fn migration_pins_committed_sources_without_copying_approvals_or_writing_a_book() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (old, commit) = demo(cwd);
         assert!(survey(cwd, "demo").unwrap_err().contains("无需迁移"));
+        atomic_write(cwd, &published_draft("demo", "ch", "entry"), "old receipt").unwrap();
         let head = commit("// moved\nint main(void) { return 0; }\n");
         std::fs::write(cwd.join("main.c"), "uncommitted").unwrap();
         let pinned: Survey = decode(&survey(cwd, "demo").unwrap()).unwrap();
         assert_eq!(pinned.revision, head);
         assert_eq!(pinned.format, Format::Both);
+        assert!(pinned.migration.is_none());
         let seed = pinned.prior_outline.unwrap();
         let outline: Outline = decode(&seed).unwrap();
         let first = outline_articles(&outline).next().unwrap();

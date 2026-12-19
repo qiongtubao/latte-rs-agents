@@ -16267,6 +16267,25 @@ async fn run_workflow_serial(
                 role_id: first_role,
                 task: step.task_text().to_string(),
             });
+            if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
+                && entry == 0 && !vars.contains_key("article_draft")
+                && !resume.is_some_and(|state| !state.draft_batches.is_empty())
+                && step.output_key.as_deref() == Some("article_draft")
+                && step.task_text().contains("{{article_batch}}")
+            {
+                if let Some(draft) = vars.get("material").and_then(|raw|
+                    crate::code2book::migrated_draft(&ctx.cwd, topic, raw, wf))
+                {
+                    save_progress!(ckpt.record_step(&step.id, Some("article_draft"), &draft));
+                    vars.insert("article_draft".into(), draft.clone());
+                    keyed.insert("article_draft".into(), draft);
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: "已复用旧版正文草稿，继续新版校验和审阅".into(),
+                    });
+                    idx += 1;
+                    continue;
+                }
+            }
             // Migration seeds only the initial draft. A rejected candidate
             // follows the usual scoped patch route, never the seed again.
             if wf.name == "book_outline" && step.id == "draft"
