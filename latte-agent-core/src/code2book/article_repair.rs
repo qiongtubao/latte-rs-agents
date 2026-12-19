@@ -3,6 +3,18 @@
 use super::*;
 use std::collections::HashMap;
 
+// Render line identities for the model only. Keep the original material for
+// validation, checkpoint replay, review stamps and publication.
+pub(crate) fn numbered_source(raw: &str) -> Option<String> {
+    let mut payload: Value = decode(raw).ok()?;
+    let start = payload["start_line"].as_u64()?;
+    for (offset, line) in payload["code"].as_array_mut()?.iter_mut().enumerate() {
+        let number = start.checked_add(offset as u64)?;
+        *line = json!({"line": number, "source": line.as_str()?});
+    }
+    compact(&payload["code"]).ok()
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Failure(BTreeMap<String, String>);
 
@@ -298,6 +310,16 @@ mod tests {
             decode::<Value>(&merged).unwrap(),
             decode::<Value>(&fixture()["article_draft"]).unwrap()
         );
+    }
+
+    #[test]
+    fn prompts_bind_absolute_lines_even_across_blank_lines() {
+        let raw = json!({"start_line":2800,"code":[" * foo","", " * bar"],
+            "supporting_evidence":[{"code":["other"]}]});
+        let view: Value = decode(&numbered_source(&raw.to_string()).unwrap()).unwrap();
+        assert_eq!(view[2],json!({"line":2802,"source":" * bar"}));
+        assert_eq!(view[1],json!({"line":2801,"source":""}));
+        assert_eq!(view.as_array().unwrap().len(), 3);
     }
 
     #[test]
