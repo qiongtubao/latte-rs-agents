@@ -705,6 +705,9 @@ pub struct ModelCatalog {
 /// plus a global backstop (`LATTE_AGENT_DELEGATE_TIMEOUT_SECS`, default 3h).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDef {
+    /// Explicit circuit-breaker policy shared by all agents using this deployment.
+    #[serde(flatten)]
+    pub retry_policy: ModelRetryPolicy,
     /// Model identifier — 同时是 API 请求里的 `model` 字段与 UI 显示名。
     /// `model_name` 旧字段通过 serde alias 反向兼容。
     #[serde(alias = "model_name")]
@@ -796,6 +799,16 @@ pub struct ModelDef {
     /// 配大配小都会误伤另一边，已拆开。
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRetryPolicy {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_on: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_on_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_on_cooldown_secs: Option<u32>,
 }
 
 #[cfg(test)]

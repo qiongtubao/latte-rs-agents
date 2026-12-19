@@ -3469,6 +3469,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 },
                 ModelDef {
@@ -3489,6 +3490,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 },
                 ModelDef {
@@ -3509,6 +3511,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 },
             ];
@@ -3567,6 +3570,7 @@ max_tokens = 1
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: None,
+                retry_policy: Default::default(),
                 timeout_secs: None,
             }];
             let out = enumerate_available_models(&b);
@@ -5029,6 +5033,7 @@ mod model_patch_tests {
             cost_per_million_input: Some(2.5),
             cost_per_million_output: Some(10.0),
             tier: Some("standard".into()),
+            retry_policy: Default::default(),
             timeout_secs: Some(60),
         }
     }
@@ -6689,6 +6694,7 @@ mod hot_reload_tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 },
             },

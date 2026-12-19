@@ -27,6 +27,7 @@ pub(crate) mod article_batches;
 pub(crate) mod article_repair;
 use review_evidence::covered_request;
 pub(crate) use review::ReviewRound;
+pub(crate) mod citation_choices;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
@@ -2153,7 +2154,7 @@ impl OutlineReview {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
         Ok(Some(format!(
-            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号或尖括号，比较和指针访问用中文描述。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号。标题和问题不用尖括号，实验条件和观察允许源码运算符。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             input,
@@ -3195,7 +3196,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         prior_outline,
         migration: None,
         project_intro,
-        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须另加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。若 compare 配有 case_id，coverage 和 coverage.contrast 各填写一个不同的 case_id。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须在 coverage 内添加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。可用源码运算符，不能写 HTML 标签。仅在本篇提供结构化 cases 时，coverage 和 coverage.contrast 各从中选择一个不同的 case_id，禁止自造编号。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
         files,
     };
     if auto_select {
@@ -3290,7 +3291,7 @@ fn content_error(s: &str) -> Option<&'static str> {
 }
 
 // Article prose is escaped by both renderers, so source comparisons like
-// count > 99 are ordinary text. Outline fields retain their stricter syntax.
+// count > 99 are ordinary text. Outline titles and questions remain stricter.
 fn article_text_error(s: &str) -> Option<&'static str> {
     if s.contains('`') {
         Some("不能包含反引号，请直接写符号名")
@@ -3803,21 +3804,46 @@ async fn caller_hints(
 }
 
 fn check_article_plan(article: &Article, earlier: &HashSet<&String>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    dependency_errors(article, earlier, |_, error| errors.push(error));
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn dependency_errors(
+    article: &Article,
+    earlier: &HashSet<&String>,
+    mut report: impl FnMut(&str, String),
+) {
+    // Omitted write_after inherits after. Report the submitted field once.
     for (field, deps) in [
         ("after", article.after.as_slice()),
-        ("write_after", article.writing_dependencies()),
+        (
+            "write_after",
+            article.write_after.as_deref().unwrap_or_default(),
+        ),
     ] {
         let mut seen = HashSet::new();
+        let mut invalid = BTreeSet::new();
         for prior in deps {
             if !earlier.contains(prior) || !seen.insert(prior) {
-                return Err(format!(
-                    "文章 {} 的 {field} 依赖 {prior} 必须在此前出现且不能重复",
-                    article.key
-                ));
+                invalid.insert(prior.as_str());
             }
         }
+        if !invalid.is_empty() {
+            report(
+                field,
+                format!(
+                    "文章 {} 的 {field} 依赖 {} 必须在此前出现且不能重复",
+                    article.key,
+                    invalid.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
     }
-    Ok(())
 }
 
 // Enforce structure independently of the reviewer. Whether each cited
@@ -3853,72 +3879,109 @@ fn validate_experiment_articles<'a>(
     articles: impl Iterator<Item = &'a Article>,
     survey: Option<&Survey>,
 ) -> Result<(), String> {
+    let mut errors = Vec::new();
+    experiment_errors(articles.enumerate(), survey, |_, _, message| {
+        errors.push(message)
+    });
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+// Keep source operators in experiment prose. Escape at the output boundary,
+// and reject literal markup independently of comparisons, shifts and arrows.
+fn experiment_text_error(text: &str) -> Option<&'static str> {
+    static MARKUP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)<(?:[!?]|/?[a-z][a-z0-9:-]*(?:\s+[a-z_:][a-z0-9_.:-]*[^<>]*)?\s*/?>)",
+        )
+        .unwrap()
+    });
+    if MARKUP.is_match(text) {
+        Some("不能包含 HTML 标签")
+    } else {
+        article_text_error(text)
+    }
+}
+
+fn experiment_errors<'a>(
+    articles: impl Iterator<Item = (usize, &'a Article)>,
+    survey: Option<&Survey>,
+    mut report: impl FnMut(usize, &str, String),
+) {
     let fixed = survey.and_then(|s| {
-        s.route.as_ref().map(|route| (route, planning::indexed_definitions(s)))
+        s.route
+            .as_ref()
+            .map(|route| (route, planning::indexed_definitions(s)))
     });
     let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
-    for article in articles {
-        let c = article
-            .coverage
-            .as_ref()
-            .ok_or_else(|| format!("文章 {} 缺少 coverage", article.key))?;
+    for (index, article) in articles {
+        let mut report = |field: &str, reason: &str| {
+            report(
+                index,
+                field,
+                format!("文章 {} 的 {field} {reason}", article.key),
+            );
+        };
+        let Some(c) = article.coverage.as_ref() else {
+            report("coverage", "缺少 coverage");
+            continue;
+        };
         let mut seen = HashSet::new();
         if !(1..=2).contains(&c.stages.len())
             || c.stages
                 .iter()
                 .any(|s| !COVERAGE_STAGES.contains(&s.as_str()) || !seen.insert(s))
         {
-            return Err(format!(
-                "文章 {} 的 stages 需要 1–2 个不同的 entry、branch、state 或 result",
-                article.key
-            ));
+            report(
+                "coverage.stages",
+                "需要 1–2 个不同的 entry、branch、state 或 result",
+            );
         }
-        let targets = fixed.as_ref()
+        let targets = fixed
+            .as_ref()
             .map(|(route, definitions)| route.fixed_targets(article, definitions))
             .unwrap_or_default();
-        let mut validate =
-            |field: &str, condition: &'a str, observe: &'a str| -> Result<(), String> {
-                for (name, value) in [("condition", condition), ("observe", observe)] {
-                    if let Some(error) = content_error(value) {
-                        return Err(format!("文章 {} 的 {field}.{name} {error}", article.key));
-                    }
+        let mut validate = |field: &str, condition: &'a str, observe: &'a str| {
+            let mut valid = true;
+            for (name, value) in [("condition", condition), ("observe", observe)] {
+                if let Some(error) = experiment_text_error(value) {
+                    report(&format!("{field}.{name}"), error);
+                    valid = false;
                 }
-                if condition.trim() == observe.trim() {
-                    return Err(format!(
-                        "文章 {} 的 {field}.observe 不能与触发条件相同",
-                        article.key
-                    ));
-                }
-                let key = (condition.trim(), observe.trim());
-                if experiments.get(&key).is_some_and(|prior| {
-                    prior.is_empty() || targets.is_empty() || !prior.is_disjoint(&targets)
-                }) {
-                    return Err(format!(
-                        "文章 {} 的 {field} 重复了已有实验的触发条件和观察结果",
-                        article.key
-                    ));
-                }
-                experiments.entry(key).or_default().extend(targets.iter().cloned());
-                Ok(())
-            };
-        validate("coverage", &c.condition, &c.observe)?;
+            }
+            if !valid {
+                return;
+            }
+            if condition.trim() == observe.trim() {
+                report(&format!("{field}.observe"), "不能与触发条件相同");
+                return;
+            }
+            let key = (condition.trim(), observe.trim());
+            if experiments.get(&key).is_some_and(|prior| {
+                prior.is_empty() || targets.is_empty() || !prior.is_disjoint(&targets)
+            }) {
+                report(field, "重复了已有实验的触发条件和观察结果");
+                return;
+            }
+            experiments
+                .entry(key)
+                .or_default()
+                .extend(targets.iter().cloned());
+        };
+        validate("coverage", &c.condition, &c.observe);
         if let Some(other) = &c.contrast {
-            validate("coverage.contrast", &other.condition, &other.observe)?;
+            validate("coverage.contrast", &other.condition, &other.observe);
             if other.condition.trim() == c.condition.trim() {
-                return Err(format!(
-                    "文章 {} 的 coverage.contrast.condition 需要与主实验不同的触发条件",
-                    article.key
-                ));
+                report("coverage.contrast.condition", "需要与主实验不同的触发条件");
             }
             if other.observe.trim() == c.observe.trim() {
-                return Err(format!(
-                    "文章 {} 的 coverage.contrast.observe 需要与主实验可区分的结果",
-                    article.key
-                ));
+                report("coverage.contrast.observe", "需要与主实验可区分的结果");
             }
         }
     }
-    Ok(())
 }
 
 fn validate_stages(outline: &Outline, survey: Option<&Survey>) -> Result<(), String> {
@@ -3972,7 +4035,8 @@ fn validate_outline_articles(
     inventory: &EvidenceInventory,
     checked: &mut CheckedCitations,
 ) -> Result<(), String> {
-    validate_outline_structure(cwd, survey, outline, inventory, checked)?;
+    validate_outline_structure(cwd, survey, outline, inventory, checked)
+        .map_err(|failure| failure.message)?;
     validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
@@ -3982,7 +4046,13 @@ fn validate_outline_structure(
     outline: &mut Outline,
     inventory: &EvidenceInventory,
     checked: &mut CheckedCitations,
-) -> Result<(), String> {
+) -> Result<(), crate::workflow::revision::Rejection> {
+    use crate::workflow::revision::{Issue, Rejection};
+
+    // Bound source reads even for a hand-crafted checkpoint bypassing JSONL assembly.
+    if outline_articles(outline).take(25).count() > 24 {
+        return Err(String::from("首版每本书需要 2–24 篇文章").into());
+    }
     let mut verify = |article: &str, source: &mut Source| -> Result<(), String> {
         let key = (article.to_owned(), source.clone());
         if let Some(verified) = checked.get(&key) {
@@ -3993,78 +4063,119 @@ fn validate_outline_structure(
         }
         Ok(())
     };
+    // Assembly preserves exactly one row per plan, part, chapter and article.
+    // These are positions in the submitted records, never model-provided keys.
+    let mut issues = Vec::new();
+    let mut report = |row: usize, field: &str, message: String| {
+        issues.push(Issue {
+            path: format!("/records/{row}{field}"),
+            code: "outline".into(),
+            message,
+        });
+    };
     if !content(&outline.title) || !content(&outline.promise) || outline.parts.is_empty() {
-        return Err("需要中文书名、全书学习结果和至少一编".into());
-    }
-    let over_limit = outline_articles(outline)
-        .filter(|article| article.supporting_sources.len() > MAX_SUPPORTING_SOURCES)
-        .map(|article| format!(
-            "文章 {} 的 supporting_sources 有 {} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇",
-            article.key, article.supporting_sources.len()
-        )).collect::<Vec<_>>();
-    if !over_limit.is_empty() {
-        return Err(over_limit.join("\n"));
+        report(0, "", "需要中文书名、全书学习结果和至少一编".into());
     }
     let mut chapter_keys = HashSet::new();
     let mut article_keys = HashSet::new();
     let mut questions = HashSet::new();
+    let mut row = 0;
     for part in &mut outline.parts {
+        row += 1;
         if !content(&part.title) || !content(&part.goal) || part.chapters.is_empty() {
-            return Err("编需要标题、读者目标和实际章节".into());
+            report(row, "", "编需要标题、读者目标和实际章节".into());
         }
         for chapter in &mut part.chapters {
+            row += 1;
             if !key(&chapter.key)
                 || !chapter_keys.insert(&chapter.key)
                 || !content(&chapter.title)
                 || !content(&chapter.goal)
                 || chapter.articles.is_empty()
             {
-                return Err(format!("章 {} 需要唯一的 key、中文目标和文章", chapter.key));
+                report(
+                    row,
+                    "",
+                    format!("章 {} 需要唯一的 key、中文目标和文章", chapter.key),
+                );
             }
             for article in &mut chapter.articles {
-                if !key(&article.key) || article_keys.contains(&article.key) {
-                    return Err(format!(
-                        "文章 key {} 无效或重复，需要唯一的小写 ASCII key",
-                        article.key
-                    ));
+                row += 1;
+                let id = &article.key;
+                if !key(id) || article_keys.contains(id) {
+                    report(
+                        row,
+                        "/key",
+                        format!("文章 key {id} 无效或重复，需要唯一的小写 ASCII key"),
+                    );
                 }
-                if article.key.len() + article.title.chars().count() + 3 > 80 {
-                    return Err(format!(
-                        "文章 {} 的 key 加标题超过看板上限，请缩短 title",
-                        article.key
-                    ));
+                if id.len() + article.title.chars().count() + 3 > 80 {
+                    report(
+                        row,
+                        "/title",
+                        format!("文章 {id} 的 key 加标题超过看板上限，请缩短 title"),
+                    );
                 }
-                if !content(&article.title) || !content(&article.question) {
-                    return Err(format!(
-                        "文章 {} 的 title 和 question 需要单行中文，不可包含反引号或尖括号",
-                        article.key
-                    ));
-                }
-                if !questions.insert(&article.question) {
-                    return Err(format!("文章 {} 的 question 与其他文章重复", article.key));
-                }
-                check_article_plan(article, &article_keys)?;
-                verify(&article.key, &mut article.source)
-                    .map_err(|e| format!("文章 {} source：{e}", article.key))?;
-                let mut seen = HashSet::new();
-                for source in std::iter::once(&article.source).chain(&article.supporting_sources) {
-                    if !seen.insert((&source.path, source.start, source.end)) {
-                        return Err(format!("文章 {} 重复引用同一行段", article.key));
+                for (field, text) in [("title", &article.title), ("question", &article.question)] {
+                    if let Some(reason) = content_error(text) {
+                        report(
+                            row,
+                            &format!("/{field}"),
+                            format!("文章 {id} 的 {field} {reason}"),
+                        );
                     }
                 }
-                for (i, source) in article.supporting_sources.iter_mut().enumerate() {
-                    verify(&article.key, source).map_err(|e| {
-                        format!("文章 {} supporting_sources[{i}]：{e}", article.key)
-                    })?;
+                if !questions.insert(&article.question) {
+                    report(
+                        row,
+                        "/question",
+                        format!("文章 {id} 的 question 与其他文章重复"),
+                    );
                 }
-                article_keys.insert(&article.key);
+                dependency_errors(article, &article_keys, |field, error| {
+                    report(row, &format!("/{field}"), error);
+                });
+                article_keys.insert(id);
+                let mut seen = HashSet::new();
+                let mut check = |field: &str, label: &str, source: &mut Source| {
+                    if !seen.insert((source.path.clone(), source.start, source.end)) {
+                        report(row, field, format!("文章 {id} 重复引用同一行段"));
+                    }
+                    if let Err(error) = verify(id, source) {
+                        let error = citation_choices::range_hint(survey, source).unwrap_or(error);
+                        report(row, field, format!("文章 {id} {label}：{error}"));
+                    }
+                };
+                check("/source", "source", &mut article.source);
+                let count = article.supporting_sources.len();
+                if count > MAX_SUPPORTING_SOURCES {
+                    report(row, "/supporting_sources", format!(
+                        "文章 {id} 的 supporting_sources 有 {count} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇"
+                    ));
+                } else {
+                    for (i, source) in article.supporting_sources.iter_mut().enumerate() {
+                        check(
+                            &format!("/supporting_sources/{i}"),
+                            &format!("supporting_sources[{i}]"),
+                            source,
+                        );
+                    }
+                }
             }
         }
     }
-    if article_keys.len() < 2 || article_keys.len() > 24 {
-        return Err("首版每本书需要 2–24 篇文章".into());
+    if issues.is_empty() {
+        if article_keys.len() < 2 {
+            return Err(String::from("首版每本书需要 2–24 篇文章").into());
+        }
+        return Ok(());
     }
-    Ok(())
+    let message = issues
+        .iter()
+        .map(|issue| issue.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(Rejection { message, issues })
 }
 
 fn atomic_write(root: &Path, relative: &str, text: &str) -> Result<(), String> {
@@ -4132,13 +4243,13 @@ fn outline_markdown(book: &Book) -> String {
                     let _ = writeln!(
                         out,
                         "  - 验证条件为{}。观察目标为{}。",
-                        c.condition, c.observe
+                        escape(&c.condition), escape(&c.observe)
                     );
                     if let Some(other) = &c.contrast {
                         let _ = writeln!(
                             out,
                             "  - 对照条件为{}。预期差异为{}。",
-                            other.condition, other.observe
+                            escape(&other.condition), escape(&other.observe)
                         );
                     }
                 }
@@ -4346,9 +4457,9 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, Strin
             }
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
             if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {
-                let _ = write!(description, "\n验证条件为{}。观察目标为{}。", c.condition, c.observe);
+                let _ = write!(description, "\n验证条件为{}。观察目标为{}。", escape(&c.condition), escape(&c.observe));
                 if let Some(other)=&c.contrast {
-                    let _=write!(description,"\n对照条件为{}。预期差异为{}。",other.condition,other.observe);
+                    let _=write!(description,"\n对照条件为{}。预期差异为{}。",escape(&other.condition), escape(&other.observe));
                 }
             }
             json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":deps.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
@@ -6659,7 +6770,7 @@ mod outline_repair_tests {
     #[test]
     fn coverage_diagnostics_identify_disallowed_source_syntax() {
         for (text, hint) in [
-            ("检查 size<=MAX 与 tcache->bins", "尖括号"),
+            ("检查 <strong>结果</strong>", "HTML 标签"),
             ("查看 `cache_bin`", "反引号"),
             ("读取\n状态", "换行"),
             ("fastpath", "中文"),

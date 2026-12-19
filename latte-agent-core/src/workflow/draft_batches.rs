@@ -20,7 +20,8 @@ pub(super) async fn advance(
         }
         return Ok(Some(draft.prompt(cwd)));
     }
-    let Some(mut draft) = Draft::start(cwd, response, survey)? else {
+    let Some(mut draft) = Draft::start(cwd, response, survey).map_err(|failure| failure.message)?
+    else {
         return Ok(None);
     };
     draft.prepare_paths(cwd).await;

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::AtomicU32;
 
 pub(crate) const NAME: &str = "structured_output";
-pub(crate) type RecordDecoder = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
+pub(crate) type RecordDecoder = Arc<dyn Fn(&[Value]) -> Result<Value, Rejection> + Send + Sync>;
 
 // Keep a malformed line at its original index for atomic JSON Pointer edits.
 // A complete legacy object remains on the existing submission path.
@@ -146,6 +146,7 @@ pub(crate) struct Session {
     used: Arc<AtomicU32>,
     limit: u32,
     pub(super) direct_verdict: bool,
+    pub(super) experiment_batch: bool,
     pub(super) record_decoder: Option<RecordDecoder>,
     verdict_error: bool,
     candidate: super::revision::Candidate,
@@ -184,6 +185,7 @@ impl Session {
             used,
             limit,
             direct_verdict: false,
+            experiment_batch: false,
             record_decoder: None,
             verdict_error: false,
             candidate: Default::default(),
@@ -461,6 +463,16 @@ impl Session {
         {
             value = object(&text).ok().filter(Value::is_object);
         }
+        if self.record_decoder.is_some() {
+            value = self.candidate.scoped_records(value)?;
+        }
+        if self.experiment_batch {
+            let mut batch = value.take().ok_or("实验批次必须是 JSON 对象")?;
+            crate::code2book::records::normalize_batch(&mut batch);
+            let batch = self.candidate.scoped_experiments(batch)?;
+            text = batch.to_string();
+            value = Some(batch);
+        }
         let staged = value.is_some();
         if let Some(value) = value {
             self.candidate.stage(value, surrounding)?;
@@ -470,7 +482,7 @@ impl Session {
                     if rows.len() > 74 || candidate.as_object().unwrap().len() != 1 {
                         return Err("记录批次应仅包含 records，最多 74 条".into());
                     }
-                    text = decode(rows)?.to_string();
+                    text = decode(rows).map_err(|failure| self.candidate.reject(failure))?.to_string();
                 }
             }
             if let Some(validator) = &self.validator {
@@ -495,12 +507,29 @@ impl Session {
     }
 
     pub(crate) fn strict(&self) -> bool {
-        self.validator.is_some()
+        // An unassembled record batch cannot be consumed as a legacy JSON
+        // outline. Preserve the final rejection when in-turn retries expire.
+        self.validator.is_some() || self.experiment_batch
+            || (self.record_decoder.is_some()
+                && self
+                    .candidate
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| v.get("records").is_some()))
     }
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
         self.candidate.describe(feedback, error);
-        if self.record_decoder.is_none() || feedback.get("issues").is_some() { return; }
+        if self.experiment_batch && feedback["allowed_replace_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
+            feedback["replace_rule"] = json!("仅修订列出的实验字段。整批重交须保持 key 和顺序，仅提取允许的字段。");
+        }
+        if self.record_decoder.is_none() { return; }
+        if feedback.get("issues").is_some() {
+            if feedback["allowed_replace_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
+                feedback["replace_rule"] = json!("仅提交指定字段的 $workflow_update 补丁。重交目录时必须保持记录顺序和标识，仅提取允许的字段。");
+            }
+            return;
+        }
         let Some(value) = &self.candidate.value else { return };
         let mut replacements = json!({});
         for pointer in error.lines().filter_map(|line| line.split_once(' ').map(|p| p.0)).take(24) {
@@ -769,6 +798,123 @@ mod tests {
         assert_eq!(session("").tool(true).strict, Some(true));
         assert_eq!(session("").tool(false).strict, None);
         assert!(plan.tool(true).strict.is_none());
+    }
+
+    #[test]
+    fn experiment_normalization_and_scoped_retry_preserve_accepted_fields() {
+        let mut s = session("");
+        s.experiment_batch = true;
+        s.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(v["articles"][0]["coverage"]["contrast"]["case_id"], "cold");
+            assert_eq!(v["articles"][0]["coverage"]["case_id"], "warm");
+            if v["articles"][1]["coverage"]["observe"] == "bad" {
+                return Err(Rejection {
+                    message: "缺中文".into(),
+                    issues: vec![Issue {
+                        code: "experiment".into(),
+                        message: "缺中文".into(),
+                        path: "/articles/1/coverage/observe".into(),
+                    }],
+                });
+            }
+            Ok(())
+        }));
+        let batch = json!({"articles":[
+            {"key":"a","coverage":{"observe":"保留"},"contrast":{"observe":"冷启动"},"case_id":"warm","contrast_case_id":"cold"},
+            {"key":"b","coverage":{"observe":"bad"}}
+        ]});
+        let err = s.submit(&batch.to_string(), false).unwrap_err();
+        assert!(s.strict());
+        assert!(s
+            .retry(&err)
+            .unwrap()
+            .contains("/articles/1/coverage/observe"));
+        assert!(s
+            .submit(&batch.to_string().replace(r#""b""#, r#""c""#), false)
+            .is_err());
+        let fixed = s
+            .submit(
+                &batch
+                    .to_string()
+                    .replace("保留", "篡改")
+                    .replace("bad", "修正"),
+                false,
+            )
+            .unwrap();
+        assert!(fixed.contains("保留") && fixed.contains("修正") && !fixed.contains("篡改"));
+    }
+
+    #[test]
+    fn full_outline_echo_only_changes_authorized_stages() {
+        let mut s = session("");
+        s.record_decoder = crate::code2book::records::decoder(
+            r#"{"revision":"abc","format":"md","topic":"test","files":{}}"#,
+        );
+        let batch = r#"{"record":"plan","title":"书名","promise":"追踪请求"}
+{"record":"part","title":"起步","goal":"运行"}
+{"record":"chapter","key":"one","title":"入口","goal":"观察调用"}
+{"record":"article","key":"start","title":"入口","question":"调用谁","source":{"path":"a.c","symbol":"start","start":1,"end":2},"stages":["state"]}
+{"record":"article","key":"end","title":"出口","question":"如何结束","source":{"path":"a.c","symbol":"end","start":3,"end":5},"stages":["branch","result"]}
+{"record":"end"}"#;
+        let error = s.submit(batch, false).unwrap_err();
+        let feedback = s.retry(&error).unwrap();
+        assert!(feedback.contains("/records/3/stages"));
+        let echo = batch
+            .replace("[\"state\"]", "[\"state\",\"entry\"]")
+            .replace("如何结束", "篡改内容");
+        assert!(s
+            .submit(&echo.replace("\"key\":\"end\"", "\"key\":\"other\""), false)
+            .is_err());
+        assert!(s.submit("{}", false).is_err());
+        let approved = s.submit(&echo, false).unwrap();
+        assert!(approved.contains("如何结束"));
+        assert!(!approved.contains("篡改内容"));
+    }
+
+    #[test]
+    fn outline_plan_reports_all_locations_and_rechecks_the_whole_revision() {
+        let survey = r#"{"revision":"abc","format":"md","topic":"test","files":{}}"#;
+        let mut s = session("");
+        s.record_decoder = crate::code2book::records::decoder(survey);
+        s.extra = Some(Arc::new(move |text| {
+            crate::code2book::records::Draft::start(Path::new("."), text, survey).map(drop)
+        }));
+        let batch = r#"{"record":"plan","title":"书名","promise":"跟踪请求"}
+{"record":"part","title":"起步","goal":"验证过程"}
+{"record":"chapter","key":"first","title":"入口","goal":"了解分配"}
+{"record":"article","key":"a","title":"入口","question":"指针->字段","source":{"path":"a.c","symbol":"a","start":1,"end":25},"supporting_sources":[{"path":"b.c","symbol":"b","start":1,"end":30}],"stages":["entry","branch"]}
+{"record":"chapter","key":"second","title":"出口","goal":"了解释放"}
+{"record":"article","key":"b","title":"出口","question":"怎样释放","after":["a"],"source":{"path":"c.c","symbol":"c","start":1,"end":38},"stages":["state","result"]}
+{"record":"end"}"#;
+        let error = s.submit(batch, false).unwrap_err();
+        let note = s.retry(&error).unwrap();
+        let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            feedback["allowed_replace_paths"],
+            json!([
+                "/records/3/question",
+                "/records/3/source",
+                "/records/3/supporting_sources/0",
+                "/records/5/source"
+            ])
+        );
+        assert!(s.strict());
+        let patch = |changes: Value| {
+            json!({"$workflow_update":{
+                "revision":1,"replace":changes
+            }})
+            .to_string()
+        };
+        let unrelated = patch(json!({"/records/3/question":"如何访问", "/records/5/title":"改名"}));
+        assert!(s.submit(&unrelated, false).unwrap_err().contains("范围"));
+        let partial = patch(json!({"/records/3/question":"如何访问"}));
+        let remaining = s.submit(&partial, false).unwrap_err();
+        assert_eq!(remaining.lines().count(), 3);
+        assert!(remaining.contains("提交 38 行"));
+        assert!(!remaining.contains("question"));
+        assert!(s.retry(&remaining).is_none());
+        assert!(s.strict());
     }
 
     #[test]

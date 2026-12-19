@@ -2,10 +2,25 @@
 //! original record indexes stable until the whole batch passes validation.
 use super::*;
 
-pub(crate) fn decoder(survey: &str) -> Option<crate::workflow::submission::RecordDecoder> {
+use crate::workflow::revision::{Issue as FieldIssue, Rejection};
+use crate::workflow::submission::RecordDecoder;
+
+pub(crate) fn planner(raw: &mut String) -> Option<RecordDecoder> {
+    let mut survey: Survey = decode(raw).ok()?;
+    let choices = citation_choices::prepare(&mut survey);
+    if choices.is_empty() {
+        return None;
+    }
+    *raw = compact(&survey).ok()?;
+    Some(std::sync::Arc::new(move |records| {
+        assemble(records, survey.route.as_ref(), &choices)
+    }))
+}
+
+pub(crate) fn decoder(survey: &str) -> Option<RecordDecoder> {
     let survey: Survey = decode(survey).ok()?;
     Some(std::sync::Arc::new(move |records| {
-        assemble(records, survey.route.as_ref())
+        assemble(records, survey.route.as_ref(), &[])
     }))
 }
 
@@ -29,7 +44,11 @@ enum Record {
     End {},
 }
 
-fn assemble(records: &[Value], route: Option<&planning::Route>) -> Result<Value, String> {
+fn assemble(
+    records: &[Value],
+    route: Option<&planning::Route>,
+    choices: &[Source],
+) -> Result<Value, Rejection> {
     let mut outline = Outline {
         title: String::new(),
         promise: String::new(),
@@ -49,6 +68,25 @@ fn assemble(records: &[Value], route: Option<&planning::Route>) -> Result<Value,
         let kind = item.get("record").and_then(Value::as_str);
         if kind == Some("article") {
             if planning {
+                let before = issues.len();
+                if let Some(source) = item.get_mut("source") {
+                    if let Err(error) = citation_choices::expand(source, choices) {
+                        issues.push(issue(&format!("source {error}")));
+                    }
+                }
+                if let Some(list) = item
+                    .get_mut("supporting_sources")
+                    .and_then(Value::as_array_mut)
+                {
+                    for (n, source) in list.iter_mut().take(MAX_SUPPORTING_SOURCES).enumerate() {
+                        if let Err(error) = citation_choices::expand(source, choices) {
+                            issues.push(issue(&format!("supporting_sources[{n}] {error}")));
+                        }
+                    }
+                }
+                if before != issues.len() {
+                    continue;
+                }
                 let key = item["key"].as_str().unwrap_or_default().to_owned();
                 let value = item
                     .as_object_mut()
@@ -117,7 +155,7 @@ fn assemble(records: &[Value], route: Option<&planning::Route>) -> Result<Value,
     }
     if !issues.is_empty() {
         issues.push("请一次替换以上位置的完整记录对象，保留其余记录。".into());
-        return Err(issues.join("\n"));
+        return Err(issues.join("\n").into());
     }
     if !finished
         || !(2..=24).contains(&count)
@@ -126,14 +164,30 @@ fn assemble(records: &[Value], route: Option<&planning::Route>) -> Result<Value,
             .iter()
             .any(|p| p.chapters.is_empty() || p.chapters.iter().any(|c| c.articles.is_empty()))
     {
-        return Err("记录不完整。每编须含章，每章须含文章，全书 2–24 篇，末行为 {\"record\":\"end\"}。请补齐后提交完整记录。".into());
+        return Err("记录不完整。每编须含章，每章须含文章，全书 2–24 篇，末行为 {\"record\":\"end\"}。请补齐后提交完整记录。".to_owned().into());
     }
     if planning {
         let plan = Plan { outline, stages };
+        if let Some(i) = records.iter().position(|row| row["record"] == "article") {
+            if records[i]["stages"]
+                .as_array()
+                .is_some_and(|s| !s.iter().any(|v| v == "entry"))
+            {
+                let message = "第一篇 stages 必须包含 entry，保留其余已覆盖环节".to_string();
+                return Err(Rejection {
+                    message: message.clone(),
+                    issues: vec![FieldIssue {
+                        path: format!("/records/{i}/stages"),
+                        code: "entry".into(),
+                        message,
+                    }],
+                });
+            }
+        }
         plan.validate()?;
         return Ok(json!({"_outline_plan":plan}));
     }
-    serde_json::to_value(outline).map_err(|e| e.to_string())
+    serde_json::to_value(outline).map_err(|e| e.to_string().into())
 }
 
 const BATCH: usize = 4;
@@ -153,36 +207,71 @@ struct Plan {
 
 impl Plan {
     fn validate(&self) -> Result<(), String> {
-        let mut earlier = HashSet::new();
+        let mut keys = HashSet::new();
+        let mut errors = Vec::new();
         let mut missing = BTreeSet::from(COVERAGE_STAGES);
         for (i, article) in outline_articles(&self.outline).enumerate() {
             let id = &article.key;
-            check_article_plan(article, &earlier)?;
-            if !key(id) || !earlier.insert(id) || article.coverage.is_some() {
-                return Err(format!(
+            if !key(id) || !keys.insert(id) || article.coverage.is_some() {
+                errors.push(format!(
                     "规划阶段文章 {id} 必须有唯一合法 key，实验放到下一步填写"
                 ));
             }
-            let stages = self
-                .stages
-                .get(id)
-                .filter(|s| valid_stages(s))
-                .ok_or_else(|| format!("{id} 缺少有效 stages"))?;
+            let Some(stages) = self.stages.get(id).filter(|s| valid_stages(s)) else {
+                errors.push(format!("{id} 缺少有效 stages"));
+                continue;
+            };
             for stage in stages {
                 if stage != "entry" || i == 0 {
                     missing.remove(stage.as_str());
                 }
             }
         }
-        if !(2..=24).contains(&earlier.len())
-            || earlier.len() != self.stages.len()
-            || !missing.is_empty()
+        if !(2..=24).contains(&keys.len()) || keys.len() != self.stages.len() || !missing.is_empty()
         {
-            return Err(format!(
+            errors.push(format!(
                 "每篇必须指定 stages，全书 2–24 篇，第一篇含 entry，缺少环节 {missing:?}"
             ));
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+}
+
+// Models sometimes put contrast beside coverage. Move only unambiguous
+// fields before staging, so patch pointers and persisted responses agree.
+pub(crate) fn normalize_batch(batch: &mut Value) {
+    let Some(rows) = batch.get_mut("articles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        let Some(fields) = row.as_object_mut() else {
+            continue;
+        };
+        for key in ["contrast", "case_id"] {
+            if fields
+                .get("coverage")
+                .and_then(Value::as_object)
+                .is_some_and(|c| !c.contains_key(key))
+            {
+                if let Some(value) = fields.remove(key) {
+                    fields.get_mut("coverage").unwrap()[key] = value;
+                }
+            }
+        }
+        if fields
+            .get("coverage")
+            .and_then(|c| c.get("contrast"))
+            .and_then(Value::as_object)
+            .is_some_and(|c| !c.contains_key("case_id"))
+        {
+            if let Some(id) = fields.remove("contrast_case_id") {
+                fields.get_mut("coverage").unwrap()["contrast"]["case_id"] = id;
+            }
+        }
     }
 }
 
@@ -209,7 +298,11 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    pub(crate) fn start(cwd: &Path, raw: &str, survey: &str) -> Result<Option<Self>, String> {
+    pub(crate) fn start(
+        cwd: &Path,
+        raw: &str,
+        survey: &str,
+    ) -> Result<Option<Self>, crate::workflow::revision::Rejection> {
         let Ok(mut value) = decode::<Value>(raw) else {
             return Ok(None);
         };
@@ -326,50 +419,87 @@ impl Draft {
         )
     }
 
-    fn checked(&self, response: &str) -> Result<Vec<Coverage>, String> {
+    fn checked(&self, response: &str) -> Result<Vec<Coverage>, Rejection> {
         let details: Details = decode(response)?;
         if details.articles.len() != self.current().count() {
-            return Err("articles 必须按顺序覆盖本批所有文章且不能包含其他文章".into());
+            return Err(
+                String::from("articles 必须按顺序覆盖本批所有文章且不能包含其他文章").into(),
+            );
         }
         let mut result = Vec::new();
-        for (article, detail) in self.current().zip(details.articles) {
+        let mut issues = Vec::new();
+        let mut report = |i: usize, field: &str, message: String| {
+            issues.push(FieldIssue {
+                path: format!("/articles/{i}/{}", field.replace('.', "/")),
+                code: "experiment".into(),
+                message,
+            });
+        };
+        for (i, (article, detail)) in self.current().zip(details.articles).enumerate() {
             if detail.key != article.key {
-                return Err(format!("需要文章 {}，收到 {}", article.key, detail.key));
+                return Err(format!("需要文章 {}，收到 {}", article.key, detail.key).into());
             }
             let mut item = json!(article);
             item["coverage"] = detail.coverage;
             if let Some(route) = &self.survey.route {
                 route.expand_draft_experiment(&mut item);
             }
-            let coverage: Coverage = serde_json::from_value(item["coverage"].take())
-                .map_err(|e| format!("{} coverage: {e}", article.key))?;
-            if coverage.stages != self.plan.stages[&article.key]
-                || (coverage.stages.iter().any(|s| s == "branch") && coverage.contrast.is_none())
-            {
-                return Err(format!(
-                    "{} 须沿用原 stages，branch 须有 contrast",
-                    article.key
-                ));
+            let coverage: Coverage = match serde_json::from_value(item["coverage"].take()) {
+                Ok(c) => c,
+                Err(e) => {
+                    report(i, "coverage", format!("{} coverage: {e}", article.key));
+                    continue;
+                }
+            };
+            let stages = &self.plan.stages[&article.key];
+            if coverage.stages != *stages {
+                report(
+                    i,
+                    "coverage.stages",
+                    format!("{} 须沿用原 stages {stages:?}", article.key),
+                );
+            }
+            if stages.iter().any(|s| s == "branch") && coverage.contrast.is_none() {
+                report(
+                    i,
+                    "coverage",
+                    format!("{} branch 须有 coverage.contrast", article.key),
+                );
             }
             let mut filled = article.clone();
             filled.coverage = Some(coverage);
-            result.push(filled);
+            result.push((i, filled));
         }
-        validate_experiment_articles(
+        // Already accepted articles seed uniqueness checks but cannot be edited.
+        experiment_errors(
             outline_articles(&self.plan.outline)
                 .take(self.completed)
-                .chain(&result),
+                .enumerate()
+                .chain(result.iter().map(|(i, a)| (self.completed + i, a))),
             Some(&self.survey),
-        )?;
-        Ok(result.into_iter().filter_map(|a| a.coverage).collect())
+            |i, field, message| {
+                if i >= self.completed {
+                    report(i - self.completed, field, message);
+                }
+            },
+        );
+        if !issues.is_empty() {
+            let message = issues
+                .iter()
+                .map(|i| i.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(Rejection { message, issues });
+        }
+        Ok(result.into_iter().filter_map(|(_, a)| a.coverage).collect())
     }
 
-    pub(crate) fn check(&self, response: &str) -> Result<(), String> {
+    pub(crate) fn check(&self, response: &str) -> Result<(), Rejection> {
         self.checked(response).map(drop)
     }
 
     pub(crate) fn apply(&mut self, response: &str) -> Result<bool, String> {
-        let values = self.checked(response)?;
+        let values = self.checked(response).map_err(|e| e.message)?;
         let articles = self
             .plan
             .outline
@@ -448,7 +578,7 @@ mod tests {
             items.push(item);
         }
         rows.push(json!({"record":"end"}));
-        let raw = assemble(&rows, None).unwrap().to_string();
+        let raw = assemble(&rows, None, &[]).unwrap().to_string();
         let start = || Draft::start(cwd, &raw, &survey).unwrap().unwrap();
         let mut draft = start();
         draft
@@ -457,6 +587,21 @@ mod tests {
         assert!(!draft.prompt(cwd).contains("argument_paths"));
         let first = json!({"articles":items[..4]}).to_string();
         let last = json!({"articles":items[4..]}).to_string();
+        let mut bad: Value = serde_json::from_str(&first).unwrap();
+        bad["articles"][0]["coverage"]["observe"] = json!("only english");
+        bad["articles"][1]["coverage"]["condition"] = json!("条件\n换行");
+        bad["articles"][2]["coverage"]["contrast"]["observe"] = json!("查看第2步输出");
+        bad["articles"][3]["coverage"]["stages"] = json!(["result"]);
+        let failure = draft.check(&bad.to_string()).unwrap_err();
+        let paths: Vec<_> = failure.issues.iter().map(|issue| issue.path.as_str()).collect();
+        for path in ["/articles/0/coverage/observe", "/articles/1/coverage/condition",
+            "/articles/2/coverage/contrast/observe", "/articles/3/coverage/stages"] {
+            assert!(paths.contains(&path), "{paths:?}");
+        }
+        let mut operators: Value = serde_json::from_str(&first).unwrap();
+        operators["articles"][0]["coverage"]["observe"] = json!("按 ncached_max >> lg_fill_div 计算，检查 bin->slabcur 和 size <= MAX 及 n > 0，核对 a<b && c>d");
+        draft.check(&operators.to_string()).unwrap();
+        assert_eq!(draft.completed, 0);
         assert!(draft.apply(&last).is_err());
         assert!(draft.apply(&first.replace("page-3", "page-4")).is_err());
         assert!(draft.apply(&first.replace("branch", "result")).is_err());
@@ -475,6 +620,6 @@ mod tests {
         assert_eq!(outline_articles(&book).count(), 5);
         assert!(outline_articles(&book).all(|a| a.coverage.is_some()));
         rows[3]["stages"] = json!(["state"]);
-        assert!(assemble(&rows, None).is_err());
+        assert!(assemble(&rows, None, &[]).is_err());
     }
 }

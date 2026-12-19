@@ -76,6 +76,7 @@ pub mod learn_facts;
 pub mod learn_novice;
 pub mod md_lint;
 pub mod mermaid_lint;
+mod model_breaker;
 pub mod model_resolver;
 /// 大纲文档：任务树的第二权威（结构与叙述），靠 node id 与看板对齐。
 pub mod outline;

@@ -6999,7 +6999,7 @@ fn format_workflow_tool_hint(available: Vec<(String, String)>) -> String {
     };
     format!(
         "Run a named multi-role workflow. Available workflows (sorted, including custom workflows from the workflow editor):\n{list}\n{index}\
-         \n**分派前先想流程**。When to use: a task that fits a fixed multi-role pipeline. Pick the workflow whose deliverable landing matches what the user asked for (each workflow declares its landing point — marked with「落点：」— in its description). **按交付物落点，不按话题词** — do not pick by topic word; match landing point to landing point. If the user asks for multiple deliverables with different landing points, call workflow multiple times in the same round — one call per deliverable. **几个不同落点，就发几个 workflow 调用**. **调用后立即返回后台 job**：workflow 工具只负责启动并返回 running；不要等待工具结果，也不要在同一轮重复调用同一 name+topic。通过 WorkflowStarted/WorkflowStep/WorkflowFinished 事件观察进度，最终摘要也从事件流读取；如果最终 status=failed，使用事件里的 wf_id 以 resume 参数续跑。\n\
+         \n**分派前先想流程**。When to use: a task that fits a fixed multi-role pipeline. Pick the workflow whose deliverable landing matches what the user asked for (each workflow declares its landing point — marked with「落点：」— in its description). **按交付物落点，不按话题词** — do not pick by topic word; match landing point to landing point. If the user asks for multiple deliverables with different landing points, call workflow multiple times in the same round — one call per deliverable. **几个不同落点，就发几个 workflow 调用**. **调用后立即返回后台 job**：workflow 工具只返回提交回执，不能据此断言正在运行或成功；不要等待工具结果，也不要在同一轮重复调用同一 name+topic。通过 WorkflowStarted/WorkflowStep/WorkflowFinished 事件观察进度，最终摘要也从事件流读取；如果最终 status=failed，续跑时只传 name 和事件里的 wf_id（resume），省略 topic。\n\
          \nHow to pick (the only rule — match by deliverable landing, not by topic word):\n\
          1. Write down where the user's deliverable finally lands — task board entry / a specific file / a conclusion in the conversation / a code change.\n\
          2. 先在「落点速查」表里对号——表是按各流程自声明的落点自动汇聚的；只有表里对不上时，才通读上方完整描述按「落点：」逐字比对。\n\
@@ -11123,6 +11123,30 @@ fn next_workflow_start_id(name: &str) -> String {
     )
 }
 
+// A manager may request a resume, but cannot repurpose an existing
+// checkpoint by inserting repair instructions into its task identity.
+fn workflow_tool_topic(
+    cwd: &std::path::Path,
+    name: &str,
+    topic: String,
+    resume: Option<&str>,
+) -> Result<String, String> {
+    let Some(id) = resume else { return Ok(topic) };
+    let saved = crate::workflow::load_checkpoint(cwd, id)?;
+    if saved.workflow_name != name {
+        return Err(format!(
+            "断点 {id} 属于 {}，不能用于 {name}",
+            saved.workflow_name
+        ));
+    }
+    if !topic.trim().is_empty() && topic != saved.topic {
+        return Err(format!(
+            "未启动续跑。断点 {id} 的 topic 不可更改，请只传 name 和 resume。"
+        ));
+    }
+    Ok(saved.topic)
+}
+
 async fn register_workflow_tool(
     tm: &Arc<dyn latte_rs_agent_tools::types::ToolManager>,
     merged: &AgentConfig,
@@ -11186,7 +11210,7 @@ async fn register_workflow_tool(
             }),
             ("topic".into(), ToolInputProperty {
                 property_type: PropertyType::String,
-                description: Some("The task/topic the workflow should work on. May be omitted/empty when 'resume' is given (falls back to the checkpointed topic)".into()),
+                description: Some("The task/topic the workflow should work on. Omit on resume. The checkpoint owns the original topic. Never put corrections in topic.".into()),
                 enum_values: None,
                 minimum: None,
                 maximum: None,
@@ -11271,6 +11295,7 @@ async fn register_workflow_tool(
                 ));
             }
 
+            let topic = workflow_tool_topic(&cwd, &name, topic, resume.as_deref()).map_err(tool_err)?;
             // 派发幂等：同身份流水线正在跑就拒。**不**缓存已完成的
             // workflow —— 同一 topic 再跑一遍常常是有意的（改了配置、
             // 想要新一版方案），而且 workflow 有真实副作用，复用旧
@@ -11354,11 +11379,11 @@ async fn register_workflow_tool(
             });
 
             Ok(serde_json::json!({
-                "started": true,
-                "status": "running",
+                "accepted": true,
+                "status": "submitted",
                 "name": response_name,
                 "topic": response_topic,
-                "note": "workflow 已转入后台；请观察 WorkflowStarted/WorkflowStep/WorkflowFinished，不要重复启动同一 topic。"
+                "note": "仅确认已提交。运行结果以 WorkflowFinished 为准，未收到终态时只能报告已提交，不要重复启动。"
             }))
         })
     });
@@ -12807,6 +12832,25 @@ pub(crate) mod tests {
         assert!(empty.contains("没有可用 workflow"), "hint: {empty}");
     }
 
+    #[test]
+    fn workflow_tool_validates_identity_before_background_dispatch() {
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = crate::workflow::checkpoint_dir(cwd.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "wf-code2book-1234";
+        std::fs::write(dir.join(format!("{id}.jsonl")), format!(
+            r#"{{"type":"meta","wf_id":"{id}","workflow_name":"code2book","topic":"原任务","started_at":1}}"#
+        )).unwrap();
+        let resolve =
+            |name, topic: &str| workflow_tool_topic(cwd.path(), name, topic.into(), Some(id));
+        assert_eq!(resolve("code2book", "").unwrap(), "原任务");
+        assert_eq!(resolve("code2book", "原任务").unwrap(), "原任务");
+        assert!(resolve("code2book", "新任务")
+            .unwrap_err()
+            .contains("未启动"));
+        assert!(resolve("book_outline", "").is_err());
+    }
+
     /// workflow 工具 schema 必须暴露可选的 `resume` 参数（断点续跑
     /// 入口），且 `topic` 不再必填（resume 时用 checkpoint 的 topic）。
     #[tokio::test]
@@ -13280,6 +13324,7 @@ pub(crate) mod tests {
             cost_per_million_input: None,
             cost_per_million_output: None,
             tier: Some("standard".into()),
+            retry_policy: Default::default(),
             timeout_secs: None,
         };
         let role_with = |id: &str, tools: Vec<String>| RoleTemplate {
@@ -13453,6 +13498,7 @@ pub(crate) mod tests {
             cost_per_million_input: None,
             cost_per_million_output: None,
             tier: Some("standard".into()),
+            retry_policy: Default::default(),
             timeout_secs: None,
         };
         let merged = AgentConfig {
@@ -14650,6 +14696,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -14824,6 +14871,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -16510,6 +16558,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -16900,6 +16949,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -17028,6 +17078,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -17178,6 +17229,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -17393,6 +17445,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -17973,6 +18026,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18131,6 +18185,7 @@ pub(crate) mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18305,6 +18360,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18515,6 +18571,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18695,6 +18752,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: Some(1),
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18838,6 +18896,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -18985,6 +19044,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -19162,6 +19222,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -19992,6 +20053,7 @@ require = ["永远不可能出现的验收字符串"]
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -21797,6 +21859,7 @@ int other(int (*target)(void)) {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -21989,6 +22052,7 @@ int other(int (*target)(void)) {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
@@ -22143,6 +22207,7 @@ int other(int (*target)(void)) {
                         cost_per_million_input: None,
                         cost_per_million_output: None,
                         tier: Some("standard".into()),
+                        retry_policy: Default::default(),
                         timeout_secs: None,
                     }],
                     tiers: Some(std::collections::HashMap::from([
@@ -22367,6 +22432,7 @@ int other(int (*target)(void)) {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("standard".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([

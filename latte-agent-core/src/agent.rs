@@ -351,6 +351,45 @@ impl<'a> ChainTrace<'a> {
     }
 }
 
+// One logical completion, including stream restarts and backoff. A different
+// payload (next tool turn, correction or fresh dispatch) gets a clean slate.
+#[derive(Default)]
+struct RequestRejections(std::collections::HashMap<String, String>);
+
+impl RequestRejections {
+    fn record(&mut self, model: &latte_ai::models::Model, error: &AiError) -> String {
+        let detail = if crate::credentials::mark_missing(model, error) {
+            format!(
+                "{REQUEST_REJECTED_PREFIX}：模型 ID 不存在，已摘除该模型。{}",
+                brief_model_error(error)
+            )
+        } else {
+            failure_detail(error)
+        };
+        self.0
+            .insert(crate::credentials::deployment_key(model), detail.clone());
+        detail
+    }
+
+    fn reason(&self, mc: &ModelClient) -> Option<String> {
+        if let Some(msg) = crate::billing::blocked(&mc.model) {
+            return Some(format!("{}：{msg}", crate::billing::BILLING_FAILURE_PREFIX));
+        }
+        if let Some(msg) = crate::credentials::blocked(&mc.model) {
+            return Some(format!(
+                "{}：{msg}",
+                crate::credentials::CREDENTIAL_FAILURE_PREFIX
+            ));
+        }
+        if let Some(msg) = self.0.get(&crate::credentials::deployment_key(&mc.model)) {
+            return Some(msg.clone());
+        }
+        crate::credentials::missing(&mc.model).then(|| {
+            format!("{REQUEST_REJECTED_PREFIX}：模型 ID 不存在，已摘除该模型（本轮未发请求）")
+        })
+    }
+}
+
 // ─── ModelClient ──────────────────────────────────────────────────────────
 
 /// A single model in an agent's fallback chain, with its own cooldown
@@ -385,6 +424,8 @@ impl ModelClient {
     fn is_available(&self) -> bool {
         if crate::billing::blocked(&self.model).is_some()
             || crate::credentials::blocked(&self.model).is_some()
+            || crate::credentials::missing(&self.model)
+            || crate::model_breaker::remaining(&self.model).is_some()
         {
             return false;
         }
@@ -395,14 +436,9 @@ impl ModelClient {
     }
     /// Time remaining until the cooldown elapses, if any.
     fn cooldown_remaining(&self) -> Option<Duration> {
-        let until_opt = *self.cooldown_until.lock();
-        let until = until_opt?;
-        let now = Instant::now();
-        if until <= now {
-            None
-        } else {
-            Some(until - now)
-        }
+        let local = self.cooldown_until.lock()
+            .and_then(|until| until.checked_duration_since(Instant::now()));
+        local.max(crate::model_breaker::remaining(&self.model))
     }
 
     /// Mark this model as unavailable for the given duration.
@@ -575,7 +611,7 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
     ) -> AgentResult<Completion> {
-        self.chat_with_budget(messages, params, wait, None, ChainTrace::default(), RequestMeter::default()).await
+        self.chat_with_budget(messages, params, wait, None, &mut RequestRejections::default(), ChainTrace::default(), RequestMeter::default()).await
     }
 
     pub(crate) async fn chat_metered(
@@ -586,7 +622,7 @@ impl Agent {
         ceiling: Option<u64>,
     ) -> AgentResult<Completion> {
         self.chat_with_budget(
-            messages, Some(params), WaitPolicy::NoWait, None, ChainTrace::default(),
+            messages, Some(params), WaitPolicy::NoWait, None, &mut RequestRejections::default(), ChainTrace::default(),
             RequestMeter { budget, ceiling },
         ).await
     }
@@ -597,6 +633,7 @@ impl Agent {
         params: Option<&GenerateParams>,
         wait: WaitPolicy,
         budget: Option<&DispatchTimeBudget>,
+        rejected: &mut RequestRejections,
         mut trace: ChainTrace<'_>,
         meter: RequestMeter<'_>,
     ) -> AgentResult<Completion> {
@@ -607,21 +644,9 @@ impl Agent {
         let start = budget.map_or(0, DispatchTimeBudget::chain_start);
         let mut previous: Option<&str> = None;
         for mc in self.model_chain.iter().skip(start) {
-            if let Some(msg) = crate::billing::blocked(&mc.model) {
-                // 账户没钱：本进程内所有模型链都跳过它，不发请求。
+            if let Some(reason) = rejected.reason(mc) {
                 tried.push(mc.model.id.clone());
-                failures.push((
-                    mc.model.id.clone(),
-                    format!("{}：{msg}", crate::billing::BILLING_FAILURE_PREFIX),
-                ));
-                continue;
-            }
-            if let Some(msg) = crate::credentials::blocked(&mc.model) {
-                tried.push(mc.model.id.clone());
-                failures.push((
-                    mc.model.id.clone(),
-                    format!("{}：{msg}", crate::credentials::CREDENTIAL_FAILURE_PREFIX),
-                ));
+                failures.push((mc.model.id.clone(), reason));
                 continue;
             }
             if !mc.is_available() {
@@ -657,6 +682,7 @@ impl Agent {
                 result = attempt.chat(&mc.client, messages, p, budget) => result,
                 message = response_progress_timeout(budget, &self.model_chain, meter, reserved, true) => Err(AiError::Stream(message)),
             };
+            crate::model_breaker::record(&mc.model, result.as_ref().err());
             match result {
                 Ok(c) => {
                     if let Some(reason) = completion_rejection_reason(&c) {
@@ -710,6 +736,10 @@ impl Agent {
                         ));
                         continue;
                     }
+                    if is_request_rejection(&e) {
+                        failures.push((mc.model.id.clone(), rejected.record(&mc.model, &e)));
+                        continue;
+                    }
                     failures.push((mc.model.id.clone(), failure_detail(&e)));
                     if let Some(cd) = cooldown_for_error(&e) {
                         mc.set_cooldown(cd);
@@ -725,7 +755,7 @@ impl Agent {
 
         // Every model in the chain is either on cooldown or just failed
         // with a retryable error.
-        let earliest = self.retry_after();
+        let earliest = self.retry_after(rejected, budget);
 
         if wait == WaitPolicy::WaitAndRetry {
             if let Some(d) = earliest {
@@ -733,9 +763,11 @@ impl Agent {
                     budget.admit(d, "model/cooldown", failures.iter().map(|(model, failure)| format!("{model}: {failure}")).collect::<Vec<_>>().join("；"))?;
                 }
                 tokio::time::sleep(d).await;
-                if let Some(mc) = self.model_chain.iter().find(|mc| mc.is_available()) {
+                if let Some(mc) = self.model_chain.iter().find(|mc| rejected.reason(mc).is_none() && mc.is_available()) {
                     let attempt = meter.admit(budget, messages, p).await?;
-                    match attempt.chat(&mc.client, messages, p, budget).await {
+                    let result = attempt.chat(&mc.client, messages, p, budget).await;
+                    crate::model_breaker::record(&mc.model, result.as_ref().err());
+                    match result {
                         Ok(c) => {
                             if let Some(reason) = completion_rejection_reason(&c) {
                                 mc.set_cooldown(Duration::from_secs(5));
@@ -757,7 +789,9 @@ impl Agent {
                                 mc.set_cooldown(cd);
                             }
                             tried.push(mc.model.id.clone());
-                            let failure = if crate::credentials::is_auth_error(&e) {
+                            let failure = if is_request_rejection(&e) {
+                                rejected.record(&mc.model, &e)
+                            } else if crate::credentials::is_auth_error(&e) {
                                 format!(
                                     "{}：{}",
                                     crate::credentials::CREDENTIAL_FAILURE_PREFIX,
@@ -770,7 +804,7 @@ impl Agent {
                         }
                     }
                 }
-                let new_earliest = self.retry_after();
+                let new_earliest = self.retry_after(rejected, budget);
                 return Err(AgentError::ModelsUnavailable {
                     tried,
                     failures,
@@ -799,7 +833,7 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
     ) -> AgentResult<tokio::sync::mpsc::Receiver<StreamEvent>> {
-        self.chat_stream_with_budget(messages, params, None, ChainTrace::default(), RequestMeter::default())
+        self.chat_stream_with_budget(messages, params, None, &mut RequestRejections::default(), ChainTrace::default(), RequestMeter::default())
             .await.map(|(rx, _)| rx)
     }
 
@@ -808,6 +842,7 @@ impl Agent {
         messages: &[Message],
         params: Option<&GenerateParams>,
         budget: Option<&DispatchTimeBudget>,
+        rejected: &mut RequestRejections,
         mut trace: ChainTrace<'_>,
         meter: RequestMeter<'_>,
     ) -> AgentResult<(tokio::sync::mpsc::Receiver<StreamEvent>, ModelAttempt)> {
@@ -818,20 +853,9 @@ impl Agent {
         let start = budget.map_or(0, DispatchTimeBudget::chain_start);
         let mut previous: Option<&str> = None;
         for mc in self.model_chain.iter().skip(start) {
-            if let Some(msg) = crate::billing::blocked(&mc.model) {
+            if let Some(reason) = rejected.reason(mc) {
                 tried.push(mc.model.id.clone());
-                failures.push((
-                    mc.model.id.clone(),
-                    format!("{}：{msg}", crate::billing::BILLING_FAILURE_PREFIX),
-                ));
-                continue;
-            }
-            if let Some(msg) = crate::credentials::blocked(&mc.model) {
-                tried.push(mc.model.id.clone());
-                failures.push((
-                    mc.model.id.clone(),
-                    format!("{}：{msg}", crate::credentials::CREDENTIAL_FAILURE_PREFIX),
-                ));
+                failures.push((mc.model.id.clone(), reason));
                 continue;
             }
             if !mc.is_available() {
@@ -868,6 +892,7 @@ impl Agent {
                 }
                 Err(e) => {
                     attempt.failed(&e);
+                    crate::model_breaker::record(&mc.model, Some(&e));
                     trace.record_chat_timeout(budget, &e);
                     trace.failed(&mc.model.id, &e);
                     tried.push(mc.model.id.clone());
@@ -895,6 +920,10 @@ impl Agent {
                         ));
                         continue;
                     }
+                    if is_request_rejection(&e) {
+                        failures.push((mc.model.id.clone(), rejected.record(&mc.model, &e)));
+                        continue;
+                    }
                     failures.push((mc.model.id.clone(), failure_detail(&e)));
                     if let Some(cd) = cooldown_for_error(&e) {
                         mc.set_cooldown(cd);
@@ -908,17 +937,17 @@ impl Agent {
         Err(AgentError::ModelsUnavailable {
             tried,
             failures,
-            next_retry_in: self.retry_after(),
+            next_retry_in: self.retry_after(rejected, budget),
         })
     }
 
-    fn retry_after(&self) -> Option<Duration> {
+    fn retry_after(&self, rejected: &RequestRejections, budget: Option<&DispatchTimeBudget>) -> Option<Duration> {
         self.model_chain
             .iter()
-            .filter(|mc| {
-                crate::billing::blocked(&mc.model).is_none()
-                    && crate::credentials::blocked(&mc.model).is_none()
-            })
+            .filter(|mc| rejected.reason(mc).is_none())
+            // A timeout handoff parks its source for the rest of the dispatch.
+            // That is not a retry opportunity for a rejected fallback.
+            .filter(|mc| budget.and_then(|b| b.progress_timeout.get()) != Some(&mc.model.id))
             .filter_map(ModelClient::cooldown_remaining)
             .min()
     }
@@ -950,9 +979,7 @@ impl Agent {
 
     /// 把**当前正在服务这一路流**的模型置入冷却，返回它的 id。
     ///
-    /// 用途：连接**已经建立成功**、但第一个事件就是 `HttpError` / `Error`
-    /// 的场景（实测 glm-5.3 中转站的 400）。不冷却的话下一次重开流还会选中
-    /// 同一个模型，永远换不掉，模型链形同虚设。
+    /// 流建立后遇到暂时性错误时使用，确定性拒绝由 RequestRejections 跟踪。
     pub fn cooldown_serving_model(&self, cd: Duration) -> Option<String> {
         let mc = self.serving_model()?;
         mc.set_cooldown(cd);
@@ -1814,6 +1841,20 @@ fn brief_model_error(e: &AiError) -> String {
     if s.chars().count() <= CAP {
         return s;
     }
+    // Keep the provider's reason ahead of JSON metadata when space is limited.
+    let s = match e {
+        AiError::Api { status, message } => serde_json::from_str::<serde_json::Value>(message)
+            .ok()
+            .and_then(|v| {
+                let reason = v.pointer("/error/message").or_else(|| v.get("message"))?.as_str()?;
+                Some(format!("API error: {status} - {reason}"))
+            })
+            .unwrap_or(s),
+        _ => s,
+    };
+    if s.chars().count() <= CAP {
+        return s;
+    }
     let cut: String = s.chars().take(CAP).collect();
     format!("{cut}…")
 }
@@ -1835,9 +1876,8 @@ const REQUEST_REJECTED_PREFIX: &str = "请求被拒（payload/模型 id 类 4xx�
 /// 408/409（超时/冲突，可自愈）、429（限流，可自愈），以及上下文超窗
 /// （另有压缩恢复路径）。
 ///
-/// **不**把这类错误从 fallback 链上摘掉：换模型仍可能过（不同 vendor 的
-/// 校验松紧差别很大），所以 `cooldown_for_error` 照样给它冷却、让链继续
-/// 走，只在「全链都失败之后」禁止自动重试。
+/// 仅排除本次请求中拒绝它的模型，其他模型仍可接手。只有确认模型不存在
+/// 才跨请求摘除，避免一条格式错误的消息影响其他角色。
 fn is_request_rejection(e: &AiError) -> bool {
     match e {
         AiError::Api { status, message } => {
@@ -1900,18 +1940,8 @@ fn cooldown_for_error(e: &AiError) -> Option<Duration> {
             // 给一个远超正常会话时长的冷却，等价于"本次会话内摘掉它"，
             // 但不需要改配置、也不会永久禁用（新进程重新试一次）。
             402 => Some(Duration::from_secs(24 * 3600)),
-            // 4xx (other than 429/402)：确定性拒绝——「这个模型 id 在这家
-            // 不存在」或「这份 payload 这个模型不收」。**仍然给冷却**，因为
-            // 冷却在这里的作用是「本轮跳过它、让 fallback 链继续走」（链上
-            // 下一个模型的校验松紧可能完全不同），不是「过一会儿重试」。
-            // 返回 `None` 会让调用方直接 `return Err`，链上一个模型都不再
-            // 咨询（`chat` / `chat_stream` / `try_stream_fallback` 三处都是
-            // 这个语义）。
-            //
-            // 「过一会儿重试」这件事由 `REQUEST_REJECTED_PREFIX` +
-            // `failures_are_all_request_rejected` 在暂停层关掉：重发同一份
-            // payload 的结果是确定的，退避重试只会把原因埋掉。
-            400..=499 => Some(Duration::from_secs(60)),
+            408 | 409 => Some(Duration::from_secs(60)),
+            400..=499 => None,
             // Anything else (3xx redirects we don't auto-follow, 6xx
             // exotic) — also retryable, very long cooldown.
             _ => Some(Duration::from_secs(30)),
@@ -2795,7 +2825,7 @@ fn model_failures_summary(e: &AgentError) -> String {
             };
             match next_retry_in {
                 // 全链都是不会自愈的失败：暂停层已经不会自动退避（见
-                // `pause_wait_model_unavailable`），这里就别再承诺
+                // `pause_model_chain`），这里就别再承诺
                 // 「Ns 后可自动重试」——否则日志自相矛盾。
                 Some(d) if !failures_all_non_healing(failures) => {
                     format!("{f}（{}s 后可自动重试）", d.as_secs())
@@ -4602,10 +4632,12 @@ impl AgentRunner {
         self
     }
 
-    async fn wait_for_model_retry(&self, error: &AgentError, attempt: u32) -> AgentResult<bool> {
-        if let (Some(budget), AgentError::ModelsUnavailable { next_retry_in: Some(delay), .. }) =
+    async fn wait_for_model_retry(&self, error: &AgentError, attempt: u32, rejected: &mut RequestRejections) -> AgentResult<bool> {
+        if let (Some(budget), AgentError::ModelsUnavailable { next_retry_in, failures, .. }) =
             (&self.dispatch_deadline, error)
         {
+            let Some(delay) = next_retry_in else { return Ok(false) };
+            if failures_all_non_healing(failures) { return Ok(false); }
             if attempt >= auto_pause_max_retries() {
                 return Ok(false);
             }
@@ -4614,7 +4646,7 @@ impl AgentRunner {
             tokio::time::sleep(delay).await;
             return Ok(true);
         }
-        Ok(self.pause_wait_model_unavailable(error, attempt).await)
+        Ok(self.pause_model_chain(error, attempt, rejected).await)
     }
 
     /// 模型全链不可用（`ModelsUnavailable`）时的自动暂停。
@@ -4643,7 +4675,7 @@ impl AgentRunner {
     /// 试，人仍可随时点 ▶ 抢先继续；退避次数用尽、或 cooldown 为
     /// `None`（失败不可重试，如鉴权错误——重试一万次也是 401）→ 退回
     /// 无上限 park 等人工。
-    async fn pause_wait_model_unavailable(&self, e: &AgentError, attempt: u32) -> bool {
+    async fn pause_model_chain(&self, e: &AgentError, attempt: u32, rejected: &mut RequestRejections) -> bool {
         let Some(gate) = self.agent_pause_gate.clone() else {
             return false;
         };
@@ -4756,6 +4788,10 @@ impl AgentRunner {
         // 人工继续表示用户已处理账户问题：余额与鉴权摘除都放行一次
         // 重新探测。配置热更新换 key 时即使不清也会因指纹变化自动放行。
         if resumed && manual {
+            rejected.0.clear();
+            for mc in &self.agent.model_chain {
+                crate::credentials::clear_missing(&mc.model);
+            }
             if !billing.is_empty() {
                 let n = crate::billing::clear_all();
                 tracing::info!(
@@ -5426,6 +5462,7 @@ impl AgentRunner {
         err: &AiError,
         streamed_any: bool,
         fallbacks: &mut u8,
+        rejected: &mut RequestRejections,
         max: u8,
         meta: &crate::trace::TraceMeta,
     ) -> Option<(String, Option<String>)> {
@@ -5436,13 +5473,19 @@ impl AgentRunner {
             self.agent.mark_serving_billing(err)?
         } else if crate::credentials::is_auth_error(err) {
             self.agent.mark_serving_credentials(err)?
+        } else if is_request_rejection(err) {
+            let mc = self.agent.serving_model()?;
+            rejected.record(&mc.model, err);
+            mc.model.id.clone()
         } else {
             let cd = cooldown_for_error(err)?;
             self.agent.cooldown_serving_model(cd)?
         };
         let to = self.dispatch_deadline.as_ref()
             .and_then(|budget| budget.handoff(&self.agent.model_chain, &from))
-            .or_else(|| self.agent.next_available_model_after(&from));
+            .or_else(|| self.agent.model_chain.iter()
+                .find(|mc| mc.model.id != from && rejected.reason(mc).is_none() && mc.is_available())
+                .map(|mc| mc.model.id.clone()));
         *fallbacks += 1;
         self.sink.emit(crate::trace::TraceEvent::FallbackTriggered {
             meta: meta.refreshed(),
@@ -6578,6 +6621,7 @@ impl AgentRunner {
                 Some(p)
             };
             let token_budget = self.shared_token_budget.clone();
+            let mut rejected = RequestRejections::default();
             let meter = RequestMeter {
                 budget: token_budget.as_ref(),
                 ceiling: self.shared_token_budget_ceiling,
@@ -6593,7 +6637,7 @@ impl AgentRunner {
                 // 建立后无法链式 fallback，拿到空 Done 时整流重试，上限 2 次。
                 let mut empty_retries = 0u8;
                 // 模型全链不可用导致的自动暂停次数（同一次 model call
-                // 内累计），驱动 `pause_wait_model_unavailable` 的退避。
+                // 内累计），驱动 `pause_model_chain` 的退避。
                 let mut unavail_attempt = 0u32;
                 // 「连接建立成功、但流上还没吐出任何内容就报错」时的换模型次数。
                 //
@@ -6618,6 +6662,7 @@ impl AgentRunner {
                                 &messages,
                                 chat_params.as_ref(),
                                 self.dispatch_deadline.as_ref(),
+                                &mut rejected,
                                 trace,
                                 meter,
                             )
@@ -6630,7 +6675,7 @@ impl AgentRunner {
                             }
                             Err(e @ AgentError::ModelsUnavailable { .. }) => {
                                 let overflow = failures_include_context_overflow(&e);
-                                if !self.wait_for_model_retry(&e, unavail_attempt).await? {
+                                if !self.wait_for_model_retry(&e, unavail_attempt, &mut rejected).await? {
                                     return Err(e);
                                 }
                                 unavail_attempt = unavail_attempt.saturating_add(1);
@@ -6733,6 +6778,9 @@ impl AgentRunner {
                             Some(StreamEvent::Error(e)) => {
                                 let err = AiError::Stream(e);
                                 attempt.failed(&err);
+                                if let Some(mc) = self.agent.serving_model() {
+                                    crate::model_breaker::record(&mc.model, Some(&err));
+                                }
                                 ChainTrace::new(self.sink.as_ref(), &meta)
                                     .record_chat_timeout(self.dispatch_deadline.as_ref(), &err);
                                 if self.stops_on_workflow_timeout() && model_read_timed_out(&err) {
@@ -6753,21 +6801,19 @@ impl AgentRunner {
                                     &err,
                                     streamed_any,
                                     &mut stream_fallbacks,
+                                    &mut rejected,
                                     MAX_STREAM_FALLBACKS,
                                     &meta,
                                 ) {
                                     if next.is_none() && is_request_rejection(&err) {
-                                        // 确定性拒绝 + 链已被这一路错误冷却完：重新进
-                                        // `chat_stream` 只会看到「全在冷却」，拿到一份
-                                        // **空**的失败清单，暂停原因变成「模型不可用
-                                        // （）」——病灶全丢（实测：三个模型都被 400 拒
-                                        // 后就是这个空摘要）。直接用原始错误构造，点名
-                                        // 模型 + 原始报错；暂停层据
-                                        // `REQUEST_REJECTED_PREFIX` 不自动退避重试。
+                                        // 保留原始拒绝原因，避免下一轮丢失上游诊断。
+                                        let detail = self.agent.serving_model()
+                                            .and_then(|mc| rejected.reason(mc))
+                                            .unwrap_or_else(|| failure_detail(&err));
                                         return Err(AgentError::ModelsUnavailable {
                                             tried: vec![from.clone()],
-                                            failures: vec![(from, failure_detail(&err))],
-                                            next_retry_in: cooldown_for_error(&err),
+                                            failures: vec![(from, detail)],
+                                            next_retry_in: None,
                                         });
                                     }
                                     continue 'stream_attempt;
@@ -6777,25 +6823,26 @@ impl AgentRunner {
                             Some(StreamEvent::HttpError { status, message }) => {
                                 let err = AiError::Api { status, message };
                                 attempt.failed(&err);
+                                if let Some(mc) = self.agent.serving_model() {
+                                    crate::model_breaker::record(&mc.model, Some(&err));
+                                }
                                 if let Some((from, next)) = self.try_stream_fallback(
                                     &err,
                                     streamed_any,
                                     &mut stream_fallbacks,
+                                    &mut rejected,
                                     MAX_STREAM_FALLBACKS,
                                     &meta,
                                 ) {
                                     if next.is_none() && is_request_rejection(&err) {
-                                        // 确定性拒绝 + 链已被这一路错误冷却完：重新进
-                                        // `chat_stream` 只会看到「全在冷却」，拿到一份
-                                        // **空**的失败清单，暂停原因变成「模型不可用
-                                        // （）」——病灶全丢（实测：三个模型都被 400 拒
-                                        // 后就是这个空摘要）。直接用原始错误构造，点名
-                                        // 模型 + 原始报错；暂停层据
-                                        // `REQUEST_REJECTED_PREFIX` 不自动退避重试。
+                                        // 保留原始拒绝原因，避免下一轮丢失上游诊断。
+                                        let detail = self.agent.serving_model()
+                                            .and_then(|mc| rejected.reason(mc))
+                                            .unwrap_or_else(|| failure_detail(&err));
                                         return Err(AgentError::ModelsUnavailable {
                                             tried: vec![from.clone()],
-                                            failures: vec![(from, failure_detail(&err))],
-                                            next_retry_in: cooldown_for_error(&err),
+                                            failures: vec![(from, detail)],
+                                            next_retry_in: None,
                                         });
                                     }
                                     continue 'stream_attempt;
@@ -6810,6 +6857,9 @@ impl AgentRunner {
                         }
                     };
                     attempt.completed(&c);
+                    if let Some(mc) = self.agent.serving_model() {
+                        crate::model_breaker::record(&mc.model, None);
+                    }
                     if let Some(reason) = completion_rejection_reason(&c) {
                         // 供应商明确正常收尾但没有可交付内容时，允许同一模型
                         // 短重试两次；缺失 stop reason 是协议/传输不完整，直接
@@ -6831,6 +6881,7 @@ impl AgentRunner {
                                 &err,
                                 streamed_any,
                                 &mut stream_fallbacks,
+                                &mut rejected,
                                 MAX_STREAM_FALLBACKS,
                                 &meta,
                             )
@@ -6871,6 +6922,7 @@ impl AgentRunner {
                                 WaitPolicy::WaitAndRetry
                             },
                             self.dispatch_deadline.as_ref(),
+                            &mut rejected,
                             trace,
                             meter,
                         );
@@ -6934,7 +6986,7 @@ impl AgentRunner {
                         Ok(c) => break c,
                         Err(e @ AgentError::ModelsUnavailable { .. }) => {
                             let overflow = failures_include_context_overflow(&e);
-                            if !self.wait_for_model_retry(&e, unavail_attempt).await? {
+                            if !self.wait_for_model_retry(&e, unavail_attempt, &mut rejected).await? {
                                 return Err(e);
                             }
                             unavail_attempt = unavail_attempt.saturating_add(1);
@@ -8979,17 +9031,13 @@ mod tests {
             d >= Duration::from_secs(3600),
             "402 的冷却应远超会话时长，实际 {d:?}"
         );
-        // 对照：其余 4xx 仍是短冷却（可能是模型 id 写错，下一个模型
-        // 换个 id 格式就能成，值得快速重试）。
+        // 确定性请求错误不安排定时重试。
         for status in [400u16, 404, 422] {
             let other = cooldown_for_error(&AiError::Api {
                 status,
                 message: "bad".into(),
             });
-            assert!(
-                other.is_some_and(|o| o < Duration::from_secs(600)),
-                "status {status} 不该跟 402 一样长冷却"
-            );
+            assert!(other.is_none(), "status {status} 不应定时重试");
         }
     }
 
@@ -9014,17 +9062,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cooldown_for_non_auth_4xx_is_60s() {
-        // 确定性 4xx 的冷却**不是**「等会儿重试」的许可，而是「本轮跳过
-        // 它、让 fallback 链继续走」的机制：返回 None 会让调用方直接
-        // return Err，链上下一个模型（校验松紧不同）就没机会了。
-        // 自动重试由 `failures_are_all_request_rejected` 在暂停层关掉。
+    fn only_transient_non_auth_4xx_get_a_retry_timer() {
         for status in [400u16, 404, 408, 409, 413, 422] {
             let d = cooldown_for_error(&AiError::Api {
                 status,
                 message: "bad request".into(),
             });
-            assert_eq!(d, Some(Duration::from_secs(60)), "status={status}");
+            assert_eq!(d, matches!(status, 408 | 409).then_some(Duration::from_secs(60)), "status={status}");
         }
     }
 
@@ -9052,6 +9096,15 @@ mod tests {
         )));
         // 非 Api 错误一律不算。
         assert!(!is_request_rejection(&AiError::Stream("boom".into())));
+    }
+
+    #[test]
+    fn long_api_error_keeps_the_provider_reason() {
+        let message = serde_json::json!({
+            "error": {"code": "x".repeat(150), "message": "model does not support tools"}
+        }).to_string();
+        let detail = brief_model_error(&AiError::Api { status: 400, message });
+        assert_eq!(detail, "API error: 400 - model does not support tools");
     }
 
     #[test]
@@ -9990,6 +10043,7 @@ mod tests {
                         cost_per_million_input: Some(0.0),
                         cost_per_million_output: Some(0.0),
                         tier: None,
+                        retry_policy: Default::default(),
                         timeout_secs: None,
                     }],
                     // 显式 tier 映射：candidates_for 只认显式配置（558929f 删掉了
@@ -10057,6 +10111,7 @@ mod tests {
                 cost_per_million_input: Some(0.0),
                 cost_per_million_output: Some(0.0),
                 tier: None,
+                retry_policy: Default::default(),
                 timeout_secs: None,
             }
         }
@@ -10145,7 +10200,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(80)).await;
             g2.resume();
         });
-        let retry = runner.pause_wait_model_unavailable(&err, 0).await;
+        let retry = runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await;
         assert!(retry, "resume 后应返回 true（重试）");
         assert!(!gate.is_paused(), "resume 后门已放开");
     }
@@ -10183,7 +10238,7 @@ mod tests {
             g2.resume();
             (still_paused, reason)
         });
-        assert!(runner.pause_wait_model_unavailable(&err, 0).await);
+        assert!(runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await);
         let (still_paused, reason) = watcher.await.unwrap();
         assert!(still_paused, "余额不足不该自动退避恢复");
         assert!(
@@ -10215,7 +10270,7 @@ mod tests {
                     REQUEST_REJECTED_PREFIX
                 ),
             )],
-            // 确定性 4xx 仍然带冷却（为了走链），暂停层必须无视它。
+            // 兼容旧调用方传来的冷却时间，确定性拒绝不应自动重试。
             next_retry_in: Some(Duration::from_millis(50)),
         };
         let g2 = gate.clone();
@@ -10227,7 +10282,7 @@ mod tests {
             g2.resume();
             (still_paused, reason)
         });
-        assert!(runner.pause_wait_model_unavailable(&err, 0).await);
+        assert!(runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await);
         let (still_paused, reason) = watcher.await.unwrap();
         assert!(still_paused, "请求被拒不该自动退避恢复");
         assert!(
@@ -10282,7 +10337,7 @@ mod tests {
             g2.resume();
             (still_paused, reason)
         });
-        assert!(runner.pause_wait_model_unavailable(&err, 0).await);
+        assert!(runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await);
         let (still_paused, reason) = watcher.await.unwrap();
         assert!(still_paused, "不会自愈的混合失败不该自动退避恢复");
         assert!(
@@ -10311,7 +10366,7 @@ mod tests {
             failures: vec![],
             next_retry_in: None,
         };
-        assert!(!runner.pause_wait_model_unavailable(&err, 0).await);
+        assert!(!runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await);
     }
 
     /// 自动暂停期间原因可读（Paused 事件的数据源）。
@@ -10342,7 +10397,7 @@ mod tests {
             assert!(reason.contains("m1"), "{reason}");
             g2.resume();
         });
-        assert!(runner.pause_wait_model_unavailable(&err, 0).await);
+        assert!(runner.pause_model_chain(&err, 0, &mut RequestRejections::default()).await);
     }
 
     #[tokio::test]
@@ -10389,7 +10444,7 @@ mod tests {
         let probe = latte_ai::stream_probe::StreamProbe::default();
         let resp = probe.scope(agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::NoWait, None,
-            ChainTrace::new(&sink, &TraceMeta::test_default()), RequestMeter::default(),
+            &mut RequestRejections::default(), ChainTrace::new(&sink, &TraceMeta::test_default()), RequestMeter::default(),
         )).await
             .expect("fallback should succeed");
         assert_eq!(resp.content, "fallback won");
@@ -10410,9 +10465,234 @@ mod tests {
             "{events:?}");
     }
 
-    /// 400（payload 被主模型拒绝）不能让整条链当场作废：备用模型可能接受
-    /// 同一份 payload（各家校验松紧不同）。这条钉住「4xx 仍给冷却、链继续
-    /// 走」——把 `cooldown_for_error` 的 4xx 改成 `None` 会在这里挂。
+    /// 同一部署的连续错误跨 Agent 累计，成功后重新计数。
+    #[tokio::test]
+    async fn configured_retry_on_counts_across_agents_and_resets_on_success() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("invalid content"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let config = crate::config::AgentConfig::parse(&format!(
+            r#"
+[[models.models]]
+name = "configured"
+api = "openai"
+provider = "fixture"
+base_url = "{}"
+api_key = "fixture"
+context_window = 32000
+max_tokens = 4096
+retry_on = [400, 503]
+retry_on_count = 2
+retry_on_cooldown_secs = 75
+"#,
+            server.uri()
+        ))
+        .unwrap();
+        let resolver = crate::model_resolver::ModelResolver::from_config(&config).unwrap();
+        for n in 0..4 {
+            let model = resolver.build_model("configured").unwrap();
+            let agent = Agent::new_with_chain(
+                "test".into(),
+                test_role(),
+                vec![model.clone()],
+                GenerateParams::default(),
+            )
+            .unwrap();
+            let err = agent
+                .chat(
+                    &[Message::user(format!("message-{n}"))],
+                    None,
+                    WaitPolicy::NoWait,
+                )
+                .await
+                .unwrap_err();
+            if n == 3 {
+                assert!(err.to_string().contains("冷却中"), "{err}");
+                assert!(crate::model_breaker::remaining(&model).unwrap().as_secs() >= 70);
+            } else {
+                assert!(matches!(
+                    err,
+                    AgentError::ModelsUnavailable {
+                        next_retry_in: None,
+                        ..
+                    }
+                ));
+            }
+            if n == 0 {
+                crate::model_breaker::record(&model, None);
+            }
+            if n < 2 {
+                assert!(agent.model_chain[0].is_available());
+            }
+            if n >= 2 {
+                assert!(!agent.model_chain[0].is_available());
+            }
+        }
+        let mut updated = config;
+        updated.models.models[0].retry_policy.retry_on.clear();
+        resolver.reload_from_config(&updated).unwrap();
+        assert!(
+            crate::model_breaker::remaining(&resolver.build_model("configured").unwrap()).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_timeout_then_rejection_does_not_replay_rejected_backup() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        for stream in [false, true] {
+            let slow = MockServer::start().await;
+            let bad = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+                .expect(1)
+                .mount(&slow)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(
+                    r#"{"error":{"message":"invalid params, model[backup] does not exist"}}"#,
+                ))
+                .expect(1)
+                .mount(&bad)
+                .await;
+            let mut first = model_at(&slow, "slow");
+            first.timeout_secs = Some(1);
+            let backup = model_at(&bad, "backup");
+            let agent = Agent::new_with_chain(
+                "test".into(),
+                test_role(),
+                vec![first, backup.clone()],
+                GenerateParams::default(),
+            )
+            .unwrap();
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            runner.set_dispatch_deadline(
+                crate::choice::AskWaitScope::default(),
+                Duration::from_secs(600),
+            );
+            runner.stop_on_workflow_timeout(true);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let error = tokio::time::timeout(
+                Duration::from_secs(6),
+                probe.scope(runner.run_turn(&[Message::user("hi")], None)),
+            )
+            .await
+            .expect("must not sleep through the 400")
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    AgentError::ModelsUnavailable {
+                        next_retry_in: None,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("400"), "{error}");
+            assert!(crate::credentials::missing(&backup));
+            assert!(!crate::credentials::missing(&model_at(&bad, "other")));
+            let mut rotated = backup.clone();
+            rotated.api_key.push('2');
+            assert!(!crate::credentials::missing(&rotated));
+            let fresh = Agent::new_with_chain(
+                "new".into(),
+                test_role(),
+                vec![backup],
+                GenerateParams::default(),
+            )
+            .unwrap();
+            let err = fresh
+                .chat(&[Message::user("next")], None, WaitPolicy::WaitAndRetry)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("本轮未发请求"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_400_skips_only_this_payload_during_transient_backoff() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let bad = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(
+                    r#"{"error":{"message":"messages[5].content must be a string"}}"#,
+                ),
+            )
+            .expect(2)
+            .mount(&bad)
+            .await;
+        let good = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(openai_completion_body("ok", vec![])),
+            )
+            .expect(2)
+            .mount(&good)
+            .await;
+        let agent = Agent::new_with_chain(
+            "test".into(),
+            test_role(),
+            vec![model_at(&bad, "bad"), model_at(&good, "good")],
+            GenerateParams::default(),
+        )
+        .unwrap();
+        agent.model_chain[1].set_cooldown(Duration::from_millis(250));
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            agent.chat(&[Message::user("first")], None, WaitPolicy::WaitAndRetry),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.content, "ok");
+        assert_eq!(bad.received_requests().await.unwrap().len(), 1);
+        assert!(agent.model_chain[0].is_available());
+        agent
+            .chat(&[Message::user("second")], None, WaitPolicy::NoWait)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deterministic_payload_rejection_never_schedules_a_timer() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let bad = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("invalid content"))
+            .expect(1)
+            .mount(&bad)
+            .await;
+        let agent = Agent::new_with_chain(
+            "test".into(),
+            test_role(),
+            vec![model_at(&bad, "bad")],
+            GenerateParams::default(),
+        )
+        .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            agent.chat(&[Message::user("bad")], None, WaitPolicy::WaitAndRetry),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ModelsUnavailable {
+                next_retry_in: None,
+                ..
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn test_chat_walks_chain_on_payload_rejection() {
         use wiremock::matchers::{method, path};
@@ -12058,7 +12338,7 @@ mod tests {
             guard_repetition: false,
         };
         let err = agent.chat_with_budget(
-            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(), RequestMeter::default(),
+            &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), &mut RequestRejections::default(), ChainTrace::default(), RequestMeter::default(),
         ).await.expect_err("429 backoff cannot fit in the dispatch budget");
         assert!(matches!(err, AgentError::DispatchTimeBudget {
             phase: "model/cooldown", requests: 1, cause, ..
@@ -14230,6 +14510,7 @@ mod tests {
                     cost_per_million_input: Some(0.0),
                     cost_per_million_output: Some(0.0),
                     tier: None,
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 同上：显式 tier 映射。

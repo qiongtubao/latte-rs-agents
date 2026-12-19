@@ -68,6 +68,69 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    // A model may echo the entire JSONL plan in response to a field-level
+    // correction. Treat that echo as a patch against the same ordered records,
+    // never as permission to overwrite unrelated portions of the plan.
+    pub(super) fn scoped_records(&self, submitted: Option<Value>) -> Result<Option<Value>, String> {
+        let Some(base) = &self.value else {
+            return Ok(submitted);
+        };
+        let Some(rows) = base.get("records").and_then(Value::as_array) else {
+            return Ok(submitted);
+        };
+        if self.allowed.is_empty() || !self.allowed.iter().all(|p| p.starts_with("/records/")) {
+            return Ok(submitted);
+        }
+        let raw = submitted.as_ref().ok_or("仅能修订已有目录的指定字段")?;
+        let next = raw
+            .get("records")
+            .and_then(Value::as_array)
+            .ok_or("请沿用原目录或提交局部补丁")?;
+        if rows.len() != next.len()
+            || rows.iter().zip(next).enumerate().any(|(i, (old, new))| {
+                old.get("record") != new.get("record")
+                    || (old.get("key") != new.get("key")
+                        && !self.allowed.contains(&format!("/records/{i}/key")))
+            })
+        {
+            return Err("目录记录数量、顺序或标识发生变化，请按原编号提交局部补丁".into());
+        }
+        self.merge_allowed(base, raw).map(Some)
+    }
+
+    pub(super) fn scoped_experiments(&self, raw: Value) -> Result<Value, String> {
+        let Some(base) = &self.value else {
+            return Ok(raw);
+        };
+        if self.allowed.is_empty() || !self.allowed.iter().all(|p| p.starts_with("/articles/")) {
+            return Ok(raw);
+        }
+        let old = base["articles"]
+            .as_array()
+            .ok_or("原实验批次缺少 articles")?;
+        let new = raw["articles"].as_array().ok_or("实验批次缺少 articles")?;
+        if old.len() != new.len()
+            || old
+                .iter()
+                .zip(new)
+                .any(|(a, b)| a.get("key") != b.get("key"))
+        {
+            return Err("实验批次必须保留原文章数量、顺序和 key".into());
+        }
+        self.merge_allowed(base, &raw)
+    }
+
+    fn merge_allowed(&self, base: &Value, raw: &Value) -> Result<Value, String> {
+        let mut merged = base.clone();
+        for path in &self.allowed {
+            let value = raw
+                .pointer(path)
+                .ok_or_else(|| format!("重交结果缺少 {path}"))?;
+            *merged.pointer_mut(path).ok_or("原结果中不存在修订字段")? = value.clone();
+        }
+        Ok(merged)
+    }
+
     pub(super) fn stage(
         &mut self,
         value: Value,

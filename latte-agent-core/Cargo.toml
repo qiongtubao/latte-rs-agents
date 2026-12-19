@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 latte-ai = { workspace = true }
+latte-router = { path = "../../latte-rs-model-router/latte-router" }
 latte-rs-agent-tools = { workspace = true }
 latte-doc-review-graph = { workspace = true }
 

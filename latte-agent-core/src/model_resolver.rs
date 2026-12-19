@@ -639,7 +639,7 @@ impl ResolverSnapshot {
         // a clear `Config` error from `AiClient::check_api_key`).
         let api_key = resolve_env_vars(&def.api_key);
 
-        Ok(Model {
+        let model = Model {
             id: def.name.clone(),
             name: def.name.clone(),
             api: api_type,
@@ -657,7 +657,9 @@ impl ResolverSnapshot {
             cost_per_million_input: def.cost_per_million_input.unwrap_or(0.0),
             cost_per_million_output: def.cost_per_million_output.unwrap_or(0.0),
             timeout_secs: def.timeout_secs,
-        })
+        };
+        crate::model_breaker::configure(&model, &def.retry_policy);
+        Ok(model)
     }
     /// Look up the raw `ModelDef` for a model id, returning the catalog
     /// entry unchanged. Used by callers that need fields `Model` doesn't
@@ -755,6 +757,7 @@ mod tests {
             cost_per_million_input: Some(0.0),
             cost_per_million_output: Some(0.0),
             tier: tier.map(|s| s.into()),
+            retry_policy: Default::default(),
             timeout_secs: None,
         }
     }

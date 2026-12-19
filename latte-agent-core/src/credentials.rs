@@ -52,6 +52,71 @@ fn model_block_key(model: &Model) -> String {
     format!("model|{}|{}", account_key(model), model.id)
 }
 
+// A provider can reject one deployment while the account and its other
+// models still work. Never retain the response body across requests.
+pub(crate) fn deployment_key(model: &Model) -> String {
+    format!("{:?}|{}", model.api, model_block_key(model))
+}
+
+fn missing_models() -> &'static Mutex<std::collections::HashSet<String>> {
+    static MISSING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    MISSING.get_or_init(Default::default)
+}
+
+pub(crate) fn missing(model: &Model) -> bool {
+    missing_models().lock().contains(&deployment_key(model))
+}
+
+pub(crate) fn clear_missing(model: &Model) {
+    missing_models().lock().remove(&deployment_key(model));
+}
+
+pub(crate) fn mark_missing(model: &Model, error: &AiError) -> bool {
+    let AiError::Api {
+        status: 400 | 404 | 422,
+        message,
+    } = error
+    else {
+        return false;
+    };
+    let body = serde_json::from_str::<serde_json::Value>(message).ok();
+    let detail = body.as_ref().map(|v| v.get("error").unwrap_or(v));
+    let code = detail.and_then(|v| v.get("code")).and_then(|v| v.as_str());
+    let text = detail
+        .and_then(|v| v.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(message)
+        .to_ascii_lowercase();
+    let id = model.id.to_ascii_lowercase();
+    let missing = matches!(
+        code,
+        Some("model_not_found" | "invalid_model_id" | "deployment_not_found")
+    ) || [
+        "model does not exist",
+        "model not found",
+        "unknown model id",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+        || [
+            format!("model[{id}]"),
+            format!("model [{id}]"),
+            format!("model `{id}`"),
+            format!("model '{id}'"),
+            format!("model {id}"),
+        ]
+        .iter()
+        .any(|name| {
+            [" does not exist", " does not found", " not found"]
+                .iter()
+                .any(|suffix| text.contains(&format!("{name}{suffix}")))
+        });
+    if missing {
+        missing_models().lock().insert(deployment_key(model));
+    }
+    missing
+}
+
 fn brief(message: &str) -> String {
     let text: String = message.chars().take(160).collect();
     if message.chars().count() > 160 {

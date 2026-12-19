@@ -4,8 +4,8 @@ use super::*;
 const MAX_CANDIDATES: usize = 256;
 const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROUTE_FILES: usize = 24;
-const MAX_ROUTE_DEFINITIONS: usize = 80;
-const MAX_CALLS_PER_DEFINITION: usize = 8;
+pub(super) const MAX_ROUTE_DEFINITIONS: usize = 80;
+pub(super) const MAX_CALLS_PER_DEFINITION: usize = 8;
 const MAX_CALL_CONTEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]

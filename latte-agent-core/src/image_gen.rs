@@ -316,6 +316,7 @@ mod tests {
             cost_per_million_input: None,
             cost_per_million_output: None,
             tier: None,
+            retry_policy: Default::default(),
             timeout_secs: None,
         }
     }

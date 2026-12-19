@@ -748,6 +748,7 @@ max_tokens = 4096\n\
             cost_per_million_input: Some(2.5),
             cost_per_million_output: Some(10.0),
             tier: Some("premium".into()),
+            retry_policy: Default::default(),
             timeout_secs: None,
         }
     }

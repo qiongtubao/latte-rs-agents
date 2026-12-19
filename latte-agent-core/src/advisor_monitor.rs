@@ -3828,6 +3828,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 显式 tier 映射：candidates_for 只认显式配置，缺了它

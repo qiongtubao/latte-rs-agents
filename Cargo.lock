@@ -1379,6 +1379,7 @@ dependencies = [
  "jsonschema",
  "latte-ai",
  "latte-doc-review-graph",
+ "latte-router",
  "latte-rs-agent-tools",
  "libc",
  "parking_lot",
@@ -1481,6 +1482,19 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "walkdir",
+]
+
+[[package]]
+name = "latte-router"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "latte-ai",
+ "parking_lot",
+ "serde",
+ "thiserror 2.0.19",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

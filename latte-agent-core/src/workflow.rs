@@ -13447,7 +13447,10 @@ async fn run_workflow_inner_report(
                 ctx.token_budget.as_ref().map(|budget| budget.used()),
             );
             let total = wf.steps.len() * wf.effective_max_rounds();
-            *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none();
+            // Book workflows own their correction budget and persisted candidates.
+            // A manager has no access to those inputs or authority to rewrite them.
+            *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none()
+                && !matches!(wf.name.as_str(), "code2book" | "book_outline" | crate::code2book::ARTICLE_WORKFLOW);
             let msg = match saved {
                 Ok(()) => format!(
                     "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",
@@ -14139,6 +14142,8 @@ async fn build_role_runner(
         recovered_model == Some(m.id.as_str())
             && crate::billing::blocked(m).is_none()
             && crate::credentials::blocked(m).is_none()
+            && !crate::credentials::missing(m)
+            && crate::model_breaker::remaining(m).is_none()
     }).filter(|&i| i > 0) {
         models[..=index].rotate_right(1);
         let _ = event_tx.send(ChatEvent::Status {
@@ -14408,6 +14413,7 @@ struct SpeakerDispatch {
     gate_step: Option<Arc<WorkflowStepDef>>,
     direct_verdict: bool,
     result_check: Option<submission::Check>,
+    experiment_batch: Option<usize>,
     record_decoder: Option<submission::RecordDecoder>,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
@@ -14475,6 +14481,7 @@ impl SpeakerDispatch {
             gate_step: None,
             direct_verdict: false,
             result_check: None,
+            experiment_batch: None,
             record_decoder: None,
             corrections: Default::default(),
             prior_attempts: 0,
@@ -14835,9 +14842,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     if let Some(id) = &sub_id {
         // from_role 统一归 manager：workflow 默认由 manager 出面执行，
         // wf_id 标记「流程内分派」，UI 渲染为 manager 气泡 + 工作流徽章。
-        let task = crate::code2book::dispatch_summary(
+        let label = inp.experiment_batch.map(|i| format!("补全第 {i} 批文章实验。"));
+        let task = label.as_deref().or_else(|| crate::code2book::dispatch_summary(
             crate::step_journal::workflow_name_of(&inp.wf_id), &inp.step_id,
-        ).unwrap_or(&inp.prompt);
+        )).unwrap_or(&inp.prompt);
         let _ = inp.event_tx.send(ChatEvent::DelegateStarted {
             from_role: "manager".into(),
             to_role: speaker.clone(),
@@ -15062,6 +15070,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
                     session.record_decoder = inp.record_decoder.clone();
+                    session.experiment_batch = inp.experiment_batch.is_some();
                     restored_result = session.bind(
                         &journal_root, &journal_key, &prompt_for_turn,
                         (inp.session_id.clone().unwrap_or_default(), speaker.clone()),
@@ -17027,7 +17036,15 @@ async fn run_workflow_serial(
                     }
                 } else { None };
                 let outline_patch = patch_prompt.is_some();
+                let planning = book_draft && !outline_patch && one_speaker
+                    && step.max_tool_calls == Some(0) && step.output_contract.schema.is_none();
+                let numbered = if planning {
+                    step_vars.get_mut("survey").and_then(crate::code2book::records::planner)
+                } else { None };
                 let mut clean_prompt = wf.render_task(step, &step_vars);
+                if numbered.is_some() {
+                    clean_prompt.push_str(crate::code2book::citation_choices::GUIDE);
+                }
                 if book_review {
                     clean_prompt.push_str(&crate::code2book::review_constraints());
                 }
@@ -17062,8 +17079,6 @@ async fn run_workflow_serial(
                         pin.instruction(&learn_root_rel(ctx))
                     );
                 }
-                let planning = book_draft && !outline_patch && one_speaker
-                    && step.max_tool_calls == Some(0) && step.output_contract.schema.is_none();
                 let mut details: Option<draft_batches::Active> = None;
                 let survey = vars.get("survey").map(String::as_str).unwrap_or_default();
                 let mut draft_digest = Vec::new();
@@ -17245,7 +17260,8 @@ async fn run_workflow_serial(
                     } else if let Some(repair) = article_patch.clone() {
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
-                        dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text).map_err(Into::into)));
+                        dispatch.experiment_batch = Some(batch_index);
+                        dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
                         let draft = prior_outline.expect("scoped draft").clone();
@@ -17261,15 +17277,16 @@ async fn run_workflow_serial(
                         if book_draft && step.output_contract.schema.is_none() {
                             if planning {
                                 let cwd = ctx.cwd.clone();
-                                let survey = survey.to_owned();
+                                let survey = step_vars.get("survey").cloned().unwrap_or_default();
                                 let upstream = dispatch.result_check.take();
                                 dispatch.result_check = Some(Arc::new(move |text| {
                                     if let Some(check) = &upstream { check(text)?; }
-                                    crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop).map_err(Into::into)
+                                    crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop)
                                 }));
                             }
-                            dispatch.record_decoder = vars.get("survey")
-                                .and_then(|survey| crate::code2book::records::decoder(survey));
+                            dispatch.record_decoder = numbered.clone().or_else(|| {
+                                vars.get("survey").and_then(|survey| crate::code2book::records::decoder(survey))
+                            });
                         }
                     }
                     let corrections = dispatch.corrections.clone();
@@ -18980,6 +18997,7 @@ async fn run_dag_step(
                 gate_step: Some(Arc::new(step.clone())),
                 direct_verdict: one_speaker,
                 result_check: None,
+                experiment_batch: None,
                 record_decoder: None,
                 corrections: Default::default(),
                 prior_attempts: attempt,
@@ -24082,6 +24100,7 @@ valid = {{type="boolean"}}
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
@@ -26317,6 +26336,7 @@ task = "publish-test-feature"
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
@@ -26557,6 +26577,32 @@ depends_on = ["produce"]
             let error = result.unwrap_err();
             assert!(error.contains("检查点") && !error.contains("可用 resume"), "{mode}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn book_failure_persists_terminal_status_without_manager_redispatch() {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body("不合格")))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut rx) = test_ctx_at(test_config_at(&server.uri()), dir.path().to_path_buf());
+        let mut wf = three_step_wf();
+        wf.name = "code2book".into();
+        let mut recoverable = true;
+        let error = run_workflow_report(&wf, "", &ctx, &mut recoverable).await.unwrap_err();
+        assert!(!recoverable);
+        let id = extract_wf_id(&error);
+        assert_eq!(read_checkpoint(dir.path(), &id).last().unwrap()["type"], "failure");
+        let mut statuses = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ChatEvent::WorkflowFinished { wf_id, status, .. } = event {
+                assert_eq!(wf_id, id);
+                statuses.push(status);
+            }
+        }
+        assert_eq!(statuses, ["failed"]);
     }
 
     #[tokio::test]
@@ -31836,6 +31882,7 @@ mod loop_tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
@@ -33872,6 +33919,7 @@ mod learn_loop_engine_tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
@@ -40319,6 +40367,7 @@ mod gate_rework_skip_regression_tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
                 tiers: Some(HashMap::from([(
