@@ -281,6 +281,25 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             assert!(state.batch.accept(&prose.to_string()).is_err());
             prose.as_object_mut().unwrap().remove(key);
         }
+        for missing in ["introduction", "recap"] {
+            let mut partial = prose.clone();
+            partial.as_object_mut().unwrap().remove(missing);
+            let Output::Next(next) = state.batch.accept(&partial.to_string()).unwrap() else {
+                panic!("incomplete framing must never publish")
+            };
+            assert!(next.framing_only());
+            assert!(next.accept(&partial.to_string()).is_err());
+            assert!(next.accept(&json!({"recap":text}).to_string()).is_err());
+            let frame = json!({"introduction":text,"recap":text});
+            let Output::Complete(completed) = next.accept(&frame.to_string()).unwrap() else {
+                panic!("framing must complete the article")
+            };
+            let draft: serde_json::Value = serde_json::from_str(&completed).unwrap();
+            assert_eq!(draft["example_result"], text);
+            assert_eq!(draft["terms"], prose["terms"]);
+            partial["terms"] = json!({});
+            assert!(state.batch.accept(&partial.to_string()).is_err());
+        }
         let Output::Complete(raw) = state.batch.accept(&prose.to_string()).unwrap() else {
             panic!()
         };

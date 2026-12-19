@@ -29,9 +29,11 @@ struct Example {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prose {
+    #[serde(default)]
     introduction: String,
     terms: BTreeMap<String, String>,
     explanation: String,
+    #[serde(default)]
     recap: String,
     self_check: String,
     answer: String,
@@ -368,6 +370,13 @@ impl Batch {
         }
     }
 
+    fn finish_body(&self, body: Body) -> Result<Output, String> {
+        body.validate(&self.material)?;
+        let mut next = self.clone();
+        next.body = Some(body);
+        Ok(Output::Next(Arc::new(next)))
+    }
+
     pub(crate) fn accept(&self, raw: &str) -> Result<Output, String> {
         if let Some(example) = &self.example {
             let prose: Prose = if let Some(body) = &self.body {
@@ -381,13 +390,20 @@ impl Batch {
                     answer: body.answer.clone(),
                 }
             } else if self.upstream.is_some() {
-                let body: Body = decode(raw)?;
-                body.validate(&self.material)?;
-                let mut next = self.clone();
-                next.body = Some(body);
-                return Ok(Output::Next(Arc::new(next)));
+                return self.finish_body(decode(raw)?);
             } else {
-                decode(raw)?
+                let prose: Prose = decode(raw)?;
+                // A complete local body can take the same bounded framing step
+                // as an article with prerequisites. Framing itself stays strict.
+                if prose.introduction.trim().is_empty() || prose.recap.trim().is_empty() {
+                    return self.finish_body(Body {
+                        terms: prose.terms,
+                        explanation: prose.explanation,
+                        self_check: prose.self_check,
+                        answer: prose.answer,
+                    });
+                }
+                prose
             };
             let draft = Draft {
                 introduction: prose.introduction,
