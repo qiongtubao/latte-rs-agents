@@ -11363,8 +11363,10 @@ mod tests {
                 (false, true, 300, 1, 50_000, "primary"),
                 (false, true, 100, 15, 7_000, "primary"),
             ] {
-                let primary = MockServer::start().await;
-                let other = MockServer::start().await;
+                // Assert exact POST counts on dedicated listeners. Pooled
+                // addresses can still receive late traffic from other tests.
+                let primary = MockServer::builder().start().await;
+                let other = MockServer::builder().start().await;
                 let reply = |text: &'static str| ResponseTemplate::new(200)
                     .insert_header("Content-Type", "text/event-stream")
                     .set_body_string(openai_sse_body(&[text]));
