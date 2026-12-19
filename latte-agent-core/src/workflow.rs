@@ -17229,11 +17229,11 @@ async fn run_workflow_serial(
                     dispatch.clock = clock.clone();
                     if let Some(state) = &writing {
                         let batch = state.batch.clone();
-                        dispatch.result_check = Some(Arc::new(move |text| batch.accept(text).map(drop)));
+                        dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
-                        dispatch.result_check = Some(Arc::new(move |text| repair.apply(text).map(drop)));
+                        dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
-                        dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
+                        dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text).map_err(Into::into)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
                         let draft = prior_outline.expect("scoped draft").clone();
@@ -17242,7 +17242,7 @@ async fn run_workflow_serial(
                         let inventory = book_evidence.clone();
                         let cwd = ctx.cwd.clone();
                         dispatch.result_check = Some(Arc::new(move |text| {
-                            review.apply(&cwd, &draft, &survey, text, &inventory, evidence.as_deref()).map(|_| ())
+                            review.apply(&cwd, &draft, &survey, text, &inventory, evidence.as_deref()).map(|_| ()).map_err(Into::into)
                         }));
                     } else {
                         dispatch.result_check = submission::upstream_check(step, &vars, &ctx.cwd);
@@ -17253,7 +17253,7 @@ async fn run_workflow_serial(
                                 let upstream = dispatch.result_check.take();
                                 dispatch.result_check = Some(Arc::new(move |text| {
                                     if let Some(check) = &upstream { check(text)?; }
-                                    crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop)
+                                    crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop).map_err(Into::into)
                                 }));
                             }
                             dispatch.record_decoder = vars.get("survey")

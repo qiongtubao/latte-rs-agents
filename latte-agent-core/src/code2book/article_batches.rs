@@ -1,6 +1,7 @@
 //! Initial article writing. Only the completed draft is visible to review.
 //! An attempt never mutates its input, including during checkpoint replay.
 use super::*;
+use crate::workflow::revision::{Issue, Rejection};
 use std::sync::Arc;
 
 const NOTE_BATCH: usize = 8;
@@ -104,7 +105,7 @@ struct Body {
 }
 
 impl Body {
-    fn validate(&self, material: &Material) -> Result<(), String> {
+    fn validate(&self, material: &Material) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
         check_body(
             material,
@@ -117,7 +118,7 @@ impl Body {
         article_contract::check_body_repetition(
             &self.terms, &self.explanation, &self.self_check, &self.answer, &mut issues,
         );
-        issues.finish().map_err(|e| e.reason())
+        issues.finish().map_err(article_repair::Failure::batch_rejection)
     }
 }
 
@@ -351,7 +352,7 @@ impl Batch {
         Ok(())
     }
 
-    fn validate_example(&self, example: &Example) -> Result<(), String> {
+    fn validate_example(&self, example: &Example) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
         check_example(
             &self.material,
@@ -363,7 +364,7 @@ impl Batch {
         article_contract::check_example_repetition(
             &self.material, &example.example_input, &example.example_result, &example.example_reason, &mut issues,
         );
-        issues.finish().map_err(|e| e.reason())
+        issues.finish().map_err(article_repair::Failure::batch_rejection)
     }
 
     pub(crate) fn reused(&self) -> (usize, bool) {
@@ -445,7 +446,7 @@ impl Batch {
         }
     }
 
-    fn finish_body(&self, body: Body) -> Result<Output, String> {
+    fn finish_body(&self, body: Body) -> Result<Output, Rejection> {
         body.validate(&self.material)?;
         let mut next = self.clone();
         next.body = Some(body);
@@ -453,6 +454,10 @@ impl Batch {
     }
 
     pub(crate) fn accept(&self, raw: &str) -> Result<Output, String> {
+        self.accept_checked(raw).map_err(|e| e.message)
+    }
+
+    pub(crate) fn accept_checked(&self, raw: &str) -> Result<Output, Rejection> {
         if let Some(example) = &self.example {
             let prose: Prose = if let Some(body) = &self.body {
                 let framing: Framing = decode(raw)?;
@@ -492,8 +497,8 @@ impl Batch {
                 self_check: prose.self_check,
                 answer: prose.answer,
             };
-            article_contract::check_submission(&draft, &self.material).map_err(|e| e.reason())?;
-            return compact(&draft).map(Output::Complete);
+            article_contract::check_submission(&draft, &self.material).map_err(article_repair::Failure::batch_rejection)?;
+            return compact(&draft).map(Output::Complete).map_err(Into::into);
         }
         let mut next = self.clone();
         if self.pending().is_empty() {
@@ -503,17 +508,25 @@ impl Batch {
         } else {
             let rows: Notes = decode(raw)?;
             let mut pending = self.pending().iter().copied().collect::<BTreeSet<_>>();
+            let mut issues = Vec::new();
             for (index, Note { line, text }) in rows.notes.into_iter().enumerate() {
                 if !pending.remove(&line) {
-                    return Err(format!("第 {line} 行重复或不在本批范围内"));
+                    return Err(format!("第 {line} 行重复或不在本批范围内").into());
                 }
                 if let Some(error) = article_contract::note_error(&self.material, line, &text) {
-                    return Err(format!("/notes/{index}/text 源码第 {line} 行（notes.{line}）{error}"));
+                    let path = format!("/notes/{index}/text");
+                    let message = format!("源码第 {line} 行（notes.{line}）{error}");
+                    issues.push(Issue { path, code: "article_note".into(), message });
                 }
                 next.notes.insert(line, text);
             }
             if !pending.is_empty() {
-                return Err(format!("本批缺少行号 {}", json!(pending)));
+                return Err(format!("本批缺少行号 {}", json!(pending)).into());
+            }
+            if !issues.is_empty() {
+                let message = issues.iter().map(|e| format!("{} {}", e.path, e.message))
+                    .collect::<Vec<_>>().join("\n");
+                return Err(Rejection { message, issues });
             }
         }
         Ok(Output::Next(Arc::new(next)))

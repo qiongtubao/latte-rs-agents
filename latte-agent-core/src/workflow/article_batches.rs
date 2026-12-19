@@ -146,6 +146,21 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn note_repair_uses_submitted_order_and_reports_all_bad_rows() {
+        let wf = workflow();
+        let (writing, _) = Writing::start(&wf.steps[0], &vars(3), "writer", &[]).unwrap();
+        let mut batch: serde_json::Value = serde_json::from_str(&notes([42, 40, 41])).unwrap();
+        batch["notes"][0]["text"] = json!("only English");
+        batch["notes"][2]["text"] = json!("这段解释只在条件满足时成立。".repeat(2));
+        let error = writing.batch.accept_checked(&batch.to_string()).err().unwrap();
+        assert_eq!(error.issues.len(), 2);
+        assert_eq!(error.issues[0].path, "/notes/0/text");
+        assert!(error.issues[0].message.contains("notes.42"));
+        assert_eq!(error.issues[1].path, "/notes/2/text");
+        assert!(error.issues[1].message.contains("notes.41"));
+    }
+
+    #[test]
     fn only_a_valid_matching_prefix_is_restored() {
         let wf = workflow();
         let step = &wf.steps[0];

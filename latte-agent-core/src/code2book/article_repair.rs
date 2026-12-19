@@ -1,6 +1,7 @@
 //! A repair is a transaction on one rejected draft. Only the engine assembles
 //! the next full draft, which goes through the normal check and review gates.
 use super::*;
+use crate::workflow::revision::{Issue, Rejection, pointer_key};
 use std::collections::HashMap;
 
 // Render line identities for the model only. Keep the original material for
@@ -29,6 +30,18 @@ impl Failure {
         } else {
             Err(self)
         }
+    }
+
+    pub(super) fn batch_rejection(self) -> Rejection {
+        let message = self.reason();
+        let issues = self.0.into_iter().map(|(field, message)| {
+            let path = match field.strip_prefix("terms.") {
+                Some(term) => format!("/terms/{}", pointer_key(term)),
+                None => format!("/{}", pointer_key(&field)),
+            };
+            Issue { path, code: "article_field".into(), message }
+        }).collect();
+        Rejection { message, issues }
     }
 
     pub(super) fn reason(&self) -> String {
@@ -271,18 +284,26 @@ impl Repair {
     }
 
     pub(crate) fn apply(&self, raw: &str) -> Result<String, String> {
+        self.apply_checked(raw).map_err(|e| e.message)
+    }
+
+    pub(crate) fn apply_checked(&self, raw: &str) -> Result<String, Rejection> {
         self.apply_patch(decode(raw)?)
     }
 
-    fn apply_patch(&self, patch: Patch) -> Result<String, String> {
+    fn apply_patch(&self, patch: Patch) -> Result<String, Rejection> {
         if patch.base != self.base {
-            return Err("补丁版本不匹配，请原样复制 base".into());
+            return Err("补丁版本不匹配，请原样复制 base".to_owned().into());
         }
         let mut pending = self.scope.iter().collect::<BTreeSet<_>>();
         let mut next = self.before.clone();
-        for Change { target, value } in patch.changes {
+        // The submitted candidate is a patch. Point back into its actual
+        // change order, not the merged article or the reviewer's target order.
+        let mut positions = HashMap::new();
+        for (index, Change { target, value }) in patch.changes.into_iter().enumerate() {
+            positions.insert(target.clone(), index);
             if !pending.remove(&target) {
-                return Err(format!("字段 {target} 重复或超出修订范围"));
+                return Err(format!("字段 {target} 重复或超出修订范围").into());
             }
             let value = match (target.as_str(), value) {
                 (
@@ -311,7 +332,7 @@ impl Repair {
                 if value.is_null() {
                     next["terms"]
                         .as_object_mut()
-                        .ok_or("术语表无效")?
+                        .ok_or_else(|| "术语表无效".to_owned())?
                         .remove(term);
                     continue;
                 }
@@ -320,7 +341,12 @@ impl Repair {
                 &mut next[&target]
             };
             if *slot == value {
-                return Err(format!("{target} 没有变化"));
+                let message = format!("{target} 没有变化");
+                return Err(Rejection {
+                    message: message.clone(),
+                    issues: vec![Issue { path: format!("/changes/{index}/value"),
+                        code: "unchanged".into(), message }],
+                });
             }
             if value.is_null()
                 && note_line(&target).is_some_and(|n| {
@@ -334,12 +360,24 @@ impl Repair {
             }
         }
         if !pending.is_empty() {
-            return Err(format!("缺少待修字段 {}", json!(pending)));
+            return Err(format!("缺少待修字段 {}", json!(pending)).into());
         }
         let text = compact(&next)?;
         let draft: Draft = decode(&text)?;
-        article_contract::check_submission(&draft, &self.material)
-            .map_err(|issue| issue.reason())?;
+        article_contract::check_submission(&draft, &self.material).map_err(|failure| {
+            let message = failure.reason();
+            let issues = failure.0.into_iter().map(|(field, message)| {
+                let path = if let Some(index) = positions.get(&field) {
+                    format!("/changes/{index}/value")
+                } else if let (Some(term), Some(index)) = (field.strip_prefix("terms."), positions.get("terms")) {
+                    format!("/changes/{index}/value/{}", pointer_key(term))
+                } else {
+                    String::new()
+                };
+                Issue { path, code: "article_patch".into(), message }
+            }).collect();
+            Rejection { message, issues }
+        })?;
         Ok(text)
     }
 }
@@ -382,7 +420,9 @@ mod tests {
             {"target":"recap","value":original["recap"]}]});
         assert_eq!(decode::<Value>(&repair.apply(&patch.to_string()).unwrap()).unwrap(), original);
         patch["changes"][2]["value"] = json!("根据条件确认返回分支".repeat(3));
-        assert!(repair.apply(&patch.to_string()).unwrap_err().contains("recap"));
+        let error = repair.apply_checked(&patch.to_string()).unwrap_err();
+        assert!(error.message.contains("recap"));
+        assert_eq!(error.issues[0].path, "/changes/2/value");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Rejected drafts can survive an interrupted turn. Publication and effect checks remain
 //! the responsibility of the workflow, after this channel returns.
 use super::*;
+use super::revision::{Issue, Rejection};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicU32;
 
@@ -26,7 +27,7 @@ fn record_batch(raw: &str) -> Option<Value> {
     recognized.then(|| json!({"records":records}))
 }
 
-pub(super) type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub(super) type Check = Arc<dyn Fn(&str) -> Result<(), Rejection> + Send + Sync>;
 
 // Capture only the upstream values actually used by mechanical checks.
 pub(super) fn upstream_check(
@@ -79,27 +80,22 @@ fn object(text: &str) -> Result<Value, String> {
     serde_json::from_str(body).map_err(|e| format!("需要完整 JSON 对象：{e}"))
 }
 
-fn validate(validator: &jsonschema::Validator, value: &Value) -> Result<(), String> {
-    let errors: Vec<_> = validator
-        .iter_errors(value)
-        .take(32)
-        .map(|e| {
-            format!(
-                "{}: {}",
-                e.instance_path,
-                output_excerpt(&e.to_string(), 240)
-            )
-        })
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
+fn validate(validator: &jsonschema::Validator, value: &Value) -> Result<(), Rejection> {
+    let issues: Vec<_> = validator.iter_errors(value).take(33).map(|e| Issue {
+        path: e.instance_path.to_string(),
+        code: e.schema_path.as_str().rsplit('/').next().unwrap_or("schema").to_owned(),
+        message: output_excerpt(&e.to_string(), 240),
+    }).collect();
+    if issues.is_empty() {
+        return Ok(());
     }
+    let message = issues.iter().take(32).map(|e| format!("{}: {}", e.path, e.message))
+        .collect::<Vec<_>>().join("\n");
+    Err(Rejection { message, issues })
 }
 
 pub(super) fn verify(schema_value: &Value, text: &str) -> Result<(), String> {
-    validate(&schema(schema_value)?, &object(text)?)
+    validate(&schema(schema_value)?, &object(text)?).map_err(|e| e.message)
 }
 
 // Conservative subset for providers that accept strict function parameters.
@@ -333,7 +329,7 @@ impl Session {
         }
     }
 
-    fn check(&self, text: &str) -> Result<(), String> {
+    fn check(&mut self, text: &str, staged: bool) -> Result<(), String> {
         let step = &self.step;
         let mut errors = Vec::new();
         let mut add = |result: Result<(), String>| {
@@ -374,7 +370,9 @@ impl Session {
             }
         }
         if let Some(check) = &self.extra {
-            add(check(text));
+            add(check(text).map_err(|failure| {
+                if staged { self.candidate.reject(failure) } else { failure.message }
+            }));
         }
         if errors.is_empty() {
             Ok(())
@@ -463,6 +461,7 @@ impl Session {
         {
             value = object(&text).ok().filter(Value::is_object);
         }
+        let staged = value.is_some();
         if let Some(value) = value {
             self.candidate.stage(value, surrounding)?;
             if let (Some(decode), Some(candidate)) = (&self.record_decoder, &self.candidate.value) {
@@ -476,11 +475,13 @@ impl Session {
             }
             if let Some(validator) = &self.validator {
                 let value = self.candidate.value.as_ref().expect("just staged");
-                validate(validator, value)?;
+                if let Err(failure) = validate(validator, value) {
+                    return Err(self.candidate.reject(failure));
+                }
                 text = value.to_string();
             }
         }
-        self.check(&text)?;
+        self.check(&text, staged)?;
         if self.direct_verdict {
             if let Err(error) = loop_verdict(&self.step, &text) {
                 self.verdict_error = true;
@@ -499,7 +500,7 @@ impl Session {
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
         self.candidate.describe(feedback, error);
-        if self.record_decoder.is_none() { return; }
+        if self.record_decoder.is_none() || feedback.get("issues").is_some() { return; }
         let Some(value) = &self.candidate.value else { return };
         let mut replacements = json!({});
         for pointer in error.lines().filter_map(|line| line.split_once(' ').map(|p| p.0)).take(24) {
@@ -545,6 +546,51 @@ mod tests {
         ))
         .unwrap();
         Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn typed_diagnostics_preserve_difficult_keys_and_reject_unrelated_changes_atomically() {
+        let mut output = session("");
+        output.validator = Some(schema(&json!({"type":"object","properties":{
+            "z field/with~colon:":{"type":"integer"},"items":{"type":"array","items":{"type":"boolean"}}
+        }})).unwrap());
+        let mut original = json!({"a":"keep","items":[true,0],"z field/with~colon:":"bad"});
+        for index in 0..40 {
+            original[format!("padding{index}")] = json!(index);
+        }
+        let error = output.submit(&original.to_string(), true).unwrap_err();
+        let note = output.retry(&error).unwrap();
+        let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+        assert_eq!(feedback["allowed_replace_paths"], json!(["/items/1","/z field~1with~0colon:"]));
+        assert_eq!(feedback["issues"][0]["code"], "type");
+        let mut update = feedback["update_example"].clone();
+        update["$workflow_update"]["replace"] = json!({"/items/1":false,"/z field~1with~0colon:":3,"/a":"changed"});
+        assert!(output.submit(&update.to_string(), false).unwrap_err().contains("超出"));
+        assert_eq!(output.candidate.value.as_ref(), Some(&original));
+        update["$workflow_update"]["replace"].as_object_mut().unwrap().remove("/a");
+        let result = output.submit(&update.to_string(), false).unwrap();
+        assert_eq!(object(&result).unwrap()["a"], "keep");
+        assert_eq!(output.candidate.revision, 2);
+    }
+
+    #[test]
+    fn required_fields_use_a_real_parent_or_full_resubmission() {
+        let mut output = session("");
+        output.validator = Some(schema(&json!({"type":"object","required":["obj"],
+            "properties":{"obj":{"type":"object","required":["missing"],
+                "properties":{"child":{"type":"boolean"}}}}})).unwrap());
+        let error = output.submit(r#"{"obj":{"child":0}}"#, false).unwrap_err();
+        let note = output.retry(&error).unwrap();
+        let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+        assert_eq!(feedback["allowed_replace_paths"], json!(["/obj"]));
+        assert_eq!(feedback["issues"].as_array().unwrap().len(), 2);
+        output.submit("{}", false).unwrap_err();
+        let mut feedback = json!({});
+        output.describe_correction(&mut feedback, "/obj stale path");
+        assert_eq!(feedback["allowed_replace_paths"], json!([]));
+        assert!(feedback.get("update_example").is_none());
+        assert_eq!(feedback["issues"][0]["code"], "required");
+        assert!(output.submit(r#"{"obj":{"missing":true}}"#, false).is_ok());
     }
 
     #[test]
@@ -805,6 +851,9 @@ mod tests {
             .is_none());
         let note = next.bind("new", "a", "prompt", Default::default()).unwrap();
         assert!(note.contains("revision") && note.contains("/count"));
+        let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+        assert_eq!(feedback["allowed_replace_paths"], json!(["/count"]));
+        assert_eq!(feedback["issues"][0]["code"], "type");
         let answer = next
             .submit(
                 r#"{"$workflow_update":{"revision":1,"replace":{"/count":7}}}"#,

@@ -33,9 +33,36 @@ pub(crate) fn merge_fields<T: Serialize + DeserializeOwned>(
     serde_path_to_error::deserialize(next).map_err(|e| e.to_string())
 }
 
+/// A JSON Pointer in the submitted result, never a path in the schema or
+/// the assembled article. The empty pointer requires a full resubmission.
+#[derive(Serialize, Debug)]
+pub(crate) struct Issue {
+    pub(crate) path: String,
+    pub(crate) code: String,
+    pub(crate) message: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct Rejection {
+    pub(crate) message: String,
+    pub(crate) issues: Vec<Issue>,
+}
+
+impl From<String> for Rejection {
+    fn from(message: String) -> Self {
+        Self { message, issues: Vec::new() }
+    }
+}
+
+pub(crate) fn pointer_key(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
 #[derive(Default)]
 pub(super) struct Candidate {
     pub(super) revision: u32,
+    issues: Vec<Issue>,
+    allowed: BTreeSet<String>,
     pub(super) value: Option<Value>,
     pub(super) surrounding: Option<(String, String)>,
 }
@@ -47,9 +74,40 @@ impl Candidate {
         surrounding: Option<(String, String)>,
     ) -> Result<(), String> {
         self.revision = self.revision.checked_add(1).ok_or("候选版本已耗尽")?;
+        self.issues.clear();
+        self.allowed.clear();
         self.value = Some(value);
         self.surrounding = surrounding;
         Ok(())
+    }
+
+    // Bind authoritative diagnostics to this version only. Prefer an
+    // existing parent when several diagnostics overlap. Never guess a
+    // replacement for root failures or fields absent from this batch.
+    pub(super) fn reject(&mut self, failure: Rejection) -> String {
+        let Some(value) = self.value.as_ref() else { return failure.message };
+        let mut remaining = 4096usize;
+        for mut issue in failure.issues {
+            issue.message = super::output_excerpt(&issue.message, 240);
+            let size = issue.path.len() + issue.message.len() + issue.code.len();
+            if size > remaining || self.issues.len() == 32 {
+                self.issues.truncate(31);
+                self.issues.push(Issue { path: String::new(), code: "truncated".into(),
+                    message: "诊断超出上限，请完整提交".into() });
+                break;
+            }
+            remaining -= size;
+            self.issues.push(issue);
+        }
+        let paths: BTreeSet<_> = self.issues.iter().map(|issue| issue.path.as_str()).collect();
+        if paths.iter().all(|path| !path.is_empty() && value.pointer(path).is_some()) {
+            for path in paths {
+                if !path.match_indices('/').skip(1).any(|(i, _)| self.allowed.contains(&path[..i])) {
+                    self.allowed.insert(path.to_owned());
+                }
+            }
+        }
+        failure.message
     }
 
     pub(super) fn render(&self, value: &Value) -> String {
@@ -64,6 +122,22 @@ impl Candidate {
         let Some(value) = self.value.as_ref() else {
             return;
         };
+        if !self.issues.is_empty() {
+            feedback["revision"] = Value::from(self.revision);
+            feedback["issues"] = serde_json::json!(self.issues);
+            feedback["allowed_replace_paths"] = serde_json::json!(self.allowed);
+            if self.allowed.is_empty() {
+                feedback["replace_rule"] = Value::from("本次需要重新提交完整结果。");
+            } else {
+                let replacements: BTreeMap<_, _> = self.allowed.iter()
+                    .map(|path| (path, "按原字段类型填写完整新值")).collect();
+                feedback["update_example"] = serde_json::json!({"$workflow_update":{
+                    "revision":self.revision,"replace":replacements
+                }});
+                feedback["replace_rule"] = Value::from("局部修订仅能替换 allowed_replace_paths 中的路径。替换对象时保留其他字段，也可重新提交完整结果。");
+            }
+            return;
+        }
         let mut paths = Vec::new();
         let mut budget = 1536usize;
         let mut queue = std::collections::VecDeque::from([(String::new(), value)]);
@@ -72,7 +146,7 @@ impl Candidate {
                 if paths.len() >= 32 || key.len() > 128 {
                     return false;
                 }
-                let key = key.replace('~', "~0").replace('/', "~1");
+                let key = pointer_key(key);
                 let path = format!("{parent}/{key}");
                 let Some(left) = budget.checked_sub(path.len() + 3) else {
                     return false;
@@ -105,7 +179,6 @@ impl Candidate {
             // Never teach a repair to overwrite an unrelated first field.
             // Use only paths in the bounded index, including literal dotted
             // dictionary keys. A missing pointer can name an existing parent.
-            let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
             let target = error.lines().take(32).find_map(|line| {
                 let name = line.strip_prefix("候选中不存在 ").unwrap_or(line)
                     .split_whitespace().next()?;
@@ -122,12 +195,12 @@ impl Candidate {
                     }
                     return None;
                 }
-                let literal = format!("/{}", escape(name));
+                let literal = format!("/{}", pointer_key(name));
                 if paths.contains(&literal) {
                     return Some(literal);
                 }
                 let (parent, key) = name.split_once('.')?;
-                let pointer = format!("/{}/{}", escape(parent), escape(key));
+                let pointer = format!("/{}/{}", pointer_key(parent), pointer_key(key));
                 paths.contains(&pointer).then_some(pointer)
             });
             if let Some(target) = target {
@@ -158,6 +231,9 @@ impl Candidate {
         }
         let mut paths = BTreeSet::new();
         for (path, value) in update.replace {
+            if !self.issues.is_empty() && !self.allowed.contains(&path) {
+                return Err("补丁超出本次校验范围，请仅修改允许的路径或完整提交".into());
+            }
             if !path.starts_with('/')
                 || path
                     .match_indices('~')
