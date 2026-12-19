@@ -155,6 +155,7 @@ struct DispatchTimeBudget {
     progress_timeout: std::sync::OnceLock<String>,
     content_idle: Duration,
     first_content: Duration,
+    response_headers: Duration,
 }
 
 // Only a model switch gets a new slot. A private submission correction
@@ -641,7 +642,13 @@ impl Agent {
             }
             let attempt = meter.admit(budget, messages, p).await?;
             trace.starting(&mc.model.id);
-            match attempt.chat(&mc.client, messages, p).await {
+            let reserved = attempt.reserved_tokens();
+            let result = tokio::select! {
+                biased;
+                result = attempt.chat(&mc.client, messages, p) => result,
+                message = response_headers_timeout(budget, &self.model_chain, meter, reserved) => Err(AiError::Stream(message)),
+            };
+            match result {
                 Ok(c) => {
                     if let Some(reason) = completion_rejection_reason(&c) {
                         // 空产出、纯思维链、缺失终止原因都不是可提交结果。
@@ -1835,7 +1842,8 @@ fn is_request_rejection(e: &AiError) -> bool {
 
 fn first_event_timed_out(error: &AiError) -> bool {
     matches!(error, AiError::Stream(message) if
-        message.starts_with("等待首个事件超时") && message.ends_with("model/first_event）"))
+        (message.starts_with("等待首个事件超时") && message.ends_with("model/first_event）"))
+        || (message.starts_with("等待响应头超时") && message.ends_with("model/response_headers）")))
 }
 
 pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
@@ -2408,6 +2416,16 @@ struct RequestMeter<'a> {
 }
 
 impl RequestMeter<'_> {
+    // A cancelled transport can still be billed. Don't give up a live
+    // request if the next one would already exceed the shared ceiling.
+    // The actual admission remains atomic and rechecks concurrent usage.
+    fn can_repeat(self, reserved: u64) -> bool {
+        let Some(budget) = self.budget.filter(|b| b.enforcing()) else { return true };
+        let ceiling = self.ceiling.unwrap_or(budget.budget()).min(budget.budget());
+        let occupied = budget.state.lock().unwrap_or_else(|e| e.into_inner()).occupied();
+        occupied <= ceiling && reserved <= ceiling - occupied
+    }
+
     async fn admit(
         self,
         dispatch: Option<&DispatchTimeBudget>,
@@ -2444,6 +2462,10 @@ impl RequestMeter<'_> {
 struct ModelAttempt(Option<SharedTokenReservation>);
 
 impl ModelAttempt {
+    fn reserved_tokens(&self) -> u64 {
+        self.0.as_ref().map_or(0, |permit| permit.reserved)
+    }
+
     async fn chat(self, client: &AiClient, messages: &[Message], params: &GenerateParams)
         -> Result<Completion, AiError>
     {
@@ -3156,6 +3178,67 @@ Do NOT include markdown formatting, backticks, or any explanation.";
             None
         }
     }
+}
+
+/// Earlier handoff for a silent HTTP request, independent of the model's
+/// first-event and idle limits. Never shorten the last available attempt.
+fn workflow_response_headers() -> Duration {
+    Duration::from_secs(
+        std::env::var("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS")
+            .ok().and_then(|value| value.parse().ok()).unwrap_or(90),
+    )
+}
+
+const UNANSWERED_BACKOFF: Duration = Duration::from_millis(500);
+
+fn unanswered(snapshot: &latte_ai::stream_probe::StreamSnapshot) -> bool {
+    snapshot.phase == "waiting_headers" && snapshot.headers_ms.is_none()
+        && snapshot.http_status.is_none() && snapshot.first_progress_ms.is_none()
+        && snapshot.content_bytes == 0 && snapshot.reasoning_bytes == 0
+        && snapshot.tool_deltas == 0 && !snapshot.non_stream_retry
+}
+
+// One timer per admitted transport, not per chunk or slow-call notice.
+// The caller drops the transport before the regular retry/handoff path runs.
+async fn response_headers_timeout(
+    budget: Option<&DispatchTimeBudget>,
+    chain: &[ModelClient],
+    meter: RequestMeter<'_>,
+    reserved: u64,
+) -> String {
+    use std::future::pending;
+    let Some(budget) = budget else { return pending().await };
+    let Some(window) = &budget.fallback_window else { return pending().await };
+    let limit = budget.response_headers;
+    let request = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
+    if limit.is_zero() || request != window.borrow().request || limit >= budget.remaining()
+        || (chain.len() == 1 && (request != 1
+            || limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) >= budget.remaining()))
+    {
+        return pending().await;
+    }
+    budget.clock.wait_for_budget(budget.clock.active_elapsed().saturating_add(limit)).await;
+    let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
+        return pending().await;
+    };
+    if snapshot.request != request as u64 || !unanswered(&snapshot)
+        || request != budget.requests_started.load(std::sync::atomic::Ordering::Relaxed)
+        || budget.remaining().is_zero() || !meter.can_repeat(reserved)
+    {
+        return pending().await;
+    }
+    if chain.len() == 1 {
+        if snapshot.model_id != chain[0].model.id
+            || Duration::from_millis(snapshot.elapsed_ms).saturating_add(UNANSWERED_BACKOFF) >= budget.remaining()
+        {
+            return pending().await;
+        }
+    } else if !chain.iter().skip_while(|mc| mc.model.id != snapshot.model_id)
+        .skip(1).any(|mc| mc.is_available())
+    {
+        return pending().await;
+    }
+    format!("等待响应头超时（{}ms 无响应，model/response_headers）", limit.as_millis())
 }
 
 /// Bound continuous reasoning and silence alike, only with a safe backup.
@@ -5367,6 +5450,7 @@ impl AgentRunner {
             progress_timeout: Default::default(),
             content_idle: workflow_content_idle(),
             first_content: workflow_first_content(),
+            response_headers: workflow_response_headers(),
         });
     }
 
@@ -5397,9 +5481,7 @@ impl AgentRunner {
             return false;
         };
         if snapshot.request != 1 || snapshot.model_id != self.agent.model_chain[0].model.id
-            || snapshot.phase != "waiting_headers" || snapshot.headers_ms.is_some()
-            || snapshot.http_status.is_some() || snapshot.first_progress_ms.is_some()
-            || snapshot.non_stream_retry
+            || !unanswered(&snapshot)
         {
             return false;
         }
@@ -5407,7 +5489,7 @@ impl AgentRunner {
         // Use the actual watchdog duration rather than interpreting the model
         // catalog and environment a second time. Pause time is not charged.
         let window = Duration::from_millis(snapshot.elapsed_ms);
-        let backoff = Duration::from_millis(500);
+        let backoff = UNANSWERED_BACKOFF;
         if window.saturating_add(backoff) >= budget.remaining() {
             return false;
         }
@@ -6370,10 +6452,18 @@ impl AgentRunner {
                         }
                     };
                     let mut streamed_any = false;
+                    let headers = response_headers_timeout(
+                        self.dispatch_deadline.as_ref(), &self.agent.model_chain, meter, attempt.reserved_tokens(),
+                    );
+                    tokio::pin!(headers);
                     let c = loop {
                         let event = tokio::select! {
                             biased;
                             event = rx.recv() => event,
+                            message = &mut headers, if !streamed_any => {
+                                rx.close();
+                                Some(StreamEvent::Error(message))
+                            }
                             _ = self.progress_fallback(&meta, false), if !streamed_any => {
                                 continue 'stream_attempt;
                             }
@@ -11094,6 +11184,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_header_watchdog_keeps_the_last_attempt_and_respects_admission() {
+        use crate::trace::{MemorySink, TraceEvent};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            for (backup, safe, header_ms, seconds, tokens, expected) in [
+                (false, true, 100, 15, 50_000, "retry"),
+                (true, true, 100, 15, 50_000, "backup"),
+                (false, false, 100, 15, 50_000, "primary"),
+                (false, true, 0, 15, 50_000, "primary"),
+                (false, true, 300, 1, 50_000, "primary"),
+                (false, true, 100, 15, 7_000, "primary"),
+            ] {
+                let primary = MockServer::start().await;
+                let other = MockServer::start().await;
+                let reply = |text: &'static str| ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(openai_sse_body(&[text]));
+                Mock::given(method("POST"))
+                    .respond_with(reply("primary").set_delay(Duration::from_millis(450)))
+                    .up_to_n_times(1).mount(&primary).await;
+                // Even if the final attempt also exceeds the header threshold,
+                // it may finish within the original model and dispatch limits.
+                Mock::given(method("POST"))
+                    .respond_with(reply("retry").set_delay(Duration::from_millis(250)))
+                    .mount(&primary).await;
+                Mock::given(method("POST"))
+                    .respond_with(reply("backup").set_delay(Duration::from_millis(250)))
+                    .mount(&other).await;
+                let mut first = model_at(&primary, "slow");
+                first.timeout_secs = Some(300);
+                let mut models = vec![first];
+                if backup {
+                    models.push(model_at(&other, "other"));
+                }
+                let agent = Agent::new_with_chain(
+                    "test".into(), test_role(), models, GenerateParams { max_tokens: Some(4096), ..Default::default() },
+                ).unwrap();
+                let sink = Arc::new(MemorySink::new());
+                let mut runner = AgentRunner::new(agent)
+                    .with_shared_token_budget(Arc::new(SharedTokenBudget::with_enforcement(tokens, true)))
+                    .with_sink(sink.clone())
+                    .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(seconds));
+                runner.dispatch_deadline.as_mut().unwrap().response_headers = Duration::from_millis(header_ms);
+                runner.stop_on_workflow_timeout(safe);
+                let probe = latte_ai::stream_probe::StreamProbe::default();
+                let output = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
+                assert_eq!(output, expected, "stream={stream}, safe={safe}, header_ms={header_ms}");
+                assert_eq!(primary.received_requests().await.unwrap().len(), 1 + usize::from(expected == "retry"));
+                assert_eq!(other.received_requests().await.unwrap().len(), usize::from(expected == "backup"));
+                assert_eq!(sink.snapshot().iter().filter(|e| matches!(e,
+                    TraceEvent::ModelProgress { event, snapshot, .. }
+                        if event == "first_event_retry" && snapshot.headers_ms.is_none()
+                )).count(), usize::from(expected == "retry"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_single_model_does_not_retry_after_response_headers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use crate::trace::{MemorySink, TraceEvent};
@@ -11115,6 +11265,7 @@ mod tests {
         let sink = Arc::new(MemorySink::new());
         let mut runner = AgentRunner::new(agent).with_sink(sink.clone());
         runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(15));
+        runner.dispatch_deadline.as_mut().unwrap().response_headers = Duration::from_millis(200);
         runner.stop_on_workflow_timeout(true);
         let probe = latte_ai::stream_probe::StreamProbe::default();
         let error = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap_err();
@@ -11515,6 +11666,7 @@ mod tests {
             progress_timeout: Default::default(),
             content_idle: workflow_content_idle(),
             first_content: workflow_first_content(),
+            response_headers: workflow_response_headers(),
         };
         let err = agent.chat_with_budget(
             &[Message::user("hi")], None, WaitPolicy::WaitAndRetry, Some(&budget), ChainTrace::default(), RequestMeter::default(),
