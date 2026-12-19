@@ -1850,7 +1850,8 @@ fn first_event_timed_out(error: &AiError) -> bool {
 
 pub(crate) fn model_read_timed_out(error: &AiError) -> bool {
     first_event_timed_out(error) || matches!(error, AiError::Stream(message) if
-        message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）"))
+        (message.starts_with("流式响应空闲超时") && message.ends_with("model/stream_idle）"))
+        || (message.starts_with("持续推理超时") && message.ends_with("model/first_content）")))
 }
 
 /// 失败清单里的一行：请求被拒的条目加前缀点名病灶，其余保持原样。
@@ -3212,6 +3213,70 @@ async fn response_start_timeout(
     let Some(budget) = budget else { return pending().await };
     let request = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
     let start = budget.clock.active_elapsed();
+    tokio::select! {
+        message = initial_event_timeout(budget, chain, meter, reserved, request, start) => message,
+        message = reasoning_timeout(budget, chain, request, start) => message,
+    }
+}
+
+// A terminal timeout never replays a request. With a backup, monitor_window
+// owns the handoff and checks token headroom before dropping live work.
+async fn reasoning_timeout(
+    budget: &DispatchTimeBudget,
+    chain: &[ModelClient],
+    request: usize,
+    start: Duration,
+) -> String {
+    use std::future::pending;
+    let limit = budget.first_content;
+    if !budget.stop_on_timeout || limit.is_zero() {
+        return pending().await;
+    }
+    let mut wake = start.saturating_add(limit);
+    while wake < budget.limit {
+        budget.clock.wait_for_budget(wake).await;
+        let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
+            return pending().await;
+        };
+        if snapshot.request != request as u64 || snapshot.non_stream_retry
+            || request != budget.requests_started.load(std::sync::atomic::Ordering::Relaxed)
+            || budget.remaining().is_zero() || snapshot.content_bytes != 0
+            || snapshot.tool_deltas != 0 || snapshot.phase == "waiting_end"
+        {
+            return pending().await;
+        }
+        let now = budget.clock.active_elapsed();
+        let Some(first) = snapshot.first_progress_ms else {
+            // The first reasoning delta can arrive just after this check.
+            wake = now.saturating_add(limit);
+            continue;
+        };
+        if snapshot.phase != "reasoning" || snapshot.reasoning_bytes == 0 {
+            return pending().await;
+        }
+        wake = start.saturating_add(Duration::from_millis(first)).saturating_add(limit);
+        if now >= wake {
+            if chain.iter().skip_while(|mc| mc.model.id != snapshot.model_id)
+                .skip(1).any(|mc| mc.is_available())
+            {
+                return pending().await;
+            }
+            return format!("持续推理超时（{}ms 未收到正文、工具或结束事件，model/first_content）",
+                limit.as_millis());
+        }
+    }
+    pending().await
+}
+
+async fn initial_event_timeout(
+    budget: &DispatchTimeBudget,
+    chain: &[ModelClient],
+    meter: RequestMeter<'_>,
+    reserved: u64,
+    request: usize,
+    start: Duration,
+) -> String {
+    use std::future::pending;
     let remaining = budget.limit.saturating_sub(start);
     let limit = budget.response_headers;
     let headers = !limit.is_zero() && limit < remaining
@@ -3285,7 +3350,7 @@ async fn response_start_timeout(
     format!("等待响应头超时（{}ms 无响应，model/response_headers）", limit.as_millis())
 }
 
-/// Bound continuous reasoning and silence alike, only with a safe backup.
+/// Cap fallback slots and terminal reasoning-only waits for safe workflows.
 fn workflow_first_content() -> Duration {
     Duration::from_secs(
         std::env::var("LATTE_AGENT_WORKFLOW_FIRST_CONTENT_SECS")
@@ -5506,6 +5571,9 @@ impl AgentRunner {
     pub(crate) fn configure_workflow_timeouts(&mut self, retry_safe: bool, allow_fallback: bool) {
         if let Some(budget) = &mut self.dispatch_deadline {
             budget.stop_on_timeout = true;
+            if !retry_safe {
+                budget.first_content = Duration::ZERO;
+            }
             // Disabling a duplicate request does not disable stall detection.
             budget.first_output = if retry_safe {
                 Duration::from_secs(std::env::var("LATTE_AGENT_WORKFLOW_FIRST_OUTPUT_SECS")
@@ -11500,6 +11568,9 @@ mod tests {
             (false, true, true, true),
             (false, false, false, true),
             (true, true, false, false),
+            (false, true, false, false),
+            (true, true, true, false),
+            (false, true, true, false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut first = model_at(&backup, "thinking");
@@ -11514,7 +11585,10 @@ mod tests {
                     "reasoning_content":"thinking","content":prefix
                 }}]});
                 socket.write_all(format!("{headers}data: {delta}\n\n").as_bytes()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(650)).await;
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(130)).await;
+                    let _ = socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}\n\n").await;
+                }
                 let _ = socket.write_all(openai_sse_body(&["primary"]).as_bytes()).await;
             });
             let mut models = vec![first];
@@ -11529,9 +11603,17 @@ mod tests {
             // The uncapped primary would still be waiting at 650ms.
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
             runner.dispatch_deadline.as_mut().unwrap().first_content = Duration::from_millis(400);
-            runner.stop_on_workflow_timeout(safe);
+            runner.configure_workflow_timeouts(safe, has_backup && safe);
             let probe = latte_ai::stream_probe::StreamProbe::default();
-            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
+            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
+            if safe && !has_backup && !content {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("model/first_content"), "{error}");
+                assert_eq!(probe.snapshot().unwrap().request, 1);
+                server.await.unwrap();
+                continue;
+            }
+            let result = result.unwrap();
             let expected = if content { "prefix primary" } else if safe && has_backup {
                 "recovered"
             } else { "primary" };
