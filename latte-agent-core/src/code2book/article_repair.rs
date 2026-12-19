@@ -361,6 +361,31 @@ mod tests {
     }
 
     #[test]
+    fn repetition_repair_targets_only_affected_fields_and_rechecks_the_patch() {
+        let mut vars = fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let original: Value = decode(&vars["article_draft"]).unwrap();
+        let mut draft = original.clone();
+        let repeated = "此处只有满足判断条件才会提前返回。".repeat(2);
+        draft["notes"]["42"] = json!(repeated);
+        draft["terms"]["指针"] = json!(repeated);
+        draft["recap"] = json!(repeated);
+        let raw = draft.to_string();
+        let old = validate_draft(&raw, &m).unwrap();
+        let feedback = article_contract::check_submission(&old, &m).unwrap_err().rejection();
+        assert_eq!(targets(&feedback).unwrap(), ["notes.42", "recap", "terms.指针"]);
+        vars.insert("article_draft".into(), raw);
+        let repair = Repair::prepare(&vars, &feedback).unwrap().unwrap();
+        let mut patch = json!({"base":repair.base,"changes":[
+            {"target":"notes.42","value":original["notes"]["42"]},
+            {"target":"terms.指针","value":original["terms"]["指针"]},
+            {"target":"recap","value":original["recap"]}]});
+        assert_eq!(decode::<Value>(&repair.apply(&patch.to_string()).unwrap()).unwrap(), original);
+        patch["changes"][2]["value"] = json!("根据条件确认返回分支".repeat(3));
+        assert!(repair.apply(&patch.to_string()).unwrap_err().contains("recap"));
+    }
+
+    #[test]
     fn exact_scope_is_atomic_and_bound_to_the_rejected_snapshot() {
         let mut vars = fixture();
         let feedback = "VERDICT: REJECT\nTARGETS: [\"notes.42\"]\n需要说明触发条件";

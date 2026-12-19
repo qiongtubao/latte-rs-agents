@@ -114,6 +114,9 @@ impl Body {
             &self.answer,
             &mut issues,
         );
+        article_contract::check_body_repetition(
+            &self.terms, &self.explanation, &self.self_check, &self.answer, &mut issues,
+        );
         issues.finish().map_err(|e| e.reason())
     }
 }
@@ -357,6 +360,9 @@ impl Batch {
             &example.example_reason,
             &mut issues,
         );
+        article_contract::check_example_repetition(
+            &self.material, &example.example_input, &example.example_result, &example.example_reason, &mut issues,
+        );
         issues.finish().map_err(|e| e.reason())
     }
 
@@ -497,12 +503,12 @@ impl Batch {
         } else {
             let rows: Notes = decode(raw)?;
             let mut pending = self.pending().iter().copied().collect::<BTreeSet<_>>();
-            for Note { line, text } in rows.notes {
+            for (index, Note { line, text }) in rows.notes.into_iter().enumerate() {
                 if !pending.remove(&line) {
                     return Err(format!("第 {line} 行重复或不在本批范围内"));
                 }
                 if let Some(error) = article_contract::note_error(&self.material, line, &text) {
-                    return Err(format!("notes.{line} {error}"));
+                    return Err(format!("/notes/{index}/text 源码第 {line} 行（notes.{line}）{error}"));
                 }
                 next.notes.insert(line, text);
             }

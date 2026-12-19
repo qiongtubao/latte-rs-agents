@@ -183,6 +183,13 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let (new, prompt) = Writing::start(step, &changed, "writer", &saved).unwrap();
         assert_eq!(first, prompt);
         assert_eq!(new.index, 0);
+        // Old receipts with valid line identities still need content checks.
+        saved[1].response = notes(48..50).replacen(
+            "释放当前对象", &"只有引用计数归零才会释放当前对象。".repeat(2), 1,
+        );
+        let (restored, prompt) = Writing::start(step, &vars, "writer", &saved).unwrap();
+        assert_eq!(restored.index, 1);
+        assert!(prompt.contains("48"));
         saved[1].response = notes([40, 41]);
         assert_eq!(
             Writing::start(step, &vars, "writer", &saved)
@@ -220,6 +227,8 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                 for (field, invalid) in [
                     ("terms", json!({})),
                     ("answer", json!("短")),
+                    ("answer", json!(text.repeat(3))),
+                    ("terms", json!({"指针":text.repeat(3)})),
                     ("recap", json!(text)),
                 ] {
                     let mut modified = body.clone();
@@ -269,6 +278,8 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let text = "核对源码与返回结果是否一致";
         let example = json!({"example_input":text,"example_result":text,"example_reason":text});
         let mut bad = example.clone();
+        bad["example_result"] = json!(text.repeat(3));
+        assert!(state.batch.accept(&bad.to_string()).is_err());
         bad["example_result"] = json!("实测已经释放内存");
         assert!(state.batch.accept(&bad.to_string()).is_err());
         state

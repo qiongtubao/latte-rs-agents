@@ -176,11 +176,75 @@ impl<'a> ArticleContract<'a> {
     }
 }
 
+// Compare exact sentences, preserving identifiers, numbers and negation.
+// For unpunctuated generation loops, only test whole-field runs of three
+// or more copies. Bound the candidate lengths even on very large responses.
+fn repetition_error(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    let mut previous = "";
+    for sentence in text.split(['。', '！', '？']).map(str::trim).filter(|s| !s.is_empty()) {
+        if sentence == previous && sentence.chars().count() >= 12 {
+            return Some("连续重复同一句话，请只保留一次并补充缺失的解释");
+        }
+        previous = sentence;
+    }
+    if text.chars().take(24).count() == 24 {
+        for (size, _) in text.char_indices().skip(1).take(128) {
+            if size > text.len() / 3 {
+                break;
+            }
+            if text.len() % size == 0 && text.as_bytes()[size..] == text.as_bytes()[..text.len() - size] {
+                return Some("整段由同一片段循环组成，请重新写出完整解释");
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn check_example_repetition(
+    material: &Material,
+    input: &str,
+    result: &str,
+    reason: &str,
+    issues: &mut article_repair::Failure,
+) {
+    for (field, text) in [("example_reason", reason), ("example_input", input), ("example_result", result)] {
+        if material.experiment.is_some() && field != "example_reason" {
+            continue;
+        }
+        if let Some(error) = repetition_error(text) {
+            issues.add(field, error);
+        }
+    }
+}
+
+pub(super) fn check_body_repetition(
+    terms: &BTreeMap<String, String>,
+    explanation: &str,
+    self_check: &str,
+    answer: &str,
+    issues: &mut article_repair::Failure,
+) {
+    for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
+        if let Some(error) = repetition_error(text) {
+            issues.add(field, error);
+        }
+    }
+    // A structural glossary failure already targets the entire dictionary.
+    if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
+        for (term, meaning) in terms {
+            if let Some(error) = repetition_error(meaning) {
+                issues.add(&format!("terms.{term}"), error);
+            }
+        }
+    }
+}
+
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'static str> {
     if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
         return Some("不在主引文内，请移除该行讲解");
     }
-    article_text_error(note).or_else(|| {
+    article_text_error(note).or_else(|| repetition_error(note)).or_else(|| {
         (m.experiment.is_none() && measurement_claim(note).is_some())
             .then_some("缺少实测记录，请按源码解释")
     })
@@ -190,6 +254,13 @@ pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'stat
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    check_example_repetition(m, &draft.example_input, &draft.example_result, &draft.example_reason, &mut failures);
+    check_body_repetition(&draft.terms, &draft.explanation, &draft.self_check, &draft.answer, &mut failures);
+    for (field, text) in [("introduction", &draft.introduction), ("recap", &draft.recap)] {
+        if let Some(error) = repetition_error(text) {
+            failures.add(field, error);
+        }
+    }
     for (&line, note) in &draft.notes {
         if let Some(error) = note_error(m, line, note) {
             failures.add(&format!("notes.{line}"), error);
@@ -295,6 +366,22 @@ mod tests {
             json!(context),
             json!({"omitted":["legacy","oversized"],"recaps":{"current":"仅在缓存未命中时"}})
         );
+    }
+
+    #[test]
+    fn exact_loops_preserve_distinct_branches_and_fixed_experiment_output() {
+        let sentence = "只有缓存未命中时才会请求补货";
+        assert!(repetition_error(&format!("先看条件。{sentence}。 {sentence}。再看结果")).is_some());
+        assert!(repetition_error(&sentence.repeat(3)).is_some());
+        assert!(repetition_error("缓存命中时直接返回已分配的对象。缓存未命中时不能直接返回已分配的对象。").is_none());
+        assert!(repetition_error("依次读出 0 0 0 0 0 0 0 0 0 0 0 0").is_none());
+        let mut m = material();
+        let repeated = sentence.repeat(3);
+        m.experiment = Some(serde_json::from_value(json!({"article":"book/ch/alloc","revision":"abc",
+            "probe_sha256":"a".repeat(64),"input":repeated,"result":repeated})).unwrap());
+        let mut failures = article_repair::Failure::default();
+        check_example_repetition(&m, &repeated, &repeated, &repeated, &mut failures);
+        assert!(failures.rejection().contains(r#"TARGETS: ["example_reason"]"#));
     }
 
     #[test]
