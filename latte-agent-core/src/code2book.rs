@@ -3913,6 +3913,11 @@ fn fits_board_title(id: &str, title: &str) -> bool {
 }
 
 fn outline_prose(text: String) -> String {
+    // Normalize operators before stripping paired, attribute-free inline
+    // wrappers. Unmatched delimiters and arbitrary markup remain invalid.
+    static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"<code>([^<>\r\n]+)</code>").unwrap()
+    });
     let text = text
         .replace("->", "→")
         .replace("<=", "≤")
@@ -3921,6 +3926,7 @@ fn outline_prose(text: String) -> String {
         .replace(" << ", " 左移 ")
         .replace(" > ", " 大于 ")
         .replace(" < ", " 小于 ");
+    let text = CODE.replace_all(&text, "$1").into_owned();
     // A compact comparison between operands, never an HTML delimiter.
     if text.contains('>') && !text.contains('<') {
         static GT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

@@ -32,6 +32,13 @@ fn graph_copy_keeps_operators_distinct_from_markup() {
     );
     assert!(content_error(&graph_copy("<tag>", true)).is_some());
     assert_eq!(graph_copy("size>limit", true), "size 大于 limit");
+    assert_eq!(
+        graph_copy("<code>success</code> 与 <code>ptr->size <= MAX</code>", true),
+        "success 与 ptr→size ≤ MAX"
+    );
+    for malformed in ["<code>open", "<code><i>x</i></code>", "<code id=x>y</code>", "<code></code>"] {
+        assert!(content_error(&graph_copy(malformed, true)).is_some());
+    }
     assert!(content_error(&graph_copy("a<tag>b", true)).is_some());
 }
 
