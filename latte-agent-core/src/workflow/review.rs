@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const UNCHANGED_FIELDS: &str = "以下阻断问题指定的字段未修改：";
+
 /// Build review versions in dependency order. Binding the upstream versions
 /// makes a change invalidate all descendants, including across checkpoints.
 #[derive(Default)]
@@ -319,7 +321,7 @@ impl IssueLedger {
             });
         }
         if !unchanged.is_empty() {
-            return Err(format!("以下阻断问题指定的字段未修改：{}", unchanged.join("、")));
+            return Err(format!("{UNCHANGED_FIELDS}{}", unchanged.join("、")));
         }
         Ok(self)
     }

@@ -1267,10 +1267,12 @@ impl ReviewRound {
             }
             let evidence = |f: &str| matches!(f, "source" | "supporting_sources");
             let claim = |f: &str| matches!(f, "question" | "coverage.observe" | "coverage.contrast.observe");
-            // A reviewer can echo related experiment inputs and claims as
-            // alternatives. They cannot discharge a claim. Retain the primary
-            // blocker and never grant edit rights through these references.
-            if claim(field) && (claim(name) || matches!(name, "coverage.condition" | "coverage.contrast.condition"))
+            // Related prose can explain the same objection, but changing
+            // one field never satisfies a blocker on another. Keep each
+            // primary target and discard only same-article prose links.
+            let prose = |f: &str| claim(f) || matches!(f,
+                "title" | "coverage.condition" | "coverage.contrast.condition");
+            if prose(field) && prose(name)
                 && !self.fixed.contains(&format!("articles.{key}.{name}"))
                 && self.current.get(&format!("articles.{key}.{name}")).is_some_and(|v| !v.is_null())
             {
@@ -2379,6 +2381,31 @@ mod tests {
         let mut after = round.current.clone();
         after.insert("articles.page-0.coverage.condition".into(),json!("另一种输入"));
         assert!(IssueLedger::default().advance(&review.issues,&round.current,&after).is_err());
+    }
+
+    #[test]
+    fn prose_cross_references_do_not_discharge_independent_blockers() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["result"],"condition":"输入","observe":"结果"});
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","reason":"结论不成立","scope":["page-0"],
+            "issues":[
+                {"target":"page-0#8","alternatives":["page-0#1","page-0#2","page-0#9"],"requirement":"限定输入"},
+                {"target":"page-0#9","alternatives":["page-0#2","page-0#8"],"requirement":"修正观察"},
+                {"target":"page-0#1","alternatives":["page-0#2"],"requirement":"修正标题"}
+            ]});
+        let review = parse_record(&round.bind(&raw.to_string(), &text).unwrap()).unwrap();
+        assert_eq!(review.issues.len(), 3);
+        assert!(review.issues.iter().all(|i| i.alternatives.is_empty()));
+        let mut after = round.current.clone();
+        after.insert("articles.page-0.question".into(), json!("另一个问题"));
+        for field in ["title", "coverage.condition", "coverage.observe"] {
+            assert!(IssueLedger::default().advance(&review.issues, &round.current, &after).is_err());
+            after.insert(format!("articles.page-0.{field}"), json!("修改后"));
+        }
+        assert!(IssueLedger::default().advance(&review.issues, &round.current, &after).is_ok());
     }
 
     #[test]

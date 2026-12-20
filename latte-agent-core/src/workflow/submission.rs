@@ -48,6 +48,43 @@ fn complete_records(base: &Value, incoming: &Value, decode: &RecordDecoder) -> O
     Some(json!({"records":rows}))
 }
 
+// The review ledger identifies fields by stable article key, while the
+// existing update protocol addresses the actual submitted array by index.
+// Never point at a parent, guess a row or use the order of the review batch.
+fn article_rejection(mut failure: Rejection, keys: &[String], value: &Value) -> Rejection {
+    if !failure.issues.is_empty() {
+        return failure;
+    }
+    let Some(fields) = failure.message.strip_prefix(super::review::UNCHANGED_FIELDS) else {
+        return failure;
+    };
+    let Some(rows) = value.get("articles").and_then(Value::as_array) else {
+        return failure;
+    };
+    let paths = fields.split('、').map(|field| {
+        let (key, name) = field.strip_prefix("articles.")?.split_once('.')?;
+        if !keys.iter().any(|k| k == key) {
+            return None;
+        }
+        let mut matches = rows.iter().enumerate().filter(|(_, row)| row["key"] == key);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() || name == "key" {
+            return None;
+        }
+        let mut path = format!("/articles/{index}");
+        for segment in name.split('.') {
+            path.push('/');
+            path.push_str(&super::revision::pointer_key(segment));
+        }
+        value.pointer(&path)?;
+        Some(Issue { path, code: "unchanged".into(), message: field.to_owned() })
+    }).collect::<Option<Vec<_>>>();
+    if let Some(issues) = paths {
+        failure.issues = issues;
+    }
+    failure
+}
+
 // A scoped reviewer may receive one complete article patch per line.
 // Accept only distinct in-scope keys and no sibling operations. Stage and
 // validate the combined result once, so a bad line cannot partially apply.
@@ -229,6 +266,8 @@ pub(crate) struct Session {
     pub(super) record_decoder: Option<RecordDecoder>,
     pub(super) require_records: bool,
     verdict_error: bool,
+    article_error: Option<String>,
+    malformed_delta: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
     scope: Option<(String, String)>,
@@ -270,6 +309,8 @@ impl Session {
             record_decoder: None,
             require_records: false,
             verdict_error: false,
+            article_error: None,
+            malformed_delta: false,
             candidate: Default::default(),
             journal: None,
             scope: None,
@@ -311,6 +352,9 @@ impl Session {
         // or use restored text as a successful response.
         let error = self.evaluate(&draft.text, false).err()?;
         self.candidate.revision = draft.revision;
+        if self.correction_keys.is_some() {
+            self.article_error = Some(output_excerpt(&error, 2000));
+        }
         if crate::step_journal::write_atomic(self.journal.as_ref()?, &bytes).is_ok() {
             let _ = std::fs::remove_file(path);
         }
@@ -455,6 +499,10 @@ impl Session {
         }
         if let Some(check) = &self.extra {
             add(check(text).map_err(|failure| {
+                let failure = match (&self.correction_keys, &self.candidate.value) {
+                    (Some(keys), Some(value)) if staged => article_rejection(failure, keys, value),
+                    _ => failure,
+                };
                 if staged { self.candidate.reject(failure) } else { failure.message }
             }));
         }
@@ -469,6 +517,21 @@ impl Session {
         self.verdict_error = false;
         let before = self.candidate.revision;
         let result = self.evaluate(raw, native);
+        self.malformed_delta = false;
+        if self.correction_keys.is_some() {
+            match &result {
+                Ok(_) => self.article_error = None,
+                Err(error) if self.candidate.revision != before => {
+                    self.article_error = Some(output_excerpt(error, 2000));
+                }
+                // A failed transport cannot supersede the staged candidate
+                // or its diagnostics. Do not retry semantic or stale edits.
+                Err(_) if !native && self.article_error.is_some() && self.candidate.value.is_some()
+                    && raw.len() <= MAX_DRAFT && raw.trim_start().starts_with('{')
+                    && object(raw).is_err() => self.malformed_delta = true,
+                _ => {}
+            }
+        }
         if let Some(path) = &self.journal {
             match &result {
                 Ok(_) => {
@@ -715,6 +778,9 @@ impl Session {
         // One in-turn format correction even for gates without a
         // redispatch budget. The outer loop still validates the final reply.
         let limit = self.limit.max(u32::from(self.verdict_error && self.step.max_retries == 0));
+        // One format-only recovery per shared step budget. The dispatch
+        // deadline stays fixed and zero-retry workflows remain opt-out.
+        let limit = limit.saturating_add(u32::from(self.malformed_delta && self.limit > 0));
         let used = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -723,6 +789,9 @@ impl Session {
             .ok()?;
         let diagnostics = output_excerpt(error, 4000);
         let mut feedback = json!({"status":"needs_correction","errors":diagnostics.lines().collect::<Vec<_>>(),"remaining":limit-used});
+        if self.malformed_delta {
+            feedback["pending_correction"] = json!(self.article_error);
+        }
         self.describe_correction(&mut feedback, error);
         Some(format!(
             "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有修订示例时按示例用正文 JSON 替换已有字段（JSON Pointer）。\n{feedback}"
@@ -1076,6 +1145,50 @@ mod tests {
             )
             .unwrap();
         assert!(fixed.contains("保留") && fixed.contains("修正") && !fixed.contains("篡改"));
+    }
+
+    #[test]
+    fn malformed_delta_retains_keyed_diagnostics_and_only_gets_one_format_retry() {
+        let mut s = session("");
+        s.correction_keys = Some(vec!["first".into(), "second".into()]);
+        s.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            if v["articles"][0]["coverage"]["observe"] == "fixed" {
+                return Ok(());
+            }
+            Err(format!("{}articles.second.coverage.observe", super::super::review::UNCHANGED_FIELDS).into())
+        }));
+        let original = json!({"articles":[
+            {"key":"second","coverage":{"observe":"old","condition":"keep"}},
+            {"key":"first","title":"keep"}
+        ]});
+        let err = s.submit(&original.to_string(), false).unwrap_err();
+        let feedback = s.retry(&err).unwrap();
+        assert!(feedback.contains("/articles/0/coverage/observe"));
+        assert!(!feedback.contains("/articles/1/coverage"));
+        let err = s.submit(r#"{"articles":[{"key":"second","coverage":{"observe":"oops"bad"#, false).unwrap_err();
+        let feedback = s.retry(&err).unwrap();
+        assert!(feedback.contains("pending_correction") && feedback.contains("articles.second.coverage.observe"));
+        assert!(s.retry(&err).is_none());
+        assert_eq!(s.candidate.value.as_ref(), Some(&original));
+        let patch = json!({"$workflow_update":{"revision":1,"replace":{"/articles/0/coverage/observe":"fixed"}}});
+        let result: Value = serde_json::from_str(&s.submit(&patch.to_string(), false).unwrap()).unwrap();
+        assert_eq!(result["articles"][0]["coverage"]["condition"], "keep");
+        assert_eq!(result["articles"][1], original["articles"][1]);
+    }
+
+    #[test]
+    fn scoped_correction_does_not_extend_semantic_retries_or_guess_missing_paths() {
+        let mut s = session("");
+        s.correction_keys = Some(vec!["entry".into()]);
+        s.extra = Some(Arc::new(|_| Err(format!("{}articles.entry.coverage.observe",
+            super::super::review::UNCHANGED_FIELDS).into())));
+        for n in 0..2 {
+            let err = s.submit(r#"{"articles":[{"key":"entry","title":"keep"}]}"#, false).unwrap_err();
+            let feedback = s.retry(&err);
+            assert_eq!(feedback.is_some(), n == 0);
+            assert!(!feedback.unwrap_or_default().contains("allowed_replace_paths"));
+        }
     }
 
     #[test]
