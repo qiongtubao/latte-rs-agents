@@ -164,6 +164,13 @@ struct Change {
     value: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermRename {
+    name: String,
+    meaning: String,
+}
+
 pub(crate) struct Repair {
     before: Value,
     scope: Vec<String>,
@@ -263,12 +270,32 @@ impl ReviewBaseline {
         let repair = &self.repair;
         // Replay the exact approved edit scope against the rejected draft,
         // including deletions. A second edit outside that scope invalidates it.
+        // Infer a rename only from a unique removed/added pair. Ambiguous
+        // changes fall back to full review, never a guessed correspondence.
+        let old = repair.before["terms"].as_object()?;
+        let new = current["terms"].as_object()?;
+        let removed = old
+            .keys()
+            .filter(|k| !new.contains_key(*k))
+            .collect::<Vec<_>>();
+        let added = new
+            .keys()
+            .filter(|k| !old.contains_key(*k))
+            .collect::<Vec<_>>();
+        let rename = match (removed.as_slice(), added.as_slice()) {
+            ([from], [to]) => Some((format!("terms.{from}"), *to)),
+            (_, []) => None,
+            _ => return None,
+        };
         let changes = repair
             .scope
             .iter()
             .map(|key| Change {
                 target: key.clone(),
-                value: field(&current, key).clone(),
+                value: match &rename {
+                    Some((from, to)) if from == key => json!({"name":to,"meaning":new[*to]}),
+                    _ => field(&current, key).clone(),
+                },
             })
             .collect();
         let replay = repair
@@ -286,7 +313,10 @@ impl ReviewBaseline {
             .iter()
             .map(|key| (key, field(&repair.before, key)))
             .collect();
-        let context = json!({"changed":repair.scope,"related":related,"previous_values":before,"previous_review":self.feedback});
+        let mut context = json!({"changed":repair.scope,"related":related,"previous_values":before,"previous_review":self.feedback});
+        if let Some((from, to)) = rename {
+            context["renamed_term"] = json!({"from":from,"to":format!("terms.{to}")});
+        }
         let extra = self
             .supplement
             .as_ref()
@@ -382,7 +412,7 @@ impl Repair {
             })
             .collect();
         format!(
-            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 只提交该词条的释义字符串（删除该词条用 null），其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"base":self.base,"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
@@ -436,6 +466,27 @@ impl Repair {
             let slot = if let Some(line) = target.strip_prefix("notes.") {
                 &mut next["notes"][line]
             } else if let Some(term) = target.strip_prefix("terms.") {
+                if value.is_object() {
+                    let rename: TermRename = serde_json::from_value(value)
+                        .map_err(|e| format!("词条改名需要 name 和 meaning：{e}"))?;
+                    let terms = next["terms"]
+                        .as_object_mut()
+                        .ok_or_else(|| "术语表无效".to_owned())?;
+                    if rename.name.trim().is_empty()
+                        || rename.name.trim() != rename.name
+                        || self.before["terms"].get(&rename.name).is_some()
+                        || terms.contains_key(&rename.name)
+                        || !terms.contains_key(term)
+                    {
+                        return Err("词条改名需要已授权的原词和未占用的新词名".to_owned().into());
+                    }
+                    terms.remove(term);
+                    terms.insert(
+                        rename.name,
+                        Value::String(article_batches::paragraph(rename.meaning)),
+                    );
+                    continue;
+                }
                 if value.is_null() {
                     next["terms"]
                         .as_object_mut()
@@ -675,6 +726,36 @@ pub(crate) mod tests {
         assert_eq!(view[2], json!({"line":2802,"source":" * bar"}));
         assert_eq!(view[1], json!({"line":2801,"source":""}));
         assert_eq!(view.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn scoped_rename_is_atomic_and_replayed_by_the_review_baseline() {
+        let mut vars = fixture();
+        let mut before: Value = decode(&vars["article_draft"]).unwrap();
+        before["terms"]["地址"] = json!("存储位置");
+        vars.insert("article_draft".into(), before.to_string());
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"terms.指针\"]\n核对名称";
+        let base = ReviewBaseline::capture(Path::new("."), &vars, feedback, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, feedback).unwrap().unwrap();
+        let patch = |name: &str| {
+            json!({"base":repair.base,"changes":[{"target":"terms.指针",
+            "value":{"name":name,"meaning":"变量地址"}}]})
+            .to_string()
+        };
+        for name in ["地址", "指针", "", " 新词"] {
+            assert!(repair.apply(&patch(name)).is_err());
+        }
+        let after = repair.apply(&patch("地址指针")).unwrap();
+        let mut updated: Value = decode(&after).unwrap();
+        assert!(updated["terms"].get("指针").is_none());
+        assert_eq!(updated["terms"]["地址指针"], "变量地址");
+        vars.insert("article_draft".into(), after);
+        assert!(base.focus(&vars).unwrap().contains("renamed_term"));
+        updated["terms"]["地址"] = json!("未经授权");
+        vars.insert("article_draft".into(), updated.to_string());
+        assert!(base.focus(&vars).is_none());
     }
 
     #[test]

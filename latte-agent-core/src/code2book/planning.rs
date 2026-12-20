@@ -1784,6 +1784,115 @@ fn verified_call_window<'a>(
     })
 }
 
+// A local re-windowing may drop an already validated comparison edge.
+// Restore only prior witnesses from this same definition. Never evict
+// submitted citations or relax the cap to accommodate a patch.
+pub(super) fn retain_comparison_calls(
+    survey: &Survey,
+    old: &Article,
+    primary: &Source,
+    supporting: &mut Vec<Source>,
+) {
+    if primary.symbol != old.source.symbol
+        || primary.path != old.source.path
+        || supporting.len() >= MAX_SUPPORTING_SOURCES
+    {
+        return;
+    }
+    let Some(route) = &survey.route else { return };
+    let defs = indexed_definitions(survey);
+    let mut candidate = Article {
+        source: primary.clone(),
+        supporting_sources: supporting.clone(),
+        ..old.clone()
+    };
+    let required = route.fixed_targets(old, &defs);
+    if required.is_empty() {
+        return;
+    }
+    for prior in sources(old).filter(|s| s.symbol == primary.symbol && s.path == primary.path) {
+        if candidate.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+            break;
+        }
+        let missing = required.iter().any(|(caller, callee)| {
+            let sites = call_sites(&defs, caller, callee);
+            caller == &prior.symbol
+                && !cites_call(&candidate, caller, &sites)
+                && sites.iter().any(|(path, line)| {
+                    *path == prior.path && (prior.start..=prior.end).contains(line)
+                })
+        });
+        if missing {
+            candidate.supporting_sources.push(prior.clone());
+        }
+    }
+    *supporting = candidate.supporting_sources;
+}
+
+// If both arms observe the same call, the line-by-line explanation
+// belongs on the evidence containing that event, not on the setup.
+// Preserve every citation. Do not repurpose the reserved extension slot.
+pub(super) fn focus_observed_call(
+    cwd: &Path,
+    survey: &Survey,
+    article: &mut Article,
+    coverage: &Coverage,
+) -> bool {
+    let Some(route) = &survey.route else {
+        return false;
+    };
+    let Some(other) = coverage.contrast.as_ref() else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (&coverage.expected, &other.expected) else {
+        return false;
+    };
+    if a.symbol != b.symbol
+        || a.executed == b.executed
+        || article.supporting_sources.is_empty()
+        || article.supporting_sources.len() > MAX_SUPPORTING_SOURCES
+    {
+        return false;
+    }
+    let mut bound = article.clone();
+    bound.coverage = Some(coverage.clone());
+    if !route.fixed_experiments(&bound).iter().all(Option::is_some) {
+        return false;
+    }
+    let primary = &article.source;
+    let Some(window) = verified_call_window(
+        cwd,
+        survey,
+        &indexed_definitions(survey),
+        &primary.path,
+        &primary.symbol,
+        std::iter::once(a.symbol.as_str()),
+    ) else {
+        return false;
+    };
+    if primary.start <= window.end && window.start <= primary.end {
+        return false;
+    }
+    let mut owners = article
+        .supporting_sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.path == primary.path
+                && s.symbol == primary.symbol
+                && s.start <= window.start
+                && window.end <= s.end
+        });
+    let Some((index, _)) = owners.next() else {
+        return false;
+    };
+    if owners.next().is_some() {
+        return false;
+    }
+    std::mem::swap(&mut article.source, &mut article.supporting_sources[index]);
+    true
+}
+
 pub(super) fn verified_extension(cwd: &Path, survey: &Survey, article: &Article) -> bool {
     if article.supporting_sources.len() != MAX_SUPPORTING_SOURCES + 1
         || !article.coverage.as_ref().is_some_and(|c| c.stages.iter().any(|s| s == "branch"))
@@ -2470,6 +2579,74 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
             });
         }
     }
+}
+
+// A function address passed to a call is evidence of a candidate
+// definition, never proof that the callback ran. Only accept simple C
+// argument lists and a single named, same-file, indexed definition.
+pub(super) fn requested_callback(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    requirement: &str,
+) -> Option<Source> {
+    let s = &article.source;
+    if graph_language(&s.path).ok()? != "c" {
+        return None;
+    }
+    let raw = source_text(cwd, &survey.revision, &s.path).ok()?;
+    let tree = symbols::index("c", &raw).ok()?;
+    let owner = defining_site(&tree, s)?;
+    let mut names = BTreeSet::new();
+    for call in tree
+        .iter()
+        .filter(|c| owner.contains_call(c) && c.start >= s.start && c.end <= s.end)
+    {
+        let Some(args) = call
+            .call_expression(&raw)
+            .and_then(|expr| expr.strip_prefix(&call.name))
+            .and_then(|v| v.trim().strip_prefix('('))
+            .and_then(|v| v.strip_suffix(')'))
+        else {
+            continue;
+        };
+        if !args.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || ch.is_whitespace() || matches!(ch, '_' | ',' | '&')
+        }) {
+            continue;
+        }
+        for arg in args.split(',') {
+            let Some(name) = arg.trim().strip_prefix('&').map(str::trim) else {
+                continue;
+            };
+            if identifier(name) && crate::learn_cite::contains_word(requirement, name) {
+                names.insert(name);
+            }
+        }
+    }
+    if names.len() != 1 {
+        return None;
+    }
+    let name = names.into_iter().next()?;
+    if sources(article).any(|s| s.symbol == name) {
+        return None;
+    }
+    let mut sites = tree
+        .iter()
+        .filter(|v| v.kind == Kind::Definition && v.name == name);
+    let site = sites.next()?;
+    if sites.next().is_some() {
+        return None;
+    }
+    let candidate = Source {
+        path: s.path.clone(),
+        symbol: name.into(),
+        start: site.start,
+        end: site.end.min(site.start + MAX_EXCERPT - 1),
+        definition: None,
+    };
+    indexed_definition(survey, &candidate)?;
+    Some(candidate)
 }
 
 // A reviewer may request the next call after the one already shown.
@@ -3699,6 +3876,100 @@ mod tests {
         assert_eq!(gaps.issues.len(), 6);
         gaps.issues.insert(Gap::EntryStage);
         assert!(gaps.call_batch(&[&a, &b]).is_none());
+    }
+
+    #[tokio::test]
+    async fn callback_definition_must_be_named_and_passed_by_address() {
+        let dir = fixture();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("a.c"),"void fallback(void) {}\nvoid other(void) {}\nvoid run(void) { dispatch(arg, &fallback); }").unwrap();
+        git(cwd, &["add", "a.c"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Callback",
+            ],
+        )
+        .unwrap();
+        let mut survey: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        survey.files.insert(
+            "a.c".into(),
+            json!({"result":{"definitions":[
+                {"path":"a.c","symbol":"fallback","start":1,"end":1},
+                {"path":"a.c","symbol":"other","start":2,"end":2}
+            ]}}),
+        );
+        let mut a: Article = serde_json::from_value(article("first", 1, &["entry"])).unwrap();
+        a.source = Source {
+            symbol: "run".into(),
+            path: "a.c".into(),
+            start: 3,
+            end: 3,
+            definition: None,
+        };
+        assert!(requested_callback(cwd, &survey, &a, "other").is_none());
+        let source = requested_callback(cwd, &survey, &a, "核对 fallback 定义").unwrap();
+        assert_eq!((source.start, source.end), (1, 1));
+        a.supporting_sources.push(source);
+        assert!(requested_callback(cwd, &survey, &a, "fallback").is_none());
+    }
+
+    #[tokio::test]
+    async fn observed_call_moves_once_only_when_the_pinned_window_is_unique() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut survey: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let setup = |id: &str, executed: bool| {
+            json!({"case_id":id, "action":"执行操作",
+            "expected":{"symbol":"step2","executed":executed},
+            "fixed":{"startup":id,"observe":format!("检查调用 {id}")}})
+        };
+        survey.route.as_mut().unwrap().groups = serde_json::from_value(json!([{
+            "terms":["main"],"compare":"step1","edges":[["step1","step2"]],
+            "cases":[setup("hit",true),setup("miss",false)]
+        }]))
+        .unwrap();
+        let mut a: Article = serde_json::from_value(article("first", 1, &["branch"])).unwrap();
+        let mut pair = survey
+            .route
+            .as_ref()
+            .unwrap()
+            .fixed_batch_pair(&a, "main")
+            .unwrap();
+        pair["stages"] = json!(["branch"]);
+        let pair: Coverage = serde_json::from_value(pair).unwrap();
+        let call = Source {
+            start: 2,
+            end: 2,
+            ..a.source.clone()
+        };
+        a.supporting_sources = vec![call.clone(), call.clone()];
+        assert!(!focus_observed_call(cwd, &survey, &mut a, &pair));
+        a.supporting_sources.pop();
+        a.coverage = Some(pair.clone());
+        let mut kept = Vec::new();
+        retain_comparison_calls(&survey, &a, &a.source, &mut kept);
+        assert_eq!(kept, vec![call.clone()]);
+        retain_comparison_calls(&survey, &a, &a.source, &mut kept);
+        assert_eq!(kept, vec![call.clone()]);
+        let mut redundant = Vec::new();
+        retain_comparison_calls(&survey, &a, &call, &mut redundant);
+        assert!(redundant.is_empty());
+        let mut mismatch = pair.clone();
+        mismatch.expected.as_mut().unwrap().symbol = "other".into();
+        assert!(!focus_observed_call(cwd, &survey, &mut a, &mismatch));
+        assert!(focus_observed_call(cwd, &survey, &mut a, &pair));
+        assert_eq!(a.source, call);
+        assert_eq!(a.supporting_sources[0].start, 1);
+        assert!(!focus_observed_call(cwd, &survey, &mut a, &pair));
     }
 
     #[tokio::test]

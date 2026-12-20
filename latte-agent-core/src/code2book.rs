@@ -240,6 +240,20 @@ impl Outline {
     }
 }
 
+// A writer may echo the article heading inside its experiment patch.
+// Only discard a byte-identical copy of a submitted sibling. Unknown,
+// misplaced-only or conflicting fields still go through strict decoding.
+fn strip_coverage_echoes(coverage: &mut Value, title: Option<&str>, question: Option<&str>) {
+    let Some(fields) = coverage.as_object_mut() else {
+        return;
+    };
+    for (name, original) in [("title", title), ("question", question)] {
+        if original.is_some() && fields.get(name).and_then(Value::as_str) == original {
+            fields.remove(name);
+        }
+    }
+}
+
 impl Article {
     fn merge_coverage(
         &self,
@@ -2893,6 +2907,23 @@ impl OutlineReview {
                             && unique.insert((s.path.clone(), s.symbol.clone(), s.start, s.end))
                     });
                 }
+                if !structural && self.citation_repair.is_none() && self.gap_repair.is_none() {
+                    if let Some(sources) = &mut edit.supporting_sources {
+                        planning::retain_comparison_calls(
+                            survey,
+                            article,
+                            edit.source.as_ref().unwrap_or(&article.source),
+                            sources,
+                        );
+                    }
+                }
+                if let Some(coverage) = &mut edit.coverage {
+                    strip_coverage_echoes(
+                        coverage,
+                        edit.title.as_deref(),
+                        edit.question.as_deref(),
+                    );
+                }
                 edit.title = edit.title.map(outline_prose);
                 edit.question = edit.question.map(outline_prose);
                 let mut changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
@@ -2930,6 +2961,7 @@ impl OutlineReview {
                 if let Some(question) = edit.question {
                     article.question = question;
                 }
+                let repeated_support = edit.supporting_sources.is_some() && !changes_content;
                 if let Some(sources) = edit.supporting_sources {
                     article.supporting_sources = sources;
                 }
@@ -2943,6 +2975,7 @@ impl OutlineReview {
                         }
                         if let Some(site) =
                             planning::requested_call(survey, article, &issue.requirement)
+                                .or_else(|| planning::requested_callback(cwd,survey,article,&issue.requirement))
                         {
                             article.supporting_sources.push(site);
                             changes_content = true;
@@ -2972,6 +3005,21 @@ impl OutlineReview {
                     false
                 };
                 if !changes_content && !changed_coverage && !changed_dependencies {
+                    // Older drafts can already cite the requested event, but only
+                    // as supplemental evidence. Promote it once and re-review.
+                    if repeated_support
+                        && !structural
+                        && self.gap_repair.is_none()
+                        && self.citation_repair.is_none()
+                        && self.issues.iter().any(|issue| {
+                            issue.target == format!("articles.{}.supporting_sources", article.key)
+                        })
+                        && article.coverage.clone().is_some_and(|c| {
+                            planning::focus_observed_call(cwd, survey, article, &c)
+                        })
+                    {
+                        continue;
+                    }
                     return Err(format!("文章 {} 没有发生修订", article.key));
                 }
             }
@@ -6285,6 +6333,17 @@ mod outline_repair_tests {
         assert!(!stage_error(&invalid, true).unwrap().contains("contrast"));
         assert!(stage_error(&["state".into(), "branch".into()], false).is_none());
         assert!(stage_error(&["state".into(), "state".into()], true).is_some());
+    }
+
+    #[test]
+    fn coverage_echo_requires_an_identical_article_field() {
+        let mut patch =
+            json!({"question":"结果如何？","title":"标题","observe":"核对结果","extra":"未知"});
+        strip_coverage_echoes(&mut patch, Some("另一标题"), None);
+        assert_eq!(patch["title"], "标题");
+        assert_eq!(patch["question"], "结果如何？");
+        strip_coverage_echoes(&mut patch, Some("标题"), Some("结果如何？"));
+        assert_eq!(patch, json!({"observe":"核对结果","extra":"未知"}));
     }
 
     #[test]

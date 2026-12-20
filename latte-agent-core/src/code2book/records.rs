@@ -495,6 +495,17 @@ impl Draft {
             None => BTreeMap::new(),
         };
         if let Some(route) = &survey.route {
+            for article in plan
+                .outline
+                .parts
+                .iter_mut()
+                .flat_map(|p| &mut p.chapters)
+                .flat_map(|c| &mut c.articles)
+            {
+                if let Some(pair) = fixed.get(&article.key) {
+                    planning::focus_observed_call(cwd, &survey, article, pair);
+                }
+            }
             route.project_probes(&survey, &mut plan.outline, &plan.stages, &mut fixed);
         }
         Ok(Some(Self {

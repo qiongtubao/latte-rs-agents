@@ -303,8 +303,33 @@ pub(crate) enum ReviewRepair {
 }
 
 fn named_requirement_field(issue: &Issue) -> Option<&'static str> {
-    let name = issue.requirement.trim_start().split(|c: char|
-        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')).next()?;
+    let raw = issue.requirement.trim_start();
+    // Normalize explicit field paths only at the start of a finding.
+    // A reference to a control value in the explanation is not an edit.
+    let command = raw.strip_prefix("请").unwrap_or(raw).trim_start();
+    let edit = command
+        .strip_prefix("修改")
+        .or_else(|| command.strip_prefix("修订"));
+    let text = edit.unwrap_or(raw).trim_start().trim_start_matches('`');
+    let token = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.');
+    let name = text.split(token).next()?;
+    if edit.is_some() && matches!(name, "contrast" | "coverage.contrast" | "coverage") {
+        let field = text[name.len()..]
+            .trim_start_matches('`')
+            .trim_start()
+            .strip_prefix('的')?
+            .trim_start()
+            .trim_start_matches('`')
+            .split(token)
+            .next()?;
+        return match (name, field) {
+            ("coverage", "observe") => Some("coverage.observe"),
+            ("coverage", "condition") => Some("coverage.condition"),
+            (_, "observe") => Some("coverage.contrast.observe"),
+            (_, "condition") => Some("coverage.contrast.condition"),
+            _ => None,
+        };
+    }
     ARTICLE_FIELDS.iter().copied().find(|field| (field.starts_with("coverage.") || *field == "supporting_sources") && *field == name)
 }
 
@@ -1431,6 +1456,26 @@ mod tests {
         evidence["page-0"]["source"] = source;
         evidence["page-0"]["code"].as_array_mut().unwrap().pop();
         assert!(check(&evidence).is_ok());
+    }
+
+    #[test]
+    fn supplemental_target_cannot_disguise_a_fixed_contrast_edit() {
+        let fixed = BTreeSet::from(["articles.page-0.coverage.contrast.observe".to_string()]);
+        let blocked = |requirement: &str| {
+            locked_finding(
+                &fixed,
+                &Issue {
+                    target: "articles.page-0.supporting_sources".into(),
+                    requirement: requirement.into(),
+                },
+            )
+        };
+        assert!(blocked("请修改 contrast 的 observe。核对分流"));
+        assert!(blocked("修改 `coverage.contrast.observe` 的描述"));
+        assert!(!blocked(
+            "请修改 supporting_sources，补充 contrast 的 observe 所引用的实现"
+        ));
+        assert!(!blocked("请修改 coverage 的 observe"));
     }
 
     #[test]
