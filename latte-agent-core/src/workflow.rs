@@ -16976,6 +16976,22 @@ async fn run_workflow_serial(
                 } else {
                     prior_outline.map_or_else(Default::default, |draft| crate::code2book::EvidenceInventory::from_draft(draft))
                 };
+                if one_speaker {
+                    if let (Some(review), Some(draft), Some(survey)) =
+                        (outline_review.as_ref(), prior_outline, vars.get("survey"))
+                    {
+                        if let Some(repaired) = review.fixed_branch_repair(
+                            &ctx.cwd, draft, survey, &book_evidence,
+                            vars.get("outline_evidence").map(String::as_str),
+                        ) {
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: "已按固定版本调用点补齐引文或对照实验，重新校验大纲".into(),
+                            });
+                            speaker_outputs.push((speaker.clone(), repaired));
+                            continue;
+                        }
+                    }
+                }
                 let patch_prompt = if let (Some(review), Some(draft), Some(survey)) =
                     (outline_review.as_ref(), prior_outline, vars.get("survey"))
                 {
@@ -17210,6 +17226,7 @@ async fn run_workflow_serial(
                 let mut rejected_article = false;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
+                let mut attempted_field_selection = false;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -18111,6 +18128,7 @@ async fn run_workflow_serial(
                                 full_prompt.push_str(&crate::code2book::review_constraints());
                                 prompt = full_prompt.clone();
                                 receipt_retry = None;
+                                attempted_field_selection = false;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!("本批审阅通过，继续核验 {}", round.targets.join(", ")),
                                 });
@@ -18142,10 +18160,24 @@ async fn run_workflow_serial(
                                 prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
                                 receipt_repair = crate::code2book::ReviewRepair::new(round, &response, draft);
                                 if let Some(repair) = &receipt_repair {
-                                    prompt = repair.prompt(&response, &error);
+                                    attempted_field_selection = true;
+                                    prompt = repair.prompt(&response, &error, step_vars.get("outline_evidence").map_or("", String::as_str));
                                 } else {
                                     prompt.push_str(&round.prepare_correction(&response, draft));
                                 }
+                                continue;
+                            }
+                            // A format retry can produce the first parseable revision.
+                            // Allow one field-only correction, never another verdict.
+                            Err(error) if !attempted_field_selection => {
+                                let Some(repair @ crate::code2book::ReviewRepair::Targets { .. }) =
+                                    crate::code2book::ReviewRepair::new(round, &response, draft)
+                                else {
+                                    return WfOutcome::review_paused(error);
+                                };
+                                attempted_field_selection = true;
+                                prompt = repair.prompt(&response, &error, step_vars.get("outline_evidence").map_or("", String::as_str));
+                                receipt_repair = Some(repair);
                                 continue;
                             }
                             Err(error) => return WfOutcome::review_paused(error),

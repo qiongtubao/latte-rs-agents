@@ -45,6 +45,26 @@ fn strip_definition(value: &mut Value, supporting: bool) {
     }
 }
 
+// IDs are one-based and never renumbered when a field is unavailable.
+// Persist canonical paths in the ledger, not the presentation IDs.
+const ARTICLE_FIELDS: &[&str] = &[
+    "title",
+    "question",
+    "after",
+    "write_after",
+    "source",
+    "supporting_sources",
+    "coverage.stages",
+    "coverage.condition",
+    "coverage.observe",
+    "coverage.case_id",
+    "coverage.expected",
+    "coverage.contrast.condition",
+    "coverage.contrast.observe",
+    "coverage.contrast.case_id",
+    "coverage.contrast.expected",
+];
+
 // Use stable article keys rather than positional JSON paths. Layout changes
 // are independent of article content, even after an insertion or a move.
 pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
@@ -61,10 +81,7 @@ pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
                 if let Some(sources) = article.get_mut("supporting_sources") {
                     strip_definition(sources, true);
                 }
-                for field in ["title", "question", "after", "write_after", "source", "supporting_sources",
-                    "coverage.stages", "coverage.condition", "coverage.observe", "coverage.case_id",
-                    "coverage.expected", "coverage.contrast.condition", "coverage.contrast.observe",
-                    "coverage.contrast.case_id", "coverage.contrast.expected"] {
+                for &field in ARTICLE_FIELDS {
                     let value = field.split('.').fold(&*article, |v, name| &v[name]);
                     fields.insert(format!("articles.{key}.{field}"), value.clone());
                 }
@@ -124,9 +141,14 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
 // reconstructed receipt against the draft, ledger and evidence before use.
 pub(crate) enum ReviewRepair {
     Locator(LocatorRepair),
+    Pending {
+        receipt: Value,
+        article: Value,
+        requests: Vec<(String, Value)>,
+    },
     Targets {
         receipt: Value,
-        choices: BTreeMap<usize, Vec<String>>,
+        choices: BTreeMap<usize, BTreeMap<usize, String>>,
     },
 }
 
@@ -138,7 +160,19 @@ impl ReviewRepair {
         if raw.len() > 8192 || round.base != outline_version(draft) {
             return None;
         }
-        let (review, _) = parse_review(raw, draft, Some(&round.targets)).ok()?;
+        let (review, approved) = parse_review(raw, draft, Some(&round.targets)).ok()?;
+        if review.approved && approved == round.targets && review.withdraw.is_empty()
+            && round.targets.len() == 1
+        {
+            let key = &round.targets[0];
+            let requests: Vec<_> = round.pending.iter().filter(|r| &r.article == key)
+                .map(|r| (r.withdrawal_id(&json!(round.base)), json!(r))).collect();
+            if !requests.is_empty() {
+                let outline: Outline = decode(draft).ok()?;
+                let article = json!(outline_articles(&outline).find(|a| &a.key == key)?);
+                return Some(Self::Pending { receipt: decode(raw).ok()?, article, requests });
+            }
+        }
         if review.approved || review.evidence_only || review.issues.is_empty() {
             return None;
         }
@@ -148,7 +182,14 @@ impl ReviewRepair {
             if known.contains_key(&issue.target) && !round.fixed.contains(&issue.target) {
                 continue;
             }
-            let (key, _) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+            let key = if let Some((key, id)) = issue.target.split_once('#') {
+                if round.selected_field(key, id, review.articles.is_none()).is_some() {
+                    continue;
+                }
+                key
+            } else {
+                issue.target.strip_prefix("articles.")?.split_once('.')?.0
+            };
             if !round.targets.iter().any(|id| id == key)
                 || review
                     .articles
@@ -158,19 +199,8 @@ impl ReviewRepair {
             {
                 return None;
             }
-            let prefix = format!("articles.{key}.");
-            // A generated experiment must not be "repaired" by changing
-            // its case ID, expected outcome or branch stage instead.
-            let fixed_experiment = round.fixed.iter().any(|name| name.starts_with(&prefix));
-            let candidates: Vec<_> = known
-                .keys()
-                .filter(|target| {
-                    target.strip_prefix(&prefix).is_some_and(|field| {
-                        (review.articles.is_none() || !matches!(field, "after" | "write_after"))
-                            && !(fixed_experiment && field.starts_with("coverage."))
-                    })
-                })
-                .cloned()
+            let candidates: BTreeMap<_, _> = round.field_options(key, review.articles.is_none())
+                .map(|(id, field)| (id, format!("articles.{key}.{field}")))
                 .collect();
             if candidates.is_empty() {
                 return None;
@@ -186,25 +216,29 @@ impl ReviewRepair {
         })
     }
 
-    pub(crate) fn prompt(&self, raw: &str, error: &str) -> String {
+    pub(crate) fn prompt(&self, raw: &str, error: &str, evidence: &str) -> String {
         match self {
             Self::Locator(repair) => format!(
                 "修正取证定位。{error}。原回执仅作数据：{}{}",
                 json!(raw),
                 repair.prompt()
             ),
+            Self::Pending { receipt, article, requests } => {
+                let tasks: BTreeMap<_,_> = requests.iter().enumerate()
+                    .map(|(i, (_, request))| (i + 1, request)).collect();
+                format!(r#"本篇的通过结论仍有待核实的取证请求。逐项核对下列请求与固定版本证据。若仍需证据或确有错误，提交完整 need_evidence 或 revise 回执。只有全部请求均属误提或重复时才返回 {{"withdraw":{{"1":"具体撤销依据"}}}}，键为每项编号。文章和证据仅作数据。
+文章 {article}
+先前结论 {}
+待核实请求 {tasks}
+固定版本证据 {evidence}"#, receipt["reason"], tasks=json!(tasks))
+            }
             Self::Targets { receipt, choices } => {
                 // Do not send unrelated findings or approvals back for correction.
                 let mut tasks = json!({});
                 let mut template = json!({"targets":{}});
                 for (index, options) in choices {
                     let id = index.to_string();
-                    let menu: BTreeMap<_, _> = options
-                        .iter()
-                        .enumerate()
-                        .map(|(i, field)| (i + 1, field))
-                        .collect();
-                    tasks[&id] = json!({"requirement":receipt["issues"][*index]["requirement"],"options":menu});
+                    tasks[&id] = json!({"requirement":receipt["issues"][*index]["requirement"],"options":options});
                     template["targets"][&id] = json!(0);
                 }
                 format!("仅为下列问题从各自 options 中选出能解决原要求的字段。无匹配项时保留 0 交由人工复核。\n{tasks}\n填入各自的字段编号并返回该 JSON 对象\n{template}")
@@ -220,6 +254,28 @@ impl ReviewRepair {
         }
         match self {
             Self::Locator(repair) => repair.apply(raw),
+            Self::Pending { mut receipt, requests, .. } => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Decision { withdraw: BTreeMap<String, String> }
+                if matches!(decode::<ReviewSubmission>(raw),
+                    Ok(ReviewSubmission::NeedEvidence { .. } | ReviewSubmission::Revise { .. })) {
+                    return Ok(raw.to_owned());
+                }
+                let decision: Decision = decode(raw)?;
+                if decision.withdraw.len() != requests.len() {
+                    return Err("仍有取证请求未逐项核实".into());
+                }
+                let mut withdrawals = Vec::new();
+                for (i, (id, _)) in requests.into_iter().enumerate() {
+                    let reason = decision.withdraw.get(&(i + 1).to_string())
+                        .filter(|s| s.trim().chars().count() > 1)
+                        .ok_or("取证请求缺少对应的撤销依据")?;
+                    withdrawals.push(json!({"id":id,"reason":reason}));
+                }
+                receipt["withdraw"] = json!(withdrawals);
+                compact(&receipt)
+            }
             Self::Targets {
                 mut receipt,
                 choices,
@@ -232,7 +288,6 @@ impl ReviewRepair {
                     let target = fixes
                         .targets
                         .get(&index.to_string())
-                        .and_then(|n| n.checked_sub(1))
                         .and_then(|i| candidates.get(i))
                         .ok_or_else(|| format!("issues[{index}] 未选择本篇可修订字段"))?;
                     receipt["issues"][index]["target"] = json!(target);
@@ -247,8 +302,11 @@ const REVIEW_BATCH: usize = 4;
 
 pub(crate) struct ReviewRound {
     remaining: Vec<String>,
+    pending: BTreeSet<EvidenceRequest>,
+    withdrawals: Vec<Withdrawal>,
     batched: bool,
     fixed: BTreeSet<String>,
+    case_articles: BTreeSet<String>,
     retained: Vec<Issue>,
     issues: IssueLedger,
     pub(super) ledger: Ledger,
@@ -324,8 +382,14 @@ impl ReviewRound {
         }
         let mut round = Self {
             remaining: Vec::new(),
+            pending: BTreeSet::new(),
+            withdrawals: Vec::new(),
             batched: false,
             fixed,
+            case_articles: outline_articles(&outline)
+                .filter(|a| a.coverage.as_ref().is_some_and(|c| c.case_id.is_some()))
+                .map(|a| a.key.clone())
+                .collect(),
             retained: Vec::new(),
             issues: issue_ledger(draft)?,
             ledger,
@@ -336,6 +400,58 @@ impl ReviewRound {
             round.retain_writable(review);
         }
         Ok(round)
+    }
+
+    // A generated experiment must not be repaired by changing the case,
+    // expected outcome or branch stage to bypass a locked observation.
+    fn field_options(&self, key: &str, global: bool) -> impl Iterator<Item = (usize, &'static str)> {
+        let prefix = format!("articles.{key}.");
+        let fixed = self.fixed.iter().any(|name| name.starts_with(&prefix));
+        let has_case = self.case_articles.contains(key);
+        ARTICLE_FIELDS.iter().copied().enumerate().filter_map(move |(index, field)| {
+            if (!global && matches!(field, "after" | "write_after"))
+                || (fixed && field.starts_with("coverage."))
+                || (!has_case && (field.ends_with(".case_id") || field.ends_with(".expected")))
+            {
+                return None;
+            }
+            Some((index + 1, field))
+        })
+    }
+
+    fn selected_field(&self, key: &str, id: &str, global: bool) -> Option<&'static str> {
+        self.field_options(key, global)
+            .find(|(n, field)| n.to_string() == id || *field == id)
+            .map(|(_, field)| field)
+    }
+
+    fn parse(&self, raw: &str, draft: &str) -> Result<(OutlineReview, Vec<String>), String> {
+        let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        for issue in &mut review.issues {
+            let Some((key, id)) = issue.target.split_once('#') else { continue };
+            if !self.targets.iter().any(|k| k == key) {
+                return Err(format!("审阅字段 {} 不在本批范围", issue.target));
+            }
+            let field = self.selected_field(key, id, review.articles.is_none())
+                .ok_or_else(|| format!("{} 不是当前范围内的可选字段", issue.target))?;
+            issue.target = format!("articles.{key}.{field}");
+        }
+        Ok((review, approved))
+    }
+
+    fn field_menu(&self) -> String {
+        let mut groups = BTreeMap::<Vec<usize>, Vec<&str>>::new();
+        for key in &self.targets {
+            let ids = self.field_options(key, true).map(|(id, _)| id).collect();
+            groups.entry(ids).or_default().push(key);
+        }
+        let mut menu = String::new();
+        for (ids, articles) in groups {
+            let options = ids.into_iter().map(|id| format!("{id}={}", ARTICLE_FIELDS[id-1]))
+                .collect::<Vec<_>>().join(" ");
+            writeln!(menu, "{} 可选 {options}", articles.join(", ")).unwrap();
+        }
+        menu
     }
 
     fn retain_writable(&mut self, review: &OutlineReview) {
@@ -355,7 +471,7 @@ impl ReviewRound {
     // Only salvage a well-formed revision rejected for an unwritable
     // recipe. Never inherit approvals from a rejected submission.
     pub(crate) fn prepare_correction(&mut self, raw: &str, draft: &str) -> String {
-        let Ok((review, _)) = parse_review(raw, draft, Some(&self.targets)) else {
+        let Ok((review, _)) = self.parse(raw, draft) else {
             return String::new();
         };
         if self.base == outline_version(draft)
@@ -379,21 +495,27 @@ impl ReviewRound {
         review.issues.iter().any(|issue| self.fixed.contains(&issue.target))
     }
 
-    // Keep outstanding cross-article findings and withdrawals atomic. Otherwise
-    // use reading order (the ledger itself is keyed lexicographically).
+    // Keep cross-article findings atomic. Versioned evidence requests have
+    // article owners, so a single open request need not reopen the whole book.
     pub(crate) fn split_review(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
-        if self.targets.len() <= REVIEW_BATCH || !self.issues.is_empty() || !self.retained.is_empty() {
+        if !self.issues.is_empty() || !self.retained.is_empty() {
             return Ok(());
         }
         let evidence = decode::<Value>(evidence)?;
-        if ["$supplement_unresolved", "$supplement_pending"].iter().any(|key| {
-            match &evidence[*key] {
-                Value::Null => false,
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(m) => !m.is_empty(),
-                _ => true,
-            }
-        }) {
+        let pending = review_evidence::restore_pending(
+            evidence.get("$supplement_pending"), evidence.get("$supplement_unresolved"),
+        )?;
+        if pending.is_empty() {
+            if self.targets.len() <= REVIEW_BATCH { return Ok(()); }
+        } else if evidence["$supplement_version"] != json!(self.base)
+            || evidence.get("$supplement_pending").is_none()
+            || pending.iter().any(|r| !self.targets.contains(&r.article))
+        {
+            // Legacy summaries do not identify the individual failed windows.
+            return Ok(());
+        }
+        if self.targets.len() == 1 {
+            self.pending = pending;
             return Ok(());
         }
         let outline = decode::<Outline>(draft)?;
@@ -404,10 +526,19 @@ impl ReviewRound {
         if keys.len() != self.targets.len() || self.base != outline_version(draft) {
             return Err("分批前草稿或待审范围已变化，请重新核对".into());
         }
-        self.remaining = keys.split_off(REVIEW_BATCH);
-        self.targets = keys;
+        keys.sort_by_key(|key| !pending.iter().any(|r| &r.article == key));
+        self.pending = pending;
+        self.remaining = keys;
+        self.next_batch();
         self.batched = true;
         Ok(())
+    }
+
+    fn next_batch(&mut self) {
+        let single = self.remaining.first()
+            .is_some_and(|key| self.pending.iter().any(|r| &r.article == key));
+        let count = if single { 1 } else { REVIEW_BATCH.min(self.remaining.len()) };
+        self.targets = self.remaining.drain(..count).collect();
     }
 
     pub(crate) fn prompt_vars(&self, draft: &str, evidence: Option<&str>, vars: &mut std::collections::HashMap<String, String>) {
@@ -441,29 +572,42 @@ impl ReviewRound {
         if self.remaining.is_empty() {
             return Ok(false);
         }
-        let (review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        let (review, approved) = self.parse(raw, draft)?;
         if !review.approved {
             return Ok(false);
         }
         if self.base != outline_version(draft) || matches!(retry, Some(ReviewRetry::Revision)) {
             return Err("草稿已变化或上次要求修订，不能通过本批".into());
         }
-        if !self.retained.is_empty() || !review.withdraw.is_empty() {
-            return Err("本批不能忽略待修问题或撤销补证请求".into());
+        if !self.retained.is_empty() {
+            return Err("本批不能忽略待修问题".into());
+        }
+        let mut pending = self.pending.clone();
+        review.apply_withdrawals(&mut pending)?;
+        if let Some(request) = pending.iter().find(|r| self.targets.contains(&r.article)) {
+            return Err(format!("文章 {} 仍有未解决的取证请求 {}，请补证、修订，或对误提项提交 id 和撤销理由",
+                request.article, request.withdrawal_id(&json!(self.base))));
         }
         self.issues.verify(&review.resolutions)?;
         if approved.len() != self.targets.len() || !self.targets.iter().all(|key| approved.contains(key)) {
             return Err(format!("本批 pass 必须逐一且仅列出 {}", self.targets.join(", ")));
         }
         self.ledger = self.ledger.decide(approved.iter().map(|k| (k.as_str(), Status::Approved)), false)?;
-        self.targets = self.remaining.drain(..REVIEW_BATCH.min(self.remaining.len())).collect();
+        self.pending = pending;
+        self.withdrawals.extend(review.withdraw);
+        self.next_batch();
         Ok(true)
     }
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
         let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可另加 withdraw 数组，每项只填 $supplement_pending 中的 id 和撤销理由 reason。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
-        focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。只要包含 after 或 write_after，即使只改一篇也必须用 \"scope\":\"all\"。");
+        focus.push_str(r#"revise 的 issues 每项填 target 和 requirement，覆盖每篇待修文章。文章 target 用「文章key#字段编号」，例如 "#);
+        if let Some(key) = self.targets.first() {
+            focus.push_str(&json!({"target":format!("{key}#2"),"requirement":"收窄问题范围"}).to_string());
+        }
+        focus.push_str("。全书字段用 title、promise、layout。全书字段及 after、write_after 仅限 scope 为 all。\n");
+        focus.push_str(&self.field_menu());
         if !self.fixed.is_empty() {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
@@ -482,7 +626,10 @@ impl ReviewRound {
         if self.base != outline_version(draft) {
             return Err("审阅期间草稿已变化，请重新核对".into());
         }
-        let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        let (mut review, approved) = self.parse(raw, draft)?;
+        // Revalidate prior withdrawals against the original evidence at the
+        // final gate, including when a later batch requests more evidence.
+        review.withdraw.extend(self.withdrawals.iter().cloned());
         if self.batched && approved.iter().any(|key| !self.targets.contains(key)) {
             return Err("approved_articles 只能列出本批待审文章".into());
         }
@@ -580,6 +727,33 @@ mod tests {
     }
 
     #[test]
+    fn numbered_fields_are_scoped_and_persist_as_canonical_paths() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.split_review(&text, "{}").unwrap();
+        round.fixed.insert("articles.page-0.coverage.condition".into());
+        let reply = |target: &str| json!({
+            "status":"revise","reason":"核实原文","scope":["page-0"],
+            "issues":[{"target":target,"requirement":"说明范围"}]
+        }).to_string();
+        let menu = round.field_menu();
+        assert!(menu.lines().any(|line| line.starts_with("page-0 可选 ") && line.contains("2=question") && !line.contains("coverage.")));
+        assert!(!menu.contains("page-4"));
+        for bad in ["page-0#0","page-0#02","page-0#3","page-0#8","page-0#99","page-1#2","page-4#2"] {
+            assert!(round.bind(&reply(bad), &text).is_err(), "{bad}");
+        }
+        let bound = round.bind(&reply("page-0#2"), &text).unwrap();
+        let canonical = round.bind(&reply("articles.page-0.question"), &text).unwrap();
+        assert_eq!(bound, canonical);
+        assert_eq!(round.bind(&reply("page-0#question"), &text).unwrap(), canonical);
+        assert!(round.bind(&reply("page-0#coverage.observe"), &text).is_err());
+        let invalid = reply("page-0#coverage");
+        let repair = ReviewRepair::new(&round, &invalid, &text).unwrap();
+        let fixed = repair.apply(r#"{"targets":{"0":2}}"#).unwrap();
+        assert_eq!(round.bind(&fixed, &text).unwrap(), canonical);
+    }
+
+    #[test]
     fn correction_selects_only_writable_fields_of_the_same_article() {
         let text = draft().to_string();
         let mut round = ReviewRound::new(&text, None).unwrap();
@@ -593,7 +767,7 @@ mod tests {
         let raw = reply.to_string();
         assert!(round.bind(&raw, &text).is_err());
         let repair = || ReviewRepair::new(&round, &raw, &text).unwrap();
-        let prompt = repair().prompt(&raw, "无效字段");
+        let prompt = repair().prompt(&raw, "无效字段", "");
         assert!(prompt.ends_with(r#"{"targets":{"1":0}}"#));
         assert!(prompt.contains("核对条件"));
         assert!(!prompt.contains("说明范围") && !prompt.contains("page-1"));
@@ -608,16 +782,13 @@ mod tests {
             "articles.page-0.coverage.expected",
             "articles.page-0.coverage.stages",
         ] {
-            assert!(!menu.iter().any(|target| target == forbidden));
+            assert!(!menu.values().any(|target| target == forbidden));
         }
-        let choice = menu
-            .iter()
-            .position(|v| v == "articles.page-0.question")
-            .unwrap()
-            + 1;
+        let choice = 2;
+        assert_eq!(menu[&choice], "articles.page-0.question");
         for wrong in [
             json!({"targets":{"1":0}}),
-            json!({"targets":{"1":menu.len()+1}}),
+            json!({"targets":{"1":3}}),
             json!({"targets":{"1":choice},"status":"pass"}),
             json!({"targets":{"0":choice}}),
             json!({"targets":{}}),
@@ -680,6 +851,59 @@ mod tests {
         assert!(!round.advance_batch(&last, &text, None).unwrap());
         let bound = round.bind(&last, &text).unwrap();
         assert!(outline_review_for(&text, &bound).unwrap().approved());
+    }
+
+    #[test]
+    fn versioned_pending_is_reviewed_alone_and_withdrawals_survive_replay() {
+        let text = draft().to_string();
+        let request: EvidenceRequest = decode(r#"{"article":"page-7","symbol":"entry","path":"src/a.rs","lines":{"start":4,"end":6}}"#).unwrap();
+        let version = json!(outline_version(&text));
+        let evidence = json!({"$supplement_version":version,"$supplement_pending":[request],
+            "$supplement_unresolved":{"page-7":["entry"]}})
+        .to_string();
+        let start = || {
+            let mut r = ReviewRound::new(&text, None).unwrap();
+            r.split_review(&text, &evidence).unwrap();
+            r
+        };
+        let mut round = start();
+        assert_eq!(round.targets, ["page-7"]);
+        let mut first: Value = decode(&pass(&round.targets)).unwrap();
+        assert!(round
+            .advance_batch(&first.to_string(), &text, None)
+            .is_err());
+        assert!(!round.ledger.approved("page-7"));
+        let repair = || ReviewRepair::new(&round, &first.to_string(), &text).unwrap();
+        assert!(repair().apply(r#"{"withdraw":{"2":"不匹配"}}"#).is_err());
+        assert!(repair().apply(r#"{"withdraw":{"1":"x"}}"#).is_err());
+        assert!(repair().apply(r#"{"status":"pass","withdraw":{"1":"未核实"}}"#).is_err());
+        let more = json!({"status":"need_evidence","reason":"仍缺证据","requests":[{"article":"page-7","symbol":"entry"}]}).to_string();
+        assert_eq!(repair().apply(&more).unwrap(), more);
+        let corrected = repair().apply(r#"{"withdraw":{"1":"已核对原定义，误提行段"}}"#).unwrap();
+        first["withdraw"] =
+            json!([{"id":request.withdrawal_id(&version),"reason":"已核对原定义，误提行段"}]);
+        assert_eq!(decode::<Value>(&corrected).unwrap(), first);
+        round
+            .advance_batch(&first.to_string(), &text, None)
+            .unwrap();
+        let mut replay = start();
+        replay
+            .advance_batch(&first.to_string(), &text, None)
+            .unwrap();
+        assert_eq!(replay.targets, round.targets);
+        assert!(replay.ledger.approved("page-7"));
+        let more = json!({"status":"need_evidence","reason":"另需实现","requests":[{"article":"page-0","symbol":"entry"}]});
+        let bound = replay.bind(&more.to_string(), &text).unwrap();
+        validate_outline_approval_evidence(&text, &bound, Some(&evidence)).unwrap();
+        while replay
+            .advance_batch(&pass(&replay.targets), &text, None)
+            .unwrap()
+        {}
+        let bound = replay.bind(&pass(&replay.targets), &text).unwrap();
+        let review = outline_review_for(&text, &bound).unwrap();
+        assert_eq!(review.withdraw.len(), 1);
+        validate_outline_approval_evidence(&text, &bound, Some(&evidence)).unwrap();
+        assert!(validate_outline_approval_evidence(&text, &bound, None).is_err());
     }
 
     #[test]

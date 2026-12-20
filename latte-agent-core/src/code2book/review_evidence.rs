@@ -113,7 +113,19 @@ impl LocatorRepair {
             return Err("repairs 必须逐项覆盖错误定位".into());
         }
         for (i, fix) in self.indices.into_iter().zip(fixes) {
-            requests[i].path = fix.path;
+            // Selecting one of the original conflicting locators keeps
+            // its file. A new locator still requires its own explicit path,
+            // and {} continues to request an unqualified definition.
+            let original = &requests[i];
+            let selected = original.lines.is_some() && original.anchor.is_some()
+                && match (&fix.lines, &fix.anchor) {
+                    (Some(_), None) => fix.lines == original.lines,
+                    (None, Some(_)) => fix.anchor == original.anchor,
+                    _ => false,
+                };
+            if fix.path.is_some() || !selected {
+                requests[i].path = fix.path;
+            }
             requests[i].lines = fix.lines;
             requests[i].anchor = fix.anchor;
         }

@@ -312,6 +312,7 @@ struct Experiment {
 pub(crate) struct Draft {
     plan: Plan,
     survey: Survey,
+    fixed: BTreeMap<String, Coverage>,
     completed: usize,
     paths: BTreeMap<String, Value>,
 }
@@ -357,7 +358,20 @@ impl Draft {
         )?;
         planning::allocate_plan_calls(cwd, &survey, &mut plan.outline, &mut plan.stages);
         planning::order_plan_entry(cwd, &survey, &mut plan.outline, &plan.stages)?;
+        planning::reserve_fixed_branches(cwd, &survey, &plan.outline, &mut plan.stages)?;
+        plan.validate()?;
+        let extensions = planning::comparison_extensions(cwd, &survey, &plan.outline, &plan.stages);
+        for article in plan.outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
+            if let Some(source) = extensions.get(&article.key) {
+                article.supporting_sources.push(source.clone());
+            }
+        }
+        let fixed = match &survey.route {
+            Some(route) => route.allocate_pairs(&survey, &plan.outline, &plan.stages)?,
+            None => BTreeMap::new(),
+        };
         Ok(Some(Self {
+            fixed,
             plan,
             survey,
             completed: 0,
@@ -381,11 +395,32 @@ impl Draft {
             .any(|stage| stage == "branch")
     }
 
-    fn fixed_pair(&self, article: &Article) -> Option<Value> {
-        if !self.branch(article) {
-            return None;
+    fn fixed_pair(&self, article: &Article) -> Option<&Coverage> {
+        self.fixed.get(&article.key)
+    }
+
+    // A fixed experiment has no writer-owned fields. Its key-only echoes
+    // are optional and idempotent. Reject foreign keys and duplicate payloads
+    // through the normal batch validator without partially rewriting the batch.
+    fn ordered_rows(&self, rows: &[Value]) -> Option<Vec<Value>> {
+        let mut submitted = BTreeMap::new();
+        for row in rows {
+            let key = row.get("key")?.as_str()?;
+            // A dependency can name a fixed owner in a different batch.
+            // A key-only echo carries no edit and never advances that batch.
+            if row.as_object()?.len() == 1 && self.fixed.contains_key(key) {
+                continue;
+            }
+            if !self.current().any(|a| a.key == key) || submitted.insert(key, row).is_some() {
+                return None;
+            }
         }
-        self.survey.route.as_ref()?.fixed_batch_pair(article)
+        self.current().map(|article| {
+            if let Some(row) = submitted.get(article.key.as_str()) {
+                return Some((*row).clone());
+            }
+            self.fixed_pair(article).map(|_| json!({"key":article.key}))
+        }).collect()
     }
 
     // Normalize before staging. Every permitted correction is relative to
@@ -395,14 +430,15 @@ impl Draft {
         let Some(rows) = batch.get_mut("articles").and_then(Value::as_array_mut) else {
             return;
         };
+        let Some(ordered) = self.ordered_rows(rows) else { return };
+        *rows = ordered;
         for (row, article) in rows.iter_mut().zip(self.current()) {
             if row.get("key").and_then(Value::as_str) != Some(article.key.as_str()) {
                 continue;
             }
             let stages = &self.plan.stages[&article.key];
-            if let Some(mut fixed) = self.fixed_pair(article) {
-                fixed["stages"] = json!(stages);
-                row["coverage"] = fixed;
+            if let Some(fixed) = self.fixed_pair(article) {
+                row["coverage"] = json!(fixed);
                 continue;
             }
             if row["coverage"].is_null() {
@@ -426,6 +462,14 @@ impl Draft {
                     other.remove("stages");
                 }
                 if let Some(route) = &self.survey.route {
+                    if route.writer_cases(article).is_none() {
+                        for path in ["/coverage", "/coverage/contrast"] {
+                            if let Some(side) = row.pointer_mut(path).and_then(Value::as_object_mut) {
+                                side.remove("case_id");
+                                side.remove("expected");
+                            }
+                        }
+                    }
                     let mut item = json!(article);
                     item["coverage"] = row["coverage"].take();
                     route.expand_draft_experiment(&mut item);
@@ -460,7 +504,7 @@ impl Draft {
                         .survey
                         .route
                         .as_ref()
-                        .and_then(|route| route.review_cases(article))
+                        .and_then(|route| route.writer_cases(article))
                     {
                         item["cases"] = cases;
                     }
@@ -471,7 +515,7 @@ impl Draft {
             .collect();
         // Allocate primary excerpts across the batch before spending the
         // remaining bytes on any article's supporting citations.
-        for index in 0..=MAX_SUPPORTING_SOURCES {
+        for index in 0..=MAX_SUPPORTING_SOURCES + 1 {
             for (article, item) in self.current().zip(&mut items) {
                 let Some(source) = std::iter::once(&article.source)
                     .chain(&article.supporting_sources)
@@ -586,16 +630,26 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
             filled.coverage = Some(coverage);
             result.push((i, filled));
         }
-        // Already accepted articles seed uniqueness checks but cannot be edited.
+        // A writer cannot consume a reserved experiment before its owner
+        // is dispatched. Attribute the error to the editable row instead.
+        let reserved: Vec<_> = outline_articles(&self.plan.outline)
+            .skip(self.completed)
+            .filter_map(|a| {
+                let mut filled = a.clone();
+                filled.coverage = Some(self.fixed_pair(a)?.clone());
+                Some(filled)
+            }).collect();
         experiment_errors(
             outline_articles(&self.plan.outline)
                 .take(self.completed)
+                .chain(reserved.iter())
                 .enumerate()
-                .chain(result.iter().map(|(i, a)| (self.completed + i, a))),
+                .chain(result.iter().filter(|(_, a)| !self.fixed.contains_key(&a.key))
+                    .map(|(i, a)| (self.completed + reserved.len() + i, a))),
             Some(&self.survey),
             |i, field, message| {
-                if i >= self.completed {
-                    report(i - self.completed, field, message);
+                if i >= self.completed + reserved.len() {
+                    report(i - self.completed - reserved.len(), field, message);
                 }
             },
         );
@@ -708,6 +762,17 @@ mod tests {
         assert!(!draft.prompt(cwd).contains("argument_paths"));
         let first = json!({"articles":items[..4]}).to_string();
         let last = json!({"articles":items[4..]}).to_string();
+        let mut echoed = json!({"articles":items});
+        echoed["articles"][4] = json!({"key":"page-4"});
+        assert!(draft.check(&echoed.to_string()).is_err());
+        let mut reserved = start();
+        reserved.fixed.insert("page-4".into(),
+            serde_json::from_value(items[4]["coverage"].clone()).unwrap());
+        assert!(reserved.check(&json!({"articles":items}).to_string()).is_err());
+        assert!(!reserved.apply(&echoed.to_string()).unwrap());
+        assert_eq!(reserved.completed, 4);
+        assert!(reserved.finish().is_err());
+        assert!(reserved.apply(r#"{"articles":[]}"#).unwrap());
         let mut sparse = json!({"articles":items[..4]});
         for row in sparse["articles"].as_array_mut().unwrap() {
             row["coverage"].as_object_mut().unwrap().remove("stages");

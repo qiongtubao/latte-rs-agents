@@ -317,7 +317,7 @@ struct EvidenceRequest {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct EvidenceInventory(BTreeMap<String, Vec<Source>>);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocatedWithdrawal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,7 +333,7 @@ struct LocatedWithdrawal {
     reason: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Withdrawal {
     ById { id: String, reason: String },
@@ -2385,6 +2385,7 @@ impl OutlineReview {
             title: Option<String>,
             promise: Option<String>,
             layout: Option<Vec<PartLayout>>,
+            #[serde(default)]
             articles: Vec<ArticlePatch>,
             #[serde(default)]
             insertions: Vec<planning::Insertion>,
@@ -4091,6 +4092,12 @@ fn experiment_text_error(text: &str) -> Option<&'static str> {
     }
 }
 
+type ExperimentTargets = BTreeSet<(String, String)>;
+
+fn experiment_conflicts(prior: &ExperimentTargets, targets: &ExperimentTargets) -> bool {
+    prior.is_empty() || targets.is_empty() || !prior.is_disjoint(targets)
+}
+
 fn experiment_errors<'a>(
     articles: impl Iterator<Item = (usize, &'a Article)>,
     survey: Option<&Survey>,
@@ -4145,9 +4152,7 @@ fn experiment_errors<'a>(
                 return;
             }
             let key = (condition.trim(), observe.trim());
-            if experiments.get(&key).is_some_and(|prior| {
-                prior.is_empty() || targets.is_empty() || !prior.is_disjoint(&targets)
-            }) {
+            if experiments.get(&key).is_some_and(|prior| experiment_conflicts(prior, &targets)) {
                 report(field, "重复了已有实验的触发条件和观察结果");
                 return;
             }
@@ -4333,7 +4338,7 @@ fn validate_outline_structure(
                 };
                 check("/source", "source", &mut article.source);
                 let count = article.supporting_sources.len();
-                if count > MAX_SUPPORTING_SOURCES {
+                if count > MAX_SUPPORTING_SOURCES && !planning::verified_extension(cwd, survey, article) {
                     report(row, "/supporting_sources", format!(
                         "文章 {id} 的 supporting_sources 有 {count} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇"
                     ));
@@ -6425,7 +6430,13 @@ mod outline_repair_tests {
         assert!(fix(json!({"status":"pass","reason":"ok"})).is_err());
         assert!(fix(json!({"repairs":[]})).is_err());
         assert!(fix(json!({"repairs":[{"symbol":"different"}]})).is_err());
-        let invalid = fix(json!({"repairs":[{"anchor":"pa_dalloc("}]})).unwrap();
+        for locator in [json!({"anchor":"pa_dalloc("}), json!({"lines":{"start":1,"end":24}})] {
+            let selected = fix(json!({"repairs":[locator]})).unwrap();
+            let (review, _) = parse_review(&selected, &draft, Some(&targets)).unwrap();
+            assert_eq!(review.requests[0].path.as_deref(), Some("src/pa_shard.c"));
+            assert_eq!(json!(review.requests[1]), raw["requests"][1]);
+        }
+        let invalid = fix(json!({"repairs":[{"anchor":"different("}]})).unwrap();
         assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
         let corrected = fix(json!({"repairs":[{}]})).unwrap();
         let (review, _) = parse_review(&corrected, &draft, Some(&targets)).unwrap();

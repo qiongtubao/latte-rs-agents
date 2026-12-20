@@ -37,7 +37,7 @@ pub(in crate::code2book) fn schedule(
     for group in route.promised(&text) {
         for [from, to] in &group.edges {
             let sites = call_sites(&defs, from, to);
-            let [(path, line)] = sites.as_slice() else {
+            let Some(&(path, _)) = sites.first() else {
                 continue;
             };
             if route.unresolved.contains(&format!("{from} -> {to}")) {
@@ -52,7 +52,9 @@ pub(in crate::code2book) fn schedule(
             if owners.is_empty() {
                 continue;
             }
-            let Some(site) = verified_plan_call(cwd, survey, path, from, to, *line) else {
+            let Some(site) =
+                verified_call_window(cwd, survey, &defs, path, from, std::iter::once(to.as_str()))
+            else {
                 continue;
             };
             for i in owners {
@@ -91,10 +93,39 @@ pub(in crate::code2book) fn schedule(
     if let Some(&first) = entry.first() {
         deps[0].insert(first);
     }
+    // Propagate the nearest downstream boundary through chains of new
+    // articles. An isolated chain cannot establish its own chapter.
+    let mut upper: Vec<_> = (0..all.len()).map(|i| (i < n).then_some(i)).collect();
+    for _ in 0..items.len() {
+        for (i, parents) in deps.iter().enumerate() {
+            if let Some(limit) = upper[i] {
+                for &parent in parents.iter().filter(|&&j| j >= n) {
+                    upper[parent] = Some(upper[parent].map_or(limit, |old| old.min(limit)));
+                }
+            }
+        }
+    }
+    // A branch can precede two existing articles, with the earlier one
+    // already a prerequisite of the later one. Inherit only the nearest
+    // successor's prerequisites, never the successor itself.
+    for (i, a) in old.iter().enumerate() {
+        for j in deps[i].clone() {
+            if upper[j] != Some(i) {
+                continue;
+            }
+            for dep in &a.after {
+                let k = keys[..n]
+                    .iter()
+                    .position(|key| key == dep)
+                    .ok_or("原篇阅读依赖不存在")?;
+                deps[j].insert(k);
+            }
+        }
+    }
     // A definition without a proven incoming/outgoing call stays adjacent
     // to the existing article on the same symbol, never a guessed key.
     for i in n..all.len() {
-        if deps[i].is_empty() && !deps.iter().any(|d| d.contains(&i)) {
+        if deps[i].is_empty() && upper[i].is_none() {
             let src = &all[i].source;
             let owners: Vec<_> = old
                 .iter()
@@ -109,31 +140,6 @@ pub(in crate::code2book) fn schedule(
                 ));
             };
             deps[i].insert(*owner);
-        }
-    }
-    // Existing reading dependencies are lower bounds on a successor's slot.
-    // Inherit them when inserting immediately before the successor.
-    for (i, a) in old.iter().enumerate() {
-        for j in deps[i].clone() {
-            for dep in &a.after {
-                let k = keys[..n]
-                    .iter()
-                    .position(|key| key == dep)
-                    .ok_or("原篇阅读依赖不存在")?;
-                deps[j].insert(k);
-            }
-        }
-    }
-    // Propagate the nearest downstream boundary through chains of new
-    // articles. An isolated chain cannot establish its own chapter.
-    let mut upper: Vec<_> = (0..all.len()).map(|i| (i < n).then_some(i)).collect();
-    for _ in 0..items.len() {
-        for (i, parents) in deps.iter().enumerate() {
-            if let Some(limit) = upper[i] {
-                for &parent in parents.iter().filter(|&&j| j >= n) {
-                    upper[parent] = Some(upper[parent].map_or(limit, |old| old.min(limit)));
-                }
-            }
         }
     }
     let mut slots: Vec<_> = (0..n)
@@ -198,7 +204,7 @@ struct Fill {
     id: String,
     title: String,
     question: String,
-    coverage: Coverage,
+    coverage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -207,50 +213,215 @@ struct Reply {
     fills: Vec<Fill>,
 }
 
+// The slot is built from the pinned graph, never from a model-supplied path.
+struct Slot {
+    article: Article,
+    targets: Vec<String>,
+}
+
+impl Slot {
+    // A natural-language explanation need not spell out a function. When
+    // the writer does name multiple code identifiers, reject a completely
+    // unrelated set. Do not count the engine-supplied recipe as support.
+    fn unrelated(&self, fill: &Fill) -> bool {
+        let mut text = format!("{} {}", fill.title, fill.question);
+        if self.article.coverage.is_none() {
+            if let Some(coverage) = &fill.coverage {
+                for field in ["condition", "observe"] {
+                    if let Some(value) = coverage[field].as_str() {
+                        text.push(' ');
+                        text.push_str(value);
+                    }
+                }
+            }
+        }
+        let words = tokens(&text);
+        !words.contains(self.article.source.symbol.as_str())
+            && !self
+                .targets
+                .iter()
+                .any(|name| words.contains(name.as_str()))
+            && words
+                .iter()
+                .filter(|w| w.contains('_') && identifier(w))
+                .take(2)
+                .count()
+                == 2
+    }
+}
+
 impl Gaps {
-    // Only offer slots for unique, pinned calls. Mixed repairs need the
-    // normal patch contract, including edits to previously cited sources.
+    fn call_sources(&self, cwd: &Path, survey: &Survey, from: &str) -> Option<Vec<Source>> {
+        let defs = indexed_definitions(survey);
+        let [(path, _)] = defs.get(from)?.as_slice() else {
+            return None;
+        };
+        let mut sources: Vec<Source> = Vec::new();
+        for issue in &self.issues {
+            let Gap::Call(caller, to) = issue else {
+                continue;
+            };
+            if caller != from {
+                continue;
+            }
+            let source =
+                verified_call_window(cwd, survey, &defs, path, from, std::iter::once(to.as_str()))?;
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        sources.sort_by_key(|s| s.start);
+        let mut windows: Vec<Source> = Vec::new();
+        for source in sources {
+            if let Some(last) = windows
+                .last_mut()
+                .filter(|s| source.end.max(s.end) - s.start < MAX_EXCERPT)
+            {
+                last.end = last.end.max(source.end);
+            } else {
+                windows.push(source);
+            }
+        }
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    // Only attach evidence when one existing article owns every affected
+    // symbol and all its missing calls fit. Never evict a submitted citation.
+    pub(super) fn citation_edits(
+        &self,
+        cwd: &Path,
+        survey: &Survey,
+        outline: &Outline,
+    ) -> Vec<Value> {
+        let Some(route) = &survey.route else {
+            return Vec::new();
+        };
+        outline_articles(outline)
+            .filter_map(|a| {
+                if !self.source_edits.contains(&a.key) {
+                    return None;
+                }
+                let mut add = Vec::new();
+                for from in self
+                    .missing
+                    .iter()
+                    .filter(|name| sources(a).any(|s| &s.symbol == *name))
+                {
+                    if route
+                        .groups
+                        .iter()
+                        .any(|g| g.compare.as_ref() == Some(from) || g.entry.as_ref() == Some(from))
+                        || outline_articles(outline)
+                            .filter(|other| sources(other).any(|s| &s.symbol == from))
+                            .count()
+                            != 1
+                    {
+                        return None;
+                    }
+                    add.extend(self.call_sources(cwd, survey, from)?);
+                }
+                (!add.is_empty()
+                    && a.supporting_sources.len() + add.len() <= MAX_SUPPORTING_SOURCES)
+                    .then(|| json!({"key":a.key,"add_sources":add}))
+            })
+            .collect()
+    }
+
     fn slots(
         &self,
         cwd: &Path,
         survey: &Survey,
         outline: &Outline,
-    ) -> Option<BTreeMap<String, Source>> {
-        if !self.edits.is_empty()
-            || self.issues.is_empty()
-            || self.issues.len() + outline_articles(outline).count() > 24
+    ) -> Option<BTreeMap<String, Slot>> {
+        if self.issues.is_empty()
+            || self.entry_call.is_some()
+            || !self.issues.iter().all(|i| matches!(i, Gap::Call(..)))
         {
             return None;
         }
         let route = survey.route.as_ref()?;
-        let defs = indexed_definitions(survey);
+        let goal = format!("{} {} {}", survey.topic, outline.title, outline.promise);
         let mut slots = BTreeMap::new();
-        for issue in &self.issues {
-            let Gap::Call(from, to) = issue else {
-                return None;
-            };
-            if route.unresolved.contains(&format!("{from} -> {to}"))
-                || route
-                    .groups
-                    .iter()
-                    .any(|g| g.compare.as_ref() == Some(from))
-            {
-                return None;
+        let limit = 4.min(24usize.checked_sub(outline_articles(outline).count())?);
+        if limit == 0 {
+            return None;
+        }
+        // Follow route order, keeping the two arms of a comparison together.
+        let mut seen = BTreeSet::new();
+        for (index, [from, _]) in route
+            .promised(&goal)
+            .iter()
+            .flat_map(|g| &g.edges)
+            .enumerate()
+        {
+            if !self.missing.contains(from) || !seen.insert(from) {
+                continue;
             }
-            let sites = call_sites(&defs, from, to);
-            let [(path, line)] = sites.as_slice() else {
-                return None;
+            let Some(mut sites) = self.call_sources(cwd, survey, from) else {
+                continue;
             };
-            let source = verified_plan_call(cwd, survey, path, from, to, *line)?;
-            let id = format!("call-{}", from.to_ascii_lowercase());
+            if sites.len() > MAX_SUPPORTING_SOURCES + 1 {
+                continue;
+            }
+            // Keep the board title budget independent of long source identifiers.
+            let id = if from.len() > 12 || !key(&from.to_ascii_lowercase()) {
+                format!("call-site-{}", index + 1)
+            } else {
+                format!("call-{}", from.to_ascii_lowercase())
+            };
             if !key(&id)
                 || outline_articles(outline).any(|a| a.key == id)
-                || slots.insert(id, source).is_some()
+                || slots.contains_key(&id)
             {
-                return None;
+                continue;
+            }
+            let mut article = Article {
+                key: id.clone(),
+                title: String::new(),
+                question: String::new(),
+                source: sites.remove(0),
+                supporting_sources: sites,
+                after: vec![],
+                write_after: None,
+                coverage: None,
+            };
+            if route
+                .groups
+                .iter()
+                .any(|g| g.compare.as_ref() == Some(from))
+            {
+                let Some(mut pair) = route.fixed_batch_pair(&article, &goal) else {
+                    continue;
+                };
+                pair["stages"] = json!(["branch"]);
+                article.coverage = Some(serde_json::from_value(pair).ok()?);
+            }
+            let targets = self
+                .issues
+                .iter()
+                .filter_map(|issue| match issue {
+                    Gap::Call(name, target) if name == from => Some(target.clone()),
+                    _ => None,
+                })
+                .collect();
+            slots.insert(id, Slot { article, targets });
+            if slots.len() == limit {
+                break;
             }
         }
-        Some(slots)
+        // Resolve anchors and cycles before asking the writer for prose.
+        let mut preview: Outline = serde_json::from_value(json!(outline)).ok()?;
+        let mut items: Vec<_> = slots
+            .values()
+            .map(|slot| Insertion {
+                anchor: String::new(),
+                position: Position::Automatic,
+                prerequisite: false,
+                article: slot.article.clone(),
+            })
+            .collect();
+        schedule(cwd, survey, &mut preview, &mut items).ok()?;
+        (!slots.is_empty()).then_some(slots)
     }
 
     pub(in crate::code2book) fn fill_prompt(
@@ -261,24 +432,31 @@ impl Gaps {
     ) -> Option<String> {
         let slots = self.slots(cwd, survey, outline)?;
         let mut tasks = Vec::new();
-        for (id, source) in slots {
-            let raw = source_text(cwd, &survey.revision, &source.path).ok()?;
-            let code: Vec<_> = raw
-                .lines()
-                .skip(source.start.saturating_sub(5))
-                .take(source.end - source.start + 9)
-                .collect();
-            tasks.push(json!({"id":id,"source":source,"context":code}));
+        let mut template = Vec::new();
+        for (id, slot) in slots {
+            let mut excerpts = Vec::new();
+            for source in sources(&slot.article) {
+                let raw = source_text(cwd, &survey.revision, &source.path).ok()?;
+                let code: Vec<_> = raw
+                    .lines()
+                    .skip(source.start.saturating_sub(5))
+                    .take(source.end - source.start + 9)
+                    .collect();
+                excerpts.push(json!({"source":source,"context":code}));
+            }
+            let mut fields = json!({"id":id,"title":"标题","question":"问题"});
+            let mut task = json!({"id":id,"targets":slot.targets,"excerpts":excerpts});
+            if let Some(fixed) = slot.article.coverage {
+                task["fixed"] = json!(fixed);
+            } else {
+                fields["coverage"] = json!({"condition":"如何触发","observe":"可观察的结果"});
+            }
+            template.push(fields);
+            tasks.push(task);
         }
         Some(format!(
-            r#"为《{}》补齐调用链。{}。每个任务对应一篇，引擎已绑定引文、篇目位置和阅读依赖。按任务 id 填写内容，只返回 JSON {{"fills":[{{"id":"任务id","title":"标题","question":"问题","coverage":{{"stages":["state"],"condition":"如何触发","observe":"可观察的结果"}}}}]}}。阶段可用 state 或 result，branch 还须给出 contrast 的 condition 和 observe。
-{}
-固定版本任务
-{}"#,
-            outline.title,
-            outline.promise,
-            self.messages.join("\n"),
-            json!(tasks)
+            "为《{}》补齐调用链。{}。每项对应一篇，引擎已绑定引文、篇目位置和阅读依赖。按下面的 JSON 模板逐项填写内容，保留 id。只返回 JSON。\n{}\n固定版本任务\n{}",
+            outline.title, outline.promise, json!({"fills":template}), json!(tasks)
         ))
     }
 
@@ -293,12 +471,54 @@ impl Gaps {
             return Ok(None);
         };
         let reply = decode_patch::<Reply>(raw)?;
-        let mut items = Vec::new();
+        let mut unique = BTreeMap::new();
         for fill in reply.fills {
-            let source = slots
-                .remove(&fill.id)
-                .ok_or_else(|| format!("未知或重复的补篇任务 {}", fill.id))?;
-            items.push(json!({"article":{"key":fill.id,"source":source,"title":fill.title,"question":fill.question,"coverage":fill.coverage}}));
+            if !slots.contains_key(&fill.id) {
+                return Err(format!("未知的补篇任务 {}", fill.id));
+            }
+            // Never choose between conflicting variants of one key.
+            unique
+                .entry(fill.id.clone())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(fill));
+        }
+        let mut items = Vec::new();
+        let mut failure = "缺少唯一的补篇任务".to_string();
+        for fill in unique.into_values().flatten() {
+            let slot = slots.remove(&fill.id).ok_or("补篇任务已失效")?;
+            if slot.unrelated(&fill) {
+                failure = format!(
+                    "{} 的内容涉及其他符号，请核实 {} 的调用点",
+                    fill.id, slot.article.source.symbol
+                );
+                continue;
+            }
+            let mut article = slot.article;
+            // Prose fields forbid raw angle brackets. Keep ordinary C
+            // member access and comparisons readable in both renderers.
+            let prose = |s: String| s.replace("->", "→").replace("<=", "≤").replace(">=", "≥");
+            article.title = prose(fill.title);
+            article.question = prose(fill.question);
+            if article.coverage.is_none() {
+                let Some(mut coverage) = fill.coverage else {
+                    failure = format!("{} 缺少实验条件和观察结果", fill.id);
+                    continue;
+                };
+                if let Some(fields) = coverage.as_object_mut() {
+                    fields.entry("stages").or_insert_with(|| json!(["state"]));
+                }
+                match serde_json::from_value(coverage) {
+                    Ok(value) => article.coverage = Some(value),
+                    Err(error) => {
+                        failure = format!("{} 的实验格式错误 {error}", fill.id);
+                        continue;
+                    }
+                }
+            }
+            items.push(json!({"article":article}));
+        }
+        if items.is_empty() {
+            return Err(failure);
         }
         Ok(Some(json!({"articles":[],"insertions":items}).to_string()))
     }
