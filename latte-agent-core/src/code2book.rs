@@ -2842,6 +2842,20 @@ impl OutlineReview {
                 if !edit.add_sources.is_empty() && edit.supporting_sources.is_some() {
                     return Err("add_sources 与 supporting_sources 不能同时使用".into());
                 }
+                // Use the same pinned, unique-path recovery as fresh drafts.
+                // Repair only submitted references, before deduplication and
+                // promotion. Dedicated citation and gap repairs own their scope.
+                if self.citation_repair.is_none() && self.gap_repair.is_none() {
+                    for source in edit
+                        .supporting_sources
+                        .iter_mut()
+                        .flatten()
+                        .chain(&mut edit.add_sources)
+                        .take(MAX_SUPPORTING_SOURCES)
+                    {
+                        repair_indexed_path(cwd, survey, inventory, &article.key, source);
+                    }
+                }
                 // Promoting a supporting excerpt without replacing the list
                 // swaps its role with the primary. Do this before appending
                 // additional evidence so neither the old calls nor a slot is lost.
@@ -7576,6 +7590,7 @@ mod outline_repair_tests {
             "fn chat_send() {\n    submit_input();\n}\nfn request_status() -> u16 { 202 }\n",
         )
         .unwrap();
+        std::fs::write(cwd.join("src/helper.rs"), "fn flush_queue() {}\n").unwrap();
         let padding = format!("//{}\n", "x".repeat(600)).repeat(1_000);
         std::fs::write(
             cwd.join("src/controller.rs"),
@@ -7669,6 +7684,33 @@ mod outline_repair_tests {
                 )
                 .is_err()
         );
+        // A revision can copy a definition's exact span but reuse the
+        // primary file. Resolve only the unique pinned survey match.
+        let mut indexed: Survey = decode(&survey).unwrap();
+        indexed.files.insert(
+            "src/helper.rs".into(),
+            json!({"result":{"definitions":[
+                {"path":"src/helper.rs","symbol":"flush_queue","start":1,"end":1}
+            ]}}),
+        );
+        let mut misplaced: Value = decode(&patch).unwrap();
+        misplaced["articles"][0]["supporting_sources"] = json!([
+            {"path":"src/api.rs","symbol":"flush_queue","start":1,"end":1}
+        ]);
+        let fixed = review
+            .apply(
+                cwd,
+                &draft,
+                &encode(&indexed).unwrap(),
+                &misplaced.to_string(),
+                &EvidenceInventory::default(),
+                None,
+            )
+            .unwrap();
+        let fixed: Outline = decode(&fixed).unwrap();
+        let support = &fixed.parts[0].chapters[0].articles[1].supporting_sources[0];
+        assert_eq!(support.path, "src/helper.rs");
+        assert_eq!((support.start, support.end), (1, 1));
         // A scoped edit can reuse verified evidence independently of the
         // repair inventory, including code outside the initial survey.
         let revision = decode::<Survey>(&survey).unwrap().revision;
