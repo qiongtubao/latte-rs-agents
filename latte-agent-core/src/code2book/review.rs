@@ -386,6 +386,30 @@ fn versions(outline: &Outline) -> Result<Versions, String> {
     Ok(versions)
 }
 
+// Keep the base ceiling for stalled reviews. A repaired article earns
+// at most one extra attempt, independently of its number of prior findings.
+// Recompute from the same versioned receipt on resume, never from run count.
+pub(crate) fn review_limit(draft: &str, verdict: &str) -> usize {
+    const BASE: usize = 10;
+    let Some(review) = outline_review_for(draft, verdict) else { return BASE };
+    if review.approved || review.evidence_only || review.issues.is_empty() {
+        return BASE;
+    }
+    let Some(saved) = review.ledger.as_ref() else { return BASE };
+    let Ok(current) = decode::<Outline>(draft).and_then(|outline| versions(&outline))
+        .and_then(|versions| versions.ledger(Some(saved))) else { return BASE };
+    let Ok(history) = issue_ledger(draft) else { return BASE };
+    let Ok(missing) = history.missing_for(&review.resolutions, |_| true) else { return BASE };
+    fn owner(target: &str) -> Option<&str> {
+        target.strip_prefix("articles.")?.split_once('.').map(|(key, _)| key)
+    }
+    let blocked: BTreeSet<_> = missing.targets().chain(review.issues.iter().map(|i| i.target.as_str()))
+        .filter_map(owner).collect();
+    let closed: BTreeSet<_> = history.targets().filter_map(owner)
+        .filter(|key| current.approved(key) && !blocked.contains(key)).collect();
+    BASE + closed.len().min(BASE)
+}
+
 impl ReviewRound {
     #[cfg(test)]
     pub(crate) fn new(draft: &str, prior: Option<&str>) -> Result<Self, String> {
@@ -1049,6 +1073,36 @@ mod tests {
         assert_eq!(rows[0]["key"], "page-0");
         patch["articles"][0]["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"访问后端"});
         assert!(missing(&patch).is_none());
+    }
+
+    #[test]
+    fn total_budget_credits_each_verified_repaired_owner_once_and_stays_bounded() {
+        let mut value = draft();
+        let changes: Vec<_> = (0..12).map(|i| json!({
+            "id":i+1, "batch":1,
+            "issue":{"target":format!("articles.page-{}.title", i.min(10)),
+                     "requirement":format!("核对第{i}项")},
+            "before":"旧", "after":"文章"
+        })).collect();
+        value[REVIEW_ISSUES] = json!(changes);
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let receipt = |approved: Vec<String>, ids: Vec<usize>| {
+            let resolutions: Vec<_> = ids.iter().map(|id| json!({"id":id,"evidence":"已核对原文"})).collect();
+            round.bind(&json!({"status":"revise","reason":"另有阻断","scope":["page-11"],
+                "approved_articles":approved,"resolutions":resolutions,
+                "issues":[{"target":"page-11#2","requirement":"明确前提"}]}).to_string(), &text).unwrap()
+        };
+        let single = || vec!["page-10".to_owned()];
+        assert_eq!(review_limit(&text, &receipt(single(), vec![11])), 10);
+        assert_eq!(review_limit(&text, &receipt(vec![], vec![11,12])), 10);
+        let saved = receipt(single(), vec![11,12]);
+        assert_eq!(review_limit(&text, &saved), 11);
+        assert_eq!(review_limit(&text, &saved), 11);
+        assert_eq!(review_limit(&format!("{text} "), &saved), 10);
+        let all = receipt((0..11).map(|i| format!("page-{i}")).collect(), (1..=12).collect());
+        assert_eq!(review_limit(&text, &all), 20);
+        assert!(!parse_record(&all).unwrap().complete_for(&text));
     }
 
     #[test]

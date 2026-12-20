@@ -271,7 +271,7 @@ pub(super) fn validate_dag_routes(wf: &WorkflowDef, state: &CheckpointState) -> 
                 || route.policy.as_ref() != state.parallel_policy.as_ref()
                 || key != &step.output_key
                 || progress.iters == 0
-                || progress.total >= 10
+                || progress.total >= saved_limit(wf, state, step, index)
                 || matches_loop_marker(output, verdict, cond)
                 || rework_target_id(step, output) != route.target
             {
@@ -537,6 +537,13 @@ fn control_text<'a>(
     }
 }
 
+fn saved_limit(wf: &WorkflowDef, state: &CheckpointState, step: &WorkflowStepDef, record: usize) -> usize {
+    if wf.name != "book_outline" || step.id != "review" { return 10; }
+    let Some((_, _, receipt)) = state.completed.get(record) else { return 10 };
+    state.completed[..record].iter().rev().find(|(id, _, _)| id == "draft")
+        .map_or(10, |(_, _, draft)| crate::code2book::review_limit(draft, receipt))
+}
+
 /// Resume the latest outstanding jump.
 pub(super) fn serial_reservation(
     wf: &WorkflowDef,
@@ -566,7 +573,7 @@ pub(super) fn serial_reservation(
     if saved_id != id
         || target > gate
         || progress.iters == 0
-        || progress.total >= 10
+        || progress.total >= saved_limit(wf, state, step, record)
         || matches_loop_marker(output, verdict, step.loop_until.as_ref()?)
         || rework_target_id(step, output) != target_id
         || step
@@ -775,20 +782,19 @@ pub(super) async fn loop_decision(
     }
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);
-    // Across separate successful cycles, keep the same absolute ceiling as
-    // the engine's longest supported loop. No reset on resume.
+    let limit = draft.map_or(10, |d| crate::code2book::review_limit(d, last_output));
     // Persist the actual route with its budget charge. Exhaustion and advisor
     // escalation are not reservations, even though they also increment iters.
     let extension = step
         .max_iterations_on_progress
         .zip(metric_now.zip(metric_prev))
         .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
-    let target = (next.total < 10 && (count < max || extension.is_some()))
+    let target = (next.total < limit && (count < max || extension.is_some()))
         .then(|| rework_target_id(step, control));
     persist(next, target)?;
-    if next.total >= 10 && count < 10 {
+    if next.total >= limit && count < 10 {
         return Err(format!(
-            "step '{}' 累计拒绝已达 10 次，停止返工：{}",
+            "step '{}' 累计拒绝已达 {limit} 次，停止返工：{}",
             step.id,
             output_excerpt(last_output, 400)
         ));
@@ -879,7 +885,7 @@ pub(super) async fn loop_decision(
             "连续拒绝"
         };
         format!(
-            "第 {} 轮返工（{detail} {count}/{max}，累计拒绝 {}/10）",
+            "第 {} 轮返工（{detail} {count}/{max}，累计拒绝 {}/{limit}）",
             next.total, next.total
         )
     } else {

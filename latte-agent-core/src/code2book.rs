@@ -12,6 +12,7 @@ use crate::code_graph_symbols::{self as symbols, Kind};
 use crate::workflow::WorkflowRunContext;
 use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
+pub(crate) use review::review_limit;
 mod review;
 mod prose;
 mod review_evidence;

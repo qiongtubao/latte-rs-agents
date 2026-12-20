@@ -16016,7 +16016,8 @@ async fn run_workflow_serial(
                 let review_step = wf.steps.iter().find(|step| step.id == "review");
                 if review_step.is_some_and(|step| {
                     state.loop_iters.get("review").is_some_and(|p| {
-                        p.iters >= step.max_iterations.unwrap_or(3).min(10) || p.total >= 10
+                        let limit = crate::code2book::review_limit(&vars["outline_draft"], &vars["outline_review"]);
+                        p.iters >= step.max_iterations.unwrap_or(3).min(10) || p.total >= limit
                     })
                 }) {
                     return WfOutcome::step_failed("review", "大纲未通过审阅，返工次数已用完");
