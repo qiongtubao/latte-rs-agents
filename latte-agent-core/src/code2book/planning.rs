@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) mod blueprint;
 pub(super) mod checkpoints;
+mod inference;
 pub(super) mod placement;
 
 const MAX_CANDIDATES: usize = 256;
@@ -136,6 +137,8 @@ struct Probe {
 
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
+    #[serde(default)]
+    inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     probes: BTreeMap<String, Probe>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -562,6 +565,14 @@ impl Route {
                     {
                         a.title = format!("{name} 的分支条件与路径对照");
                         a.question = observation_question(name, &main.symbol, &control.symbol);
+                        if main.symbol == control.symbol && main.executed != control.executed {
+                            let outcome = |executed| if executed { "命中" } else { "未命中" };
+                            a.title = format!("{name} 的命中与未命中");
+                            a.question = format!(
+                                "在 {name} 中，主实验是否{} {}，对照实验是否{}同一目标？",
+                                outcome(main.executed), main.symbol, outcome(control.executed)
+                            );
+                        }
                         // The comparison may observe a downstream call, not a direct
                         // branch. Never publish only half of a newly inferred chain.
                         if let Some(extra) = observation_sources(
@@ -1021,6 +1032,12 @@ pub(super) fn discover(
         }
         route.probes = profile.probes;
         route.groups = profile.groups;
+        checkpoints::resolve_paths(&mut route, &nodes, &by_name)?;
+    } else if goal == DEFAULT_TOPIC && route.skipped_files == 0 {
+        if let Some(group) = inference::discover(cwd, revision, &nodes, &by_name) {
+            route.inferred = true;
+            route.groups.push(group);
+        }
     }
     let mut queue = VecDeque::new();
     // Keep distinct candidate definitions for explicit requests. Only
@@ -1029,6 +1046,9 @@ pub(super) fn discover(
         if let Some(indices) = by_name.get(name) {
             queue.extend(indices.iter().copied().take(6));
         }
+    }
+    if route.inferred {
+        queue.extend(route.groups.iter().flat_map(inference::terminals).filter_map(|s| resolve(s)));
     }
     for group in &route.groups {
         for [name, callee] in &group.edges {
@@ -1041,7 +1061,7 @@ pub(super) fn discover(
             }
         }
     }
-    if !route.groups.is_empty() {
+    if !route.groups.is_empty() && !route.inferred {
         queue.extend(route.checkpoints.iter().flat_map(|c| c.edges())
             .filter_map(|[name, _]| resolve(name)));
         queue.extend(profile.navigation.iter().filter_map(|s| resolve(s)));
@@ -3724,6 +3744,50 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn inferred_branch_uses_pinned_arms_and_requires_both_results() {
+        let repo = fixture();
+        let cwd = repo.path();
+        let publish = |branch: &str| {
+            std::fs::write(cwd.join("f0.rs"), format!(
+                "fn main() {{ dispatch(true); }}\nfn dispatch(b:bool) {{ {branch} }}\nfn red() {{}}\nfn blue() {{}}"
+            )).unwrap();
+            git(cwd, &["-c","user.name=Test","-c","user.email=test@example.com",
+                       "-c","core.hooksPath=/dev/null","commit","-qm","Pin fork","--","f0.rs"]).unwrap();
+            survey_pinned(cwd, "").unwrap()
+        };
+        let raw = publish("if b { red(); } else { blue(); }");
+        let s: Survey = decode(&raw).unwrap();
+        assert!(s.route.as_ref().unwrap().inferred);
+        let bp = blueprint::compile(cwd,&s).unwrap();
+        let mut rows = vec![];
+        for (i,row) in bp.rows.iter().skip(1).enumerate() {
+            let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
+            rows.push(json!({"record":id,"title":format!("检查第{i}步"),"text":format!("步骤{i}如何执行？")}));
+        }
+        let (_,decoder) = records::graph_planner(cwd,&raw).unwrap();
+        let plan = decoder(&rows).unwrap();
+        let mut outline: Outline = serde_json::from_value(plan["_outline_plan"]["outline"].clone()).unwrap();
+        let articles = &mut outline.parts[0].chapters[0].articles;
+        assert_eq!(articles.len(),5);
+        assert_eq!(articles[4].writing_dependencies(),["lesson-3","lesson-4"]);
+        for a in articles {
+            let mut c = json!({"stages":plan["_outline_plan"]["stages"][&a.key],
+                "condition":format!("执行输入 {}",a.key),"observe":format!("检查结果 {}",a.key)});
+            if a.source.symbol == "dispatch" && a.key != "path-summary" {
+                c["contrast"] = json!({"condition":"改为另一组输入","observe":"检查另外的结果"});
+            }
+            a.coverage=Some(serde_json::from_value(c).unwrap());
+        }
+        check(&s,&outline).unwrap();
+        outline.parts[0].chapters[0].articles[4].write_after = Some(vec!["lesson-3".into()]);
+        assert!(check(&s,&outline).is_err());
+        for body in ["red(); blue();", "if b { dispatch(false); } else { blue(); }"] {
+            let raw = publish(body);
+            assert!(records::graph_planner(cwd,&raw).is_none());
+        }
     }
 
     #[tokio::test]

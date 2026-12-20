@@ -83,6 +83,15 @@ fn record_batch(raw: &str) -> Option<Value> {
     let body = raw.strip_prefix("```jsonl").or_else(|| raw.strip_prefix("```json"))
         .and_then(|s| s.strip_suffix("```")).unwrap_or(raw).trim();
     if !body.contains(r#""record""#) { return None; }
+    // A provider can wrap one record across physical lines. Accept only
+    // a fully consumed stream of record objects; otherwise preserve the
+    // original indices for the existing malformed-line correction path.
+    let stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    if let Ok(rows) = stream.take(75).collect::<Result<Vec<_>, _>>() {
+        if (1..=74).contains(&rows.len()) && rows.iter().all(|r| r.get("record").is_some()) {
+            return Some(json!({"records":rows}));
+        }
+    }
     let mut records = Vec::new();
     let mut recognized = false;
     for line in body.lines().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1096,6 +1105,19 @@ mod tests {
     }
 
     #[test]
+    fn source_replacement_does_not_replay_rejected_appends() {
+        let mut output = session("");
+        let keys = vec!["entry".to_string()];
+        output.candidate.value = Some(json!({"articles":[{"key":"entry","question":"问题","add_sources":[1]}]}));
+        let replace = json!({"articles":[{"key":"entry","supporting_sources":[2]}]});
+        let merged = output.candidate.merge_article_correction(&keys,&replace).unwrap();
+        assert_eq!(merged,json!({"articles":[{"key":"entry","question":"问题","supporting_sources":[2]}]}));
+        let both = json!({"articles":[{"key":"entry","supporting_sources":[2],"add_sources":[3]}]});
+        let merged = output.candidate.merge_article_correction(&keys,&both).unwrap();
+        assert_eq!(merged["articles"][0]["add_sources"],json!([3]));
+    }
+
+    #[test]
     fn single_article_retry_merges_missing_fields_but_prefers_valid_replacements() {
         let mut output = session("");
         output.correction_keys = Some(vec!["entry".into()]);
@@ -1129,6 +1151,9 @@ mod tests {
         let accepted: Value = serde_json::from_str(&output.submit(&raw.to_string(), false).unwrap()).unwrap();
         assert_eq!(accepted, json!({"articles":[{"key":"entry","question":"Q","coverage":{"observe":"O"}}]}));
         assert_eq!(output.candidate.value, Some(accepted));
+        let mut nested = json!({"articles":[{"key":"entry","coverage":{"observe":"O","add_sources":[1]}}]});
+        assert!(crate::code2book::records::nest_coverage(&mut nested));
+        assert_eq!(nested,json!({"articles":[{"key":"entry","coverage":{"observe":"O"},"add_sources":[1]}]}));
         let mut conflict = json!({"articles":[{"key":"entry","observe":"A","coverage":{"observe":"B"}}]});
         assert!(!crate::code2book::records::nest_coverage(&mut conflict));
         assert_eq!(conflict["articles"][0]["observe"], "A");
@@ -1313,6 +1338,19 @@ mod tests {
         }
         let result = s.submit(patch, false).unwrap();
         assert!(result.contains("结果") && result.contains("branch"));
+    }
+
+    #[test]
+    fn graph_records_are_json_values_even_when_pretty_printed() {
+        let rows = r#"{"record":"part","title":"标题"}
+{"record":"item","title":"问题",
+ "text":"如何验证？"}"#;
+        let batch = record_batch(rows).unwrap();
+        assert_eq!(batch["records"].as_array().unwrap().len(),2);
+        assert_eq!(batch["records"][1]["text"],"如何验证？");
+        let bad = record_batch(&format!("{rows} trailing")).unwrap();
+        assert!(bad["records"].as_array().unwrap().iter().any(Value::is_string));
+        assert!(record_batch(&rows.repeat(38)).is_none());
     }
 
     #[test]

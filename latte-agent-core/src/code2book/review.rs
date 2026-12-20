@@ -693,6 +693,7 @@ fn experiment_flags(text: &str) -> BTreeSet<(String, bool)> {
 pub(super) struct ReviewScope {
     revision: String,
     setup_owners: BTreeMap<String, String>,
+    evidence_inputs: BTreeMap<String, Vec<String>>,
     citations: BTreeMap<String, Vec<Source>>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
@@ -705,10 +706,20 @@ impl ReviewScope {
         let definitions = planning::indexed_definitions(survey);
         let mut scope = Self {
             revision: survey.revision.clone(),
+            evidence_inputs: planning::checkpoints::handoffs(survey, outline),
             symbols: definitions.keys().map(|name| (*name).to_owned()).collect(),
             ..Self::default()
         };
+        let outcomes = outline_articles(outline)
+            .filter(|a| a.coverage.as_ref().is_some_and(|c| c.stages.iter().any(|s| s == "result")))
+            .map(|a| a.key.as_str()).collect::<BTreeSet<_>>();
         for a in outline_articles(outline) {
+            let inputs = a.writing_dependencies().iter()
+                .filter(|id| outcomes.contains(id.as_str()) && a.after.contains(id))
+                .cloned().collect::<Vec<_>>();
+            if outcomes.contains(a.key.as_str()) && inputs.len() >= 2 {
+                scope.evidence_inputs.insert(a.key.clone(), inputs);
+            }
             if let Some(owner) = survey.route.as_ref().and_then(|r| r.setup_owner(outline, a)) {
                 scope.setup_owners.insert(a.key.clone(), owner.to_owned());
             }
@@ -749,19 +760,20 @@ impl ReviewScope {
         }
         let mut remaining = MAX_REPAIR_SOURCE_BYTES;
         let mut shared = BTreeMap::new();
+        let read = |s: &Source| {
+            let raw = source_text(cwd, revision, &s.path).ok()?;
+            let mut source = s.clone();
+            source.definition = Some(covering_definition(&raw, &source).ok()??);
+            let code = excerpt_from_text(&raw, &source).ok()?;
+            Some(json!({"source":source,"code":code}))
+        };
         for (key, owner) in &self.setup_owners {
             if !view.get(key).is_some_and(Value::is_object) {
                 continue;
             }
             if !view.contains_key(owner) && !shared.contains_key(owner) {
                 let Some(sources) = self.citations.get(owner) else { continue };
-                let Some(excerpts) = sources.iter().map(|s| {
-                    let raw = source_text(cwd, revision, &s.path).ok()?;
-                    let mut source = s.clone();
-                    source.definition = Some(covering_definition(&raw, &source).ok()??);
-                    let code = excerpt_from_text(&raw, &source).ok()?;
-                    Some(json!({"source":source,"code":code}))
-                }).collect::<Option<Vec<_>>>() else { continue };
+                let Some(excerpts) = sources.iter().map(&read).collect::<Option<Vec<_>>>() else { continue };
                 let cost = json!(excerpts).to_string().len() + owner.len() + 4;
                 let Some(left) = remaining.checked_sub(cost) else { continue };
                 remaining = left;
@@ -773,6 +785,25 @@ impl ReviewScope {
         }
         if !shared.is_empty() {
             view.insert("$shared_setup_evidence".into(), json!(shared));
+        }
+        // A synthesis is reviewed separately from its contributors. Expose
+        // their pinned results as read-only context, without adding targets
+        // or consuming any citation slots on the synthesis itself.
+        let mut results = BTreeMap::new();
+        for (key, inputs) in &self.evidence_inputs {
+            if !view.get(key).is_some_and(Value::is_object) { continue; }
+            for id in inputs {
+                if view.contains_key(id) || results.contains_key(id) { continue; }
+                let Some(sources) = self.citations.get(id) else { continue };
+                let Some(excerpts) = sources.iter().map(&read).collect::<Option<Vec<_>>>() else { continue };
+                let cost = json!(excerpts).to_string().len() + id.len() + 4;
+                let Some(left) = remaining.checked_sub(cost) else { continue };
+                remaining = left;
+                results.insert(id.clone(), excerpts);
+            }
+        }
+        if !results.is_empty() {
+            view.insert("$prerequisite_evidence".into(), json!(results));
         }
     }
 
@@ -1236,6 +1267,15 @@ impl ReviewRound {
             }
             let evidence = |f: &str| matches!(f, "source" | "supporting_sources");
             let claim = |f: &str| matches!(f, "question" | "coverage.observe" | "coverage.contrast.observe");
+            // A reviewer can echo related experiment inputs and claims as
+            // alternatives. They cannot discharge a claim. Retain the primary
+            // blocker and never grant edit rights through these references.
+            if claim(field) && (claim(name) || matches!(name, "coverage.condition" | "coverage.contrast.condition"))
+                && !self.fixed.contains(&format!("articles.{key}.{name}"))
+                && self.current.get(&format!("articles.{key}.{name}")).is_some_and(|v| !v.is_null())
+            {
+                continue;
+            }
             if !(evidence(field) && (evidence(name) || claim(name)) || claim(field) && evidence(name)) {
                 return Err(format!("{path} 不是引文问题可选的证据或结论字段"));
             }
@@ -2295,6 +2335,39 @@ mod tests {
     }
 
     #[test]
+    fn detached_comments_never_become_repair_permissions() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let mut raw = json!({"status":"revise","scope":["page-0"],
+            "issues":[{"target":"page-0#2","requirement":"收窄问题"}],
+            "alternatives":[{"note":"独立备注"},{"target":"page-0#5","requirement":"另一种建议"},"page-0#9"]});
+        let review = parse_record(&round.bind(&raw.to_string(), &text).unwrap()).unwrap();
+        assert!(!review.approved && review.reason.contains("独立备注"));
+        assert_eq!(review.issues.len(),1);
+        assert!(review.issues[0].alternatives.is_empty());
+        raw["issues"] = json!([]);
+        assert!(round.bind(&raw.to_string(),&text).is_err());
+    }
+
+    #[test]
+    fn related_fields_do_not_weaken_two_independent_claims() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["result"],"condition":"输入","observe":"结果"});
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","reason":"结论不成立","scope":["page-0"],
+            "issues":[{"target":"page-0#2","alternatives":["page-0#2","page-0#8","page-0#9"],"requirement":"收窄问题"},
+                      {"target":"page-0#9","alternatives":["page-0#9","page-0#2","page-0#8"],"requirement":"修正观察"}]});
+        let review = parse_record(&round.bind(&raw.to_string(), &text).unwrap()).unwrap();
+        assert_eq!(review.issues.len(),2);
+        assert!(review.issues.iter().all(|i| i.alternatives.is_empty()));
+        let mut after = round.current.clone();
+        after.insert("articles.page-0.coverage.condition".into(),json!("另一种输入"));
+        assert!(IssueLedger::default().advance(&review.issues,&round.current,&after).is_err());
+    }
+
+    #[test]
     fn alternative_repairs_are_scoped_versioned_and_still_require_evidence() {
         let mut value = draft();
         value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
@@ -2339,11 +2412,16 @@ mod tests {
         for key in ["a", "b"] {
             scope.setup_owners.insert(key.into(), "owner".into());
         }
+        scope.evidence_inputs.insert("other".into(), vec!["owner".into()]);
         let raw = json!({"$review_projection":{"revision":revision},
             "owner":{"private":"unrelated"},"a":{},"b":{},"other":{}}).to_string();
         let view = |keys: &[String]| -> Value {
             decode(&review_view(&raw, Some(keys), Some(repo.path()), Some(&scope))).unwrap()
         };
+        let summary = view(&["other".into()]);
+        assert_eq!(summary["$prerequisite_evidence"]["owner"][0]["code"][2], "4     return 17;");
+        assert!(summary.get("owner").is_none());
+        assert!(view(&["a".into()]).get("$prerequisite_evidence").is_none());
         let batch = view(&["a".into(), "b".into()]);
         assert_eq!(batch["b"]["shared_setup_owner"], "owner");
         assert_eq!(batch["$shared_setup_evidence"]["owner"][0]["code"][2], "4     return 17;");

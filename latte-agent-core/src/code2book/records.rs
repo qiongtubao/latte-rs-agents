@@ -16,11 +16,15 @@ fn graph_copy(text: &str, question: bool) -> String {
             }
         }
     }
-    outline_prose(plain_inline(text))
+    // JSONL strings may contain escaped paragraph separators. Preserve the
+    // wording while fitting the single-line outline field.
+    let line = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    outline_prose(plain_inline(&line))
 }
 
 #[test]
 fn graph_copy_keeps_operators_distinct_from_markup() {
+    assert_eq!(graph_copy("从入口\r\n\n  到出口？", true), "从入口 到出口？");
     assert_eq!(
         graph_copy("问题：如何取值？依据 n >> 2。", true),
         "如何取值？"
@@ -81,13 +85,27 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
             row["title"] = json!(title);
             row[field] = json!(graph_copy(&item.text, field == "question"));
         }
+        let mut extra = BTreeMap::new();
+        for row in planning::checkpoints::copy_guide(&survey) {
+            let id = row["record"].as_str().ok_or_else(|| "缺少文章标识".to_owned())?;
+            let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
+            extra.insert(id.to_owned(), [graph_copy(&item.title, false),graph_copy(&item.text,true)]);
+        }
+        // A model can append a row for each caller named in the guide.
+        // Discard those echoes only after every required slot was filled.
+        let symbols = planning::indexed_definitions(&survey);
+        copy.retain(|id, _| !symbols.contains_key(id.as_str()));
         // 模型只能填文案。全部计划项均存在后，丢弃超出图计划的续写篇目。
         let count = filled.iter().filter(|row| row["record"] == "article").count();
         if !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
             return Err("目录含未知标识".to_owned().into());
         }
         filled.push(json!({"record":"end"}));
-        assemble(&filled, survey.route.as_ref(), &[])
+        let mut plan = assemble(&filled, survey.route.as_ref(), &[])?;
+        if !extra.is_empty() {
+            plan["_outline_plan"]["checkpoint_copy"] = json!(extra);
+        }
+        Ok(plan)
     });
     Some((prompt, decoder))
 }
@@ -290,7 +308,7 @@ fn assemble(
         return Err("记录不完整。每编须含章，每章须含文章，全书 2–24 篇，末行为 {\"record\":\"end\"}。请补齐后提交完整记录。".to_owned().into());
     }
     if planning {
-        let plan = Plan { outline, stages };
+        let plan = Plan { outline, stages, checkpoint_copy: BTreeMap::new() };
         if let Some(i) = records.iter().position(|row| row["record"] == "article") {
             if records[i]["stages"]
                 .as_array()
@@ -324,6 +342,8 @@ pub(super) fn valid_stages(list: &[String]) -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    checkpoint_copy: BTreeMap<String,[String;2]>,
     outline: Outline,
     stages: BTreeMap<String, Vec<String>>,
 }
@@ -393,6 +413,20 @@ pub(crate) fn nest_coverage(batch: &mut Value) -> bool {
     let mut changed = false;
     for row in rows {
         let Some(fields) = row.as_object_mut() else { continue };
+        // A nested citation edit still belongs to this article. Never
+        // overwrite an explicit edit or bypass the patch's citation checks.
+        for key in ["add_sources", "supporting_sources"] {
+            if !fields.contains_key(key)
+                && fields.get("coverage").and_then(|v| v.get(key)).is_some_and(Value::is_array)
+            {
+                if let Some(value) = fields.get_mut("coverage").and_then(Value::as_object_mut)
+                    .and_then(|c| c.remove(key))
+                {
+                    fields.insert(key.into(),value);
+                    changed = true;
+                }
+            }
+        }
         for key in ["condition", "observe", "contrast", "case_id", "stages"] {
             if !fields.contains_key(key) || fields.get("coverage").is_some_and(|c| {
                 !c.is_object() || c.get(key).is_some()
@@ -526,7 +560,7 @@ impl Draft {
                 }
             }
             route.project_probes(cwd, &survey, &mut plan.outline, &plan.stages, &mut fixed);
-            planning::checkpoints::expand(cwd, &survey, &mut plan.outline, &mut plan.stages, &mut fixed)?;
+            planning::checkpoints::expand(cwd, &survey, &mut plan.outline, &mut plan.stages, &mut fixed, &plan.checkpoint_copy)?;
             plan.validate()?;
         }
         Ok(Some(Self {

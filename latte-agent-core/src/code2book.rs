@@ -755,11 +755,16 @@ fn review_view(
 // A detached suggestion cannot grant write access to another field. Only
 // Issue::alternatives goes through the scoped field selector.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewSuggestion {
-    target: String,
-    #[serde(alias = "alternatives")]
-    alternative: Vec<String>,
+#[serde(untagged, deny_unknown_fields)]
+enum ReviewSuggestion {
+    Scoped {
+        target: String,
+        #[serde(alias = "alternatives")]
+        alternative: Vec<String>,
+    },
+    Note { note: String },
+    Explanation { target: String, requirement: String },
+    Text(String),
 }
 
 #[derive(Deserialize)]
@@ -1120,14 +1125,30 @@ fn parse_review(
                         }
                     }
                     for suggestion in alternatives {
-                        if !blockers.iter().any(|issue| issue.target == suggestion.target)
-                            || suggestion.alternative.is_empty()
-                            || suggestion.alternative.iter().any(|s| s.trim().is_empty())
-                        {
-                            return Err("顶层备选建议必须对应本次阻断问题且内容非空".into());
+                        match suggestion {
+                            ReviewSuggestion::Scoped { target, alternative } => {
+                                if !blockers.iter().any(|issue| issue.target == target)
+                                    || alternative.is_empty()
+                                    || alternative.iter().any(|s| s.trim().is_empty())
+                                {
+                                    return Err("顶层备选建议必须对应本次阻断问题且内容非空".into());
+                                }
+                                write!(reason, "\n补充说明　{target} 的建议（未授权修改）{}", json!(alternative)).unwrap();
+                            }
+                            note => {
+                                let text = match note {
+                                    ReviewSuggestion::Text(text) | ReviewSuggestion::Note {note:text} => text,
+                                    ReviewSuggestion::Explanation {target,requirement}
+                                        if !target.trim().is_empty() && !requirement.trim().is_empty() =>
+                                        format!("{target} {requirement}"),
+                                    _ => return Err("备选说明不完整".into()),
+                                };
+                                if blockers.is_empty() || text.trim().is_empty() {
+                                    return Err("备选说明不能替代阻断问题".into());
+                                }
+                                write!(reason, "\n补充说明（未授权修改）{}",text.trim()).unwrap();
+                            }
                         }
-                        write!(reason, "\n补充说明　{} 的建议（未授权修改）{}",
-                            suggestion.target, json!(suggestion.alternative)).unwrap();
                     }
                     issues = blockers;
                     resolutions = resolved;

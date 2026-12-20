@@ -233,6 +233,13 @@ impl Candidate {
                 articles.push(change.clone());
                 continue;
             };
+            // A replacement supersedes a rejected append from the previous
+            // turn. If both were sent together, leave validation to the domain.
+            if change.get("supporting_sources").is_some_and(Value::is_array)
+                && change.get("add_sources").is_none()
+            {
+                row.as_object_mut()?.remove("add_sources");
+            }
             for (field, value) in change.as_object()? {
                 if field == "coverage" {
                     overlay(&mut row[field], value.clone());

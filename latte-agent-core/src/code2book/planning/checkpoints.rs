@@ -6,16 +6,20 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct Checkpoint {
     key: String,
+    #[serde(default)]
     after: Vec<String>,
     before: Option<String>,
     split: Option<[String; 3]>,
     lead: Option<[String; 2]>,
+    #[serde(default)]
     calls: Vec<[String; 2]>,
     #[serde(default)]
     result: bool,
     #[serde(default)]
     synthesis: bool,
+    #[serde(default)]
     title: String,
+    #[serde(default)]
     question: String,
     condition: String,
     observe: String,
@@ -25,6 +29,49 @@ impl Checkpoint {
     pub(super) fn edges(&self) -> impl Iterator<Item = &[String; 2]> {
         self.lead.iter().chain(&self.calls)
     }
+}
+
+pub(super) fn resolve_paths(
+    route: &mut Route,
+    nodes: &[Node],
+    names: &BTreeMap<&str, Vec<usize>>,
+) -> Result<(), String> {
+    if route.checkpoints.is_empty() {
+        return Ok(());
+    }
+    let groups = blueprint::default_groups(route).ok_or("默认路径入口不唯一")?;
+    let mut exits = blueprint::exits(&groups, false);
+    for c in &mut route.checkpoints {
+        if c.calls.is_empty() {
+            let (Some([_, start]), Some(end)) = (&c.lead, &c.before) else {
+                return Err(format!("{} 缺少路径端点", c.key));
+            };
+            c.calls = inference::bridge(nodes, names, start, end)
+                .ok_or_else(|| format!("无法确认唯一短路径 {start} → {end}"))?;
+        }
+        if c.synthesis && c.after.is_empty() {
+            c.after = exits.iter().cloned().collect();
+        } else if c.result && !c.synthesis {
+            if let Some(last) = c.after.last() {
+                exits.remove(last);
+            }
+            exits.insert(c.key.clone());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::code2book) fn copy_guide(survey: &Survey) -> Vec<Value> {
+    active(survey)
+        .iter()
+        .filter(|c| c.title.is_empty())
+        .map(|c| {
+            json!({
+                "record":c.key, "calls":c.calls, "condition":c.condition, "observe":c.observe,
+                "after":c.after, "synthesis":c.synthesis
+            })
+        })
+        .collect()
 }
 
 fn owner(survey: &Survey, outline: &Outline, name: &str) -> Result<String, String> {
@@ -53,6 +100,7 @@ pub(in crate::code2book) fn expand(
     outline: &mut Outline,
     stages: &mut BTreeMap<String, Vec<String>>,
     fixed: &mut BTreeMap<String, Coverage>,
+    copy: &BTreeMap<String, [String; 2]>,
 ) -> Result<(), String> {
     if active(survey).is_empty() {
         return Ok(());
@@ -95,10 +143,15 @@ pub(in crate::code2book) fn expand(
         if c.result {
             labels.push("result".into());
         }
+        let (title, question) = match copy.get(&c.key) {
+            Some([title, question]) => (title, question),
+            None if !c.title.is_empty() => (&c.title, &c.question),
+            _ => return Err(format!("目录缺少 {}", c.key)),
+        };
         let article = Article {
             key: c.key.clone(),
-            title: c.title.clone(),
-            question: c.question.clone(),
+            title: title.clone(),
+            question: question.clone(),
             source: spans.remove(0),
             supporting_sources: spans,
             write_after: Some(if c.synthesis { after.clone() } else { vec![] }),
@@ -116,15 +169,53 @@ pub(in crate::code2book) fn expand(
             .position(|a| &a.key == anchor)
             .ok_or("缺少先修节点")?;
         if let Some(edge) = &c.lead {
-            chapter.articles[index]
+            // Attribute the callback body to the earlier article that
+            // passes it, leaving the branch's citation slots for its guards.
+            let mut owners = chapter.articles[..index]
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.supporting_sources.len() < MAX_SUPPORTING_SOURCES
+                        && excerpt(cwd, &survey.revision, &row.source).is_ok_and(|lines| {
+                            lines
+                                .iter()
+                                .any(|line| tokens(line).contains(edge[0].as_str()))
+                        })
+                });
+            let pos = match (owners.next(), owners.next()) {
+                (Some((i, _)), None) => i,
+                _ => index,
+            };
+            chapter.articles[pos]
                 .supporting_sources
                 .push(resolve(edge)?);
+            let parent = &mut chapter.articles[index];
+            if parent.supporting_sources.len() < MAX_SUPPORTING_SOURCES {
+                let mut spans: Vec<_> = sources(parent)
+                    .filter(|s| s.symbol == parent.source.symbol && s.path == parent.source.path)
+                    .collect();
+                spans.sort_by_key(|s| s.start);
+                if let Some(first) = spans.first() {
+                    if let Some(def) = &first.definition {
+                        let start = def.start;
+                        let end = first.start.saturating_sub(1);
+                        if start <= end && end - start < MAX_EXCERPT {
+                            let prefix = Source {
+                                start,
+                                end,
+                                ..(*first).clone()
+                            };
+                            parent.supporting_sources.push(prefix);
+                        }
+                    }
+                }
+            }
         }
         if c.synthesis {
             chapters.push(Chapter {
                 key: format!("ch-{}", chapters.len() + 1),
-                title: c.title.clone(),
-                goal: c.question.clone(),
+                title: title.clone(),
+                goal: question.clone(),
                 articles: vec![article],
             });
         } else {
@@ -175,13 +266,40 @@ pub(in crate::code2book) fn expand(
     Ok(())
 }
 
+// A callback handoff may be cited by an earlier page than the branch
+// immediately preceding this path. Include both without changing its scope.
+pub(in crate::code2book) fn handoffs(
+    survey: &Survey,
+    outline: &Outline,
+) -> BTreeMap<String, Vec<String>> {
+    let mut inputs = BTreeMap::new();
+    if active(survey).is_empty() {
+        return inputs;
+    }
+    let defs = indexed_definitions(survey);
+    for c in active(survey) {
+        let Some([from, to]) = &c.lead else { continue };
+        let sites = call_sites(&defs, from, to);
+        let Some(page) = outline_articles(outline).find(|a| a.key == c.key) else {
+            continue;
+        };
+        let keys = outline_articles(outline)
+            .take_while(|a| a.key != c.key)
+            .filter(|a| page.after.contains(&a.key) || cites_call(a, from, &sites))
+            .map(|a| a.key.clone())
+            .collect();
+        inputs.insert(c.key.clone(), keys);
+    }
+    inputs
+}
+
 // The review menu and the final gate must agree on which result
 // obligations cannot be removed by editing a stage label.
 pub(in crate::code2book) fn results(
     survey: &Survey,
     outline: &Outline,
 ) -> Result<BTreeSet<String>, String> {
-    let mut keys = BTreeSet::new();
+    let mut keys = inference::results(survey, outline)?;
     for c in active(survey) {
         if c.result {
             keys.insert(c.key.clone());
@@ -196,9 +314,7 @@ pub(in crate::code2book) fn results(
 }
 
 pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String> {
-    if active(survey).is_empty() {
-        return Ok(());
-    }
+    inference::validate(survey, outline)?;
     for key in results(survey, outline)? {
         if !outline_articles(outline).any(|a| {
             a.key == key
@@ -228,15 +344,17 @@ pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String>
                 return Err(format!("{id} 缺少先修 {}", c.key));
             }
         }
-        let mut evidence = c.calls.iter().map(|edge| (a, edge)).collect::<Vec<_>>();
-        if let Some(edge) = &c.lead {
-            let key = owner(survey, outline, c.after.last().ok_or("缺少调用入口")?)?;
-            let parent = outline_articles(outline)
-                .find(|b| b.key == key)
-                .ok_or("缺少调用入口")?;
-            evidence.push((parent, edge));
+        if let Some([from, to]) = &c.lead {
+            let sites = call_sites(&defs, from, to);
+            if !outline_articles(outline)
+                .take_while(|b| b.key != a.key)
+                .any(|b| cites_call(b, from, &sites))
+            {
+                return Err(format!("{} 之前缺少入口 {from} → {to}", a.key));
+            }
         }
-        for (target, [from, to]) in evidence {
+        for [from, to] in &c.calls {
+            let target = a;
             let sites = call_sites(&defs, from, to);
             if !cites_call(target, from, &sites) {
                 return Err(format!("{} 未覆盖 {from} → {to}", target.key));
