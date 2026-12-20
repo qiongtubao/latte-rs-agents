@@ -782,6 +782,7 @@ enum ReviewSubmission {
         #[serde(default)]
         approved_articles: Vec<String>,
         reason: String,
+        #[serde(deserialize_with = "review_evidence::model_requests")]
         requests: Vec<EvidenceRequest>,
         #[serde(default)]
         withdraw: Vec<Withdrawal>,
@@ -7506,6 +7507,33 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn reviewer_placeholder_locators_use_definition_lookup_without_a_repair_turn() {
+        let draft = line_review_draft();
+        let article = "arena-dalloc-entry";
+        let targets = [article.to_string()];
+        let mut raw = json!({"status":"need_evidence","reason":"核实路径","requests":[
+            {"article":article,"symbol":"pa_dalloc","path":"","lines":{"start":1,"end":1}},
+            {"article":article,"symbol":"arena_decay_dirty","path":"src/arena.c","lines":{}}
+        ]});
+        let text = raw.to_string();
+        let (review, _) = parse_review(&text, &draft, Some(&targets)).unwrap();
+        assert!(review.needs_evidence());
+        assert!(LocatorRepair::new(&text, &targets).is_none());
+        assert!(review.requests[0].path.is_none());
+        assert!(review.requests.iter().all(|r| r.lines.is_none()));
+        assert_eq!(review.requests[1].path.as_deref(), Some("src/arena.c"));
+        assert!(serde_json::from_value::<EvidenceRequest>(raw["requests"][1].clone()).is_err());
+        raw["requests"][0]["path"] = json!("src/pa_shard.c");
+        let (review, _) = parse_review(&raw.to_string(), &draft, Some(&targets)).unwrap();
+        assert_eq!(review.requests[0].lines, Some(Definition { start: 1, end: 1 }));
+        for path in ["", "../bad.c"] {
+            raw["requests"][0]["path"] = json!(path);
+            raw["requests"][0]["lines"] = json!({"start":1,"end":2});
+            assert!(parse_review(&raw.to_string(), &draft, Some(&targets)).is_err());
+        }
+    }
+
+    #[test]
     fn reviewer_locator_repair_preserves_valid_siblings_and_scope() {
         let draft = line_review_draft();
         let article = "arena-dalloc-entry";
@@ -7545,6 +7573,14 @@ mod outline_repair_tests {
         let invalid = fix(json!({"repairs":[{"anchor":"different("}]})).unwrap();
         assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
         let corrected = fix(json!({"repairs":[{}]})).unwrap();
+        let located = fix(json!({"repairs":[{"path":"src/pa_shard.c","lines":{}}]})).unwrap();
+        let (review, _) = parse_review(&located, &draft, Some(&targets)).unwrap();
+        assert_eq!(review.requests[0].path.as_deref(), Some("src/pa_shard.c"));
+        assert!(review.requests[0].lines.is_none());
+        assert_eq!(json!(review.requests[1]), raw["requests"][1]);
+        for lines in [json!({"end":2}), json!({"start":1}), json!({"typo":1})] {
+            assert!(fix(json!({"repairs":[{"lines":lines}]})).is_err());
+        }
         for echo in [json!({}), json!({"path":"src/arena.c"})] {
             assert_eq!(fix(json!({"repairs":[{},echo]})).unwrap(), corrected);
         }

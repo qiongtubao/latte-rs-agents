@@ -245,6 +245,56 @@ impl EvidenceRequest {
     }
 }
 
+// Model-only wire format. Never weaken stored evidence, withdrawals or citations.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ModelLines {
+    Range(Definition),
+    Empty {},
+}
+
+fn model_lines<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Definition>, D::Error> {
+    Ok(match Option::<ModelLines>::deserialize(d)? {
+        Some(ModelLines::Range(span)) => Some(span),
+        Some(ModelLines::Empty {}) | None => None,
+    })
+}
+
+pub(super) fn model_requests<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<EvidenceRequest>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        article: String,
+        symbol: String,
+        path: Option<String>,
+        #[serde(default, deserialize_with = "model_lines")]
+        lines: Option<Definition>,
+        anchor: Option<String>,
+    }
+    Ok(Vec::<Request>::deserialize(d)?
+        .into_iter()
+        .map(|mut r| {
+            // An empty file plus the 1..1 placeholder cannot identify a line.
+            // Keep real file ranges intact, including a genuine first line.
+            if r.path.as_deref() == Some("") && r.anchor.is_none() {
+                r.path = None;
+                if r.lines == Some(Definition { start: 1, end: 1 }) {
+                    r.lines = None;
+                }
+            }
+            EvidenceRequest {
+                article: r.article,
+                symbol: r.symbol,
+                path: r.path,
+                lines: r.lines,
+                anchor: r.anchor,
+            }
+        })
+        .collect())
+}
+
 // Hold the original receipt only for this delegate's single correction.
 pub(crate) struct LocatorRepair {
     receipt: Value,
@@ -272,10 +322,9 @@ impl LocatorRepair {
         if indices.is_empty() {
             return None;
         }
-        Some(Self {
-            receipt: decode(raw).ok()?,
-            indices,
-        })
+        let mut receipt: Value = decode(raw).ok()?;
+        receipt["requests"] = json!(requests);
+        Some(Self { receipt, indices })
     }
 
     pub(crate) fn prompt(&self) -> String {
@@ -292,6 +341,7 @@ impl LocatorRepair {
         #[serde(deny_unknown_fields)]
         struct Locator {
             path: Option<String>,
+            #[serde(default, deserialize_with = "model_lines")]
             lines: Option<Definition>,
             anchor: Option<String>,
         }
