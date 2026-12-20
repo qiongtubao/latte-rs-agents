@@ -213,11 +213,25 @@ impl IssueLedger {
     // Keep historical values in the audit log. Only the current snapshot
     // can supply the value to adjudicate, including after several edits.
     pub(crate) fn review_items(&self, current: &BTreeMap<String, serde_json::Value>) -> Vec<serde_json::Value> {
-        self.0.iter().map(|change| serde_json::json!({
-            "id": change.id,
-            "issue": change.issue,
-            "current": current.get(&change.issue.target),
-            "changed_since_report": current.get(&change.issue.target).map(|v| v != &change.before),
+        // Preserve first-seen field order and the original IDs within each field.
+        let mut positions = BTreeMap::new();
+        let mut groups: Vec<(&str, Vec<serde_json::Value>)> = Vec::new();
+        for change in &self.0 {
+            let target = change.issue.target.as_str();
+            let index = *positions.entry(target).or_insert_with(|| {
+                groups.push((target, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(serde_json::json!({
+                "id": change.id,
+                "requirement": change.issue.requirement,
+                "changed_since_report": current.get(target).map(|v| v != &change.before),
+            }));
+        }
+        groups.into_iter().map(|(target, checks)| serde_json::json!({
+            "target": target,
+            "current": current.get(target),
+            "checks": checks,
         })).collect()
     }
 
@@ -259,7 +273,9 @@ impl IssueLedger {
             let old = before.get(target).ok_or_else(|| format!("未知修订字段 {target}"))?;
             let new = after.get(target).ok_or_else(|| format!("缺少修订字段 {target}"))?;
             if old == new {
-                unchanged.push(target.as_str());
+                if !unchanged.contains(&target.as_str()) {
+                    unchanged.push(target.as_str());
+                }
                 continue;
             }
             self.0.push(Change {

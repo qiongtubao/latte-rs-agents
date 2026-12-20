@@ -442,7 +442,7 @@ impl ReviewRepair {
     pub(crate) fn prompt(&self, raw: &str, error: &str, evidence: &str) -> String {
         match self {
             Self::Resolutions { items, .. } => format!(
-                r#"仅核实下列旧问题的改动。若仍有问题或需补证，提交完整 revise 或 need_evidence 回执。否则按原 id 返回 {{"resolutions":[{{"id":编号,"evidence":"核实依据"}}]}}。
+                r#"仅核实下列旧问题的改动。若仍有问题或需补证，提交完整 revise 或 need_evidence 回执。否则按 checks 中每个 id 返回 {{"resolutions":[{{"id":编号,"evidence":"核实依据"}}]}}。
 待核实改动 {}
 固定版本证据 {evidence}"#, json!(items)),
             Self::Locator(repair) => format!(
@@ -1172,7 +1172,7 @@ impl ReviewRound {
         focus.push_str(&self.retained_prompt());
         let issues = self.batch_issues();
         if !issues.is_empty() {
-            focus.push_str(&format!("\n待核销问题和当前稿字段 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(issues.review_items(&self.current))));
+            focus.push_str(&format!("\n待核销问题和当前稿字段 {}。逐个核实每个字段下 checks 中的意见，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(issues.review_items(&self.current))));
         }
         focus
     }
@@ -1896,9 +1896,13 @@ mod tests {
         let mut round = ReviewRound::new(&text, None).unwrap();
         round.split_review(&text, "{}").unwrap();
         let focus = round.focus();
-        assert_eq!(focus.matches("观察什么").count(), 2);
-        assert!(!focus.contains("过期版本") && !focus.contains("中间版本"));
-        assert!(round.advance_batch(&pass(&round.targets), &text, None).is_err());
+        assert_eq!(focus.matches("观察什么").count(), 1);
+        assert!(focus.contains("说明入口") && focus.contains("说明边界"));
+        let mut reply: Value = serde_json::from_str(&pass(&round.targets)).unwrap();
+        reply["resolutions"] = json!([{"id":1,"evidence":"入口已核实"}]);
+        assert!(round.advance_batch(&reply.to_string(), &text, None).is_err());
+        reply["resolutions"].as_array_mut().unwrap().push(json!({"id":2,"evidence":"边界已核实"}));
+        assert!(round.advance_batch(&reply.to_string(), &text, None).unwrap());
     }
 
     #[test]
