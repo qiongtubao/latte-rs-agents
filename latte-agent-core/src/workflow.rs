@@ -14408,6 +14408,7 @@ struct SpeakerDispatch {
     experiment_batch: Option<(usize, draft_batches::Active)>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
+    require_records: bool,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
     // Corrections of one speaker's result share the first dispatch deadline.
@@ -14477,6 +14478,7 @@ impl SpeakerDispatch {
             experiment_batch: None,
             correction_keys: None,
             record_decoder: None,
+            require_records: false,
             corrections: Default::default(),
             prior_attempts: 0,
             clock: Default::default(),
@@ -15065,6 +15067,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     session.direct_verdict = inp.direct_verdict;
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
+                    session.require_records = inp.require_records;
                     if let Some((_, active)) = &inp.experiment_batch {
                         let active = active.clone();
                         session.experiment_batch = Some(Arc::new(move |batch| active.lock().prepare_batch(batch)));
@@ -17072,13 +17075,22 @@ async fn run_workflow_serial(
                 let outline_patch = patch_prompt.is_some();
                 let planning = book_draft && !outline_patch && one_speaker
                     && step.max_tool_calls == Some(0) && step.output_contract.schema.is_none();
-                let numbered = if planning {
-                    step_vars.get_mut("survey").and_then(crate::code2book::records::planner)
+                let graph = if planning {
+                    step_vars.get("survey").and_then(|raw| crate::code2book::records::graph_planner(&ctx.cwd, raw))
                 } else { None };
-                let mut clean_prompt = wf.render_task(step, &step_vars);
-                if numbered.is_some() {
-                    clean_prompt.push_str(crate::code2book::citation_choices::GUIDE);
-                }
+                let graph_bound = graph.is_some();
+                let (mut clean_prompt, numbered) = if let Some((prompt, decoder)) = graph {
+                    (prompt, Some(decoder))
+                } else {
+                    let numbered = if planning {
+                        step_vars.get_mut("survey").and_then(crate::code2book::records::planner)
+                    } else { None };
+                    let mut prompt = wf.render_task(step, &step_vars);
+                    if numbered.is_some() {
+                        prompt.push_str(crate::code2book::citation_choices::GUIDE);
+                    }
+                    (prompt, numbered)
+                };
                 if book_review {
                     clean_prompt.push_str(&crate::code2book::review_constraints());
                 }
@@ -17356,6 +17368,7 @@ async fn run_workflow_serial(
                                     crate::code2book::records::Draft::start(&cwd, text, &survey).map(drop)
                                 }));
                             }
+                            dispatch.require_records = graph_bound;
                             dispatch.record_decoder = numbered.clone().or_else(|| {
                                 vars.get("survey").and_then(|survey| crate::code2book::records::decoder(survey))
                             });
@@ -19133,6 +19146,7 @@ async fn run_dag_step(
                 experiment_batch: None,
                 correction_keys: None,
                 record_decoder: None,
+                require_records: false,
                 corrections: Default::default(),
                 prior_attempts: attempt,
                 clock: clock.clone(),

@@ -5,6 +5,78 @@ use super::*;
 use crate::workflow::revision::{Issue as FieldIssue, Rejection};
 use crate::workflow::submission::RecordDecoder;
 
+// Keep only the question when a labelled question is followed by
+// an answer. Preserve unlabelled text and adjacent follow-up questions.
+fn graph_copy(text: &str, question: bool) -> String {
+    let mut text = text.trim();
+    if let Some(rest) = text.strip_prefix("问题：").filter(|_| question) {
+        if let Some((q, suffix)) = rest.split_once('？') {
+            if !q.is_empty() && !suffix.contains(['？', '?']) {
+                text = &rest[..q.len() + '？'.len_utf8()];
+            }
+        }
+    }
+    outline_prose(plain_inline(text))
+        .replace(" >> ", " 右移 ")
+        .replace(" << ", " 左移 ")
+        .replace(" > ", " 大于 ")
+        .replace(" < ", " 小于 ")
+}
+
+#[test]
+fn graph_copy_keeps_operators_distinct_from_markup() {
+    assert_eq!(
+        graph_copy("问题：如何取值？依据 n >> 2。", true),
+        "如何取值？"
+    );
+    assert_eq!(graph_copy("a->b >> n > 0", false), "a→b 右移 n 大于 0");
+    assert_eq!(
+        graph_copy("问题：如何取值？如何验证？", true),
+        "问题：如何取值？如何验证？"
+    );
+    assert!(content_error(&graph_copy("<tag>", true)).is_some());
+}
+
+pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDecoder)> {
+    let survey: Survey = decode(raw).ok()?;
+    let planning::blueprint::Blueprint { rows, prompt } =
+        planning::blueprint::compile(cwd, &survey)?;
+    let decoder: RecordDecoder = std::sync::Arc::new(move |records| {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CopyRow {
+            record: String,
+            title: String,
+            text: String,
+        }
+        let mut copy = BTreeMap::new();
+        for row in records {
+            let item = CopyRow::deserialize(row)
+                .map_err(|e| format!("目录需要 record、title 和 text：{e}"))?;
+            if copy.insert(item.record.clone(), item).is_some() {
+                return Err("目录标识重复".to_owned().into());
+            }
+        }
+        let mut filled = rows.clone();
+        for row in filled.iter_mut().skip(1) {
+            let (id, field) = match row["record"].as_str() {
+                Some("part") => ("part", "goal"),
+                Some("chapter") => (row["key"].as_str().unwrap(), "goal"),
+                _ => (row["key"].as_str().unwrap(), "question"),
+            };
+            let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
+            row["title"] = json!(graph_copy(&item.title, false));
+            row[field] = json!(graph_copy(&item.text, field == "question"));
+        }
+        if !copy.is_empty() {
+            return Err("目录含未知标识".to_owned().into());
+        }
+        filled.push(json!({"record":"end"}));
+        assemble(&filled, survey.route.as_ref(), &[])
+    });
+    Some((prompt, decoder))
+}
+
 pub(crate) fn planner(raw: &mut String) -> Option<RecordDecoder> {
     let mut survey: Survey = decode(raw).ok()?;
     let choices = citation_choices::prepare(&mut survey);

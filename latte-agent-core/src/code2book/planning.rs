@@ -1,6 +1,7 @@
 //! Bounded navigation of the pinned tree. A name match is not proof of dispatch.
 use super::*;
 
+pub(super) mod blueprint;
 pub(super) mod placement;
 
 const MAX_CANDIDATES: usize = 256;
@@ -2872,6 +2873,76 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn graph_slots_own_structure_and_reject_unverified_edges() {
+        let repo = fixture();
+        let cwd = repo.path();
+        // A body excerpt can prove a call without containing the caller's name.
+        let body = format!("fn step1() {{\n{} step2();\n}}", "\n".repeat(MAX_EXCERPT));
+        std::fs::write(cwd.join("f1.rs"), body).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Long caller",
+                "--",
+                "f1.rs",
+            ],
+        )
+        .unwrap();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups = serde_json::from_value(json!([{
+            "terms":["main"],"entry":"main","compare":"step1",
+            "edges":[["step2","step3"],["main","step1"],["step1","step2"]]
+        }]))
+        .unwrap();
+        let (_, decoder) = records::graph_planner(cwd, &compact(&s).unwrap()).unwrap();
+        let rows: Vec<_> = ["part","ch-1","lesson-1","lesson-2","lesson-3"]
+            .iter().enumerate().rev()
+            .map(|(i,id)|json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步有哪些结果？")}))
+            .collect();
+        let plan = decoder(&rows).unwrap();
+        assert!(
+            plan["_outline_plan"]["outline"]["promise"]
+                .as_str()
+                .unwrap()
+                .contains("step1")
+        );
+        let articles = &plan["_outline_plan"]["outline"]["parts"][0]["chapters"][0]["articles"];
+        assert_eq!(articles[0]["source"]["symbol"], "main");
+        assert_eq!(articles[1]["source"]["symbol"], "step1");
+        assert_eq!(articles[1]["source"]["definition"]["start"], 1);
+        assert!(articles[1]["source"]["start"].as_u64().unwrap() > 1);
+        assert_eq!(articles[2]["after"], json!(["lesson-2"]));
+        assert_eq!(articles[2]["title"], "检查第4步");
+        assert!(decoder(&rows[1..]).is_err());
+        for extra in [
+            rows[0].clone(),
+            json!({"record":"lesson-29","title":"另加","text":"额外"}),
+            json!({"record":"book","title":"越界","text":"step9"}),
+        ] {
+            let mut bad = rows.clone();
+            bad.push(extra);
+            assert!(decoder(&bad).is_err());
+        }
+        let mut bad = rows;
+        bad[0]["after"] = json!([]);
+        assert!(decoder(&bad).is_err());
+        s.route
+            .as_mut()
+            .unwrap()
+            .unresolved
+            .push("step1 -> step2".into());
+        assert!(blueprint::compile(cwd, &s).is_none());
+    }
+
     #[test]
     fn experiment_path_requires_all_pinned_calls_and_fits_as_a_unit() {
         let repo = fixture();
@@ -3528,6 +3599,13 @@ mod tests {
             "issues":[{"target":"articles.cache.coverage.contrast.observe","requirement":"说明命中"},
                 {"target":"articles.free.coverage.condition","requirement":"明确前提"}]});
         assert!(round.bind(&revise.to_string(), &draft).unwrap_err().contains("固定实验"));
+        for id in ["empty_cache_miss", "warm_cache_hit", "unknown"] {
+            let mut alias = revise.clone();
+            alias["issues"][0]["target"] =
+                json!(format!("articles.cache.experiment_cases#{id}.condition"));
+            let error = round.bind(&alias.to_string(), &draft).unwrap_err();
+            assert_eq!(error.contains("固定实验"), id != "unknown", "{error}");
+        }
         let legacy = ReviewRound::new(&draft, None).unwrap().bind(&revise.to_string(), &draft).unwrap();
         assert!(round.conflicts(&outline_review_for(&draft, &legacy).unwrap()));
         let resumed = ReviewRound::for_survey(&draft, Some(&legacy), Some(&survey_text)).unwrap();

@@ -179,6 +179,7 @@ pub(crate) struct Session {
     pub(super) experiment_batch: Option<BatchNormalizer>,
     pub(super) correction_keys: Option<Vec<String>>,
     pub(super) record_decoder: Option<RecordDecoder>,
+    pub(super) require_records: bool,
     verdict_error: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
@@ -219,6 +220,7 @@ impl Session {
             experiment_batch: None,
             correction_keys: None,
             record_decoder: None,
+            require_records: false,
             verdict_error: false,
             candidate: Default::default(),
             journal: None,
@@ -514,6 +516,9 @@ impl Session {
         {
             value = object(&text).ok().filter(Value::is_object);
         }
+        if self.require_records && !value.as_ref().is_some_and(|v| v.get("records").is_some()) {
+            return Err("请按给定的 record 标识逐行提交标题和正文".into());
+        }
         if self.record_decoder.is_some() {
             value = self.candidate.scoped_records(value)?;
         }
@@ -577,7 +582,7 @@ impl Session {
     pub(crate) fn strict(&self) -> bool {
         // An unassembled record batch cannot be consumed as a legacy JSON
         // outline. Preserve the final rejection when in-turn retries expire.
-        self.validator.is_some() || self.experiment_batch.is_some()
+        self.require_records || self.validator.is_some() || self.experiment_batch.is_some()
             // The final raw reply can be only a delta. Never send it to the
             // outer binder when validation of the merged candidate failed.
             || self.correction_keys.is_some()
@@ -1059,6 +1064,20 @@ mod tests {
         }
         let result = s.submit(patch, false).unwrap();
         assert!(result.contains("结果") && result.contains("branch"));
+    }
+
+    #[test]
+    fn required_records_cannot_be_bypassed_by_a_legacy_outline() {
+        let mut s = session("");
+        s.require_records = true;
+        s.record_decoder = Some(Arc::new(|_| Ok(json!({"assembled": true}))));
+        assert!(s.strict());
+        assert!(s.submit(r#"{"parts":[]}"#, false).is_err());
+        assert!(
+            s.submit(r#"{"record":"book"}"#, false)
+                .unwrap()
+                .contains("assembled")
+        );
     }
 
     #[test]

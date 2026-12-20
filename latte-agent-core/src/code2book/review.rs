@@ -394,6 +394,7 @@ pub(crate) struct ReviewRound {
     withdrawals: Vec<Withdrawal>,
     batched: bool,
     fixed: BTreeSet<String>,
+    fixed_aliases: BTreeMap<String, String>,
     case_articles: BTreeSet<String>,
     retained: Vec<Issue>,
     issues: IssueLedger,
@@ -457,12 +458,36 @@ impl ReviewRound {
     pub(crate) fn for_survey(draft: &str, prior: Option<&str>, survey: Option<&str>) -> Result<Self, String> {
         let outline: Outline = decode(draft)?;
         let mut fixed = BTreeSet::new();
+        let mut fixed_aliases = BTreeMap::new();
         if let Some(route) = survey.map(decode::<Survey>).transpose()?.and_then(|s| s.route) {
             for article in outline_articles(&outline) {
-                for (prefix, recipe) in ["coverage", "coverage.contrast"].into_iter().zip(route.fixed_experiments(article)) {
+                let Some(c) = article.coverage.as_ref() else {
+                    continue;
+                };
+                let ids = [
+                    c.case_id.as_deref(),
+                    c.contrast.as_ref().and_then(|v| v.case_id.as_deref()),
+                ];
+                for ((prefix, id), recipe) in ["coverage", "coverage.contrast"]
+                    .into_iter()
+                    .zip(ids)
+                    .zip(route.fixed_experiments(article))
+                {
                     if recipe.is_some() {
                         for field in ["condition", "observe"] {
-                            fixed.insert(format!("articles.{}.{prefix}.{field}", article.key));
+                            let path = format!("articles.{}.{prefix}.{field}", article.key);
+                            // The evidence view names cases by id. Resolve only
+                            // unambiguous ids from this pinned article.
+                            if let Some(id) = id.filter(|_| ids[0] != ids[1]) {
+                                fixed_aliases.insert(
+                                    format!(
+                                        "articles.{}.experiment_cases#{id}.{field}",
+                                        article.key
+                                    ),
+                                    path.clone(),
+                                );
+                            }
+                            fixed.insert(path);
                         }
                     }
                 }
@@ -511,6 +536,7 @@ impl ReviewRound {
             withdrawals: Vec::new(),
             batched: false,
             fixed,
+            fixed_aliases,
             case_articles: outline_articles(&outline)
                 .filter(|a| a.coverage.as_ref().is_some_and(|c| c.case_id.is_some()))
                 .map(|a| a.key.clone())
@@ -588,6 +614,10 @@ impl ReviewRound {
     fn parse(&self, raw: &str, draft: &str) -> Result<(OutlineReview, Vec<String>), String> {
         let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
         for issue in &mut review.issues {
+            if let Some(path) = self.fixed_aliases.get(&issue.target) {
+                issue.target = path.clone();
+                continue;
+            }
             let Some((key, selected)) = self.menu_target(issue, review.articles.is_none()) else { continue };
             if !self.targets.iter().any(|k| k == key) {
                 return Err(format!("审阅字段 {} 不在本批范围", issue.target));
