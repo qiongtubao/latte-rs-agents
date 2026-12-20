@@ -300,6 +300,12 @@ struct Source {
 }
 
 impl Source {
+    fn covers_citation(&self, other: &Self) -> bool {
+        self.path == other.path && self.symbol == other.symbol
+            && self.start <= other.start && other.end <= self.end
+            && validate_citation_range(other).is_ok()
+    }
+
     fn citation(&self) -> (&str, &str, usize, usize) {
         (&self.path, &self.symbol, self.start, self.end)
     }
@@ -2840,8 +2846,18 @@ impl OutlineReview {
                         }
                     }
                 }
-                if !edit.add_sources.is_empty() && edit.supporting_sources.is_some() {
-                    return Err("add_sources 与 supporting_sources 不能同时使用".into());
+                if let Some(replacement) = &edit.supporting_sources {
+                    // A replacement and an append disagree unless every appended
+                    // line already survives in one of the resulting excerpts.
+                    let primary = edit.source.as_ref().unwrap_or(&article.source);
+                    if !edit.add_sources.is_empty() {
+                        if structural || self.gap_repair.is_some() || !edit.add_sources.iter().all(|extra| {
+                            std::iter::once(primary).chain(replacement).any(|s| s.covers_citation(extra))
+                        }) {
+                            return Err("add_sources 与 supporting_sources 不能同时使用".into());
+                        }
+                        edit.add_sources.clear();
+                    }
                 }
                 // Use the same pinned, unique-path recovery as fresh drafts.
                 // Repair only submitted references, before deduplication and
@@ -6363,6 +6379,23 @@ mod outline_repair_tests {
         assert!(!stage_error(&invalid, true).unwrap().contains("contrast"));
         assert!(stage_error(&["state".into(), "branch".into()], false).is_none());
         assert!(stage_error(&["state".into(), "state".into()], true).is_some());
+    }
+
+    #[test]
+    fn redundant_append_requires_valid_rows_inside_the_same_symbol_and_file() {
+        let primary = Source {
+            path: "entry.c".into(), symbol: "alloc".into(), start: 315, end: 338, definition: None,
+        };
+        let mut extra = Source { start: 320, ..primary.clone() };
+        assert!(primary.covers_citation(&extra));
+        for (start, end) in [(314, 320), (320, 339), (325, 320), (0, 0)] {
+            assert!(!primary.covers_citation(&Source { start, end, ..primary.clone() }));
+        }
+        extra.symbol = "other".into();
+        assert!(!primary.covers_citation(&extra));
+        extra.symbol.clone_from(&primary.symbol);
+        extra.path = "other.c".into();
+        assert!(!primary.covers_citation(&extra));
     }
 
     #[test]
