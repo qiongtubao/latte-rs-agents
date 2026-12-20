@@ -237,6 +237,12 @@ fn note_evidence(payload: &Value) -> Option<String> {
                 .is_some_and(|p| paths.contains(p))
         })
         .collect();
+    if let Some(context) = payload.get("definition_context") {
+        let combined = compact(&json!({"sources":selected,"context":context})).ok()?;
+        if combined.len() <= MAX_REVIEW_TAIL_BYTES {
+            return Some(combined);
+        }
+    }
     let raw = compact(&selected).ok()?;
     (raw.len() <= MAX_REVIEW_TAIL_BYTES).then_some(raw)
 }

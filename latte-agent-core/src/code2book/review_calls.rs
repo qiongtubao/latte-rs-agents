@@ -237,6 +237,126 @@ pub(super) fn continuation(
     (compact(&snippet).ok()?.len() <= LIMIT).then_some(snippet)
 }
 
+// Keep API-level assertions together with the predicate's representation.
+// A negated getter can make a logical set clear the underlying storage bit.
+fn paired_predicate(lines: &[String]) -> Option<&str> {
+    for (i, line) in lines.iter().enumerate() {
+        let Some(expr) = line
+            .trim()
+            .strip_prefix("assert(!")
+            .and_then(|v| v.strip_suffix(");"))
+        else {
+            continue;
+        };
+        let Some((name, args)) = expr.strip_suffix(')').and_then(|v| v.split_once('(')) else {
+            continue;
+        };
+        let positive = format!("assert({expr});");
+        if identifier(name)
+            && args.split(',').all(|arg| identifier(arg.trim()))
+            && lines[i + 1..].iter().any(|v| v.trim() == positive)
+        {
+            return Some(expr);
+        }
+    }
+    None
+}
+
+// Derive the truth table only for a single direct return of !(word & mask).
+// This is an expression identity. No claim about which branch runs.
+fn mask_truth_table(body: &SupportingEvidence) -> Option<String> {
+    let code = body.code.join("\n");
+    let tree = return_facts::parse_c(&code)?;
+    let block =
+        return_facts::definition(&tree, &code, &body.source.symbol)?.child_by_field_name("body")?;
+    let ret = block.named_child(
+        u32::try_from(block.named_child_count())
+            .ok()?
+            .checked_sub(1)?,
+    )?;
+    let neg = ret.named_child(0)?;
+    let parens = neg.child_by_field_name("argument")?;
+    let and = parens.named_child(0)?;
+    if ret.kind() != "return_statement"
+        || neg.kind() != "unary_expression"
+        || &code[neg.child_by_field_name("operator")?.byte_range()] != "!"
+        || parens.kind() != "parenthesized_expression"
+        || parens.named_child_count() != 1
+        || and.kind() != "binary_expression"
+        || &code[and.child_by_field_name("operator")?.byte_range()] != "&"
+    {
+        return None;
+    }
+    let expr = &code[and.byte_range()];
+    Some(format!(
+        "{} 的表达式 !({expr}) 对掩码结果取反。若掩码选中单个位，底层存储位 1 对应逻辑值 0（false），底层存储位 0 对应逻辑值 1（true）。逻辑值从 false 变 true 时，底层存储位从 1 清为 0。",
+        body.source.symbol
+    ))
+}
+
+pub(super) fn definition_context(cwd: &Path, m: &Material) -> Option<Value> {
+    let mut context = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in &m.supporting_evidence {
+        let s = &item.source;
+        if s.path == m.source_path
+            || graph_language(&s.path).ok() != Some("c")
+            || !seen.insert((&s.path, &s.symbol))
+        {
+            continue;
+        }
+        let named = crate::learn_cite::contains_word(&m.question, &s.symbol);
+        let predicate = paired_predicate(&item.code);
+        if !named && predicate.is_none() {
+            continue;
+        }
+        let Ok(raw) = pinned_source_text(cwd, &m.revision, &s.path, MAX_TARGET_SOURCE_BYTES) else {
+            continue;
+        };
+        let Ok(sites) = symbols::index("c", &raw) else {
+            continue;
+        };
+        let Some(owner) = defining_site(&sites, s) else {
+            continue;
+        };
+        if named && owner.start == s.start && s.start > 1 {
+            if let Some(comment) = raw
+                .lines()
+                .nth(s.start - 2)
+                .map(str::trim)
+                .filter(|v| v.len() <= 200 && v.starts_with("/*") && v.ends_with("*/"))
+            {
+                context.push(
+                    json!({"path":s.path,"line":s.start-1,"before":s.symbol,"comment":comment}),
+                );
+            }
+        }
+        if let Some(expr) = predicate {
+            let Some((name, args)) = expr.strip_suffix(')').and_then(|v| v.split_once('(')) else {
+                continue;
+            };
+            if let Some(body) = candidates(&raw, s, name)
+                .into_iter()
+                .find(|c| c.name == name)
+                .and_then(|c| c.local)
+            {
+                let mut entry = json!({"assertions_in":s.symbol,"predicate":body});
+                if let Some(table) = mask_truth_table(&body) {
+                    entry["expression_truth_table"] = json!({
+                        "identity":table,
+                        "when":"若两处断言成立，掩码始终选中同一单个位",
+                        "function":s.symbol,
+                        "before":{"assert":format!("!{expr}"),"logical":false,"storage_bit":1},
+                        "after":{"assert":expr,"logical":true,"storage_bit":0}
+                    });
+                }
+                context.push(entry);
+            }
+        }
+    }
+    (!context.is_empty() && compact(&context).ok()?.len() <= 1536).then(|| json!(context))
+}
+
 // Rank only an adjacent, standalone call that takes the returned
 // identifier as an argument. This is a navigation hint, not proof of
 // mutation or of a runtime path.
@@ -485,6 +605,45 @@ pub(super) async fn supplement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_negated_bitwise_and_has_the_inverted_mask_table() {
+        for (expr, inverted) in [
+            ("!(x & (1u << i))", true),
+            ("!(x && i)", false),
+            ("~(x & i)", false),
+            ("x & i", false),
+            ("!(x | i)", false),
+        ] {
+            let code = format!("int used(int x, int i) {{ return {expr}; }}");
+            let sites = symbols::index("c", &code).unwrap();
+            let body = call_facts::unique_definition(&code, &sites, "lib.h", "used").unwrap();
+            assert_eq!(mask_truth_table(&body).is_some(), inverted, "{expr}");
+        }
+    }
+
+    #[test]
+    fn pairs_require_the_same_predicate_and_arguments_in_order() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            paired_predicate(&lines(
+                "assert(!used(i) || other(i));\nassert(used(i) || other(i));"
+            )),
+            None
+        );
+        assert_eq!(
+            paired_predicate(&lines("assert(!used(i));\nupdate(i);\nassert(used(i));")),
+            Some("used(i)")
+        );
+        assert_eq!(
+            paired_predicate(&lines("assert(!used(i));\nassert(used(j));")),
+            None
+        );
+        assert_eq!(
+            paired_predicate(&lines("assert(used(i));\nassert(!used(i));")),
+            None
+        );
+    }
 
     #[test]
     fn only_a_direct_use_of_the_returned_identifier_prioritizes_a_helper() {

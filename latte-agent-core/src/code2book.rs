@@ -5920,6 +5920,9 @@ fn article_inputs(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(context) = review_calls::definition_context(cwd, &material) {
+        facts.insert("definition_context", context);
+    }
     if let Some(context) = call_facts::forwarded_context(cwd, &material) {
         facts.insert("forwarded_context", context);
     }
