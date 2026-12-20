@@ -2713,7 +2713,7 @@ impl OutlineReview {
             #[serde(default)]
             insertions: Vec<planning::Insertion>,
         }
-        #[derive(Deserialize)]
+        #[derive(Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ArticlePatch {
             key: String,
@@ -2767,6 +2767,43 @@ impl OutlineReview {
         for (index, edit) in articles.into_iter().enumerate() {
             if !scope.contains(&edit.key) || patches.insert(edit.key.clone(), (index, edit)).is_some() {
                 return Err("补丁包含未经授权或重复的文章".into());
+            }
+        }
+        let mut issues = self.issues.clone();
+        if !structural && self.correction_keys().is_some() && !patches.is_empty() {
+            for article in outline_articles(&outline).filter(|a| scope.contains(&a.key)) {
+                let key = &article.key;
+                let prefix = format!("articles.{key}.");
+                let mut local = issues.iter_mut().filter(|i| i.target.starts_with(&prefix));
+                let Some(issue) = local.next() else { continue };
+                if local.next().is_some() || !issue.target.ends_with(".source")
+                    || article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES
+                    || patches.get(key).is_some_and(|(_, edit)| {
+                        edit.source.as_ref().is_some_and(|s| s.citation() != article.source.citation())
+                    })
+                {
+                    continue;
+                }
+                if let Some(extra) = planning::requested_incoming_call(
+                    cwd, survey, &outline, article, &issue.requirement,
+                ) {
+                    let index = patches.len();
+                    let (_, edit) = patches.entry(key.clone()).or_insert_with(|| {
+                        (index, ArticlePatch { key: key.clone(), ..Default::default() })
+                    });
+                    if let Some(replacement) = &edit.supporting_sources {
+                        if !replacement.iter().any(|s| s.citation() == extra.citation()) {
+                            continue;
+                        }
+                    } else if edit.add_sources.is_empty() {
+                        edit.add_sources.push(extra);
+                    } else if !edit.add_sources.iter().any(|s| s.citation() == extra.citation()) {
+                        continue;
+                    }
+                    // The requirement remains open for review. Record only the
+                    // field actually changed, never a fictitious primary edit.
+                    issue.target = format!("{prefix}supporting_sources");
+                }
             }
         }
         if !structural
@@ -3117,7 +3154,6 @@ impl OutlineReview {
         let mut blockers = review::issue_ledger(draft)?;
         if self.gap_repair.is_none() && self.citation_repair.is_none() {
             let after = review::fields(&outline);
-            let mut issues = self.issues.clone();
             if issues.is_empty() {
                 // Older receipts carry only free-form feedback. Record the
                 // actual edits and require explicit re-review of that feedback.

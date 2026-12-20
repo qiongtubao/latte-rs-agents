@@ -2793,6 +2793,55 @@ pub(super) fn requested_callback(
     Some(candidate)
 }
 
+// A full definition cannot be expanded to include its caller. Reuse an
+// earlier citation only when the finding identifies the exact pinned edge.
+pub(super) fn requested_incoming_call(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &Outline,
+    article: &Article,
+    request: &str,
+) -> Option<Source> {
+    let route = survey.route.as_ref()?;
+    let primary = &article.source;
+    let span = indexed_definition(survey, primary)?;
+    if (span.start, span.end) != (primary.start, primary.end)
+        || !crate::learn_cite::contains_word(request, &primary.symbol)
+    {
+        return None;
+    }
+    let definitions = indexed_definitions(survey);
+    let mut found = None;
+    for [caller, callee] in route.groups.iter().flat_map(|group| &group.edges) {
+        if callee != &primary.symbol || !crate::learn_cite::contains_word(request, caller)
+            || route.unresolved.contains(&format!("{caller} -> {callee}"))
+            || ![caller, callee].iter().all(|name| {
+                matches!(definitions.get(name.as_str()).map(Vec::as_slice), Some([_]))
+            })
+        {
+            continue;
+        }
+        let sites = call_sites(&definitions, caller, callee);
+        let [(path, line)] = sites.as_slice() else { continue };
+        if !crate::learn_cite::contains_word(request, &line.to_string())
+            || cites_call(article, caller, &sites)
+        {
+            continue;
+        }
+        let call = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee.as_str()))?;
+        for source in outline_articles(outline).take_while(|a| a.key != article.key).flat_map(sources) {
+            if source.covers_citation(&call) {
+                if found.is_some_and(|s: &Source| s.citation() != source.citation()) {
+                    return None;
+                }
+                found = Some(source);
+            }
+        }
+    }
+    found.cloned()
+}
+
+
 // A reviewer may request the next call after the one already shown.
 // Derive only a unique named one-hop edge from the pinned graph. Do not
 // guess a file or change the article's primary evidence or reading order.
@@ -6151,6 +6200,39 @@ mod tests {
         a.supporting_sources.clear();
         s.route.as_mut().unwrap().unresolved.push("step2 -> step3".into());
         assert!(experiment_branch_excerpt(cwd, &s, &a, request).is_none());
+    }
+
+    #[tokio::test]
+    async fn incoming_call_requires_exact_prior_evidence_and_a_complete_definition() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None, entry: None, compare: None, experiment: None, cases: None,
+            terms: vec!["main".into()], edges: vec![["step1".into(), "step2".into()]],
+        });
+        let mut caller = article("caller", 1, &["entry"]);
+        caller["source"]["end"] = json!(3);
+        let mut callee = article("callee", 2, &["result"]);
+        callee["source"]["end"] = json!(3);
+        let outline: Outline = serde_json::from_value(json!({
+            "title":"book","promise":"goal","parts":[{"title":"part","goal":"goal","chapters":[{
+                "key":"ch","title":"chapter","goal":"goal","articles":[caller,callee]
+            }]}]
+        })).unwrap();
+        let mut a = outline_articles(&outline).last().unwrap().clone();
+        let find = |a: &Article, request| requested_incoming_call(cwd, &s, &outline, a, request);
+        let request = "核对 step1 在第 2 行调用 step2";
+        for unrelated in ["step1 step2 22", "step1 step20 2", "step1 step2"] {
+            assert!(find(&a, unrelated).is_none());
+        }
+        let source = find(&a, request).unwrap();
+        assert_eq!(source.citation(), ("f1.rs", "step1", 1, 3));
+        a.supporting_sources.push(source);
+        assert!(find(&a, request).is_none());
+        a.supporting_sources.clear();
+        a.source.end = 2;
+        assert!(find(&a, request).is_none());
     }
 
     #[tokio::test]

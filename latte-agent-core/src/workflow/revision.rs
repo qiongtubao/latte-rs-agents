@@ -209,7 +209,7 @@ impl Candidate {
 
     // A scoped review declares the only stable identities in this array.
     // Stage edits in memory; the ordinary domain validator still checks the
-    // entire patch. Structural changes and full resubmissions stand alone.
+    // entire patch. Structural changes stand alone.
     pub(super) fn merge_article_correction(&self, keys: &[String], incoming: &Value) -> Option<Value> {
         fn rows<'a>(value: &'a Value, keys: &[String]) -> Option<&'a Vec<Value>> {
             if !value.as_object()?.keys().all(|k| k=="articles" || k=="insertions" && value[k]==serde_json::json!([])) {
@@ -224,7 +224,7 @@ impl Candidate {
             Some(articles)
         }
         let changes = rows(incoming, keys)?;
-        if changes.is_empty() || (keys.len() > 1 && changes.len() >= keys.len()) {
+        if changes.is_empty() {
             return None;
         }
         let mut articles = rows(self.value.as_ref()?, keys)?.clone();
@@ -239,6 +239,14 @@ impl Candidate {
                 } else {
                     row[field] = value.clone();
                 }
+            }
+        }
+        // A retry can mention every key while supplying only one field per
+        // article. Never treat a change in ordering alone as a field delta.
+        if changes.len() == keys.len() {
+            articles.sort_by_key(|row| changes.iter().position(|v| v["key"] == row["key"]));
+            if articles == *changes {
+                return None;
             }
         }
         Some(serde_json::json!({"articles":articles}))

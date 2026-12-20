@@ -576,14 +576,13 @@ impl Session {
         if patch.is_none() {
             if let (Some(keys), Some(incoming)) = (&self.correction_keys, &mut value) {
                 if let Some(merged) = self.candidate.merge_article_correction(keys, incoming) {
-                    // A single key may be a complete replacement or just the
-                    // missing fields. Prefer a valid standalone submission.
-                    if keys.len() > 1
-                        || self
-                            .extra
-                            .as_ref()
-                            .is_some_and(|check| check(&text).is_err())
-                    {
+                    // Prefer a complete, valid replacement. For a retry listing
+                    // every key, only recover omitted fields if the resulting
+                    // candidate passes the same full domain check.
+                    let partial = incoming["articles"].as_array().is_some_and(|rows| rows.len() < keys.len());
+                    if partial || self.extra.as_ref().is_some_and(|check| {
+                        check(&text).is_err() && (keys.len() == 1 || check(&merged.to_string()).is_ok())
+                    }) {
                         text = merged.to_string();
                         *incoming = merged;
                     }
@@ -1095,6 +1094,27 @@ mod tests {
         let accepted: Value =
             serde_json::from_str(&output.submit(&full.to_string(), false).unwrap()).unwrap();
         assert_eq!(accepted, full);
+    }
+
+    #[test]
+    fn all_keys_can_submit_only_missing_fields_without_erasing_prior_changes() {
+        let mut output = session("");
+        output.correction_keys = Some(vec!["a".into(), "b".into()]);
+        output.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            for row in v["articles"].as_array().unwrap() {
+                if row["question"].is_null() || row["source"].is_null() {
+                    return Err("missing required fields".to_string().into());
+                }
+            }
+            Ok(())
+        }));
+        let original = json!({"articles":[{"key":"a","question":"A"},{"key":"b","source":2}]});
+        assert!(output.submit(&original.to_string(), false).is_err());
+        let delta = json!({"articles":[{"key":"b","question":"B"},{"key":"a","source":1}]});
+        let accepted: Value = serde_json::from_str(&output.submit(&delta.to_string(), false).unwrap()).unwrap();
+        assert_eq!(accepted, json!({"articles":[{"key":"b","question":"B","source":2},
+                                               {"key":"a","question":"A","source":1}]}));
     }
 
     #[test]
