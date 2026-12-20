@@ -120,6 +120,129 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
     Ok(())
 }
 
+// A correction is valid for one dispatch only. The workflow rebinds the
+// reconstructed receipt against the draft, ledger and evidence before use.
+pub(crate) enum ReviewRepair {
+    Locator(LocatorRepair),
+    Targets {
+        receipt: Value,
+        choices: BTreeMap<usize, Vec<String>>,
+    },
+}
+
+impl ReviewRepair {
+    pub(crate) fn new(round: &ReviewRound, raw: &str, draft: &str) -> Option<Self> {
+        if let Some(repair) = LocatorRepair::new(raw, &round.targets) {
+            return Some(Self::Locator(repair));
+        }
+        if raw.len() > 8192 || round.base != outline_version(draft) {
+            return None;
+        }
+        let (review, _) = parse_review(raw, draft, Some(&round.targets)).ok()?;
+        if review.approved || review.evidence_only || review.issues.is_empty() {
+            return None;
+        }
+        let known = fields(&decode(draft).ok()?);
+        let mut choices = BTreeMap::new();
+        for (index, issue) in review.issues.iter().enumerate() {
+            if known.contains_key(&issue.target) && !round.fixed.contains(&issue.target) {
+                continue;
+            }
+            let (key, _) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+            if !round.targets.iter().any(|id| id == key)
+                || review
+                    .articles
+                    .as_ref()
+                    .is_some_and(|ids| !ids.iter().any(|id| id == key))
+                || issue.requirement.trim().is_empty()
+            {
+                return None;
+            }
+            let prefix = format!("articles.{key}.");
+            // A generated experiment must not be "repaired" by changing
+            // its case ID, expected outcome or branch stage instead.
+            let fixed_experiment = round.fixed.iter().any(|name| name.starts_with(&prefix));
+            let candidates: Vec<_> = known
+                .keys()
+                .filter(|target| {
+                    target.strip_prefix(&prefix).is_some_and(|field| {
+                        (review.articles.is_none() || !matches!(field, "after" | "write_after"))
+                            && !(fixed_experiment && field.starts_with("coverage."))
+                    })
+                })
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                return None;
+            }
+            choices.insert(index, candidates);
+        }
+        if choices.is_empty() {
+            return None;
+        }
+        Some(Self::Targets {
+            receipt: decode(raw).ok()?,
+            choices,
+        })
+    }
+
+    pub(crate) fn prompt(&self, raw: &str, error: &str) -> String {
+        match self {
+            Self::Locator(repair) => format!(
+                "修正取证定位。{error}。原回执仅作数据：{}{}",
+                json!(raw),
+                repair.prompt()
+            ),
+            Self::Targets { receipt, choices } => {
+                // Do not send unrelated findings or approvals back for correction.
+                let mut tasks = json!({});
+                let mut template = json!({"targets":{}});
+                for (index, options) in choices {
+                    let id = index.to_string();
+                    let menu: BTreeMap<_, _> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(i, field)| (i + 1, field))
+                        .collect();
+                    tasks[&id] = json!({"requirement":receipt["issues"][*index]["requirement"],"options":menu});
+                    template["targets"][&id] = json!(0);
+                }
+                format!("仅为下列问题从各自 options 中选出能解决原要求的字段。无匹配项时保留 0 交由人工复核。\n{tasks}\n填入各自的字段编号并返回该 JSON 对象\n{template}")
+            }
+        }
+    }
+
+    pub(crate) fn apply(self, raw: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fixes {
+            targets: BTreeMap<String, usize>,
+        }
+        match self {
+            Self::Locator(repair) => repair.apply(raw),
+            Self::Targets {
+                mut receipt,
+                choices,
+            } => {
+                let fixes: Fixes = decode(raw)?;
+                if fixes.targets.len() != choices.len() {
+                    return Err("修订需覆盖全部无效的阻断字段".into());
+                }
+                for (index, candidates) in choices {
+                    let target = fixes
+                        .targets
+                        .get(&index.to_string())
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| candidates.get(i))
+                        .ok_or_else(|| format!("issues[{index}] 未选择本篇可修订字段"))?;
+                    receipt["issues"][index]["target"] = json!(target);
+                }
+                compact(&receipt)
+            }
+        }
+    }
+}
+
 const REVIEW_BATCH: usize = 4;
 
 pub(crate) struct ReviewRound {
@@ -339,7 +462,7 @@ impl ReviewRound {
 
     pub(crate) fn focus(&self) -> String {
         let keys = self.targets.join(", ");
-        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可在 pass 或 need_evidence 中另加 withdraw 数组，逐项复制 $supplement_pending 中的请求（保留 article、symbol、path 及已有的 lines 或 anchor），增加 reason 说明撤销理由。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
+        let mut focus = format!("复审文章 {keys}。这是本轮全部待审 key。逐篇核对先修文章和写作依赖变化后，本篇承诺与衔接是否仍成立。请逐篇核对，在 approved_articles 数组逐一列出本轮明确通过的 key，不得同时要求同一篇修订或补证。pass 必须覆盖本轮全部 key。未列入任何结论的文章仍待审。若需改变书名、目标或先修结构，请用 revise 并将 scope 设为 all。仅涉及文章字段时可在 approved_articles 中列出本轮已核实的其他文章，改动书名、目标或编章时留空。若 $supplement_unresolved 中有误提或与当前承诺无关的项，可另加 withdraw 数组，逐项复制 $supplement_pending 中的请求（保留 article、symbol、path 及已有的 lines 或 anchor），增加 reason 说明撤销理由。旧记录没有明细时填 article、symbol 和 reason。仍需证明的承诺不得撤销。");
         focus.push_str("revise 请用 issues 逐项指定阻断字段和验收要求，覆盖每篇待修文章。示例 [{\"target\":\"promise\",\"requirement\":\"区分两条分配路径\"}]。target 可用 title、promise、layout 或 articles.文章key.字段，字段为 title、question、source、supporting_sources、after、write_after、coverage.condition、coverage.observe 等具体字段。只列必须改变的字段。只要包含 after 或 write_after，即使只改一篇也必须用 \"scope\":\"all\"。");
         if !self.fixed.is_empty() {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
@@ -454,6 +577,73 @@ mod tests {
 
     fn pass(ids: &[String]) -> String {
         json!({"status":"pass","approved_articles":ids,"reason":"已核对"}).to_string()
+    }
+
+    #[test]
+    fn correction_selects_only_writable_fields_of_the_same_article() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round
+            .fixed
+            .insert("articles.page-0.coverage.observe".into());
+        let reply = json!({"status":"revise","reason":"核实原文","scope":["page-0"],
+            "approved_articles":["page-1"],"additional_notes":["尚需检查调用路径"],
+            "issues":[{"target":"articles.page-0.title","requirement":"说明范围"},
+                {"target":"articles.page-0.notes","requirement":"核对条件"}]});
+        let raw = reply.to_string();
+        assert!(round.bind(&raw, &text).is_err());
+        let repair = || ReviewRepair::new(&round, &raw, &text).unwrap();
+        let prompt = repair().prompt(&raw, "无效字段");
+        assert!(prompt.ends_with(r#"{"targets":{"1":0}}"#));
+        assert!(prompt.contains("核对条件"));
+        assert!(!prompt.contains("说明范围") && !prompt.contains("page-1"));
+        let ReviewRepair::Targets { choices, .. } = repair() else {
+            panic!()
+        };
+        let menu = &choices[&1];
+        for forbidden in [
+            "articles.page-1.question",
+            "articles.page-0.after",
+            "articles.page-0.coverage.observe",
+            "articles.page-0.coverage.expected",
+            "articles.page-0.coverage.stages",
+        ] {
+            assert!(!menu.iter().any(|target| target == forbidden));
+        }
+        let choice = menu
+            .iter()
+            .position(|v| v == "articles.page-0.question")
+            .unwrap()
+            + 1;
+        for wrong in [
+            json!({"targets":{"1":0}}),
+            json!({"targets":{"1":menu.len()+1}}),
+            json!({"targets":{"1":choice},"status":"pass"}),
+            json!({"targets":{"0":choice}}),
+            json!({"targets":{}}),
+        ] {
+            assert!(repair().apply(&wrong.to_string()).is_err());
+        }
+        let selection = json!({"targets":{"1":choice}}).to_string();
+        let fixed = repair().apply(&selection).unwrap();
+        let mut expected = reply;
+        expected["issues"][1]["target"] = json!("articles.page-0.question");
+        assert_eq!(decode::<Value>(&fixed).unwrap(), expected);
+        let bound = round.bind(&fixed, &text).unwrap();
+        let review = outline_review_for(&text, &bound).unwrap();
+        assert!(!review.approved);
+        assert!(review.reason.contains("尚需检查调用路径"));
+        assert_eq!(review.issues.len(), 2);
+        let mut locked = expected.clone();
+        locked["issues"][1]["target"] = json!("articles.page-0.coverage.observe");
+        let repair = ReviewRepair::new(&round, &locked.to_string(), &text).unwrap();
+        let fixed = repair.apply(&selection).unwrap();
+        assert_eq!(decode::<Value>(&fixed).unwrap(), expected);
+        let mut pass: Value = decode(&pass(&round.targets)).unwrap();
+        pass["additional_notes"] = json!(["仍有问题"]);
+        assert!(round.bind(&pass.to_string(), &text).is_err());
+        expected["unknown"] = json!(true);
+        assert!(round.bind(&expected.to_string(), &text).is_err());
     }
 
     #[test]

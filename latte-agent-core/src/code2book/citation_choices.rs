@@ -125,9 +125,24 @@ pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .and_then(|n| n.checked_sub(1).and_then(|i| choices.get(i)));
-    let Some(source) = source.filter(|_| value.as_object().is_some_and(|o| o.len() == 1)) else {
-        return Err("引用只能填写本次 cite_ranges 的有效整数编号，不能混用其他字段".into());
+    let Some(source) = source else {
+        return Err("引用只能填写本次 cite_ranges 的有效整数编号".into());
     };
+    // Redundant metadata must agree exactly with the selected pinned range.
+    // Never use it to override the graph or silently select a different site.
+    for (field, actual) in value.as_object().unwrap() {
+        let matches = match field.as_str() {
+            "cite" => true,
+            "path" => actual == &source.path,
+            "symbol" => actual == &source.symbol,
+            "start" => actual.as_u64() == Some(source.start as u64),
+            "end" => actual.as_u64() == Some(source.end as u64),
+            _ => false,
+        };
+        if !matches {
+            return Err(format!("cite {id} 与 {field} 不匹配，请核对本次 cite_ranges"));
+        }
+    }
     *value = json!(source);
     Ok(())
 }
@@ -194,7 +209,12 @@ mod tests {
         assert_eq!(item["supporting_sources"][0]["symbol"], "hit");
         assert!(!plan.to_string().contains("cite"));
         assert!(records::decoder(&survey).unwrap()(&rows).is_err());
+        rows[3]["source"] = json!({"cite":2,"path":"a.c","symbol":"entry","start":38,"end":61});
+        assert_eq!(decode_plan(&rows).unwrap(), plan);
         for invalid in [
+            json!({"cite":2,"path":"b.c"}),
+            json!({"cite":2,"symbol":"other"}),
+            json!({"cite":2,"definition":{}}),
             json!({"cite":99}),
             json!({"cite":0}),
             json!({"cite":"1"}),

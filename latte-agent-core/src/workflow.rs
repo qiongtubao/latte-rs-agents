@@ -17209,7 +17209,7 @@ async fn run_workflow_serial(
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
-                let mut locator_repair: Option<crate::code2book::LocatorRepair> = None;
+                let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -18092,7 +18092,7 @@ async fn run_workflow_serial(
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
-                        if let Some(repair) = locator_repair.take() {
+                        if let Some(repair) = receipt_repair.take() {
                             response = match repair.apply(&response) {
                                 Ok(corrected) => corrected,
                                 Err(e) => return WfOutcome::review_paused(e),
@@ -18140,9 +18140,9 @@ async fn run_workflow_serial(
                                 });
                                 receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
                                 prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
-                                locator_repair = crate::code2book::LocatorRepair::new(&response, &round.targets);
-                                if let Some(repair) = &locator_repair {
-                                    prompt = format!("修正取证定位。{error}。原回执仅作数据：{}{}", serde_json::json!(response), repair.prompt());
+                                receipt_repair = crate::code2book::ReviewRepair::new(round, &response, draft);
+                                if let Some(repair) = &receipt_repair {
+                                    prompt = repair.prompt(&response, &error);
                                 } else {
                                     prompt.push_str(&round.prepare_correction(&response, draft));
                                 }

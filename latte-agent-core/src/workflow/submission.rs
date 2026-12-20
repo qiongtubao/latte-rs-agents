@@ -428,14 +428,21 @@ impl Session {
         text = crate::controller::strip_think_blocks(&text);
         let mut value = None;
         let mut surrounding = None;
-        let update = (!native && text.contains("$workflow_update"))
+        // A numbered batch has one known root (records or articles), so a
+        // single workflow_update envelope cannot be a legitimate data field.
+        // Leave arbitrary output schemas alone, including that literal key.
+        let batch_update = self.candidate.value.is_some()
+            && (self.record_decoder.is_some() || self.experiment_batch.is_some());
+        let update = (!native && text.contains("workflow_update"))
             .then(|| object(&text).ok().or_else(|| self.candidate.repair_pointer_quote(&text)))
             .flatten()
-            .filter(|o| {
-                o.get("$workflow_update").is_some() && o.as_object().is_some_and(|o| o.len() == 1)
-            });
-        if let Some(update) = update {
-            let replaced = self.candidate.replace(&update["$workflow_update"])?;
+            .filter(|o| o.as_object().is_some_and(|o| o.len() == 1));
+        let patch = update.as_ref().and_then(|o| {
+            o.get("$workflow_update")
+                .or_else(|| o.get("workflow_update").filter(|_| batch_update))
+        });
+        if let Some(patch) = patch {
+            let replaced = self.candidate.replace(patch)?;
             surrounding = self.candidate.surrounding.clone();
             text = self.candidate.render(&replaced);
             value = Some(replaced);
@@ -942,6 +949,20 @@ mod tests {
 {"record":"chapter","key":"second","title":"出口","goal":"了解释放"}
 {"record":"article","key":"b","title":"出口","question":"怎样释放","after":["a"],"source":{"path":"c.c","symbol":"c","start":1,"end":38},"stages":["state","result"]}
 {"record":"end"}"#;
+        let mut broken = session("");
+        broken.record_decoder = s.record_decoder.clone();
+        broken.extra = s.extra.clone();
+        let invalid = batch.replace("\"first\"", "\"bad key\"");
+        let error = broken.submit(&invalid, false).unwrap_err();
+        assert!(broken.retry(&error).unwrap().contains("/records/2/key"));
+        let fix = json!({"$workflow_update":{"revision":1,"replace":{
+            "/records/2":{"record":"chapter","key":"fixed","title":"无关更改"}
+        }}});
+        // Other invalid rows remain blocked.
+        assert!(broken.submit(&fix.to_string(), false).unwrap_err().contains("提交 25 行"));
+        let chapter = &broken.candidate.value.as_ref().unwrap()["records"][2];
+        assert_eq!(chapter["key"], "fixed");
+        assert_eq!(chapter["title"], "入口");
         let error = s.submit(batch, false).unwrap_err();
         let note = s.retry(&error).unwrap();
         let feedback: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
@@ -964,7 +985,11 @@ mod tests {
         let unrelated = patch(json!({"/records/3/question":"如何访问", "/records/5/title":"改名"}));
         assert!(s.submit(&unrelated, false).unwrap_err().contains("范围"));
         let partial = patch(json!({"/records/3/question":"如何访问"}));
-        let remaining = s.submit(&partial, false).unwrap_err();
+        let alias = |raw: &str| raw.replace("$workflow_update", "workflow_update");
+        assert!(s.submit(&alias(&unrelated), false).unwrap_err().contains("范围"));
+        assert!(s.submit(&alias(&partial).replace("\"revision\":1", "\"revision\":0"), false)
+            .unwrap_err().contains("版本"));
+        let remaining = s.submit(&alias(&partial), false).unwrap_err();
         assert_eq!(remaining.lines().count(), 3);
         assert!(remaining.contains("提交 38 行"));
         assert!(!remaining.contains("question"));

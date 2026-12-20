@@ -27,7 +27,7 @@ pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
 pub(crate) mod article_repair;
 use review_evidence::covered_request;
-pub(crate) use review::ReviewRound;
+pub(crate) use review::{ReviewRepair, ReviewRound};
 pub(crate) mod citation_choices;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
@@ -715,6 +715,12 @@ enum ReviewSubmission {
         scope: ReviewScope,
         #[serde(default)]
         conditions: Vec<String>,
+        // Non-blocking commentary is retained only on a revision. It cannot
+        // approve anything, resolve a finding or withdraw an evidence request.
+        #[serde(default)]
+        additional_notes: Vec<String>,
+        #[serde(default)]
+        withdraw: Vec<Withdrawal>,
     },
 }
 
@@ -1010,7 +1016,10 @@ fn parse_review(
                     issues: blockers,
                     resolutions: resolved,
                     conditions,
+                    additional_notes,
+                    withdraw: items,
                 } => {
+                    withdraw = items;
                     approved_articles = ids;
                     if reason.trim().is_empty() {
                         return Err("需修订时必须说明原因".into());
@@ -1020,6 +1029,11 @@ fn parse_review(
                     for condition in conditions {
                         if !condition.trim().is_empty() {
                             write!(reason, "\n- {}", condition.trim()).unwrap();
+                        }
+                    }
+                    for note in additional_notes {
+                        if !note.trim().is_empty() {
+                            write!(reason, "\n补充说明　{}", note.trim()).unwrap();
                         }
                     }
                     let articles = match scope {
@@ -4196,17 +4210,17 @@ fn validate_outline_structure(
         }
         for chapter in &mut part.chapters {
             row += 1;
-            if !key(&chapter.key)
-                || !chapter_keys.insert(&chapter.key)
-                || !content(&chapter.title)
-                || !content(&chapter.goal)
-                || chapter.articles.is_empty()
-            {
-                report(
-                    row,
-                    "",
-                    format!("章 {} 需要唯一的 key、中文目标和文章", chapter.key),
-                );
+            if !key(&chapter.key) || !chapter_keys.insert(&chapter.key) {
+                report(row, "/key", format!("章 {} 需要唯一的小写 ASCII key", chapter.key));
+            }
+            if !content(&chapter.title) {
+                report(row, "/title", "章需要中文标题".into());
+            }
+            if !content(&chapter.goal) {
+                report(row, "/goal", "章需要中文目标".into());
+            }
+            if chapter.articles.is_empty() {
+                report(row, "", "章需要实际文章".into());
             }
             for article in &mut chapter.articles {
                 row += 1;
@@ -7258,6 +7272,15 @@ mod outline_repair_tests {
             .is_err()
         );
         assert!(bind_outline_review_in_scope(&pass(json!([item])), &draft, Some(&[])).is_err());
+        let revise = json!({"status":"revise","reason":"修订回收条件","scope":["arena-decay"],
+            "issues":[{"target":"articles.arena-decay.question","requirement":"说明触发条件"}],
+            "withdraw":[item]}).to_string();
+        let bound = validate(&revise, &pending).unwrap();
+        let review = outline_review_for(&draft, &bound).unwrap();
+        assert!(!review.approved());
+        assert_eq!(review.withdraw.len(), 1);
+        assert!(validate(&revise, &json!({})).is_err());
+        assert!(bind_outline_review_in_scope(&revise, &draft, Some(&[])).is_err());
         let request = json!({"article":"arena-decay","symbol":"arena_decay","path":"src/arena.c","lines":{"start":1,"end":2}});
         let mut receipt = json!({"status":"need_evidence","reason":"核实触发路径","withdraw":[other],"requests":[request]});
         assert!(validate(&receipt.to_string(), &pending).is_err());

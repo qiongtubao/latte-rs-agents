@@ -321,11 +321,22 @@ impl Candidate {
             return Err("候选版本已变化或修改为空".into());
         }
         let mut paths = BTreeSet::new();
-        for (path, value) in update.replace {
+        for (mut path, mut value) in update.replace {
+            // A whole row echoed for an invalid key authorizes only the key.
+            // Recheck the record kind and discard any unrelated edits.
+            if path.strip_prefix("/records/").is_some_and(|id| id.parse::<usize>().is_ok())
+                && self.allowed.contains(&format!("{path}/key"))
+                && candidate.pointer(&path).is_some_and(|old| {
+                    old.get("record").is_some() && old.get("record") == value.get("record")
+                })
+            {
+                value = value.get("key").cloned().ok_or("目录修订缺少 key")?;
+                path.push_str("/key");
+            }
             if !self.issues.is_empty() && !self.allowed.contains(&path) {
                 return Err("补丁超出本次校验范围，请仅修改允许的路径或完整提交".into());
             }
-            if !path.starts_with('/')
+            if paths.contains(&path) || !path.starts_with('/')
                 || path
                     .match_indices('~')
                     .any(|(i, _)| !matches!(path.as_bytes().get(i + 1), Some(b'0' | b'1')))
