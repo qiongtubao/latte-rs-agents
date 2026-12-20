@@ -1823,7 +1823,7 @@ async fn supplement_review_evidence(
     // Requested snippets always take priority. Bound prefetch across the draft,
     // including resumed runs, separately from the total evidence budget.
     let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
-    review_evidence::related_references(cwd, &survey.revision, &pending, snippets, &mut remaining, &mut notes).await?;
+    review_evidence::related_references(cwd, &survey.revision, &pending, evidence, snippets, &mut remaining, &mut notes).await?;
     let tail_used = previous.get("$tail_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
     let tail_budget = MAX_REVIEW_TAIL_BYTES.saturating_sub(tail_used).min(remaining);
     let mut tail_left = tail_budget;
@@ -2731,6 +2731,13 @@ impl OutlineReview {
                         changed_dependencies |= article.write_after.as_ref() != Some(&write_after);
                         article.write_after = Some(write_after);
                     }
+                }
+                // A scoped dependency change can echo both graphs. Once a
+                // writable edge changed, project out the read-only companion.
+                // Neither a read-only-only edit nor an unchanged edge counts.
+                if changed_dependencies {
+                    edit.after = None;
+                    edit.write_after = None;
                 }
                 for (field, echoed, original) in [
                     ("after", edit.after.as_deref(), article.after.as_slice()),
@@ -6874,6 +6881,38 @@ mod outline_repair_tests {
                 .unwrap_err()
                 .contains("主引文")
         );
+    }
+
+    #[tokio::test]
+    async fn bare_data_references_are_bounded_across_replay_and_never_clear_a_request() {
+        let (repo, revision) = pinned_c_fixture();
+        let request: EvidenceRequest =
+            decode(r#"{"article":"purge","symbol":"release_pages"}"#).unwrap();
+        let pending = BTreeSet::from([request.clone()]);
+        let evidence =
+            BTreeMap::from([("purge".to_owned(), json!({"source":{"path":"src/pac.c"}}))]);
+        let mut snippets = serde_json::Map::new();
+        let mut remaining = MAX_REVIEW_SOURCE_BYTES;
+        let mut notes = Vec::new();
+        for _ in 0..2 {
+            review_evidence::related_references(
+                repo.path(),
+                &revision,
+                &pending,
+                &evidence,
+                &mut snippets,
+                &mut remaining,
+                &mut notes,
+            )
+            .await
+            .unwrap();
+        }
+        let entries = snippets["purge"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["kind"], "reference");
+        assert!(entries[0]["code"].to_string().contains("release_pages"));
+        assert!(!covered_request(&request, &json!(snippets)));
+        assert_eq!(notes.len(), 1);
     }
 
     #[tokio::test]

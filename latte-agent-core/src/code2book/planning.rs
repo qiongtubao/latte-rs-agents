@@ -2342,6 +2342,29 @@ fn cites_call(article: &Article, caller: &str, sites: &[(&str, usize)]) -> bool 
     })
 }
 
+// Keep the minimal, graph-required entry label out of editorial
+// revisions. Extra labels and unverified entry claims remain editable.
+pub(super) fn pinned_entry<'a>(survey: &Survey, outline: &'a Outline) -> Option<&'a str> {
+    let route = survey.route.as_ref()?;
+    let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
+    let groups = route.promised(&text);
+    let definitions = indexed_definitions(survey);
+    let articles: Vec<_> = outline_articles(outline).collect();
+    let article = articles.get(route_start(outline, &articles, &groups, &definitions))?;
+    if article.coverage.as_ref()?.stages != ["entry"] {
+        return None;
+    }
+    groups
+        .iter()
+        .any(|group| {
+            group.edges.iter().any(|[name, callee]| {
+                group.entry.as_ref() == Some(name)
+                    && cites_call(article, name, &call_sites(&definitions, name, callee))
+            })
+        })
+        .then_some(article.key.as_str())
+}
+
 fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Result<Gaps, String> {
     let mut report = Gaps::default();
     let Some(route) = &survey.route else {
@@ -3074,7 +3097,9 @@ mod tests {
         let patch = json!({"articles":[{"key":"next","after":["open"]}]});
         let mut bad = patch.clone();
         bad["articles"][0]["write_after"] = json!(["open"]);
-        assert!(apply(bad).unwrap_err().contains("只读依赖"));
+        assert_eq!(apply(bad).unwrap(), apply(patch.clone()).unwrap());
+        let forbidden = json!({"articles":[{"key":"next","write_after":["open"]}]});
+        assert!(apply(forbidden).unwrap_err().contains("只读依赖"));
         let mut bad = patch.clone();
         bad["title"] = json!("无关改动");
         assert!(apply(bad).is_err());
@@ -4414,6 +4439,8 @@ mod tests {
         let fixed: Outline = decode(&apply(edit.clone()).unwrap()).unwrap();
         check(&s, &fixed).unwrap();
         assert!(missing_stages(&fixed).is_empty());
+        assert_eq!(pinned_entry(&s, &fixed), Some("open"));
+        assert_eq!(pinned_entry(&s, &decode(&stranded).unwrap()), None);
         edit["title"] = json!("无关改动");
         assert!(apply(edit).unwrap_err().contains("只允许修订 coverage"));
     }

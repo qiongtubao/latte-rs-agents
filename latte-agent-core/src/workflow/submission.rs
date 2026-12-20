@@ -495,7 +495,9 @@ impl Session {
                             return None;
                         }
                         let fixed: Value = serde_json::from_str(&format!("{body}}}")).ok()?;
-                        let update = fixed.get("$workflow_update")?;
+                        let update = fixed
+                            .get("$workflow_update")
+                            .or_else(|| fixed.get("workflow_update"))?;
                         self.candidate.replace(update).ok()?;
                         Some(fixed)
                     })
@@ -588,6 +590,14 @@ impl Session {
                 }
             }
         }
+        if patch.is_none() && self.step.output_key.as_deref() == Some("article_draft") {
+            if let Some(incoming) = &mut value {
+                if let Some(merged) = self.candidate.article_retry(incoming)? {
+                    text = merged.to_string();
+                    *incoming = merged;
+                }
+            }
+        }
         let staged = value.is_some();
         if let Some(value) = value {
             self.candidate.stage(value, surrounding)?;
@@ -628,6 +638,7 @@ impl Session {
             // The final raw reply can be only a delta. Never send it to the
             // outer binder when validation of the merged candidate failed.
             || self.correction_keys.is_some()
+            || (self.step.output_key.as_deref() == Some("article_draft") && self.extra.is_some())
             || (self.record_decoder.is_some()
                 && self
                     .candidate
@@ -696,6 +707,74 @@ mod tests {
         ))
         .unwrap();
         Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn article_retry_preserves_valid_fields_and_checks_the_assembled_result() {
+        let mut s = session("output_key='article_draft'");
+        s.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            if v["explanation"] == "修正" && v["terms"]["x"] == "保留" {
+                return Ok(());
+            }
+            Err(Rejection {
+                message: "不完整".into(),
+                issues: vec![Issue {
+                    path: "/explanation".into(),
+                    code: "article_field".into(),
+                    message: "修订讲解".into(),
+                }],
+            })
+        }));
+        assert!(
+            s.submit(r#"{"terms":{"x":"保留"},"explanation":"旧"}"#, false)
+                .is_err()
+        );
+        assert!(s.submit(r#"{"explanation":"仍不合格"}"#, false).is_err());
+        let next = s.submit(r#"{"explanation":"修正"}"#, false).unwrap();
+        assert_eq!(object(&next).unwrap()["terms"]["x"], "保留");
+    }
+
+    #[test]
+    fn repair_retry_matches_targets_not_positions_and_rejects_stale_base() {
+        let mut s = session("output_key='article_draft'");
+        s.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            if v["base"] == "v1"
+                && v["changes"][0]["value"] == "保留"
+                && v["changes"][1]["value"] == "修正"
+            {
+                return Ok(());
+            }
+            Err(Rejection {
+                message: "错误".into(),
+                issues: vec![Issue {
+                    path: "/changes/1/value".into(),
+                    code: "article_patch".into(),
+                    message: "修改答案".into(),
+                }],
+            })
+        }));
+        assert!(s.submit(r#"{"base":"v1","changes":[{"target":"terms.x","value":"保留"},{"target":"answer","value":"旧"}]}"#,false).is_err());
+        for bad in [
+            r#"{"status":"ok","revision":2,"changes":[{"target":"answer","value":"修正"}]}"#,
+            r#"{"status":"pass","revision":1,"changes":[{"target":"answer","value":"修正"}]}"#,
+            r#"{"status":"ok","changes":[{"target":"answer","value":"修正"}]}"#,
+            r#"{"base":"v0","changes":[{"target":"answer","value":"修正"}]}"#,
+            r#"{"changes":[{"target":"unknown","value":"修正"}]}"#,
+            r#"{"changes":[{"target":"answer","value":"修正"},{"target":"answer","value":"重复"}]}"#,
+        ] {
+            assert!(s.submit(bad, false).is_err());
+        }
+        let versioned = serde_json::json!({"revision":1,"status":"ok","changes":[{"target":"answer","value":"修正"}]});
+        let merged = s.candidate.article_retry(&versioned).unwrap().unwrap();
+        assert_eq!(merged["changes"][1]["value"], "修正");
+        assert_eq!(merged["base"], "v1");
+        assert!(merged.get("status").is_none() && merged.get("revision").is_none());
+        let text = s
+            .submit(r#"{"changes":[{"target":"answer","value":"修正"}]}"#, false)
+            .unwrap();
+        assert_eq!(object(&text).unwrap()["changes"][1]["target"], "answer");
     }
 
     #[test]
@@ -1099,6 +1178,42 @@ mod tests {
             assert!(s.submit(&bad, false).is_err());
         }
         assert!(s.submit(patch, false).unwrap().contains("补充"));
+    }
+
+    #[test]
+    fn experiment_envelope_alias_never_widens_a_field_repair() {
+        let mut s = session("");
+        s.experiment_batch = Some(Arc::new(crate::code2book::records::normalize_batch));
+        s.extra = Some(Arc::new(|text| {
+            if object(text)?["articles"][0]["coverage"]["observe"] == "修正" {
+                return Ok(());
+            }
+            Err(Rejection {
+                message: "核实".into(),
+                issues: vec![Issue {
+                    path: "/articles/0/coverage/observe".into(),
+                    code: "experiment".into(),
+                    message: "修订观察".into(),
+                }],
+            })
+        }));
+        s.submit(
+            r#"{"articles":[{"key":"a","coverage":{"observe":"","condition":"保留"}}]}"#,
+            false,
+        )
+        .unwrap_err();
+        let delta = r#"{"workflow_update":{"revision":1,"replace":{"/articles":[{"key":"a","coverage":{"observe":"修正","condition":"忽略"}}]}}"#;
+        for bad in [
+            delta.replace(":1,", ":2,"),
+            delta.replace(r#""a""#, r#""b""#),
+        ] {
+            assert!(s.submit(&bad, false).is_err());
+        }
+        let fixed = s.submit(delta, false).unwrap();
+        assert_eq!(
+            object(&fixed).unwrap()["articles"][0]["coverage"]["condition"],
+            "保留"
+        );
     }
 
     #[test]

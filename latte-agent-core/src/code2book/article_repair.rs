@@ -133,6 +133,19 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
     Ok(())
 }
 
+// A review extension must be based on actual writable fields. A number
+// embedded in the reviewer's prose is not an authoritative progress signal.
+pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) -> Option<i64> {
+    let fields = targets(feedback).ok()?;
+    check_targets(
+        &fields,
+        &decode(vars.get("material")?).ok()?,
+        &decode(vars.get("article_draft")?).ok()?,
+    )
+    .ok()?;
+    i64::try_from(fields.len()).ok()
+}
+
 pub(super) fn check_rejection(response: &str, material: &str, draft: &str) -> Result<(), String> {
     check_targets(&targets(response)?, &decode(material)?, &decode(draft)?)
 }
@@ -329,6 +342,7 @@ impl Repair {
         let mut next = self.before.clone();
         // The submitted candidate is a patch. Point back into its actual
         // change order, not the merged article or the reviewer's target order.
+        let mut unchanged = Vec::new();
         let mut positions = HashMap::new();
         for (index, Change { target, value }) in patch.changes.into_iter().enumerate() {
             positions.insert(target.clone(), index);
@@ -371,12 +385,12 @@ impl Repair {
                 &mut next[&target]
             };
             if *slot == value {
-                let message = format!("{target} 没有变化");
-                return Err(Rejection {
-                    message: message.clone(),
-                    issues: vec![Issue { path: format!("/changes/{index}/value"),
-                        code: "unchanged".into(), message }],
+                unchanged.push(Issue {
+                    path: format!("/changes/{index}/value"),
+                    code: "unchanged".into(),
+                    message: format!("{target} 没有变化"),
                 });
+                continue;
             }
             if value.is_null()
                 && note_line(&target).is_some_and(|n| {
@@ -389,8 +403,28 @@ impl Repair {
                 *slot = value;
             }
         }
+        // An incomplete patch cannot serve as a base for pointer-only
+        // corrections. Report the entire missing scope before narrowing.
         if !pending.is_empty() {
-            return Err(format!("缺少待修字段 {}", json!(pending)).into());
+            let mut message = format!(
+                "缺少待修字段 {}。请完整提交 {}",
+                json!(pending),
+                json!(self.scope)
+            );
+            for issue in unchanged {
+                message.push_str(&format!("，{}", issue.message));
+            }
+            return Err(message.into());
+        }
+        if !unchanged.is_empty() {
+            return Err(Rejection {
+                message: unchanged
+                    .iter()
+                    .map(|i| i.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("，"),
+                issues: unchanged,
+            });
         }
         let text = compact(&next)?;
         let draft: Draft = decode(&text)?;
@@ -429,6 +463,18 @@ mod tests {
     }
 
     #[test]
+    fn progress_counts_only_verified_targets() {
+        let vars = fixture();
+        assert_eq!(
+            remaining_targets("TARGETS: [\"answer\",\"notes.42\"]\n还剩 0 项", &vars),
+            Some(2)
+        );
+        for raw in ["0", "[\"answer\",\"answer\"]", "[\"terms.未知\"]", "[]"] {
+            assert_eq!(remaining_targets(&format!("TARGETS: {raw}"), &vars), None);
+        }
+    }
+
+    #[test]
     fn repetition_repair_targets_only_affected_fields_and_rechecks_the_patch() {
         let mut vars = fixture();
         let m: Material = decode(&vars["material"]).unwrap();
@@ -453,6 +499,23 @@ mod tests {
         let error = repair.apply_checked(&patch.to_string()).unwrap_err();
         assert!(error.message.contains("recap"));
         assert_eq!(error.issues[0].path, "/changes/2/value");
+        for change in patch["changes"].as_array_mut().unwrap() {
+            change["value"] = json!(repeated);
+        }
+        assert_eq!(
+            repair
+                .apply_checked(&patch.to_string())
+                .unwrap_err()
+                .issues
+                .len(),
+            3
+        );
+        patch["changes"].as_array_mut().unwrap().pop();
+        let incomplete = repair.apply_checked(&patch.to_string()).unwrap_err();
+        assert!(incomplete.issues.is_empty());
+        assert!(
+            incomplete.message.contains("缺少待修字段") && incomplete.message.contains("recap")
+        );
     }
 
     #[test]

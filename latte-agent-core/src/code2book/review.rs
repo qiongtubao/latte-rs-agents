@@ -480,7 +480,14 @@ impl ReviewRound {
         let outline: Outline = decode(draft)?;
         let mut fixed = BTreeSet::new();
         let mut fixed_aliases = BTreeMap::new();
-        if let Some(route) = survey.map(decode::<Survey>).transpose()?.and_then(|s| s.route) {
+        let survey = survey.map(decode::<Survey>).transpose()?;
+        if let Some(key) = survey
+            .as_ref()
+            .and_then(|s| planning::pinned_entry(s, &outline))
+        {
+            fixed.insert(format!("articles.{key}.coverage.stages"));
+        }
+        if let Some(route) = survey.and_then(|s| s.route) {
             for article in outline_articles(&outline) {
                 let Some(c) = article.coverage.as_ref() else {
                     continue;
@@ -595,10 +602,15 @@ impl ReviewRound {
     // expected outcome or branch stage to bypass a locked observation.
     fn field_options(&self, key: &str, global: bool) -> impl Iterator<Item = (usize, &'static str)> {
         let prefix = format!("articles.{key}.");
-        let fixed = self.fixed.iter().any(|name| name.starts_with(&prefix));
+        let pinned_entry = self.fixed.contains(&format!("{prefix}coverage.stages"));
+        let fixed = self
+            .fixed
+            .iter()
+            .any(|name| name.starts_with(&prefix) && !name.ends_with(".stages"));
         let has_case = self.case_articles.contains(key);
         ARTICLE_FIELDS.iter().copied().enumerate().filter_map(move |(index, field)| {
             if (!global && matches!(field, "after" | "write_after"))
+                || (pinned_entry && field == "coverage.stages")
                 || (fixed && field.starts_with("coverage."))
                 || (!has_case && (field.ends_with(".case_id") || field.ends_with(".expected")))
             {
@@ -913,7 +925,7 @@ impl ReviewRound {
         }
         focus.push_str("。全书字段用 title、promise、layout。全书字段及依赖调整仅限 scope 为 all，依赖字段用 articles.文章key.after 或 articles.文章key.write_after。\n");
         focus.push_str(&self.field_menu());
-        if !self.fixed.is_empty() {
+        if self.fixed.iter().any(|path| path.ends_with(".condition")) {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
         }
@@ -966,6 +978,16 @@ impl ReviewRound {
             && review.issues.is_empty() && decode::<Value>(raw).is_ok_and(|v| v["status"] == "revise");
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
+            if let Some(issue) = review
+                .issues
+                .iter()
+                .find(|i| locked_finding(&self.fixed, i) && i.target.ends_with(".coverage.stages"))
+            {
+                return Err(format!(
+                    "{} 由已核验的入口调用固定为 entry，请保留其他有效问题。",
+                    issue.target
+                ));
+            }
             return Err("固定实验的 condition 和 observe 由配置生成，无法单独修改。请核对实验初始状态和选例，保留其他有效问题。".into());
         }
         if review.approved {

@@ -532,11 +532,8 @@ impl Batch {
             let rows: Notes = decode(raw)?;
             let mut pending = self.pending().iter().copied().collect::<BTreeSet<_>>();
             let mut issues = Vec::new();
-            // The context includes the whole primary excerpt. A writer may
-            // return it all again. Project by absolute line, never by position,
-            // and never replace notes from a previous checkpoint.
-            // A partial overlap is ambiguous, particularly during resume.
-            // Accept only this batch or a complete reprint of the excerpt.
+            // Partial echoes may include checkpointed or engine-owned lines.
+            // Keep the existing whole-excerpt exception for future lines.
             let reprint = rows.notes.len() == self.material.code.len()
                 || (rows.notes.len() == self.lines.len()
                     && rows
@@ -552,7 +549,10 @@ impl Batch {
                     return Err(format!("第 {line} 行重复或不在主引文范围内").into());
                 }
                 if !pending.remove(&line) {
-                    if reprint {
+                    if reprint
+                        || self.notes.contains_key(&line)
+                        || self.lines.binary_search(&line).is_err()
+                    {
                         continue;
                     }
                     return Err(format!("第 {line} 行不在本批范围内").into());
@@ -630,6 +630,16 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         for bad in [vec![48, 48, 49], vec![39, 48, 49], vec![40, 48]] {
             assert!(submit(&second, bad, "另一个解释").is_err());
         }
+        let Output::Next(partial) = submit(&second, vec![49, 41, 48, 47], "本批释放对象").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(partial.notes[&41], "先释放旧对象");
+        assert_eq!(partial.notes[&47], "先释放旧对象");
+        assert_eq!(partial.notes[&48], "本批释放对象");
+        assert!(partial.pending().is_empty());
+        assert!(submit(&second, vec![41, 41, 48, 49], "重复旧行").is_err());
+        assert!(submit(&second, vec![48, 49, 50], "超出原文").is_err());
         let Output::Next(next) = submit(&second, (40..50).rev().collect(), "本批释放对象").unwrap()
         else {
             panic!()

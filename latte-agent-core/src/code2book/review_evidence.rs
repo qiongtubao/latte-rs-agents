@@ -11,17 +11,33 @@ pub(super) async fn related_references(
     cwd: &Path,
     revision: &str,
     pending: &Pending,
+    evidence: &BTreeMap<String, Value>,
     snippets: &mut serde_json::Map<String, Value>,
     remaining: &mut usize,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut searched = BTreeSet::new();
     for request in pending {
-        let Some(path) = request.path.as_deref() else {
+        // An unqualified data member may have no graph definition. Use
+        // the pinned article only to rank files and select the language.
+        let Some(path) = request
+            .path
+            .as_deref()
+            .or_else(|| evidence.get(&request.article)?["source"]["path"].as_str())
+        else {
             continue;
         };
         let name = request.symbol.as_str();
-        if request.lines.is_none()
+        let prior = snippets
+            .get(&request.article)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item["kind"] == "reference" && item["source"]["symbol"] == name)
+            .count();
+        // Replaying the same unresolved request must not fill the entire
+        // draft budget with another batch of incidental matches.
+        if prior >= 4
             || request.anchor.is_some()
             || !safe_path(path)
             || !identifier(name)
@@ -98,7 +114,7 @@ pub(super) async fn related_references(
             let mut through = 0;
             let mut count = 0;
             for (i, line) in raw.lines().enumerate() {
-                if added >= 10 || count >= 4 {
+                if prior + added >= 4 || count >= 4 {
                     break;
                 }
                 if i < through || !crate::learn_cite::contains_word(line, name) {

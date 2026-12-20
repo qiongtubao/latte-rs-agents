@@ -121,6 +121,81 @@ impl Candidate {
         self.merge_allowed(base, &raw)
     }
 
+    // A native article retry can be a plain object containing only the
+    // rejected fields. Resolve row identities before interpreting the original
+    // JSON pointers. A partial array never replaces the original array.
+    pub(super) fn article_retry(&self, raw: &Value) -> Result<Option<Value>, String> {
+        let Some(base) = &self.value else {
+            return Ok(None);
+        };
+        if self.allowed.is_empty()
+            || self.issues.is_empty()
+            || !self.issues.iter().all(|i| {
+                matches!(
+                    i.code.as_str(),
+                    "article_field" | "article_note" | "article_patch" | "unchanged"
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let mut aligned = raw.clone();
+        let Some(incoming) = aligned.as_object_mut() else {
+            return Ok(None);
+        };
+        // Transport metadata is never part of a patch or an approval.
+        // Bind it to this candidate before projecting the submitted rows.
+        if base.get("changes").is_some() && incoming.contains_key("revision") {
+            if incoming.remove("revision") != Some(Value::from(self.revision)) {
+                return Err("候选版本已变化".into());
+            }
+            if incoming.get("status").and_then(Value::as_str) == Some("ok") {
+                incoming.remove("status");
+            }
+        }
+        if incoming.keys().any(|k| base.get(k).is_none()) {
+            return Err("修订包含原候选之外的字段".into());
+        }
+        let kind = if base.get("changes").is_some() {
+            if base.get("base").and_then(Value::as_str).is_none()
+                || raw.get("base").is_some_and(|id| id != &base["base"])
+            {
+                return Err("补丁版本不匹配".into());
+            }
+            Some(("changes", "target"))
+        } else if base.get("notes").is_some_and(Value::is_array) {
+            Some(("notes", "line"))
+        } else {
+            None
+        };
+        if let Some((list, key)) = kind {
+            let old = base[list].as_array().ok_or("原候选缺少修订列表")?;
+            let rows = raw[list].as_array().ok_or("修订缺少列表")?;
+            let mut selected = vec![Value::Null; old.len()];
+            for row in rows {
+                let id = row.get(key).ok_or("修订缺少原始标识")?;
+                let mut matches = old
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.get(key) == Some(id));
+                let (index, original) = matches.next().ok_or("修订标识超出本批范围")?;
+                if matches.next().is_some()
+                    || !selected[index].is_null()
+                    || row
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .any(|k| original.get(k).is_none())
+                {
+                    return Err("修订标识重复或字段不在本批范围".into());
+                }
+                selected[index] = row.clone();
+            }
+            aligned[list] = Value::Array(selected);
+        }
+        self.merge_allowed(base, &aligned).map(Some)
+    }
+
     fn merge_allowed(&self, base: &Value, raw: &Value) -> Result<Value, String> {
         let mut merged = base.clone();
         for path in &self.allowed {
@@ -357,6 +432,17 @@ impl Candidate {
         let mut candidate = self.value.clone().ok_or("当前没有可修订的候选结果")?;
         if update.revision != self.revision || update.replace.is_empty() {
             return Err("候选版本已变化或修改为空".into());
+        }
+        // A whole experiment array is also a possible transport for a
+        // field-only update. Reuse the same row and key checks as resubmission.
+        if update.replace.len() == 1
+            && !self.allowed.is_empty()
+            && self.allowed.iter().all(|p| p.starts_with("/articles/"))
+            && self.issues.iter().all(|i| i.code == "experiment")
+        {
+            if let Some(rows) = update.replace.get("/articles") {
+                return self.scoped_experiments(serde_json::json!({"articles":rows}));
+            }
         }
         let mut paths = BTreeSet::new();
         for (mut path, mut value) in update.replace {

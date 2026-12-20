@@ -763,11 +763,20 @@ pub(super) async fn loop_decision(
         persist(previous.passed(), None)?;
         return Ok(LoopNav::Advance);
     }
-    let metric_now = step
-        .loop_progress_marker
-        .as_deref()
-        .and_then(|m| parse_progress_metric(last_output, m));
     let metric_prev = previous.metric;
+    let metric_now = if wf.name == crate::code2book::ARTICLE_WORKFLOW
+        && step.output_key.as_deref() == Some("article_review")
+        && step.loop_progress_marker.as_deref() == Some("TARGETS:")
+    {
+        // Persist the best count across resume. Oscillation (1, 3, 2)
+        // cannot earn another pass through the writer.
+        crate::code2book::article_repair::remaining_targets(control, vars)
+            .map(|count| metric_prev.map_or(count, |best| best.min(count)))
+    } else {
+        step.loop_progress_marker
+            .as_deref()
+            .and_then(|m| parse_progress_metric(last_output, m))
+    };
     let draft = vars.get("outline_draft")
         .filter(|_| wf.name == "book_outline" && step.id == "review");
     let narrowed = draft.is_some_and(|d| crate::code2book::review_narrowed(d, last_output));
