@@ -2774,6 +2774,22 @@ impl OutlineReview {
             for article in outline_articles(&outline).filter(|a| scope.contains(&a.key)) {
                 let key = &article.key;
                 let prefix = format!("articles.{key}.");
+                // Resolve omitted evidence from the original draft before
+                // rejecting an incomplete multi-article submission.
+                let support = format!("{prefix}supporting_sources");
+                if !patches.contains_key(key) {
+                    let local: Vec<_> = issues.iter().filter(|i| i.target.starts_with(&prefix)).collect();
+                    if !local.is_empty() && local.iter().all(|i| i.target == support) {
+                        let found: BTreeSet<_> = local.iter().filter_map(|i| {
+                            planning::missing_callee(cwd, survey, article, &i.requirement)
+                        }).collect();
+                        if found.len() == 1 {
+                            patches.insert(key.clone(), (patches.len(), ArticlePatch {
+                                key: key.clone(), add_sources: found.into_iter().collect(), ..Default::default()
+                            }));
+                        }
+                    }
+                }
                 let mut local = issues.iter_mut().filter(|i| i.target.starts_with(&prefix));
                 let Some(issue) = local.next() else { continue };
                 if local.next().is_some() || !issue.target.ends_with(".source")
@@ -2935,6 +2951,25 @@ impl OutlineReview {
                     }
                     edit.supporting_sources = Some(sources);
                 }
+                if !structural && self.citation_repair.is_none() && self.gap_repair.is_none() {
+                    if let Some(support) = &mut edit.supporting_sources {
+                        let prefix = format!("articles.{}.", article.key);
+                        let mut slots = MAX_SUPPORTING_SOURCES.saturating_sub(support.len());
+                        for source in support.iter_mut().take(MAX_SUPPORTING_SOURCES) {
+                            if !issues.iter().any(|issue| issue.target.starts_with(&prefix)
+                                && crate::learn_cite::contains_word(&issue.requirement, &source.symbol))
+                            {
+                                continue;
+                            }
+                            if let Some(corrected) = planning::requested_definition(
+                                cwd, survey, article, source, slots + 1,
+                            ) {
+                                slots -= (corrected.end - corrected.start) / MAX_EXCERPT;
+                                *source = corrected;
+                            }
+                        }
+                    }
+                }
                 // Revisions use the same pinned range limits as fresh plans.
                 // Keep all submitted lines and never displace another citation.
                 if self.citation_repair.is_none() && self.gap_repair.is_none() {
@@ -3047,6 +3082,12 @@ impl OutlineReview {
                                 .or_else(|| planning::requested_callback(cwd,survey,article,&issue.requirement))
                         {
                             article.supporting_sources.push(site);
+                            changes_content = true;
+                        } else if let Some(definition) =
+                            planning::missing_callee(cwd, survey, article, &issue.requirement)
+                        {
+                            let slots = MAX_SUPPORTING_SOURCES - article.supporting_sources.len();
+                            article.supporting_sources.extend(supporting_windows(cwd, survey, definition, slots));
                             changes_content = true;
                         }
                     }

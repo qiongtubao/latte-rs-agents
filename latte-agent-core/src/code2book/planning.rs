@@ -2793,6 +2793,80 @@ pub(super) fn requested_callback(
     Some(candidate)
 }
 
+// A requested callee may be named correctly but anchored to unrelated
+// lines. Only recover a whole, bounded definition reached by a cited call.
+pub(super) fn requested_definition(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    source: &Source,
+    slots: usize,
+) -> Option<Source> {
+    if slots == 0 || validate_citation_range(source).is_err()
+        || indexed_definition(survey, source).is_some()
+    {
+        return None;
+    }
+    let fixed = verified_callee(cwd, survey, article, &source.symbol, slots, None)?;
+    (fixed.path == source.path && (fixed.start > source.end || fixed.end < source.start))
+        .then_some(fixed)
+}
+
+pub(super) fn missing_callee(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    request: &str,
+) -> Option<Source> {
+    let slots = MAX_SUPPORTING_SOURCES.checked_sub(article.supporting_sources.len())?;
+    if slots == 0 { return None; }
+    let definitions = indexed_definitions(survey);
+    let names = request.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|name| !name.is_empty() && definitions.contains_key(name)
+            && !sources(article).any(|s| s.symbol == *name))
+        .collect::<BTreeSet<_>>();
+    let mut matches = names.into_iter().filter_map(|name| {
+        verified_callee(cwd, survey, article, name, slots, Some(request))
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
+fn verified_callee(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    name: &str,
+    slots: usize,
+    request: Option<&str>,
+) -> Option<Source> {
+    let definitions = indexed_definitions(survey);
+    let [(path, definition)] = definitions.get(name)?.as_slice() else { return None };
+    let start = usize::try_from(definition["start"].as_u64()?).ok()?;
+    let end = usize::try_from(definition["end"].as_u64()?).ok()?;
+    if end.checked_sub(start)? >= slots * MAX_EXCERPT {
+        return None;
+    }
+    let raw = source_text(cwd, &survey.revision, path).ok()?;
+    let sites = symbols::index(graph_language(path).ok()?, &raw).ok()?;
+    let mut matching = sites.iter().filter(|s| s.kind == Kind::Definition && s.name == name);
+    let site = matching.next()?;
+    if matching.next().is_some() || (site.start, site.end) != (start, end) {
+        return None;
+    }
+    sources(article).any(|s| {
+        let calls = call_sites(&definitions, &s.symbol, name);
+        if request.is_some_and(|text| !matches!(calls.as_slice(), [(_, line)]
+            if crate::learn_cite::contains_word(text, &line.to_string()))) {
+            return false;
+        }
+        verified_call_window(cwd, survey, &definitions, &s.path, &s.symbol,
+            std::iter::once(name)).is_some_and(|call| s.covers_citation(&call))
+    }).then(|| Source {
+        path: (*path).to_owned(), symbol: name.to_owned(), start, end, definition: None,
+    })
+}
+
 // A full definition cannot be expanded to include its caller. Reuse an
 // earlier citation only when the finding identifies the exact pinned edge.
 pub(super) fn requested_incoming_call(
@@ -6220,6 +6294,20 @@ mod tests {
                 "key":"ch","title":"chapter","goal":"goal","articles":[caller,callee]
             }]}]
         })).unwrap();
+        let caller = outline_articles(&outline).next().unwrap();
+        let wrong = Source {
+            symbol: "step2".into(), path: "f2.rs".into(), start: 10, end: 12, definition: None,
+        };
+        let resolve = |source: &Source, slots| requested_definition(cwd, &s, caller, source, slots);
+        let corrected = resolve(&wrong, 1).unwrap();
+        assert_eq!(missing_callee(cwd, &s, caller, "第 2 行 step2").unwrap(), corrected);
+        assert!(missing_callee(cwd, &s, caller, "第 22 行 step2").is_none());
+        // An unrelated symbol in the explanation is not a second call at line 2.
+        assert_eq!(missing_callee(cwd, &s, caller, "第 2 行 step2 step3").unwrap(), corrected);
+        assert_eq!(corrected.citation(), ("f2.rs", "step2", 1, 3));
+        assert!(resolve(&corrected, 1).is_none());
+        assert!(resolve(&wrong, 0).is_none());
+        assert!(resolve(&Source { path: "f3.rs".into(), symbol: "step3".into(), ..wrong }, 1).is_none());
         let mut a = outline_articles(&outline).last().unwrap().clone();
         let find = |a: &Article, request| requested_incoming_call(cwd, &s, &outline, a, request);
         let request = "核对 step1 在第 2 行调用 step2";
