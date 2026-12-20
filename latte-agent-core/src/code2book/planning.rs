@@ -1661,6 +1661,48 @@ pub(super) fn reserve_fixed_branches(
     Ok(())
 }
 
+// A fixed experiment cannot be rewritten to fit a short citation. Resolve
+// an explicitly requested call only when the index and pinned tree agree
+// on a single caller already cited by this article.
+fn experiment_excerpt(cwd: &Path, survey: &Survey, article: &Article, request: &str) -> Option<Source> {
+    let coverage = article.coverage.as_ref()?;
+    let fixed = survey.route.as_ref()?.fixed_experiments(article);
+    let names: BTreeSet<_> = request.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    let definitions = indexed_definitions(survey);
+    let mut calls = BTreeSet::new();
+    for (expected, recipe) in [coverage.expected.as_ref(), coverage.contrast.as_ref()?.expected.as_ref()]
+        .into_iter().zip(fixed)
+    {
+        let (Some(expected), Some(_)) = (expected, recipe) else { continue };
+        let callee = expected.symbol.as_str();
+        if !expected.executed || !names.contains(callee) { continue; }
+        for source in std::iter::once(&article.source).chain(&article.supporting_sources) {
+            let caller = source.symbol.as_str();
+            if !call_sites(&definitions, caller, callee).is_empty() {
+                calls.insert((source.path.as_str(), caller, callee));
+            }
+        }
+    }
+    // A comparison can name both expected outcomes. Prefer a uniquely
+    // named caller/callee pair, never the first case or a substring match.
+    if calls.len() > 1 {
+        calls.retain(|(_, caller, _)| names.contains(caller));
+    }
+    if calls.len() != 1 { return None; }
+    let &(path, caller, callee) = calls.first()?;
+    let mut source = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee))?;
+    if std::iter::once(&article.source).chain(&article.supporting_sources).any(|s|
+        s.path == path && s.symbol == caller && s.start <= source.start && source.end <= s.end)
+    {
+        return None;
+    }
+    let span = indexed_definition(survey, &source)?;
+    let room = MAX_EXCERPT.checked_sub(source.end - source.start + 1)?;
+    source.start = source.start.saturating_sub(room / 2).max(span.start);
+    source.end = span.end.min(source.start.saturating_add(MAX_EXCERPT - 1));
+    Some(source)
+}
+
 impl OutlineReview {
     // Older checkpoints can predate stage allocation. Rebuild only the
     // missing fixed pairs and submit them through the ordinary patch gate.
@@ -1672,6 +1714,18 @@ impl OutlineReview {
         inventory: &EvidenceInventory,
         evidence: Option<&str>,
     ) -> Option<String> {
+        if self.gap_repair.is_none() {
+            let [key] = self.articles.as_deref()? else { return None };
+            let [issue] = self.issues.as_slice() else { return None };
+            if issue.target != format!("articles.{key}.supporting_sources") { return None; }
+            let survey: Survey = decode(raw).ok()?;
+            let outline: Outline = decode(draft).ok()?;
+            let article = outline_articles(&outline).find(|a| a.key == *key)?;
+            if article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES { return None; }
+            let extra = experiment_excerpt(cwd, &survey, article, &issue.requirement)?;
+            let patch = json!({"articles":[{"key":key,"add_sources":[extra]}]}).to_string();
+            return self.apply(cwd, draft, raw, &patch, inventory, evidence).ok();
+        }
         let gaps = self.gap_repair.as_ref()?;
         if gaps.issues.is_empty() || !gaps.issues.iter().all(|g| matches!(g, Gap::Contrast(..) | Gap::Call(..))) {
             return None;
@@ -4731,6 +4785,20 @@ mod tests {
         assert_eq!(patch["source"]["start"], 1);
         assert_eq!(patch["source"]["end"], 6);
         assert_eq!(patch["supporting_sources"], json!([]));
+        // A supporting-source finding can be fulfilled without changing
+        // either side of the fixed experiment or accepting substring matches.
+        let mut sample: Survey = decode(&compact(&s).unwrap()).unwrap();
+        let Some(Cases::Structured(cases)) = &mut sample.route.as_mut().unwrap().groups[0].cases
+            else { panic!() };
+        cases[0].expected.symbol = "step9".into();
+        cases[0].expected.executed = true;
+        pinned.coverage.as_mut().unwrap().expected = Some(serde_json::from_value(json!(cases[0].expected)).unwrap());
+        assert!(experiment_excerpt(cwd, &sample, &pinned, "核实 step99").is_none());
+        let extra = experiment_excerpt(cwd, &sample, &pinned, "核实 step9 调用").unwrap();
+        assert_eq!(extra.symbol, "step8");
+        assert!(extra.start <= 2 && extra.end >= 2 && extra.end <= 6);
+        pinned.supporting_sources.push(extra);
+        assert!(experiment_excerpt(cwd, &sample, &pinned, "核实 step9").is_none());
         let coverage = a.coverage.take();
         assert!(!verified_extension(cwd, &s, &a));
         a.coverage = coverage;

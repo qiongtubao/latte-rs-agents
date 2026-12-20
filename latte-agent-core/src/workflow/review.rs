@@ -107,6 +107,12 @@ impl Ledger {
             .collect()
     }
 
+    pub(crate) fn reopen_approval(&mut self, key: &str) {
+        if let Some(item) = self.0.get_mut(key).filter(|i| i.status == Status::Approved) {
+            item.status = Status::Pending;
+        }
+    }
+
     pub(crate) fn pending_review(&self, key: &str) -> bool {
         self.0.get(key).is_some_and(|item| item.status == Status::Pending)
     }
@@ -269,6 +275,16 @@ impl IssueLedger {
         Ok(pending)
     }
 
+    pub(crate) fn missing_for(
+        &self,
+        resolutions: &[Resolution],
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
+        let pending = self.pending(resolutions)?;
+        Ok(Self(self.0.iter().filter(|change| pending.contains(&change.id)
+            && include(&change.issue.target)).cloned().collect()))
+    }
+
     // A reviewer can resolve an old requirement while raising another
     // against the same field. Never credit that field as closed this round.
     pub(crate) fn retain_uncontested(
@@ -306,6 +322,25 @@ impl IssueLedger {
         Ok(!targets.is_empty() && targets.len() < prior.len() && targets.is_subset(&prior)
             && latest.filter(|e| !targets.contains(e.issue.target.as_str()))
                 .all(|e| !pending.contains(&e.id)))
+    }
+
+    // A follow-up on a different field starts its own streak only if all
+    // requested edits for this owner in the latest patch were verified.
+    pub(crate) fn latest_resolved_for(
+        &self,
+        resolutions: &[Resolution],
+        owns: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(batch) = self.0.last().map(|e| e.batch).filter(|b| *b != 0) else {
+            return false;
+        };
+        let Ok(pending) = self.pending(resolutions) else { return false };
+        let mut found = false;
+        for change in self.0.iter().filter(|e| e.batch == batch && owns(&e.issue.target)) {
+            if pending.contains(&change.id) { return false; }
+            found = true;
+        }
+        found
     }
 
     // Credit only a completed item from the latest patch. Findings from

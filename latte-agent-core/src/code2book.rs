@@ -2070,6 +2070,19 @@ pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
         fn owner(target: &str) -> Option<&str> {
             target.strip_prefix("articles.")?.split_once('.').map(|(key, _)| key)
         }
+        if let [key] = scope.as_slice() {
+            let owns = |target: &str| owner(target) == Some(key.as_str());
+            if edited.contains(key) && review.articles.is_some()
+                && review.issues.iter().all(|issue| owns(&issue.target))
+                && issues.latest_resolved_for(&review.resolutions, owns)
+                && issues.batch_progress(
+                    &review.issues, &review.resolutions, owns,
+                    |target| owner(target).is_some_and(|id| ledger.pending_review(id)),
+                )
+            {
+                return true;
+            }
+        }
         if ledger.open().iter().any(|key| ledger.pending_review(key))
             && issues.batch_progress(
                 &review.issues,
@@ -2469,8 +2482,39 @@ impl OutlineReview {
             (Err(error), Some(gaps)) => {
                 planning::recover_batch(patch, draft, gaps, &survey, &error, apply).ok_or(error)
             }
+            (Err(error), None) if survey.route.is_some() && self.correction_keys().is_some() => {
+                // A title or source error can stop validation before the graph
+                // checks run. Report dependent experiment fields in the same
+                // correction so the next delta can address both failures.
+                let Some(rows) = self.missing_contrasts(draft, patch, &survey) else {
+                    return Err(error);
+                };
+                Err(format!("branch 缺少对照，按文章 key 补齐以下字段 {}\n{error}", json!({"articles":rows})))
+            }
             (result, _) => result,
         }
+    }
+
+    fn missing_contrasts(&self, draft: &str, patch: &str, survey: &Survey) -> Option<Vec<Value>> {
+        let outline: Outline = decode(draft).ok()?;
+        let patch: Value = decode_patch(patch).ok()?;
+        let keys = self.correction_keys()?;
+        let mut rows = vec![];
+        for edit in patch["articles"].as_array()? {
+            let key = edit["key"].as_str()?;
+            if !keys.iter().any(|k| k == key) { return None; }
+            let Some(changes) = edit.get("coverage") else { continue };
+            if !changes["stages"].as_array().is_some_and(|s| s.iter().any(|v| v == "branch")) {
+                continue;
+            }
+            let article = outline_articles(&outline).find(|a| a.key == key)?;
+            let Ok(merged) = article.merge_coverage(changes.clone(), survey.route.as_ref()) else { continue };
+            if merged.contrast.is_none() {
+                rows.push(json!({"key":key,"coverage":{"contrast":{
+                    "condition":"另一条分支的触发条件","observe":"该条件下的可验证结果"}}}));
+            }
+        }
+        (!rows.is_empty()).then_some(rows)
     }
 
     fn apply_batch(
@@ -2633,12 +2677,22 @@ impl OutlineReview {
                         return Err("add_sources 与 supporting_sources 不能同时使用".into());
                     }
                     let mut sources = article.supporting_sources.clone();
-                    for source in edit.add_sources {
-                        if !sources.iter().any(|old| old.citation() == source.citation()) {
-                            sources.push(source);
+                    for addition in edit.add_sources {
+                        if !sources.iter().any(|old| old.citation() == addition.citation()) {
+                            sources.push(addition);
                         }
                     }
                     edit.supporting_sources = Some(sources);
+                }
+                if let Some(sources) = &mut edit.supporting_sources {
+                    if sources.len() <= MAX_SUPPORTING_SOURCES {
+                        let mut slots = MAX_SUPPORTING_SOURCES - sources.len();
+                        *sources = std::mem::take(sources).into_iter().flat_map(|source| {
+                            let parts = supporting_windows(cwd, survey, source, slots + 1);
+                            slots -= parts.len() - 1;
+                            parts
+                        }).collect();
+                    }
                 }
                 if let Some(gaps) = &self.gap_repair {
                     for source in edit.source.iter_mut().chain(
@@ -3681,6 +3735,30 @@ fn graph_definitions(path: &str, symbol: &str, graph: &Value) -> Vec<Definition>
             (span.start > 0 && span.start <= span.end).then_some(span)
         })
         .collect()
+}
+
+// Split only ranges contained in one verified definition. Each window
+// still passes the normal pinned-source and total citation checks.
+fn supporting_windows(cwd: &Path, survey: &Survey, source: Source, slots: usize) -> Vec<Source> {
+    let length = source.end.saturating_sub(source.start);
+    if source.start == 0 || length < MAX_EXCERPT || length >= slots * MAX_EXCERPT
+        || !survey.files.contains_key(&source.path)
+    {
+        return vec![source];
+    }
+    // A survey can omit definitions in a large file. Resolve those from
+    // the same Git revision, never from model-supplied definition bounds.
+    if indexed_definition(survey, &source).is_none()
+        && source_text(cwd, &survey.revision, &source.path).ok()
+            .and_then(|raw| covering_definition(&raw, &source).ok().flatten()).is_none()
+    {
+        return vec![source];
+    }
+    (source.start..=source.end).step_by(MAX_EXCERPT).map(|start| Source {
+        start,
+        end: source.end.min(start.saturating_add(MAX_EXCERPT - 1)),
+        ..source.clone()
+    }).collect()
 }
 
 fn indexed_definition(survey: &Survey, source: &Source) -> Option<Definition> {
@@ -7117,6 +7195,20 @@ mod outline_repair_tests {
             material.supporting_evidence[0].code,
             ["    tx.send(message);"]
         );
+    }
+
+    #[test]
+    fn complete_supporting_definition_splits_only_when_all_windows_fit() {
+        let survey: Survey = decode(&json!({"revision":"pinned","topic":"测试","format":"md",
+            "files":{"a.c":{"result":{"definitions":[{"path":"a.c","symbol":"entry",
+                "start":10,"end":42}]}}}}).to_string()).unwrap();
+        let mut source = Source { path:"a.c".into(), symbol:"entry".into(),
+            start:10, end:42, definition:None };
+        let windows = supporting_windows(Path::new("."), &survey, source.clone(), 2);
+        assert_eq!(windows.iter().map(|s| (s.start,s.end)).collect::<Vec<_>>(), [(10,33),(34,42)]);
+        assert_eq!(supporting_windows(Path::new("."), &survey, source.clone(), 1)[0].end, 42);
+        source.end += 1;
+        assert_eq!(supporting_windows(Path::new("."), &survey, source, 2).len(), 1);
     }
 
     #[test]
