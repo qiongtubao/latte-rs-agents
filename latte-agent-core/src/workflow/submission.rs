@@ -9,6 +9,23 @@ use std::sync::atomic::AtomicU32;
 pub(crate) const NAME: &str = "structured_output";
 pub(crate) type RecordDecoder = Arc<dyn Fn(&[Value]) -> Result<Value, Rejection> + Send + Sync>;
 
+// A graph planner can receive just the missing record on retry. Only
+// join batches if the same strict decoder accepts their entire union.
+// It checks all ids, duplicates and fields and restores blueprint order.
+fn complete_records(base: &Value, incoming: &Value, decode: &RecordDecoder) -> Option<Value> {
+    if base.as_object()?.len() != 1 || incoming.as_object()?.len() != 1 {
+        return None;
+    }
+    let old = base.get("records")?.as_array()?;
+    let new = incoming.get("records")?.as_array()?;
+    if old.is_empty() || new.is_empty() || old.len() + new.len() > 74 {
+        return None;
+    }
+    let rows = old.iter().chain(new).cloned().collect::<Vec<_>>();
+    decode(&rows).ok()?;
+    Some(json!({"records":rows}))
+}
+
 // A scoped reviewer may receive one complete article patch per line.
 // Accept only distinct in-scope keys and no sibling operations. Stage and
 // validate the combined result once, so a bad line cannot partially apply.
@@ -521,6 +538,15 @@ impl Session {
         }
         if self.record_decoder.is_some() {
             value = self.candidate.scoped_records(value)?;
+            if self.require_records && patch.is_none() {
+                if let (Some(base), Some(next), Some(decode)) =
+                    (&self.candidate.value, &value, &self.record_decoder)
+                {
+                    if let Some(complete) = complete_records(base, next, decode) {
+                        value = Some(complete);
+                    }
+                }
+            }
         }
         if let Some(prepare) = &self.experiment_batch {
             let mut batch = value.take().ok_or("实验批次必须是 JSON 对象")?;
@@ -1064,6 +1090,39 @@ mod tests {
         }
         let result = s.submit(patch, false).unwrap();
         assert!(result.contains("结果") && result.contains("branch"));
+    }
+
+    #[test]
+    fn graph_retry_can_fill_missing_ids_but_cannot_overwrite_siblings() {
+        let mut s = session("");
+        s.require_records = true;
+        s.record_decoder = Some(Arc::new(|rows| {
+            let ids = rows
+                .iter()
+                .map(|r| r["record"].as_str())
+                .collect::<Vec<_>>();
+            if ids == [Some("part"), Some("ch-2")] {
+                Ok(json!({"assembled":rows}))
+            } else {
+                Err("missing or duplicate record".to_owned().into())
+            }
+        }));
+        let part = r#"{"record":"part","title":"保留原题"}"#;
+        let chapter = r#"{"record":"ch-2","title":"补充章节"}"#;
+        assert!(s.submit(part, false).is_err());
+        let base = s.candidate.value.as_ref().unwrap();
+        let decode = s.record_decoder.as_ref().unwrap();
+        assert!(complete_records(base, &record_batch(part).unwrap(), decode).is_none());
+        assert!(
+            complete_records(
+                base,
+                &json!({"records":[{"record":"ch-2"}],"extra":1}),
+                decode
+            )
+            .is_none()
+        );
+        let merged = s.submit(chapter, false).unwrap();
+        assert!(merged.contains("保留原题") && merged.contains("补充章节"));
     }
 
     #[test]
