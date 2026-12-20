@@ -157,6 +157,78 @@ fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
     })
 }
 
+// Look for two explicit assignments, never infer what a bit means from a
+// symbol name. A matching pair warrants a second look, not approval.
+fn binary_labels(text: &str) -> Option<[&str; 2]> {
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[位，,、；;（(：:])(?:是|为)?([01])(?:表示|代表|对应|=|＝)([\p{Han}a-zA-Z_]+)",
+        )
+        .unwrap()
+    });
+    let mut labels = [None; 2];
+    for hit in LABEL.captures_iter(text) {
+        let slot = usize::from(&hit[1] == "1");
+        if labels[slot].replace(hit.get(2)?.as_str()).is_some() {
+            return None;
+        }
+    }
+    let pair = [labels[0]?, labels[1]?];
+    (pair[0] != pair[1]).then_some(pair)
+}
+
+pub(crate) fn disputed_mapping(vars: &HashMap<String, String>, response: &str) -> Option<String> {
+    let keys = targets(response).ok()?;
+    let draft: Value = decode(vars.get("article_draft")?).ok()?;
+    let compact = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '`')
+            .collect::<String>()
+    };
+    for line in response.lines() {
+        let Some((claim, suggestion)) = line.split_once("建议改为") else {
+            continue;
+        };
+        if !claim.contains("写反") && !claim.contains("相反") {
+            continue;
+        }
+        let Some((prefix, rest)) = claim.split_once('“') else {
+            continue;
+        };
+        let Some((quote, _)) = rest.split_once('”') else {
+            continue;
+        };
+        let mut matches = keys.iter().filter(|key| {
+            prefix.contains(key.as_str())
+                && field(&draft, key)
+                    .as_str()
+                    .is_some_and(|s| s.match_indices(quote).count() == 1)
+        });
+        let Some(key) = matches.next() else { continue };
+        if matches.next().is_some() {
+            continue;
+        }
+        let (original, proposal) = (compact(quote), compact(suggestion));
+        let (Some(old), Some(new)) = (binary_labels(&original), binary_labels(&proposal)) else {
+            continue;
+        };
+        // A shortened label is only a hint. Require an exact match on
+        // the other side and do not claim that the labels are equivalent.
+        if (old[0] == new[0] || old[1] == new[1])
+            && old
+                .iter()
+                .zip(new)
+                .all(|(a, b)| *a == b || (b.chars().count() >= 2 && a.starts_with(b)))
+        {
+            return Some(format!(
+                "上轮对 {key} 的引文和建议中，0 和 1 的标签有重合。请独立核对是否真的颠倒，并逐项复核原目标 {}。",
+                json!(keys)
+            ));
+        }
+    }
+    None
+}
+
 // A rejection of generated text alone cannot be fixed by rewriting
 // unrelated prose. Ask for independent review, never infer approval.
 pub(crate) fn review_conflict(
@@ -648,6 +720,22 @@ pub(crate) mod tests {
             ("material".into(), m.to_string()),
             ("article_draft".into(), draft.to_string()),
         ])
+    }
+
+    #[test]
+    fn mapping_challenge_needs_the_current_quote_and_both_labels() {
+        let mut vars = fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["flag"] = json!("约定：位是 1 表示空闲可分配，位是 0 表示已占用。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let review = "VERDICT: REJECT\nTARGETS: [\"terms.flag\",\"answer\"]\n1. **terms.flag（写反）**：写“位是 1 表示空闲可分配，位是 0 表示已占用”。建议改为（存储位 1 = 空闲，0 = 已占用）";
+        let retry = |s: &str| disputed_mapping(&vars, s);
+        assert!(retry(review).unwrap().contains("answer"));
+        for other in ["0 = 空闲，1 = 已占用", "1 = 空闲", "1 = 空闲，1 = 忙，0 = 已占用"] {
+            assert!(retry(&review.replace("1 = 空闲，0 = 已占用", other)).is_none());
+        }
+        assert!(retry(&review.replace("可分配", "未使用")).is_none());
+        assert!(retry(&review.replace("terms.flag", "terms.other")).is_none());
     }
 
     #[test]

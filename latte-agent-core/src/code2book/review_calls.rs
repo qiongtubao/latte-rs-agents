@@ -424,11 +424,11 @@ pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
             if writer == helper && facts.as_ref().is_some_and(|a| a.allocated_at(line)) =>
         {
             format!(
-                "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 为假，此时选中的存储位是 1，位置空闲。断言原值与单比特掩码按位与的结果非零后，用同一掩码异或，把该位从 1 清为 0。写回后断言 {getter} 为真，表示该位置已占用。随后 {callee} 返回 {value}"
+                "先把 {value} 作为参数传给 {helper}。{helper} 先断言该位置空闲（{getter} 返回假，此时选中的存储位是 1）。接着只翻转这一位，使它从 1 清为 0，其他位不变。写回后断言 {getter} 为真，表示该位置已占用。随后 {callee} 返回 {value}"
             )
         }
         Some((writer, getter)) if writer == helper => format!(
-            "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 的返回值为假，再断言原值与掩码按位与的结果非零，然后用同一掩码异或并写回。掩码选中的位会翻转，其中原值为 1 的位会清为 0。写回后，{helper} 断言 {getter} 的返回值为真。随后 {callee} 返回 {value}"
+            "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 的返回值为假，再检查选中的位中至少有一位是 1，然后只翻转选中的位并写回。原来是 1 的变为 0，原来是 0 的变为 1。写回后，{helper} 断言 {getter} 的返回值为真。随后 {callee} 返回 {value}"
         ),
         _ => format!("先把 {value} 作为参数传给 {helper}，再返回 {value}"),
     };

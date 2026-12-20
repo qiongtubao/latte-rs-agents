@@ -93,6 +93,33 @@ pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
     fields
 }
 
+// A reviewer may explicitly offer narrowing the question as an alternative
+// to changing the citation. Keep both findings open on the actual edit.
+pub(super) fn bind_question_alternatives(
+    issues: &mut [Issue],
+    before: &BTreeMap<String, Value>,
+    after: &BTreeMap<String, Value>,
+) {
+    let authorized: BTreeSet<_> = issues.iter().map(|i| i.target.clone()).collect();
+    for issue in issues {
+        let Some(owner) = issue.target.strip_suffix(".source") else { continue };
+        let question = format!("{owner}.question");
+        if !authorized.contains(&question) || before.get(&issue.target) != after.get(&issue.target)
+            || before.get(&question) == after.get(&question)
+        {
+            continue;
+        }
+        let text = issue.requirement.replace([' ', '`'], "");
+        if text.split(['。', '；', '\n']).any(|s| {
+            s.contains("或收窄question") || s.split_once('若').is_some_and(|(_, condition)| {
+                condition.contains("，需相应收窄question") || condition.contains("，需收窄question")
+            })
+        }) {
+            issue.target = question;
+        }
+    }
+}
+
 // Two experiment arms can repeat the same rejected premise. Only link
 // fields when a quoted fragment uniquely anchors the same complete suffix
 // in both arms. Never infer a replacement or change the original target.
@@ -1881,6 +1908,23 @@ mod tests {
         reply["issues"][0]["target"] = json!("page-0#2");
         reply["issues"].as_array_mut().unwrap().push(json!({"target":"page-0#6","requirement":"核对返回路径"}));
         assert!(!review_narrowed(&text, &bind(&reply)));
+    }
+
+    #[test]
+    fn question_alternative_requires_explicit_scope_and_real_change() {
+        let q = "articles.page-0.question";
+        let src = "articles.page-0.source";
+        let before = BTreeMap::from([(q.into(), json!("old")), (src.into(), json!("same"))]);
+        let mut after = before.clone();
+        after.insert(q.into(), json!("new"));
+        let mut issues = vec![Issue { target: src.into(), requirement: "若保留原文，需收窄 question".into() }];
+        bind_question_alternatives(&mut issues, &before, &after);
+        assert_eq!(issues[0].target, src);
+        issues.push(Issue { target: q.into(), requirement: "限定范围".into() });
+        bind_question_alternatives(&mut issues, &before, &before);
+        assert_eq!(issues[0].target, src);
+        bind_question_alternatives(&mut issues, &before, &after);
+        assert_eq!(issues[0].target, q);
     }
 
     #[test]

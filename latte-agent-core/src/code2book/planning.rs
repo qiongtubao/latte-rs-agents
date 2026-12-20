@@ -2916,6 +2916,37 @@ pub(super) fn requested_incoming_call(
 }
 
 
+// A reviewer may cite an external call as callee@path:line. Bind it
+// only if the graph and the pinned syntax tree independently agree.
+pub(super) fn external_call(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    request: &str,
+) -> Option<Source> {
+    static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z_]\w*)@([a-zA-Z0-9_./-]+):([0-9]+)").unwrap()
+    });
+    let mut sites = SITE.captures_iter(request);
+    let site = sites.next()?;
+    let (callee, path, line) = (&site[1], &site[2], site[3].parse::<usize>().ok()?);
+    if sites.next().is_some() || path == article.source.path {
+        return None;
+    }
+    let defs = indexed_definitions(survey);
+    let mut callers = defs.keys().copied().filter(|caller| {
+        crate::learn_cite::contains_word(request, caller)
+            && call_sites(&defs, caller, callee).contains(&(path, line))
+    });
+    let caller = callers.next()?;
+    if callers.next().is_some() {
+        return None;
+    }
+    let call = verified_call_window(cwd, survey, &defs, path, caller, std::iter::once(callee))?;
+    ((call.start..=call.end).contains(&line) && !sources(article).any(|s| s.covers_citation(&call)))
+        .then_some(call)
+}
+
 // A reviewer may request the next call after the one already shown.
 // Derive only a unique named one-hop edge from the pinned graph. Do not
 // guess a file or change the article's primary evidence or reading order.
@@ -6348,7 +6379,12 @@ mod tests {
         assert!(requested_call(&s, &a, "核对 step1").is_none());
         let next = requested_call(&s, &a, "核对 step1 → step2").unwrap();
         assert_eq!(next.citation(), ("f1.rs", "step1", 2, 2));
+        let request = "step1 调用 step2@f1.rs:2";
+        assert!(external_call(dir.path(), &s, &a, request).is_some());
+        assert!(external_call(dir.path(), &s, &a, "step1 调用 step2@f1.rs:3").is_none());
+        assert!(external_call(dir.path(), &s, &a, &format!("{request} {request}")).is_none());
         a.supporting_sources.push(next);
+        assert!(external_call(dir.path(), &s, &a, request).is_none());
         assert!(requested_call(&s, &a, "核对 step1 → step2").is_none());
     }
 

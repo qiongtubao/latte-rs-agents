@@ -2819,6 +2819,31 @@ impl OutlineReview {
                         }
                     }
                 }
+                // Never force an unrelated primary edit for a verified external
+                // call when the same receipt already authorizes supporting evidence.
+                let primary = format!("{prefix}source");
+                if issues.iter().any(|i| i.target == support)
+                    && issues.iter().filter(|i| i.target == primary).count() == 1
+                {
+                    let Some((_, edit)) = patches.get_mut(key) else { continue };
+                    if edit.source.as_ref().is_some_and(|s| s.citation() != article.source.citation()) {
+                        continue;
+                    }
+                    let Some(issue) = issues.iter_mut().find(|i| i.target == primary) else { continue };
+                    let Some(site) = planning::external_call(cwd, survey, article, &issue.requirement)
+                        else { continue };
+                    let (sources, retained) = match &mut edit.supporting_sources {
+                        Some(sources) => (sources, 0),
+                        None => (&mut edit.add_sources, article.supporting_sources.len()),
+                    };
+                    if !sources.iter().any(|s| s.covers_citation(&site)) {
+                        if retained + sources.len() >= MAX_SUPPORTING_SOURCES {
+                            return Err(format!("文章 {key} 的辅助引文已满，需覆盖 {} 的 {}:{} 调用点，保留主引文", site.symbol, site.path, site.start));
+                        }
+                        sources.push(site);
+                    }
+                    issue.target = support.clone();
+                }
                 let mut local = issues.iter_mut().filter(|i| i.target.starts_with(&prefix));
                 let Some(issue) = local.next() else { continue };
                 if local.next().is_some() || !issue.target.ends_with(".source")
@@ -3233,6 +3258,7 @@ impl OutlineReview {
                     }
                 }
             }
+            review::bind_question_alternatives(&mut issues, &before, &after);
             review::check_shared_conditions(&issues, &before, &after)?;
             blockers = blockers.advance(&issues, &before, &after)?;
         }
@@ -7425,6 +7451,10 @@ mod outline_repair_tests {
         let invalid = fix(json!({"repairs":[{"anchor":"different("}]})).unwrap();
         assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
         let corrected = fix(json!({"repairs":[{}]})).unwrap();
+        for echo in [json!({}), json!({"path":"src/arena.c"})] {
+            assert_eq!(fix(json!({"repairs":[{},echo]})).unwrap(), corrected);
+        }
+        assert!(fix(json!({"repairs":[{},{"path":"other.c"}]})).is_err());
         let (review, _) = parse_review(&corrected, &draft, Some(&targets)).unwrap();
         assert!(review.needs_evidence());
         assert_eq!(review.requests.len(), 2);

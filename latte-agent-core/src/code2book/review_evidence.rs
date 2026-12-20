@@ -323,6 +323,25 @@ impl LocatorRepair {
                     .collect()
             }
         };
+        // A full positional array can include placeholders or unchanged
+        // locator components for valid siblings. Never apply those entries.
+        let fixes = if fixes.len() == requests.len() && fixes.len() != self.indices.len() {
+            let mut selected = Vec::new();
+            for (i, fix) in fixes.into_iter().enumerate() {
+                let old = &requests[i];
+                if self.indices.contains(&i) {
+                    selected.push(fix);
+                } else if (fix.path.is_some() && fix.path != old.path)
+                    || (fix.lines.is_some() && fix.lines != old.lines)
+                    || (fix.anchor.is_some() && fix.anchor != old.anchor)
+                {
+                    return Err("不能修改已核实的取证定位".into());
+                }
+            }
+            selected
+        } else {
+            fixes
+        };
         if fixes.len() != self.indices.len() {
             return Err("repairs 必须逐项覆盖错误定位".into());
         }

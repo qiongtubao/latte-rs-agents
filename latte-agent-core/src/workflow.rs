@@ -18349,6 +18349,15 @@ async fn run_workflow_serial(
                                 continue;
                             }
                         }
+                        // A matching recommendation is a soft conflict. Spend at most
+                        // one review retry, then honor the independently checked verdict.
+                        if rejected && attempt == 0 && step.max_retries > 0 {
+                            if let Some(reason) = crate::code2book::article_repair::disputed_mapping(&step_vars, &response) {
+                                attempt += 1;
+                                prompt = format!("{full_prompt}\n{reason}");
+                                continue;
+                            }
+                        }
                         response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars, article_baseline.as_ref()) {
                             Ok(bound) => bound,
                             Err(error) if attempt < step.max_retries => {
