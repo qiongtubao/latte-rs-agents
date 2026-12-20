@@ -165,6 +165,16 @@ fn save_staging_record(path: &Path, record: &impl Serialize) -> io::Result<()> {
     sync_directory(parent)
 }
 
+// A concurrent fork can keep the open file description alive after close.
+// Release the lock at the end of publish, including on early returns.
+struct PublicationLock(File);
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Publication {
     fn path(cwd: &Path, wf_id: &str) -> PathBuf {
         cwd.join(".latte/workflow-runs")
@@ -191,6 +201,7 @@ impl Publication {
             .open(plan_path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|error| io::Error::other(format!("发布正在收尾或无法加锁：{error}")))?;
+        let _guard = PublicationLock(lock);
         // Another process may have advanced the plan between load and lock.
         *self = Self::load(cwd, wf_id)?.ok_or_else(|| io::Error::other("找不到发布计划"))?;
         if self.completed {
@@ -997,6 +1008,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_unlocks_even_when_a_duplicate_handle_survives() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = file.reopen().unwrap();
+        let next = file.reopen().unwrap();
+        writer.try_lock().unwrap();
+        let duplicate = writer.try_clone().unwrap();
+        let guard = PublicationLock(writer);
+        assert!(matches!(next.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(guard);
+        next.try_lock().unwrap();
+        drop(duplicate);
     }
 
     #[tokio::test]

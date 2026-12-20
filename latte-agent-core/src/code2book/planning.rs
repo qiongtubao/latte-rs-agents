@@ -1136,6 +1136,237 @@ fn call_sites<'a>(
     sites
 }
 
+// Bind only graph-proven calls before rendering any experiment prompt. Work
+// from the submitted citations so an inferred edge cannot create a
+// new owner for the next edge. Never evict a writer's evidence or stage.
+pub(super) fn allocate_plan_calls(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    stages: &mut BTreeMap<String, Vec<String>>,
+) {
+    let Some(route) = &survey.route else { return };
+    let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
+    let groups = route.promised(&text);
+    let definitions = indexed_definitions(survey);
+    let mut articles: Vec<_> = outline
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.chapters)
+        .flat_map(|c| &mut c.articles)
+        .collect();
+    let inventory = EvidenceInventory::default();
+    let mut edges = Vec::new();
+    if route.groups.is_empty() {
+        // With no project profile, join an explicit reading dependency only
+        // when the parent calls this article's primary function directly.
+        for (owner, article) in articles.iter().enumerate() {
+            for key in &article.after {
+                let Some(parent) = articles.iter().find(|a| a.key == *key) else {
+                    continue;
+                };
+                let caller = &parent.source;
+                let callee = &article.source;
+                let unique = |s: &Source| {
+                    matches!(definitions.get(s.symbol.as_str()).map(Vec::as_slice),
+                    Some([(path,_)]) if *path == s.path)
+                };
+                if caller.symbol == callee.symbol || !unique(caller) || !unique(callee) {
+                    continue;
+                }
+                let sites = call_sites(&definitions, &caller.symbol, &callee.symbol);
+                if let [(_, line)] = sites.as_slice() {
+                    if !cites_call(article, &caller.symbol, &sites)
+                        && !cites_call(parent, &caller.symbol, &sites)
+                    {
+                        edges.push((
+                            false,
+                            false,
+                            owner,
+                            caller.symbol.clone(),
+                            callee.symbol.clone(),
+                            caller.path.clone(),
+                            *line,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for group in groups {
+        for [caller, callee] in &group.edges {
+            let entry = group.entry.as_ref() == Some(caller);
+            let comparison = group.compare.as_ref() == Some(caller);
+            if comparison && !group.has_fixed_pair()
+                || route.unresolved.contains(&format!("{caller} -> {callee}"))
+            {
+                continue;
+            }
+            let sites = call_sites(&definitions, caller, callee);
+            if articles
+                .iter()
+                .take(if entry { 1 } else { articles.len() })
+                .any(|a| {
+                    cites_call(a, caller, &sites)
+                        && (!comparison || stages[&a.key].iter().any(|s| s == "branch"))
+                })
+            {
+                continue;
+            }
+            let Some([(path, def)]) = definitions.get(caller.as_str()).map(Vec::as_slice) else {
+                continue;
+            };
+            let [(_, line)] = sites.as_slice() else {
+                continue;
+            };
+            if !matches!((def["start"].as_u64(),def["end"].as_u64()),(Some(lo),Some(hi)) if (lo..=hi).contains(&(*line as u64)))
+            {
+                continue;
+            }
+            let callee_path = match definitions.get(callee.as_str()).map(Vec::as_slice) {
+                Some([(file, _)]) => Some(*file),
+                None => None, // A caller can prove a call without the callee body.
+                _ => continue,
+            };
+            let mut candidates = Vec::new();
+            for (i, article) in
+                articles
+                    .iter()
+                    .enumerate()
+                    .take(if entry { 1 } else { articles.len() })
+            {
+                let primary = &article.source;
+                // Use only submitted evidence. An explicitly named edge with
+                // a verified predecessor can disambiguate several chapters
+                // about the callee. A single mention is weaker than a primary.
+                let names = tokens(&article.question);
+                let named_caller = names.contains(caller.as_str());
+                let named_callee = names.contains(callee.as_str());
+                let from_parent = !entry
+                    && !comparison
+                    && (named_caller || named_callee)
+                    && group.edges.iter().any(|[parent, target]| {
+                        if target != caller
+                            || route.unresolved.contains(&format!("{parent} -> {caller}"))
+                        {
+                            return false;
+                        }
+                        let prior = call_sites(&definitions, parent, caller);
+                        let [(file, at)] = prior.as_slice() else {
+                            return false;
+                        };
+                        let explicit = named_caller
+                            && named_callee
+                            && primary.symbol == *parent
+                            && primary.path == *file;
+                        (explicit || cites_call(article, parent, &prior))
+                            && verified_plan_call(cwd, survey, file, parent, caller, *at).is_some()
+                    });
+                let rank = if primary.symbol == *caller && primary.path == *path {
+                    0
+                } else if from_parent && named_caller && named_callee {
+                    1
+                } else if primary.symbol == *callee && Some(primary.path.as_str()) == callee_path {
+                    2
+                } else if from_parent {
+                    3
+                } else {
+                    continue;
+                };
+                candidates.push((rank, i));
+            }
+            candidates.sort_unstable();
+            let Some(&(rank, owner)) = candidates.first() else {
+                continue;
+            };
+            if candidates.get(1).is_some_and(|(r, _)| *r == rank) {
+                continue;
+            }
+            edges.push((
+                entry,
+                comparison,
+                owner,
+                caller.clone(),
+                callee.clone(),
+                (*path).to_owned(),
+                *line,
+            ));
+        }
+    }
+    // Reserve scarce evidence slots for the entry and fixed comparisons first.
+    edges.sort_by_key(|e| (!e.0, !e.1));
+    for (_, comparison, owner, caller, callee, path, line) in edges {
+        let article = &mut articles[owner];
+        let Some(labels) = stages.get_mut(&article.key) else {
+            continue;
+        };
+        let branch = labels.iter().any(|s| s == "branch");
+        let covered = cites_call(article, &caller, &[(&path, line)]);
+        if !covered && article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+            continue;
+        }
+        let Some(mut source) = verified_plan_call(cwd, survey, &path, &caller, &callee, line)
+        else {
+            continue;
+        };
+        let mut candidate = (*article).clone();
+        if !covered {
+            if sources(article)
+                .any(|s| s.path == path && s.start == source.start && s.end == source.end)
+                || checked_article_source(cwd, survey, &inventory, &article.key, &mut source)
+                    .is_err()
+            {
+                continue;
+            }
+            candidate.supporting_sources.push(source);
+        }
+        if comparison {
+            if (!branch && labels.len() >= 2) || route.fixed_batch_pair(&candidate).is_none() {
+                continue;
+            }
+            if !branch {
+                labels.push("branch".into());
+            }
+        }
+        **article = candidate;
+    }
+}
+
+// Survey call lists are bounded. Confirm uniqueness and the complete expression
+// against the pinned syntax tree, including calls omitted by the survey.
+fn verified_plan_call(
+    cwd: &Path,
+    survey: &Survey,
+    path: &str,
+    caller: &str,
+    callee: &str,
+    line: usize,
+) -> Option<Source> {
+    let raw = source_text(cwd, &survey.revision, path).ok()?;
+    let sites = symbols::index(graph_language(path).ok()?, &raw).ok()?;
+    let mut defs = sites
+        .iter()
+        .filter(|s| s.kind == Kind::Definition && s.name == caller);
+    let def = defs.next()?;
+    if defs.next().is_some() {
+        return None;
+    }
+    let mut calls = sites
+        .iter()
+        .filter(|s| def.contains_call(s) && s.name == callee);
+    let call = calls.next()?;
+    if calls.next().is_some() || call.start != line || call.end - call.start >= MAX_EXCERPT {
+        return None;
+    }
+    Some(Source {
+        path: path.into(),
+        symbol: caller.into(),
+        start: line,
+        end: call.end,
+        definition: None,
+    })
+}
+
 // Keep a fixed comparison on its unique branch article. It must already
 // cover one target. Never promote another article merely because it quotes
 // the same caller, or guess between several candidate call sites.
@@ -3215,6 +3446,130 @@ mod tests {
         assert_eq!(status(&done), "VERDICT: PASS");
         assert!(!done.contains("coverage.contrast.observe"));
         assert!(revised_articles(&done).is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_binds_only_unique_pinned_calls_before_experiments() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let mut comparison = profile
+            .groups
+            .into_iter()
+            .find(|g| g.has_fixed_pair())
+            .unwrap();
+        comparison.terms = vec!["main".into()];
+        comparison.entry = None;
+        comparison.compare = Some("step8".into());
+        comparison.edges = vec![["step8".into(), "step9".into()]];
+        s.route.as_mut().unwrap().groups = vec![comparison];
+        let draft = json!({"title":"跟踪请求","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("open",0,&["entry"]),article("finish",9,&["result"])]}]}]});
+        let run = |s: &Survey, raw: &Value, labels: &[&str]| {
+            let mut outline: Outline = serde_json::from_value(raw.clone()).unwrap();
+            let mut stages = BTreeMap::new();
+            for a in &mut outline.parts[0].chapters[0].articles {
+                a.coverage = None;
+                stages.insert(
+                    a.key.clone(),
+                    labels.iter().map(|l| l.to_string()).collect(),
+                );
+            }
+            allocate_plan_calls(cwd, s, &mut outline, &mut stages);
+            let once = json!([outline, stages]);
+            allocate_plan_calls(cwd, s, &mut outline, &mut stages);
+            assert_eq!(json!([outline, stages]), once);
+            (
+                outline
+                    .parts
+                    .remove(0)
+                    .chapters
+                    .remove(0)
+                    .articles
+                    .remove(1),
+                stages.remove("finish").unwrap(),
+            )
+        };
+        let (owner, labels) = run(&s, &draft, &["result"]);
+        assert_eq!(labels, ["result", "branch"]);
+        assert_eq!(owner.source.symbol, "step9");
+        assert_eq!(owner.supporting_sources.len(), 1);
+        assert_eq!(owner.supporting_sources[0].path, "f8.rs");
+        assert_eq!(owner.supporting_sources[0].start, 2);
+        assert!(s.route.as_ref().unwrap().fixed_batch_pair(&owner).is_some());
+        assert!(run(&s, &draft, &["state", "result"])
+            .0
+            .supporting_sources
+            .is_empty());
+        let mut ambiguous = draft.clone();
+        ambiguous["parts"][0]["chapters"][0]["articles"]
+            .as_array_mut()
+            .unwrap()
+            .push(article("other", 9, &["state"]));
+        assert!(run(&s, &ambiguous, &["result"])
+            .0
+            .supporting_sources
+            .is_empty());
+        s.route
+            .as_mut()
+            .unwrap()
+            .unresolved
+            .push("step8 -> step9".into());
+        assert!(run(&s, &draft, &["result"]).0.supporting_sources.is_empty());
+        s.route.as_mut().unwrap().unresolved.clear();
+        s.route.as_mut().unwrap().groups[0].compare = None;
+        let (ordinary, labels) = run(&s, &draft, &["result"]);
+        assert_eq!(labels, ["result"]);
+        assert_eq!(ordinary.supporting_sources.len(), 1);
+        for calls in [json!([[1, "step9"]]), json!([[2, "step9"], [3, "step9"]])] {
+            s.files.get_mut("f8.rs").unwrap()["result"]["definitions"][0]["calls"] = calls;
+            assert!(run(&s, &draft, &["result"]).0.supporting_sources.is_empty());
+        }
+
+        // A primary call plus a named next hop can disambiguate a topic.
+        s.files.get_mut("f8.rs").unwrap()["result"]["definitions"][0]["calls"] =
+            json!([[2, "step9"]]);
+        let mut linked = draft.clone();
+        let mut parent = article("finish", 7, &["state"]);
+        parent["source"]["end"] = json!(2);
+        parent["question"] = json!("到达 step8 后走哪一步？");
+        linked["parts"][0]["chapters"][0]["articles"][1] = parent;
+        s.route.as_mut().unwrap().groups[0]
+            .edges
+            .push(["step7".into(), "step8".into()]);
+        assert_eq!(
+            run(&s, &linked, &["state"]).0.supporting_sources[0].symbol,
+            "step8"
+        );
+        linked["parts"][0]["chapters"][0]["articles"][1]["question"] =
+            json!("到达 step80 后走哪一步？");
+        assert!(run(&s, &linked, &["state"]).0.supporting_sources.is_empty());
+
+        let topic = &mut linked["parts"][0]["chapters"][0]["articles"][1];
+        topic["source"]["end"] = json!(1);
+        topic["question"] = json!("step8 如何调用 step9？");
+        assert!(run(&s, &linked, &["state"])
+            .0
+            .supporting_sources
+            .iter()
+            .any(|source| source.symbol == "step8"));
+
+        s.route.as_mut().unwrap().groups.clear();
+        s.files.get_mut("f8.rs").unwrap()["result"]["definitions"][0]["calls"] =
+            json!([[2, "step9"]]);
+        let mut generic = draft.clone();
+        generic["parts"][0]["chapters"][0]["articles"][0] = article("open", 8, &["entry"]);
+        assert!(run(&s, &generic, &["result"])
+            .0
+            .supporting_sources
+            .is_empty());
+        generic["parts"][0]["chapters"][0]["articles"][1]["after"] = json!(["open"]);
+        let (linked, labels) = run(&s, &generic, &["result"]);
+        assert_eq!(labels, ["result"]);
+        assert_eq!(linked.supporting_sources[0].symbol, "step8");
     }
 
     #[tokio::test]

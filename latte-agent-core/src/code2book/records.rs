@@ -345,6 +345,7 @@ impl Draft {
             &inventory,
             &mut CheckedCitations::default(),
         )?;
+        planning::allocate_plan_calls(cwd, &survey, &mut plan.outline, &mut plan.stages);
         Ok(Some(Self {
             plan,
             survey,
