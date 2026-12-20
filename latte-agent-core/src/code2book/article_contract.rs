@@ -210,6 +210,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = bit_transition::conflict(m, text) {
+        return Some(reason.into());
+    }
     use std::sync::LazyLock;
     static RECORD: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"coverage\.(?:contrast\.)?observe\s*(?:记录|实测|测得)").unwrap()
@@ -277,7 +280,9 @@ pub(super) fn check_body_prose(
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
-            if let Some(error) = repetition_error(meaning) {
+            if let Some(error) =
+                repetition_error(meaning).or_else(|| bit_transition::conflict(material, meaning))
+            {
                 issues.add(&format!("terms.{term}"), error);
             }
         }
@@ -301,6 +306,9 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'static str> {
+    if let Some(reason) = bit_transition::conflict(m, note) {
+        return Some(reason);
+    }
     if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
         return Some("不在主引文内，请移除该行讲解");
     }

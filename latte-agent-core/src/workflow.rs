@@ -18317,6 +18317,16 @@ async fn run_workflow_serial(
                         if rejected_article && !rejected {
                             return WfOutcome::step_failed(&step.id, "修正拒绝回执时不能改判通过，请保留拒绝意见并指定待修字段");
                         }
+                        if rejected {
+                            if let Some(reason) = step_vars.get("material").and_then(|m| crate::code2book::bit_transition::review_conflict(m, &response)) {
+                                if attempt >= step.max_retries {
+                                    return WfOutcome::step_failed(&step.id, reason);
+                                }
+                                attempt += 1;
+                                prompt = format!("{full_prompt}\n上次审阅与固定源码冲突。{reason} 重新独立核查全文，保留其他有效问题。");
+                                continue;
+                            }
+                        }
                         response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars, article_baseline.as_ref()) {
                             Ok(bound) => bound,
                             Err(error) if attempt < step.max_retries => {

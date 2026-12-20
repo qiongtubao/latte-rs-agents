@@ -239,7 +239,7 @@ pub(super) fn continuation(
 
 // Keep API-level assertions together with the predicate's representation.
 // A negated getter can make a logical set clear the underlying storage bit.
-fn paired_predicate(lines: &[String]) -> Option<&str> {
+pub(super) fn paired_predicate(lines: &[String]) -> Option<&str> {
     for (i, line) in lines.iter().enumerate() {
         let Some(expr) = line
             .trim()
@@ -332,7 +332,7 @@ pub(super) fn definition_context(cwd: &Path, m: &Material) -> Option<Value> {
             }
         }
         if let Some(expr) = predicate {
-            let Some((name, args)) = expr.strip_suffix(')').and_then(|v| v.split_once('(')) else {
+            let Some((name, _)) = expr.strip_suffix(')').and_then(|v| v.split_once('(')) else {
                 continue;
             };
             if let Some(body) = candidates(&raw, s, name)

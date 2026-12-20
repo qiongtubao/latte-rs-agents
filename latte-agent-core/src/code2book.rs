@@ -20,6 +20,7 @@ pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
 mod review_calls;
+pub(crate) mod bit_transition;
 mod argument_paths;
 mod article_contract;
 mod impact;
