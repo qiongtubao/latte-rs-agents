@@ -747,6 +747,16 @@ fn review_view(raw: &str, targets: Option<&[String]>, cwd: Option<&Path>) -> Str
         .unwrap_or_else(|_| raw.to_owned())
 }
 
+// A detached suggestion cannot grant write access to another field. Only
+// Issue::alternatives goes through the scoped field selector.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSuggestion {
+    target: String,
+    #[serde(alias = "alternatives")]
+    alternative: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum ReviewSubmission {
@@ -776,6 +786,8 @@ enum ReviewSubmission {
         resolutions: Vec<Resolution>,
         #[serde(default)]
         issues: Vec<Issue>,
+        #[serde(default, alias = "options")]
+        alternatives: Vec<ReviewSuggestion>,
         #[serde(default)]
         approved_articles: Vec<String>,
         #[serde(default)]
@@ -1084,6 +1096,7 @@ fn parse_review(
                     mut reason,
                     scope,
                     issues: blockers,
+                    alternatives,
                     resolutions: resolved,
                     conditions,
                     additional_notes,
@@ -1099,6 +1112,16 @@ fn parse_review(
                         if reason.is_empty() {
                             return Err("需修订时必须说明原因".into());
                         }
+                    }
+                    for suggestion in alternatives {
+                        if !blockers.iter().any(|issue| issue.target == suggestion.target)
+                            || suggestion.alternative.is_empty()
+                            || suggestion.alternative.iter().any(|s| s.trim().is_empty())
+                        {
+                            return Err("顶层备选建议必须对应本次阻断问题且内容非空".into());
+                        }
+                        write!(reason, "\n补充说明　{} 的建议（未授权修改）{}",
+                            suggestion.target, json!(suggestion.alternative)).unwrap();
                     }
                     issues = blockers;
                     resolutions = resolved;
@@ -3908,9 +3931,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         return migration::survey(cwd, id.trim());
     }
     let (format, mut paths, outline, goal) = topic_parts(topic)?;
-    let revision = String::from_utf8_lossy(&git(cwd, &["rev-parse", "HEAD"])?)
-        .trim()
-        .to_string();
+    let revision = crate::task_worktree::code2book_revision(cwd).map_err(|e| e.to_string())?;
     let auto_select = paths.is_empty();
     let mut project_intro = None;
     if auto_select {

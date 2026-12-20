@@ -81,7 +81,9 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
             row["title"] = json!(title);
             row[field] = json!(graph_copy(&item.text, field == "question"));
         }
-        if !copy.is_empty() {
+        // 模型只能填文案。全部计划项均存在后，丢弃超出图计划的续写篇目。
+        let count = filled.iter().filter(|row| row["record"] == "article").count();
+        if !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
             return Err("目录含未知标识".to_owned().into());
         }
         filled.push(json!({"record":"end"}));

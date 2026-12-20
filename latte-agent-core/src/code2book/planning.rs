@@ -3638,6 +3638,16 @@ mod tests {
             .map(|(i,id)|json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步有哪些结果？")}))
             .collect();
         let plan = decoder(&rows).unwrap();
+        let mut extra = rows.clone();
+        extra.push(json!({"record":"lesson-4","title":"多余","text":"额外问题？"}));
+        assert_eq!(decoder(&extra).unwrap(), plan);
+        extra.last_mut().unwrap()["record"] = json!("lesson-04");
+        assert!(decoder(&extra).is_err());
+        extra.last_mut().unwrap()["record"] = json!("lesson-3");
+        assert!(decoder(&extra).is_err());
+        extra.remove(0);
+        extra.last_mut().unwrap()["record"] = json!("lesson-4");
+        assert!(decoder(&extra).is_err());
         assert!(
             plan["_outline_plan"]["outline"]["promise"]
                 .as_str()

@@ -673,6 +673,7 @@ fn experiment_flags(text: &str) -> BTreeSet<(String, bool)> {
 
 #[derive(Default)]
 struct ReviewScope {
+    citations: BTreeMap<String, Vec<Source>>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
     articles: BTreeMap<String, (String, BTreeSet<String>)>,
@@ -698,6 +699,7 @@ impl ReviewScope {
             let mut local: BTreeSet<String> = planning::tokens(&promise)
                 .into_iter().map(str::to_owned).collect();
             for s in std::iter::once(&a.source).chain(&a.supporting_sources) {
+                scope.citations.entry(a.key.clone()).or_default().push(s.clone());
                 local.insert(s.symbol.clone());
                 for (path, def) in definitions.get(s.symbol.as_str()).into_iter().flatten() {
                     if *path != s.path { continue; }
@@ -715,10 +717,13 @@ impl ReviewScope {
         scope
     }
 
-    fn misplaced_input(&self, issue: &Issue) -> Option<String> {
+    fn challenge(&self, issue: &Issue) -> Option<String> {
         let (key, field) = issue.target.strip_prefix("articles.")?.split_once('.')?;
         if !matches!(field, "source" | "supporting_sources") {
             return None;
+        }
+        if let Some(reason) = self.covered_question(key, &issue.requirement) {
+            return Some(reason);
         }
         let local = self.flags.get(key)?;
         let cited = experiment_flags(&issue.requirement);
@@ -734,8 +739,50 @@ impl ReviewScope {
         None
     }
 
+    // Coverage establishes only that the excerpts are present. The reviewer
+    // must still verify their meaning before approving or requesting an edit.
+    fn covered_question(&self, key: &str, request: &str) -> Option<String> {
+        let preserve = request.contains("保留") && request.contains("无需再补")
+            && request.contains("supporting_sources");
+        let question = ["请确认", "请核实", "请核对"].iter().any(|q| {
+            request.split_once(q).is_some_and(|(_, tail)| tail.contains("是否"))
+        });
+        if !(preserve || question)
+            || ["请补", "补充", "修改", "替换", "增加", "删除", "改为", "改写", "请将"]
+                .iter().any(|edit| request.contains(edit))
+            || (!preserve && (request.contains("修订") || request.contains("收窄")))
+        {
+            return None;
+        }
+        static SPAN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:([a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+):)?([0-9]+)(?:\s*[-–—]\s*([0-9]+))?").unwrap()
+        });
+        let citations = self.citations.get(key)?;
+        let mut matched = BTreeSet::new();
+        for hit in SPAN.captures_iter(request) {
+            if hit.get(1).is_none() && hit.get(3).is_none() {
+                continue;
+            }
+            let start = hit[2].parse::<usize>().ok()?;
+            let end = hit.get(3).map_or(Some(start), |n| n.as_str().parse().ok())?;
+            let mut candidates = citations.iter().skip(usize::from(preserve)).filter(|s| {
+                s.start <= start && start <= end && end <= s.end
+                    && hit.get(1).is_none_or(|p| Path::new(&s.path).ends_with(p.as_str()))
+            });
+            let source = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            matched.insert(format!("{}:{}-{} {}", source.path, source.start, source.end, source.symbol));
+        }
+        (!matched.is_empty()).then(|| format!(
+            "{key} 已引用 {}。请核实这些行的语义，若仍有缺陷请指出具体改动，证据不足可申请补证。",
+            matched.into_iter().collect::<Vec<_>>().join("、")
+        ))
+    }
+
     fn conflicts(&self, issue: &Issue) -> bool {
-        self.misplaced_input(issue).is_some() || self.unrelated(issue)
+        self.challenge(issue).is_some() || self.unrelated(issue)
     }
 
     fn unrelated(&self, issue: &Issue) -> bool {
@@ -1171,7 +1218,7 @@ impl ReviewRound {
     }
 
     fn review_items(&self, issues: &IssueLedger) -> Vec<Value> {
-        issues.review_items(&self.current, |i| self.scope.misplaced_input(i))
+        issues.review_items(&self.current, |i| self.scope.challenge(i))
     }
 
     fn batch_issues(&self) -> IssueLedger {
@@ -1380,7 +1427,7 @@ impl ReviewRound {
         link_conditions(&mut review, draft);
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
-            if let Some(error) = review.issues.iter().find_map(|i| self.scope.misplaced_input(i)) {
+            if let Some(error) = review.issues.iter().find_map(|i| self.scope.challenge(i)) {
                 return Err(error);
             }
             if let Some(issue) = review.issues.iter().find(|i| self.scope.unrelated(i)) {
@@ -2089,6 +2136,26 @@ mod tests {
     }
 
     #[test]
+    fn detached_suggestions_never_grant_edits_or_drop_blockers() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        for field in ["options", "alternatives"] {
+            let mut receipt = json!({"status":"revise","scope":["page-0"],
+                "issues":[{"target":"articles.page-0#2","requirement":"限定问题范围"}]});
+            receipt[field] = json!([{"target":"articles.page-0#2","alternative":["articles.page-0#1"]}]);
+            let review = parse_record(&round.bind(&receipt.to_string(), &text).unwrap()).unwrap();
+            assert!(!review.approved && review.reason.contains("articles.page-0#1"));
+            assert_eq!(review.issues.len(), 1);
+            assert_eq!(review.issues[0].target, "articles.page-0.question");
+            assert!(review.issues[0].alternatives.is_empty());
+            receipt[field][0]["target"] = json!("articles.page-1#2");
+            assert!(round.bind(&receipt.to_string(), &text).is_err());
+            receipt["status"] = json!("pass");
+            assert!(serde_json::from_value::<ReviewSubmission>(receipt).is_err());
+        }
+    }
+
+    #[test]
     fn alternative_repairs_are_scoped_versioned_and_still_require_evidence() {
         let mut value = draft();
         value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
@@ -2118,6 +2185,32 @@ mod tests {
         assert!(apply(&after).is_err());
         round.fixed.insert("articles.page-0.coverage.observe".into());
         assert!(round.bind(&raw, &text).is_err());
+    }
+
+    #[test]
+    fn covered_source_question_keeps_other_repairs_pending() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["supporting_sources"] =
+            json!([{"path":"src/b.rs","symbol":"helper","start":10,"end":20}]);
+        let text = value.to_string();
+        let survey = json!({"revision":"pinned","topic":"example","format":"md","files":{}}).to_string();
+        let mut round = ReviewRound::for_survey(&text, None, Some(&survey)).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0","page-1"],"reason":"核实",
+            "issues":[{"target":"page-0#5","requirement":"请确认 1–2 和 11-13 是否纳入引用"},
+                      {"target":"page-1#5","requirement":"补充入口证据"}]}).to_string();
+        assert!(round.bind(&raw, &text).unwrap_err().contains("src/b.rs:10-20"));
+        round.prepare_correction(&raw, &text);
+        assert_eq!(round.retained.len(), 1);
+        assert_eq!(round.retained[0].target, "articles.page-1.source");
+        assert!(round.bind(&pass(&round.targets), &text).is_err());
+        let keep = "check 2（b.rs:11–13、src/b.rs:15）无需再补，请确认 supporting_sources 保留引用";
+        assert!(round.scope.covered_question("page-0", keep).is_some());
+        assert!(round.scope.covered_question("page-0", &keep.replace(":15", ":21")).is_none());
+        assert!(round.scope.covered_question("page-0", &keep.replace("b.rs:15", "a.rs:1")).is_none());
+        for request in ["请确认 11-21 是否覆盖", "请确认 11-13 是否覆盖并补充说明",
+                        "请确认 src/c.rs:11-13 是否覆盖", "请确认 12-11 是否覆盖"] {
+            assert!(round.scope.covered_question("page-0", request).is_none());
+        }
     }
 
     #[test]

@@ -270,6 +270,21 @@ fn snapshot_uncommitted(checkout: &Path, tag: &str) -> Result<Option<String>, Wo
     result
 }
 
+/// 书籍引用只固定到已提交的源码。仅当当前分支仍停在本会话的
+/// 临时快照时跳过它，保留会话后续提交及普通分支的 HEAD。
+pub(crate) fn code2book_revision(checkout: &Path) -> Result<String, WorkspaceError> {
+    let head = git(checkout, &["rev-parse", "HEAD"])?;
+    let branch = git(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if let Some(id) = branch.strip_prefix(TASK_BRANCH_PREFIX).filter(|id| safe_task_id(id)) {
+        let base = format!("{SESSION_BASE_REF}{id}");
+        let snapshot = git(checkout, &["for-each-ref", "--format=%(objectname)", &base])?;
+        if snapshot == head {
+            return git(checkout, &["rev-parse", &format!("{head}^")]);
+        }
+    }
+    Ok(head)
+}
+
 /// 任务 id 能否安全用作目录名/分支名的一段。
 fn safe_task_id(task_id: &str) -> bool {
     !task_id.is_empty()
@@ -1206,6 +1221,10 @@ mod session_workspace_tests {
         std::fs::write(r.join("new.c"), "// 未跟踪\n").unwrap();
         let status_before = git_in(r, &["status", "--porcelain"]).stdout;
         let ws = TaskWorktree::create_session_workspace(r, "ui-1-2-w3").unwrap();
+        let committed = git(r, &["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(git(&ws, &["rev-parse", "HEAD"]).unwrap(), committed);
+        assert_eq!(code2book_revision(r).unwrap(), committed);
+        assert_eq!(code2book_revision(&ws).unwrap(), committed);
         assert_eq!(std::fs::read_to_string(ws.join("main.c")).unwrap(), edited);
         assert!(!ws.join("new.c").exists(), "未跟踪文件不进快照");
         assert_eq!(git_in(r, &["status", "--porcelain"]).stdout, status_before);
