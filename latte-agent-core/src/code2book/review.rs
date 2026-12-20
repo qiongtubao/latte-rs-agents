@@ -1670,6 +1670,20 @@ mod tests {
     }
 
     #[test]
+    fn pass_scope_is_only_a_checked_echo() {
+        let text = draft().to_string();
+        let reply = |scope: Value| json!({"status":"pass","scope":scope,
+            "approved_articles":["page-0"],"reason":"核实"}).to_string();
+        let targets = ["page-0".to_string()];
+        for scope in [json!("page-0"),json!(["page-0"])] {
+            assert!(parse_review(&reply(scope), &text, Some(&targets)).is_ok());
+        }
+        for scope in [json!("all"),json!("page-1"),json!(["page-0","page-0"])] {
+            assert!(parse_review(&reply(scope), &text, Some(&targets)).is_err());
+        }
+    }
+
+    #[test]
     fn two_experiment_revisions_are_collected_separately() {
         let mut outline = draft();
         for index in [0, 3] {

@@ -53,6 +53,21 @@ const MAX_REPAIR_FUNCTION_LINES: usize = 120;
 const MAX_EVIDENCE_REQUESTS: usize = 6;
 const MAX_EVIDENCE_CANDIDATES: usize = 6;
 const MAX_SUPPORTING_SOURCES: usize = 3;
+// Bound both serialized metadata and the amount of pinned code. A short
+// call site should not cost the same as a full window during revision.
+const MAX_SUPPORTING_WINDOWS: usize = MAX_SUPPORTING_SOURCES * 2;
+const SUPPORTING_LINES: usize = MAX_SUPPORTING_SOURCES * MAX_EXCERPT;
+
+fn within_support_budget(sources: &[Source]) -> bool {
+    if sources.len() <= MAX_SUPPORTING_SOURCES {
+        return true; // Individual range diagnostics are handled separately.
+    }
+    sources.len() <= MAX_SUPPORTING_WINDOWS
+        && sources.iter().try_fold(SUPPORTING_LINES, |remaining, source| {
+            let lines = source.end.checked_sub(source.start)?.checked_add(1)?;
+            remaining.checked_sub(lines)
+        }).is_some()
+}
 const MAX_PROJECT_INTRO_CHARS: usize = 2_500;
 const DEFAULT_TOPIC: &str =
     "面向刚开始读本项目源码的读者。选一条代表性的实际操作，从入口讲到可观察的结果和边界。";
@@ -772,6 +787,8 @@ enum ReviewSuggestion {
 enum ReviewSubmission {
     Pass {
         #[serde(default)]
+        scope: Option<ReviewScope>,
+        #[serde(default)]
         resolutions: Vec<Resolution>,
         #[serde(default)]
         approved_articles: Vec<String>,
@@ -1077,11 +1094,23 @@ fn parse_review(
                 .map_err(|error| format!("审阅回执必须是单个 JSON 对象：{error}"))?;
             match submission {
                 ReviewSubmission::Pass {
+                    scope,
                     resolutions: resolved,
                     approved_articles: ids,
                     reason,
                     withdraw: items,
                 } => {
+                    // Scope is only an echo. Never use it to grant approval.
+                    if let Some(scope) = scope {
+                        let same = match scope {
+                            ReviewScope::All(key) => key != "all" && ids == [key],
+                            ReviewScope::Articles(keys) => keys.len() == ids.len()
+                                && keys.iter().collect::<BTreeSet<_>>() == ids.iter().collect(),
+                        };
+                        if !same {
+                            return Err("pass 的 scope 与 approved_articles 不一致".into());
+                        }
+                    }
                     approved_articles = ids;
                     resolutions = resolved;
                     withdraw = items;
@@ -2682,7 +2711,7 @@ impl OutlineReview {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
         Ok(Some(format!(
-            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号。标题和问题不用尖括号，实验条件和观察允许源码运算符。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断问题（每项修改 target 或其 alternatives 之一，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号。标题和问题不用尖括号，实验条件和观察允许源码运算符。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断问题（每项修改 target 或其 alternatives 之一，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {SUPPORTING_LINES} 行、{MAX_SUPPORTING_WINDOWS} 个片段，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             input,
@@ -2963,7 +2992,9 @@ impl OutlineReview {
         if !structural
             && (patches.is_empty() || self.gap_repair.is_none() && patches.len() != scope.len())
         {
-            return Err("补丁缺少待修文章".into());
+            let missing = scope.iter().filter(|key| !patches.contains_key(*key))
+                .map(String::as_str).collect::<Vec<_>>();
+            return Err(format!("补丁缺少待修文章：{}", missing.join("、")));
         }
         let changed = patches
             .keys()
@@ -3042,12 +3073,13 @@ impl OutlineReview {
                     // conflicting replacement. Never drop an old window to fit.
                     let primary = edit.source.as_ref().unwrap_or(&article.source);
                     if !edit.add_sources.is_empty() {
-                        let echo = replacement.iter().map(Source::citation)
-                            .eq(article.supporting_sources.iter().map(Source::citation));
+                        let preserves = article.supporting_sources.iter().all(|old| {
+                            std::iter::once(primary).chain(replacement).any(|s| s.covers_citation(old))
+                        });
                         let covered = |extra: &Source| std::iter::once(primary).chain(replacement)
                             .any(|s| s.covers_citation(extra));
                         if structural || self.gap_repair.is_some()
-                            || (!echo && !edit.add_sources.iter().all(covered))
+                            || (!preserves && !edit.add_sources.iter().all(covered))
                         {
                             return Err("add_sources 与 supporting_sources 不能同时使用".into());
                         }
@@ -3086,11 +3118,11 @@ impl OutlineReview {
                         .supporting_sources
                         .take()
                         .unwrap_or_else(|| article.supporting_sources.clone());
-                    for addition in edit.add_sources {
-                        if !sources.iter().any(|old| old.citation() == addition.citation()) {
-                            sources.push(addition);
-                        }
-                    }
+                    append_uncovered(
+                        edit.source.as_ref().unwrap_or(&article.source),
+                        &mut sources,
+                        edit.add_sources,
+                    );
                     edit.supporting_sources = Some(sources);
                 }
                 if !structural && self.citation_repair.is_none() && self.gap_repair.is_none() {
@@ -3127,8 +3159,8 @@ impl OutlineReview {
                     }
                 }
                 if let Some(sources) = &mut edit.supporting_sources {
-                    if sources.len() <= MAX_SUPPORTING_SOURCES {
-                        let mut slots = MAX_SUPPORTING_SOURCES - sources.len();
+                    if sources.len() <= MAX_SUPPORTING_WINDOWS {
+                        let mut slots = MAX_SUPPORTING_WINDOWS - sources.len();
                         *sources = std::mem::take(sources).into_iter().flat_map(|source| {
                             let parts = supporting_windows(cwd, survey, source, slots + 1);
                             slots -= parts.len() - 1;
@@ -4096,7 +4128,7 @@ fn compact(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
-// Accept only a redundant object closer just after a completed item in a
+// Accept redundant closers just after a completed item in a
 // top-level patch array. Never complete truncated input or repair verdicts.
 // A valid typed patch still has to pass scope, source and experiment checks.
 fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -4104,6 +4136,29 @@ fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> 
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
+    // A streaming writer can close the articles envelope between two
+    // complete rows. Only remove that boundary when the entire remainder
+    // parses as keyed rows with its own final array and object closers.
+    let mut stream = serde_json::Deserializer::from_str(raw).into_iter::<Value>();
+    if let Some(Ok(Value::Object(first))) = stream.next() {
+        let (prefix, tail) = raw.split_at(stream.byte_offset());
+        if first.len() == 1 && first.get("articles").and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+            && tail.trim_start().strip_prefix(',').is_some_and(|s| s.trim_start().starts_with('{'))
+        {
+            if let Some(open) = prefix.strip_suffix('}').and_then(|s| s.trim_end().strip_suffix(']')) {
+                let joined = format!("{open}{tail}");
+                if let Ok(Value::Object(candidate)) = serde_json::from_str(&joined) {
+                    if candidate.len() == 1 && candidate.get("articles").and_then(Value::as_array).is_some_and(|rows| {
+                        rows.iter().all(|row| row.get("key").is_some_and(Value::is_string))
+                    }) {
+                        return serde_json::from_str(&joined).map_err(|e| e.to_string());
+                    }
+                }
+            }
+        }
+        return Err(error);
+    }
     let mut stack = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -4298,6 +4353,16 @@ fn graph_definitions(path: &str, symbol: &str, graph: &Value) -> Vec<Definition>
             (span.start > 0 && span.start <= span.end).then_some(span)
         })
         .collect()
+}
+
+// A reviewer may point to a narrower call inside an existing excerpt.
+// Repeating that range must neither spend budget nor count as progress.
+fn append_uncovered(primary: &Source, sources: &mut Vec<Source>, additions: Vec<Source>) {
+    for addition in additions {
+        if !std::iter::once(primary).chain(sources.iter()).any(|s| s.covers_citation(&addition)) {
+            sources.push(addition);
+        }
+    }
 }
 
 fn promoted_sources(article: &Article, primary: &Source) -> Option<Vec<Source>> {
@@ -5249,9 +5314,9 @@ fn validate_outline_structure(
                 };
                 check("/source", "source", &mut article.source);
                 let count = article.supporting_sources.len();
-                if count > MAX_SUPPORTING_SOURCES && !planning::verified_extension(cwd, survey, article) {
+                if !within_support_budget(&article.supporting_sources) && !planning::verified_extension(cwd, survey, article) {
                     report(row, "/supporting_sources", format!(
-                        "文章 {id} 的 supporting_sources 有 {count} 处，最多 {MAX_SUPPORTING_SOURCES} 处，请保留必要调用点或拆篇"
+                        "文章 {id} 的 supporting_sources 有 {count} 处，最多 {MAX_SUPPORTING_WINDOWS} 个片段且合计不超过 {SUPPORTING_LINES} 行，请保留必要调用点或拆篇"
                     ));
                 } else {
                     for (i, source) in article.supporting_sources.iter_mut().enumerate() {
@@ -6700,6 +6765,22 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn rejoin_complete_keyed_patch_rows_only() {
+        let raw = r#"{"articles":[{"key":"a","coverage":{"observe":"文本 ]}, {"}}]},{"key":"b"}]}"#;
+        let patch = decode_patch::<Value>(raw).unwrap();
+        assert_eq!(patch["articles"][1]["key"], "b");
+        assert_eq!(patch["articles"][0]["coverage"]["observe"], "文本 ]}, {");
+        for bad in [
+            r#"{"articles":[{"key":"a"}]},{"key":"b"}"#,
+            r#"{"articles":[{"key":"a"}]},{"articles":[{"key":"b"}]}"#,
+            r#"{"articles":[{"key":"a"}]},{"title":"b"}]}"#,
+            r#"{"articles":[{"key":"a"}]},{"key":"b"}],"title":"other"}"#,
+        ] {
+            assert!(decode_patch::<Value>(bad).is_err());
+        }
+    }
+
+    #[test]
     fn repair_only_extra_patch_item_closers_and_preserve_quoted_text() {
         let raw = r#"{"articles":[{"key":"一","coverage":{"observe":"包含 \"}}, 文本"}}},{"key":"二"}},{"key":"三"}]}"#;
         assert!(decode::<Value>(raw).is_err());
@@ -7311,6 +7392,38 @@ mod outline_repair_tests {
                 Some(&result.to_string()), &mut replay).await.unwrap();
             assert_eq!(result, json!(replay));
         }
+    }
+
+    #[test]
+    fn replaying_nested_calls_does_not_spend_support_budget() {
+        let span = |symbol: &str, start, end| Source {
+            path: "entry.c".into(), symbol: symbol.into(), start, end, definition: None,
+        };
+        let primary = span("entry", 1, 24);
+        let mut sources = vec![span("fast", 315, 338), span("arena", 144, 163), span("exit", 2799, 2822)];
+        let before = sources.clone();
+        append_uncovered(&primary, &mut sources, vec![
+            span("arena", 161, 163), span("arena", 149, 163), span("entry", 1, 3),
+        ]);
+        assert_eq!(sources, before);
+        append_uncovered(&primary, &mut sources, vec![
+            span("arena", 161, 164), span("other", 161, 163), span("entry", 3, 1),
+        ]);
+        assert_eq!(sources.len(), 6);
+    }
+
+    #[test]
+    fn short_support_windows_share_the_original_line_budget() {
+        let mut sources = vec![Source {path:"src/lib.rs".into(), symbol:"call".into(),
+            start:1, end:12, definition:None}; 6];
+        assert!(within_support_budget(&sources));
+        sources[0].end += 1;
+        assert!(!within_support_budget(&sources));
+        sources[0].end = usize::MAX;
+        assert!(!within_support_budget(&sources));
+        sources[0].end = 1;
+        sources.push(sources[0].clone());
+        assert!(!within_support_budget(&sources));
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub(crate) fn citation_review(
         if n >= 24
             || !key(&article.key)
             || !keys.insert(&article.key)
-            || article.supporting_sources.len() > MAX_SUPPORTING_SOURCES
+            || !within_support_budget(&article.supporting_sources)
         {
             return None;
         }
