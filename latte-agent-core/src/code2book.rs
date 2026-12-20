@@ -357,6 +357,8 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) replaces_invalid: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     issues: Vec<Issue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -792,7 +794,7 @@ impl ReviewRetry {
     pub(crate) fn check(&self, draft: &str, bound: &str) -> Result<(), String> {
         if matches!(self, Self::Revision) {
             let review = outline_review_for(draft, bound).ok_or("补交的回执与草稿不匹配")?;
-            if review.approved() || review.needs_evidence() {
+            if review.approved() || (review.needs_evidence() && review.issues.is_empty()) {
                 return Err(
                     "上次明确要求修订，补交格式不能撤销该结论。请保留 revise 并补全 scope。".into(),
                 );
@@ -1178,6 +1180,7 @@ fn parse_review(
         }
     }
     let review = OutlineReview {
+        replaces_invalid: false,
         issues,
         resolutions,
         ledger: None,
@@ -2061,6 +2064,23 @@ pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
         }
         if edited.iter().all(|key| ledger.approved(key) && !scope.contains(key)) {
             return issues.verify(&review.resolutions).is_ok();
+        }
+        // A batched rejection stops the scan. Articles never reached in
+        // this scan are not failed edits, and cannot supply progress either.
+        fn owner(target: &str) -> Option<&str> {
+            target.strip_prefix("articles.")?.split_once('.').map(|(key, _)| key)
+        }
+        if ledger.open().iter().any(|key| ledger.pending_review(key))
+            && issues.batch_progress(
+                &review.issues,
+                &review.resolutions,
+                |target| owner(target).is_some_and(|key| {
+                    edited.iter().any(|k| k == key) && ledger.approved(key)
+                }),
+                |target| owner(target).is_some_and(|key| ledger.pending_review(key)),
+            )
+        {
+            return true;
         }
         // New fields on a still-blocked article do not erase verified
         // progress on its siblings. No omitted decisions or swapped issues.

@@ -761,17 +761,18 @@ pub(super) async fn loop_decision(
         .as_deref()
         .and_then(|m| parse_progress_metric(last_output, m));
     let metric_prev = previous.metric;
-    let narrowed = wf.name == "book_outline"
-        && step.id == "review"
-        && vars
-            .get("outline_draft")
-            .is_some_and(|draft| crate::code2book::review_narrowed(draft, last_output));
-    let next = if narrowed {
-        previous.passed()
-    } else {
-        previous
+    let draft = vars.get("outline_draft")
+        .filter(|_| wf.name == "book_outline" && step.id == "review");
+    let narrowed = draft.is_some_and(|d| crate::code2book::review_narrowed(d, last_output));
+    let mut next = if narrowed { previous.passed() } else { previous }.rejected(metric_now);
+    // Correcting an invalid receipt on the same draft is not another
+    // failed writer attempt. Keep the cumulative safety ceiling intact.
+    if !narrowed && previous.iters > 0 && draft
+        .and_then(|d| crate::code2book::outline_review_for(d, last_output))
+        .is_some_and(|r| r.replaces_invalid)
+    {
+        next.iters = previous.iters;
     }
-    .rejected(metric_now);
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);
     // Across separate successful cycles, keep the same absolute ceiling as

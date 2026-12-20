@@ -107,6 +107,10 @@ impl Ledger {
             .collect()
     }
 
+    pub(crate) fn pending_review(&self, key: &str) -> bool {
+        self.0.get(key).is_some_and(|item| item.status == Status::Pending)
+    }
+
     pub(crate) fn approved(&self, key: &str) -> bool {
         self.0
             .get(key)
@@ -204,6 +208,10 @@ impl IssueLedger {
         self.0.iter().map(|change| change.issue.target.as_str())
     }
 
+    pub(crate) fn target(&self, id: usize) -> Option<&str> {
+        self.0.iter().find(|change| change.id == id).map(|change| change.issue.target.as_str())
+    }
+
     // Projections keep the original IDs even when a batch has gaps.
     pub(crate) fn projected(&self, include: impl Fn(&str) -> bool) -> Self {
         Self(self.0.iter().filter(|change| include(&change.issue.target)).cloned().collect())
@@ -298,6 +306,33 @@ impl IssueLedger {
         Ok(!targets.is_empty() && targets.len() < prior.len() && targets.is_subset(&prior)
             && latest.filter(|e| !targets.contains(e.issue.target.as_str()))
                 .all(|e| !pending.contains(&e.id)))
+    }
+
+    // Credit only a completed item from the latest patch. Findings from
+    // untouched batches remain open, while reviewed ones must be accounted for.
+    pub(crate) fn batch_progress(
+        &self,
+        issues: &[Issue],
+        resolutions: &[Resolution],
+        completed: impl Fn(&str) -> bool,
+        deferred: impl Fn(&str) -> bool,
+    ) -> bool {
+        let Some(batch) = self.0.last().map(|e| e.batch).filter(|b| *b != 0) else {
+            return false;
+        };
+        let Ok(pending) = self.pending(resolutions) else { return false };
+        let mut closed = false;
+        for change in &self.0 {
+            let target = &change.issue.target;
+            if pending.contains(&change.id) {
+                if !deferred(target) && !issues.iter().any(|issue| issue.target == *target) {
+                    return false;
+                }
+            } else if change.batch == batch && completed(target) {
+                closed = true;
+            }
+        }
+        closed
     }
 
     // A smaller article batch may add checks to a still-open item. Require

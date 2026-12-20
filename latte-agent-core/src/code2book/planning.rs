@@ -2422,6 +2422,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         return None;
     }
     Some(OutlineReview {
+        replaces_invalid: false,
         issues: vec![],
         resolutions: vec![],
         ledger: None,
@@ -3406,6 +3407,7 @@ mod tests {
         revise["issues"].as_array_mut().unwrap().remove(0);
         revise["approved_articles"] = json!(["cache"]);
         let bound = resumed.bind(&revise.to_string(), &draft).unwrap();
+        assert!(outline_review_for(&draft, &bound).unwrap().replaces_invalid);
         assert_eq!(outline_review_for(&draft, &bound).unwrap().issues.len(), 1);
         // Corrections need not echo the original text. The effective
         // receipt still has to cover the retained issue in its scope.
