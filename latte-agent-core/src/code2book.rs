@@ -1859,6 +1859,61 @@ async fn supplement_review_evidence(
     Ok(())
 }
 
+// Challenge only explicit claims about the end of the primary snippet.
+// An inconsistent receipt must go back to review, never become an approval.
+fn check_excerpt_end(draft: &str, issues: &[Issue], evidence: &Value) -> Result<(), String> {
+    static END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:片段|引文|代码段)(?:仅|只)?(?:止于|显示到|提供到|截断于)\s*第?\s*([0-9]+)\s*行",
+        )
+        .unwrap()
+    });
+    for issue in issues {
+        let Some(key) = issue
+            .target
+            .strip_prefix("articles.")
+            .and_then(|s| s.strip_suffix(".source"))
+        else {
+            continue;
+        };
+        let Some(hit) = END.captures(&issue.requirement) else {
+            continue;
+        };
+        let Ok(line) = hit[1].parse::<usize>() else {
+            continue;
+        };
+        let outline: Outline = decode(draft)?;
+        let Some(article) = outline_articles(&outline).find(|a| a.key == key) else {
+            continue;
+        };
+        let source = &article.source;
+        let item = &evidence[key];
+        let Some(code) = item["code"].as_array() else {
+            continue;
+        };
+        let Ok(shown) = Source::deserialize(&item["source"]) else {
+            continue;
+        };
+        if shown.citation() != source.citation()
+            || !(source.start..source.end).contains(&line)
+            || source.end - source.start >= MAX_EXCERPT
+            || code.len() != source.end - source.start + 1
+            || !code.iter().all(Value::is_string)
+        {
+            continue;
+        }
+        let next = code[line - source.start + 1].as_str().unwrap();
+        return Err(format!(
+            "文章 {key} 的主引文实际覆盖 {}–{} 行，第 {} 行为 {}。请重新核对截断判断，若缺少其他位置的证据请明确请求补证。",
+            source.start,
+            source.end,
+            line + 1,
+            next.chars().take(100).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_outline_approval_evidence(
     draft: &str,
     approval: &str,
@@ -1870,9 +1925,11 @@ pub(crate) fn validate_outline_approval_evidence(
     if review.approved() && !disputed_lines(draft, &review.reason)?.is_empty() {
         return Err("审阅回执仍指出当前大纲的行号错误，需修订后重新审阅".into());
     }
+    let evidence = evidence.map(decode::<Value>).transpose()?;
+    if let Some(items) = &evidence {
+        check_excerpt_end(draft, &review.issues, items)?;
+    }
     let evidence = evidence
-        .map(decode::<Value>)
-        .transpose()?
         .filter(|value| value["$supplement_version"] == json!(outline_version(draft)))
         .unwrap_or_default();
     let mut pending = review_evidence::restore_pending(
@@ -3661,6 +3718,10 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     Ok(value)
 }
 
+fn fits_board_title(id: &str, title: &str) -> bool {
+    id.len() + title.chars().count() + 3 <= 80
+}
+
 fn outline_prose(text: String) -> String {
     text.replace("->", "→").replace("<=", "≤").replace(">=", "≥")
 }
@@ -4598,7 +4659,7 @@ fn validate_outline_structure(
                         format!("文章 key {id} 无效或重复，需要唯一的小写 ASCII key"),
                     );
                 }
-                if id.len() + article.title.chars().count() + 3 > 80 {
+                if !fits_board_title(id, &article.title) {
                     report(
                         row,
                         "/title",

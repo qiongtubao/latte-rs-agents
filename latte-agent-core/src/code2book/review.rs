@@ -999,6 +999,27 @@ mod tests {
     }
 
     #[test]
+    fn primary_excerpt_end_requires_matching_complete_evidence() {
+        let mut book = draft();
+        let source = json!({"path":"src/a.rs","symbol":"entry","start":421,"end":423});
+        book["parts"][0]["chapters"][0]["articles"][0]["source"] = source.clone();
+        let draft = book.to_string();
+        let issue = Issue {
+            target: "articles.page-0.source".into(),
+            requirement: "固定片段止于第 422 行，需补充返回值".into(),
+        };
+        let mut evidence =
+            json!({"page-0":{"source":source,"code":["fn entry() {","  run();","}"]}});
+        let check = |items: &Value| check_excerpt_end(&draft, std::slice::from_ref(&issue), items);
+        assert!(check(&evidence).unwrap_err().contains("423 行为 }"));
+        evidence["page-0"]["source"]["symbol"] = json!("another");
+        assert!(check(&evidence).is_ok());
+        evidence["page-0"]["source"] = source;
+        evidence["page-0"]["code"].as_array_mut().unwrap().pop();
+        assert!(check(&evidence).is_ok());
+    }
+
+    #[test]
     fn locked_experiment_cannot_be_redirected_to_a_title() {
         let text = draft().to_string();
         for target in ["articles.page-0#7", "articles.page-0.title"] {

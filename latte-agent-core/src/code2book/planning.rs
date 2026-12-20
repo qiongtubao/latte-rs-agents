@@ -2922,6 +2922,13 @@ mod tests {
         assert!(articles[1]["source"]["start"].as_u64().unwrap() > 1);
         assert_eq!(articles[2]["after"], json!(["lesson-2"]));
         assert_eq!(articles[2]["title"], "检查第4步");
+        let mut verbose = rows.clone();
+        verbose[0]["title"] = json!("长".repeat(70));
+        let short = decoder(&verbose).unwrap();
+        let short = &short["_outline_plan"]["outline"]["parts"][0]["chapters"][0]["articles"][2];
+        assert_eq!(short["title"], "跟踪 step2 的调用路径");
+        assert_eq!(short["question"], articles[2]["question"]);
+        assert_eq!(short["source"], articles[2]["source"]);
         assert!(decoder(&rows[1..]).is_err());
         for extra in [
             rows[0].clone(),

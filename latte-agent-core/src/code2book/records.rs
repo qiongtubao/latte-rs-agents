@@ -65,7 +65,15 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
                 _ => (row["key"].as_str().unwrap(), "question"),
             };
             let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
-            row["title"] = json!(graph_copy(&item.title, false));
+            let mut title = graph_copy(&item.title, false);
+            if field == "question" && !fits_board_title(id, &title) {
+                let caller = row["source"]["symbol"].as_str().ok_or_else(|| "缺少调用者".to_owned())?;
+                title = format!("跟踪 {caller} 的调用路径");
+                if !fits_board_title(id, &title) {
+                    title = format!("第 {} 篇的调用路径", id.trim_start_matches("lesson-"));
+                }
+            }
+            row["title"] = json!(title);
             row[field] = json!(graph_copy(&item.text, field == "question"));
         }
         if !copy.is_empty() {
