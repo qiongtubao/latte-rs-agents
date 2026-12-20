@@ -18,10 +18,32 @@ fn complete_records(base: &Value, incoming: &Value, decode: &RecordDecoder) -> O
     }
     let old = base.get("records")?.as_array()?;
     let new = incoming.get("records")?.as_array()?;
-    if old.is_empty() || new.is_empty() || old.len() + new.len() > 74 {
+    if old.is_empty() || new.is_empty() || old.len() > 74 || new.len() > 74 {
         return None;
     }
-    let rows = old.iter().chain(new).cloned().collect::<Vec<_>>();
+    // A malformed JSONL row is staged as raw text. Only replace that slot
+    // when its leading record id is intact and the retry names the same id.
+    let mut rows = old.clone();
+    for row in new {
+        let id = row.get("record")?.as_str()?;
+        let mut slots = rows.iter_mut().filter(|old| {
+            let Some(line) = old.as_str() else { return false };
+            let Some(rest) = line.strip_prefix('{')
+                .and_then(|s| s.trim_start().strip_prefix(r#""record""#))
+                .and_then(|s| s.trim_start().strip_prefix(':'))
+            else { return false };
+            let mut ids = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            matches!(ids.next(), Some(Ok(found)) if found == id)
+                && rest[ids.byte_offset()..].trim_start().starts_with(',')
+        });
+        if let Some(slot) = slots.next() {
+            if slots.next().is_some() { return None; }
+            *slot = row.clone();
+        } else {
+            if rows.len() >= 74 { return None; }
+            rows.push(row.clone());
+        }
+    }
     decode(&rows).ok()?;
     Some(json!({"records":rows}))
 }
@@ -1305,6 +1327,16 @@ mod tests {
             )
             .is_none()
         );
+        let broken = format!(r#"{part}
+{{"record":"ch-2","title":"正文 "引号"}}"#);
+        let staged = record_batch(&broken).unwrap();
+        assert!(complete_records(&staged, &record_batch(part).unwrap(), decode).is_none());
+        let mut retry = session("");
+        retry.require_records = true;
+        retry.record_decoder = Some(decode.clone());
+        assert!(retry.submit(&broken, false).is_err());
+        let repaired = retry.submit(chapter, false).unwrap();
+        assert!(repaired.contains("保留原题") && repaired.contains("补充章节"));
         let merged = s.submit(chapter, false).unwrap();
         assert!(merged.contains("保留原题") && merged.contains("补充章节"));
     }

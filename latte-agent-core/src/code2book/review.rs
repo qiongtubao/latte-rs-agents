@@ -781,6 +781,11 @@ impl ReviewScope {
         if !matches!(field, "source" | "supporting_sources") {
             return None;
         }
+        if field == "source" {
+            if let Some(reason) = self.disputed_range(key, &issue.requirement) {
+                return Some(reason);
+            }
+        }
         if let Some(reason) = self.covered_question(key, &issue.requirement) {
             return Some(reason);
         }
@@ -800,6 +805,25 @@ impl ReviewScope {
 
     // Coverage establishes only that the excerpts are present. The reviewer
     // must still verify their meaning before approving or requesting an edit.
+    // Challenge only an explicit claim of absent lines, never an opinion
+    // about their meaning. The reviewer must still resolve the finding.
+    fn disputed_range(&self, key: &str, request: &str) -> Option<String> {
+        static MISSING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:未含|未覆盖|未包含|没有覆盖|不包含)\s*(?:第\s*)?(?:([a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+):)?([0-9]+)\s*[-–—]\s*([0-9]+)").unwrap()
+        });
+        let source = self.citations.get(key)?.first()?;
+        let hit = MISSING.captures(request)?;
+        if hit.get(1).is_some_and(|p| !Path::new(&source.path).ends_with(p.as_str())) {
+            return None;
+        }
+        let start = hit[2].parse::<usize>().ok()?;
+        let end = hit[3].parse::<usize>().ok()?;
+        (source.start <= start && start <= end && end <= source.end).then(|| format!(
+            "{key} 主引文 {}:{}-{} 已包含 {start}-{end}。请复核具体缺失内容或需要的其他行段。",
+            source.path, source.start, source.end
+        ))
+    }
+
     fn covered_question(&self, key: &str, request: &str) -> Option<String> {
         let preserve = request.contains("保留") && request.contains("无需再补")
             && request.contains("supporting_sources");
@@ -2341,6 +2365,12 @@ mod tests {
         assert_eq!(round.retained.len(), 1);
         assert_eq!(round.retained[0].target, "articles.page-1.source");
         assert!(round.bind(&pass(&round.targets), &text).is_err());
+        let disputed = |text| round.scope.disputed_range("page-0", text).is_some();
+        assert!(disputed("source 未覆盖 1–2 行"));
+        assert!(!disputed("source 未含 1-200 行"));
+        assert!(!disputed("source 未含 b.rs:1-2"));
+        assert!(!disputed("source 未含 11-13"));
+        assert!(!disputed("1-2 行未覆盖后续分支"));
         let keep = "check 2（b.rs:11–13、src/b.rs:15）无需再补，请确认 supporting_sources 保留引用";
         assert!(round.scope.covered_question("page-0", keep).is_some());
         assert!(round.scope.covered_question("page-0", &keep.replace(":15", ":21")).is_none());
