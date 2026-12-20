@@ -597,6 +597,9 @@ impl Session {
         }
         if patch.is_none() {
             if let (Some(keys), Some(incoming)) = (&self.correction_keys, &mut value) {
+                if crate::code2book::records::nest_coverage(incoming) {
+                    text = incoming.to_string();
+                }
                 if let Some(merged) = self.candidate.merge_article_correction(keys, incoming) {
                     // Prefer a complete, valid replacement. For a retry listing
                     // every key, only recover omitted fields if the resulting
@@ -1116,6 +1119,20 @@ mod tests {
         let accepted: Value =
             serde_json::from_str(&output.submit(&full.to_string(), false).unwrap()).unwrap();
         assert_eq!(accepted, full);
+    }
+
+    #[test]
+    fn article_retries_use_the_same_coverage_paths_as_experiment_batches() {
+        let mut output = session("");
+        output.correction_keys = Some(vec!["entry".into()]);
+        let raw = json!({"articles":[{"key":"entry","question":"Q","observe":"O"}]});
+        let accepted: Value = serde_json::from_str(&output.submit(&raw.to_string(), false).unwrap()).unwrap();
+        assert_eq!(accepted, json!({"articles":[{"key":"entry","question":"Q","coverage":{"observe":"O"}}]}));
+        assert_eq!(output.candidate.value, Some(accepted));
+        let mut conflict = json!({"articles":[{"key":"entry","observe":"A","coverage":{"observe":"B"}}]});
+        assert!(!crate::code2book::records::nest_coverage(&mut conflict));
+        assert_eq!(conflict["articles"][0]["observe"], "A");
+        assert_eq!(conflict["articles"][0]["coverage"]["observe"], "B");
     }
 
     #[test]

@@ -384,25 +384,24 @@ fn plain_inline(text: &str) -> String {
     text.replace('`', "")
 }
 
-// Models sometimes put contrast beside coverage. Move only unambiguous
-// fields before staging, so patch pointers and persisted responses agree.
-pub(crate) fn normalize_batch(batch: &mut Value) {
+// Stage aliases before merging corrections so a retry cannot leave a
+// stale top-level value behind. Conflicts stay visible to strict decoding.
+pub(crate) fn nest_coverage(batch: &mut Value) -> bool {
     let Some(rows) = batch.get_mut("articles").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
+    let mut changed = false;
     for row in rows {
-        let Some(fields) = row.as_object_mut() else {
-            continue;
-        };
-        for key in ["contrast", "case_id"] {
-            if fields
-                .get("coverage")
-                .and_then(Value::as_object)
-                .is_some_and(|c| !c.contains_key(key))
-            {
-                if let Some(value) = fields.remove(key) {
-                    fields.get_mut("coverage").unwrap()[key] = value;
-                }
+        let Some(fields) = row.as_object_mut() else { continue };
+        for key in ["condition", "observe", "contrast", "case_id", "stages"] {
+            if !fields.contains_key(key) || fields.get("coverage").is_some_and(|c| {
+                !c.is_object() || c.get(key).is_some()
+            }) {
+                continue;
+            }
+            if let Some(value) = fields.remove(key) {
+                fields.entry("coverage").or_insert_with(|| json!({}))[key] = value;
+                changed = true;
             }
         }
         if fields
@@ -413,8 +412,19 @@ pub(crate) fn normalize_batch(batch: &mut Value) {
         {
             if let Some(id) = fields.remove("contrast_case_id") {
                 fields.get_mut("coverage").unwrap()["contrast"]["case_id"] = id;
+                changed = true;
             }
         }
+    }
+    changed
+}
+
+pub(crate) fn normalize_batch(batch: &mut Value) {
+    nest_coverage(batch);
+    let Some(rows) = batch.get_mut("articles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
         for path in ["/coverage", "/coverage/contrast"] {
             if let Some(side) = row.pointer_mut(path).and_then(Value::as_object_mut) {
                 for key in ["condition", "observe"] {
