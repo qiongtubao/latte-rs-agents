@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+fn overlay(dst: &mut Value, changes: Value) {
+    match (dst, changes) {
+        (Value::Object(dst), Value::Object(changes)) => {
+            for (key, value) in changes {
+                overlay(dst.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (dst, value) => *dst = value,
+    }
+}
+
 /// Merge only object members explicitly supplied by the author. Arrays have
 /// no implicit identity, so editing one requires an explicit replacement.
 /// Deserialize the whole result to enforce the domain's types and unknown-key
@@ -14,16 +25,6 @@ pub(crate) fn merge_fields<T: Serialize + DeserializeOwned>(
     changes: Value,
     normalize: impl FnOnce(&mut Value),
 ) -> Result<T, String> {
-    fn overlay(dst: &mut Value, changes: Value) {
-        match (dst, changes) {
-            (Value::Object(dst), Value::Object(changes)) => {
-                for (key, value) in changes {
-                    overlay(dst.entry(key).or_insert(Value::Null), value);
-                }
-            }
-            (dst, value) => *dst = value,
-        }
-    }
     if !changes.is_object() {
         return Err("字段补丁必须为对象".into());
     }
@@ -129,6 +130,41 @@ impl Candidate {
             *merged.pointer_mut(path).ok_or("原结果中不存在修订字段")? = value.clone();
         }
         Ok(merged)
+    }
+
+    // A scoped review declares the only stable identities in this array.
+    // Stage edits in memory; the ordinary domain validator still checks the
+    // entire patch. Structural changes and full resubmissions stand alone.
+    pub(super) fn merge_article_correction(&self, keys: &[String], incoming: &Value) -> Option<Value> {
+        fn rows<'a>(value: &'a Value, keys: &[String]) -> Option<&'a Vec<Value>> {
+            if !value.as_object()?.keys().all(|k| k=="articles" || k=="insertions" && value[k]==serde_json::json!([])) {
+                return None;
+            }
+            let articles = value.get("articles")?.as_array()?;
+            let mut seen = BTreeSet::new();
+            for row in articles {
+                let key = row.get("key")?.as_str()?;
+                if !keys.iter().any(|k| k == key) || !seen.insert(key) { return None; }
+            }
+            Some(articles)
+        }
+        let changes = rows(incoming, keys)?;
+        if changes.is_empty() || changes.len() >= keys.len() { return None; }
+        let mut articles = rows(self.value.as_ref()?, keys)?.clone();
+        for change in changes {
+            let Some(row) = articles.iter_mut().find(|row| row["key"] == change["key"]) else {
+                articles.push(change.clone());
+                continue;
+            };
+            for (field, value) in change.as_object()? {
+                if field == "coverage" {
+                    overlay(&mut row[field], value.clone());
+                } else {
+                    row[field] = value.clone();
+                }
+            }
+        }
+        Some(serde_json::json!({"articles":articles}))
     }
 
     pub(super) fn stage(

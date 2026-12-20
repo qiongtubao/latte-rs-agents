@@ -13,6 +13,7 @@ use crate::workflow::WorkflowRunContext;
 use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 mod review;
+mod prose;
 mod review_evidence;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
@@ -1510,8 +1511,8 @@ async fn fetch_review_evidence(
             end: lines.end,
             definition: None,
         };
-        // A wide range is a definition hint only. Never return arbitrary
-        // adjacent code or count an unrelated call as the requested body.
+        // A long range can name an exact slice inside one definition or
+        // enclose the entire definition. Never cross a function boundary.
         if lines.end.saturating_sub(lines.start) >= MAX_EXCERPT {
             if lines.start == 0 || lines.end - lines.start >= MAX_REPAIR_FUNCTION_LINES {
                 return Err("请求超出函数取证限制".into());
@@ -1520,17 +1521,17 @@ async fn fetch_review_evidence(
             let mut matching = sites.iter().filter(|site| {
                 site.kind == Kind::Definition
                     && site.name == request.symbol
-                    && lines.start <= site.start
-                    && site.end <= lines.end
+                    && ((lines.start <= site.start && site.end <= lines.end)
+                        || (site.start <= lines.start && lines.end <= site.end))
             });
             let site = matching
                 .next()
                 .filter(|_| matching.next().is_none())
                 .ok_or_else(|| {
-                    format!("长行段未覆盖唯一完整定义，请仅提交符号或指定最多 {MAX_EXCERPT} 行")
+                    format!("长行段未能定位唯一函数体，请仅提交符号或指定最多 {MAX_EXCERPT} 行")
                 })?;
-            source.start = site.start;
-            source.end = site.end.min(site.start + MAX_EXCERPT - 1);
+            source.start = lines.start.max(site.start);
+            source.end = lines.end.min(site.end).min(source.start + MAX_EXCERPT - 1);
             source.definition = Some(Definition {
                 start: site.start,
                 end: site.end,
@@ -1592,7 +1593,7 @@ fn review_windows(
     let mut end = source.end;
     if request.lines.as_ref().is_none_or(|l| l.end.saturating_sub(l.start) >= MAX_EXCERPT) {
         if let Some(span) = &source.definition {
-            end = span.end
+            end = request.lines.as_ref().map_or(span.end, |lines| lines.end.min(span.end));
         }
     }
     let limit = end.min(source.start + MAX_REPAIR_FUNCTION_LINES - 1);
@@ -1696,7 +1697,7 @@ async fn supplement_review_evidence(
                 if let Some(lines) = &request.lines {
                     if lines.end.saturating_sub(lines.start) >= MAX_EXCERPT {
                         if let Some(span) = &source.definition {
-                            notes.push(format!("{} 的 {} 按固定版本唯一定义 {}–{} 行分段提供。", request.article, request.symbol, span.start, span.end));
+                            notes.push(format!("{} 的 {} 已按固定版本函数边界将 {}–{} 行分段取证。", request.article, request.symbol, source.start, span.end.min(lines.end)));
                         }
                     } else if source.end < lines.end {
                         notes.push(format!(
@@ -2140,6 +2141,13 @@ impl OutlineReview {
         Some(keys.into_iter().collect())
     }
 
+    pub(crate) fn correction_keys(&self) -> Option<Vec<String>> {
+        if self.gap_repair.is_some() || self.citation_repair.is_some() || self.approved || self.evidence_only {
+            return None;
+        }
+        self.article_scope().filter(|keys| keys.len() > 1)
+    }
+
     fn repair_keys(&self, outline: &Outline) -> Vec<String> {
         self.article_scope().unwrap_or_else(|| {
             outline_articles(outline).map(|article| article.key.clone()).collect()
@@ -2200,6 +2208,18 @@ impl OutlineReview {
         survey: &str,
         evidence: Option<&str>,
         inventory: &EvidenceInventory,
+    ) -> Result<Option<String>, String> {
+        self.repair_prompt_inner(cwd, draft, survey, evidence, inventory, None)
+    }
+
+    fn repair_prompt_inner(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &str,
+        evidence: Option<&str>,
+        inventory: &EvidenceInventory,
+        template: Option<&Value>,
     ) -> Result<Option<String>, String> {
         if self.approved || self.evidence_only {
             return Ok(None);
@@ -2295,6 +2315,13 @@ impl OutlineReview {
         let path_guide = if snippets.values().any(|e| e["argument_paths"].is_object()) {
             argument_paths::GUIDE
         } else { "" };
+        if let Some(template) = template {
+            return Ok(Some(format!(
+                "修订本批文章。只按模板填写有变化的单行中文文字，保持 key。返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
+                compact(&self.issues)?, compact(&selected)?, compact(&snippets)?, compact(&bodies)?,
+                inventory.prompt(cwd, &survey.revision, keys)?
+            )));
+        }
         let (instructions, input) = if self.article_scope().is_none() {
             (r#"全书增量修订。仅按审阅意见返回补丁，不要重写整份大纲。顶层 articles 必填，只列变动的文章，无变动填 []。可选顶层 title、promise 修改书名和全书目标。原篇可按 key 修改 after 和 write_after，两者只可引用修改后排在前面的文章，未变字段省略。调整编章或顺序时才提供顶层 layout，格式与原 parts 相同，但每章 articles 仅填原文章 key 字符串数组。所有原篇必须各出现一次，新增文章另用 insertions。全书将重新审阅。"#, compact(&outline)?)
         } else if self.articles.is_none() {
@@ -6603,7 +6630,17 @@ mod outline_repair_tests {
                 .0,
             parts
         );
-        wide.lines = Some(Definition { start: 1, end: 30 });
+        wide.lines = Some(Definition { start: 4, end: 30 });
+        let (source, code) = fetch_review_evidence(cwd, revision, &wide).await.unwrap();
+        let (slices, truncated) = review_windows(cwd, revision, &wide, source, code).unwrap();
+        assert!(!truncated);
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0]["source"]["start"], 4);
+        assert_eq!(slices[0]["source"]["end"], 27);
+        assert_eq!(slices[1]["source"]["start"], 28);
+        assert_eq!(slices[1]["source"]["end"], 30);
+        assert!(covered_request(&wide, &json!({"purge":slices})));
+        wide.lines = Some(Definition { start: 4, end: 48 });
         assert!(fetch_review_evidence(cwd, revision, &wide).await.is_err());
         wide.lines = Some(Definition {
             start: 1,

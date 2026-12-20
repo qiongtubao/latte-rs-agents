@@ -727,6 +727,34 @@ mod tests {
     }
 
     #[test]
+    fn prose_batches_keep_review_scope_and_ignore_unrequested_source_rewrites() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let issues: Vec<_> = (0..8).map(|i| json!({
+            "target":format!("articles.page-{i}.question"),"requirement":format!("核查第{i}项")
+        })).collect();
+        let raw = round.bind(&json!({"status":"revise","reason":"核实原文",
+            "scope":"all","issues":issues}).to_string(), &text).unwrap();
+        let review = parse_record(&raw).unwrap();
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{}});
+        let cwd = tempfile::tempdir().unwrap();
+        let batches = review.prose_batches(cwd.path(), &text, &survey.to_string(),
+            None, &Default::default()).unwrap();
+        assert_eq!(batches.iter().map(|b| b.keys.len()).collect::<Vec<_>>(), [3,3,2]);
+        let batch = &batches[0];
+        assert!(!batch.prompt.contains("核查第3项"));
+        let mut rows: Vec<_> = batch.keys.iter().rev().map(|k| json!({
+            "key":k,"question":"新的问题","source":{"path":"foreign"}
+        })).collect();
+        let edits = batch.rows(&json!({"articles":rows,"insertions":[]}).to_string()).unwrap();
+        assert_eq!(edits[0],json!({"key":"page-0","question":"新的问题"}));
+        rows[0]["key"] = json!("page-0");
+        assert!(batch.rows(&json!({"articles":rows}).to_string()).is_err());
+        rows[0]["key"] = json!("page-3");
+        assert!(batch.rows(&json!({"articles":rows}).to_string()).is_err());
+    }
+
+    #[test]
     fn numbered_fields_are_scoped_and_persist_as_canonical_paths() {
         let text = draft().to_string();
         let mut round = ReviewRound::new(&text, None).unwrap();

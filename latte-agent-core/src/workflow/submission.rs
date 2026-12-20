@@ -149,6 +149,7 @@ pub(crate) struct Session {
     limit: u32,
     pub(super) direct_verdict: bool,
     pub(super) experiment_batch: Option<BatchNormalizer>,
+    pub(super) correction_keys: Option<Vec<String>>,
     pub(super) record_decoder: Option<RecordDecoder>,
     verdict_error: bool,
     candidate: super::revision::Candidate,
@@ -188,6 +189,7 @@ impl Session {
             limit,
             direct_verdict: false,
             experiment_batch: None,
+            correction_keys: None,
             record_decoder: None,
             verdict_error: false,
             candidate: Default::default(),
@@ -484,6 +486,14 @@ impl Session {
             text = batch.to_string();
             value = Some(batch);
         }
+        if patch.is_none() {
+            if let (Some(keys), Some(incoming)) = (&self.correction_keys, &mut value) {
+                if let Some(merged) = self.candidate.merge_article_correction(keys, incoming) {
+                    text = merged.to_string();
+                    *incoming = merged;
+                }
+            }
+        }
         let staged = value.is_some();
         if let Some(value) = value {
             self.candidate.stage(value, surrounding)?;
@@ -531,6 +541,9 @@ impl Session {
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
         self.candidate.describe(feedback, error);
+        if self.correction_keys.is_some() && self.candidate.value.is_some() {
+            feedback["article_correction"] = json!("仅修正部分文章时，提交 articles 数组，按 key 合并到本次候选。完整重交将替换候选。");
+        }
         if self.experiment_batch.is_some() && feedback["allowed_replace_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
             feedback["replace_rule"] = json!("仅修订列出的实验字段。整批重交须保持 key 和顺序，仅提取允许的字段。");
         }
@@ -854,6 +867,40 @@ mod tests {
             )
             .unwrap();
         assert!(fixed.contains("保留") && fixed.contains("修正") && !fixed.contains("篡改"));
+    }
+
+    #[test]
+    fn scoped_review_correction_rechecks_all_articles_and_preserves_sibling_fields() {
+        let mut output = session("");
+        output.correction_keys = Some((0..8).map(|i| format!("p{i}")).collect());
+        output.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let rows = v["articles"].as_array().unwrap();
+            if rows.len() != 8 || rows[5]["coverage"]["contrast"]["observe"] != "新观察" {
+                return Err("需要八篇完整修订及修正后的观察".to_string().into());
+            }
+            Ok(())
+        }));
+        let original = json!({"articles": (0..8).map(|i| json!({
+            "key":format!("p{i}"),"question":format!("问题{i}"),
+            "coverage":{"observe":"主实验","contrast":{"condition":"保留","observe":"旧观察"}}
+        })).collect::<Vec<_>>()});
+        assert!(output.submit(&original.to_string(), false).is_err());
+        let delta = json!({"articles":[{"key":"p5","coverage":{"contrast":{"observe":"新观察"}}}]});
+        let accepted: Value = serde_json::from_str(&output.submit(&delta.to_string(), false).unwrap()).unwrap();
+        let mut expected = original.clone();
+        expected["articles"][5]["coverage"]["contrast"]["observe"] = json!("新观察");
+        assert_eq!(accepted, expected);
+
+        let keys = output.correction_keys.as_ref().unwrap();
+        for other in [
+            json!({"articles":[{"key":"foreign"}]}),
+            json!({"articles":[{"key":"p5"},{"key":"p5"}]}),
+            json!({"articles":[{"key":"p5"}],"insertions":[{}]}),
+            original,
+        ] {
+            assert!(output.candidate.merge_article_correction(keys, &other).is_none());
+        }
     }
 
     #[test]

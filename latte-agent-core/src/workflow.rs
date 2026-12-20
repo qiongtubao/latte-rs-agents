@@ -14406,6 +14406,7 @@ struct SpeakerDispatch {
     direct_verdict: bool,
     result_check: Option<submission::Check>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
+    correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
@@ -14474,6 +14475,7 @@ impl SpeakerDispatch {
             direct_verdict: false,
             result_check: None,
             experiment_batch: None,
+            correction_keys: None,
             record_decoder: None,
             corrections: Default::default(),
             prior_attempts: 0,
@@ -15061,6 +15063,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
+                    session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
                     if let Some((_, active)) = &inp.experiment_batch {
                         let active = active.clone();
@@ -16992,7 +16995,20 @@ async fn run_workflow_serial(
                         }
                     }
                 }
-                let patch_prompt = if let (Some(review), Some(draft), Some(survey)) =
+                let prose = if one_speaker && step.max_tool_calls == Some(0) {
+                    if let (Some(review), Some(draft), Some(survey)) =
+                        (outline_review.as_ref(), prior_outline, vars.get("survey"))
+                    {
+                        match review.prose_batches(&ctx.cwd, draft, survey, vars.get("outline_evidence").map(String::as_str), &book_evidence) {
+                            Ok(batches) => batches.into_iter().map(Arc::new).collect::<Vec<_>>(),
+                            Err(e) => return WfOutcome::step_failed(&step.id, e),
+                        }
+                    } else { vec![] }
+                } else { vec![] };
+                let mut prose_rows = Vec::new();
+                let patch_prompt = if let Some(first) = prose.first() {
+                    Some(first.prompt.clone())
+                } else if let (Some(review), Some(draft), Some(survey)) =
                     (outline_review.as_ref(), prior_outline, vars.get("survey"))
                 {
                     match review.repair_prompt(&ctx.cwd, draft, survey, vars.get("outline_evidence").map(String::as_str), &book_evidence) {
@@ -17097,6 +17113,21 @@ async fn run_workflow_serial(
                 let mut details: Option<draft_batches::Active> = None;
                 let survey = vars.get("survey").map(String::as_str).unwrap_or_default();
                 let mut draft_digest = Vec::new();
+                if !prose.is_empty() {
+                    let draft = prior_outline.unwrap();
+                    draft_digest = nested_input_digest(&clean_prompt, draft);
+                    if let Some(state) = batch_resume {
+                        for saved in state.units.get(&UnitStream::Draft) {
+                            if saved.digest != draft_digest || batch_index + 1 >= prose.len() { break; }
+                            let Ok(rows) = prose[batch_index].check(&ctx.cwd, draft, survey, &saved.response,
+                                &book_evidence, vars.get("outline_evidence").map(String::as_str)) else { break };
+                            prose_rows.extend(rows);
+                            batch_index += 1;
+                            clean_prompt = prose[batch_index].prompt.clone();
+                            draft_digest = nested_input_digest(&clean_prompt, draft);
+                        }
+                    }
+                }
                 if planning {
                     draft_digest = nested_input_digest(&clean_prompt, survey);
                     if let Some(state) = batch_resume {
@@ -17296,12 +17327,17 @@ async fn run_workflow_serial(
                         dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
+                        let part = prose.get(batch_index).cloned();
+                        dispatch.correction_keys = part.as_ref().map(|p| p.keys.clone()).or_else(|| review.correction_keys());
                         let draft = prior_outline.expect("scoped draft").clone();
                         let survey = vars["survey"].clone();
                         let evidence = vars.get("outline_evidence").cloned();
                         let inventory = book_evidence.clone();
                         let cwd = ctx.cwd.clone();
                         dispatch.result_check = Some(Arc::new(move |text| {
+                            if let Some(batch) = &part {
+                                return batch.check(&cwd, &draft, &survey, text, &inventory, evidence.as_deref()).map(drop).map_err(Into::into);
+                            }
                             review.apply(&cwd, &draft, &survey, text, &inventory, evidence.as_deref()).map(|_| ()).map_err(Into::into)
                         }));
                     } else {
@@ -18069,6 +18105,29 @@ async fn run_workflow_serial(
                         let repair = outline_review.as_ref().expect("scoped outline review");
                         let draft = prior_outline.expect("scoped outline draft");
                         let survey = vars.get("survey").expect("scoped outline survey");
+                        if let Some(part) = prose.get(batch_index) {
+                            let rows = match part.check(&ctx.cwd, draft, survey, &response, &book_evidence,
+                                vars.get("outline_evidence").map(String::as_str)) {
+                                Ok(rows) => rows,
+                                Err(e) => return WfOutcome::speaker_failed(&step.id, &speaker, e),
+                            };
+                            if let Some(next) = prose.get(batch_index + 1) {
+                                save_progress!(ckpt.accept_unit(&UnitStream::Draft, batch_index,
+                                    BatchReceipt { digest: draft_digest, response }));
+                                prose_rows.extend(rows);
+                                batch_index += 1;
+                                clock.advance_batch();
+                                attempt = 0;
+                                full_prompt = next.prompt.clone();
+                                prompt = full_prompt.clone();
+                                draft_digest = nested_input_digest(&prompt, draft);
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: format!("已核验 {} 篇修订，继续修订 {}", prose_rows.len(), next.keys.join(", ")),
+                                });
+                                continue;
+                            }
+                            response = serde_json::json!({"articles":prose_rows.iter().chain(&rows).collect::<Vec<_>>()}).to_string();
+                        }
                         match repair.apply(&ctx.cwd, draft, survey, &response, &book_evidence, vars.get("outline_evidence").map(String::as_str)) {
                             Ok(merged) => response = merged,
                             Err(error) if attempt < step.max_retries => {
@@ -19058,6 +19117,7 @@ async fn run_dag_step(
                 direct_verdict: one_speaker,
                 result_check: None,
                 experiment_batch: None,
+                correction_keys: None,
                 record_decoder: None,
                 corrections: Default::default(),
                 prior_attempts: attempt,
