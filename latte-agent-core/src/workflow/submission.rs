@@ -483,7 +483,23 @@ impl Session {
         let batch_update = self.candidate.value.is_some()
             && (self.record_decoder.is_some() || self.experiment_batch.is_some());
         let update = (!native && text.contains("workflow_update"))
-            .then(|| object(&text).ok().or_else(|| self.candidate.repair_pointer_quote(&text)))
+            .then(|| {
+                object(&text)
+                    .ok()
+                    .or_else(|| self.candidate.repair_pointer_quote(&text))
+                    .or_else(|| {
+                        // Only close the outer envelope of a batch correction.
+                        // Both the replacement map and the update must be complete.
+                        let body = text.trim();
+                        if !batch_update || !body.ends_with("}}") {
+                            return None;
+                        }
+                        let fixed: Value = serde_json::from_str(&format!("{body}}}")).ok()?;
+                        let update = fixed.get("$workflow_update")?;
+                        self.candidate.replace(update).ok()?;
+                        Some(fixed)
+                    })
+            })
             .flatten()
             .filter(|o| o.as_object().is_some_and(|o| o.len() == 1));
         let patch = update.as_ref().and_then(|o| {
@@ -1050,6 +1066,39 @@ mod tests {
         assert_eq!(result["articles"][0]["coverage"]["observe"], "保留 } 字符");
         assert_eq!(result["articles"][0]["coverage"]["contrast"]["observe"], "对照");
         assert!(s.submit(raw.trim_end_matches('}'), false).is_err());
+    }
+
+    #[test]
+    fn experiment_retry_closes_only_the_outer_object_and_checks_revision() {
+        let mut s = session("");
+        s.experiment_batch = Some(Arc::new(crate::code2book::records::normalize_batch));
+        s.extra = Some(Arc::new(|text| {
+            if text.contains("补充") {
+                return Ok(());
+            }
+            Err(Rejection {
+                message: "缺少观察".into(),
+                issues: vec![Issue {
+                    path: "/articles/0/coverage/observe".into(),
+                    code: "experiment".into(),
+                    message: "缺少观察".into(),
+                }],
+            })
+        }));
+        s.submit(
+            r#"{"articles":[{"key":"a","coverage":{"observe":""}}]}"#,
+            false,
+        )
+        .unwrap_err();
+        let patch = r#"{"$workflow_update":{"revision":1,"replace":{"/articles/0/coverage/observe":"补充"}}"#;
+        for bad in [
+            patch.replace(":1,", ":2,"),
+            patch.replace("/observe", "/condition"),
+            patch.trim_end_matches('}').to_owned(),
+        ] {
+            assert!(s.submit(&bad, false).is_err());
+        }
+        assert!(s.submit(patch, false).unwrap().contains("补充"));
     }
 
     #[test]

@@ -2287,6 +2287,52 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
     }
 }
 
+// A reviewer may request the next call after the one already shown.
+// Derive only a unique named one-hop edge from the pinned graph. Do not
+// guess a file or change the article's primary evidence or reading order.
+pub(super) fn requested_call(
+    survey: &Survey,
+    article: &Article,
+    requirement: &str,
+) -> Option<Source> {
+    let route = survey.route.as_ref()?;
+    let defs = indexed_definitions(survey);
+    let mut found = None;
+    for [caller, callee] in route.groups.iter().flat_map(|group| &group.edges) {
+        if ![caller, callee].iter().all(|name| {
+            crate::learn_cite::contains_word(requirement, name)
+                && matches!(defs.get(name.as_str()).map(Vec::as_slice), Some([_]))
+        }) || route.unresolved.contains(&format!("{caller} -> {callee}"))
+            || !sources(article)
+                .any(|s| cites_call(article, &s.symbol, &call_sites(&defs, &s.symbol, caller)))
+        {
+            continue;
+        }
+        let sites = call_sites(&defs, caller, callee);
+        let [(path, line)] = sites.as_slice() else {
+            continue;
+        };
+        if cites_call(article, caller, &sites) {
+            continue;
+        }
+        let candidate = Source {
+            path: (*path).to_owned(),
+            symbol: caller.clone(),
+            start: *line,
+            end: *line,
+            definition: None,
+        };
+        if found
+            .as_ref()
+            .is_some_and(|s: &Source| s.citation() != candidate.citation())
+        {
+            return None;
+        }
+        found = Some(candidate);
+    }
+    found
+}
+
 fn cites_call(article: &Article, caller: &str, sites: &[(&str, usize)]) -> bool {
     sources(article).any(|s| {
         s.symbol == caller
@@ -5289,6 +5335,31 @@ mod tests {
         let (linked, labels) = run(&s, &generic, &["result"]);
         assert_eq!(labels, ["result"]);
         assert_eq!(linked.supporting_sources[0].symbol, "step8");
+    }
+
+    #[tokio::test]
+    async fn requested_call_requires_an_unambiguous_adjacent_graph_edge() {
+        let dir = fixture();
+        let mut s: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None,
+            entry: None,
+            compare: None,
+            experiment: None,
+            cases: None,
+            terms: vec!["main".into()],
+            edges: vec![
+                ["step1".into(), "step2".into()],
+                ["step2".into(), "step3".into()],
+            ],
+        });
+        let mut a: Article = serde_json::from_value(article("open", 0, &["entry"])).unwrap();
+        assert!(requested_call(&s, &a, "核对 step2 → step3").is_none());
+        assert!(requested_call(&s, &a, "核对 step1").is_none());
+        let next = requested_call(&s, &a, "核对 step1 → step2").unwrap();
+        assert_eq!(next.citation(), ("f1.rs", "step1", 2, 2));
+        a.supporting_sources.push(next);
+        assert!(requested_call(&s, &a, "核对 step1 → step2").is_none());
     }
 
     #[tokio::test]

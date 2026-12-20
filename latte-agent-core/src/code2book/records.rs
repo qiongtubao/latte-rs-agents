@@ -17,10 +17,6 @@ fn graph_copy(text: &str, question: bool) -> String {
         }
     }
     outline_prose(plain_inline(text))
-        .replace(" >> ", " 右移 ")
-        .replace(" << ", " 左移 ")
-        .replace(" > ", " 大于 ")
-        .replace(" < ", " 小于 ")
 }
 
 #[test]
@@ -35,6 +31,8 @@ fn graph_copy_keeps_operators_distinct_from_markup() {
         "问题：如何取值？如何验证？"
     );
     assert!(content_error(&graph_copy("<tag>", true)).is_some());
+    assert_eq!(graph_copy("size>limit", true), "size 大于 limit");
+    assert!(content_error(&graph_copy("a<tag>b", true)).is_some());
 }
 
 pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDecoder)> {
@@ -308,7 +306,7 @@ fn assemble(
 
 const BATCH: usize = 4;
 
-fn valid_stages(list: &[String]) -> bool {
+pub(super) fn valid_stages(list: &[String]) -> bool {
     (1..=2).contains(&list.len())
         && list.first() != list.get(1)
         && list.iter().all(|s| COVERAGE_STAGES.contains(&s.as_str()))

@@ -8,6 +8,7 @@ pub(crate) struct ProseBatch {
     review: OutlineReview,
     template: Value,
     citations: BTreeMap<String, Value>,
+    can_add_contrast: BTreeSet<String>,
 }
 
 // Keep the same indexed definition and all previously established call edges.
@@ -75,8 +76,11 @@ impl OutlineReview {
             return Ok(vec![]);
         };
         let needs_source = self.issues.iter().any(|i| i.target.ends_with(".source"));
+        // Nested experiment edits are easy to close at the wrong level.
+        // Collect one article at a time, then validate the entire patch.
+        let nested = self.issues.iter().any(|i| i.target.contains(".coverage."));
         if keys.len() == 1
-            || (keys.len() <= 3 && !needs_source)
+            || (keys.len() <= 3 && !needs_source && !nested)
             || self.issues.is_empty()
             || self.base != outline_version(draft)
         {
@@ -108,6 +112,7 @@ impl OutlineReview {
                 path,
                 "title"
                     | "question"
+                    | "coverage.stages"
                     | "coverage.condition"
                     | "coverage.observe"
                     | "coverage.contrast.condition"
@@ -121,7 +126,11 @@ impl OutlineReview {
             for name in path.split('.') {
                 field = &mut field[name];
             }
-            *field = json!("修订后的文字");
+            *field = if path == "coverage.stages" {
+                json!(["entry|branch|state|result"])
+            } else {
+                json!("修订后的文字")
+            };
         }
         if keys.len() != fields.len() || !keys.iter().all(|k| fields.contains_key(k)) {
             return Ok(vec![]);
@@ -134,7 +143,7 @@ impl OutlineReview {
             return Err("审阅文章与原稿不一致".into());
         }
         let mut batches = vec![];
-        for group in order.chunks(3) {
+        for group in order.chunks(if nested { 1 } else { 3 }) {
             let mut review: OutlineReview = decode(&compact(self)?)?;
             review.articles = Some(group.to_vec());
             review.issues.retain(|i| {
@@ -157,7 +166,19 @@ impl OutlineReview {
                     json!(citations)
                 ));
             }
+            let can_add_contrast = outline_articles(&outline)
+                .filter(|a| {
+                    group.contains(&a.key) && fields[&a.key]["coverage"]["stages"].is_array()
+                })
+                .filter(|a| {
+                    a.coverage
+                        .as_ref()
+                        .is_some_and(|c| c.contrast.is_none() && c.case_id.is_none())
+                })
+                .map(|a| a.key.clone())
+                .collect();
             batches.push(ProseBatch {
+                can_add_contrast,
                 citations,
                 prompt,
                 keys: group.to_vec(),
@@ -182,7 +203,14 @@ impl ProseBatch {
             return Err(format!("只提交本批文章 {}", json!(self.keys)));
         }
         fn bind(dst: &mut Value, src: &Value) -> Result<(), String> {
-            if let Some(fields) = dst.as_object_mut() {
+            if dst.is_array() {
+                let stages: Vec<String> =
+                    serde_json::from_value(src.clone()).map_err(|_| "stages 必须是阶段数组")?;
+                if !records::valid_stages(&stages) {
+                    return Err("stages 必须列出一到两个不同的流程环节".into());
+                }
+                *dst = json!(stages);
+            } else if let Some(fields) = dst.as_object_mut() {
                 for (key, value) in fields {
                     bind(value, &src[key])?;
                 }
@@ -203,6 +231,23 @@ impl ProseBatch {
                 .iter()
                 .find(|r| r["key"] == row["key"])
                 .ok_or_else(|| format!("缺少待修文章 {}", row["key"]))?;
+            // A new branch needs its paired observation in the same patch.
+            // Never enable stage or contrast rewrites on sibling articles.
+            if row["key"]
+                .as_str()
+                .is_some_and(|key| self.can_add_contrast.contains(key))
+                && item["coverage"]["stages"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|v| v == "branch"))
+            {
+                row["coverage"]["contrast"] = json!({"condition":"对照条件","observe":"对照观察"});
+                if !item["coverage"]["contrast"].is_object() {
+                    return Err(format!(
+                        "branch 缺少对照，需同时提交 coverage.contrast {}",
+                        row["coverage"]["contrast"]
+                    ));
+                }
+            }
             bind(&mut row, item)?;
             if let Some(patch) = row["key"].as_str().and_then(|k| self.citations.get(k)) {
                 row["source"] = patch["source"].clone();

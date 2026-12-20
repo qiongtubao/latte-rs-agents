@@ -282,9 +282,45 @@ pub(super) fn check_body_prose(
     }
 }
 
+// A standalone comment terminator followed immediately by a closing
+// brace has a fixed structural explanation in the initial draft.
+// A reviewed refinement may add the opening line and function name.
+pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str> {
+    let index = line.checked_sub(m.start_line)?;
+    let source = m.code.get(index)?.trim();
+    let tail = source.strip_suffix("*/")?;
+    if !(tail.starts_with('*') || tail.starts_with("/*"))
+        || tail.contains("*/")
+        || m.code.get(index + 1)?.trim() != "}"
+    {
+        return None;
+    }
+    Some("本行结束块注释，下一行的右花括号才结束代码块。")
+}
+
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'static str> {
     if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
         return Some("不在主引文内，请移除该行讲解");
+    }
+    if structural_note(m, line).is_some() {
+        let (current, following) = note
+            .split_once(['，', '。', '；', ',', ';'])
+            .unwrap_or((note, ""));
+        let close = |s: &str| {
+            ["括号", "函数体", "代码块", "}"]
+                .iter()
+                .any(|token| s.contains(token))
+        };
+        let next_line = format!("{} 行", line + 1);
+        if !current.contains("注释")
+            || close(current)
+            || (close(following)
+                && !["下一行", "下行", "其后", "随后", next_line.as_str()]
+                    .iter()
+                    .any(|s| following.contains(s)))
+        {
+            return Some("本行结束块注释，单独的右花括号属于下一行");
+        }
     }
     article_text_error(note).or_else(|| repetition_error(note)).or_else(|| {
         (m.experiment.is_none() && measurement_claim(note).is_some())
@@ -447,6 +483,46 @@ mod tests {
             "source":{"path":"alloc.h","symbol":"fastpath","start":327,"end":328},
             "code":["    if (tcache_success) {", "        fastpath_success_finish(tsd);"]})).unwrap());
         assert!(prose_error(&m, "进入第328行 if(tcache_success) 真分支").unwrap().contains("第327行"));
+    }
+
+    #[test]
+    fn closing_brace_claim_must_match_the_actual_line() {
+        let mut m = material();
+        m.code = vec![" * 错误。 */".into(), "}".into()];
+        let claim = "代码块结束的花括号，标示函数体到此结束。";
+        assert!(note_error(&m, m.start_line, claim).is_some());
+        assert!(note_error(&m, m.start_line + 1, claim).is_none());
+        assert!(
+            note_error(
+                &m,
+                m.start_line,
+                "该行是 return 语句之后函数的右花括号，表示本函数在此结束。"
+            )
+            .is_some()
+        );
+        assert!(note_error(&m, m.start_line, "函数体结束，收到什么返回值就返回什么。").is_some());
+        assert!(
+            note_error(
+                &m,
+                m.start_line,
+                "该行结束上述注释，并闭合分配函数的函数体。"
+            )
+            .is_some()
+        );
+        assert!(
+            note_error(
+                &m,
+                m.start_line,
+                "本行闭合前面的块注释，其后的右花括号即函数结束。"
+            )
+            .is_none()
+        );
+        let fixed = structural_note(&m, m.start_line).unwrap();
+        assert!(note_error(&m, m.start_line, fixed).is_none());
+        m.code[0] = "return x; /* comment */".into();
+        assert!(structural_note(&m, m.start_line).is_none());
+        m.code.pop();
+        assert!(structural_note(&m, m.start_line).is_none());
     }
 
     #[test]

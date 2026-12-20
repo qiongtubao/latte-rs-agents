@@ -156,19 +156,33 @@ pub(crate) enum ReviewRepair {
     },
 }
 
-fn named_coverage(issue: &Issue) -> Option<&'static str> {
+fn named_requirement_field(issue: &Issue) -> Option<&'static str> {
     let name = issue.requirement.trim_start().split(|c: char|
         !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')).next()?;
-    ARTICLE_FIELDS.iter().copied().find(|field| field.starts_with("coverage.") && *field == name)
+    ARTICLE_FIELDS.iter().copied().find(|field| (field.starts_with("coverage.") || *field == "supporting_sources") && *field == name)
 }
 
 // A field picker cannot resolve a dispute about an engine-owned experiment.
 // This also recognizes older receipts where a picker redirected the finding
 // to an unrelated writable field on the same article.
+fn fixed_menu_field(fixed: &BTreeSet<String>, key: &str, id: &str) -> Option<&'static str> {
+    let (_, field) = ARTICLE_FIELDS
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(i, field)| *field == id || (i + 1).to_string() == id)?;
+    fixed
+        .contains(&format!("articles.{key}.{field}"))
+        .then_some(field)
+}
+
 fn locked_finding(fixed: &BTreeSet<String>, issue: &Issue) -> bool {
     if fixed.contains(&issue.target) { return true; }
-    let Some(name) = named_coverage(issue) else { return false };
     let target = issue.target.strip_prefix("articles.").unwrap_or(&issue.target);
+    if target.split_once('#').is_some_and(|(key,id)| fixed_menu_field(fixed,key,id).is_some()) {
+        return true;
+    }
+    let Some(name) = named_requirement_field(issue) else { return false };
     let Some((key, _)) = target.split_once(['#', '.']) else { return false };
     fixed.contains(&format!("articles.{key}.{name}"))
 }
@@ -605,8 +619,17 @@ impl ReviewRound {
     fn menu_target<'a>(&self, issue: &'a Issue, global: bool) -> Option<(&'a str, Option<&'static str>)> {
         let (key, id) = issue.target.split_once('#')?;
         let key = key.strip_prefix("articles.").unwrap_or(key);
+        if let Some(field) = fixed_menu_field(&self.fixed, key, id) {
+            // Canonicalize for the conflict gate, never for a writable replacement.
+            return Some((key, Some(field)));
+        }
         let mut selected = self.selected_field(key, id, global);
-        if let Some(explicit) = named_coverage(issue) {
+        if let Some(explicit) = named_requirement_field(issue) {
+            // A finding labelled supporting_sources but numbered as the
+            // primary citation needs an explicit choice on this article.
+            if explicit == "supporting_sources" {
+                return Some((key, selected.filter(|field| *field != "source")));
+            }
             if locked_finding(&self.fixed, issue) {
                 // Canonicalize only for rejection and retention of sibling
                 // findings. The fixed field cannot pass the conflict gate.
@@ -620,6 +643,7 @@ impl ReviewRound {
 
     fn parse(&self, raw: &str, draft: &str) -> Result<(OutlineReview, Vec<String>), String> {
         let (mut review, approved) = parse_review(raw, draft, Some(&self.targets))?;
+        let mut paired = Vec::new();
         for issue in &mut review.issues {
             if let Some(path) = self.fixed_aliases.get(&issue.target) {
                 issue.target = path.clone();
@@ -629,8 +653,47 @@ impl ReviewRound {
             if !self.targets.iter().any(|k| k == key) {
                 return Err(format!("审阅字段 {} 不在本批范围", issue.target));
             }
-            let field = selected.ok_or_else(|| format!("{} 不是当前范围内的可选字段", issue.target))?;
+            let field = match selected {
+                Some(field) => field,
+                None => {
+                    // A requirement can name the observation first while
+                    // explicitly asking to change its paired condition too.
+                    // Both must be writable in the very same experiment.
+                    let invalid = || format!("{} 不是当前范围内的可选字段", issue.target);
+                    let global = review.articles.is_none();
+                    let (_, id) = issue.target.split_once('#').ok_or_else(invalid)?;
+                    let numbered = self.selected_field(key, id, global).ok_or_else(invalid)?;
+                    let explicit = named_requirement_field(issue)
+                        .and_then(|name| self.selected_field(key, name, global))
+                        .ok_or_else(invalid)?;
+                    let (group, leaf) = numbered.rsplit_once('.').ok_or_else(invalid)?;
+                    let (other, second) = explicit.rsplit_once('.').ok_or_else(invalid)?;
+                    if group != other
+                        || !matches!(
+                            (leaf, second),
+                            ("condition", "observe") | ("observe", "condition")
+                        )
+                        || !crate::learn_cite::contains_word(&issue.requirement, leaf)
+                    {
+                        return Err(invalid());
+                    }
+                    paired.push(Issue {
+                        target: format!("articles.{key}.{explicit}"),
+                        requirement: issue.requirement.clone(),
+                    });
+                    numbered
+                }
+            };
             issue.target = format!("articles.{key}.{field}");
+        }
+        for issue in paired {
+            if !review
+                .issues
+                .iter()
+                .any(|old| old.target == issue.target && old.requirement == issue.requirement)
+            {
+                review.issues.push(issue);
+            }
         }
         Ok((review, approved))
     }
@@ -728,7 +791,13 @@ impl ReviewRound {
             evidence.get("$supplement_pending"), evidence.get("$supplement_unresolved"),
         )?;
         if pending.is_empty() {
-            if self.targets.len() <= REVIEW_BATCH && !self.targets.iter().any(|k| self.intensive_review(k)) {
+            if self.targets.len() <= REVIEW_BATCH
+                && !self.targets.iter().any(|k| self.intensive_review(k))
+                && self
+                    .targets
+                    .windows(2)
+                    .all(|pair| self.same_menu(&pair[0], &pair[1]))
+            {
                 return Ok(());
             }
         } else if evidence["$supplement_version"] != json!(self.base)
@@ -759,10 +828,18 @@ impl ReviewRound {
         Ok(())
     }
 
+    // Keep a single writable menu per receipt. In particular, experiment
+    // numbers from a free-form article cannot be used on a pinned recipe.
+    fn same_menu(&self, left: &str, right: &str) -> bool {
+        self.field_options(left, false)
+            .eq(self.field_options(right, false))
+    }
+
     fn next_batch(&mut self) {
         // A dense history is reviewed independently. Stop a preceding
         // batch at its boundary so reading order and checkpoint IDs agree.
         let count = self.remaining.iter().take(REVIEW_BATCH)
+            .take_while(|key| self.same_menu(&self.remaining[0], key))
             .take_while(|key| !self.intensive_review(key) && !self.pending.iter().any(|r| &r.article == *key))
             .count().max(1);
         self.targets = self.remaining.drain(..count).collect();
@@ -978,6 +1055,93 @@ mod tests {
     }
 
     #[test]
+    fn two_experiment_revisions_are_collected_separately() {
+        let mut outline = draft();
+        for index in [0, 3] {
+            outline["parts"][0]["chapters"][0]["articles"][index]["coverage"] =
+                json!({"stages":["entry"],"condition":"输入","observe":"结果"});
+        }
+        let text = outline.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = round
+            .bind(
+                &json!({"status":"revise","reason":"核实实验",
+                "scope":["page-0","page-3"],"issues":[
+                    {"target":"page-0#8","requirement":"修订输入"},
+                    {"target":"page-3#9","requirement":"修订观察"}
+                ]})
+                .to_string(),
+                &text,
+            )
+            .unwrap();
+        let review = parse_record(&raw).unwrap();
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{}});
+        let cwd = tempfile::tempdir().unwrap();
+        let batches = review
+            .prose_batches(
+                cwd.path(),
+                &text,
+                &survey.to_string(),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].keys, ["page-0"]);
+        assert_eq!(batches[1].keys, ["page-3"]);
+    }
+
+    #[test]
+    fn branch_repair_requires_contrast_only_on_the_target_article() {
+        let mut outline = draft();
+        for index in [0, 1] {
+            outline["parts"][0]["chapters"][0]["articles"][index]["coverage"] =
+                json!({"stages":["state"],"condition":"输入","observe":"结果"});
+        }
+        let text = outline.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = round
+            .bind(
+                &json!({"status":"revise","scope":["page-0","page-1"],"issues":[
+                    {"target":"page-0#7","requirement":"调整阶段"},
+                    {"target":"page-1#9","requirement":"调整观察"}
+                ]})
+                .to_string(),
+                &text,
+            )
+            .unwrap();
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{}});
+        let cwd = tempfile::tempdir().unwrap();
+        let batches = parse_record(&raw)
+            .unwrap()
+            .prose_batches(
+                cwd.path(),
+                &text,
+                &survey.to_string(),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        let mut patch = json!({"articles":[{"key":"page-0","coverage":{"stages":["state","branch"],"observe":"新观察"}}]});
+        assert!(
+            batches[0]
+                .rows(&patch.to_string())
+                .unwrap_err()
+                .contains("contrast")
+        );
+        patch["articles"][0]["coverage"]["contrast"] =
+            json!({"condition":"关闭","observe":"另一路径"});
+        let rows = batches[0].rows(&patch.to_string()).unwrap();
+        assert_eq!(rows[0]["coverage"]["contrast"]["condition"], "关闭");
+        assert!(rows[0]["coverage"]["observe"].is_null());
+        patch["articles"][0]["key"] = json!("page-1");
+        assert_eq!(
+            batches[1].rows(&patch.to_string()).unwrap()[0]["coverage"],
+            json!({"observe":"新观察"})
+        );
+    }
+
+    #[test]
     fn prose_batches_keep_review_scope_and_ignore_unrequested_source_rewrites() {
         let text = draft().to_string();
         let round = ReviewRound::new(&text, None).unwrap();
@@ -1044,6 +1208,47 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_finding_on_primary_number_requires_reselection() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0"],
+            "issues":[{"target":"page-0#5","requirement":"supporting_sources 当前没有列全"}]
+        })
+        .to_string();
+        assert!(round.bind(&raw, &text).is_err());
+        let repair = ReviewRepair::new(&round, &raw, &text).unwrap();
+        let fixed = repair.apply(r#"{"targets":{"0":6}}"#).unwrap();
+        let record = parse_record(&round.bind(&fixed, &text).unwrap()).unwrap();
+        assert_eq!(
+            record.issues[0].target,
+            "articles.page-0.supporting_sources"
+        );
+    }
+
+    #[test]
+    fn explicitly_paired_experiment_keeps_both_blockers() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0"],
+            "issues":[{"target":"page-0#8","requirement":"coverage.observe 与 condition 不匹配，请同时修订 condition 和 observe"}]
+        }).to_string();
+        let record = parse_record(&round.bind(&raw, &text).unwrap()).unwrap();
+        assert_eq!(record.issues.len(), 2);
+        assert!(
+            record
+                .issues
+                .iter()
+                .any(|i| i.target == "articles.page-0.coverage.condition")
+        );
+        assert!(
+            record
+                .issues
+                .iter()
+                .any(|i| i.target == "articles.page-0.coverage.observe")
+        );
+    }
+
+    #[test]
     fn conflicting_menu_id_requires_a_scoped_reselection() {
         let text = draft().to_string();
         let round = ReviewRound::new(&text, None).unwrap();
@@ -1069,6 +1274,49 @@ mod tests {
         ]})
         .to_string();
         assert!(round.bind(&raw, &text).is_err());
+        assert!(ReviewRepair::new(&round, &raw, &text).is_none());
+    }
+
+    #[test]
+    fn fixed_and_free_experiments_have_separate_ordered_review_batches() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.targets = (0..4).map(|id| format!("page-{id}")).collect();
+        for key in ["page-1", "page-2"] {
+            round
+                .fixed
+                .insert(format!("articles.{key}.coverage.condition"));
+        }
+        round.split_review(&text, "{}").unwrap();
+        assert_eq!(round.targets, ["page-0"]);
+        assert!(round.field_menu().contains("8=coverage.condition"));
+        assert!(
+            round
+                .advance_batch(&pass(&round.targets), &text, None)
+                .unwrap()
+        );
+        assert_eq!(round.targets, ["page-1", "page-2"]);
+        assert!(!round.field_menu().contains("coverage."));
+        assert!(
+            round
+                .advance_batch(&pass(&round.targets), &text, None)
+                .unwrap()
+        );
+        assert_eq!(round.targets, ["page-3"]);
+        assert!(round.remaining.is_empty());
+    }
+
+    #[test]
+    fn numeric_fixed_experiment_finding_never_opens_a_writable_field_picker() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round
+            .fixed
+            .insert("articles.page-0.coverage.condition".into());
+        let raw = json!({"status":"revise","scope":["page-0"],
+            "issues":[{"target":"page-0#8","requirement":"固定条件需要补证"}]})
+        .to_string();
+        assert!(round.bind(&raw, &text).unwrap_err().contains("固定实验"));
         assert!(ReviewRepair::new(&round, &raw, &text).is_none());
     }
 

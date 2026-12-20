@@ -1823,6 +1823,7 @@ async fn supplement_review_evidence(
     // Requested snippets always take priority. Bound prefetch across the draft,
     // including resumed runs, separately from the total evidence budget.
     let snippets = supplemental.as_object_mut().ok_or("补证检查点格式不正确")?;
+    review_evidence::related_references(cwd, &survey.revision, &pending, snippets, &mut remaining, &mut notes).await?;
     let tail_used = previous.get("$tail_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
     let tail_budget = MAX_REVIEW_TAIL_BYTES.saturating_sub(tail_used).min(remaining);
     let mut tail_left = tail_budget;
@@ -1936,6 +1937,38 @@ pub(crate) fn validate_outline_approval_evidence(
         evidence.get("$supplement_pending"), evidence.get("$supplement_unresolved"),
     )?;
     review.apply_withdrawals(&mut pending)?;
+    // A failed supplemental locator is not a defect in an unrelated
+    // primary excerpt. Ask for a corrected finding before assigning edits.
+    for request in &pending {
+        let Some(path) = request.path.as_deref() else {
+            continue;
+        };
+        if request.lines.is_none() {
+            continue;
+        }
+        for issue in &review.issues {
+            if issue.target != format!("articles.{}.source", request.article)
+                || !crate::learn_cite::contains_word(&issue.requirement, &request.symbol)
+            {
+                continue;
+            }
+            let outline: Outline = decode(draft)?;
+            let Some(article) = outline_articles(&outline).find(|a| a.key == request.article)
+            else {
+                continue;
+            };
+            let primary = &article.source;
+            if primary.symbol != request.symbol
+                && (primary.path == path || issue.requirement.contains(path))
+                && !crate::learn_cite::contains_word(&issue.requirement, &primary.symbol)
+            {
+                return Err(format!(
+                    "{} 的主引文是 {} 中的 {}，未取得的是 {} 中的补证 {}。请核对补充原文并修正取证位置或撤销误提，若主引文本身有误请明确其符号和问题。",
+                    request.article, primary.path, primary.symbol, path, request.symbol
+                ));
+            }
+        }
+    }
     if let Some(ledger) = &review.ledger {
         if let Some(key) = pending.iter().map(|r| &r.article).find(|key| ledger.approved(key)) {
             let missing: Vec<_> = pending.iter().filter(|r| &r.article == key).collect();
@@ -2730,11 +2763,27 @@ impl OutlineReview {
                         }
                     }
                 }
-                if !edit.add_sources.is_empty() {
-                    if edit.supporting_sources.is_some() {
-                        return Err("add_sources 与 supporting_sources 不能同时使用".into());
+                if !edit.add_sources.is_empty() && edit.supporting_sources.is_some() {
+                    return Err("add_sources 与 supporting_sources 不能同时使用".into());
+                }
+                // Promoting a supporting excerpt without replacing the list
+                // swaps its role with the primary. Do this before appending
+                // additional evidence so neither the old calls nor a slot is lost.
+                if self.citation_repair.is_none()
+                    && self.gap_repair.is_none()
+                    && edit.supporting_sources.is_none()
+                {
+                    if let Some(primary) = &edit.source {
+                        if let Some(rest) = promoted_sources(article, primary) {
+                            edit.supporting_sources = Some(rest);
+                        }
                     }
-                    let mut sources = article.supporting_sources.clone();
+                }
+                if !edit.add_sources.is_empty() {
+                    let mut sources = edit
+                        .supporting_sources
+                        .take()
+                        .unwrap_or_else(|| article.supporting_sources.clone());
                     for addition in edit.add_sources {
                         if !sources.iter().any(|old| old.citation() == addition.citation()) {
                             sources.push(addition);
@@ -2785,7 +2834,7 @@ impl OutlineReview {
                 }
                 edit.title = edit.title.map(outline_prose);
                 edit.question = edit.question.map(outline_prose);
-                let changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
+                let mut changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
                     || edit
                         .question
                         .as_ref()
@@ -2822,6 +2871,22 @@ impl OutlineReview {
                 }
                 if let Some(sources) = edit.supporting_sources {
                     article.supporting_sources = sources;
+                }
+                // Resolve against the resulting excerpts. Re-windowing an
+                // oversized support can also set edit.source implicitly.
+                if self.gap_repair.is_none() && self.citation_repair.is_none() {
+                    let target = format!("articles.{}.supporting_sources", article.key);
+                    for issue in self.issues.iter().filter(|issue| issue.target == target) {
+                        if article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+                            break;
+                        }
+                        if let Some(site) =
+                            planning::requested_call(survey, article, &issue.requirement)
+                        {
+                            article.supporting_sources.push(site);
+                            changes_content = true;
+                        }
+                    }
                 }
                 let changed_coverage = if let Some(changes) = edit.coverage {
                     let coverage = article.merge_coverage(changes, survey.route.as_ref())
@@ -3723,7 +3788,22 @@ fn fits_board_title(id: &str, title: &str) -> bool {
 }
 
 fn outline_prose(text: String) -> String {
-    text.replace("->", "→").replace("<=", "≤").replace(">=", "≥")
+    let text = text
+        .replace("->", "→")
+        .replace("<=", "≤")
+        .replace(">=", "≥")
+        .replace(" >> ", " 右移 ")
+        .replace(" << ", " 左移 ")
+        .replace(" > ", " 大于 ")
+        .replace(" < ", " 小于 ");
+    // A compact comparison between operands, never an HTML delimiter.
+    if text.contains('>') && !text.contains('<') {
+        static GT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"([a-zA-Z0-9_)\]])>([a-zA-Z0-9_(])").unwrap()
+        });
+        return GT.replace_all(&text, "${1} 大于 ${2}").into_owned();
+    }
+    text
 }
 
 fn content_error(s: &str) -> Option<&'static str> {
@@ -3821,6 +3901,16 @@ fn graph_definitions(path: &str, symbol: &str, graph: &Value) -> Vec<Definition>
             (span.start > 0 && span.start <= span.end).then_some(span)
         })
         .collect()
+}
+
+fn promoted_sources(article: &Article, primary: &Source) -> Option<Vec<Source>> {
+    let index = article
+        .supporting_sources
+        .iter()
+        .position(|old| old.citation() == primary.citation())?;
+    let mut sources = article.supporting_sources.clone();
+    sources[index] = article.source.clone();
+    Some(sources)
 }
 
 fn revision_windows(
@@ -6698,6 +6788,92 @@ mod outline_repair_tests {
                 Some(&result.to_string()), &mut replay).await.unwrap();
             assert_eq!(result, json!(replay));
         }
+    }
+
+    #[test]
+    fn promoting_an_existing_excerpt_preserves_the_original_and_other_calls() {
+        let source = |start| json!({"path":"entry.c","symbol":"entry","start":start,"end":start+2});
+        let article: Article = serde_json::from_value(json!({
+            "key":"a","title":"入口","question":"调用谁？",
+            "source":source(1),"supporting_sources":[source(10),source(20)]
+        }))
+        .unwrap();
+        let mut next = article.supporting_sources[1].clone();
+        assert_eq!(
+            promoted_sources(&article, &next).unwrap(),
+            [
+                article.supporting_sources[0].clone(),
+                article.source.clone()
+            ]
+        );
+        next.symbol = "different".into();
+        assert!(promoted_sources(&article, &next).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_locator_offers_pinned_references_but_requires_review() {
+        let (repo, _) = pinned_c_fixture();
+        let cwd = repo.path();
+        std::fs::write(cwd.join("src/flag.c"), "bool flag_enabled = true;\n").unwrap();
+        std::fs::write(cwd.join("src/ctl.c"), "REGISTER(flag_enabled)\n").unwrap();
+        git(cwd, &["add", "src"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Flags",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(cwd.join("src/flag.c"), "bool flag_enabled = false;\n").unwrap();
+        let survey: Survey = serde_json::from_value(
+            json!({"revision":revision.trim(),"format":"md","topic":"开关","files":{}}),
+        )
+        .unwrap();
+        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"purge",
+                "title":"回收","question":"何时回收？","source":{"path":"src/pac.c","symbol":"pac_purge","start":1,"end":2},"after":[]}]}]}]}).to_string();
+        let need = json!({"status":"need_evidence","reason":"核实","requests":[
+            {"article":"purge","symbol":"flag_enabled","path":"src/flag.c","lines":{"start":95,"end":118}},
+            {"article":"purge","symbol":"forward","path":"src/arena.c","lines":{"start":91,"end":92}}
+        ]});
+        let receipt = bind_outline_review(&need.to_string(), &draft).unwrap();
+        let review = outline_review_for(&draft, &receipt).unwrap();
+        let mut out = BTreeMap::new();
+        supplement_review_evidence(cwd, &draft, &receipt, &review, &survey, None, &mut out)
+            .await
+            .unwrap();
+        let snippets = &out["$supplemental"]["purge"];
+        assert!(snippets.to_string().contains("bool flag_enabled = true;"));
+        assert!(snippets.to_string().contains("REGISTER(flag_enabled)"));
+        assert!(
+            snippets
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["source"]["symbol"] == "forward" && s["kind"] == "definition")
+        );
+        assert_eq!(out["$supplement_pending"].as_array().unwrap().len(), 2);
+        let evidence = compact(&out).unwrap();
+        let pass = bind_outline_review("VERDICT: PASS\n已核实", &draft).unwrap();
+        assert!(validate_outline_approval_evidence(&draft, &pass, Some(&evidence)).is_err());
+        let revise = json!({"status":"revise","reason":"补证失败","scope":["purge"],"issues":[
+            {"target":"articles.purge.source","requirement":"src/flag.c 未显示 flag_enabled"}
+        ]});
+        let record = bind_outline_review(&revise.to_string(), &draft).unwrap();
+        assert!(
+            validate_outline_approval_evidence(&draft, &record, Some(&evidence))
+                .unwrap_err()
+                .contains("主引文")
+        );
     }
 
     #[tokio::test]

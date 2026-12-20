@@ -4,6 +4,153 @@ use super::*;
 // Within one draft the normalized request is its own replay-stable key.
 type Pending = BTreeSet<EvidenceRequest>;
 
+// A failed locator is not evidence that a symbol is absent. Show bounded
+// literal references (including data and macro registrations) after explicit
+// requests, without claiming they satisfy the requested range or definition.
+pub(super) async fn related_references(
+    cwd: &Path,
+    revision: &str,
+    pending: &Pending,
+    snippets: &mut serde_json::Map<String, Value>,
+    remaining: &mut usize,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut searched = BTreeSet::new();
+    for request in pending {
+        let Some(path) = request.path.as_deref() else {
+            continue;
+        };
+        let name = request.symbol.as_str();
+        if request.lines.is_none()
+            || request.anchor.is_some()
+            || !safe_path(path)
+            || !identifier(name)
+            || name.len() < 3
+            || searched.len() >= 4
+            || *remaining < 128
+            || !searched.insert((&request.article, name))
+        {
+            continue;
+        }
+        let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // A wrong line hint must not hide a uniquely located function.
+        // Show its complete body only if both windows fit. A declaration,
+        // macro or ambiguous name falls through to literal references.
+        if let Ok(raw) = pinned_source_text(cwd, revision, path, MAX_TARGET_SOURCE_BYTES) {
+            let definition = graph_language(path)
+                .ok()
+                .and_then(|lang| symbols::index(lang, &raw).ok())
+                .and_then(|sites| local_definition(path, &sites, name));
+            if let Some(source) = definition {
+                let entries = snippets.get(&request.article).and_then(Value::as_array);
+                if entries.is_some_and(|list| present(None, list, &source)) {
+                    continue;
+                }
+                let overhead = if entries.is_none() {
+                    compact(&request.article)?.len() + 3 + usize::from(!snippets.is_empty())
+                } else {
+                    0
+                };
+                let mut available = remaining.saturating_sub(overhead);
+                let mut windows = Vec::new();
+                if append_windows(&raw, source.clone(), &mut windows, &mut available)
+                    .unwrap_or(false)
+                {
+                    snippets
+                        .entry(request.article.clone())
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .ok_or("补证行段格式不正确")?
+                        .extend(windows);
+                    *remaining = available;
+                    notes.push(format!(
+                        "{} 的 {} 原定位未核实，另附固定版本 {}:{}–{} 的函数体。",
+                        request.article, name, path, source.start, source.end
+                    ));
+                    continue;
+                }
+            }
+        }
+        let glob = format!("*.{ext}");
+        let scope: &[&str] = match ext {
+            "c" | "h" => &["*.c", "*.h"],
+            "cc" | "cpp" | "hpp" => &["*.cc", "*.cpp", "*.h", "*.hpp"],
+            _ => &[&glob],
+        };
+        let pattern = format!("(^|[^[:alnum:]_]){name}([^[:alnum:]_]|$)");
+        let Ok(mut paths) = pinned_matching_paths(cwd, revision, &pattern, false, scope).await
+        else {
+            continue;
+        };
+        paths.sort_by_key(|file| {
+            (
+                file != path,
+                Path::new(file).parent() != Path::new(path).parent(),
+            )
+        });
+        let mut added = 0;
+        for file in paths.into_iter().take(MAX_EVIDENCE_CANDIDATES) {
+            let Ok(raw) = pinned_source_text(cwd, revision, &file, MAX_TARGET_SOURCE_BYTES) else {
+                continue;
+            };
+            let mut through = 0;
+            let mut count = 0;
+            for (i, line) in raw.lines().enumerate() {
+                if added >= 10 || count >= 4 {
+                    break;
+                }
+                if i < through || !crate::learn_cite::contains_word(line, name) {
+                    continue;
+                }
+                let span = anchor_lines(&raw, i);
+                through = span.end;
+                count += 1;
+                let source = Source {
+                    path: file.clone(),
+                    symbol: name.into(),
+                    start: span.start,
+                    end: span.end,
+                    definition: None,
+                };
+                let Ok(code) = excerpt_from_text(&raw, &source) else {
+                    continue;
+                };
+                let item = json!({"source":source,"code":code,"kind":"reference"});
+                let entries = snippets.get(&request.article).and_then(Value::as_array);
+                if entries
+                    .is_some_and(|list| list.iter().any(|entry| entry["source"] == item["source"]))
+                {
+                    continue;
+                }
+                let overhead = match entries {
+                    Some(list) => usize::from(!list.is_empty()),
+                    None => {
+                        compact(&request.article)?.len() + 3 + usize::from(!snippets.is_empty())
+                    }
+                };
+                let cost = compact(&item)?.len() + overhead;
+                if cost > *remaining || cost > 2048 {
+                    continue;
+                }
+                snippets
+                    .entry(request.article.clone())
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or("补证行段格式不正确")?
+                    .push(item);
+                *remaining -= cost;
+                added += 1;
+            }
+        }
+        if added > 0 {
+            notes.push(format!("{} 的 {} 原定位未核实。另附 {added} 处固定版本原文供核对，匹配本身不能证明定义或执行。",request.article,name));
+        }
+    }
+    Ok(())
+}
+
 impl EvidenceRequest {
     pub(super) fn locator_error(&self) -> Option<&'static str> {
         if self.path.as_deref().is_some_and(|p| !safe_path(p)) {

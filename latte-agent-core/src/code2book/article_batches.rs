@@ -532,10 +532,34 @@ impl Batch {
             let rows: Notes = decode(raw)?;
             let mut pending = self.pending().iter().copied().collect::<BTreeSet<_>>();
             let mut issues = Vec::new();
+            // The context includes the whole primary excerpt. A writer may
+            // return it all again. Project by absolute line, never by position,
+            // and never replace notes from a previous checkpoint.
+            // A partial overlap is ambiguous, particularly during resume.
+            // Accept only this batch or a complete reprint of the excerpt.
+            let reprint = rows.notes.len() == self.material.code.len()
+                || (rows.notes.len() == self.lines.len()
+                    && rows
+                        .notes
+                        .iter()
+                        .all(|row| self.lines.binary_search(&row.line).is_ok()));
+            let mut seen = BTreeSet::new();
             for (index, Note { line, text }) in rows.notes.into_iter().enumerate() {
-                if !pending.remove(&line) {
-                    return Err(format!("第 {line} 行重复或不在本批范围内").into());
+                let m = &self.material;
+                if !seen.insert(line)
+                    || !(m.start_line..m.start_line + m.code.len()).contains(&line)
+                {
+                    return Err(format!("第 {line} 行重复或不在主引文范围内").into());
                 }
+                if !pending.remove(&line) {
+                    if reprint {
+                        continue;
+                    }
+                    return Err(format!("第 {line} 行不在本批范围内").into());
+                }
+                let text = article_contract::structural_note(m, line)
+                    .map(str::to_owned)
+                    .unwrap_or(text);
                 if let Some(error) = article_contract::note_error(&self.material, line, &text) {
                     let path = format!("/notes/{index}/text");
                     let message = format!("源码第 {line} 行（notes.{line}）{error}");
@@ -579,6 +603,40 @@ mod tests {
             ("`in`", "`out`")
         );
         assert_eq!(example.example_reason, "直接传入 size");
+    }
+
+    #[test]
+    fn full_excerpt_retry_only_writes_pending_lines() {
+        let workflow: WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let raw = json!({"revision":"abc","title":"分配","question":"何时释放","chapter_goal":"比较分支",
+            "previous":[],"code":vec!["free(x);";10],"start_line":40,"source_path":"a.c","symbol":"alloc"});
+        let first = Batch::start(&raw.to_string(), &workflow.steps[0], None).unwrap();
+        let submit = |batch: &Batch, lines: Vec<usize>, text: &str| {
+            batch.accept(&json!({"notes":lines.iter().map(|line| json!({"line":line,"text":text})).collect::<Vec<_>>()}).to_string())
+        };
+        let Output::Next(second) = submit(&first, (40..48).collect(), "先释放旧对象").unwrap()
+        else {
+            panic!()
+        };
+        for bad in [vec![48, 48, 49], vec![39, 48, 49], vec![40, 48]] {
+            assert!(submit(&second, bad, "另一个解释").is_err());
+        }
+        let Output::Next(next) = submit(&second, (40..50).rev().collect(), "本批释放对象").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(next.notes[&40], "先释放旧对象");
+        assert_eq!(next.notes[&49], "本批释放对象");
+        assert!(next.pending().is_empty());
     }
 
     #[test]
