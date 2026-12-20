@@ -1,6 +1,8 @@
 //! Bounded navigation of the pinned tree. A name match is not proof of dispatch.
 use super::*;
 
+pub(super) mod placement;
+
 const MAX_CANDIDATES: usize = 256;
 const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROUTE_FILES: usize = 24;
@@ -1143,7 +1145,7 @@ impl Gaps {
         } else if self.missing.is_empty() {
             "本轮只修订实验，articles 每项只填 key 和 coverage 中要修改的字段，不得插入新篇或改动原篇内容。"
         } else {
-            INSERT_GUIDE
+            r#"缺少机制时可只补篇并传 articles 空数组。顶层传 "insertions":[{"article":{"key":"新篇key","title":"标题","question":"问题","source":{"path":"路径","symbol":"符号","start":1,"end":1},"supporting_sources":[],"coverage":{"stages":["state"],"condition":"条件","observe":"观察结果"}}}]。每处引文连续 1–24 行。引擎根据调用图与阅读依赖安排位置和先修。branch 另含 contrast 对象，给出不同的 condition 和 observe。"#
         };
         let entry_hint = self.entry_call.as_ref().and_then(|(_, site)| {
             let first = outline_articles(outline).next()?;
@@ -1956,8 +1958,8 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                                 }));
                             }
                             report.messages.push(format!(
-                                "入口必须位于全书首篇。可修改 {} 并增补入口引文，同步调整标题、问题与实验以讲清入口。若原篇主题不同，优先插入独立入口篇，anchor 必须为 {}，position 必须为 before，after 和 write_after 均为空数组，coverage.stages 用 [\"entry\"]，不需要对照实验。入口引文可用 {}。",
-                                article.key, article.key,
+                                "入口必须位于全书首篇。可修改 {} 并增补入口引文，同步调整标题、问题与实验以讲清入口。若原篇主题不同，优先插入独立入口篇，coverage.stages 用 [\"entry\"]，不需要对照实验。入口引文可用 {}。",
+                                article.key,
                                 json!({"path":path, "symbol":name, "start":line,"end":line})
                             ));
                         }
@@ -2061,7 +2063,11 @@ pub(super) const INSERT_GUIDE: &str = r#"缺少机制时可只补篇并传 artic
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 enum Position {
+    #[default]
+    #[serde(skip)]
+    Automatic,
     Before,
     After,
 }
@@ -2069,7 +2075,9 @@ enum Position {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Insertion {
+    #[serde(default)]
     anchor: String,
+    #[serde(default)]
     position: Position,
     #[serde(default)]
     prerequisite: bool,
@@ -2288,6 +2296,7 @@ pub(super) fn insert(
                 .push(item.article.key.clone());
         }
         let map = match item.position {
+            Position::Automatic => return Err("缺少插入方向".into()),
             Position::Before => &mut before,
             Position::After => &mut after,
         };
@@ -3319,6 +3328,78 @@ mod tests {
         gaps.issues.remove(&Gap::EntryStage);
         first.supporting_sources = vec![entry.clone(); MAX_SUPPORTING_SOURCES];
         assert!(gaps.entry_update(&first, &entry).is_none());
+    }
+
+    #[tokio::test]
+    async fn graph_orders_content_only_insertions_and_preserves_writing_dependencies() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups = vec![serde_json::from_value(json!({
+            "terms":["main"],"edges":[["main","step1"],["step1","step2"],["step2","step3"],["step3","step4"]]
+        })).unwrap()];
+        let page = |key: &str, i| {
+            let mut a = article(key, i, &["state"]);
+            if i > 0 {
+                a["source"]["end"] = json!(2);
+            }
+            a
+        };
+        let mut end = page("end", 3);
+        end["after"] = json!(["start"]);
+        end.as_object_mut().unwrap().remove("write_after");
+        let initial = json!({"title":"main","promise":"跟踪请求",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[page("start",0),end]}]}]});
+        let run = |pages: Vec<Value>| {
+            let mut outline: Outline = serde_json::from_value(initial.clone()).unwrap();
+            let mut items: Vec<Insertion> = pages
+                .into_iter()
+                .map(|a| serde_json::from_value(json!({"article":a})).unwrap())
+                .collect();
+            placement::schedule(cwd, &s, &mut outline, &mut items)?;
+            insert(&mut outline, &["start".into(), "end".into()], items)?;
+            Ok::<_, String>(outline)
+        };
+        let a = page("z", 1);
+        let b = page("a", 2);
+        let outline = run(vec![b.clone(), a.clone()]).unwrap();
+        assert_eq!(json!(outline), json!(run(vec![a, b]).unwrap()));
+        let pages: Vec<_> = outline_articles(&outline).collect();
+        assert_eq!(
+            pages.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+            ["start", "z", "a", "end"]
+        );
+        assert_eq!(pages[1].after, ["start"]);
+        assert!(pages[2].after.contains(&"z".into()));
+        assert!(pages[2].writing_dependencies().is_empty());
+        assert_eq!(pages[3].after, ["start", "a"]);
+        assert_eq!(pages[3].writing_dependencies(), ["start"]);
+        assert!(run(vec![page("disconnected", 6)]).is_err());
+        let original: Outline = serde_json::from_value(initial.clone()).unwrap();
+        let gaps = gaps(&s, &original).unwrap();
+        let prompt = gaps.fill_prompt(cwd, &s, &original).unwrap();
+        assert!(prompt.contains("call-step1") && !prompt.contains("anchor"));
+        let fill = |i| json!({"id":format!("call-step{i}"),"title":format!("第{i}步"),"question":format!("第{i}步如何运行？"),"coverage":page("ignored",i)["coverage"]});
+        let expand = |fills: Value| {
+            gaps.expand_fills(cwd, &s, &original, &json!({"fills":fills}).to_string())
+        };
+        assert!(expand(json!([fill(1), fill(1)])).is_err());
+        assert!(expand(json!([fill(6)])).is_err());
+        let reply = expand(json!([fill(2), fill(1)])).unwrap().unwrap();
+        let articles: Value = decode(&reply).unwrap();
+        let bound = run(articles["insertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["article"].clone())
+            .collect())
+        .unwrap();
+        check(&s, &bound).unwrap();
+        let pages: Vec<_> = outline_articles(&bound).collect();
+        assert_eq!(pages[1].source.symbol, "step1");
+        assert_eq!(pages[1].source.start, 2);
+        assert!(pages[2].after.contains(&"call-step1".into()));
     }
 
     #[tokio::test]

@@ -2184,7 +2184,10 @@ impl OutlineReview {
             return repair.prompt(&selected, &survey).map(Some);
         }
         if let Some(gaps) = &self.gap_repair {
-            let mut prompt = gaps.prompt(&survey, &outline, &selected)?;
+            let mut prompt = match gaps.fill_prompt(cwd, &survey, &outline) {
+                Some(prompt) => prompt,
+                None => gaps.prompt(&survey, &outline, &selected)?,
+            };
             planning::append_repair_feedback(draft, &mut prompt);
             return Ok(Some(prompt));
         }
@@ -2302,6 +2305,12 @@ impl OutlineReview {
         }
         let survey: Survey = decode(survey)?;
         let retained = review_sources_for(cwd, &survey.revision, draft, review_evidence)?;
+        let expanded = if let Some(gaps) = &self.gap_repair {
+            gaps.expand_fills(cwd, &survey, &decode(draft)?, patch)?
+        } else {
+            None
+        };
+        let patch = expanded.as_deref().unwrap_or(patch);
         let mut sources = CheckedCitations::default();
         let mut apply = |raw: &str| {
             self.apply_batch(
@@ -2578,6 +2587,9 @@ impl OutlineReview {
                 }
                 route.bind_experiment(&mut item.article);
             }
+        }
+        if self.gap_repair.is_some() {
+            planning::placement::schedule(cwd, survey, &mut outline, &mut insertions)?;
         }
         planning::insert(&mut outline, allowed, insertions)?;
         if original.is_some_and(|before| before == json!(outline)) {
