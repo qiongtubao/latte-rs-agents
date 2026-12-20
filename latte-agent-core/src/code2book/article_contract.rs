@@ -102,6 +102,8 @@ pub(super) struct ArticleContract<'a> {
     version: u8,
     article: &'a str,
     required_note_lines: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    read_only_note_lines: Vec<usize>,
     example_mode: &'static str,
     // Keys are draft fields. Values point to material fields to consult.
     evidence: BTreeMap<&'static str, Vec<&'static str>>,
@@ -128,7 +130,7 @@ impl<'a> ArticleContract<'a> {
             explanation.push("supporting_evidence");
         }
         let mut reason = vec!["code"];
-        for key in ["forwarded_context", "local_call_context", "continuation"] {
+        for key in ["forwarded_context", "local_call_context", "continuation", "address_calculation"] {
             if facts.contains_key(key) {
                 explanation.push(key);
                 reason.push(key);
@@ -171,6 +173,9 @@ impl<'a> ArticleContract<'a> {
             version: 1,
             article,
             required_note_lines: required_note_lines(m).collect(),
+            read_only_note_lines: required_note_lines(m)
+                .filter(|&line| review_calls::call_note(m, line).is_some())
+                .collect(),
             example_mode: if m.experiment.is_some() {
                 "experiment"
             } else {

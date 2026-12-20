@@ -396,7 +396,48 @@ fn return_pair(code: &str, symbol: &str) -> Option<(String, String)> {
 
 // Only a simple assignment in the pinned caller can own a generated
 // note. Reassemble a single complete definition, never a partial window.
+pub(super) struct OrderedCall {
+    pub helper: String,
+    pub callee: String,
+    pub value: String,
+    pub target: String,
+}
+
 pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
+    let source = m.code.get(line.checked_sub(m.start_line)?)?;
+    let facts = if source.contains('=') || source.contains("uintptr_t") {
+        address::derive(m)
+    } else {
+        None
+    };
+    if let Some(note) = facts.as_ref().and_then(|a| a.offset_note(line)) {
+        return Some(note);
+    }
+    let OrderedCall {
+        helper,
+        callee,
+        value,
+        target,
+    } = ordered_call(m, line)?;
+    let sequence = match bit_transition::helper(m) {
+        Some((writer, getter))
+            if writer == helper && facts.as_ref().is_some_and(|a| a.allocated_at(line)) =>
+        {
+            format!(
+                "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 为假，此时选中的存储位是 1，位置空闲。断言原值与单比特掩码按位与的结果非零后，用同一掩码异或，把该位从 1 清为 0。写回后断言 {getter} 为真，表示该位置已占用。随后 {callee} 返回 {value}"
+            )
+        }
+        Some((writer, getter)) if writer == helper => format!(
+            "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 的返回值为假，再断言原值与掩码按位与的结果非零，然后用同一掩码异或并写回。掩码选中的位会翻转，其中原值为 1 的位会清为 0。写回后，{helper} 断言 {getter} 的返回值为真。随后 {callee} 返回 {value}"
+        ),
+        _ => format!("先把 {value} 作为参数传给 {helper}，再返回 {value}"),
+    };
+    Some(format!(
+        "本行调用 {callee}。在该函数末尾，{sequence}。调用方把返回值赋给 {target}。"
+    ))
+}
+
+pub(super) fn ordered_call(m: &Material, line: usize) -> Option<OrderedCall> {
     let offset = line.checked_sub(m.start_line)?;
     let raw = m.code.get(offset)?.trim();
     if m.supporting_evidence.is_empty()
@@ -461,15 +502,12 @@ pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
         return None;
     }
     let (helper, value) = return_pair(&lines.join("\n"), callee)?;
-    let sequence = match bit_transition::helper(m) {
-        Some((writer, getter)) if writer == helper => format!(
-            "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 的返回值为假，再断言原值与掩码按位与的结果非零，然后用同一掩码异或并写回。掩码选中的位会翻转，其中原值为 1 的位会清为 0。写回后，{helper} 断言 {getter} 的返回值为真。随后 {callee} 返回 {value}"
-        ),
-        _ => format!("先把 {value} 作为参数传给 {helper}，再返回 {value}"),
-    };
-    Some(format!(
-        "本行调用 {callee}。在该函数末尾，{sequence}。调用方把返回值赋给 {target}。"
-    ))
+    Some(OrderedCall {
+        helper,
+        callee: callee.into(),
+        value,
+        target: target.into(),
+    })
 }
 
 // Resolve named calls outside the planned chapters before the first

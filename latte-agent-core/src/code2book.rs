@@ -13,6 +13,7 @@ use crate::workflow::WorkflowRunContext;
 use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 pub(crate) use review::review_limit;
+mod address;
 mod review;
 mod prose;
 mod review_evidence;
@@ -5941,6 +5942,9 @@ fn article_inputs(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(address) = address::derive(&material) {
+        facts.insert("address_calculation", json!(address));
+    }
     if let Some(context) = review_calls::definition_context(cwd, &material) {
         facts.insert("definition_context", context);
     }

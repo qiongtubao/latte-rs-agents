@@ -62,6 +62,9 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<&'static str> {
         r"(?:底层(?:存储)?|物理|存储)(?:比特|位)?(?:从|由|是|为|的变化为|方向为|：)?0(?:→|->|变为|翻成|变成|到|置为)1(?:[^0-9]|$)"
     ).unwrap()
     });
+    if let Some(reason) = address::conflict(m, text) {
+        return Some(reason);
+    }
     if m.supporting_evidence.is_empty()
         || !(text.contains("空闲") || (text.contains('0') && text.contains('1')))
     {
