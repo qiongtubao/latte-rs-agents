@@ -34,11 +34,14 @@ pub(super) fn definition<'a>(
         return None;
     }
     let function = root.named_child(0)?;
-    let decl = function.child_by_field_name("declarator")?;
-    let text = |node: Node<'_>| node.utf8_text(raw.as_bytes()).ok();
-    if function.kind() != "function_definition"
-        || text(decl.child_by_field_name("declarator")?)? != symbol
-    {
+    if function.kind() != "function_definition" {
+        return None;
+    }
+    let mut decl = function.child_by_field_name("declarator")?;
+    while decl.kind() != "identifier" {
+        decl = decl.child_by_field_name("declarator")?;
+    }
+    if decl.utf8_text(raw.as_bytes()).ok()? != symbol {
         return None;
     }
     Some(function)
@@ -66,21 +69,7 @@ pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Opt
         return None;
     }
     let tree = parse_c(&body)?;
-    let root = tree.root_node();
-    if root.has_error() || root.named_child_count() != 1 {
-        return None;
-    }
-    let function = root.named_child(0)?;
-    if function.kind() != "function_definition" {
-        return None;
-    }
-    let mut decl = function.child_by_field_name("declarator")?;
-    while decl.kind() != "identifier" {
-        decl = decl.child_by_field_name("declarator")?;
-    }
-    if decl.utf8_text(body.as_bytes()).ok()? != source.symbol {
-        return None;
-    }
+    let function = definition(&tree, &body, &source.symbol)?;
     let block = function.child_by_field_name("body")?;
     let mut cursor = block.walk();
     let nodes: Vec<_> = block

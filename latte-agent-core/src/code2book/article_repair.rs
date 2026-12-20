@@ -98,6 +98,11 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
             return Err(format!("术语 {term} 不存在，新增术语请指定 terms"));
         }
         if let Some(line) = note_line(key) {
+            if generated_target(key, material, draft) {
+                return Err(format!(
+                    "{key} 的调用顺序由源码生成，补充解释请定位到相关正文或术语"
+                ));
+            }
             if (material.start_line..material.start_line + material.code.len()).contains(&line)
                 || draft["notes"].get(line.to_string()).is_some()
             {
@@ -146,8 +151,61 @@ pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) 
     i64::try_from(fields.len()).ok()
 }
 
-pub(super) fn check_rejection(response: &str, material: &str, draft: &str) -> Result<(), String> {
-    check_targets(&targets(response)?, &decode(material)?, &decode(draft)?)
+fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
+    note_line(key).is_some_and(|line| {
+        review_calls::call_note(m, line).is_some_and(|s| draft["notes"][line.to_string()] == s)
+    })
+}
+
+// A rejection of generated text alone cannot be fixed by rewriting
+// unrelated prose. Ask for independent review, never infer approval.
+pub(crate) fn review_conflict(
+    vars: &HashMap<String, String>,
+    response: &str,
+) -> Option<&'static str> {
+    let raw = vars.get("material")?;
+    if let Some(reason) = bit_transition::review_conflict(raw, response) {
+        return Some(reason);
+    }
+    let fields = targets(response).ok()?;
+    if !fields.iter().all(|key| note_line(key).is_some()) {
+        return None;
+    }
+    let material: Material = decode(raw).ok()?;
+    let draft: Value = decode(vars.get("article_draft")?).ok()?;
+    fields.iter().all(|key|generated_target(key,&material,&draft))
+        .then_some("上次仅指定了由固定函数定义生成的调用顺序。只对可修改的文字提出修订，若源码证据确有冲突请明确指出。")
+}
+
+pub(super) fn check_rejection(
+    response: &str,
+    material: &str,
+    draft: &str,
+) -> Result<String, String> {
+    let m: Material = decode(material)?;
+    let before: Value = decode(draft)?;
+    let mut fields = targets(response)?;
+    let original = fields.len();
+    fields.retain(|key| !generated_target(key, &m, &before));
+    if fields.is_empty() {
+        return Err("拒绝仅指向自动生成的调用顺序，无法提交给写作者".into());
+    }
+    if fields.len() == original {
+        check_targets(&fields, &m, &before)?;
+        return Ok(response.into());
+    }
+    check_targets(&fields, &m, &before)?;
+    let lines = response
+        .lines()
+        .map(|line| {
+            if line.trim().starts_with("TARGETS:") {
+                format!("TARGETS: {}", json!(fields))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(lines.join("\n"))
 }
 
 #[derive(Deserialize)]

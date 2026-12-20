@@ -62,8 +62,7 @@ pub(crate) fn bind_article_review(
     let material = presented("material")?;
     let draft = presented("article_draft")?;
     if verdict == "REJECT" {
-        article_repair::check_rejection(response, material, draft)?;
-        return Ok(response.into());
+        return article_repair::check_rejection(response, material, draft);
     }
     if response
         .lines()

@@ -312,6 +312,9 @@ pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'stat
     if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
         return Some("不在主引文内，请移除该行讲解");
     }
+    if review_calls::call_note(m, line).is_some_and(|fixed| fixed != note) {
+        return Some("该行调用顺序由完整定义生成，请保留原文");
+    }
     if structural_note(m, line).is_some() {
         let (current, following) = note
             .split_once(['，', '。', '；', ',', ';'])

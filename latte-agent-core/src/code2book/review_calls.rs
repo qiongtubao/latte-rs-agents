@@ -361,6 +361,10 @@ pub(super) fn definition_context(cwd: &Path, m: &Material) -> Option<Value> {
 // identifier as an argument. This is a navigation hint, not proof of
 // mutation or of a runtime path.
 fn before_return(code: &str, symbol: &str) -> Option<String> {
+    return_pair(code, symbol).map(|(helper, _)| helper)
+}
+
+fn return_pair(code: &str, symbol: &str) -> Option<(String, String)> {
     let tree = return_facts::parse_c(code)?;
     let body = return_facts::definition(&tree, code, symbol)?.child_by_field_name("body")?;
     let n = u32::try_from(body.named_child_count()).ok()?;
@@ -382,7 +386,90 @@ fn before_return(code: &str, symbol: &str) -> Option<String> {
     let found = args.named_children(&mut cursor).any(|arg| {
         arg.kind() == "identifier" && code[arg.byte_range()] == code[value.byte_range()]
     });
-    found.then(|| code[function.byte_range()].to_owned())
+    found.then(|| {
+        (
+            code[function.byte_range()].to_owned(),
+            code[value.byte_range()].to_owned(),
+        )
+    })
+}
+
+// Only a simple assignment in the pinned caller can own a generated
+// note. Reassemble a single complete definition, never a partial window.
+pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
+    let offset = line.checked_sub(m.start_line)?;
+    let raw = m.code.get(offset)?.trim();
+    if m.supporting_evidence.is_empty()
+        || !raw.contains('=')
+        || !raw.ends_with(");")
+        || graph_language(&m.source_path).ok()? != "c"
+    {
+        return None;
+    }
+    let code = m.code.join("\n");
+    let tree = return_facts::parse_c(&code)?;
+    let body = return_facts::definition(&tree, &code, &m.symbol)?.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let stmt = body
+        .named_children(&mut cursor)
+        .find(|s| s.start_position().row == offset)?;
+    let assign = stmt.named_child(0)?;
+    let lhs = assign.child_by_field_name("left")?;
+    let call = assign.child_by_field_name("right")?;
+    let func = call.child_by_field_name("function")?;
+    if stmt.kind() != "expression_statement"
+        || &code[stmt.byte_range()] != raw
+        || assign.kind() != "assignment_expression"
+        || &code[assign.child_by_field_name("operator")?.byte_range()] != "="
+        || lhs.kind() != "identifier"
+        || call.kind() != "call_expression"
+        || func.kind() != "identifier"
+    {
+        return None;
+    }
+    let callee = &code[func.byte_range()];
+    let target = &code[lhs.byte_range()];
+    if !crate::learn_cite::contains_word(&m.question, callee) {
+        return None;
+    }
+    let mut parts: Vec<_> = m
+        .supporting_evidence
+        .iter()
+        .filter(|v| v.source.symbol == callee)
+        .collect();
+    parts.sort_by_key(|v| v.source.start);
+    let first = &parts.first()?.source;
+    let span = first.definition.as_ref()?;
+    if span.end.checked_sub(span.start)? >= 64 || graph_language(&first.path).ok()? != "c" {
+        return None;
+    }
+    let mut next = span.start;
+    let mut lines = Vec::new();
+    for part in parts {
+        let s = &part.source;
+        if s.path != first.path
+            || s.definition.as_ref() != Some(span)
+            || s.start != next
+            || s.end.checked_sub(s.start)?.checked_add(1)? != part.code.len()
+        {
+            return None;
+        }
+        lines.extend(part.code.iter().map(String::as_str));
+        next = s.end.checked_add(1)?;
+    }
+    if next != span.end.checked_add(1)? {
+        return None;
+    }
+    let (helper, value) = return_pair(&lines.join("\n"), callee)?;
+    let sequence = match bit_transition::helper(m) {
+        Some((writer, getter)) if writer == helper => format!(
+            "先把 {value} 作为参数传给 {helper}。{helper} 先断言 {getter} 的返回值为假，再断言原值与掩码按位与的结果非零，然后用同一掩码异或并写回。掩码选中的位会翻转，其中原值为 1 的位会清为 0。写回后，{helper} 断言 {getter} 的返回值为真。随后 {callee} 返回 {value}"
+        ),
+        _ => format!("先把 {value} 作为参数传给 {helper}，再返回 {value}"),
+    };
+    Some(format!(
+        "本行调用 {callee}。在该函数末尾，{sequence}。调用方把返回值赋给 {target}。"
+    ))
 }
 
 // Resolve named calls outside the planned chapters before the first

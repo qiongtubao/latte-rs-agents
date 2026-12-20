@@ -183,6 +183,7 @@ pub(crate) struct Batch {
     signature: Option<Arc<str>>,
     note_evidence: Option<Arc<str>>,
     lines: Vec<usize>,
+    restored_notes: usize,
     notes: BTreeMap<usize, String>,
     example: Option<Example>,
     upstream: Option<Value>,
@@ -364,7 +365,11 @@ impl Batch {
         if let Some(callers) = payload.get("caller_context") {
             m.callers = serde_json::from_value(callers.clone()).map_err(|e| e.to_string())?;
         }
-        let lines = article_contract::required_note_lines(&m).collect();
+        let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
+        let notes = lines
+            .iter()
+            .filter_map(|&line| review_calls::call_note(&m, line).map(|note| (line, note)))
+            .collect();
         let mut batch = Self {
             material: Arc::new(m),
             local_material: compact(&local_material(&payload))?.into(),
@@ -375,7 +380,8 @@ impl Batch {
                 .transpose()?
                 .map(Arc::from),
             lines,
-            notes: BTreeMap::new(),
+            restored_notes: 0,
+            notes,
             example: None,
             upstream: upstream(&payload).cloned(),
             body: None,
@@ -403,6 +409,7 @@ impl Batch {
         {
             return Ok(());
         }
+        self.restored_notes = draft.notes.len();
         self.notes = draft.notes;
         if previous.signatures["example"] == current["example"] {
             let example = Example {
@@ -444,7 +451,7 @@ impl Batch {
     }
 
     pub(crate) fn reused(&self) -> (usize, bool) {
-        (self.notes.len(), self.example.is_some())
+        (self.restored_notes, self.example.is_some())
     }
 
     pub(crate) fn local_context(&self) -> Option<&str> {
@@ -455,9 +462,17 @@ impl Batch {
         self.body.is_some()
     }
 
-    fn pending(&self) -> &[usize] {
-        let remaining = &self.lines[self.notes.len()..];
-        &remaining[..remaining.len().min(NOTE_BATCH)]
+    fn pending(&self) -> Vec<usize> {
+        // A generated note must not pull the first line of the next
+        // source window into this one (e.g. half of an expression).
+        self.lines
+            .chunks(NOTE_BATCH)
+            .find(|window| window.iter().any(|n| !self.notes.contains_key(n)))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|n| !self.notes.contains_key(n))
+            .collect()
     }
 
     pub(crate) fn notes_only(&self) -> bool {
@@ -710,6 +725,15 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let submit = |batch: &Batch, lines: Vec<usize>, text: &str| {
             batch.accept(&json!({"notes":lines.iter().map(|line| json!({"line":line,"text":text})).collect::<Vec<_>>()}).to_string())
         };
+        let mut seeded = (*first).clone();
+        seeded.notes.insert(47, "由固定源码生成的讲解".into());
+        assert_eq!(seeded.pending(), (40..47).collect::<Vec<_>>());
+        let Output::Next(remaining) = submit(&seeded, (40..47).collect(), "先释放旧对象").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(remaining.pending(), [48, 49]);
+        assert_eq!(remaining.notes[&47], "由固定源码生成的讲解");
         let Output::Next(second) = submit(&first, (40..48).collect(), "先释放旧对象").unwrap()
         else {
             panic!()
@@ -734,6 +758,93 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert_eq!(next.notes[&40], "先释放旧对象");
         assert_eq!(next.notes[&49], "本批释放对象");
         assert!(next.pending().is_empty());
+    }
+
+    #[test]
+    fn caller_note_uses_complete_pinned_tail_and_survives_model_echo() {
+        let workflow: WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let mut raw = json!({"revision":"pinned","title":"挑选","question":"pick 如何返回编号？",
+            "chapter_goal":"比较分支","previous":[],"start_line":40,"source_path":"a.c","symbol":"run",
+            "code":["static void *run(void) {"," int result;"," result = pick();"," return table[result];","}"],
+            "supporting_evidence":[
+                {"source":{"path":"lib.h","symbol":"pick","start":12,"end":14,"definition":{"start":10,"end":14}},
+                 "code":[" mark(k);"," return k;","}"]},
+                {"source":{"path":"lib.h","symbol":"pick","start":10,"end":11,"definition":{"start":10,"end":14}},
+                 "code":["int pick(void) {"," int k = find();"]}]});
+        let start = |v: &Value| Batch::start(&v.to_string(), &workflow.steps[0], None).unwrap();
+        let b = start(&raw);
+        assert_eq!(b.reused(), (0, false));
+        let fixed = &b.notes[&42];
+        assert!(fixed.contains("传给 mark，再返回 k") && fixed.contains("赋给 result"));
+        assert!(!b.pending().contains(&42) && b.pending().contains(&43));
+        let wrong = "pick 返回编号，随后 mark 记录编号";
+        let rows = (40..45)
+            .map(|line| json!({"line":line,"text":wrong}))
+            .collect::<Vec<_>>();
+        let Output::Next(next) = b.accept(&json!({"notes":rows}).to_string()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(&next.notes[&42], fixed);
+        assert!(next.pending().is_empty());
+        assert!(article_contract::note_error(&b.material, 42, wrong).is_some());
+        assert!(article_contract::note_error(&b.material, 42, fixed).is_none());
+        let draft = json!({"notes":{"42":fixed}}).to_string();
+        let feedback =
+            "VERDICT: REJECT\nTARGETS: [\"notes.42\",\"answer\",\"explanation\"]\n解释该调用的用途";
+        let vars = std::collections::HashMap::from([
+            ("material".into(), raw.to_string()),
+            ("article_draft".into(), draft.clone()),
+        ]);
+        let locked = "VERDICT: REJECT\nTARGETS: [\"notes.42\"]\n修改调用顺序";
+        assert!(article_repair::review_conflict(&vars, locked).is_some());
+        assert!(article_repair::check_rejection(locked, &raw.to_string(), &draft).is_err());
+        assert!(article_repair::review_conflict(&vars, feedback).is_none());
+        let mixed = article_repair::check_rejection(
+            &feedback.replace(",\"explanation\"", ""),
+            &raw.to_string(),
+            &draft,
+        )
+        .unwrap();
+        assert!(mixed.contains("TARGETS: [\"answer\"]"));
+        let routed = article_repair::check_rejection(feedback, &raw.to_string(), &draft).unwrap();
+        assert!(routed.starts_with("VERDICT: REJECT\nTARGETS: [\"answer\",\"explanation\"]"));
+        assert_eq!(
+            article_repair::check_rejection(&routed, &raw.to_string(), &draft).unwrap(),
+            routed
+        );
+        assert!(
+            article_repair::check_rejection(
+                &feedback.replace("answer", "unknown"),
+                &raw.to_string(),
+                &draft
+            )
+            .is_err()
+        );
+        for change in ["path", "start", "duplicate", "value", "caller"] {
+            let mut alt = raw.clone();
+            match change {
+                "path" => alt["supporting_evidence"][0]["source"]["path"] = json!("other.h"),
+                "start" => alt["supporting_evidence"][0]["source"]["start"] = json!(13),
+                "duplicate" => alt["supporting_evidence"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(raw["supporting_evidence"][0].clone()),
+                "value" => alt["supporting_evidence"][0]["code"][1] = json!("return another;"),
+                _ => alt["code"][2] = json!(" result += pick();"),
+            }
+            assert!(start(&alt).pending().contains(&42), "{change}");
+        }
+        raw["supporting_evidence"] = json!([]);
+        assert!(start(&raw).pending().contains(&42));
     }
 
     #[test]

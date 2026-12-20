@@ -38,7 +38,7 @@ fn guarded_xor(lines: &[String]) -> bool {
     })
 }
 
-fn helper(m: &Material) -> Option<(&str, &str)> {
+pub(super) fn helper(m: &Material) -> Option<(&str, &str)> {
     let mut found = None;
     for entry in &m.supporting_evidence {
         let s = &entry.source;
