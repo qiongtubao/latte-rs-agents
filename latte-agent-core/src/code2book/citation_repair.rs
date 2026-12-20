@@ -2,6 +2,7 @@
 //! A diagnostic or a model response alone cannot authorize a source edit.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct CitationRepair {
     invalid: BTreeMap<String, BTreeSet<usize>>,
     hints: Vec<Value>,

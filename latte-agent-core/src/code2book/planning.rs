@@ -1145,7 +1145,7 @@ fn sources(article: &Article) -> impl Iterator<Item = &Source> {
 
 // Track identity separately from feedback text. Fixing one branch must
 // never conceal the loss of another one with the same caller.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
     EntryStage,
     DeclaredCase(String),
@@ -1157,7 +1157,7 @@ enum Gap {
 
 // Rebuild authority from the pinned survey, never from model-supplied keys
 // or human-readable verdict text.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Gaps {
     entry_call: Option<(String, Source)>,
     call_messages: Vec<(String, usize)>,
@@ -2046,17 +2046,68 @@ fn experiment_excerpt(cwd: &Path, survey: &Survey, article: &Article, request: &
     }
     if calls.len() != 1 { return None; }
     let &(path, caller, callee) = calls.first()?;
-    let mut source = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee))?;
+    let source = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee))?;
     if std::iter::once(&article.source).chain(&article.supporting_sources).any(|s|
         s.path == path && s.symbol == caller && s.start <= source.start && source.end <= s.end)
     {
         return None;
     }
+    expand_call_context(survey, source)
+}
+
+fn expand_call_context(survey: &Survey, mut source: Source) -> Option<Source> {
     let span = indexed_definition(survey, &source)?;
     let room = MAX_EXCERPT.checked_sub(source.end - source.start + 1)?;
     source.start = source.start.saturating_sub(room / 2).max(span.start);
     source.end = span.end.min(source.start.saturating_add(MAX_EXCERPT - 1));
     Some(source)
+}
+
+// A question can dispute a fixed prediction by naming an intermediate
+// branch. Add evidence for that branch only, never infer execution from
+// reachability. The ordinary review still decides whether the question holds.
+fn experiment_branch_excerpt(
+    cwd: &Path,
+    survey: &Survey,
+    article: &Article,
+    request: &str,
+) -> Option<Source> {
+    let route = survey.route.as_ref()?;
+    let c = article.coverage.as_ref()?;
+    let expected = [c.expected.as_ref(), c.contrast.as_ref()?.expected.as_ref()];
+    let named = |name: &str| crate::learn_cite::contains_word(request, name);
+    let mut outcomes = expected.into_iter().zip(route.fixed_experiments(article))
+        .filter_map(|(event, recipe)| {
+            recipe?;
+            event.filter(|e| e.executed && named(&e.symbol))
+        });
+    let outcome = outcomes.next()?;
+    if outcomes.next().is_some() {
+        return None;
+    }
+    let site = requested_call(survey, article, request)?;
+    let defs = indexed_definitions(survey);
+    let mut targets = BTreeSet::new();
+    for group in route.experiment_groups(article) {
+        for [caller, next] in &group.edges {
+            if caller != &site.symbol || !named(next)
+                || call_sites(&defs, caller, next) != [(site.path.as_str(), site.start)]
+            {
+                continue;
+            }
+            if next == &outcome.symbol || (group.edges.iter().any(|[a, b]| a == next && b == &outcome.symbol)
+                && !route.unresolved.contains(&format!("{next} -> {}", outcome.symbol))
+                && !call_sites(&defs, next, &outcome.symbol).is_empty())
+            {
+                targets.insert(next.as_str());
+            }
+        }
+    }
+    if targets.len() != 1 {
+        return None;
+    }
+    let source = verified_call_window(cwd, survey, &defs, &site.path, &site.symbol, targets.into_iter())?;
+    expand_call_context(survey, source)
 }
 
 impl OutlineReview {
@@ -2073,14 +2124,27 @@ impl OutlineReview {
         if self.gap_repair.is_none() {
             let [key] = self.articles.as_deref()? else { return None };
             let [issue] = self.issues.as_slice() else { return None };
-            if issue.target != format!("articles.{key}.supporting_sources") { return None; }
             let survey: Survey = decode(raw).ok()?;
             let outline: Outline = decode(draft).ok()?;
             let article = outline_articles(&outline).find(|a| a.key == *key)?;
             if article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES { return None; }
-            let extra = experiment_excerpt(cwd, &survey, article, &issue.requirement)?;
+            if self.citation_repair.is_some() {
+                return None;
+            }
+            let mut repair = self.clone();
+            let extra = if issue.target == format!("articles.{key}.supporting_sources") {
+                experiment_excerpt(cwd, &survey, article, &issue.requirement)
+                    .or_else(|| experiment_branch_excerpt(cwd, &survey, article, &issue.requirement))
+            } else if issue.target == format!("articles.{key}.question") {
+                // Record the actual evidence delta and retain the reviewer's
+                // requirement for explicit resolution on the next pass.
+                repair.issues[0].target = format!("articles.{key}.supporting_sources");
+                experiment_branch_excerpt(cwd, &survey, article, &issue.requirement)
+            } else {
+                None
+            }?;
             let patch = json!({"articles":[{"key":key,"add_sources":[extra]}]}).to_string();
-            return self.apply(cwd, draft, raw, &patch, inventory, evidence).ok();
+            return repair.apply(cwd, draft, raw, &patch, inventory, evidence).ok();
         }
         let gaps = self.gap_repair.as_ref()?;
         if gaps.issues.is_empty() || !gaps.issues.iter().all(|g| matches!(g, Gap::Contrast(..) | Gap::Call(..))) {
@@ -5908,6 +5972,46 @@ mod tests {
         let (linked, labels) = run(&s, &generic, &["result"]);
         assert_eq!(labels, ["result"]);
         assert_eq!(linked.supporting_sources[0].symbol, "step8");
+    }
+
+    #[tokio::test]
+    async fn disputed_prediction_requires_a_named_missing_branch_and_pinned_outcome() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let mut group = profile.groups.into_iter().find(Group::has_fixed_pair).unwrap();
+        group.terms = vec!["main".into()];
+        group.compare = Some("main".into());
+        group.edges = vec![
+            ["main".into(), "step1".into()],
+            ["step1".into(), "step2".into()],
+            ["step2".into(), "step3".into()],
+        ];
+        let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
+        cases[0].expected.symbol = "step3".into();
+        cases[0].expected.executed = true;
+        let route = s.route.as_mut().unwrap();
+        route.groups = vec![group];
+        let mut a: Article = serde_json::from_value(article("open", 0, &["branch"])).unwrap();
+        let mut pair = route.fixed_batch_pair(&a, "main").unwrap();
+        pair["stages"] = json!(["branch"]);
+        a.coverage = Some(serde_json::from_value(pair).unwrap());
+        let request = "核对 step1 -> step2 是否到达 step3";
+        for unrelated in ["step1 step2 step30", "step2 step3", "step1 step3"] {
+            assert!(experiment_branch_excerpt(cwd, &s, &a, unrelated).is_none());
+        }
+        let extra = experiment_branch_excerpt(cwd, &s, &a, request).unwrap();
+        assert_eq!(extra.citation(), ("f1.rs", "step1", 1, 3));
+        a.supporting_sources.push(extra);
+        let last = experiment_branch_excerpt(cwd, &s, &a, request).unwrap();
+        assert_eq!(last.citation(), ("f2.rs", "step2", 1, 3));
+        a.supporting_sources.push(last);
+        assert!(experiment_branch_excerpt(cwd, &s, &a, request).is_none());
+        a.supporting_sources.clear();
+        s.route.as_mut().unwrap().unresolved.push("step2 -> step3".into());
+        assert!(experiment_branch_excerpt(cwd, &s, &a, request).is_none());
     }
 
     #[tokio::test]

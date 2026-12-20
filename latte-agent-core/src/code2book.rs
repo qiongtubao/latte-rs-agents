@@ -372,7 +372,7 @@ impl LocatedWithdrawal {
 
 type PendingEvidence = BTreeMap<String, Vec<String>>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) replaces_invalid: bool,
