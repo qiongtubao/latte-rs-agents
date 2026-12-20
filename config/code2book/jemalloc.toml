@@ -52,7 +52,7 @@ terms = ["小对象", "小块", "64 字节", "64字节", "malloc(64)", "arena_ma
 requires = "malloc"
 compare = "arena_malloc"
 cases = [
- { case_id = "cache_refill", action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
+ { case_id = "cache_refill", action = "确认 opt.tcache 开启且 thread.tcache.flush 成功，在同线程首次申请 64 字节，中间不做其他分配。仅将 cache_bin_alloc 未命中、arena_choose 返回非空且 tcache_small_bin_disabled 为假的请求计入补货组", fixed = { startup = "MALLOC_CONF=tcache:true", observe = "记录该请求是否经 tcache_alloc_small_hard 调用 arena_cache_bin_fill_small。若缓存命中、选仓失败或该尺寸禁用缓存，单独记录分支，不计为补货" }, expected = { symbol = "arena_cache_bin_fill_small", executed = true } },
  { case_id = "cache_bypass", action = "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象", fixed = { startup = "MALLOC_CONF=tcache:false", observe = "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small" }, expected = { symbol = "arena_malloc_hard", executed = true } },
 ]
 experiment = "分别验证缓存未命中的批量补货和进程启动时 MALLOC_CONF=tcache:false（有前缀的构建用相应环境变量） 的直达路径。先确认运行时 opt.tcache。批量补货进入 arena_slab_reg_alloc_batch，按编译条件处理位图；无缓存单对象分配用 arena_slab_reg_alloc。核对 arena_malloc_small 查找现有 slab、放锁申请新 slab、重新加锁并重试的顺序。验证复用已有 slab 时，在新建独立 arena 用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE，连续申请两个 64 字节对象，保留第一个。第二次申请在 arena_malloc_small 首次调用 arena_bin_malloc_no_fresh_slab 时即应成功。放锁后重新加锁的同名调用只在首次返回 NULL 时重试，不能用它验证第二次申请。分别在 arena_bin_malloc_with_fresh_slab 和 arena_bin_malloc_no_fresh_slab 调用 arena_slab_reg_alloc 的位置设断点，第二次应命中后者；只看被调用函数入口无法区分。"

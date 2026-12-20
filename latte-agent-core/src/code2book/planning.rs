@@ -2046,16 +2046,12 @@ fn experiment_excerpt(cwd: &Path, survey: &Survey, article: &Article, request: &
     }
     if calls.len() != 1 { return None; }
     let &(path, caller, callee) = calls.first()?;
-    let source = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee))?;
+    let mut source = verified_call_window(cwd, survey, &definitions, path, caller, std::iter::once(callee))?;
     if std::iter::once(&article.source).chain(&article.supporting_sources).any(|s|
         s.path == path && s.symbol == caller && s.start <= source.start && source.end <= s.end)
     {
         return None;
     }
-    expand_call_context(survey, source)
-}
-
-fn expand_call_context(survey: &Survey, mut source: Source) -> Option<Source> {
     let span = indexed_definition(survey, &source)?;
     let room = MAX_EXCERPT.checked_sub(source.end - source.start + 1)?;
     source.start = source.start.saturating_sub(room / 2).max(span.start);
@@ -2106,8 +2102,12 @@ fn experiment_branch_excerpt(
     if targets.len() != 1 {
         return None;
     }
-    let source = verified_call_window(cwd, survey, &defs, &site.path, &site.symbol, targets.into_iter())?;
-    expand_call_context(survey, source)
+    let mut source = verified_call_window(cwd, survey, &defs, &site.path, &site.symbol, targets.into_iter())?;
+    // A disputed branch depends on guards and early exits before the call.
+    // Keep the entire call and spend the remaining window on that prefix.
+    let span = indexed_definition(survey, &source)?;
+    source.start = source.end.saturating_sub(MAX_EXCERPT - 1).max(span.start);
+    Some(source)
 }
 
 impl OutlineReview {
@@ -5978,6 +5978,15 @@ mod tests {
     async fn disputed_prediction_requires_a_named_missing_branch_and_pinned_outcome() {
         let dir = fixture();
         let cwd = dir.path();
+        let guarded = format!(
+            "fn step1() {{\n\n\n if disabled() {{ return; }}\n{} step2();\n}}",
+            "\n".repeat(22)
+        );
+        std::fs::write(cwd.join("f1.rs"), guarded).unwrap();
+        git(cwd, &[
+            "-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qam", "guard before call",
+        ]).unwrap();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
             toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
@@ -6003,10 +6012,10 @@ mod tests {
             assert!(experiment_branch_excerpt(cwd, &s, &a, unrelated).is_none());
         }
         let extra = experiment_branch_excerpt(cwd, &s, &a, request).unwrap();
-        assert_eq!(extra.citation(), ("f1.rs", "step1", 1, 3));
+        assert_eq!(extra.citation(), ("f1.rs", "step1", 4, 27));
         a.supporting_sources.push(extra);
         let last = experiment_branch_excerpt(cwd, &s, &a, request).unwrap();
-        assert_eq!(last.citation(), ("f2.rs", "step2", 1, 3));
+        assert_eq!(last.citation(), ("f2.rs", "step2", 1, 2));
         a.supporting_sources.push(last);
         assert!(experiment_branch_excerpt(cwd, &s, &a, request).is_none());
         a.supporting_sources.clear();
