@@ -152,6 +152,23 @@ pub(crate) enum ReviewRepair {
     },
 }
 
+fn named_coverage(issue: &Issue) -> Option<&'static str> {
+    let name = issue.requirement.trim_start().split(|c: char|
+        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')).next()?;
+    ARTICLE_FIELDS.iter().copied().find(|field| field.starts_with("coverage.") && *field == name)
+}
+
+// A field picker cannot resolve a dispute about an engine-owned experiment.
+// This also recognizes older receipts where a picker redirected the finding
+// to an unrelated writable field on the same article.
+fn locked_finding(fixed: &BTreeSet<String>, issue: &Issue) -> bool {
+    if fixed.contains(&issue.target) { return true; }
+    let Some(name) = named_coverage(issue) else { return false };
+    let target = issue.target.strip_prefix("articles.").unwrap_or(&issue.target);
+    let Some((key, _)) = target.split_once(['#', '.']) else { return false };
+    fixed.contains(&format!("articles.{key}.{name}"))
+}
+
 impl ReviewRepair {
     pub(crate) fn new(round: &ReviewRound, raw: &str, draft: &str) -> Option<Self> {
         if let Some(repair) = LocatorRepair::new(raw, &round.targets) {
@@ -179,7 +196,10 @@ impl ReviewRepair {
         let known = fields(&decode(draft).ok()?);
         let mut choices = BTreeMap::new();
         for (index, issue) in review.issues.iter().enumerate() {
-            if known.contains_key(&issue.target) && !round.fixed.contains(&issue.target) {
+            if locked_finding(&round.fixed, issue) {
+                return None;
+            }
+            if known.contains_key(&issue.target) {
                 continue;
             }
             let key = if let Some((key, selected)) = round.menu_target(issue, review.articles.is_none()) {
@@ -363,7 +383,7 @@ impl ReviewRound {
         // draft. The ledger still checks each approval's dependency hash.
         let recovery = prior.as_ref().filter(|r| {
             r.base == base && !r.approved && !r.needs_evidence()
-                && r.issues.iter().any(|i| fixed.contains(&i.target))
+                && r.issues.iter().any(|i| locked_finding(&fixed, i))
         });
         let previous = prior
             .as_ref()
@@ -433,12 +453,14 @@ impl ReviewRound {
         let (key, id) = issue.target.split_once('#')?;
         let key = key.strip_prefix("articles.").unwrap_or(key);
         let mut selected = self.selected_field(key, id, global);
-        let explicit = issue.requirement.trim_start().split(|c: char|
-            !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')).next().unwrap_or("");
-        if explicit.starts_with("coverage.") && ARTICLE_FIELDS.contains(&explicit)
-            && selected != Some(explicit)
-        {
-            selected = None;
+        if let Some(explicit) = named_coverage(issue) {
+            if locked_finding(&self.fixed, issue) {
+                // Canonicalize only for rejection and retention of sibling
+                // findings. The fixed field cannot pass the conflict gate.
+                selected = Some(explicit);
+            } else if selected != Some(explicit) {
+                selected = None;
+            }
         }
         Some((key, selected))
     }
@@ -473,7 +495,7 @@ impl ReviewRound {
 
     fn retain_writable(&mut self, review: &OutlineReview) {
         for issue in &review.issues {
-            if !self.fixed.contains(&issue.target) && !self.retains(issue) {
+            if !locked_finding(&self.fixed, issue) && !self.retains(issue) {
                 self.retained.push(issue.clone());
             }
         }
@@ -509,7 +531,7 @@ impl ReviewRound {
     }
 
     pub(crate) fn conflicts(&self, review: &OutlineReview) -> bool {
-        review.issues.iter().any(|issue| self.fixed.contains(&issue.target))
+        review.issues.iter().any(|issue| locked_finding(&self.fixed, issue))
     }
 
     // Keep cross-article findings atomic. Versioned evidence requests have
@@ -790,6 +812,23 @@ mod tests {
     }
 
     #[test]
+    fn locked_experiment_cannot_be_redirected_to_a_title() {
+        let text = draft().to_string();
+        for target in ["articles.page-0#7", "articles.page-0.title"] {
+            let mut round = ReviewRound::new(&text, None).unwrap();
+            round.fixed.insert("articles.page-0.coverage.condition".into());
+            let raw = json!({"status":"revise","reason":"核实实验","scope":["page-0","page-1"],
+                "issues":[{"target":target,"requirement":"coverage.condition 与实验不符"},
+                    {"target":"page-1#2","requirement":"说明入口"}]}).to_string();
+            assert!(round.bind(&raw, &text).unwrap_err().contains("固定实验"));
+            assert!(ReviewRepair::new(&round, &raw, &text).is_none());
+            round.prepare_correction(&raw, &text);
+            assert_eq!(round.retained.len(), 1);
+            assert_eq!(round.retained[0].target, "articles.page-1.question");
+        }
+    }
+
+    #[test]
     fn conflicting_menu_id_requires_a_scoped_reselection() {
         let text = draft().to_string();
         let round = ReviewRound::new(&text, None).unwrap();
@@ -887,9 +926,8 @@ mod tests {
         assert_eq!(review.issues.len(), 2);
         let mut locked = expected.clone();
         locked["issues"][1]["target"] = json!("articles.page-0.coverage.observe");
-        let repair = ReviewRepair::new(&round, &locked.to_string(), &text).unwrap();
-        let fixed = repair.apply(&selection).unwrap();
-        assert_eq!(decode::<Value>(&fixed).unwrap(), expected);
+        assert!(ReviewRepair::new(&round, &locked.to_string(), &text).is_none());
+        assert!(round.bind(&locked.to_string(), &text).is_err());
         let mut pass: Value = decode(&pass(&round.targets)).unwrap();
         pass["additional_notes"] = json!(["仍有问题"]);
         assert!(round.bind(&pass.to_string(), &text).is_err());

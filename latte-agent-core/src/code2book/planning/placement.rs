@@ -496,9 +496,8 @@ impl Gaps {
             let mut article = slot.article;
             // Prose fields forbid raw angle brackets. Keep ordinary C
             // member access and comparisons readable in both renderers.
-            let prose = |s: String| s.replace("->", "→").replace("<=", "≤").replace(">=", "≥");
-            article.title = prose(fill.title);
-            article.question = prose(fill.question);
+            article.title = outline_prose(fill.title);
+            article.question = outline_prose(fill.question);
             if article.coverage.is_none() {
                 let Some(mut coverage) = fill.coverage else {
                     failure = format!("{} 缺少实验条件和观察结果", fill.id);

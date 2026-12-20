@@ -531,6 +531,9 @@ impl Session {
         // An unassembled record batch cannot be consumed as a legacy JSON
         // outline. Preserve the final rejection when in-turn retries expire.
         self.validator.is_some() || self.experiment_batch.is_some()
+            // The final raw reply can be only a delta. Never send it to the
+            // outer binder when validation of the merged candidate failed.
+            || self.correction_keys.is_some()
             || (self.record_decoder.is_some()
                 && self
                     .candidate
@@ -886,9 +889,14 @@ mod tests {
             "coverage":{"observe":"主实验","contrast":{"condition":"保留","observe":"旧观察"}}
         })).collect::<Vec<_>>()});
         assert!(output.submit(&original.to_string(), false).is_err());
+        assert!(output.strict());
+        let invalid = json!({"articles":[{"key":"p5","question":"补充问题"}]});
+        assert!(output.submit(&invalid.to_string(), false).is_err());
+        assert_eq!(output.candidate.value.as_ref().unwrap()["articles"].as_array().unwrap().len(), 8);
         let delta = json!({"articles":[{"key":"p5","coverage":{"contrast":{"observe":"新观察"}}}]});
         let accepted: Value = serde_json::from_str(&output.submit(&delta.to_string(), false).unwrap()).unwrap();
         let mut expected = original.clone();
+        expected["articles"][5]["question"] = json!("补充问题");
         expected["articles"][5]["coverage"]["contrast"]["observe"] = json!("新观察");
         assert_eq!(accepted, expected);
 

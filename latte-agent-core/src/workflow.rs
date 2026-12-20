@@ -16069,14 +16069,16 @@ async fn run_workflow_serial(
     for round in 0..wf.effective_max_rounds() {
         let mut feedback_history: HashMap<usize, Vec<String>> = HashMap::new();
         let mut evidence_limit = None;
+        let mut evidence_usage = crate::code2book::EvidenceUsage::default();
         if wf.name == "book_outline" {
             if let (Some(target), Some(review)) = (
                 wf.steps.iter().position(|s| s.id == "review_evidence"),
                 wf.steps.iter().find(|s| s.id == "review"),
             ) {
-                let requested = resume.map_or(0, |state| {
-                    crate::code2book::evidence_passes_requested(&state.completed)
-                });
+                if let Some(state) = resume {
+                    evidence_usage = crate::code2book::EvidenceUsage::restore(&state.completed);
+                }
+                let requested = evidence_usage.rounds;
                 let progress = ckpt.progress(&wf.steps[target].id);
                 let (used, limit) = outline_evidence_budget(
                     review.max_iterations.unwrap_or(3), progress.iters, requested, progress.metric,
@@ -18353,9 +18355,10 @@ async fn run_workflow_serial(
             } else if !rework::records_verdict(wf, step) {
                 save_progress!(ckpt.record_step(&step.id, step.output_key.as_deref(), &last_output));
             }
-            if wf.name == "book_outline" && step.id == "review"
-                && vars.get("outline_draft").and_then(|draft| crate::code2book::outline_review_for(draft, &last_output))
-                    .is_some_and(|review| review.needs_evidence())
+            if let Some(review) = vars.get("outline_draft")
+                .filter(|_| wf.name == "book_outline" && step.id == "review")
+                .and_then(|draft| crate::code2book::outline_review_for(draft, &last_output))
+                .filter(crate::code2book::OutlineReview::needs_evidence)
             {
                 let target_id = rework_target_id(step, &last_output);
                 let Some(target) = wf.steps[..idx].iter().position(|candidate| candidate.id == target_id && candidate.id == "review_evidence") else {
@@ -18363,7 +18366,8 @@ async fn run_workflow_serial(
                 };
                 let count = ckpt.progress(target_id).iters;
                 let batch = step.max_iterations.unwrap_or(3).clamp(1, 10);
-                let limit = evidence_limit.unwrap_or(batch);
+                let limit = evidence_usage.limit(&review, count, evidence_limit.unwrap_or(batch), batch);
+                evidence_limit = Some(limit);
                 let reserved = match ckpt.record_evidence_request(step, &last_output, limit) {
                     Ok(reserved) => reserved,
                     Err(error) => return WfOutcome::step_failed(&step.id, error),
@@ -18376,6 +18380,7 @@ async fn run_workflow_serial(
                         "自动补证已用 {count}/{limit} 轮，仍有证据待核实。选择继续审阅将追加 {batch} 轮补证额度"
                     ));
                 }
+                evidence_usage.charge(&review);
                 done_steps.remove(target_id);
                 idx = target;
                 continue;

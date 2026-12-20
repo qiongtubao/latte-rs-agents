@@ -2106,23 +2106,53 @@ pub(crate) fn review_streak(steps: &[(String, Option<String>, String)], recorded
     recorded.min(streak.unwrap_or(recorded))
 }
 
-pub(crate) fn evidence_passes_requested(steps: &[(String, Option<String>, String)]) -> usize {
-    let mut draft = None;
-    let mut requested = 0;
-    for (id, _, output) in steps {
-        match id.as_str() {
-            "draft" => draft = Some(output.as_str()),
-            "review"
-                if draft
-                    .and_then(|d| outline_review_for(d, output))
-                    .is_some_and(|review| review.needs_evidence()) =>
-            {
-                requested += 1
+// One reservation per verdict, even when several symbols of the same
+// article are requested. Rebuild ownership from version-bound receipts on
+// resume so neither batching nor a changed article order resets the budget.
+#[derive(Default)]
+pub(crate) struct EvidenceUsage {
+    pub(crate) rounds: usize,
+    articles: BTreeMap<String, usize>,
+}
+
+impl EvidenceUsage {
+    pub(crate) fn restore(steps: &[(String, Option<String>, String)]) -> Self {
+        let mut usage = Self::default();
+        let mut draft = None;
+        for (id, _, output) in steps {
+            match id.as_str() {
+                "draft" => draft = Some(output.as_str()),
+                "review" => {
+                    if let Some(review) = draft.and_then(|d| outline_review_for(d, output))
+                        .filter(OutlineReview::needs_evidence)
+                    {
+                        usage.charge(&review);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        usage
+    }
+
+    pub(crate) fn charge(&mut self, review: &OutlineReview) {
+        self.rounds += 1;
+        for key in review.requests.iter().map(|r| &r.article).collect::<BTreeSet<_>>() {
+            *self.articles.entry(key.clone()).or_default() += 1;
         }
     }
-    requested
+
+    pub(crate) fn limit(&self, review: &OutlineReview, used: usize, limit: usize, batch: usize) -> usize {
+        // Honor explicit continuations. Beyond the shared allowance grant
+        // just this reservation, never a fresh pool to an exhausted article.
+        if used == limit && used == self.rounds && used < 10 && !review.requests.is_empty()
+            && review.requests.iter().all(|r| self.articles.get(&r.article).copied().unwrap_or(0) < batch)
+        {
+            used + 1
+        } else {
+            limit
+        }
+    }
 }
 
 pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
@@ -2597,6 +2627,8 @@ impl OutlineReview {
                         gaps.focus_call(cwd, survey, source);
                     }
                 }
+                edit.title = edit.title.map(outline_prose);
+                edit.question = edit.question.map(outline_prose);
                 let changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
                     || edit
                         .question
@@ -3528,6 +3560,10 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
         .end()
         .map_err(|e| format!("JSON 格式不符合要求: {e}"))?;
     Ok(value)
+}
+
+fn outline_prose(text: String) -> String {
+    text.replace("->", "→").replace("<=", "≤").replace(">=", "≥")
 }
 
 fn content_error(s: &str) -> Option<&'static str> {
@@ -7373,7 +7409,21 @@ mod outline_repair_tests {
         steps.extend((0..4).map(|_| ("review".into(), None, accepted.clone())));
         steps.push(("draft".into(), None, "changed".into()));
         steps.push(("review".into(), None, accepted.clone()));
-        assert_eq!(evidence_passes_requested(&steps), 4);
+        let usage = EvidenceUsage::restore(&steps);
+        assert_eq!(usage.rounds, 4);
+        assert_eq!(usage.limit(&review, 4, 4, 3), 4);
+        let mut other = outline_review_for(&draft, &accepted).unwrap();
+        other.requests[0].article = "new-page".into();
+        assert_eq!(usage.limit(&other, 4, 4, 3), 5);
+        assert_eq!(usage.limit(&other, 5, 5, 3), 5); // missing checkpoint history
+        other.requests.push(review.requests[0].clone());
+        assert_eq!(usage.limit(&other, 4, 4, 3), 4);
+        assert_eq!(usage.limit(&other, 4, 6, 3), 6); // explicit continuation
+        let mut capped = EvidenceUsage::default();
+        other.requests[1].article = "new-page".into();
+        for _ in 0..10 { capped.charge(&other); }
+        assert_eq!(capped.articles["new-page"], 10);
+        assert_eq!(capped.limit(&review, 10, 10, 3), 10);
         assert!(!review.approved());
         assert_eq!(review.requests[0].lines.as_ref().unwrap().start, 2);
         for scope in [json!("all"), json!(["all"])] {
