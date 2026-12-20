@@ -2501,6 +2501,7 @@ impl OutlineReview {
         // the reviewer suggests an alternative operation.
         let mut snippets = BTreeMap::new();
         let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
+        let mut exit_bytes = MAX_REVIEW_TAIL_BYTES;
         for article in &selected {
             let mut entry = evidence.get(&article.key)
                 .and_then(Value::as_object).cloned().unwrap_or_default();
@@ -2511,12 +2512,20 @@ impl OutlineReview {
             // Older checkpoints have no callee context. Derive it from
             // the pinned source even when the primary body was truncated.
             entry.remove("local_call_context");
-            if call_bytes > 0 && article.coverage.is_some() {
+            if (call_bytes > 0 || exit_bytes > 0) && article.coverage.is_some() {
                 if let Ok(raw) = source_text(cwd, &survey.revision, &article.source.path) {
                     if let Some(calls) =
                         review_calls::outline_context(&raw, article, &mut call_bytes)
                     {
                         entry.insert("local_call_context".into(), calls);
+                    }
+                    if let Some(exit) = indexed_definition(&survey, &article.source)
+                        .and_then(|span| return_facts::exit_context(&raw, &article.source, &span))
+                    {
+                        if let Some(left) = exit_bytes.checked_sub(compact(&exit)?.len()) {
+                            exit_bytes = left;
+                            entry.insert("exit_context".into(), exit);
+                        }
                     }
                 }
             }
@@ -2943,6 +2952,11 @@ impl OutlineReview {
                     let before = article.coverage.replace(coverage);
                     if let Some(route) = &survey.route {
                         route.bind_experiment(article);
+                    }
+                    if self.gap_repair.is_none() && self.citation_repair.is_none() {
+                        if let Some(previous) = &before {
+                            return_facts::annotate_exit(cwd, survey, article, previous);
+                        }
                     }
                     before != article.coverage
                 } else {
@@ -5958,6 +5972,7 @@ pub(crate) async fn execute(
             )
             .await;
             evidence.insert("$graph".into(), report);
+            let mut exits = Vec::new();
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
             let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
             let mut binding_remaining = 2048;
@@ -5993,6 +6008,15 @@ pub(crate) async fn execute(
                 add_binding_hints(&mut entry, &source, &raw, &mut binding_remaining);
                 if let Some(calls) = review_calls::outline_context(&raw, article, &mut call_bytes) {
                     entry["local_call_context"] = calls;
+                }
+                if article.coverage.is_some() {
+                    if let Some(exit) = source
+                        .definition
+                        .as_ref()
+                        .and_then(|span| return_facts::exit_context(&raw, &source, span))
+                    {
+                        exits.push((article.key.clone(), exit));
+                    }
                 }
                 if let Some(fact) = return_facts::extract(&source, &code) {
                     entry["direct_return"] = json!(fact);
@@ -6048,6 +6072,7 @@ pub(crate) async fn execute(
                 // A full review widens the audience for pinned citations. It
                 // invalidates prior verdicts, not the underlying source ranges.
                 seed_revised_evidence(cwd, &survey.revision, draft, Some(&targets), &mut evidence)?;
+                return_facts::retain_exits(draft, &mut evidence, exits)?;
             }
             argument_paths::retain_approved(
                 vars.get("outline_evidence").map(String::as_str),
