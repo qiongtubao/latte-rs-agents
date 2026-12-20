@@ -37,7 +37,7 @@ mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
 pub(crate) mod records;
-pub(crate) use planning::{gap_review, pending_gap_repair};
+pub(crate) use planning::{gap_review, pending_gap_repair, upgrade_refill_checkpoint};
 
 const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;

@@ -6314,9 +6314,9 @@ pub struct CheckpointState {
 }
 
 impl CheckpointState {
-    // All five serial article steps depend on the material. Preserve task
+    // Serial writing and outline steps depend on the material. Preserve task
     // scope and recovery decisions, never stale review or retry obligations.
-    fn reset_article_progress(&mut self) {
+    fn reset_material_progress(&mut self) {
         self.retain_completed(|_, _| false);
         self.units = progress::Ledger::default();
         self.last_failure = None;
@@ -12811,6 +12811,27 @@ async fn run_workflow_inner_report(
                 }
             }
         }
+        if !uses_dag && wf.name == "book_outline"
+            && wf.steps.iter().map(|s| s.id.as_str()).eq(["survey", "draft", "check", "review_evidence", "review", "save"])
+            && matches!(wf.steps[0].book_action, Some(crate::code2book::Action::Survey))
+            && state.output("outline_link").is_none()
+            && state.pending_invalidation.is_empty()
+        {
+            if let Some((survey, draft)) = state.output("survey").zip(state.output("outline_draft"))
+                .filter(|(_, draft)| !state.output("outline_review")
+                    .and_then(|v| crate::code2book::outline_review_for(draft, v))
+                    .is_some_and(|review| review.complete_for(draft)))
+                .and_then(|(raw, draft)| crate::code2book::upgrade_refill_checkpoint(&ctx.cwd, raw, draft))
+            {
+                state.reset_material_progress();
+                state.rework_routes.clear();
+                state.completed.push(("survey".into(), Some("survey".into()), survey));
+                state.completed.push(("draft".into(), Some("outline_draft".into()), draft));
+                let _ = ctx.event_tx.send(ChatEvent::Status {
+                    message: "已更新旧版补货实验条件，保留原大纲并重新校验和审阅".into(),
+                });
+            }
+        }
         if !uses_dag && wf.name == crate::code2book::ARTICLE_WORKFLOW
             && matches!(wf.steps.first().and_then(|s| s.book_action), Some(crate::code2book::Action::LoadArticle))
             && state.output("published_article").is_none()
@@ -12826,7 +12847,7 @@ async fn run_workflow_inner_report(
                             topic = reference.to_owned();
                         }
                     }
-                    state.reset_article_progress();
+                    state.reset_material_progress();
                     article_reloaded = true;
                     let _ = ctx.event_tx.send(ChatEvent::Status {
                         message: "文章材料或验收稿已变化，重新加载并核对可复用的验收内容".into(),
@@ -26695,7 +26716,7 @@ output_key = "out_c"
         state.artifact_paths = Some(vec!["article.md".to_string()]);
         state.units.accept(UnitStream::Draft, 0, BatchReceipt { digest: vec![1], response: "old".into() });
         state.retry_pending.insert("publish".into());
-        state.reset_article_progress();
+        state.reset_material_progress();
         assert!(state.completed.is_empty() && state.last_failure.is_none());
         assert!(state.retry_pending.is_empty() && state.units.get(&UnitStream::Draft).is_empty());
         assert_eq!(state.artifact_paths.unwrap(), ["article.md"]);
