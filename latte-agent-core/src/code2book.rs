@@ -1681,6 +1681,7 @@ async fn supplement_review_evidence(
     let mut supplemental = previous
         .remove("$supplemental")
         .unwrap_or_else(|| json!({}));
+    review_evidence::compact_references(&mut supplemental, &pending, &history, &review.requests);
     let already_covered: BTreeSet<_> = pending.iter()
         .filter(|request| covered_request(request, &supplemental))
         .cloned()
@@ -4516,6 +4517,22 @@ fn dependency_errors(
 // implementation actually supports a claim still needs semantic review.
 const COVERAGE_STAGES: [&str; 4] = ["entry", "branch", "state", "result"];
 
+// A stage choice can introduce a mandatory sibling field. Report the
+// dependency while the candidate can still be corrected in one submission.
+fn stage_error(stages: &[String], has_contrast: bool) -> Option<String> {
+    if records::valid_stages(stages) {
+        return None;
+    }
+    let mut reason = format!(
+        "需要 1–2 个不同的阶段，可选值 {}",
+        COVERAGE_STAGES.join("、")
+    );
+    if !has_contrast {
+        reason.push_str("。若选择 branch，必须同时提交 coverage.contrast.condition 和 coverage.contrast.observe，描述另一分支的触发条件与可验证结果");
+    }
+    Some(reason)
+}
+
 fn missing_stages(outline: &Outline) -> BTreeSet<&'static str> {
     let mut missing = BTreeSet::from(COVERAGE_STAGES);
     for (index, article) in outline_articles(outline).enumerate() {
@@ -4613,16 +4630,8 @@ fn experiment_errors<'a>(
             report("coverage", "缺少 coverage");
             continue;
         };
-        let mut seen = HashSet::new();
-        if !(1..=2).contains(&c.stages.len())
-            || c.stages
-                .iter()
-                .any(|s| !COVERAGE_STAGES.contains(&s.as_str()) || !seen.insert(s))
-        {
-            report(
-                "coverage.stages",
-                "需要 1–2 个不同的 entry、branch、state 或 result",
-            );
+        if let Some(reason) = stage_error(&c.stages, c.contrast.is_some()) {
+            report("coverage.stages", &reason);
         }
         let targets = fixed
             .as_ref()
@@ -6167,6 +6176,17 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod outline_repair_tests {
     use super::*;
+
+    #[test]
+    fn invalid_stage_reports_conditional_fields_in_the_same_correction() {
+        let invalid = ["state".into(), "control".into()];
+        let error = stage_error(&invalid, false).unwrap();
+        assert!(error.contains("coverage.contrast.condition"));
+        assert!(error.contains("coverage.contrast.observe"));
+        assert!(!stage_error(&invalid, true).unwrap().contains("contrast"));
+        assert!(stage_error(&["state".into(), "branch".into()], false).is_none());
+        assert!(stage_error(&["state".into(), "state".into()], true).is_some());
+    }
 
     #[test]
     fn outline_delimiters_preserve_articles_and_reject_truncated_content() {

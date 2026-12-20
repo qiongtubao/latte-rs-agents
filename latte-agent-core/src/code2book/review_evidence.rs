@@ -4,6 +4,57 @@ use super::*;
 // Within one draft the normalized request is its own replay-stable key.
 type Pending = BTreeSet<EvidenceRequest>;
 
+const REFERENCES_PER_SYMBOL: usize = 4;
+
+// Old checkpoints could append another set of incidental matches for every
+// retry. Reapply the current cap only to unresolved symbols. Never discard
+// a requested excerpt, a verified definition, or another article's evidence.
+pub(super) fn compact_references(
+    supplemental: &mut Value,
+    pending: &Pending,
+    history: &BTreeSet<EvidenceRequest>,
+    incoming: &[EvidenceRequest],
+) {
+    let Some(articles) = supplemental.as_object_mut() else {
+        return;
+    };
+    for (article, items) in articles {
+        let Some(items) = items.as_array_mut() else {
+            continue;
+        };
+        let mut counts = BTreeMap::new();
+        items.retain(|entry| {
+            if entry["kind"] != "reference" {
+                return true;
+            }
+            let Ok(source) = serde_json::from_value::<Source>(entry["source"].clone()) else {
+                return true;
+            };
+            let matches = |r: &EvidenceRequest| r.article == *article && r.symbol == source.symbol;
+            if source.definition.is_some() || !pending.iter().any(matches) {
+                return true;
+            }
+            if history
+                .iter()
+                .chain(pending)
+                .chain(incoming)
+                .filter(|r| matches(r))
+                .any(|r| {
+                    r.path.as_ref().is_none_or(|path| path == &source.path)
+                        && r.lines
+                            .as_ref()
+                            .is_none_or(|span| span.start <= source.end && source.start <= span.end)
+                })
+            {
+                return true;
+            }
+            let count = counts.entry(source.symbol).or_insert(0usize);
+            *count += 1;
+            *count <= REFERENCES_PER_SYMBOL
+        });
+    }
+}
+
 // A failed locator is not evidence that a symbol is absent. Show bounded
 // literal references (including data and macro registrations) after explicit
 // requests, without claiming they satisfy the requested range or definition.
@@ -37,7 +88,7 @@ pub(super) async fn related_references(
             .count();
         // Replaying the same unresolved request must not fill the entire
         // draft budget with another batch of incidental matches.
-        if prior >= 4
+        if prior >= REFERENCES_PER_SYMBOL
             || request.anchor.is_some()
             || !safe_path(path)
             || !identifier(name)
@@ -114,7 +165,7 @@ pub(super) async fn related_references(
             let mut through = 0;
             let mut count = 0;
             for (i, line) in raw.lines().enumerate() {
-                if prior + added >= 4 || count >= 4 {
+                if prior + added >= REFERENCES_PER_SYMBOL || count >= 4 {
                     break;
                 }
                 if i < through || !crate::learn_cite::contains_word(line, name) {
@@ -868,7 +919,7 @@ pub(super) fn complete_prefix(
     let Some(span) = &source.definition else {
         return Ok(());
     };
-    if *remaining == 0 || span.end - span.start >= MAX_REPAIR_FUNCTION_LINES {
+    if *remaining == 0 || span.start == 0 || span.end < span.start {
         return Ok(());
     }
     let end = contiguous_end(
@@ -878,26 +929,31 @@ pub(super) fn complete_prefix(
         span.start,
         Some(span),
     );
-    if end < span.start + MAX_EXCERPT || end >= span.end || span.end - end > 2 * MAX_EXCERPT {
+    if end.saturating_sub(span.start) < MAX_EXCERPT || end >= span.end {
         return Ok(());
     }
-    // Avoid overlapping a disjoint window already fetched near the end.
-    if entries.iter().any(|e| {
-        e["source"]["path"] == source.path
-            && e["source"]["symbol"] == source.symbol
-            && e["source"]["definition"] == json!(span)
-            && e["source"]["start"]
-                .as_u64()
-                .is_some_and(|n| n > end as u64)
-    }) {
-        return Ok(());
-    }
+    // A long function can still have a short gap between a verified prefix
+    // and a later window. Stop before the first disjoint window, even if
+    // another excerpt follows it. Never widen beyond the pinned definition.
+    let next = matching_ranges(entries, &source.path, &source.symbol, Some(span))
+        .into_iter()
+        .map(|(start, _)| start)
+        .find(|&start| start > end && start <= span.end);
+    let through = match next {
+        Some(start) if start - end - 1 <= MAX_REPAIR_FUNCTION_LINES => start - 1,
+        None if span.end - span.start < MAX_REPAIR_FUNCTION_LINES
+            && span.end - end <= 2 * MAX_EXCERPT =>
+        {
+            span.end
+        }
+        _ => return Ok(()),
+    };
     let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?;
     append_windows(
         &raw,
         Source {
             start: end + 1,
-            end: span.end,
+            end: through,
             ..source.clone()
         },
         entries,
@@ -909,6 +965,96 @@ pub(super) fn complete_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_only_excess_incidental_references_for_unresolved_symbols() {
+        let request = |line| EvidenceRequest {
+            article: "page".into(),
+            symbol: "member".into(),
+            path: Some("x.c".into()),
+            lines: Some(Definition {
+                start: line,
+                end: line,
+            }),
+            anchor: None,
+        };
+        let pending = Pending::from([request(7)]);
+        let history = Pending::from([request(8)]);
+        let mut refs: Vec<_> = (1..=9)
+            .map(|line| {
+                json!({"kind":"reference",
+            "source":{"path":"x.c","symbol":"member","start":line,"end":line},"code":["member"]})
+            })
+            .collect();
+        refs.push(json!({"kind":"definition","source":{"path":"x.c","symbol":"member","start":10,"end":10}}));
+        let mut items = json!({"page":refs,"other":refs});
+        for _ in 0..2 {
+            compact_references(&mut items, &pending, &history, &[request(9)]);
+            assert_eq!(items["other"], json!(refs));
+            let lines: Vec<_> = items["page"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["source"]["start"].as_u64().unwrap())
+                .collect();
+            assert_eq!(lines, [1, 2, 3, 4, 7, 8, 9, 10]);
+        }
+    }
+
+    #[test]
+    fn bridge_long_pinned_function_only_when_the_whole_gap_fits() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let mut lines = vec!["    ;"; MAX_REPAIR_FUNCTION_LINES + 50];
+        lines[0] = "void run(void) {";
+        lines[73] = "    check();";
+        *lines.last_mut().unwrap() = "}";
+        std::fs::write(cwd.join("run.c"), lines.join("\n")).unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "snapshot",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(cwd.join("run.c"), "dirty").unwrap();
+        let window = |start, end| Source {
+            path: "run.c".into(),
+            symbol: "run".into(),
+            start,
+            end,
+            definition: Some(Definition {
+                start: 1,
+                end: lines.len(),
+            }),
+        };
+        let head = window(25, 48);
+        let mut parts = vec![
+            json!({"source":window(1,24)}),
+            json!({"source":head}),
+            json!({"source":window(105,115)}),
+        ];
+        let mut bytes = 1;
+        complete_prefix(cwd, revision.trim(), &head, &mut parts, &mut bytes).unwrap();
+        assert_eq!((parts.len(), bytes), (3, 1));
+        bytes = MAX_REVIEW_TAIL_BYTES;
+        for _ in 0..2 {
+            complete_prefix(cwd, revision.trim(), &head, &mut parts, &mut bytes).unwrap();
+            assert_eq!(parts.len(), 6);
+            assert_eq!(parts[3]["source"]["start"], 49);
+            assert_eq!(parts[4]["code"][1], "    check();");
+            assert_eq!(parts[5]["source"]["end"], 104);
+        }
+    }
 
     fn edge(path: &str, callee: &str, line: usize) -> Value {
         json!({"source":{"symbol":callee},"caller_hints":[
