@@ -2307,13 +2307,15 @@ impl EvidenceUsage {
 }
 
 pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview> {
-    let review = review::parse_record(raw)?;
+    let mut review = review::parse_record(raw)?;
     if review.base != outline_version(draft) {
         return None;
     }
     if review.approved && !review.resolved_for(draft) {
         return None;
     }
+    // Rebuild paired blockers for legacy checkpoints without rewriting them.
+    review::link_conditions(&mut review, draft);
     Some(review)
 }
 
@@ -3019,6 +3021,7 @@ impl OutlineReview {
                     }
                 }
             }
+            review::check_shared_conditions(&issues, &before, &after)?;
             blockers = blockers.advance(&issues, &before, &after)?;
         }
         if retained.is_empty() && revised.is_none() && blockers.is_empty() {

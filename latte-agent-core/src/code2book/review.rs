@@ -93,6 +93,152 @@ pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
     fields
 }
 
+// Two experiment arms can repeat the same rejected premise. Only link
+// fields when a quoted fragment uniquely anchors the same complete suffix
+// in both arms. Never infer a replacement or change the original target.
+fn condition_text(text: &str) -> String {
+    text.trim().trim_end_matches('。').replace('，', "")
+}
+
+fn shared_condition(requirement: &str, first: &str, second: &str) -> Option<String> {
+    let a = condition_text(first);
+    let b = condition_text(second);
+    for (open, close) in [('“', '”'), ('「', '」'), ('"', '"')] {
+        let Some((_, rest)) = requirement.split_once(open) else {
+            continue;
+        };
+        let Some((quote, suffix)) = rest.split_once(close) else {
+            continue;
+        };
+        if suffix.contains(open) {
+            continue;
+        }
+        let quote = condition_text(quote);
+        let len = quote.chars().count();
+        if !(20..=256).contains(&len) || identifier(&quote) {
+            continue;
+        }
+        // Locate both ends. One omitted character inside a long quote
+        // is tolerable only when both full draft passages are identical.
+        let prefix: String = quote.chars().take(len / 2).collect();
+        let unique = |text: &str| {
+            let at = text.find(&prefix)?;
+            let passage = &text[at..];
+            (!passage[prefix.len()..].contains(&prefix)).then(|| passage.to_owned())
+        };
+        let Some(left) = unique(&a) else { continue };
+        if unique(&b).as_ref() != Some(&left) {
+            continue;
+        }
+        let same = left
+            .chars()
+            .zip(quote.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if left == quote || (same < len && left.chars().skip(same + 1).eq(quote.chars().skip(same)))
+        {
+            return Some(left);
+        }
+    }
+    None
+}
+
+pub(super) fn link_conditions(review: &mut OutlineReview, draft: &str) {
+    if review.approved
+        || review.evidence_only
+        || !review
+            .issues
+            .iter()
+            .any(|i| i.target.ends_with(".condition"))
+    {
+        return;
+    }
+    let Ok(outline) = decode::<Outline>(draft) else {
+        return;
+    };
+    for article in outline_articles(&outline) {
+        let Some(c) = article.coverage.as_ref() else {
+            continue;
+        };
+        let Some(other) = c.contrast.as_ref() else {
+            continue;
+        };
+        if c.case_id.is_some() || other.case_id.is_some() {
+            continue;
+        }
+        let primary = format!("articles.{}.coverage.condition", article.key);
+        let contrast = format!("articles.{}.coverage.contrast.condition", article.key);
+        let anchor = review
+            .issues
+            .iter()
+            .filter(|i| i.target == primary || i.target == contrast)
+            .find_map(|issue| shared_condition(&issue.requirement, &c.condition, &other.condition));
+        let Some(text) = anchor else { continue };
+        let observe = format!("articles.{}.coverage.contrast.observe", article.key);
+        for target in [primary, contrast, observe] {
+            if review.issues.iter().any(|i| i.target == target) {
+                continue;
+            }
+            let requirement = if target.ends_with(".observe") {
+                "对照条件与主实验重复，修订后须给出能区分两个分支的对照观察结果。".to_owned()
+            } else {
+                format!(
+                    "主实验与对照实验都包含被退回的条件「{text}」，同步修正该前提，两个实验分别验证不同的分支。"
+                )
+            };
+            review.issues.push(Issue {
+                target,
+                requirement,
+            });
+        }
+    }
+}
+
+// A patch can change a field's introduction without touching the actual
+// rejected statement. Check the original draft, including replayed receipts.
+pub(super) fn check_shared_conditions(
+    issues: &[Issue],
+    before: &BTreeMap<String, Value>,
+    after: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    for issue in issues {
+        let Some(base) = issue
+            .target
+            .strip_suffix(".coverage.condition")
+            .or_else(|| issue.target.strip_suffix(".coverage.contrast.condition"))
+        else {
+            continue;
+        };
+        let primary = format!("{base}.coverage.condition");
+        let contrast = format!("{base}.coverage.contrast.condition");
+        if ![&primary, &contrast]
+            .iter()
+            .all(|target| issues.iter().any(|i| &i.target == *target))
+        {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            before.get(&primary).and_then(Value::as_str),
+            before.get(&contrast).and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let Some(shared) = shared_condition(&issue.requirement, a, b) else {
+            continue;
+        };
+        for key in [primary, contrast] {
+            if after
+                .get(&key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| condition_text(s).ends_with(&shared))
+            {
+                return Err(format!("{key} 仍保留被退回的共同条件「{shared}」"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: bool) -> Result<(), String> {
     if review.approved || review.evidence_only {
         return Ok(());
@@ -976,6 +1122,7 @@ impl ReviewRound {
         }
         let structured_revision = !review.approved && !review.evidence_only
             && review.issues.is_empty() && decode::<Value>(raw).is_ok_and(|v| v["status"] == "revise");
+        link_conditions(&mut review, draft);
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
             if let Some(issue) = review
@@ -1111,6 +1258,77 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].keys, ["page-0"]);
         assert_eq!(batches[1].keys, ["page-3"]);
+    }
+
+    #[test]
+    fn quoted_shared_condition_survives_replay_and_rejects_cosmetic_edits() {
+        let mut value = draft();
+        let coverage = json!({"stages":["branch"],"condition":"首次运行，当前队列为空，或后备队列的所有任务都已被取走。",
+            "observe":"进入等待","contrast":{"condition":"再次运行，当前队列为空或后备队列的所有任务都已被取走","observe":"检查等待状态"}});
+        for i in [0, 1] {
+            value["parts"][0]["chapters"][0]["articles"][i]["coverage"] = coverage.clone();
+        }
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0"],"issues":[{
+            "target":"articles.page-0.coverage.contrast.condition",
+            "requirement":"条件中“当前队列为空或后备队列的所有任务都被取走”不成立，需要核对后备队列"
+        }]})
+        .to_string();
+        let receipt = round.bind(&raw, &text).unwrap();
+        let mut review = parse_record(&receipt).unwrap();
+        assert_eq!(review.issues.len(), 3);
+        review.issues.truncate(1);
+        let old = format!("{REVIEW_RECORD}{}", compact(&review).unwrap());
+        let restored = outline_review_for(&text, &old).unwrap();
+        assert_eq!(restored.issues.len(), 3);
+        let review = outline_review_for(&text, &receipt).unwrap();
+        assert_eq!(review.issues.len(), 3);
+        assert!(
+            review
+                .issues
+                .iter()
+                .all(|i| i.target.starts_with("articles.page-0."))
+        );
+        let before = fields(&decode(&text).unwrap());
+        let mut after = before.clone();
+        after.insert(
+            "articles.page-0.coverage.contrast.condition".into(),
+            json!("后备队列仍有任务"),
+        );
+        after.insert(
+            "articles.page-0.coverage.contrast.observe".into(),
+            json!("从后备队列取出任务"),
+        );
+        let key = "articles.page-0.coverage.condition";
+        assert!(check_shared_conditions(&review.issues, &before, &after).is_err());
+        after.insert(
+            key.into(),
+            json!("改写前缀，当前队列为空或后备队列的所有任务都已被取走"),
+        );
+        assert!(check_shared_conditions(&review.issues, &before, &after).is_err());
+        after.insert(key.into(), json!("两个队列均为空"));
+        check_shared_conditions(&review.issues, &before, &after).unwrap();
+        let ledger = IssueLedger::default()
+            .advance(&review.issues, &before, &after)
+            .unwrap();
+        assert!(ledger.verify(&[]).is_err());
+        let mut fixed = value;
+        fixed["parts"][0]["chapters"][0]["articles"][0]["coverage"]["case_id"] = json!("fixed");
+        let (mut original, _) = parse_review(&raw, &text, None).unwrap();
+        link_conditions(&mut original, &fixed.to_string());
+        assert_eq!(original.issues.len(), 1);
+    }
+
+    #[test]
+    fn shared_condition_skips_ambiguous_or_different_passages() {
+        let text = "the queue is empty and the fallback is empty";
+        let quote = format!("replace “{text}”");
+        assert!(shared_condition(&quote, text, text).is_some());
+        assert!(shared_condition(&quote, text, &text.repeat(2)).is_none());
+        assert!(shared_condition(&quote, text, &format!("{text} too")).is_none());
+        assert!(shared_condition("“empty”", text, text).is_none());
+        assert!(shared_condition(&format!("{quote} or “{text}”"), text, text).is_none());
     }
 
     #[test]
