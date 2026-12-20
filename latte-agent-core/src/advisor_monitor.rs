@@ -1289,6 +1289,7 @@ impl AdvisorReviewEngine {
                         model_id: model_id.clone(),
                         params_json: serde_json::to_string(&self.default_params)
                             .unwrap_or_default(),
+                        attempt_latency_ms: None,
                         latency_ms,
                         finish_reason: format!("error: {e}"),
                         usage: crate::trace::CallUsage::default(),
@@ -1303,6 +1304,7 @@ impl AdvisorReviewEngine {
                 meta: meta.clone(),
                 model_id: model_id.clone(),
                 params_json: serde_json::to_string(&self.default_params).unwrap_or_default(),
+                attempt_latency_ms: None,
                 latency_ms,
                 finish_reason: completion.stop_reason.clone(),
                 usage: crate::trace::CallUsage::from(&completion.usage),
@@ -1437,6 +1439,7 @@ impl AdvisorReviewEngine {
             meta: meta.clone(),
             model_id: model_id.to_string(),
             params_json: serde_json::to_string(&self.default_params).unwrap_or_default(),
+            attempt_latency_ms: None,
             latency_ms: started.elapsed().as_millis() as u64,
             finish_reason,
             usage: usage.unwrap_or_default(),

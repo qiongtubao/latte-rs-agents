@@ -534,6 +534,7 @@ impl IndexLineExt for latte_agent_core::trace::IndexLine {
                 meta,
                 model_id: self.model_id.unwrap_or_default(),
                 params_json: String::new(),
+                attempt_latency_ms: None,
                 latency_ms: self.latency_ms.unwrap_or(0),
                 finish_reason: String::new(),
                 usage: latte_agent_core::trace::CallUsage {

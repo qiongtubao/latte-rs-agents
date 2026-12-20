@@ -11862,6 +11862,7 @@ async fn learn_fact_check(ctx: &WorkflowRunContext, vars: &HashMap<String, Strin
                                 .map(|m| m.model.id.clone())
                                 .unwrap_or_default(),
                             params_json: String::new(),
+                            attempt_latency_ms: None,
                             latency_ms: started.elapsed().as_millis() as u64,
                             finish_reason: c.stop_reason.clone(),
                             usage: crate::trace::CallUsage::from(&c.usage),

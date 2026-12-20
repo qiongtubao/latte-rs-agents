@@ -361,7 +361,11 @@ pub enum TraceEvent {
         meta: TraceMeta,
         model_id: String,
         params_json: String,
+        /// End-to-end latency including fallback and retry waits.
         latency_ms: u64,
+        /// Transport that produced this completion, when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_latency_ms: Option<u64>,
         finish_reason: String,
         /// 这一次调用的 token 用量。**逐次**记录——`TurnEnd` 只有整个 turn 的合计，看不出工具循环里
         /// 每一轮重传了多少历史（输入 token 随轮数线性涨）、哪一步的缓存没命中、哪次调用白烧。
@@ -997,13 +1001,15 @@ impl TraceEvent {
             TraceEvent::ModelCall {
                 model_id,
                 latency_ms,
+                attempt_latency_ms,
                 finish_reason,
                 usage,
                 ..
             } => format!(
-                "model={} latency={}ms finish={} in={} out={} cache_read={}{}",
+                "model={} latency={}ms{} finish={} in={} out={} cache_read={}{}",
                 model_id,
                 latency_ms,
+                attempt_latency_ms.map(|ms| format!(" attempt={ms}ms")).unwrap_or_default(),
                 finish_reason,
                 usage.input_tokens,
                 usage.output_tokens,
@@ -2544,6 +2550,7 @@ mod tests {
                 model_id: "glm-5.2".into(),
                 params_json: r#"{"temperature":0.5}"#.into(),
                 latency_ms: 2741,
+                attempt_latency_ms: Some(2741),
                 finish_reason: "stop".into(),
                 usage: CallUsage::default(),
             },

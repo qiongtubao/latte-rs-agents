@@ -2277,6 +2277,8 @@ pub struct SharedTokenBudget {
 
 #[derive(Default)]
 struct SharedTokenBudgetState {
+    // Per workflow, never shared between separate invocations or accounts.
+    header_history: std::collections::HashMap<String, HeaderHistory>,
     missing_calls: u64,
     used: u64,
     // Portion of settled reservations not covered by provider counts.
@@ -3273,6 +3275,54 @@ fn workflow_response_headers() -> Duration {
     )
 }
 
+// Keep the configured ceiling on cold starts. Only a consistently faster
+// deployment can give up a silent primary slot earlier. A single slow
+// success immediately raises the estimate for the next window.
+#[derive(Default)]
+struct HeaderHistory(std::collections::VecDeque<(Instant, Duration)>);
+
+impl HeaderHistory {
+    const SAMPLES: usize = 5;
+
+    fn record(&mut self, now: Instant, headers_ms: u64) {
+        if self.0.len() == Self::SAMPLES {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, Duration::from_millis(headers_ms)));
+    }
+
+    fn limit(&self, now: Instant, ceiling: Duration) -> Duration {
+        if self.0.len() < Self::SAMPLES || now.saturating_duration_since(self.0[0].0) > Duration::from_secs(600) {
+            return ceiling;
+        }
+        let slowest = self.0.iter().map(|(_, elapsed)| *elapsed).max().unwrap_or_default();
+        ceiling.min(slowest.saturating_mul(4).max(Duration::from_secs(30)))
+    }
+}
+
+fn primary_header_limit(
+    ceiling: Duration,
+    chain: &[ModelClient],
+    meter: RequestMeter<'_>,
+    request: usize,
+) -> Duration {
+    if request != 1 || chain.len() < 2 || ceiling <= Duration::from_secs(30)
+        || std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some()
+    {
+        return ceiling;
+    }
+    let Some(shared) = meter.budget else { return ceiling };
+    let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else { return ceiling };
+    if snapshot.request != 1 || snapshot.model_id != chain[0].model.id || !unanswered(&snapshot)
+        || !chain[1..].iter().any(ModelClient::is_available)
+    {
+        return ceiling;
+    }
+    let key = crate::credentials::deployment_key(&chain[0].model);
+    let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.header_history.get(&key).map_or(ceiling, |h| h.limit(Instant::now(), ceiling))
+}
+
 const UNANSWERED_BACKOFF: Duration = Duration::from_millis(500);
 
 fn unanswered(snapshot: &latte_ai::stream_probe::StreamSnapshot) -> bool {
@@ -3384,7 +3434,7 @@ async fn initial_event_timeout(
 ) -> String {
     use std::future::pending;
     let remaining = budget.limit.saturating_sub(start);
-    let limit = budget.response_headers;
+    let limit = primary_header_limit(budget.response_headers, chain, meter, request);
     let headers = !limit.is_zero() && limit < remaining
         && budget.owns_retry_slot(request)
         && (chain.len() > 1 || limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining);
@@ -7011,7 +7061,22 @@ impl AgentRunner {
                     }
                 }
             };
+            let mut attempt_latency_ms = None;
             if let Some(snapshot) = latte_ai::stream_probe::StreamProbe::finish_current() {
+                if snapshot.model_id == self.agent.served_model_id() {
+                    attempt_latency_ms = Some(snapshot.elapsed_ms);
+                    if let (Some(shared), Some(mc), Some(ms)) = (
+                        self.shared_token_budget.as_ref(), self.agent.serving_model(), snapshot.headers_ms,
+                    ) {
+                        if self.dispatch_deadline.as_ref().is_some_and(|b| b.fallback_window.is_some())
+                            && !snapshot.non_stream_retry && snapshot.http_status.is_some_and(|s| (200..300).contains(&s))
+                        {
+                            let key = crate::credentials::deployment_key(&mc.model);
+                            shared.state.lock().unwrap_or_else(|e| e.into_inner())
+                                .header_history.entry(key).or_default().record(Instant::now(), ms);
+                        }
+                    }
+                }
                 self.sink.emit(TraceEvent::ModelProgress {
                     meta: meta.refreshed(),
                     event: "completed".into(),
@@ -7057,6 +7122,7 @@ impl AgentRunner {
                     .as_ref()
                     .map(|p| serde_json::to_string(p).unwrap_or_default())
                     .unwrap_or_default(),
+                attempt_latency_ms,
                 latency_ms,
                 finish_reason: completion.stop_reason.clone(),
                 usage: crate::trace::CallUsage::from(&completion.usage),
@@ -11574,6 +11640,12 @@ retry_on_cooldown_secs = 75
             assert_eq!((reported, missing), (15, 1));
             assert!(gap > 0);
             let events = sink.snapshot();
+            let (total, last) = events.iter().find_map(|e| match e {
+                TraceEvent::ModelCall { model_id, latency_ms, attempt_latency_ms: Some(ms), .. }
+                    if model_id == "fast" => Some((*latency_ms, *ms)),
+                _ => None,
+            }).expect("record the winning attempt separately from the failed transport");
+            assert!(total >= last + 800, "total={total}, final attempt={last}");
             let progress: Vec<_> = events.iter().filter_map(|event| match event {
                 TraceEvent::ModelProgress { event, snapshot, .. } =>
                     Some((event.as_str(), snapshot.model_id.as_str(), snapshot.request)),
@@ -11586,6 +11658,24 @@ retry_on_cooldown_secs = 75
                 ("completed", "fast", 2),
             ]);
         }
+    }
+
+    #[test]
+    fn header_history_requires_recent_samples_and_preserves_slow_successes() {
+        let now = Instant::now();
+        let ceiling = Duration::from_secs(90);
+        let mut history = HeaderHistory::default();
+        for _ in 0..5 {
+            assert_eq!(history.limit(now, ceiling), ceiling);
+            history.record(now, 3000);
+        }
+        assert_eq!(history.limit(now, ceiling), Duration::from_secs(30));
+        assert_eq!(history.limit(now, Duration::ZERO), Duration::ZERO);
+        assert_eq!(history.limit(now + Duration::from_secs(601), ceiling), ceiling);
+        history.record(now, 15000);
+        assert_eq!(history.limit(now, ceiling), Duration::from_secs(60));
+        history.record(now, 30000);
+        assert_eq!(history.limit(now, ceiling), ceiling);
     }
 
     #[tokio::test]
@@ -11706,6 +11796,49 @@ retry_on_cooldown_secs = 75
                 assert!(!events.iter().any(|e| matches!(e, TraceEvent::FallbackTriggered { .. })));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn warm_workflow_hands_off_silent_primary_without_shortening_cold_attempts() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        if std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some() {
+            return; // A user-configured ceiling intentionally disables learning.
+        }
+        let exercise = |stream: bool| async move {
+            let primary = MockServer::builder().start().await;
+            let backup = MockServer::builder().start().await;
+            let reply = |text: &'static str| ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&[text]));
+            Mock::given(method("POST")).respond_with(reply("ok"))
+                .up_to_n_times(5).expect(5).mount(&primary).await;
+            Mock::given(method("POST")).respond_with(reply("late").set_delay(Duration::from_secs(45)))
+                .expect(1).mount(&primary).await;
+            Mock::given(method("POST")).respond_with(reply("backup"))
+                .expect(1).mount(&backup).await;
+            let shared = Arc::new(SharedTokenBudget::with_enforcement(100_000, false));
+            for n in 0..=5 {
+                let mut first = model_at(&primary, "primary");
+                first.timeout_secs = Some(300);
+                let agent = Agent::new_with_chain("test".into(), test_role(),
+                    vec![first, model_at(&backup, "backup")], GenerateParams::default()).unwrap();
+                let mut runner = AgentRunner::new(agent)
+                    .with_shared_token_budget(shared.clone())
+                    .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(240));
+                runner.stop_on_workflow_timeout(true);
+                let probe = latte_ai::stream_probe::StreamProbe::default();
+                let start = Instant::now();
+                let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
+                if n == 5 {
+                    assert_eq!(result, "backup", "stream={stream}");
+                    assert!(start.elapsed() >= Duration::from_secs(30));
+                } else {
+                    assert_eq!(result, "ok");
+                }
+            }
+        };
+        tokio::join!(exercise(true), exercise(false));
     }
 
     #[tokio::test]

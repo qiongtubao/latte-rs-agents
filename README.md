@@ -531,7 +531,7 @@ python3 scripts/book-asset.py wf-book_outline-1797178824263435/ch-first-stop/are
 | `LATTE_AGENT_SLOW_CALL_NOTICE_SECS` | 120 | 单次模型调用慢提示阈值（仅提示，不中断） |
 | `LATTE_AGENT_FORCE_REQUIRED_TOOL` | 关 | workflow step 声明了 `require_tools` / `require_tools_any`、模型却只回文字收尾时，runner 会在**同一对话里**提醒它补调用（保留刚才的回复 + 已完成的工具往返，最多 2 次），而不是让引擎新开子代理从头重做。本开关在第 2 次提醒时把该请求的 `tool_choice` 强制成缺失的工具（OpenAI 传 function 对象、Anthropic 传 `{"type":"tool"}`）。默认**关**：智谱 GLM 等 OpenAI 兼容端点只认 `tool_choice: "auto"`，下发 function 对象会 400 并触发整条模型链 fallback。确认端点支持后再开 |
 | `LATTE_AI_FIRST_EVENT_TIMEOUT_SECS` | 100 | 等待首个有效流式事件的时限。OpenAI 兼容接口收到响应头或保活心跳后仍继续计时，直到收到正文、推理、有效工具调用片段或结束原因。模型目录的 `timeout_secs` 可放宽或收紧该时限。 |
-| `LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS` | 90 | 可安全重试的工作流在尚未收到 HTTP 响应头时提前切换模型或重试的等待秒数。设为 `0` 仅关闭这个提前切换点，模型首事件、流式空闲、首段正文和步骤时限仍然生效。 |
+| `LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS` | 90 | 工作流可安全重试且没有收到 HTTP 响应头时的等待秒数。未显式配置、有可用备用模型且同一工作流最近 5 次同部署成功响应均在 10 分钟内时，首次请求按其中最慢响应头耗时的 4 倍等待，下限 30 秒，上限 90 秒。显式配置时使用固定值。设为 `0` 仅关闭这个提前切换点，模型首事件、流式空闲、首段正文和步骤时限仍然生效。 |
 | `LATTE_AGENT_WORKFLOW_FIRST_OUTPUT_SECS` | 120 | 可安全重试的工作流从成功收到响应头到首个有效事件的等待秒数。设为 `0` 仅关闭此项检测，不改变传输层首事件超时。 |
 | `LATTE_AGENT_WORKFLOW_RETRY_UNANSWERED` | 1 | 单模型工作流中，每批首次分派最多允许一次等待响应头超时后的自动重试，初次提交与同轮私有纠错共用。仅限禁用工具或工具均为已核准只读操作、原时限仍足够的情况。同一批内的返工和结构修订共用该额度。服务端可能已对原请求计费，设为 `0` 可关闭同模型重试。多模型切换和用户手动重试独立控制。 |
 | `LATTE_AGENT_WORKFLOW_REPETITION_GUARD` | 1 | 检查安全工作流中的循环正文。需要刻意输出长段精确重复的文本时设为 `0`。不影响文章提交后的字段校验。 |

@@ -683,9 +683,14 @@ function renderSubsessionEvent(ev: Record<string, unknown>): HTMLElement {
     case "PromptBuilt":
       body.textContent = `user: ${truncateText(String(payload.user_input ?? ""), 300)}`;
       break;
-    case "ModelCall":
-      body.textContent = `model=${payload.model_id ?? "?"} · ${payload.latency_ms ?? "?"}ms · ${payload.finish_reason ?? ""}`;
+    case "ModelCall": {
+      const attempt = payload.attempt_latency_ms;
+      const elapsed = typeof attempt === "number"
+        ? `本次请求 ${attempt}ms · 总计 ${payload.latency_ms ?? "?"}ms`
+        : `总计 ${payload.latency_ms ?? "?"}ms`;
+      body.textContent = `model=${payload.model_id ?? "?"} · ${elapsed} · ${payload.finish_reason ?? ""}`;
       break;
+    }
     case "ModelRawOut":
       body.textContent = truncateText(String(payload.raw_content ?? ""), 400);
       break;
