@@ -16059,7 +16059,8 @@ async fn run_workflow_serial(
                     (vars.get("outline_draft"), vars.get("survey"), review.as_ref())
                 {
                     match crate::code2book::ReviewRound::for_survey(draft, None, Some(survey)) {
-                        Ok(round) => round.conflicts(receipt),
+                        Ok(round) => round.conflicts(receipt)
+                            || vars.get("outline_evidence").is_some_and(|raw| receipt.stale_citation_view(&ctx.cwd, raw)),
                         Err(error) => return WfOutcome::step_failed("review", error),
                     }
                 } else {
@@ -17071,7 +17072,7 @@ async fn run_workflow_serial(
                             return WfOutcome::step_failed(&step.id, error);
                         }
                     }
-                    round.prompt_vars(draft, evidence, &mut step_vars);
+                    round.prompt_vars(&ctx.cwd, draft, evidence, &mut step_vars);
                     if let Some(state) = batch_resume {
                         for saved in state.units.get(&UnitStream::Review) {
                             if saved.digest != review_batch_digest(wf, step, &step_vars, draft, topic, &speaker)
@@ -17080,7 +17081,7 @@ async fn run_workflow_serial(
                                 break;
                             }
                             batch_index += 1;
-                            round.prompt_vars(draft, evidence, &mut step_vars);
+                            round.prompt_vars(&ctx.cwd, draft, evidence, &mut step_vars);
                         }
                         if batch_index > 0 {
                             let _ = ctx.event_tx.send(ChatEvent::Status {
@@ -18270,7 +18271,7 @@ async fn run_workflow_serial(
                                 batch_index += 1;
                                 // A new delegate receives only this batch's evidence. Keep
                                 // the speaker clock and token accounting across batches.
-                                round.prompt_vars(draft, vars.get("outline_evidence").map(String::as_str), &mut step_vars);
+                                round.prompt_vars(&ctx.cwd, draft, vars.get("outline_evidence").map(String::as_str), &mut step_vars);
                                 full_prompt = wf.render_task(step, &step_vars);
                                 full_prompt.push_str(&crate::code2book::review_constraints());
                                 prompt = full_prompt.clone();

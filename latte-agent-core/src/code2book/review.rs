@@ -1031,7 +1031,7 @@ impl ReviewRound {
         self.targets = self.remaining.drain(..count).collect();
     }
 
-    pub(crate) fn prompt_vars(&self, draft: &str, evidence: Option<&str>, vars: &mut std::collections::HashMap<String, String>) {
+    pub(crate) fn prompt_vars(&self, cwd: &Path, draft: &str, evidence: Option<&str>, vars: &mut std::collections::HashMap<String, String>) {
         let overview = if self.batched {
             decode::<Outline>(draft).and_then(|mut outline| {
                 for part in &mut outline.parts {
@@ -1051,7 +1051,7 @@ impl ReviewRound {
         };
         vars.insert("outline_draft".into(), overview);
         if let Some(raw) = evidence {
-            vars.insert("outline_evidence".into(), evidence_for_review(raw, Some(&self.targets)));
+            vars.insert("outline_evidence".into(), review_view(raw, Some(&self.targets), Some(cwd)));
         }
         vars.insert("outline_review_focus".into(), self.focus());
     }
@@ -1903,7 +1903,7 @@ mod tests {
         round.split_review(&text, "{}").unwrap();
         assert_eq!(round.targets, ["page-0", "page-1", "page-2", "page-3"]);
         let mut vars = std::collections::HashMap::new();
-        round.prompt_vars(&text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
+        round.prompt_vars(Path::new("."), &text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
         assert_eq!(vars["outline_evidence"], r#"{"page-0":"current"}"#);
         let first = pass(&round.targets);
         assert!(round.bind(&first, &text).is_err());
@@ -1912,7 +1912,7 @@ mod tests {
         assert!(round.advance_batch(&first, &text, None).unwrap());
         assert!(round.advance_batch(&first, &text, None).is_err());
         assert_eq!(round.targets[0], "page-4");
-        round.prompt_vars(&text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
+        round.prompt_vars(Path::new("."), &text, Some(r#"{"page-0":"current","page-4":"later"}"#), &mut vars);
         assert_eq!(vars["outline_evidence"], r#"{"page-4":"later"}"#);
         let mut rejection = json!({"status":"revise","reason":"目标不明","scope":["page-4"],
             "issues":[{"target":"articles.page-4.question","requirement":"说明预期结果"}],

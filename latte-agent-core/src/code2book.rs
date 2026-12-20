@@ -681,7 +681,12 @@ fn number_excerpts(value: &mut Value) {
     }
 }
 
-pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
+#[cfg(test)]
+fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
+    review_view(raw, targets, None)
+}
+
+fn review_view(raw: &str, targets: Option<&[String]>, cwd: Option<&Path>) -> String {
     decode::<BTreeMap<String, Value>>(raw)
         .and_then(|mut evidence| {
             let version = evidence.remove("$supplement_version");
@@ -689,7 +694,8 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
             evidence.remove("$supplement_requests");
             evidence.remove("$neighbor_bytes");
             evidence.remove("$tail_bytes");
-            evidence.remove("$graph");
+            let graph = evidence.remove("$graph");
+            let projection = evidence.remove("$review_projection");
             evidence.remove(argument_paths::RETAINED);
             evidence.remove("$reused_requests");
             if evidence
@@ -724,6 +730,11 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
                         item["id"] = json!(request.withdrawal_id(&version));
                     }
                 }
+            }
+            let revision = projection.as_ref().and_then(|p| p["revision"].as_str())
+                .or_else(|| graph.as_ref().and_then(|g| g["key"]["revision"].as_str()));
+            if let Some((cwd, revision)) = cwd.zip(revision) {
+                review_evidence::project_code(cwd, revision, &mut evidence);
             }
             evidence.values_mut().for_each(number_excerpts);
             compact(&evidence)
@@ -2384,6 +2395,24 @@ impl OutlineReview {
         Some(keys.into_iter().collect())
     }
 
+    // A legacy reviewer could demand changes to literal comments from Git.
+    // Re-evaluate only rejected citation findings whose visible code changed.
+    pub(crate) fn stale_citation_view(&self, cwd: &Path, raw: &str) -> bool {
+        let Ok(mut evidence) = decode::<BTreeMap<String, Value>>(raw) else { return false };
+        if evidence.contains_key("$review_projection") {
+            return false;
+        }
+        let Some(graph) = evidence.remove("$graph") else { return false };
+        let Some(revision) = graph["key"]["revision"].as_str() else { return false };
+        evidence.retain(|key, _| self.issues.iter().any(|issue| {
+            issue.target.strip_prefix("articles.").and_then(|t| t.split_once('.'))
+                .is_some_and(|(owner, field)| owner == key && matches!(field, "source" | "supporting_sources"))
+        }));
+        let original = evidence.clone();
+        review_evidence::project_code(cwd, revision, &mut evidence);
+        evidence != original
+    }
+
     pub(crate) fn correction_keys(&self) -> Option<Vec<String>> {
         if self.gap_repair.is_some() || self.citation_repair.is_some() || self.approved || self.evidence_only {
             return None;
@@ -4026,6 +4055,13 @@ fn outline_prose(text: String) -> String {
     static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<code>([^<>\r\n]+)</code>").unwrap()
     });
+    static SHIFT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z0-9_)\]])[ \t]*(>>|<<)[ \t]*([a-zA-Z0-9_(])").unwrap()
+    });
+    let text = SHIFT.replace_all(&text, |m: &regex::Captures<'_>| {
+        let op = if &m[2] == ">>" { "右移" } else { "左移" };
+        format!("{} {op} {}", &m[1], &m[3])
+    });
     let text = text
         .replace("->", "→")
         .replace("<=", "≤")
@@ -4153,6 +4189,27 @@ fn promoted_sources(article: &Article, primary: &Source) -> Option<Vec<Source>> 
 }
 
 fn revision_windows(
+    cwd: &Path,
+    survey: &Survey,
+    primary: &Source,
+    supporting: &[Source],
+) -> Option<(Source, Vec<Source>)> {
+    split_revision_windows(cwd, survey, primary, supporting).or_else(|| {
+        // Preserve existing windows when possible. On overflow, an entire
+        // duplicate excerpt inside the same verified definition costs no
+        // additional slot. Never trim a partial overlap or cross a symbol.
+        let span = indexed_definition(survey, primary)?;
+        let reduced: Vec<_> = supporting.iter().filter(|s| {
+            !primary.covers_citation(s) || indexed_definition(survey, s).as_ref() != Some(&span)
+        }).cloned().collect();
+        if reduced.len() == supporting.len() {
+            return None;
+        }
+        split_revision_windows(cwd, survey, primary, &reduced)
+    })
+}
+
+fn split_revision_windows(
     cwd: &Path,
     survey: &Survey,
     primary: &Source,
@@ -6169,6 +6226,7 @@ pub(crate) async fn execute(
             )
             .await;
             evidence.insert("$graph".into(), report);
+            evidence.insert("$review_projection".into(), json!({"revision":survey.revision,"version":1}));
             let mut exits = Vec::new();
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
             let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
@@ -8010,6 +8068,32 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn compact_shift_operators_are_not_markup() {
+        assert_eq!(outline_prose("ncached_max>>lg_fill_div".into()), "ncached_max 右移 lg_fill_div");
+        assert_eq!(outline_prose("n <<2".into()), "n 左移 2");
+        assert!(content_error(&outline_prose("<script>bad</script>".into())).is_some());
+    }
+
+    #[test]
+    fn overlapping_primary_fits_without_dropping_an_independent_call() {
+        let survey: Survey = decode(&json!({"revision":"pinned","topic":"测试","format":"md",
+            "files":{"a.c":{"result":{"definitions":[{"path":"a.c","symbol":"entry",
+                "start":257,"end":338}]}}}}).to_string()).unwrap();
+        let entry = |start, end| Source {
+            path:"a.c".into(), symbol:"entry".into(), start, end, definition:None,
+        };
+        let other = Source { symbol:"finish".into(), ..entry(224, 233) };
+        let supporting = [entry(290, 313), entry(314, 337), other.clone()];
+        for start in [305, 314] {
+            let (head, rest) = revision_windows(Path::new("."), &survey, &entry(start, 338), &supporting).unwrap();
+            assert!(rest.contains(&other));
+            let lines = std::iter::once(head).chain(rest).filter(|s| s.symbol == "entry")
+                .flat_map(|s| s.start..=s.end).collect::<BTreeSet<_>>();
+            assert!(lines.into_iter().eq(290..=338));
+        }
+    }
+
+    #[test]
     fn complete_supporting_definition_splits_only_when_all_windows_fit() {
         let survey: Survey = decode(&json!({"revision":"pinned","topic":"测试","format":"md",
             "files":{"a.c":{"result":{"definitions":[{"path":"a.c","symbol":"entry",
@@ -8027,7 +8111,17 @@ mod outline_repair_tests {
         let (head, rest) = revision_windows(cwd, &survey, &source, &[suffix.clone()]).unwrap();
         assert_eq!((head.start, head.end), (10, 18));
         assert_eq!(rest, [suffix]);
+        let duplicates = [11, 12, 13].map(|start| Source {
+            start,
+            end: start,
+            ..source.clone()
+        });
+        let (head, rest) = revision_windows(cwd, &survey, &source, &duplicates).unwrap();
+        assert_eq!((head.start, head.end), (10, 33));
+        assert_eq!(rest.len(), 1);
+        assert_eq!((rest[0].start, rest[0].end), (34, 42));
         let unrelated = [11, 12, 13].map(|start| Source {
+            symbol: "other".into(),
             start,
             end: start,
             ..source.clone()

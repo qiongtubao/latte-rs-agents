@@ -1244,3 +1244,112 @@ mod tests {
         assert_eq!(limited, cost - 1);
     }
 }
+
+// A reviewer cannot edit comments in the pinned repository. Project the
+// executable lines only in the review copy. Parse the entire file so that
+// comments spanning the excerpt boundary and string literals remain distinct.
+fn executable_lines(path: &str, raw: &str) -> Option<String> {
+    let mut parser = symbols::parser_for(graph_language(path).ok()?).ok()?;
+    let tree = parser.parse(raw, None)?;
+    let mut bytes = raw.as_bytes().to_vec();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
+            for b in &mut bytes[node.byte_range()] {
+                if !matches!(*b, b'\n' | b'\r') {
+                    *b = b' ';
+                }
+            }
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return String::from_utf8(bytes).ok();
+            }
+        }
+    }
+}
+
+pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<String, Value>) {
+    let mut files = BTreeMap::new();
+    let mut project = |source: &Source, lines: &mut Vec<Value>| {
+        if validate_citation_range(source).is_err() || lines.len() != source.end - source.start + 1 {
+            return;
+        }
+        let file = files.entry(source.path.clone()).or_insert_with(|| {
+            let raw = source_text(cwd, revision, &source.path).ok()?;
+            let code = executable_lines(&source.path, &raw)?;
+            Some((raw, code))
+        });
+        let Some((raw, code)) = file else { return };
+        let start = source.start - 1;
+        if !raw.lines().skip(start).take(lines.len()).map(Some).eq(lines.iter().map(Value::as_str)) {
+            return;
+        }
+        let excerpt: Vec<_> = code.lines().skip(start).take(lines.len()).collect();
+        if excerpt.iter().any(|s| !s.trim().is_empty()) {
+            for (line, text) in lines.iter_mut().zip(excerpt) {
+                if line.as_str() != Some(text) {
+                    *line = Value::String(text.trim_end().to_owned());
+                }
+            }
+        }
+    };
+    fn visit(value: &mut Value, project: &mut impl FnMut(&Source, &mut Vec<Value>)) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(|v| visit(v, project)),
+            Value::Object(fields) => {
+                if let Some(source) = fields.get("source").and_then(|s| serde_json::from_value(s.clone()).ok()) {
+                    if let Some(Value::Array(lines)) = fields.get_mut("code") {
+                        project(&source, lines);
+                    }
+                }
+                fields.values_mut().for_each(|v| visit(v, project));
+            }
+            _ => {}
+        }
+    }
+    for (key, value) in evidence {
+        if !key.starts_with('$') {
+            visit(value, &mut project);
+        }
+    }
+}
+
+#[test]
+fn review_projects_only_matching_pinned_code_and_keeps_absolute_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    git(cwd, &["init", "-q"]).unwrap();
+    let raw = "void f() { /* 开始\n * example 20 */\n puts(\"/* literal */\"); // 无关\n}\n";
+    std::fs::write(cwd.join("a.c"), raw).unwrap();
+    git(cwd, &["add", "a.c"]).unwrap();
+    git(cwd, &["-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "-qm", "pin"]).unwrap();
+    let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+    std::fs::write(cwd.join("a.c"), "dirty").unwrap();
+    let source = json!({"path":"a.c","symbol":"f","start":2,"end":3});
+    let code = raw.lines().skip(1).take(2).collect::<Vec<_>>();
+    let evidence = json!({
+        "$graph":{"key":{"revision":revision.trim()}},
+        "a":{"source":source,"code":code},
+        "b":{"source":source,"code":["stale",code[1]]},
+        "$supplemental":{"a":[{"source":source,"code":code}]}
+    });
+    let mut review: OutlineReview = serde_json::from_value(json!({
+        "base":[], "approved":false, "reason":"legacy",
+        "issues":[{"target":"articles.a.supporting_sources","requirement":"remove example"}]
+    })).unwrap();
+    assert!(review.stale_citation_view(cwd, &evidence.to_string()));
+    let mut current = evidence.clone();
+    current["$review_projection"] = json!({"revision":revision.trim(),"version":1});
+    assert!(!review.stale_citation_view(cwd, &current.to_string()));
+    review.issues[0].target = "articles.a.question".into();
+    assert!(!review.stale_citation_view(cwd, &evidence.to_string()));
+    let view: Value = decode(&review_view(&evidence.to_string(), None, Some(cwd))).unwrap();
+    assert_eq!(view["a"]["code"], json!(["2 ", "3  puts(\"/* literal */\");"]));
+    assert_eq!(view["b"]["code"][1], format!("3 {}", code[1]));
+    assert_eq!(view["$supplemental"]["a"][0]["code"][0], format!("2 {}", code[0]));
+}

@@ -325,12 +325,7 @@ fn collect_sites(
     (sites, candidates)
 }
 
-pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
-    let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    let key = (lang.to_owned(), hash.as_ref().try_into().unwrap());
-    if let Some((_, sites)) = CACHE.lock().iter().find(|(k, _)| k == &key) {
-        return Ok(sites.clone());
-    }
+pub(crate) fn parser_for(lang: &str) -> Result<tree_sitter::Parser, String> {
     let grammar = match lang {
         "c" => tree_sitter_c::LANGUAGE,
         "cpp" => tree_sitter_cpp::LANGUAGE,
@@ -346,6 +341,16 @@ pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
     parser
         .set_language(&grammar.into())
         .map_err(|e| e.to_string())?;
+    Ok(parser)
+}
+
+pub(crate) fn index(lang: &str, text: &str) -> Result<Arc<Vec<Site>>, String> {
+    let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let key = (lang.to_owned(), hash.as_ref().try_into().unwrap());
+    if let Some((_, sites)) = CACHE.lock().iter().find(|(k, _)| k == &key) {
+        return Ok(sites.clone());
+    }
+    let mut parser = parser_for(lang)?;
     let tree = parser.parse(text, None).ok_or("源码解析中断")?;
     let (mut sites, candidates) = collect_sites(&tree, text, lang);
     // Standalone macro invocations can swallow the following C definition
