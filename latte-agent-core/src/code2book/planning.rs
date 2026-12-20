@@ -610,6 +610,25 @@ impl Route {
         })
     }
 
+    // A projected step inherits a case, not every comparison with similar prose.
+    pub(super) fn setup_owner<'a>(&self, outline: &'a Outline, article: &Article) -> Option<&'a str> {
+        if !self.shared_setup(article) {
+            return None;
+        }
+        let id = &self.probes.get(&article.source.symbol)?.case_id;
+        let condition = &article.coverage.as_ref()?.condition;
+        let mut owners = outline_articles(outline).filter(|owner| {
+            let Some(c) = &owner.coverage else { return false };
+            let Some(other) = &c.contrast else { return false };
+            [(&c.case_id, &c.condition), (&other.case_id, &other.condition)]
+                .into_iter().zip(self.fixed_experiments(owner))
+                .any(|((case, setup), fixed)| case.as_ref() == Some(id)
+                    && setup == condition && fixed.is_some_and(|(text, _)| text == *condition))
+        });
+        let owner = owners.next()?;
+        owners.next().is_none().then_some(owner.key.as_str())
+    }
+
     // Rebuild goals from the actual comparison owners. A chapter cannot
     // add an extra outcome (e.g. simultaneous mutually exclusive exits).
     pub(super) fn sync_goals(&self, outline: &mut Outline) {
@@ -4475,6 +4494,14 @@ mod tests {
         );
         assert!(fixed["probe"].observe.contains("仅在返回 NULL"));
         book.parts[0].chapters[0].articles[0].coverage = Some(fixed["owner"].clone());
+        book.parts[0].chapters[0].articles[1].coverage = Some(fixed["probe"].clone());
+        let probe = &book.parts[0].chapters[0].articles[1];
+        assert_eq!(route.setup_owner(&book, probe), Some("owner"));
+        let mut ambiguous: Outline = serde_json::from_value(json!(book)).unwrap();
+        let mut duplicate = ambiguous.parts[0].chapters[0].articles[0].clone();
+        duplicate.key = "duplicate".into();
+        ambiguous.parts[0].chapters[0].articles.push(duplicate);
+        assert!(route.setup_owner(&ambiguous, probe).is_none());
         route.sync_goals(&mut book);
         assert!(book.parts[0].chapters[0].goal.contains("arena_malloc"));
         assert!(!book.parts[0].goal.contains("错误承诺"));

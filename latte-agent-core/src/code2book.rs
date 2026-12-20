@@ -683,10 +683,12 @@ fn number_excerpts(value: &mut Value) {
 
 #[cfg(test)]
 fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
-    review_view(raw, targets, None)
+    review_view(raw, targets, None, None)
 }
 
-fn review_view(raw: &str, targets: Option<&[String]>, cwd: Option<&Path>) -> String {
+fn review_view(
+    raw: &str, targets: Option<&[String]>, cwd: Option<&Path>, scope: Option<&review::ReviewScope>,
+) -> String {
     decode::<BTreeMap<String, Value>>(raw)
         .and_then(|mut evidence| {
             let version = evidence.remove("$supplement_version");
@@ -734,6 +736,9 @@ fn review_view(raw: &str, targets: Option<&[String]>, cwd: Option<&Path>) -> Str
             let revision = projection.as_ref().and_then(|p| p["revision"].as_str())
                 .or_else(|| graph.as_ref().and_then(|g| g["key"]["revision"].as_str()));
             if let Some((cwd, revision)) = cwd.zip(revision) {
+                if let Some(scope) = scope {
+                    scope.share_setups(cwd, revision, &mut evidence);
+                }
                 review_evidence::project_code(cwd, revision, &mut evidence);
             }
             for (key, entry) in &mut evidence {
@@ -7018,7 +7023,7 @@ mod outline_repair_tests {
         }
     }
 
-    fn pinned_c_fixture() -> (tempfile::TempDir, String) {
+    pub(super) fn pinned_c_fixture() -> (tempfile::TempDir, String) {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
         git(cwd, &["init", "-q"]).unwrap();

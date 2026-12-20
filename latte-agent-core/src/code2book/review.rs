@@ -672,7 +672,9 @@ fn experiment_flags(text: &str) -> BTreeSet<(String, bool)> {
 }
 
 #[derive(Default)]
-struct ReviewScope {
+pub(super) struct ReviewScope {
+    revision: String,
+    setup_owners: BTreeMap<String, String>,
     citations: BTreeMap<String, Vec<Source>>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
@@ -684,10 +686,14 @@ impl ReviewScope {
         let Some(survey) = survey else { return Self::default() };
         let definitions = planning::indexed_definitions(survey);
         let mut scope = Self {
+            revision: survey.revision.clone(),
             symbols: definitions.keys().map(|name| (*name).to_owned()).collect(),
             ..Self::default()
         };
         for a in outline_articles(outline) {
+            if let Some(owner) = survey.route.as_ref().and_then(|r| r.setup_owner(outline, a)) {
+                scope.setup_owners.insert(a.key.clone(), owner.to_owned());
+            }
             if let Some(c) = &a.coverage {
                 let mut flags = experiment_flags(&c.condition);
                 if let Some(other) = &c.contrast {
@@ -715,6 +721,41 @@ impl ReviewScope {
             scope.articles.insert(a.key.clone(), (a.question.clone(), local));
         }
         scope
+    }
+
+    // Local review may omit the comparison that supplied a probe's setup.
+    // Share its pinned excerpts once per batch, outside the writable ledger.
+    pub(super) fn share_setups(&self, cwd: &Path, revision: &str, view: &mut BTreeMap<String, Value>) {
+        if revision != self.revision {
+            return;
+        }
+        let mut remaining = MAX_REPAIR_SOURCE_BYTES;
+        let mut shared = BTreeMap::new();
+        for (key, owner) in &self.setup_owners {
+            if !view.get(key).is_some_and(Value::is_object) {
+                continue;
+            }
+            if !view.contains_key(owner) && !shared.contains_key(owner) {
+                let Some(sources) = self.citations.get(owner) else { continue };
+                let Some(excerpts) = sources.iter().map(|s| {
+                    let raw = source_text(cwd, revision, &s.path).ok()?;
+                    let mut source = s.clone();
+                    source.definition = Some(covering_definition(&raw, &source).ok()??);
+                    let code = excerpt_from_text(&raw, &source).ok()?;
+                    Some(json!({"source":source,"code":code}))
+                }).collect::<Option<Vec<_>>>() else { continue };
+                let cost = json!(excerpts).to_string().len() + owner.len() + 4;
+                let Some(left) = remaining.checked_sub(cost) else { continue };
+                remaining = left;
+                shared.insert(owner.clone(), excerpts);
+            }
+            if let Some(entry) = view.get_mut(key) {
+                entry["shared_setup_owner"] = json!(owner);
+            }
+        }
+        if !shared.is_empty() {
+            view.insert("$shared_setup_evidence".into(), json!(shared));
+        }
     }
 
     fn challenge(&self, issue: &Issue) -> Option<String> {
@@ -1324,7 +1365,7 @@ impl ReviewRound {
         };
         vars.insert("outline_draft".into(), overview);
         if let Some(raw) = evidence {
-            vars.insert("outline_evidence".into(), review_view(raw, Some(&self.targets), Some(cwd)));
+            vars.insert("outline_evidence".into(), review_view(raw, Some(&self.targets), Some(cwd), Some(&self.scope)));
         }
         vars.insert("outline_review_focus".into(), self.focus());
     }
@@ -2185,6 +2226,34 @@ mod tests {
         assert!(apply(&after).is_err());
         round.fixed.insert("articles.page-0.coverage.observe".into());
         assert!(round.bind(&raw, &text).is_err());
+    }
+
+    #[test]
+    fn shared_setup_is_read_only_scoped_and_pinned_across_batches() {
+        let (repo, revision) = super::super::outline_repair_tests::pinned_c_fixture();
+        let source = Source {
+            path: "src/pac.c".into(), symbol: "pac_purge".into(),
+            start: 2, end: 4, definition: None,
+        };
+        let mut scope = ReviewScope::default();
+        scope.revision = revision.clone();
+        scope.citations.insert("owner".into(), vec![source]);
+        for key in ["a", "b"] {
+            scope.setup_owners.insert(key.into(), "owner".into());
+        }
+        let raw = json!({"$review_projection":{"revision":revision},
+            "owner":{"private":"unrelated"},"a":{},"b":{},"other":{}}).to_string();
+        let view = |keys: &[String]| -> Value {
+            decode(&review_view(&raw, Some(keys), Some(repo.path()), Some(&scope))).unwrap()
+        };
+        let batch = view(&["a".into(), "b".into()]);
+        assert_eq!(batch["b"]["shared_setup_owner"], "owner");
+        assert_eq!(batch["$shared_setup_evidence"]["owner"][0]["code"][2], "4     return 17;");
+        assert_eq!(batch.to_string().matches("return 17;").count(), 1);
+        assert!(batch.get("owner").is_none());
+        for keys in [vec!["other".into()], vec!["a".into(), "owner".into()]] {
+            assert!(view(&keys).get("$shared_setup_evidence").is_none());
+        }
     }
 
     #[test]

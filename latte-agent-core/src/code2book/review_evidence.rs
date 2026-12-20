@@ -1403,7 +1403,7 @@ pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<S
         }
     }
     for (key, value) in evidence {
-        if !key.starts_with('$') {
+        if !key.starts_with('$') || key == "$shared_setup_evidence" {
             visit(value, &mut project);
         }
     }
@@ -1439,7 +1439,7 @@ fn review_projects_only_matching_pinned_code_and_keeps_absolute_lines() {
     assert!(!review.stale_citation_view(cwd, &current.to_string()));
     review.issues[0].target = "articles.a.question".into();
     assert!(!review.stale_citation_view(cwd, &evidence.to_string()));
-    let view: Value = decode(&review_view(&evidence.to_string(), None, Some(cwd))).unwrap();
+    let view: Value = decode(&review_view(&evidence.to_string(), None, Some(cwd), None)).unwrap();
     assert_eq!(view["a"]["code"], json!(["2 ", "3  puts(\"/* literal */\");"]));
     assert_eq!(view["b"]["code"][1], format!("3 {}", code[1]));
     assert_eq!(view["$supplemental"]["a"][0]["code"][0], format!("2 {}", code[0]));
