@@ -475,14 +475,12 @@ impl Route {
     // book. Neither a name match nor an unrelated profile activates it.
     pub(super) fn project_probes(
         &self,
+        cwd: &Path,
         survey: &Survey,
         outline: &mut Outline,
         stages: &BTreeMap<String, Vec<String>>,
         fixed: &mut BTreeMap<String, Coverage>,
     ) {
-        if self.probes.is_empty() {
-            return;
-        }
         let defs = indexed_definitions(survey);
         let mut setups = BTreeMap::new();
         let mut counts = BTreeMap::new();
@@ -515,16 +513,27 @@ impl Route {
                 continue;
             }
             if let Some(c) = fixed.get(&a.key) {
-                if self.groups.iter().any(|g| {
-                    g.compare.as_ref() == Some(name)
+                let mut groups = self.groups.iter().filter(|g| {
+                    g.compare.as_ref() == Some(name) && g.has_fixed_pair()
                         && g.check_contrast(&Article {
                             coverage: Some(c.clone()),
                             ..a.clone()
-                        })
-                        .is_ok()
-                }) {
-                    a.title = format!("{name} 的分支条件与路径对照");
-                    a.question = format!("对照两组实验，{} 在哪里分流，各自走向哪个调用点？", name);
+                        }).is_ok()
+                });
+                if let (Some(group), None) = (groups.next(), groups.next()) {
+                    if let Some((main, control)) = c.expected.as_ref()
+                        .zip(c.contrast.as_ref().and_then(|other| other.expected.as_ref()))
+                    {
+                        a.title = format!("{name} 的分支条件与路径对照");
+                        a.question = observation_question(name, &main.symbol, &control.symbol);
+                        // The comparison may observe a downstream call, not a direct
+                        // branch. Never publish only half of a newly inferred chain.
+                        if let Some(extra) = observation_sources(
+                            cwd, survey, &defs, a, &group.edges, [&main.symbol, &control.symbol],
+                        ) {
+                            a.supporting_sources.extend(extra);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1862,6 +1871,59 @@ fn verified_call_window<'a>(
     (end.checked_sub(start)? < MAX_EXCERPT).then(|| Source {
         path: path.into(), symbol: caller.into(), start, end, definition: None,
     })
+}
+
+// Ask about observable events, including a possible miss. A static edge
+// proves a call site exists, not that either run will reach it.
+fn observation_question(owner: &str, main: &str, control: &str) -> String {
+    if main == control {
+        format!("对照两组实验，沿 {owner} 的调用路径，{main} 的命中情况有何不同？")
+    } else {
+        format!("沿 {owner} 的调用路径，主实验能否观察到 {main}，对照实验能否观察到 {control}？")
+    }
+}
+
+fn observation_sources(
+    cwd: &Path,
+    survey: &Survey,
+    defs: &Definitions<'_>,
+    article: &Article,
+    edges: &[[String; 2]],
+    targets: [&str; 2],
+) -> Option<Vec<Source>> {
+    let owner = article.source.symbol.as_str();
+    let mut required = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for target in targets {
+        let mut next = target;
+        let mut visited = BTreeSet::new();
+        while next != owner {
+            if !visited.insert(next) || visited.len() > 12 {
+                return None;
+            }
+            let mut parents = edges.iter().filter(|edge| edge[1] == next);
+            let caller = parents.next()?[0].as_str();
+            if parents.next().is_some() {
+                return None;
+            }
+            required.entry(caller).or_default().insert(next);
+            next = caller;
+        }
+    }
+    let mut extra = Vec::new();
+    for (caller, calls) in required {
+        let [(path, _)] = defs.get(caller)?.as_slice() else { return None };
+        let mut source = verified_call_window(cwd, survey, defs, path, caller, calls.into_iter())?;
+        if sources(article).any(|s| s.covers_citation(&source)) {
+            continue;
+        }
+        if article.supporting_sources.len() + extra.len() >= MAX_SUPPORTING_SOURCES {
+            return None;
+        }
+        let span = indexed_definition(survey, &source)?;
+        source.start = source.end.saturating_sub(MAX_EXCERPT - 1).max(span.start);
+        extra.push(source);
+    }
+    Some(extra)
 }
 
 // A local re-windowing may drop an already validated comparison edge.
@@ -3703,6 +3765,38 @@ mod tests {
         assert!(blueprint::compile(cwd, &s).is_none());
     }
 
+    #[tokio::test]
+    async fn comparison_grounds_only_complete_unambiguous_observation_paths() {
+        let repo = fixture();
+        let cwd = repo.path();
+        let s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let defs = indexed_definitions(&s);
+        let mut a: Article = serde_json::from_value(article("owner", 1, &["branch"])).unwrap();
+        a.source = Source { path: "f0.rs".into(), symbol: "main".into(), start: 1, end: 1, definition: None };
+        let mut edges = vec![
+            ["main".into(), "step1".into()], ["step1".into(), "step2".into()],
+            ["step2".into(), "step3".into()],
+        ];
+        let project = |a: &Article, edges: &[[String; 2]]| {
+            observation_sources(cwd, &s, &defs, a, edges, ["step3", "step1"])
+        };
+        let extra = project(&a, &edges).unwrap();
+        assert_eq!(extra.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(), ["step1", "step2"]);
+        a.supporting_sources = extra;
+        assert!(project(&a, &edges).unwrap().is_empty());
+        assert!(project(&a, &edges[..2]).is_none());
+        edges.push(["main".into(), "step3".into()]);
+        assert!(project(&a, &edges).is_none());
+        edges.remove(2);
+        assert!(project(&a, &edges).is_none()); // Not a real direct call.
+        let same = observation_question("main", "step1", "step1");
+        assert_eq!(same.matches("step1").count(), 1);
+        assert!(!same.contains("各自走向"));
+        let different = observation_question("main", "step3", "step1");
+        assert!(different.contains("主实验能否观察到 step3"));
+        assert!(different.contains("对照实验能否观察到 step1"));
+    }
+
     #[test]
     fn experiment_path_requires_all_pinned_calls_and_fits_as_a_unit() {
         let repo = fixture();
@@ -4362,10 +4456,10 @@ mod tests {
         ]);
         let owners = route.allocate_pairs(&survey, &book, &labels).unwrap();
         let mut fixed = BTreeMap::new();
-        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        route.project_probes(dir.path(), &survey, &mut book, &labels, &mut fixed);
         assert!(fixed.is_empty());
         let mut fixed = owners.clone();
-        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        route.project_probes(dir.path(), &survey, &mut book, &labels, &mut fixed);
         assert_eq!(
             fixed["probe"].condition,
             fixed["owner"].contrast.as_ref().unwrap().condition
@@ -4394,7 +4488,7 @@ mod tests {
             "symbol":"tcache_alloc_small","calls":[[136,"cache_bin_alloc"],[167,"tcache_alloc_small_hard"]]
         }]}}));
         let mut bound = owners.clone();
-        route.project_probes(&survey, &mut guarded, &labels, &mut bound);
+        route.project_probes(dir.path(), &survey, &mut guarded, &labels, &mut bound);
         let a = &mut guarded.parts[0].chapters[0].articles[1];
         assert_eq!(
             (a.supporting_sources[0].start, a.supporting_sources[0].end),
@@ -4408,19 +4502,19 @@ mod tests {
         survey.files.get_mut("bin.h").unwrap()["result"]["definitions"][0]["calls"][0][0] =
             json!(100);
         let mut bound = owners.clone();
-        route.project_probes(&survey, &mut guarded, &labels, &mut bound);
+        route.project_probes(dir.path(), &survey, &mut guarded, &labels, &mut bound);
         assert_eq!(bound, owners);
         let mut fixed = owners.clone();
         book.parts[0].chapters[0].articles[1].source.start = 1892;
         book.parts[0].chapters[0].articles[1].source.end = 1892;
-        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        route.project_probes(dir.path(), &survey, &mut book, &labels, &mut fixed);
         assert_eq!(fixed, owners);
         book.parts[0].chapters[0].articles[1].source.start = 1891;
         survey.files.insert(
             "other.c".into(),
             json!({"result":{"definitions":[{"symbol":"arena_malloc_small","calls":[]}]}}),
         );
-        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        route.project_probes(dir.path(), &survey, &mut book, &labels, &mut fixed);
         assert_eq!(fixed, owners);
     }
 

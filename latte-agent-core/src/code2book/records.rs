@@ -515,7 +515,7 @@ impl Draft {
                     planning::focus_observed_call(cwd, &survey, article, pair);
                 }
             }
-            route.project_probes(&survey, &mut plan.outline, &plan.stages, &mut fixed);
+            route.project_probes(cwd, &survey, &mut plan.outline, &plan.stages, &mut fixed);
         }
         Ok(Some(Self {
             fixed,
