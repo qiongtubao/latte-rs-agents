@@ -346,17 +346,17 @@ impl LocatorRepair {
             return Err("repairs 必须逐项覆盖错误定位".into());
         }
         for (i, fix) in self.indices.into_iter().zip(fixes) {
-            // Selecting one of the original conflicting locators keeps
-            // its file. A new locator still requires its own explicit path,
-            // and {} continues to request an unqualified definition.
+            // A line-only correction edits the range in the same file. The
+            // pinned source reader still checks the requested symbol and span.
+            // A new anchor must name its file. {} requests a bare definition.
             let original = &requests[i];
-            let selected = original.lines.is_some() && original.anchor.is_some()
+            let keep_path = original.path.as_deref().is_some_and(safe_path)
                 && match (&fix.lines, &fix.anchor) {
-                    (Some(_), None) => fix.lines == original.lines,
-                    (None, Some(_)) => fix.anchor == original.anchor,
+                    (Some(_), None) => original.lines.is_some(),
+                    (None, Some(_)) => original.lines.is_some() && fix.anchor == original.anchor,
                     _ => false,
                 };
-            if fix.path.is_some() || !selected {
+            if fix.path.is_some() || !keep_path {
                 requests[i].path = fix.path;
             }
             requests[i].lines = fix.lines;

@@ -7526,6 +7526,14 @@ mod outline_repair_tests {
             assert_eq!(review.requests[0].path.as_deref(), Some("src/pa_shard.c"));
             assert_eq!(json!(review.requests[1]), raw["requests"][1]);
         }
+        let moved = fix(json!({"repairs":[{"lines":{"start":2771,"end":2794}}]})).unwrap();
+        let (review, _) = parse_review(&moved, &draft, Some(&targets)).unwrap();
+        assert_eq!(review.requests[0].path.as_deref(), Some("src/pa_shard.c"));
+        assert_eq!(review.requests[0].lines.as_ref().unwrap().start, 2771);
+        assert!(review.requests[0].anchor.is_none());
+        assert_eq!(json!(review.requests[1]), raw["requests"][1]);
+        let invalid = fix(json!({"repairs":[{"lines":{"start":5,"end":4}}]})).unwrap();
+        assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
         let invalid = fix(json!({"repairs":[{"anchor":"different("}]})).unwrap();
         assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
         let corrected = fix(json!({"repairs":[{}]})).unwrap();
