@@ -280,11 +280,27 @@ impl ReviewRepair {
         }
     }
 
+    // Never infer a withdrawal or approval from prose. Only transport
+    // errors get a second submission, with the original scope and clock.
+    pub(crate) fn retry_format(&self, raw: &str, retried: &mut bool) -> bool {
+        if *retried || decode::<Value>(raw).is_ok_and(|v| v.is_object()) {
+            return false;
+        }
+        *retried = true;
+        true
+    }
+
     pub(crate) fn apply(self, raw: &str) -> Result<String, String> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fixes {
-            targets: BTreeMap<String, usize>,
+            targets: BTreeMap<String, Selection>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Selection {
+            One(usize),
+            Many(Vec<usize>),
         }
         match self {
             Self::Resolutions { mut receipt, missing } => {
@@ -334,14 +350,36 @@ impl ReviewRepair {
                 if fixes.targets.len() != choices.len() {
                     return Err("修订需覆盖全部无效的阻断字段".into());
                 }
-                for (index, candidates) in choices {
-                    let target = fixes
-                        .targets
-                        .get(&index.to_string())
-                        .and_then(|i| candidates.get(i))
-                        .ok_or_else(|| format!("issues[{index}] 未选择本篇可修订字段"))?;
-                    receipt["issues"][index]["target"] = json!(target);
+                // Keep indexes relative to the original receipt. Expanding one
+                // finding must not shift the choices of the following findings.
+                let issues = receipt["issues"].as_array().ok_or("缺少审阅问题")?;
+                let mut expanded = Vec::new();
+                for (index, issue) in issues.iter().enumerate() {
+                    let Some(candidates) = choices.get(&index) else {
+                        expanded.push(issue.clone());
+                        continue;
+                    };
+                    let invalid = || format!("issues[{index}] 未选择本篇可修订字段");
+                    let selected =
+                        match fixes.targets.get(&index.to_string()).ok_or_else(invalid)? {
+                            Selection::One(id) => std::slice::from_ref(id),
+                            Selection::Many(ids) => ids.as_slice(),
+                        };
+                    let mut seen = BTreeSet::new();
+                    if selected.is_empty() || selected.len() > candidates.len() {
+                        return Err(invalid());
+                    }
+                    for id in selected {
+                        let target = candidates
+                            .get(id)
+                            .filter(|_| seen.insert(id))
+                            .ok_or_else(invalid)?;
+                        let mut finding = issue.clone();
+                        finding["target"] = json!(target);
+                        expanded.push(finding);
+                    }
                 }
+                receipt["issues"] = Value::Array(expanded);
                 compact(&receipt)
             }
         }
@@ -992,6 +1030,43 @@ mod tests {
     }
 
     #[test]
+    fn multi_field_corrections_keep_original_issue_numbers_and_revalidate() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","reason":"核实原文","scope":["page-0"],
+        "approved_articles":["page-1"],"issues":[
+            {"target":"articles.page-0.notes","requirement":"核对条件和结果"},
+            {"target":"articles.page-0.bad","requirement":"修正标题"}
+        ]})
+        .to_string();
+        let repair = || ReviewRepair::new(&round, &raw, &text).unwrap();
+        let fixed = repair().apply(r#"{"targets":{"0":[8,9],"1":1}}"#).unwrap();
+        let bound = round.bind(&fixed, &text).unwrap();
+        let review = outline_review_for(&text, &bound).unwrap();
+        assert_eq!(review.issues.len(), 3);
+        assert_eq!(
+            review.issues[0].target,
+            "articles.page-0.coverage.condition"
+        );
+        assert_eq!(review.issues[1].target, "articles.page-0.coverage.observe");
+        assert_eq!(review.issues[0].requirement, review.issues[1].requirement);
+        assert_eq!(review.issues[2].target, "articles.page-0.title");
+        for bad in [
+            json!([]),
+            json!([8, 8]),
+            json!([8, 0]),
+            json!([8, 3]),
+            json!([8, 100]),
+        ] {
+            assert!(
+                repair()
+                    .apply(&json!({"targets":{"0":bad,"1":1}}).to_string())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn correction_selects_only_writable_fields_of_the_same_article() {
         let text = draft().to_string();
         let mut round = ReviewRound::new(&text, None).unwrap();
@@ -1005,6 +1080,10 @@ mod tests {
         let raw = reply.to_string();
         assert!(round.bind(&raw, &text).is_err());
         let repair = || ReviewRepair::new(&round, &raw, &text).unwrap();
+        let mut retried = false;
+        assert!(!repair().retry_format(r#"{"targets":{"1":0}}"#, &mut retried));
+        assert!(repair().retry_format("仅有文字结论", &mut retried));
+        assert!(!repair().retry_format("仍然没有结构化回执", &mut retried));
         let prompt = repair().prompt(&raw, "无效字段", "");
         assert!(prompt.ends_with(r#"{"targets":{"1":0}}"#));
         assert!(prompt.contains("核对条件"));

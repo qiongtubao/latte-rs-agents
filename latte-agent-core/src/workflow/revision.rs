@@ -371,6 +371,21 @@ impl Candidate {
                 value = value.get("key").cloned().ok_or("目录修订缺少 key")?;
                 path.push_str("/key");
             }
+            // A whole-row correction may fix malformed fields, but a
+            // different article at this position would silently erase work.
+            if path
+                .strip_prefix("/records/")
+                .is_some_and(|id| id.parse::<usize>().is_ok())
+            {
+                if let Some(old) = candidate.pointer(&path) {
+                    if old["record"] == "article"
+                        && old["key"].as_str().is_some_and(|k| !k.is_empty())
+                        && (value["record"] != old["record"] || value["key"] != old["key"])
+                    {
+                        return Err(format!("{path} 修订必须保留原文章 key {}", old["key"]));
+                    }
+                }
+            }
             if !self.issues.is_empty() && !self.allowed.contains(&path) {
                 // A planner may echo a citation already normalized locally.
                 // Compare with the submitted revision, never an earlier patch.
@@ -403,4 +418,25 @@ impl Candidate {
         }
         Ok(candidate)
     }
+}
+
+#[test]
+fn record_patch_cannot_replace_a_different_article() {
+    let mut candidate = Candidate::default();
+    candidate
+        .stage(
+            serde_json::json!({"records":[{"record":"article","key":"first"}]}),
+            None,
+        )
+        .unwrap();
+    let patch = |key| {
+        serde_json::json!({"revision":1,"replace":{"/records/0":{
+            "record":"article","key":key,"title":"修订"
+        }}})
+    };
+    assert!(candidate.replace(&patch("second")).is_err());
+    assert_eq!(
+        candidate.replace(&patch("first")).unwrap()["records"][0]["title"],
+        "修订"
+    );
 }

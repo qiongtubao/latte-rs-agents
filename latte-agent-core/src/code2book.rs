@@ -2685,6 +2685,20 @@ impl OutlineReview {
                     }
                     edit.supporting_sources = Some(sources);
                 }
+                // Revisions use the same pinned range limits as fresh plans.
+                // Keep all submitted lines and never displace another citation.
+                if self.citation_repair.is_none() && self.gap_repair.is_none() {
+                    let primary = edit.source.as_ref().unwrap_or(&article.source);
+                    let supporting = edit
+                        .supporting_sources
+                        .as_deref()
+                        .unwrap_or(&article.supporting_sources);
+                    if let Some((first, rest)) = revision_windows(cwd, survey, primary, supporting)
+                    {
+                        edit.source = Some(first);
+                        edit.supporting_sources = Some(rest);
+                    }
+                }
                 if let Some(sources) = &mut edit.supporting_sources {
                     if sources.len() <= MAX_SUPPORTING_SOURCES {
                         let mut slots = MAX_SUPPORTING_SOURCES - sources.len();
@@ -3748,6 +3762,72 @@ fn graph_definitions(path: &str, symbol: &str, graph: &Value) -> Vec<Definition>
         .collect()
 }
 
+fn revision_windows(
+    cwd: &Path,
+    survey: &Survey,
+    primary: &Source,
+    supporting: &[Source],
+) -> Option<(Source, Vec<Source>)> {
+    if supporting.len() > MAX_SUPPORTING_SOURCES {
+        return None;
+    }
+    let long = |s: &Source| s.end.saturating_sub(s.start) >= MAX_EXCERPT;
+    if !long(primary) && !supporting.iter().any(long) {
+        return None;
+    }
+    // Keep an existing suffix as a whole (it can own a call spanning
+    // several lines). Split only the prefix not already covered by it.
+    let mut head = primary.clone();
+    if long(primary) && indexed_definition(survey, primary).is_some() {
+        if let Some(start) = supporting
+            .iter()
+            .filter(|s| {
+                s.path == primary.path
+                    && s.symbol == primary.symbol
+                    && !long(s)
+                    && s.end == primary.end
+                    && primary.start < s.start
+                    && s.start <= s.end
+            })
+            .map(|s| s.start)
+            .min()
+        {
+            head.end = start - 1;
+        }
+    }
+    let mut windows = supporting_windows(cwd, survey, head, MAX_SUPPORTING_SOURCES + 1);
+    let first = windows.remove(0);
+    if long(&first) {
+        return None;
+    }
+    for source in supporting {
+        let mut part = source.clone();
+        // An oversized supporting range can include the primary excerpt.
+        // Trim only a covered boundary of the same indexed definition.
+        if long(source)
+            && first.path == source.path
+            && first.symbol == source.symbol
+            && indexed_definition(survey, source).is_some()
+        {
+            if first.end == source.end && first.start > source.start {
+                part.end = first.start - 1;
+            } else if first.start == source.start && first.end < source.end {
+                part.start = first.end + 1;
+            }
+        }
+        let slots = MAX_SUPPORTING_SOURCES.checked_sub(windows.len())?;
+        if slots == 0 {
+            return None;
+        }
+        let parts = supporting_windows(cwd, survey, part, slots);
+        if parts.iter().any(long) {
+            return None;
+        }
+        windows.extend(parts);
+    }
+    Some((first, windows))
+}
+
 // Split only ranges contained in one verified definition. Each window
 // still passes the normal pinned-source and total citation checks.
 fn supporting_windows(cwd: &Path, survey: &Survey, source: Source, slots: usize) -> Vec<Source> {
@@ -4292,7 +4372,19 @@ fn experiment_text_error(text: &str) -> Option<&'static str> {
         )
         .unwrap()
     });
-    if MARKUP.is_match(text) {
+    // A dotted key can contain an index placeholder such as
+    // counters.group.<i>.total. Renderers escape experiment prose.
+    if MARKUP.find_iter(text).any(|tag| {
+        let before = text[..tag.start()].as_bytes();
+        let after = text[tag.end()..].as_bytes();
+        let index = matches!(tag.as_str().as_bytes(), [b'<', b'a'..=b'z', b'>'])
+            && matches!(
+                before,
+                [.., b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_', b'.']
+            )
+            && matches!(after, [b'.', b'a'..=b'z' | b'A'..=b'Z' | b'_', ..]);
+        !index
+    }) {
         Some("不能包含 HTML 标签")
     } else {
         article_text_error(text)
@@ -7218,6 +7310,23 @@ mod outline_repair_tests {
                 "start":10,"end":42}]}}}}).to_string()).unwrap();
         let mut source = Source { path:"a.c".into(), symbol:"entry".into(),
             start:10, end:42, definition:None };
+        let suffix = Source { start: 19, ..source.clone() };
+        let cwd = Path::new(".");
+        let (head, rest) = revision_windows(cwd, &survey, &source, &[]).unwrap();
+        assert_eq!((head.start, head.end), (10, 33));
+        assert_eq!((rest[0].start, rest[0].end), (34, 42));
+        let (head, rest) = revision_windows(cwd, &survey, &suffix, &[source.clone()]).unwrap();
+        assert_eq!(head, suffix);
+        assert_eq!((rest[0].start, rest[0].end), (10, 18));
+        let (head, rest) = revision_windows(cwd, &survey, &source, &[suffix.clone()]).unwrap();
+        assert_eq!((head.start, head.end), (10, 18));
+        assert_eq!(rest, [suffix]);
+        let unrelated = [11, 12, 13].map(|start| Source {
+            start,
+            end: start,
+            ..source.clone()
+        });
+        assert!(revision_windows(cwd, &survey, &source, &unrelated).is_none());
         let windows = supporting_windows(Path::new("."), &survey, source.clone(), 2);
         assert_eq!(windows.iter().map(|s| (s.start,s.end)).collect::<Vec<_>>(), [(10,33),(34,42)]);
         assert_eq!(supporting_windows(Path::new("."), &survey, source.clone(), 1)[0].end, 42);

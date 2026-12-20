@@ -58,6 +58,7 @@ fn assemble(
     let mut stages = BTreeMap::new();
     let mut count = 0;
     let mut finished = false;
+    let mut citation_issues = Vec::new();
     let mut issues = Vec::new();
     for (i, row) in records.iter().enumerate() {
         let issue = |reason: &str| format!("/records/{i} {reason}");
@@ -69,6 +70,10 @@ fn assemble(
         if kind == Some("article") {
             if planning {
                 let before = issues.len();
+                if let Err(error) = citation_choices::expand_list(&mut item, choices) {
+                    issues.push(issue(&format!("source {error}")));
+                    continue;
+                }
                 if let Some(source) = item.get_mut("source") {
                     if let Err(error) = citation_choices::expand(source, choices) {
                         issues.push(issue(&format!("source {error}")));
@@ -78,6 +83,19 @@ fn assemble(
                     .get_mut("supporting_sources")
                     .and_then(Value::as_array_mut)
                 {
+                    if list.len() > MAX_SUPPORTING_SOURCES {
+                        let message = format!(
+                            "文章 {} 的辅助引文最多 {MAX_SUPPORTING_SOURCES} 条，请仅修订 supporting_sources 数组",
+                            row["key"]
+                        );
+                        issues.push(issue(&message));
+                        citation_issues.push(FieldIssue {
+                            path: format!("/records/{i}/supporting_sources"),
+                            code: "citation_limit".into(),
+                            message,
+                        });
+                        continue;
+                    }
                     for (n, source) in list.iter_mut().take(MAX_SUPPORTING_SOURCES).enumerate() {
                         if let Err(error) = citation_choices::expand(source, choices) {
                             issues.push(issue(&format!("supporting_sources[{n}] {error}")));
@@ -166,6 +184,12 @@ fn assemble(
         }
     }
     if !issues.is_empty() {
+        if citation_issues.len() == issues.len() {
+            return Err(Rejection {
+                message: issues.join("\n"),
+                issues: citation_issues,
+            });
+        }
         issues.push("请一次替换以上位置的完整记录对象，保留其余记录。".into());
         return Err(issues.join("\n").into());
     }
@@ -426,6 +450,7 @@ impl Draft {
     // through the normal batch validator without partially rewriting the batch.
     fn ordered_rows(&self, rows: &[Value]) -> Option<Vec<Value>> {
         let mut submitted = BTreeMap::new();
+        let mut sealed = BTreeSet::new();
         for row in rows {
             let key = row.get("key")?.as_str()?;
             // A dependency can name a fixed owner in a different batch.
@@ -433,9 +458,28 @@ impl Draft {
             if row.as_object()?.len() == 1 && self.fixed.contains_key(key) {
                 continue;
             }
+            // Earlier experiments have already been committed. An echo
+            // cannot rewrite them or stand in for any current experiment.
+            if outline_articles(&self.plan.outline)
+                .take(self.completed)
+                .any(|a| a.key == key)
+            {
+                if !sealed.insert(key)
+                    || row
+                        .as_object()?
+                        .keys()
+                        .any(|k| k != "key" && k != "coverage")
+                {
+                    return None;
+                }
+                continue;
+            }
             if !self.current().any(|a| a.key == key) || submitted.insert(key, row).is_some() {
                 return None;
             }
+        }
+        if !sealed.is_empty() && submitted.is_empty() {
+            return None;
         }
         self.current().map(|article| {
             if let Some(row) = submitted.get(article.key.as_str()) {
@@ -724,6 +768,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dotted_indexes_are_not_html_in_experiment_prose() {
+        assert!(experiment_text_error("观察 stats.arenas.<i>.bins.<j>.slabs 的变化").is_none());
+        for text in [
+            "观察 <i>变化</i>",
+            "检查 a.<script>.x",
+            "检查 a.<i>.b <br>",
+            "检查 a.<i>.b</i>",
+        ] {
+            assert!(experiment_text_error(text).is_some());
+        }
+    }
+
+    #[test]
     fn inline_code_is_plain_prose_only_in_display_fields() {
         let mut batch = json!({"articles":[{"key":"`id`","coverage":{
             "condition":"检查 `size > 0`", "observe":"观察 `ptr->field`",
@@ -794,6 +851,24 @@ mod tests {
         rows[3]["question"] = json!("如何读取 `ptr->field`？");
         let raw = assemble(&rows, None, &[]).unwrap().to_string();
         assert!(raw.contains("如何读取 ptr→field？"));
+        let mut excessive = rows.clone();
+        for index in [3, 5] {
+            excessive[index]["supporting_sources"] =
+                json!([{"cite":1},{"cite":2},{"cite":3},{"cite":4}]);
+        }
+        let rejected = assemble(&excessive, None, &[]).unwrap_err();
+        assert_eq!(
+            rejected
+                .issues
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/records/3/supporting_sources",
+                "/records/5/supporting_sources"
+            ]
+        );
+        assert!(rejected.message.contains("page-0") && rejected.message.contains("page-2"));
         let mut repeated = rows.clone();
         repeated[5]["stages"] = json!(["branch", "branch"]);
         assert_eq!(assemble(&repeated, None, &[]).unwrap().to_string(), raw);
@@ -864,6 +939,21 @@ mod tests {
         assert!(!resumed.apply(&first).unwrap());
         assert_eq!(resumed.prompt(cwd), draft.prompt(cwd));
         assert!(resumed.apply(&last).unwrap());
+        let mut stale = items[0].clone();
+        stale["coverage"]["observe"] = json!("不要覆盖之前的观察");
+        let extra = json!({"articles":[items[4],stale]});
+        assert!(
+            draft
+                .check(&json!({"articles":[items[4], stale, stale]}).to_string())
+                .is_err()
+        );
+        assert!(
+            draft
+                .check(&json!({"articles":[items[4], {"key":"unexpected"}]}).to_string())
+                .is_err()
+        );
+        assert!(draft.apply(&extra.to_string()).unwrap());
+        assert_eq!(draft.finish().unwrap(), resumed.finish().unwrap());
         let book: Outline = decode(&resumed.finish().unwrap()).unwrap();
         assert_eq!(outline_articles(&book).count(), 5);
         assert!(outline_articles(&book).all(|a| a.coverage.is_some()));

@@ -234,6 +234,41 @@ pub(super) fn range_hint(survey: &Survey, source: &Source) -> Option<String> {
     Some(format!("{} 提交 {length} 行，最多 {MAX_EXCERPT} 行。按分支选择 cite 编号 {}，只写 {{\"cite\":编号}}",source.symbol,ids.join(",")))
 }
 
+// A planner can supply an ordered list instead of spelling out the
+// primary and supporting excerpts. Resolve every ID against this survey
+// before publishing any change. Never split a path or a symbol across IDs.
+pub(super) fn expand_list(item: &mut Value, choices: &[Source]) -> Result<(), String> {
+    let Some(ids) = item.pointer("/source/cite").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if ids.is_empty()
+        || ids.len() > MAX_SUPPORTING_SOURCES + 1
+        || item["source"].as_object().is_none_or(|o| o.len() != 1)
+    {
+        return Err("引用列表需要一个主引用和至多三个辅助引用，不能混用定位字段".into());
+    }
+    let mut resolved = Vec::new();
+    for id in ids {
+        let mut source = json!({"cite":id});
+        expand(&mut source, choices)?;
+        if resolved.contains(&source) {
+            return Err("引用列表的编号重复".into());
+        }
+        resolved.push(source);
+    }
+    let primary = resolved.remove(0);
+    if let Some(existing) = item.get("supporting_sources") {
+        let existing = existing.as_array().ok_or("辅助引用必须是数组")?;
+        if existing.len() + resolved.len() > MAX_SUPPORTING_SOURCES {
+            return Err("辅助引用超过数量限制".into());
+        }
+        resolved.extend(existing.iter().cloned());
+    }
+    item["source"] = primary;
+    item["supporting_sources"] = Value::Array(resolved);
+    Ok(())
+}
+
 pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String> {
     let Some(id) = value.get("cite") else {
         return Ok(());
@@ -426,6 +461,23 @@ mod tests {
         ];
         let plan = decode_plan(&rows).unwrap();
         assert_eq!(replay(&rows).unwrap(), plan);
+        let mut listed = rows.clone();
+        listed[3]["source"] = json!({"cite":[2,"4"]});
+        listed[3]
+            .as_object_mut()
+            .unwrap()
+            .remove("supporting_sources");
+        assert_eq!(decode_plan(&listed).unwrap(), plan);
+        for bad in [
+            json!({"cite":[]}),
+            json!({"cite":[2,99]}),
+            json!({"cite":[2,"2"]}),
+            json!({"cite":[2,4],"path":"a.c"}),
+            json!({"cite":[1,2,3,4,5]}),
+        ] {
+            listed[3]["source"] = bad;
+            assert!(decode_plan(&listed).is_err());
+        }
         let item = &plan["_outline_plan"]["outline"]["parts"][0]["chapters"][0]["articles"][0];
         assert_eq!(
             item["source"],

@@ -17261,6 +17261,7 @@ async fn run_workflow_serial(
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
+                let mut retried_repair_format = false;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -18171,6 +18172,12 @@ async fn run_workflow_serial(
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
+                        if receipt_repair.as_ref().is_some_and(|repair| {
+                            repair.retry_format(&response, &mut retried_repair_format)
+                        }) {
+                            prompt.push_str("\n校验失败：上次返回未解析为 JSON 对象。请仅提交本次修订对象。");
+                            continue;
+                        }
                         if let Some(repair) = receipt_repair.take() {
                             response = match repair.apply(&response) {
                                 Ok(corrected) => corrected,
@@ -18191,6 +18198,7 @@ async fn run_workflow_serial(
                                 prompt = full_prompt.clone();
                                 receipt_retry = None;
                                 attempted_field_selection = false;
+                                retried_repair_format = false;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!("本批审阅通过，继续核验 {}", round.targets.join(", ")),
                                 });
