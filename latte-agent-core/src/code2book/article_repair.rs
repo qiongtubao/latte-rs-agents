@@ -511,6 +511,15 @@ impl Repair {
                 {
                     Value::String(article_batches::paragraph(text))
                 }
+                // An unchanged literal key is a meaning edit, not a rename.
+                // Keep it on the scalar validation and no-op detection path.
+                (field, Value::Object(ref obj))
+                    if field.starts_with("terms.") && obj.get("name").and_then(Value::as_str) == field.strip_prefix("terms.") =>
+                {
+                    let edit: TermRename = serde_json::from_value(Value::Object(obj.clone()))
+                        .map_err(|e| format!("词条需要 name 和 meaning：{e}"))?;
+                    Value::String(article_batches::paragraph(edit.meaning))
+                }
                 ("terms", Value::Object(mut terms)) => {
                     for meaning in terms.values_mut() {
                         if let Value::String(text) = meaning {
@@ -805,6 +814,13 @@ pub(crate) mod tests {
         for name in ["地址", "指针", "", " 新词"] {
             assert!(repair.apply(&patch(name)).is_err());
         }
+        let edit = patch("指针").replace("变量地址", "存储变量所在的地址");
+        let updated: Value = decode(&repair.apply(&edit).unwrap()).unwrap();
+        assert_eq!(updated["terms"]["指针"], "存储变量所在的地址");
+        assert_eq!(updated["terms"]["地址"], "存储位置");
+        let mut extra: Value = decode(&edit).unwrap();
+        extra["changes"][0]["value"]["unexpected"] = json!(true);
+        assert!(repair.apply(&extra.to_string()).is_err());
         let after = repair.apply(&patch("地址指针")).unwrap();
         let mut updated: Value = decode(&after).unwrap();
         assert!(updated["terms"].get("指针").is_none());
