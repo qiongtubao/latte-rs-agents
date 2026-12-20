@@ -206,6 +206,37 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
     None
 }
 
+// A reviewed tail can leave a short hole right after the primary citation.
+// Only bridge two windows contained in one and the same pinned definition.
+pub(super) fn continuation(
+    raw: &str,
+    primary: &Source,
+    extra: &[SupportingEvidence],
+) -> Option<Value> {
+    let next = extra
+        .iter()
+        .map(|e| &e.source)
+        .filter(|s| s.path == primary.path && s.symbol == primary.symbol && s.start > primary.end)
+        .min_by_key(|s| s.start)?;
+    let gap = next.start - primary.end - 1;
+    if !(1..=MAX_EXCERPT).contains(&gap) {
+        return None;
+    }
+    let span = covering_definition(raw, primary).ok()??;
+    if next.end > span.end || next.end < next.start {
+        return None;
+    }
+    let source = Source {
+        start: primary.end + 1,
+        end: next.start - 1,
+        definition: Some(span),
+        ..primary.clone()
+    };
+    let code = excerpt_from_text(raw, &source).ok()?;
+    let snippet = json!({"source":source,"code":code});
+    (compact(&snippet).ok()?.len() <= LIMIT).then_some(snippet)
+}
+
 pub(super) async fn supplement(
     cwd: &Path,
     m: &Material,
@@ -226,9 +257,9 @@ pub(super) async fn supplement(
         .clone()
         .map(|(s, _)| (s.path.clone(), s.symbol.clone()))
         .collect();
-    for snippet in payload["forwarded_context"]["snippets"]
-        .as_array()
+    for snippet in [&payload["forwarded_context"]["snippets"], &payload["local_call_context"]]
         .into_iter()
+        .filter_map(Value::as_array)
         .flatten()
     {
         let s = &snippet["definition"]["source"];
@@ -317,6 +348,30 @@ pub(super) async fn supplement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_only_pinned_windows_of_one_definition() {
+        let raw = "int work(void) {\n  begin();\n  prepare();\n  commit();\n  return 0;\n}\nint other(void) { return 1; }";
+        let primary = Source {
+            symbol: "work".into(),
+            path: "work.c".into(),
+            start: 1,
+            end: 2,
+            definition: None,
+        };
+        let tail = |start| SupportingEvidence {
+            source: Source {
+                start,
+                end: start,
+                ..primary.clone()
+            },
+            code: vec![],
+        };
+        let gap = continuation(raw, &primary, &[tail(5)]).unwrap();
+        assert_eq!(gap["code"], json!(["  prepare();", "  commit();"]));
+        assert!(continuation(raw, &primary, &[tail(5), tail(3)]).is_none());
+        assert!(continuation(raw, &primary, &[tail(7)]).is_none());
+    }
 
     #[test]
     fn outline_context_requires_named_local_call_and_bounds_helper_depth() {

@@ -128,9 +128,11 @@ impl<'a> ArticleContract<'a> {
             explanation.push("supporting_evidence");
         }
         let mut reason = vec!["code"];
-        if facts.contains_key("forwarded_context") {
-            explanation.push("forwarded_context");
-            reason.push("forwarded_context");
+        for key in ["forwarded_context", "local_call_context", "continuation"] {
+            if facts.contains_key(key) {
+                explanation.push(key);
+                reason.push(key);
+            }
         }
         if coverage.is_some_and(|c| c.contrast.is_some()) {
             reason.push("coverage.contrast");

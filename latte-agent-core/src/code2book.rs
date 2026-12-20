@@ -5873,9 +5873,25 @@ fn article_inputs(
         facts.insert("argument_paths", paths);
         facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
     }
-    let legacy = outline_articles(&book.outline)
-        .find(|a| a.key == article)
-        .and_then(legacy_check);
+    let selected = outline_articles(&book.outline).find(|a| a.key == article);
+    if let Some(item) = selected.filter(|a| a.coverage.is_some()) {
+        let raw = pinned_source_text(
+            cwd,
+            &book.revision,
+            &item.source.path,
+            MAX_TARGET_SOURCE_BYTES,
+        )?;
+        if let Some(gap) =
+            review_calls::continuation(&raw, &item.source, &material.supporting_evidence)
+        {
+            facts.insert("continuation", gap);
+        }
+        let mut budget = MAX_REVIEW_TAIL_BYTES;
+        if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {
+            facts.insert("local_call_context", calls);
+        }
+    }
+    let legacy = selected.and_then(legacy_check);
     let contract = article_contract::ArticleContract::new(
         &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
     );
