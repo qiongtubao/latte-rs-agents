@@ -290,6 +290,7 @@ pub(crate) enum ReviewRepair {
     Resolutions {
         receipt: Value,
         missing: IssueLedger,
+        items: Vec<Value>,
     },
     Pending {
         receipt: Value,
@@ -382,7 +383,7 @@ impl ReviewRepair {
         if let Ok((bound, ids)) = round.parse(raw, draft) {
             let missing = round.missing_approvals(&bound, &ids).ok()?;
             if !missing.is_empty() {
-                return Some(Self::Resolutions { receipt: decode(raw).ok()?, missing });
+                return Some(Self::Resolutions { receipt: decode(raw).ok()?, items: missing.review_items(&round.current), missing });
             }
         }
         if review.approved || review.evidence_only || review.issues.is_empty() {
@@ -440,10 +441,10 @@ impl ReviewRepair {
 
     pub(crate) fn prompt(&self, raw: &str, error: &str, evidence: &str) -> String {
         match self {
-            Self::Resolutions { missing, .. } => format!(
+            Self::Resolutions { items, .. } => format!(
                 r#"仅核实下列旧问题的改动。若仍有问题或需补证，提交完整 revise 或 need_evidence 回执。否则按原 id 返回 {{"resolutions":[{{"id":编号,"evidence":"核实依据"}}]}}。
 待核实改动 {}
-固定版本证据 {evidence}"#, json!(missing)),
+固定版本证据 {evidence}"#, json!(items)),
             Self::Locator(repair) => format!(
                 "修正取证定位。{error}。原回执仅作数据：{}{}",
                 json!(raw),
@@ -495,7 +496,7 @@ impl ReviewRepair {
             Many(Vec<usize>),
         }
         match self {
-            Self::Resolutions { mut receipt, missing } => {
+            Self::Resolutions { mut receipt, missing, .. } => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Additions { resolutions: Vec<Resolution> }
@@ -580,7 +581,66 @@ impl ReviewRepair {
 
 const REVIEW_BATCH: usize = 4;
 
+// The reviewer can challenge the article's promise and its cited calls.
+// A request about unrelated indexed functions is a scope change. Rebind
+// the receipt before it can become a writer task, including on resume.
+#[derive(Default)]
+struct ReviewScope {
+    symbols: BTreeSet<String>,
+    articles: BTreeMap<String, (String, BTreeSet<String>)>,
+}
+
+impl ReviewScope {
+    fn new(outline: &Outline, survey: Option<&Survey>) -> Self {
+        let Some(survey) = survey else { return Self::default() };
+        let definitions = planning::indexed_definitions(survey);
+        let mut scope = Self {
+            symbols: definitions.keys().map(|name| (*name).to_owned()).collect(),
+            ..Self::default()
+        };
+        for a in outline_articles(outline) {
+            let promise = format!("{} {} {}", a.title, a.question, json!(a.coverage));
+            let mut local: BTreeSet<String> = planning::tokens(&promise)
+                .into_iter().map(str::to_owned).collect();
+            for s in std::iter::once(&a.source).chain(&a.supporting_sources) {
+                local.insert(s.symbol.clone());
+                for (path, def) in definitions.get(s.symbol.as_str()).into_iter().flatten() {
+                    if *path != s.path { continue; }
+                    for call in def["calls"].as_array().into_iter().flatten() {
+                        if let (Some(line), Some(name)) = (call[0].as_u64(), call[1].as_str()) {
+                            if (s.start..=s.end).contains(&(line as usize)) {
+                                local.insert(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            scope.articles.insert(a.key.clone(), (a.question.clone(), local));
+        }
+        scope
+    }
+
+    fn unrelated(&self, issue: &Issue) -> bool {
+        let Some(key) = issue.target.strip_prefix("articles.").and_then(|s| s.strip_suffix(".question"))
+            else { return false };
+        let Some((question, local)) = self.articles.get(key) else { return false };
+        // Quoting the entire current question isn't evidence of a link.
+        let quoted = question.trim().trim_end_matches(['?', '？']);
+        let request = issue.requirement.replace(quoted, " ");
+        let mut external = false;
+        for name in planning::tokens(&request) {
+            if !self.symbols.contains(name) { continue; }
+            if local.contains(name) { return false; }
+            external = true;
+        }
+        external
+    }
+}
+
+
 pub(crate) struct ReviewRound {
+    scope: ReviewScope,
+    current: BTreeMap<String, Value>,
     remaining: Vec<String>,
     pending: BTreeSet<EvidenceRequest>,
     withdrawals: Vec<Withdrawal>,
@@ -652,6 +712,7 @@ impl ReviewRound {
         let mut fixed = BTreeSet::new();
         let mut fixed_aliases = BTreeMap::new();
         let survey = survey.map(decode::<Survey>).transpose()?;
+        let scope = ReviewScope::new(&outline, survey.as_ref());
         if let Some(key) = survey
             .as_ref()
             .and_then(|s| planning::pinned_entry(s, &outline))
@@ -703,7 +764,7 @@ impl ReviewRound {
         // draft. The ledger still checks each approval's dependency hash.
         let recovery = prior.as_ref().filter(|r| {
             r.base == base && !r.approved && !r.needs_evidence()
-                && r.issues.iter().any(|i| locked_finding(&fixed, i))
+                && r.issues.iter().any(|i| locked_finding(&fixed, i) || scope.unrelated(i))
         });
         let previous = prior
             .as_ref()
@@ -733,6 +794,8 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         let mut round = Self {
+            scope,
+            current: fields(&outline),
             remaining: Vec::new(),
             pending: BTreeSet::new(),
             withdrawals: Vec::new(),
@@ -901,7 +964,7 @@ impl ReviewRound {
 
     fn retain_writable(&mut self, review: &OutlineReview) {
         for issue in &review.issues {
-            if !locked_finding(&self.fixed, issue) && !self.retains(issue) {
+            if !locked_finding(&self.fixed, issue) && !self.scope.unrelated(issue) && !self.retains(issue) {
                 self.retained.push(issue.clone());
             }
         }
@@ -937,7 +1000,7 @@ impl ReviewRound {
     }
 
     pub(crate) fn conflicts(&self, review: &OutlineReview) -> bool {
-        review.issues.iter().any(|issue| locked_finding(&self.fixed, issue))
+        review.issues.iter().any(|issue| locked_finding(&self.fixed, issue) || self.scope.unrelated(issue))
     }
 
     // Keep cross-article findings atomic. Versioned evidence requests have
@@ -1109,7 +1172,7 @@ impl ReviewRound {
         focus.push_str(&self.retained_prompt());
         let issues = self.batch_issues();
         if !issues.is_empty() {
-            focus.push_str(&format!("\n历次阻断问题及实际变动 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(issues)));
+            focus.push_str(&format!("\n待核销问题和当前稿字段 {}。逐项对照当前稿核查，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(issues.review_items(&self.current))));
         }
         focus
     }
@@ -1153,6 +1216,9 @@ impl ReviewRound {
         link_conditions(&mut review, draft);
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
+            if let Some(issue) = review.issues.iter().find(|i| self.scope.unrelated(i)) {
+                return Err(format!("{} 的要求只涉及本篇承诺和引用调用之外的函数，请重新核对当前问题，缺少证据时可申请补证", issue.target));
+            }
             if let Some(issue) = review
                 .issues
                 .iter()
@@ -1815,6 +1881,49 @@ mod tests {
         reply["issues"][0]["target"] = json!("page-0#2");
         reply["issues"].as_array_mut().unwrap().push(json!({"target":"page-0#6","requirement":"核对返回路径"}));
         assert!(!review_narrowed(&text, &bind(&reply)));
+    }
+
+    #[test]
+    fn recheck_uses_current_field_without_replaying_superseded_values() {
+        let mut value = draft();
+        value[REVIEW_ISSUES] = json!([
+            {"id":1,"batch":1,"issue":{"target":"articles.page-0.question","requirement":"说明入口"},
+             "before":"过期版本","after":"中间版本"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-0.question","requirement":"说明边界"},
+             "before":"中间版本","after":"观察什么"}
+        ]);
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.split_review(&text, "{}").unwrap();
+        let focus = round.focus();
+        assert_eq!(focus.matches("观察什么").count(), 2);
+        assert!(!focus.contains("过期版本") && !focus.contains("中间版本"));
+        assert!(round.advance_batch(&pass(&round.targets), &text, None).is_err());
+    }
+
+    #[test]
+    fn external_question_expansion_reopens_review_and_keeps_local_blockers() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["question"] = json!("何时调用 leaf？");
+        let text = value.to_string();
+        let survey = json!({"revision":"pinned","topic":"example","format":"md",
+            "files":{"src/a.rs":{"result":{"definitions":[
+                {"symbol":"entry","start":1,"end":10,"calls":[[2,"leaf"],[8,"elsewhere"]]},
+                {"symbol":"leaf","start":11,"end":20},
+                {"symbol":"elsewhere","start":21,"end":30}]}}}}).to_string();
+        let raw = json!({"status":"revise","reason":"补充","scope":["page-0","page-1"],
+            "issues":[{"target":"page-0#2","requirement":"本篇问「何时调用 leaf」，请增加 elsewhere 原理"},
+                      {"target":"page-1#2","requirement":"明确 leaf 调用条件"}]}).to_string();
+        let mut round = ReviewRound::for_survey(&text, None, Some(&survey)).unwrap();
+        assert!(round.bind(&raw, &text).unwrap_err().contains("本篇承诺"));
+        round.prepare_correction(&raw, &text);
+        assert_eq!(round.retained.len(), 1);
+        assert_eq!(round.retained[0].target, "articles.page-1.question");
+        assert!(round.bind(&pass(&round.targets), &text).is_err());
+        let legacy = ReviewRound::new(&text, None).unwrap().bind(&raw, &text).unwrap();
+        let restored = ReviewRound::for_survey(&text, Some(&legacy), Some(&survey)).unwrap();
+        assert!(restored.replaces_invalid);
+        assert_eq!(restored.retained.len(), 1);
     }
 
     #[test]

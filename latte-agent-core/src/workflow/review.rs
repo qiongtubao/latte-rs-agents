@@ -210,6 +210,17 @@ impl IssueLedger {
         self.0.is_empty()
     }
 
+    // Keep historical values in the audit log. Only the current snapshot
+    // can supply the value to adjudicate, including after several edits.
+    pub(crate) fn review_items(&self, current: &BTreeMap<String, serde_json::Value>) -> Vec<serde_json::Value> {
+        self.0.iter().map(|change| serde_json::json!({
+            "id": change.id,
+            "issue": change.issue,
+            "current": current.get(&change.issue.target),
+            "changed_since_report": current.get(&change.issue.target).map(|v| v != &change.before),
+        })).collect()
+    }
+
     pub(crate) fn targets(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|change| change.issue.target.as_str())
     }

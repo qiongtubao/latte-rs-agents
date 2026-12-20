@@ -3835,7 +3835,11 @@ mod tests {
         let next = apply(json!({"promise":"只读入口","articles":[{"key":"next","after":["open"]}]})).unwrap();
         let review = ReviewRound::new(&next, Some(&receipt)).unwrap();
         let focus = review.focus();
-        for text in ["跟踪全部流程", "只读入口", "第二篇先学入口", "articles.next.after"] {
+        // The rejected promise remains available for rollback detection,
+        // but the reviewer adjudicates only the current promise.
+        assert_eq!(decode::<Value>(&next).unwrap()[REVIEW_ISSUES][0]["before"], "跟踪全部流程");
+        assert!(!focus.contains("跟踪全部流程"));
+        for text in ["只承诺入口", "只读入口", "第二篇先学入口", "articles.next.after"] {
             assert!(focus.contains(text));
         }
         let more = json!({"status":"need_evidence","reason":"确认入口",
