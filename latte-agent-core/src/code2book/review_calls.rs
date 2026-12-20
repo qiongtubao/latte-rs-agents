@@ -237,6 +237,143 @@ pub(super) fn continuation(
     (compact(&snippet).ok()?.len() <= LIMIT).then_some(snippet)
 }
 
+// Rank only an adjacent, standalone call that takes the returned
+// identifier as an argument. This is a navigation hint, not proof of
+// mutation or of a runtime path.
+fn before_return(code: &str, symbol: &str) -> Option<String> {
+    let tree = return_facts::parse_c(code)?;
+    let body = return_facts::definition(&tree, code, symbol)?.child_by_field_name("body")?;
+    let n = u32::try_from(body.named_child_count()).ok()?;
+    let ret = body.named_child(n.checked_sub(1)?)?;
+    let stmt = body.named_child(n.checked_sub(2)?)?;
+    let value = ret.named_child(0)?;
+    let call = stmt.named_child(0)?;
+    let function = call.child_by_field_name("function")?;
+    if ret.kind() != "return_statement"
+        || value.kind() != "identifier"
+        || stmt.kind() != "expression_statement"
+        || call.kind() != "call_expression"
+        || function.kind() != "identifier"
+    {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let found = args.named_children(&mut cursor).any(|arg| {
+        arg.kind() == "identifier" && code[arg.byte_range()] == code[value.byte_range()]
+    });
+    found.then(|| code[function.byte_range()].to_owned())
+}
+
+// Resolve named calls outside the planned chapters before the first
+// review. Reuse the normal review evidence ledger so writing, repair,
+// migration and publication see the same versioned source windows.
+pub(super) async fn prefetch_named(
+    cwd: &Path,
+    revision: &str,
+    outline: &Outline,
+    draft: &str,
+    evidence: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let owned: BTreeSet<_> = outline_articles(outline)
+        .map(|a| a.source.symbol.as_str())
+        .collect();
+    let mut extra = evidence
+        .get("$supplemental")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let original = compact(&extra)?.len();
+    let limit = MAX_REVIEW_SOURCE_BYTES.min(original + LIMIT);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut searches = 0;
+    for article in outline_articles(outline) {
+        let s = &article.source;
+        if !evidence.contains_key(&article.key)
+            || article.coverage.is_none()
+            || graph_language(&s.path).ok() != Some("c")
+        {
+            continue;
+        }
+        let Some(raw) = pinned_source_text(cwd, revision, &s.path, MAX_TARGET_SOURCE_BYTES).ok()
+        else {
+            continue;
+        };
+        for call in candidates(&raw, s, &article.question) {
+            if searches >= 2 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if call.local.is_some()
+                || owned.contains(call.name.as_str())
+                || article
+                    .supporting_sources
+                    .iter()
+                    .any(|v| v.symbol == call.name)
+                || extra
+                    .get(&article.key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(|v| v["source"]["symbol"] == call.name))
+            {
+                continue;
+            }
+            searches += 1;
+            let Ok(Some(def)) =
+                tokio::time::timeout_at(deadline, external(cwd, revision, &call.name)).await
+            else {
+                continue;
+            };
+            let Ok(raw) =
+                pinned_source_text(cwd, revision, &def.source.path, MAX_TARGET_SOURCE_BYTES)
+            else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            let mut budget = LIMIT;
+            let append = |mut source: Source, entries: &mut Vec<Value>, budget: &mut usize| {
+                source.definition = Some(Definition {
+                    start: source.start,
+                    end: source.end,
+                });
+                review_evidence::append_windows(&raw, source, entries, budget).unwrap_or(false)
+            };
+            if !append(def.source.clone(), &mut entries, &mut budget) {
+                continue;
+            }
+            // A helper can update state before the returned value is used.
+            // Keep at most one complete local helper, never a partial body.
+            let body = def.code.join("\n");
+            let preferred = before_return(&body, &def.source.symbol);
+            if let Some(helper) = candidates(&raw, &def.source, &body)
+                .into_iter()
+                .filter_map(|c| c.local)
+                .filter(|h| !owned.contains(h.source.symbol.as_str()))
+                .min_by_key(|h| preferred.as_ref() != Some(&h.source.symbol))
+            {
+                append(helper.source, &mut entries, &mut budget);
+            }
+            let mut candidate = extra.clone();
+            let items = candidate
+                .as_object_mut()
+                .ok_or("补证格式错误")?
+                .entry(article.key.clone())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or("补证行格式错误")?;
+            items.extend(entries);
+            if compact(&candidate)?.len() <= limit {
+                extra = candidate;
+            }
+        }
+        if searches >= 2 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    if compact(&extra)?.len() > original {
+        evidence.insert("$supplemental".into(), extra);
+        evidence.insert("$supplement_version".into(), json!(outline_version(draft)));
+    }
+    Ok(())
+}
+
 pub(super) async fn supplement(
     cwd: &Path,
     m: &Material,
@@ -350,6 +487,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_direct_use_of_the_returned_identifier_prioritizes_a_helper() {
+        let code = "int pick(int *map) { check(map); int k = find(map); mark(map, k); return k; }";
+        assert_eq!(before_return(code, "pick").as_deref(), Some("mark"));
+        for other in [
+            "return j;",
+            "return k+1;",
+            "check(map); return k;",
+            "if (k) mark(map,k); return k;",
+        ] {
+            assert!(before_return(&code.replace("return k;", other), "pick").is_none());
+        }
+    }
+
+    #[test]
     fn bridge_only_pinned_windows_of_one_definition() {
         let raw = "int work(void) {\n  begin();\n  prepare();\n  commit();\n  return 0;\n}\nint other(void) { return 1; }";
         let primary = Source {
@@ -456,6 +607,26 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("lib.h"), "void linked() { changed(); }").unwrap();
+        let outline:Outline=serde_json::from_value(json!({"title":"测试","promise":"跟踪调用","parts":[{"title":"开始","goal":"核实","chapters":[{"key":"ch","title":"入口","goal":"入口","articles":[
+            {"key":"page","title":"测试","question":"核对 linked 和 duplicate",
+             "source":{"path":"demo.c","symbol":"run","start":6,"end":6},
+             "coverage":{"stages":["state"],"condition":"进入函数","observe":"核对调用"}}]}]}]})).unwrap();
+        let draft = compact(&outline).unwrap();
+        let mut evidence = BTreeMap::from([("page".to_owned(), json!({}))]);
+        prefetch_named(root, rev.trim(), &outline, &draft, &mut evidence)
+            .await
+            .unwrap();
+        let saved =
+            review_sources_for(root, rev.trim(), &draft, Some(&compact(&evidence).unwrap()))
+                .unwrap();
+        assert_eq!(saved["page"].len(), 1);
+        assert_eq!(saved["page"][0].symbol, "linked");
+        assert_eq!(saved["page"][0].path, "lib.h");
+        let prior = evidence.clone();
+        prefetch_named(root, rev.trim(), &outline, &draft, &mut evidence)
+            .await
+            .unwrap();
+        assert_eq!(evidence, prior);
         let first = supplement(root, &m, "请核实 linked", &Value::Null, None)
             .await
             .unwrap();

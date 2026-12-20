@@ -6149,6 +6149,8 @@ pub(crate) async fn execute(
                 // invalidates prior verdicts, not the underlying source ranges.
                 seed_revised_evidence(cwd, &survey.revision, draft, Some(&targets), &mut evidence)?;
                 return_facts::retain_exits(draft, &mut evidence, exits)?;
+                review_calls::prefetch_named(cwd, &survey.revision, &outline, draft, &mut evidence)
+                    .await?;
             }
             argument_paths::retain_approved(
                 vars.get("outline_evidence").map(String::as_str),
