@@ -4,6 +4,124 @@ use super::*;
 // Within one draft the normalized request is its own replay-stable key.
 type Pending = BTreeSet<EvidenceRequest>;
 
+impl EvidenceRequest {
+    pub(super) fn locator_error(&self) -> Option<&'static str> {
+        if self.path.as_deref().is_some_and(|p| !safe_path(p)) {
+            return Some("path 必须是仓库内相对路径");
+        }
+        if self.lines.is_some() && self.anchor.is_some() {
+            return Some("anchor 与 lines 互斥，只能指定一个");
+        }
+        if (self.lines.is_some() || self.anchor.is_some()) && self.path.is_none() {
+            return Some("path 在指定 lines 或 anchor 时必填");
+        }
+        if self.lines.as_ref().is_some_and(|l| {
+            l.start == 0 || l.end < l.start || l.end - l.start >= MAX_REPAIR_FUNCTION_LINES
+        }) {
+            return Some("lines 必须从正数开始，结束行不早于起始行，长度不得超过本轮函数取证限制");
+        }
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|a| !(4..=160).contains(&a.trim().len()) || a.contains(['\n', '\r']))
+        {
+            return Some("anchor 必须是 4 到 160 字节的单行原文");
+        }
+        None
+    }
+}
+
+// Hold the original receipt only for this delegate's single correction.
+pub(crate) struct LocatorRepair {
+    receipt: Value,
+    indices: Vec<usize>,
+}
+
+impl LocatorRepair {
+    pub(crate) fn new(raw: &str, targets: &[String]) -> Option<Self> {
+        let ReviewSubmission::NeedEvidence { requests, .. } = decode(raw).ok()? else {
+            return None;
+        };
+        if raw.len() > 8192
+            || requests.len() > MAX_EVIDENCE_REQUESTS
+            || requests
+                .iter()
+                .any(|r| !targets.contains(&r.article) || !identifier(&r.symbol))
+        {
+            return None;
+        }
+        let indices: Vec<_> = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.locator_error().map(|_| i))
+            .collect();
+        if indices.is_empty() {
+            return None;
+        }
+        Some(Self {
+            receipt: decode(raw).ok()?,
+            indices,
+        })
+    }
+
+    pub(crate) fn prompt(&self) -> String {
+        format!("\n连续片段最多 {MAX_EXCERPT} 行，完整函数请优先填空对象。仅修复 requests 的下标 {:?}（从 0 开始）。按顺序仅返回 {{\"repairs\":[{{}}]}}，每项只含 path、lines 或 anchor。查唯一定义填空对象 {{}}。引擎保留原文章、符号及其他请求。", self.indices)
+    }
+
+    pub(crate) fn apply(self, raw: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fixes {
+            repairs: Vec<Locator>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Locator {
+            path: Option<String>,
+            lines: Option<Definition>,
+            anchor: Option<String>,
+        }
+        let mut receipt = self.receipt;
+        let mut requests: Vec<EvidenceRequest> =
+            serde_json::from_value(receipt["requests"].take()).map_err(|e| e.to_string())?;
+        let fixes = match decode::<Fixes>(raw) {
+            Ok(fixes) => fixes.repairs,
+            Err(error) => {
+                // Older prompts may still return the complete receipt.
+                let Ok(ReviewSubmission::NeedEvidence { requests: all, .. }) = decode(raw) else {
+                    return Err(error);
+                };
+                if all.len() != requests.len()
+                    || all
+                        .iter()
+                        .zip(&requests)
+                        .any(|(a, b)| a.article != b.article || a.symbol != b.symbol)
+                {
+                    return Err("修正定位时不能改变请求顺序、文章或符号".into());
+                }
+                self.indices
+                    .iter()
+                    .map(|&i| Locator {
+                        path: all[i].path.clone(),
+                        lines: all[i].lines.clone(),
+                        anchor: all[i].anchor.clone(),
+                    })
+                    .collect()
+            }
+        };
+        if fixes.len() != self.indices.len() {
+            return Err("repairs 必须逐项覆盖错误定位".into());
+        }
+        for (i, fix) in self.indices.into_iter().zip(fixes) {
+            requests[i].path = fix.path;
+            requests[i].lines = fix.lines;
+            requests[i].anchor = fix.anchor;
+        }
+        receipt["requests"] = json!(requests);
+        compact(&receipt)
+    }
+}
+
 pub(super) fn summary(pending: &Pending) -> PendingEvidence {
     let mut result = PendingEvidence::new();
     for request in pending {

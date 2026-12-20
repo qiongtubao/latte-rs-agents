@@ -381,6 +381,11 @@ impl ReviewRound {
         if review.approved {
             self.issues.verify(&review.resolutions)?;
         } else if !review.resolutions.is_empty() {
+            // Only local, writable fields can be reopened this way. Whole-book
+            // changes (including dependency edits) require an explicit verdict.
+            if review.articles.is_some() {
+                self.issues.retain_uncontested(&review.issues, &mut review.resolutions)?;
+            }
             self.issues.narrowed(&review.issues, &review.resolutions)?;
         }
         let scope = review.article_scope();
@@ -600,6 +605,32 @@ mod tests {
         assert!(review.complete_for(&revised));
         let stale = parse_record(&first.bind(&pass(&first.targets), &text).unwrap()).unwrap();
         assert!(require_complete(&decode(&revised).unwrap(), &stale).is_err());
+    }
+
+    #[test]
+    fn reblocked_field_stays_pending_even_when_reviewer_claims_resolution() {
+        let mut value = draft();
+        let target = "articles.page-0.question";
+        value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,
+            "issue":{"target":target,"requirement":"旧要求"},"before":"旧","after":"新"}]);
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let mut reply = json!({"status":"revise","reason":"仍有缺口",
+            "scope":["articles.page-0"],"issues":[{"target":target,"requirement":"新要求"}],
+            "resolutions":[{"id":"1","evidence":"已修正旧问题"}]});
+        let record = round.bind(&reply.to_string(), &text).unwrap();
+        let review = parse_record(&record).unwrap();
+        assert!(!review.approved);
+        assert!(review.resolutions.is_empty());
+        assert_eq!(review.issues[0].target, target);
+        assert!(round.issues.verify(&review.resolutions).is_err());
+        reply["resolutions"][0]["id"] = json!(9);
+        assert!(round.bind(&reply.to_string(), &text).is_err());
+        reply["resolutions"] = json!([]);
+        for scope in [json!(["articles.all"]), json!(["articles.page-0","page-0"])] {
+            reply["scope"] = scope;
+            assert!(round.bind(&reply.to_string(), &text).is_err());
+        }
     }
 
     #[test]

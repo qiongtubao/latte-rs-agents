@@ -278,6 +278,34 @@ impl Candidate {
         }
     }
 
+    // A stray opening quote before a known pointer is unambiguous only
+    // when deleting that one byte yields a valid, scoped update. Never edit
+    // values, invent a field, or accept a repeated key.
+    pub(super) fn repair_pointer_quote(&self, text: &str) -> Option<Value> {
+        if self.allowed.is_empty() || !text.contains(r#""$workflow_update""#) {
+            return None;
+        }
+        let mut candidates = self.allowed.iter().filter_map(|path| {
+            let quoted = serde_json::to_string(path).ok()?;
+            let (index, _) = text.match_indices(&format!("\"{quoted}")).next()?;
+            let before = text[..index].trim_end();
+            if !before.ends_with([',', '{']) || text.matches(&quoted).count() != 1 {
+                return None;
+            }
+            let mut fixed = text.to_owned();
+            fixed.remove(index);
+            let value: Value = serde_json::from_str(&fixed).ok()?;
+            let update = value.get("$workflow_update")?;
+            if value.as_object()?.len() != 1 || update.get("replace")?.get(path).is_none() {
+                return None;
+            }
+            self.replace(update).ok()?;
+            Some(value)
+        });
+        let value = candidates.next()?;
+        candidates.next().is_none().then_some(value)
+    }
+
     // A replacement is applied to a copy, never to the accepted draft.
     // Unknown paths, stale revisions and overlapping edits reject the batch.
     pub(super) fn replace(&self, raw: &Value) -> Result<Value, String> {

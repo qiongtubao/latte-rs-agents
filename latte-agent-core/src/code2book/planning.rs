@@ -339,6 +339,26 @@ impl Route {
         })
     }
 
+    // A branch with exactly one pinned pair needs no model-selected IDs,
+    // predicted events or prose. Multiple pairs still require a selection.
+    pub(super) fn fixed_batch_pair(&self, article: &Article) -> Option<Value> {
+        let groups = self.experiment_groups(article);
+        let [group] = groups.as_slice() else {
+            return None;
+        };
+        let Cases::Structured([first, second]) = group.cases.as_ref()? else {
+            return None;
+        };
+        let side = |case: &ExperimentCase| {
+            let (condition, observe) = case.fixed_text()?;
+            Some(json!({"case_id":case.case_id,"expected":case.expected,
+                        "condition":condition,"observe":observe}))
+        };
+        let mut coverage = side(first)?;
+        coverage["contrast"] = side(second)?;
+        Some(coverage)
+    }
+
     pub(super) fn review_cases(&self, article: &Article) -> Option<Value> {
         let cases = self
             .experiment_groups(article)
@@ -866,6 +886,7 @@ enum Gap {
 // or human-readable verdict text.
 #[derive(Default)]
 pub(super) struct Gaps {
+    entry_call: Option<(String, Source)>,
     messages: Vec<String>,
     issues: BTreeSet<Gap>,
     edits: BTreeSet<String>,
@@ -874,6 +895,19 @@ pub(super) struct Gaps {
 }
 
 impl Gaps {
+    // When the only missing evidence is a single, pinned entry call,
+    // a writer may promote it to primary without rewriting prior sources.
+    pub(super) fn entry_update(&self, article: &Article, proposed: &Source) -> Option<Vec<Source>> {
+        let (key, entry) = self.entry_call.as_ref()?;
+        if self.issues.len() != 1 || article.key != *key || entry.citation() != proposed.citation()
+            || article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES
+            || !article.coverage.as_ref()?.stages.iter().any(|s| s == "entry")
+        {
+            return None;
+        }
+        Some(sources(article).cloned().collect())
+    }
+
     fn verdict(&self) -> Result<(), String> {
         if self.messages.is_empty() {
             Ok(())
@@ -1006,8 +1040,13 @@ impl Gaps {
         } else {
             INSERT_GUIDE
         };
+        let entry_hint = self.entry_call.as_ref().and_then(|(_, site)| {
+            let first = outline_articles(outline).next()?;
+            self.entry_update(first, site)?;
+            Some(format!("本轮只缺第一篇的入口调用点。如修订原篇，source 使用 {}，引擎保留原有全部引文，省略 supporting_sources 和 add_sources，只修改必要的标题、问题和实验。", json!(site)))
+        }).unwrap_or_default();
         Ok(format!(
-            "仅修订链路缺口。coverage 逐字段合并，追加引文用 add_sources，supporting_sources 将替换全部辅助引文。合计不超过 {MAX_SUPPORTING_SOURCES} 处。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id。两侧都有 fixed 时只需编号和 stages，引擎补齐缺失的 expected、condition 和 observe。其余用例还须复制对应 expected 对象，按 action 写 condition，按 expected 写 observe。无编号时参照旧规则的匹配条件和排除项，只用 condition 和 observe 两个字符串描述实验。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
+            "仅修订链路缺口。{entry_hint}coverage 逐字段合并，追加引文用 add_sources，supporting_sources 将替换全部辅助引文。合计不超过 {MAX_SUPPORTING_SOURCES} 处。尽量一次补齐。缺口较多时可分批提交，每批必须完整解决所改文章涉及的缺口，不能新增缺口或删去 branch 标签。每篇变动至少独立解决一项缺口，不要重复补篇。保留书名、承诺、章节和原篇顺序。只返回 JSON 补丁。articles 仅列实际修改的待修原篇，填 key 和有变化的字段（title、question、source、supporting_sources、coverage）。只有配置了 case_id 的 compare 引文才可填写结构化实验。若 cases 有 case_id，coverage 与 coverage.contrast 各复制不同的 case_id。两侧都有 fixed 时只需编号和 stages，引擎补齐缺失的 expected、condition 和 observe。其余用例还须复制对应 expected 对象，按 action 写 condition，按 expected 写 observe。无编号时参照旧规则的匹配条件和排除项，只用 condition 和 observe 两个字符串描述实验。{insert}{stage_hint}\n缺口清单\n{}\n主题和全书目标\n{}\n原篇顺序和阅读依赖\n{}\n可修订原篇\n{}\n其中仅可修改 coverage 的原篇 key\n{}\n新篇须引用的缺失符号（每篇至少一项）\n{}\n固定版本相关定义与对照要求\n{}",
             self.messages.join("\n"),
             compact(&(&survey.topic, &outline.title, &outline.promise))?,
             compact(&order)?,
@@ -1097,32 +1136,88 @@ fn call_sites<'a>(
     sites
 }
 
-// An entry article may already supply a supporting call site for a fixed
-// comparison owned by a different article. Reuse that citation only when
-// the author explicitly selected the experiment and cited another edge.
-fn share_experiment_sources(outline: &mut Outline, group: &Group, definitions: &Definitions<'_>) {
-    let Some(caller) = group.compare.as_ref() else { return };
-    if !group.has_fixed_pair() || !matches!(definitions.get(caller.as_str()).map(Vec::as_slice), Some([_])) {
+// Keep a fixed comparison on its unique branch article. It must already
+// cover one target. Never promote another article merely because it quotes
+// the same caller, or guess between several candidate call sites.
+fn share_experiment_sources(
+    outline: &mut Outline,
+    group: &Group,
+    definitions: &Definitions<'_>,
+    route: &Route,
+) {
+    let Some(caller) = group.compare.as_ref() else {
+        return;
+    };
+    if !group.has_fixed_pair()
+        || !matches!(
+            definitions.get(caller.as_str()).map(Vec::as_slice),
+            Some([_])
+        )
+    {
         return;
     }
-    let mut articles: Vec<_> = outline.parts.iter_mut().flat_map(|p| &mut p.chapters)
-        .flat_map(|c| &mut c.articles).collect();
-    let mut owners = articles.iter().enumerate().filter(|(_, a)|
-        group.check_contrast(a).is_ok() && !group.cited_targets(a, definitions).is_empty());
-    let Some((owner, _)) = owners.next() else { return };
-    if owners.next().is_some() { return; }
+    let mut articles: Vec<_> = outline
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.chapters)
+        .flat_map(|c| &mut c.articles)
+        .collect();
+    let mut owners = articles.iter().enumerate().filter(|(_, a)| {
+        group.check_contrast(a).is_ok() && !group.cited_targets(a, definitions).is_empty()
+    });
+    let Some((owner, _)) = owners.next() else {
+        return;
+    };
+    if owners.next().is_some() {
+        return;
+    }
     for [name, callee] in &group.edges {
-        if name != caller || articles[owner].supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+        if name != caller
+            || articles[owner].supporting_sources.len() >= MAX_SUPPORTING_SOURCES
+            || route.unresolved.contains(&format!("{caller} -> {callee}"))
+        {
             continue;
         }
         let sites = call_sites(definitions, caller, callee);
-        let [(path, line)] = sites.as_slice() else { continue };
-        if cites_call(articles[owner], caller, &sites) { continue; }
-        let source = articles.iter().filter(|a| a.coverage.as_ref().is_some_and(|c|
-            !c.stages.iter().any(|stage| stage == "branch")))
-            .flat_map(|a| &a.supporting_sources)
+        let [(path, line)] = sites.as_slice() else {
+            continue;
+        };
+        if cites_call(articles[owner], caller, &sites) {
+            continue;
+        }
+        let source = articles
+            .iter()
+            .filter(|a| {
+                a.coverage
+                    .as_ref()
+                    .is_some_and(|c| !c.stages.iter().any(|stage| stage == "branch"))
+            })
+            .flat_map(|a| sources(a))
             .find(|s| s.symbol == *caller && s.path == *path && s.start <= *line && *line <= s.end)
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                let owner = &articles[owner];
+                let named = tokens(&owner.question).contains(callee.as_str())
+                    || sources(owner).any(|s| s.symbol == *callee);
+                if !named
+                    || !matches!(
+                        definitions.get(callee.as_str()).map(Vec::as_slice),
+                        Some([_])
+                    )
+                {
+                    return None;
+                }
+                let def = definitions.get(caller.as_str())?.first()?.1;
+                let start = def["start"].as_u64()? as usize;
+                let end = def["end"].as_u64()? as usize;
+                (start..=end).contains(line).then(|| Source {
+                    path: (*path).to_owned(),
+                    symbol: caller.clone(),
+                    start: *line,
+                    end: *line,
+                    definition: None,
+                })
+            });
         if let Some(source) = source {
             articles[owner].supporting_sources.push(source);
         }
@@ -1136,8 +1231,9 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
     let Some(route) = &survey.route else { return };
     let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
     let definitions = indexed_definitions(survey);
-    for group in route.promised(&text) {
-        share_experiment_sources(outline, group, &definitions);
+    let promised = route.promised(&text);
+    for group in &promised {
+        share_experiment_sources(outline, group, &definitions, route);
         for [caller, callee] in &group.edges {
             if group.entry.as_ref() == Some(caller) || group.compare.as_ref() == Some(caller)
                 || route.unresolved.contains(&format!("{caller} -> {callee}"))
@@ -1152,11 +1248,19 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
             {
                 continue;
             }
+            // The caller can already be covered in another article. For a
+            // unique pinned route edge, attach its call site to the article
+            // explaining the callee instead of overfilling the caller's slots.
+            let linked = outline_articles(outline).any(|a| {
+                sources(a).any(|s| s.symbol == *caller && s.path == *path)
+            }) && promised.iter().flat_map(|g| &g.edges)
+                .filter(|[_, target]| target == callee)
+                .all(|[from, _]| from == caller);
             let mut owners = outline.parts.iter_mut().flat_map(|p| &mut p.chapters)
                 .flat_map(|c| &mut c.articles).filter(|a| {
                     let words = tokens(&a.question);
-                    a.source.symbol == *callee && words.contains(caller.as_str())
-                        && words.contains(callee.as_str())
+                    a.source.symbol == *callee && words.contains(callee.as_str())
+                        && (words.contains(caller.as_str()) || linked)
                 });
             let Some(owner) = owners.next() else { continue };
             if owners.next().is_some() || owner.supporting_sources.len() >= MAX_SUPPORTING_SOURCES
@@ -1344,6 +1448,21 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                     for article in articles.iter().take(if first { 1 } else { articles.len() }) {
                         if first || sources(article).any(|s| s.symbol == *name) {
                             report.allow_source_edit(article);
+                        }
+                    }
+                    if first {
+                        if let Some(article) = articles.first() {
+                            if sites.len() == 1 && !route.unresolved.contains(&format!("{name} -> {callee}")) {
+                                report.entry_call = Some((article.key.clone(), Source {
+                                    path: path.to_owned(), symbol: name.clone(),
+                                    start: line, end: line, definition: None,
+                                }));
+                            }
+                            report.messages.push(format!(
+                                "入口必须位于全书首篇。可修改 {} 并增补入口引文，同步调整标题、问题与实验以讲清入口。若原篇主题不同，优先插入独立入口篇，anchor 必须为 {}，position 必须为 before，after 和 write_after 均为空数组，coverage.stages 用 [\"entry\"]，不需要对照实验。入口引文可用 {}。",
+                                article.key, article.key,
+                                json!({"path":path, "symbol":name, "start":line,"end":line})
+                            ));
                         }
                     }
                     report.messages.push(format!(
@@ -2227,6 +2346,15 @@ mod tests {
         groups[0]
             .edges
             .retain(|[caller, _]| caller == "arena_malloc");
+        let mut primary: Outline = serde_json::from_value(json!(&outline)).unwrap();
+        primary.parts[0].chapters[0].articles[1].coverage =
+            serde_json::from_value(article("intro", 0, &["entry"])["coverage"].clone()).unwrap();
+        attach_named_calls(&mut primary, &s);
+        assert!(gaps(&s, &primary).unwrap().issues.is_empty());
+        assert_eq!(primary.parts[0].chapters[0].articles[0].supporting_sources[0].start, 368);
+        let pair = s.route.as_ref().unwrap().fixed_batch_pair(&primary.parts[0].chapters[0].articles[0]).unwrap();
+        assert_eq!(pair["case_id"], "cache_refill");
+        assert_eq!(pair["contrast"]["case_id"], "cache_bypass");
         let mut shared: Outline = serde_json::from_value(json!(&outline)).unwrap();
         let other = &mut shared.parts[0].chapters[0].articles[1];
         other.supporting_sources.push(other.source.clone());
@@ -2676,6 +2804,24 @@ mod tests {
         let gaps = gaps(&s, &valid).unwrap();
         assert_eq!(gaps.edits, BTreeSet::from(["duplicate".into()]));
         assert!(gaps.verdict().unwrap_err().contains("CASE_MISMATCH"));
+    }
+
+    #[test]
+    fn exact_entry_promotion_retains_existing_evidence_only_within_scope() {
+        let mut first: Article = serde_json::from_value(article("first", 1, &["entry"])).unwrap();
+        let entry: Source = serde_json::from_value(article("opening", 0, &["entry"])["source"].clone()).unwrap();
+        let mut gaps = Gaps::default();
+        gaps.issues.insert(Gap::Call("main".into(), "step1".into()));
+        gaps.entry_call = Some((first.key.clone(), entry.clone()));
+        let prior = gaps.entry_update(&first, &entry).unwrap();
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].citation(), first.source.citation());
+        assert!(gaps.entry_update(&first, &first.source).is_none());
+        gaps.issues.insert(Gap::EntryStage);
+        assert!(gaps.entry_update(&first, &entry).is_none());
+        gaps.issues.remove(&Gap::EntryStage);
+        first.supporting_sources = vec![entry.clone(); MAX_SUPPORTING_SOURCES];
+        assert!(gaps.entry_update(&first, &entry).is_none());
     }
 
     #[tokio::test]

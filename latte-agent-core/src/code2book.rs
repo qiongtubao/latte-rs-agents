@@ -14,6 +14,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 mod review;
 mod review_evidence;
+pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
 mod review_calls;
@@ -928,7 +929,7 @@ fn line_findings(
 }
 
 pub(crate) fn review_constraints() -> String {
-    format!("\n每轮 need_evidence 最多 {MAX_EVIDENCE_REQUESTS} 条去重请求，每段最多 {MAX_EXCERPT} 行。按阻断程度排序，不能仅为满足数量限制而撤销未核实的问题。")
+    format!("\n每轮 need_evidence 最多 {MAX_EVIDENCE_REQUESTS} 条去重请求，每段最多 {MAX_EXCERPT} 行。查函数定义只给 article 和 symbol，引擎从固定版本解析位置，不猜文件或行号。仅定位具体调用点时提供已知 path 加 lines 或 anchor，二者互斥。按阻断程度排序，不能仅为满足数量限制而撤销未核实的问题。")
 }
 
 pub(crate) fn review_correction_prompt(prompt: &str, response: &str, error: &str) -> String {
@@ -1065,6 +1066,17 @@ fn parse_review(
     {
         articles = None;
     }
+    // A field path prefix is redundant in a structured article scope.
+    // Normalize only after interpreting the reserved whole-book sentinel.
+    if !raw.starts_with("VERDICT:") {
+        for id in articles.iter_mut().flatten() {
+            if !known_article(id) {
+                if let Some(key) = id.strip_prefix("articles.").filter(|k| known_article(k)) {
+                    *id = key.to_owned();
+                }
+            }
+        }
+    }
     let in_review =
         |id: &str| known_article(id) && targets.is_none_or(|keys| keys.iter().any(|key| key == id));
     if let Some(scope) = &articles {
@@ -1073,37 +1085,25 @@ fn parse_review(
             return Err("审阅范围含无效、重复或本轮未复审的文章 key；全书问题使用 all".into());
         }
     }
+    for (i, request) in requests.iter().enumerate() {
+        if !key(&request.article)
+            || (evidence_only && !in_review(&request.article))
+            || !known_article(&request.article)
+            || articles.as_ref().is_some_and(|scope| !scope.contains(&request.article))
+        {
+            return Err(format!("requests[{i}].article 必须是本轮授权的文章 key"));
+        }
+        if !identifier(&request.symbol) {
+            return Err(format!("requests[{i}].symbol 必须是单个源码标识符"));
+        }
+        if let Some(problem) = request.locator_error() {
+            return Err(format!("requests[{i}].{problem}"));
+        }
+    }
     let mut seen = BTreeSet::new();
     requests.retain(|request| seen.insert(request.clone()));
     if requests.len() > MAX_EVIDENCE_REQUESTS {
         return Err(format!("单轮取证请求过多，去重后有 {} 条，最多 {MAX_EVIDENCE_REQUESTS} 条。请优先提交阻断结论的请求", requests.len()));
-    }
-    for request in &requests {
-        let valid_range = request.lines.as_ref().is_none_or(|lines| {
-            request.path.is_some()
-                && lines.start > 0
-                && lines.end >= lines.start
-                && lines.end - lines.start < MAX_EXCERPT
-        });
-        let valid_anchor = request.anchor.as_ref().is_none_or(|anchor| {
-            request.path.is_some()
-                && request.lines.is_none()
-                && (4..=160).contains(&anchor.trim().len())
-                && !anchor.contains(['\n', '\r'])
-        });
-        if !key(&request.article)
-            || !identifier(&request.symbol)
-            || request.path.as_ref().is_some_and(|path| !safe_path(path))
-            || !valid_range
-            || !valid_anchor
-            || (evidence_only && !in_review(&request.article))
-            || !known_article(&request.article)
-            || articles
-                .as_ref()
-                .is_some_and(|scope| !scope.contains(&request.article))
-        {
-            return Err("取证请求含无效文件、符号、行段或未获授权的文章".into());
-        }
     }
     let mut withdrawn = BTreeSet::new();
     for withdrawal in &withdraw {
@@ -1349,6 +1349,59 @@ async fn resolve_review_anchor(
     if let Some(path) = path {
         if let Ok(raw) = pinned_source_text(cwd, revision, path, MAX_TARGET_SOURCE_BYTES) {
             let matches = collect(path, &raw);
+            // A prototype and its implementation often share an exact
+            // signature prefix. Only prefer the body when the graph accounts
+            // for every other match as a declaration, never as a call.
+            if matches.len() > 1
+                && matches.len() <= MAX_EVIDENCE_CANDIDATES
+                && anchor
+                    .strip_prefix(symbol)
+                    .is_some_and(|s| s.starts_with('('))
+                && matches.len() == raw.matches(anchor).count()
+            {
+                let sites = symbols::index(graph_language(path)?, &raw)?;
+                let lines: Vec<_> = raw
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(i, line)| line.contains(anchor).then_some(i + 1))
+                    .collect();
+                let mut defs = sites.iter().filter(|s| {
+                    s.name == symbol
+                        && s.definition_header(&raw)
+                            .is_some_and(|h| h.contains(anchor))
+                });
+                if let Some(def) = defs.next().filter(|_| defs.next().is_none()) {
+                    let prototypes = lines
+                        .iter()
+                        .filter(|&&line| {
+                            sites.iter().any(|s| {
+                                s.name == symbol
+                                    && s.kind == Kind::Declaration
+                                    && s.start <= line
+                                    && line <= s.end
+                            })
+                        })
+                        .count();
+                    if prototypes + 1 == lines.len()
+                        && !sites.iter().any(|s| {
+                            s.kind == Kind::Call && s.name == symbol && lines.contains(&s.start)
+                        })
+                    {
+                        let source = Source {
+                            path: path.into(),
+                            symbol: symbol.into(),
+                            start: def.start,
+                            end: def.end.min(def.start + MAX_EXCERPT - 1),
+                            definition: Some(Definition {
+                                start: def.start,
+                                end: def.end,
+                            }),
+                        };
+                        let code = excerpt_from_text(&raw, &source)?;
+                        return Ok((source, code));
+                    }
+                }
+            }
             if !matches.is_empty() {
                 return unique(matches);
             }
@@ -1378,6 +1431,22 @@ async fn fetch_review_evidence(
     request: &EvidenceRequest,
 ) -> Result<(Source, Vec<String>), String> {
     if let Some(anchor) = &request.anchor {
+        // A bare function name in a nonexistent file gives no call-site
+        // context. Only recover a unique definition containing the literal.
+        if anchor.trim() == format!("{}(", request.symbol)
+            && request.path.as_deref().is_some_and(|path| {
+                safe_path(path) && git(cwd, &["cat-file", "-e", &format!("{revision}:{path}")]).is_err()
+            })
+        {
+            let hint = EvidenceRequest { path: None, anchor: None, ..request.clone() };
+            let mut source = resolve_requested_definition(cwd, revision, &hint).await?;
+            source.end = source.end.min(source.start + MAX_EXCERPT - 1);
+            let code = excerpt(cwd, revision, &source)?;
+            if code.iter().any(|line| line.contains(anchor.trim())) {
+                return Ok((source, code));
+            }
+            return Err("唯一定义未匹配指定原文，请核实 anchor".into());
+        }
         return resolve_review_anchor(
             cwd,
             revision,
@@ -1397,6 +1466,34 @@ async fn fetch_review_evidence(
             end: lines.end,
             definition: None,
         };
+        // A wide range is a definition hint only. Never return arbitrary
+        // adjacent code or count an unrelated call as the requested body.
+        if lines.end.saturating_sub(lines.start) >= MAX_EXCERPT {
+            if lines.start == 0 || lines.end - lines.start >= MAX_REPAIR_FUNCTION_LINES {
+                return Err("请求超出函数取证限制".into());
+            }
+            let sites = symbols::index(graph_language(path)?, &raw)?;
+            let mut matching = sites.iter().filter(|site| {
+                site.kind == Kind::Definition
+                    && site.name == request.symbol
+                    && lines.start <= site.start
+                    && site.end <= lines.end
+            });
+            let site = matching
+                .next()
+                .filter(|_| matching.next().is_none())
+                .ok_or_else(|| {
+                    format!("长行段未覆盖唯一完整定义，请仅提交符号或指定最多 {MAX_EXCERPT} 行")
+                })?;
+            source.start = site.start;
+            source.end = site.end.min(site.start + MAX_EXCERPT - 1);
+            source.definition = Some(Definition {
+                start: site.start,
+                end: site.end,
+            });
+            let code = excerpt_from_text(&raw, &source)?;
+            return Ok((source, code));
+        }
         // Only trim the tail of a bounded request whose first line is
         // inside a unique definition of the named symbol. Calls outside a
         // definition still need an exact symbol match in the requested text.
@@ -1449,7 +1546,7 @@ fn review_windows(
 ) -> Result<(Vec<Value>, bool), String> {
     let raw = pinned_source_text(cwd, revision, &source.path, MAX_TARGET_SOURCE_BYTES)?;
     let mut end = source.end;
-    if request.lines.is_none() && request.anchor.is_none() {
+    if request.lines.as_ref().is_none_or(|l| l.end.saturating_sub(l.start) >= MAX_EXCERPT) {
         if let Some(span) = &source.definition {
             end = span.end
         }
@@ -1553,7 +1650,11 @@ async fn supplement_review_evidence(
             .await
             .and_then(|(source, code)| {
                 if let Some(lines) = &request.lines {
-                    if source.end < lines.end {
+                    if lines.end.saturating_sub(lines.start) >= MAX_EXCERPT {
+                        if let Some(span) = &source.definition {
+                            notes.push(format!("{} 的 {} 按固定版本唯一定义 {}–{} 行分段提供。", request.article, request.symbol, span.start, span.end));
+                        }
+                    } else if source.end < lines.end {
                         notes.push(format!(
                             "{} 的 {} 请求 {}–{} 行，按固定版本函数边界裁剪至 {}–{} 行。",
                             request.article,
@@ -1718,7 +1819,8 @@ pub(crate) fn validate_outline_approval_evidence(
     review.apply_withdrawals(&mut pending)?;
     if let Some(ledger) = &review.ledger {
         if let Some(key) = pending.iter().map(|r| &r.article).find(|key| ledger.approved(key)) {
-            return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过"));
+            let missing: Vec<_> = pending.iter().filter(|r| &r.article == key).collect();
+            return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过。误提时逐项复制到 withdraw 并添加 reason，口头撤销无效，否则提交 need_evidence 或 revise：{}", json!(missing)));
         }
     }
     if review.needs_evidence() && review.withdraw.is_empty() {
@@ -2347,6 +2449,13 @@ impl OutlineReview {
                         return Err("引用修复只能修改指定的源码引用".into());
                     }
                     repair.verify(article, edit.source.as_ref(), edit.supporting_sources.as_deref())?;
+                }
+                if !structural && edit.add_sources.is_empty() {
+                    if let (Some(gaps), Some(source)) = (&self.gap_repair, &edit.source) {
+                        if let Some(original) = gaps.entry_update(article, source) {
+                            edit.supporting_sources = Some(original);
+                        }
+                    }
                 }
                 if !edit.add_sources.is_empty() {
                     if edit.supporting_sources.is_some() {
@@ -6183,6 +6292,129 @@ mod outline_repair_tests {
         }
     }
 
+    #[test]
+    fn reviewer_locator_repair_preserves_valid_siblings_and_scope() {
+        let draft = line_review_draft();
+        let article = "arena-dalloc-entry";
+        let targets = [article.to_string()];
+        let raw = json!({"status":"need_evidence","reason":"核实路径","requests":[
+            {"article":article,"symbol":"pa_dalloc","path":"src/pa_shard.c",
+             "anchor":"pa_dalloc(","lines":{"start":1,"end":24}},
+            {"article":article,"symbol":"arena_decay_dirty","path":"src/arena.c",
+             "lines":{"start":799,"end":815}}
+        ]});
+        let text = raw.to_string();
+        let error = parse_review(&text, &draft, Some(&targets)).err().unwrap();
+        assert!(error.contains("requests[0].anchor"), "{error}");
+        let fix = |response: Value| {
+            LocatorRepair::new(&text, &targets)
+                .unwrap()
+                .apply(&response.to_string())
+        };
+        assert!(LocatorRepair::new(&text, &[]).is_none());
+        assert!(fix(json!({"status":"pass","reason":"ok"})).is_err());
+        assert!(fix(json!({"repairs":[]})).is_err());
+        assert!(fix(json!({"repairs":[{"symbol":"different"}]})).is_err());
+        let invalid = fix(json!({"repairs":[{"anchor":"pa_dalloc("}]})).unwrap();
+        assert!(parse_review(&invalid, &draft, Some(&targets)).is_err());
+        let corrected = fix(json!({"repairs":[{}]})).unwrap();
+        let (review, _) = parse_review(&corrected, &draft, Some(&targets)).unwrap();
+        assert!(review.needs_evidence());
+        assert_eq!(review.requests.len(), 2);
+        assert_eq!(review.requests[0].symbol, "pa_dalloc");
+        assert!(review.requests[0].path.is_none());
+        assert_eq!(json!(review.requests[1]), raw["requests"][1]);
+    }
+
+    #[tokio::test]
+    async fn anchor_prefers_definition_only_over_prototypes() {
+        let (repo, _) = pinned_c_fixture();
+        let cwd = repo.path();
+        for (extra, ok) in [("", true), ("int use_it(void) { return purge(1); }", false)] {
+            std::fs::write(
+                cwd.join("src/test.c"),
+                format!(
+                    "static int purge(int x);\nstatic int\npurge(int x) {{ return x; }}\n{extra}\n"
+                ),
+            )
+            .unwrap();
+            git(cwd, &["add", "src/test.c"]).unwrap();
+            git(
+                cwd,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "anchor",
+                ],
+            )
+            .unwrap();
+            let head = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+            let found =
+                resolve_review_anchor(cwd, head.trim(), Some("src/test.c"), "purge(", "purge")
+                    .await;
+            assert_eq!(found.is_ok(), ok, "{found:?}");
+            if let Ok((source, _)) = found {
+                assert_eq!(source.definition.unwrap().start, 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_anchor_file_recovers_only_a_unique_literal_definition() {
+        let (repo, revision) = pinned_c_fixture();
+        let mut request = EvidenceRequest {
+            article: "purge".into(),
+            symbol: "pac_purge".into(),
+            path: Some("src/missing.c".into()),
+            lines: None,
+            anchor: Some("pac_purge(".into()),
+        };
+        let (source, _) = fetch_review_evidence(repo.path(), &revision, &request)
+            .await
+            .unwrap();
+        assert_eq!(source.path, "src/pac.c");
+        assert!(source.definition.is_some());
+        request.anchor = Some("not_a_call_to_pac_purge(".into());
+        assert!(fetch_review_evidence(repo.path(), &revision, &request)
+            .await
+            .is_err());
+        request.anchor = Some("pac_purge(".into());
+        request.path = Some("src/arena.c".into());
+        let (call, _) = fetch_review_evidence(repo.path(), &revision, &request)
+            .await
+            .unwrap();
+        assert_eq!(call.path, "src/arena.c");
+        request.path = Some("src/missing.c".into());
+        let cwd = repo.path();
+        std::fs::write(
+            cwd.join("src/second.c"),
+            "int pac_purge(void) { return 1; }",
+        )
+        .unwrap();
+        git(cwd, &["add", "src/second.c"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "duplicate",
+            ],
+        )
+        .unwrap();
+        let head = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        assert!(fetch_review_evidence(cwd, head.trim(), &request)
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn c_review_finds_the_pinned_definition_after_a_wrong_path_hint() {
         let (repo, revision) = pinned_c_fixture();
@@ -6238,6 +6470,26 @@ mod outline_repair_tests {
         assert!(!truncated);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1]["code"][11], "  return 42;");
+        let mut wide = EvidenceRequest {
+            path: Some("src/long.c".into()),
+            lines: Some(Definition { start: 1, end: 48 }),
+            ..long.clone()
+        };
+        let (source, code) = fetch_review_evidence(cwd, revision, &wide).await.unwrap();
+        assert_eq!(
+            review_windows(cwd, revision, &wide, source, code)
+                .unwrap()
+                .0,
+            parts
+        );
+        wide.lines = Some(Definition { start: 1, end: 30 });
+        assert!(fetch_review_evidence(cwd, revision, &wide).await.is_err());
+        wide.lines = Some(Definition {
+            start: 1,
+            end: MAX_REPAIR_FUNCTION_LINES + 1,
+        });
+        assert!(wide.locator_error().is_some());
+        assert!(fetch_review_evidence(cwd, revision, &wide).await.is_err());
         // A single lookup stays narrow. A second contiguous window allows
         // the pinned tail to be fetched once, even with a dirty checkout.
         let mut prefix = vec![parts[0].clone()];

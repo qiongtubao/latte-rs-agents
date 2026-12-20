@@ -138,6 +138,8 @@ fn strict_shape(v: &Value, depth: usize) -> bool {
     }
 }
 
+type BatchNormalizer = Arc<dyn Fn(&mut Value) + Send + Sync>;
+
 pub(crate) struct Session {
     step: Arc<WorkflowStepDef>,
     cwd: PathBuf,
@@ -146,7 +148,7 @@ pub(crate) struct Session {
     used: Arc<AtomicU32>,
     limit: u32,
     pub(super) direct_verdict: bool,
-    pub(super) experiment_batch: bool,
+    pub(super) experiment_batch: Option<BatchNormalizer>,
     pub(super) record_decoder: Option<RecordDecoder>,
     verdict_error: bool,
     candidate: super::revision::Candidate,
@@ -185,7 +187,7 @@ impl Session {
             used,
             limit,
             direct_verdict: false,
-            experiment_batch: false,
+            experiment_batch: None,
             record_decoder: None,
             verdict_error: false,
             candidate: Default::default(),
@@ -427,7 +429,7 @@ impl Session {
         let mut value = None;
         let mut surrounding = None;
         let update = (!native && text.contains("$workflow_update"))
-            .then(|| object(&text).ok())
+            .then(|| object(&text).ok().or_else(|| self.candidate.repair_pointer_quote(&text)))
             .flatten()
             .filter(|o| {
                 o.get("$workflow_update").is_some() && o.as_object().is_some_and(|o| o.len() == 1)
@@ -437,7 +439,9 @@ impl Session {
             surrounding = self.candidate.surrounding.clone();
             text = self.candidate.render(&replaced);
             value = Some(replaced);
-        } else if self.validator.is_some() {
+        } else if self.experiment_batch.is_some() && !text.contains("$workflow_update") {
+            value = Some(crate::code2book::records::batch_object(&text)?);
+        } else if self.validator.is_some() || self.experiment_batch.is_some() {
             value = Some(object(&text)?);
         } else if let Some(field) = self.payload_field() {
             // Keep the surrounding prose and control markers of legacy workflows.
@@ -466,9 +470,9 @@ impl Session {
         if self.record_decoder.is_some() {
             value = self.candidate.scoped_records(value)?;
         }
-        if self.experiment_batch {
+        if let Some(prepare) = &self.experiment_batch {
             let mut batch = value.take().ok_or("实验批次必须是 JSON 对象")?;
-            crate::code2book::records::normalize_batch(&mut batch);
+            prepare(&mut batch);
             let batch = self.candidate.scoped_experiments(batch)?;
             text = batch.to_string();
             value = Some(batch);
@@ -509,7 +513,7 @@ impl Session {
     pub(crate) fn strict(&self) -> bool {
         // An unassembled record batch cannot be consumed as a legacy JSON
         // outline. Preserve the final rejection when in-turn retries expire.
-        self.validator.is_some() || self.experiment_batch
+        self.validator.is_some() || self.experiment_batch.is_some()
             || (self.record_decoder.is_some()
                 && self
                     .candidate
@@ -520,7 +524,7 @@ impl Session {
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
         self.candidate.describe(feedback, error);
-        if self.experiment_batch && feedback["allowed_replace_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
+        if self.experiment_batch.is_some() && feedback["allowed_replace_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
             feedback["replace_rule"] = json!("仅修订列出的实验字段。整批重交须保持 key 和顺序，仅提取允许的字段。");
         }
         if self.record_decoder.is_none() { return; }
@@ -803,7 +807,7 @@ mod tests {
     #[test]
     fn experiment_normalization_and_scoped_retry_preserve_accepted_fields() {
         let mut s = session("");
-        s.experiment_batch = true;
+        s.experiment_batch = Some(Arc::new(crate::code2book::records::normalize_batch));
         s.extra = Some(Arc::new(|text| {
             let v: Value = serde_json::from_str(text).unwrap();
             assert_eq!(v["articles"][0]["coverage"]["contrast"]["case_id"], "cold");
@@ -843,6 +847,57 @@ mod tests {
             )
             .unwrap();
         assert!(fixed.contains("保留") && fixed.contains("修正") && !fixed.contains("篡改"));
+    }
+
+    #[test]
+    fn experiment_batch_uses_bounded_item_closer_repair() {
+        let mut s = session("");
+        s.experiment_batch = Some(Arc::new(crate::code2book::records::normalize_batch));
+        let raw = r#"{"articles":[{"key":"decay","coverage":{"observe":"保留 } 字符"},"contrast":{"observe":"对照"}}}]}"#;
+        let result: Value = serde_json::from_str(&s.submit(raw, false).unwrap()).unwrap();
+        assert_eq!(result["articles"][0]["coverage"]["observe"], "保留 } 字符");
+        assert_eq!(result["articles"][0]["coverage"]["contrast"]["observe"], "对照");
+        assert!(s.submit(raw.trim_end_matches('}'), false).is_err());
+    }
+
+    #[test]
+    fn experiment_update_repairs_only_a_unique_authorized_pointer_quote() {
+        let mut s = session("");
+        s.experiment_batch = Some(Arc::new(crate::code2book::records::normalize_batch));
+        s.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let other = &v["articles"][0]["coverage"]["contrast"];
+            if other["condition"] == "" || other["observe"] == "" {
+                return Err(Rejection {
+                    message: "补对照".into(),
+                    issues: ["condition", "observe"]
+                        .iter()
+                        .map(|name| Issue {
+                            path: format!("/articles/0/coverage/contrast/{name}"),
+                            code: "experiment".into(),
+                            message: "缺字段".into(),
+                        })
+                        .collect(),
+                });
+            }
+            Ok(())
+        }));
+        let original = r#"{"articles":[{"key":"a","coverage":{"stages":["branch"],"contrast":{"condition":"","observe":""}}}]}"#;
+        s.submit(original, false).unwrap_err();
+        let patch = r#"{"$workflow_update":{"revision":1,"replace":{"/articles/0/coverage/contrast/condition":"条件",""/articles/0/coverage/contrast/observe":"结果"}}}"#;
+        for bad in [
+            patch.replace("contrast/observe", "stages"),
+            patch.replace("revision\":1", "revision\":2"),
+            patch.replace("结果", "结果\""),
+            patch.replace(
+                "条件",
+                "条件\",\"/articles/0/coverage/contrast/observe\":\"重复",
+            ),
+        ] {
+            assert!(s.submit(&bad, false).is_err(), "{bad}");
+        }
+        let result = s.submit(patch, false).unwrap();
+        assert!(result.contains("结果") && result.contains("branch"));
     }
 
     #[test]

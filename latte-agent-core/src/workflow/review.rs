@@ -156,8 +156,28 @@ pub(crate) struct Issue {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Resolution {
+    #[serde(deserialize_with = "resolution_id")]
     pub id: usize,
     pub evidence: String,
+}
+
+// Models sometimes quote just some IDs in a resolution list. Only
+// canonical decimal strings round-trip to the same ledger key.
+fn resolution_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(usize),
+        Text(String),
+    }
+    match Id::deserialize(d)? {
+        Id::Number(n) => Ok(n),
+        Id::Text(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| n.to_string() == s)
+            .ok_or_else(|| serde::de::Error::custom("resolutions.id 必须是整数编号")),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -232,6 +252,23 @@ impl IssueLedger {
         Ok(pending)
     }
 
+    // A reviewer can resolve an old requirement while raising another
+    // against the same field. Never credit that field as closed this round.
+    pub(crate) fn retain_uncontested(
+        &self,
+        issues: &[Issue],
+        resolutions: &mut Vec<Resolution>,
+    ) -> Result<(), String> {
+        self.pending(resolutions)?;
+        let blocked: BTreeSet<_> = issues.iter().map(|i| i.target.as_str()).collect();
+        let contested: BTreeSet<_> = self.0.iter()
+            .filter(|e| blocked.contains(e.issue.target.as_str()))
+            .map(|e| e.id)
+            .collect();
+        resolutions.retain(|r| !contested.contains(&r.id));
+        Ok(())
+    }
+
     // Only credit removal of previously blocked fields in the latest patch.
     // A partial resolution adjusts retry accounting, never final approval.
     pub(crate) fn narrowed(
@@ -266,6 +303,20 @@ impl IssueLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_id_only_accepts_canonical_decimal_keys() {
+        let parse = |id| {
+            serde_json::from_value::<Resolution>(serde_json::json!({"id":id,"evidence":"verified"}))
+        };
+        for id in [serde_json::json!("2"), serde_json::json!(2)] {
+            assert_eq!(parse(id).unwrap().id, 2);
+        }
+        for id in ["02", "+2", " 2", "2.0", "2e0", "-1", "18446744073709551616"] {
+            assert!(parse(serde_json::json!(id)).is_err());
+        }
+    }
+
     use Status::*;
 
     #[test]

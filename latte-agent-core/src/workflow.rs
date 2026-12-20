@@ -16,6 +16,8 @@ mod draft_batches;
 mod article_batches;
 mod rework;
 mod recovery;
+mod progress;
+use progress::Stream as UnitStream;
 mod exports;
 use exports::StepExports;
 pub(crate) mod revision;
@@ -5915,17 +5917,6 @@ struct BatchReceipt {
     response: String,
 }
 
-impl BatchReceipt {
-    // Rechecking a batch invalidates the entire suffix. A gap cannot
-    // establish success of any subsequent batch.
-    fn restore(self, prefix: &mut Vec<Self>, index: usize) {
-        if index <= prefix.len() {
-            prefix.truncate(index);
-            prefix.push(self);
-        }
-    }
-}
-
 fn review_batch_digest(
     wf: &WorkflowDef,
     step: &WorkflowStepDef,
@@ -5977,6 +5968,12 @@ enum CheckpointRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_json: Option<String>,
         receipt: crate::pending_ask::TimeoutReceipt,
+    },
+    SpeakerBatch {
+        wf_id: String,
+        step_id: String,
+        index: usize,
+        receipt: BatchReceipt,
     },
     DraftBatch {
         wf_id: String,
@@ -6269,8 +6266,7 @@ struct CheckpointFailure {
 /// pub 是给 UI-server 的 `POST /api/workflows/resume` 做启动前校验
 /// （404 检查 + 读 workflow 名）用；`completed` 仅引擎内部使用。
 pub struct CheckpointState {
-    draft_batches: Vec<BatchReceipt>,
-    review_batches: Vec<BatchReceipt>,
+    units: progress::Ledger,
     pub workflow_name: String,
     pub topic: String,
     nested: HashMap<String, NestedCheckpoint>,
@@ -6322,8 +6318,7 @@ impl CheckpointState {
     // scope and recovery decisions, never stale review or retry obligations.
     fn reset_article_progress(&mut self) {
         self.retain_completed(|_, _| false);
-        self.draft_batches.clear();
-        self.review_batches.clear();
+        self.units = progress::Ledger::default();
         self.last_failure = None;
         self.retry_pending.clear();
         self.retry_feedback = None;
@@ -6541,8 +6536,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let mut answers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut fan_out: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
-    let mut draft_batches = Vec::new();
-    let mut review_batches = Vec::new();
+    let mut units = progress::Ledger::default();
     let mut nested = HashMap::new();
     let mut completed_children = HashMap::new();
     let mut exports = HashMap::new();
@@ -6582,6 +6576,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             | CheckpointRecord::SerialRetry { wf_id, .. }
             | CheckpointRecord::Invalidation { wf_id, .. }
             | CheckpointRecord::AssemblyRepair { wf_id, .. }
+            | CheckpointRecord::SpeakerBatch { wf_id, .. }
             | CheckpointRecord::DraftBatch { wf_id, .. }
             | CheckpointRecord::ReviewBatch { wf_id, .. }
             | CheckpointRecord::Nested { wf_id, .. }
@@ -6597,11 +6592,14 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 timeout_event = event_json;
                 timeout_receipt = Some(receipt);
             }
+            CheckpointRecord::SpeakerBatch { step_id, index, receipt, .. } => {
+                units.accept(UnitStream::Speakers(step_id), index, receipt);
+            }
             CheckpointRecord::DraftBatch { index, receipt, .. } => {
-                receipt.restore(&mut draft_batches, index);
+                units.accept(UnitStream::Draft, index, receipt);
             }
             CheckpointRecord::ReviewBatch { index, receipt, .. } => {
-                receipt.restore(&mut review_batches, index);
+                units.accept(UnitStream::Review, index, receipt);
             }
             CheckpointRecord::Nested { step_id, binding, .. } => {
                 validate_checkpoint_id(&binding.child_wf_id)?;
@@ -6635,10 +6633,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 decision,
                 ..
             } => {
-                if matches!(step_id.as_str(), "draft" | "write") { draft_batches.clear(); }
-                if matches!(step_id.as_str(), "review" | "draft") {
-                    review_batches.clear();
-                }
+                units.finish(&step_id);
                 branch_retries.remove(&step_id);
                 retry_pending.remove(&step_id);
                 if retry_feedback.as_ref().and_then(|f| f.step_id.as_ref()) == Some(&step_id) {
@@ -6771,8 +6766,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
     let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
-        draft_batches,
-        review_batches,
+        units,
         nested,
         completed_children,
         exports,
@@ -7176,11 +7170,7 @@ impl CheckpointLog {
     }
 
     fn record_review_batch(&self, index: usize, digest: Vec<u8>, response: &str) -> std::io::Result<()> {
-        write_checkpoint_line(&self.cwd, &self.wf_id, &CheckpointRecord::ReviewBatch {
-            wf_id: self.wf_id.clone(),
-            index,
-            receipt: BatchReceipt { digest, response: response.to_owned() },
-        }, true)
+        self.accept_unit(&UnitStream::Review, index, BatchReceipt { digest, response: response.to_owned() })
     }
 
     /// Publish completion only after the record is durable.
@@ -13447,10 +13437,12 @@ async fn run_workflow_inner_report(
                 ctx.token_budget.as_ref().map(|budget| budget.used()),
             );
             let total = wf.steps.len() * wf.effective_max_rounds();
-            // Book workflows own their correction budget and persisted candidates.
-            // A manager has no access to those inputs or authority to rewrite them.
+            // A partially committed step has a deterministic continuation.
+            // Do not race the user's resume with an independent manager turn.
+            // Book workflows also own their correction budget before batch 0.
             *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none()
-                && !matches!(wf.name.as_str(), "code2book" | "book_outline" | crate::code2book::ARTICLE_WORKFLOW);
+                && !matches!(wf.name.as_str(), "code2book" | "book_outline" | crate::code2book::ARTICLE_WORKFLOW)
+                && load_checkpoint(&ctx.cwd, &wf_id).is_ok_and(|state| !state.units.has_progress());
             let msg = match saved {
                 Ok(()) => format!(
                     "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",
@@ -14413,7 +14405,7 @@ struct SpeakerDispatch {
     gate_step: Option<Arc<WorkflowStepDef>>,
     direct_verdict: bool,
     result_check: Option<submission::Check>,
-    experiment_batch: Option<usize>,
+    experiment_batch: Option<(usize, draft_batches::Active)>,
     record_decoder: Option<submission::RecordDecoder>,
     corrections: Arc<std::sync::atomic::AtomicU32>,
     prior_attempts: u32,
@@ -14842,7 +14834,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
     if let Some(id) = &sub_id {
         // from_role 统一归 manager：workflow 默认由 manager 出面执行，
         // wf_id 标记「流程内分派」，UI 渲染为 manager 气泡 + 工作流徽章。
-        let label = inp.experiment_batch.map(|i| format!("补全第 {i} 批文章实验。"));
+        let label = inp.experiment_batch.as_ref().map(|(i, _)| format!("补全第 {i} 批文章实验。"));
         let task = label.as_deref().or_else(|| crate::code2book::dispatch_summary(
             crate::step_journal::workflow_name_of(&inp.wf_id), &inp.step_id,
         )).unwrap_or(&inp.prompt);
@@ -15070,7 +15062,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
                     session.record_decoder = inp.record_decoder.clone();
-                    session.experiment_batch = inp.experiment_batch.is_some();
+                    if let Some((_, active)) = &inp.experiment_batch {
+                        let active = active.clone();
+                        session.experiment_batch = Some(Arc::new(move |batch| active.lock().prepare_batch(batch)));
+                    }
                     restored_result = session.bind(
                         &journal_root, &journal_key, &prompt_for_turn,
                         (inp.session_id.clone().unwrap_or_default(), speaker.clone()),
@@ -16291,7 +16286,7 @@ async fn run_workflow_serial(
             let mut migrated_notes = None;
             if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                 && entry == 0 && !vars.contains_key("article_draft")
-                && !resume.is_some_and(|state| !state.draft_batches.is_empty())
+                && !resume.is_some_and(|state| !state.units.get(&UnitStream::Draft).is_empty())
                 && step.output_key.as_deref() == Some("article_draft")
                 && step.task_text().contains("{{article_batch}}")
             {
@@ -16944,6 +16939,10 @@ async fn run_workflow_serial(
             // reset loop_iters, token accounting, or dispatch budget.
             let mut context_overflow_restarts = 0usize;
             let one_speaker = active_speakers.len() == 1;
+            let mut units = progress::Speakers::start(
+                ctx, wf, step, &active_speakers, topic, step_feedback.as_deref(),
+                resume.filter(|_| entry == 0 && round == 0),
+            ).await;
             for (speaker_index, speaker) in active_speakers.into_iter().enumerate() {
                 if ctx.cancel_flag.load(Ordering::SeqCst) {
                     return WfOutcome::Cancelled;
@@ -17007,7 +17006,7 @@ async fn run_workflow_serial(
                     }
                     round.prompt_vars(draft, evidence, &mut step_vars);
                     if let Some(state) = batch_resume {
-                        for saved in &state.review_batches {
+                        for saved in state.units.get(&UnitStream::Review) {
                             if saved.digest != review_batch_digest(wf, step, &step_vars, draft, topic, &speaker)
                                 || !matches!(round.advance_batch(&saved.response, draft, None), Ok(true))
                             {
@@ -17085,7 +17084,7 @@ async fn run_workflow_serial(
                 if planning {
                     draft_digest = nested_input_digest(&clean_prompt, survey);
                     if let Some(state) = batch_resume {
-                        for saved in &state.draft_batches {
+                        for saved in state.units.get(&UnitStream::Draft) {
                             if saved.digest != draft_digest || details.as_ref().is_some_and(|d| d.lock().final_batch()) {
                                 break;
                             }
@@ -17107,7 +17106,7 @@ async fn run_workflow_serial(
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {
-                    let saved = batch_resume.map_or(&[][..], |state| state.draft_batches.as_slice());
+                    let saved = batch_resume.map_or(&[][..], |state| state.units.get(&UnitStream::Draft));
                     let Some(material) = step_vars.get("material") else {
                         return WfOutcome::step_failed(&step.id, "分批写作缺少文章材料".to_string());
                     };
@@ -17133,6 +17132,21 @@ async fn run_workflow_serial(
                     }
                     writing = Some(state);
                     clean_prompt = next;
+                }
+                let transcript_start = step_transcript.len();
+                let mut unit_digest = Vec::new();
+                if let Some(progress) = &mut units {
+                    unit_digest = progress.digest(speaker_index, &clean_prompt, &step_transcript);
+                    if let Some((annotations, output)) = progress.restore(speaker_index, &unit_digest, step) {
+                        step_feedback = None;
+                        step_transcript.push_str(&annotations);
+                        step_transcript.push_str(&format!("[{speaker}]: {output}\n"));
+                        let _ = ctx.event_tx.send(ChatEvent::Status {
+                            message: format!("已恢复步骤 {} 中 {} 的已验收结果", step.id, speaker),
+                        });
+                        speaker_outputs.push((speaker, output));
+                        continue;
+                    }
                 }
                 let targeted_resume = resume_failure.as_ref().is_some_and(|failure| {
                     resume_failure_targets(failure, &step.id, &speaker, speaker_index == 0)
@@ -17195,6 +17209,7 @@ async fn run_workflow_serial(
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
+                let mut locator_repair: Option<crate::code2book::LocatorRepair> = None;
                 loop {
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
@@ -17260,7 +17275,7 @@ async fn run_workflow_serial(
                     } else if let Some(repair) = article_patch.clone() {
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
-                        dispatch.experiment_batch = Some(batch_index);
+                        dispatch.experiment_batch = Some((batch_index, current.clone()));
                         dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
@@ -18002,10 +18017,10 @@ async fn run_workflow_serial(
                         }
                     }
                     if let Some(state) = &mut writing {
-                        match state.advance(&response, step, &step_vars, &speaker, wf_id) {
+                        match state.advance(&response, step, &step_vars, &speaker) {
                             Ok(article_batches::Progress::Complete(draft)) => response = draft,
-                            Ok(article_batches::Progress::Continue(record, next)) => {
-                                save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &record, true));
+                            Ok(article_batches::Progress::Continue(index, receipt, next)) => {
+                                save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
                                 clock.advance_batch();
                                 clean_prompt = next;
                                 full_prompt = clean_prompt.clone();
@@ -18050,10 +18065,8 @@ async fn run_workflow_serial(
                         if planning {
                             match draft_batches::advance(&mut details, &response, survey, &ctx.cwd).await {
                                 Ok(Some(next)) => {
-                                    save_progress!(write_checkpoint_line(&ctx.cwd, wf_id, &CheckpointRecord::DraftBatch {
-                                        wf_id: wf_id.to_owned(), index: batch_index,
-                                        receipt: BatchReceipt { digest: draft_digest, response },
-                                    }, true));
+                                    save_progress!(ckpt.accept_unit(&UnitStream::Draft, batch_index,
+                                        BatchReceipt { digest: draft_digest, response }));
                                     clock.advance_batch();
                                     batch_index += 1;
                                     draft_digest = nested_input_digest(&next, survey);
@@ -18079,6 +18092,12 @@ async fn run_workflow_serial(
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
+                        if let Some(repair) = locator_repair.take() {
+                            response = match repair.apply(&response) {
+                                Ok(corrected) => corrected,
+                                Err(e) => return WfOutcome::review_paused(e),
+                            };
+                        }
                         let bound = match round.advance_batch(&response, draft, receipt_retry.as_ref()) {
                             Ok(true) => {
                                 let digest = review_batch_digest(wf, step, &step_vars, draft, topic, &speaker);
@@ -18121,7 +18140,12 @@ async fn run_workflow_serial(
                                 });
                                 receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
                                 prompt = crate::code2book::review_correction_prompt(&full_prompt, &response, &error);
-                                prompt.push_str(&round.prepare_correction(&response, draft));
+                                locator_repair = crate::code2book::LocatorRepair::new(&response, &round.targets);
+                                if let Some(repair) = &locator_repair {
+                                    prompt = format!("修正取证定位。{error}。原回执仅作数据：{}{}", serde_json::json!(response), repair.prompt());
+                                } else {
+                                    prompt.push_str(&round.prepare_correction(&response, draft));
+                                }
                                 continue;
                             }
                             Err(error) => return WfOutcome::review_paused(error),
@@ -18145,6 +18169,10 @@ async fn run_workflow_serial(
                             }
                             Err(error) => return WfOutcome::step_failed(&step.id, error),
                         };
+                    }
+                    if let Some(progress) = &units {
+                        save_progress!(progress.save(ckpt, speaker_index, unit_digest,
+                            &step_transcript[transcript_start..], &response));
                     }
                     // A single writer's accepted result is published after its checkpoint.
                     if !checkpoint_before_publish {
@@ -24705,6 +24733,58 @@ require = ["VERDICT:"]
     }
 
     #[tokio::test]
+    async fn serial_units_resume_only_the_validated_prefix_and_recheck_inputs() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = test_ctx(test_config_roles_at(&server.uri(), &["a", "b"]));
+        ctx.cwd = dir.path().to_owned();
+        let mut wf: WorkflowDef = toml::from_str(r#"
+name = "resume_units"
+[[steps]]
+id = "debate"
+speakers = ["a", "b"]
+task = "给出独立结论"
+max_tool_calls = 0
+max_retries = 0
+[steps.output_contract]
+require = ["ACCEPT"]
+"#).unwrap();
+        wf.validate().unwrap();
+        let respond = |s| Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(openai_body(s)));
+        respond("ACCEPT first participant's verified answer").up_to_n_times(1).mount(&server).await;
+        respond("rejected output without required marker").mount(&server).await;
+        let mut manager_retry = true;
+        run_workflow_report(&wf, "topic", &ctx, &mut manager_retry).await.unwrap_err();
+        assert!(!manager_retry);
+        let id = loop {
+            if let ChatEvent::WorkflowStarted { wf_id, .. } = rx.try_recv().unwrap() {
+                break wf_id;
+            }
+        };
+        let state = load_checkpoint(&ctx.cwd, &id).unwrap();
+        assert!(state.completed.is_empty());
+        let stream = UnitStream::Speakers("debate".into());
+        assert_eq!(state.units.get(&stream).len(), 1);
+        server.reset().await;
+        respond("ACCEPT replacement participant's answer").mount(&server).await;
+        let result = run_workflow_resume(&wf, "topic", &ctx, &id).await.unwrap();
+        assert_eq!(result.matches("first participant").count(), 1);
+        assert_eq!(result.matches("replacement participant").count(), 1);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("first participant"));
+        let (turns, statuses) = drain_turns_and_status(&mut rx);
+        assert_eq!(turns, ["a", "b"]);
+        assert!(statuses.iter().any(|s| s.contains("已恢复步骤 debate")));
+        wf.steps[0].task = "更改后的任务".into();
+        let changed = run_workflow_resume(&wf, "topic", &ctx, &id).await.unwrap();
+        assert!(!changed.contains("first participant"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn multi_speaker_step_feeds_all_outputs_downstream() {
         let server = wiremock::MockServer::start().await;
         // 所有调用都回同一段话：足够长以通过默认契约，内容里带 speaker
@@ -26438,11 +26518,11 @@ output_key = "out_c"
         log.record_failure(Some("publish"), None, "stale", None).unwrap();
         let mut state = load_checkpoint(cwd, "wf-original").unwrap();
         state.artifact_paths = Some(vec!["article.md".to_string()]);
-        state.draft_batches.push(BatchReceipt { digest: vec![1], response: "old".into() });
+        state.units.accept(UnitStream::Draft, 0, BatchReceipt { digest: vec![1], response: "old".into() });
         state.retry_pending.insert("publish".into());
         state.reset_article_progress();
         assert!(state.completed.is_empty() && state.last_failure.is_none());
-        assert!(state.retry_pending.is_empty() && state.draft_batches.is_empty());
+        assert!(state.retry_pending.is_empty() && state.units.get(&UnitStream::Draft).is_empty());
         assert_eq!(state.artifact_paths.unwrap(), ["article.md"]);
     }
 
@@ -26462,11 +26542,11 @@ output_key = "out_c"
         assert!(state.completed.is_empty());
         let next = CheckpointLog::resume_for_test(cwd, "wf-next", &state);
         let resumed = load_checkpoint(cwd, "wf-next").unwrap();
-        assert_eq!(resumed.draft_batches.len(), 2);
-        assert!(resumed.review_batches.is_empty());
-        assert_eq!(resumed.draft_batches[1].response, "details");
+        assert_eq!(resumed.units.get(&UnitStream::Draft).len(), 2);
+        assert!(resumed.units.get(&UnitStream::Review).is_empty());
+        assert_eq!(resumed.units.get(&UnitStream::Draft)[1].response, "details");
         next.record_step("draft", Some("outline_draft"), "complete").unwrap();
-        assert!(load_checkpoint(cwd, "wf-next").unwrap().draft_batches.is_empty());
+        assert!(load_checkpoint(cwd, "wf-next").unwrap().units.get(&UnitStream::Draft).is_empty());
     }
 
     #[test]
@@ -26479,19 +26559,19 @@ output_key = "out_c"
         log.record_review_batch(1, vec![2], "second").unwrap();
         let state = load_checkpoint(cwd, "wf-original").unwrap();
         assert_eq!(state.completed.len(), 1);
-        assert_eq!(state.review_batches.len(), 2);
+        assert_eq!(state.units.get(&UnitStream::Review).len(), 2);
         let copy = CheckpointLog::resume_for_test(cwd, "wf-copy", &state);
-        assert_eq!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches[1].response, "second");
+        assert_eq!(load_checkpoint(cwd, "wf-copy").unwrap().units.get(&UnitStream::Review)[1].response, "second");
         copy.record_review_batch(0, vec![3], "changed").unwrap();
         copy.record_review_batch(2, vec![4], "gap").unwrap();
         let state = load_checkpoint(cwd, "wf-copy").unwrap();
-        assert_eq!(state.review_batches.len(), 1);
-        assert_eq!(state.review_batches[0].digest, [3]);
+        assert_eq!(state.units.get(&UnitStream::Review).len(), 1);
+        assert_eq!(state.units.get(&UnitStream::Review)[0].digest, [3]);
         copy.record_step("review", Some("outline_review"), "rejected").unwrap();
-        assert!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches.is_empty());
+        assert!(load_checkpoint(cwd, "wf-copy").unwrap().units.get(&UnitStream::Review).is_empty());
         copy.record_review_batch(0, vec![5], "rechecked").unwrap();
         copy.record_step("draft", Some("outline_draft"), "changed").unwrap();
-        assert!(load_checkpoint(cwd, "wf-copy").unwrap().review_batches.is_empty());
+        assert!(load_checkpoint(cwd, "wf-copy").unwrap().units.get(&UnitStream::Review).is_empty());
     }
 
     #[test]

@@ -64,17 +64,8 @@ impl CheckpointLog {
                     }
                 }
             }
-            for (index, receipt) in state.draft_batches.iter().enumerate() {
-                append(CheckpointRecord::DraftBatch {
-                    wf_id: id.clone(), index, receipt: receipt.clone(),
-                })?;
-            }
-            for (index, receipt) in state.review_batches.iter().enumerate() {
-                append(CheckpointRecord::ReviewBatch {
-                    wf_id: id.clone(),
-                    index,
-                    receipt: receipt.clone(),
-                })?;
+            for record in state.units.records(id) {
+                append(record)?;
             }
             for feedback in state.branch_retries.values() {
                 append(CheckpointRecord::BranchRetry {

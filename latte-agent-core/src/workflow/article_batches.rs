@@ -4,7 +4,7 @@ use crate::code2book::article_batches::{Batch, Output};
 
 pub(super) enum Progress {
     Complete(String),
-    Continue(Box<CheckpointRecord>, String),
+    Continue(usize, BatchReceipt, String),
 }
 
 pub(super) struct Writing {
@@ -87,23 +87,20 @@ impl Writing {
         step: &WorkflowStepDef,
         vars: &HashMap<String, String>,
         speaker: &str,
-        wf_id: &str,
     ) -> Result<Progress, String> {
         match self.batch.accept(raw)? {
             Output::Complete(draft) => Ok(Progress::Complete(draft)),
             Output::Next(next) => {
-                let record = CheckpointRecord::DraftBatch {
-                    wf_id: wf_id.into(),
-                    index: self.index,
-                    receipt: BatchReceipt {
-                        digest: std::mem::take(&mut self.digest),
-                        response: raw.into(),
-                    },
+                let index = self.index;
+                let receipt = BatchReceipt {
+                    digest: std::mem::take(&mut self.digest),
+                    response: raw.into(),
                 };
                 self.batch = next;
                 self.index += 1;
                 Ok(Progress::Continue(
-                    Box::new(record),
+                    index,
+                    receipt,
                     self.render(step, vars, speaker),
                 ))
             }
@@ -172,15 +169,13 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         }
         let mut saved = Vec::new();
         for response in [notes(40..48), notes(48..50)] {
-            let Progress::Continue(record, _) = writing
-                .advance(&response, step, &vars, "writer", "wf")
+            let Progress::Continue(index, receipt, _) = writing
+                .advance(&response, step, &vars, "writer")
                 .unwrap()
             else {
                 panic!()
             };
-            let CheckpointRecord::DraftBatch { receipt, .. } = *record else {
-                panic!()
-            };
+            assert_eq!(index, saved.len());
             saved.push(receipt);
         }
         let (restored, example) = Writing::start(step, &vars, "writer", &saved).unwrap();
@@ -251,16 +246,14 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                     assert!(state.batch.accept(&modified.to_string()).is_err());
                 }
             }
-            let Progress::Continue(record, prompt) = state
-                .advance(&response, step, &vars, "writer", "wf")
+            let Progress::Continue(index, receipt, prompt) = state
+                .advance(&response, step, &vars, "writer")
                 .unwrap()
             else {
                 panic!()
             };
             assert_eq!(prompt.contains("上游总结标识"), state.index == 3);
-            let CheckpointRecord::DraftBatch { receipt, .. } = *record else {
-                panic!()
-            };
+            assert_eq!(index, saved.len());
             saved.push(receipt);
         }
         let (restored, prompt) = Writing::start(step, &vars, "writer", &saved).unwrap();
@@ -288,7 +281,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let vars = vars(1);
         let (mut state, _) = Writing::start(step, &vars, "writer", &[]).unwrap();
         state
-            .advance(&notes([40]), step, &vars, "writer", "wf")
+            .advance(&notes([40]), step, &vars, "writer")
             .unwrap();
         let text = "核对源码与返回结果是否一致";
         let example = json!({"example_input":text,"example_result":text,"example_reason":text});
@@ -298,7 +291,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         bad["example_result"] = json!("实测已经释放内存");
         assert!(state.batch.accept(&bad.to_string()).is_err());
         state
-            .advance(&example.to_string(), step, &vars, "writer", "wf")
+            .advance(&example.to_string(), step, &vars, "writer")
             .unwrap();
         let mut prose = json!({"introduction":text,"terms":{"对象":"分配的内存"},"explanation":text,
             "recap":text,"self_check":text,"answer":text});
