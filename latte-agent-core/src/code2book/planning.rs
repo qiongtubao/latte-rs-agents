@@ -1472,7 +1472,7 @@ pub(super) fn order_plan_entry(
 // One reserved citation for a fixed comparison whose submitted evidence
 // already fills all writer slots. The validator recomputes the exact call
 // from the pinned tree, so this is not a general fourth writer slot.
-fn fixed_call_extension(cwd: &Path, survey: &Survey, article: &Article) -> Option<Source> {
+pub(super) fn fixed_call_extension(cwd: &Path, survey: &Survey, article: &Article) -> Option<Source> {
     if article.supporting_sources.len() != MAX_SUPPORTING_SOURCES {
         return None;
     }
@@ -4714,6 +4714,21 @@ mod tests {
         assert!(verified_extension(cwd, &s, &both));
         a.supporting_sources.push(extension);
         assert!(verified_extension(cwd, &s, &a));
+        let mut pinned = a.clone();
+        let mut pair = s.route.as_ref().unwrap().fixed_batch_pair(&a, "main").unwrap();
+        pair["stages"] = json!(["branch"]);
+        pinned.coverage = Some(serde_json::from_value(pair).unwrap());
+        let patch = prose::citation_patch(cwd, &s, &pinned).unwrap();
+        assert_eq!(patch["source"]["start"], 3);
+        assert_eq!(patch["supporting_sources"][3]["start"], 2);
+        pinned.source = serde_json::from_value(patch["source"].clone()).unwrap();
+        pinned.supporting_sources = serde_json::from_value(patch["supporting_sources"].clone()).unwrap();
+        assert!(verified_extension(cwd, &s, &pinned));
+        pinned.supporting_sources.clear();
+        let patch = prose::citation_patch(cwd, &s, &pinned).unwrap();
+        assert_eq!(patch["source"]["start"], 1);
+        assert_eq!(patch["source"]["end"], 6);
+        assert_eq!(patch["supporting_sources"], json!([]));
         let coverage = a.coverage.take();
         assert!(!verified_extension(cwd, &s, &a));
         a.coverage = coverage;

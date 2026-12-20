@@ -153,7 +153,7 @@ pub(crate) struct Issue {
     pub requirement: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Resolution {
     #[serde(deserialize_with = "resolution_id")]
@@ -180,7 +180,7 @@ fn resolution_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Err
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Change {
     id: usize,
     // The first id in this patch. Older entries lack a proven batch boundary.
@@ -191,13 +191,22 @@ struct Change {
     after: serde_json::Value,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct IssueLedger(Vec<Change>);
 
 impl IssueLedger {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn targets(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|change| change.issue.target.as_str())
+    }
+
+    // Projections keep the original IDs even when a batch has gaps.
+    pub(crate) fn projected(&self, include: impl Fn(&str) -> bool) -> Self {
+        Self(self.0.iter().filter(|change| include(&change.issue.target)).cloned().collect())
     }
 
     // Only the engine supplies field values and allocates issue numbers.
@@ -289,6 +298,14 @@ impl IssueLedger {
         Ok(!targets.is_empty() && targets.len() < prior.len() && targets.is_subset(&prior)
             && latest.filter(|e| !targets.contains(e.issue.target.as_str()))
                 .all(|e| !pending.contains(&e.id)))
+    }
+
+    // A smaller article batch may add checks to a still-open item. Require
+    // every unresolved finding to remain explicitly blocked on its field.
+    pub(crate) fn pending_are_blocked(&self, issues: &[Issue], resolutions: &[Resolution]) -> bool {
+        let Ok(pending) = self.pending(resolutions) else { return false };
+        !pending.is_empty() && self.0.iter().filter(|e| pending.contains(&e.id))
+            .all(|e| issues.iter().any(|issue| issue.target == e.issue.target))
     }
 
     pub(crate) fn verify(&self, resolutions: &[Resolution]) -> Result<(), String> {

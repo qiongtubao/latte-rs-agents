@@ -1,4 +1,4 @@
-//! Draft-scoped edits of independent text fields. Layout, evidence and
+//! Draft-scoped edits with engine-bound call excerpts. Layout and
 //! dependency changes still use the atomic whole-review patch contract.
 use super::*;
 
@@ -7,6 +7,59 @@ pub(crate) struct ProseBatch {
     pub(crate) keys: Vec<String>,
     review: OutlineReview,
     template: Value,
+    citations: BTreeMap<String, Value>,
+}
+
+// Keep the same indexed definition and all previously established call edges.
+// The exceptional fourth excerpt must still be reproducible from pinned code.
+pub(super) fn citation_patch(cwd: &Path, survey: &Survey, article: &Article) -> Option<Value> {
+    let route = survey.route.as_ref()?;
+    let defs = planning::indexed_definitions(survey);
+    let before = route.fixed_targets(article, &defs);
+    let source = &article.source;
+    if !before.iter().any(|(caller, _)| caller == &source.symbol) {
+        return None;
+    }
+    let span = indexed_definition(survey, source)?;
+    let window = |start: usize| Source {
+        start,
+        end: span.end.min(start.saturating_add(MAX_EXCERPT - 1)),
+        definition: None,
+        ..source.clone()
+    };
+    let mut next = article.clone();
+    if planning::verified_extension(cwd, survey, article) {
+        let extra = next.supporting_sources.pop()?;
+        if extra.start < span.start || extra.end > span.end {
+            return None;
+        }
+        next.source = window(extra.start);
+        if let Some(extra) = planning::fixed_call_extension(cwd, survey, &next) {
+            next.supporting_sources.push(extra);
+        }
+    } else {
+        if span.end.checked_sub(span.start)? >= MAX_EXCERPT * (MAX_SUPPORTING_SOURCES + 1) {
+            return None;
+        }
+        next.supporting_sources.retain(|s| {
+            !(s.path == source.path
+                && s.symbol == source.symbol
+                && s.start >= span.start
+                && s.end <= span.end)
+        });
+        let mut windows = (span.start..=span.end).step_by(MAX_EXCERPT).map(window);
+        next.source = windows.next()?;
+        next.supporting_sources.extend(windows);
+        if next.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
+            return None;
+        }
+    }
+    if next.source.citation() == source.citation()
+        || !before.is_subset(&route.fixed_targets(&next, &defs))
+    {
+        return None;
+    }
+    Some(json!({"source":next.source,"supporting_sources":next.supporting_sources}))
 }
 
 impl OutlineReview {
@@ -21,9 +74,16 @@ impl OutlineReview {
         let Some(keys) = self.correction_keys() else {
             return Ok(vec![]);
         };
-        if keys.len() <= 3 || self.issues.is_empty() || self.base != outline_version(draft) {
+        let needs_source = self.issues.iter().any(|i| i.target.ends_with(".source"));
+        if (keys.len() <= 3 && !needs_source)
+            || self.issues.is_empty()
+            || self.base != outline_version(draft)
+        {
             return Ok(vec![]);
         }
+        let outline: Outline = decode(draft)?;
+        let pinned = needs_source.then(|| decode::<Survey>(survey)).transpose()?;
+        let mut patches = BTreeMap::new();
         let mut fields = BTreeMap::<String, Value>::new();
         for issue in &self.issues {
             let Some((key, path)) = issue
@@ -33,6 +93,16 @@ impl OutlineReview {
             else {
                 return Ok(vec![]);
             };
+            if path == "source" {
+                let Some(patch) = outline_articles(&outline)
+                    .find(|a| a.key == key)
+                    .and_then(|a| citation_patch(cwd, pinned.as_ref()?, a))
+                else {
+                    return Ok(vec![]);
+                };
+                patches.insert(key.to_owned(), patch);
+                continue;
+            }
             if !matches!(
                 path,
                 "title"
@@ -55,7 +125,6 @@ impl OutlineReview {
         if keys.len() != fields.len() || !keys.iter().all(|k| fields.contains_key(k)) {
             return Ok(vec![]);
         }
-        let outline: Outline = decode(draft)?;
         let order: Vec<_> = outline_articles(&outline)
             .filter(|a| fields.contains_key(&a.key))
             .map(|a| a.key.clone())
@@ -74,10 +143,21 @@ impl OutlineReview {
             });
             review.reason = "按本批阻断字段逐项修订。".into();
             let template = json!({"articles":group.iter().map(|k| &fields[k]).collect::<Vec<_>>()});
-            let prompt = review
+            let mut prompt = review
                 .repair_prompt_inner(cwd, draft, survey, evidence, inventory, Some(&template))?
                 .ok_or("缺少本批修订材料")?;
+            let citations: BTreeMap<_, _> = group
+                .iter()
+                .filter_map(|k| patches.remove(k).map(|p| (k.clone(), p)))
+                .collect();
+            if !citations.is_empty() {
+                prompt.push_str(&format!(
+                    "\n引擎已安排的引文范围（只读）{}",
+                    json!(citations)
+                ));
+            }
             batches.push(ProseBatch {
+                citations,
                 prompt,
                 keys: group.to_vec(),
                 review,
@@ -123,6 +203,10 @@ impl ProseBatch {
                 .find(|r| r["key"] == row["key"])
                 .ok_or_else(|| format!("缺少待修文章 {}", row["key"]))?;
             bind(&mut row, item)?;
+            if let Some(patch) = row["key"].as_str().and_then(|k| self.citations.get(k)) {
+                row["source"] = patch["source"].clone();
+                row["supporting_sources"] = patch["supporting_sources"].clone();
+            }
             edits.push(row);
         }
         Ok(edits)

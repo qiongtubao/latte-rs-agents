@@ -716,6 +716,10 @@ enum ReviewSubmission {
         withdraw: Vec<Withdrawal>,
     },
     NeedEvidence {
+        // Provisional findings are checked against the same ledger as revisions.
+        // They cannot close a review or count as progress while evidence is pending.
+        #[serde(default)]
+        resolutions: Vec<Resolution>,
         #[serde(default)]
         approved_articles: Vec<String>,
         reason: String,
@@ -730,6 +734,7 @@ enum ReviewSubmission {
         issues: Vec<Issue>,
         #[serde(default)]
         approved_articles: Vec<String>,
+        #[serde(default)]
         reason: String,
         scope: ReviewScope,
         #[serde(default)]
@@ -1016,6 +1021,7 @@ fn parse_review(
                     (true, false, None, Vec::new(), reason)
                 }
                 ReviewSubmission::NeedEvidence {
+                    resolutions: resolved,
                     approved_articles: ids,
                     reason,
                     requests,
@@ -1023,6 +1029,7 @@ fn parse_review(
                 } => {
                     approved_articles = ids;
                     withdraw = items;
+                    resolutions = resolved;
                     if requests.is_empty() {
                         return Err("need_evidence 必须提供至少一条待取证请求".into());
                     }
@@ -1040,8 +1047,14 @@ fn parse_review(
                 } => {
                     withdraw = items;
                     approved_articles = ids;
+                    // Only a rejection can use the submitted blockers as its
+                    // summary. Passes and evidence requests still need reasons.
                     if reason.trim().is_empty() {
-                        return Err("需修订时必须说明原因".into());
+                        reason = blockers.iter().map(|b| b.requirement.trim())
+                            .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                        if reason.is_empty() {
+                            return Err("需修订时必须说明原因".into());
+                        }
                     }
                     issues = blockers;
                     resolutions = resolved;
@@ -2031,9 +2044,31 @@ pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
         return false;
     }
     if !review.resolutions.is_empty() {
-        return review::issue_ledger(draft)
-            .and_then(|ledger| ledger.narrowed(&review.issues, &review.resolutions))
-            .unwrap_or(false);
+        let Ok(issues) = review::issue_ledger(draft) else { return false };
+        match issues.narrowed(&review.issues, &review.resolutions) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
+        }
+        // A later batch can discover unrelated blockers. Start a new streak
+        // only after every previous finding and every edited article has an
+        // explicit decision. The absolute rework budget still applies.
+        let (Some(edited), Some(ledger), Some(scope)) =
+            (revised_articles(draft), &review.ledger, review.article_scope())
+        else { return false };
+        if edited.is_empty() || scope.is_empty() || review.issues.is_empty() {
+            return false;
+        }
+        if edited.iter().all(|key| ledger.approved(key) && !scope.contains(key)) {
+            return issues.verify(&review.resolutions).is_ok();
+        }
+        // New fields on a still-blocked article do not erase verified
+        // progress on its siblings. No omitted decisions or swapped issues.
+        let open = ledger.open();
+        return !open.is_empty() && open.len() < edited.len()
+            && open.iter().all(|key| edited.contains(key) && scope.contains(key))
+            && edited.iter().all(|key| ledger.approved(key) || open.contains(key))
+            && issues.pending_are_blocked(&review.issues, &review.resolutions);
     }
     let Some(scope) = review.article_scope() else { return false };
     // Omitted decisions remain open even if the requested patch is smaller.
