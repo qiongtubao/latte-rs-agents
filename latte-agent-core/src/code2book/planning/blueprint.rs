@@ -7,7 +7,7 @@ pub(in crate::code2book) struct Blueprint {
     pub(in crate::code2book) prompt: String,
 }
 
-fn excerpts(
+pub(super) fn excerpts(
     cwd: &Path,
     survey: &Survey,
     defs: &Definitions<'_>,
@@ -42,11 +42,31 @@ fn excerpts(
         return None;
     }
     for s in &mut windows {
+        // A near-tail window should retain the actual return and closing
+        // brace when doing so still includes every required call.
+        if hi - s.start < MAX_EXCERPT && hi - s.end <= MAX_EXCERPT / 2 + 1 {
+            s.start = hi.saturating_sub(MAX_EXCERPT - 1).max(lo);
+            s.end = hi;
+            s.definition = Some(Definition { start: lo, end: hi });
+            continue;
+        }
         let room = MAX_EXCERPT - (s.end - s.start + 1);
         s.start = s.start.saturating_sub((room + 1) / 2).max(lo);
         s.end = (s.start + MAX_EXCERPT - 1).min(hi);
         s.start = s.end.saturating_sub(MAX_EXCERPT - 1).max(lo);
         s.definition = Some(Definition { start: lo, end: hi });
+    }
+    // Preserve the branch between two call sites if the gap fits in one
+    // extra excerpt. Leave a slot for a cross-function handoff.
+    if let [left, right] = windows.as_slice() {
+        let start = left.end + 1;
+        if right.start > start && right.start - start <= MAX_EXCERPT {
+            windows.push(Source {
+                start,
+                end: right.start - 1,
+                ..left.clone()
+            });
+        }
     }
     Some(windows)
 }
@@ -187,11 +207,28 @@ pub(in crate::code2book) fn compile(cwd: &Path, survey: &Survey) -> Option<Bluep
     if !has_branch || !has_state || owners.len() < 2 {
         return None;
     }
-    let last = rows.last_mut()?["stages"].as_array_mut()?;
-    if last.len() >= 2 {
+    // A branch terminates where no planned caller continues it. Never
+    // infer the outcome from profile order or a chapter boundary.
+    let mut exits = 0;
+    for row in rows.iter_mut().filter(|r| r["record"] == "article") {
+        let from = row["source"]["symbol"].as_str()?;
+        if groups
+            .iter()
+            .flat_map(|g| &g.edges)
+            .any(|[parent, child]| parent == from && owners.contains_key(child))
+        {
+            continue;
+        }
+        let stages = row["stages"].as_array_mut()?;
+        if stages.len() >= 2 {
+            return None;
+        }
+        stages.push(json!("result"));
+        exits += 1;
+    }
+    if exits == 0 {
         return None;
     }
-    last.push(json!("result"));
     let prompt = format!(
         r#"为初学者写中文代码书目录。主题：{}
 引擎已依据固定版本源码划分一编、各章及文章。按下列 record 逐项填写单行中文标题和正文，仅返回 JSONL，每行一个 {{"record":"原标识","title":"标题","text":"正文"}}。

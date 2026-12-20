@@ -5542,7 +5542,13 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, Strin
                     let _=write!(description,"\n对照条件为{}。预期差异为{}。",escape(&other.condition), escape(&other.observe));
                 }
             }
-            json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":[article.source.path],"artifact_paths":artifacts,"depends_on":deps.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
+            let mut paths = vec![&article.source.path];
+            for extra in &article.supporting_sources {
+                if !paths.contains(&&extra.path) {
+                    paths.push(&extra.path);
+                }
+            }
+            json!({"title":titles[&article.key],"description":description,"task_type":"code2book_article","workflow":ARTICLE_WORKFLOW,"paths":paths,"artifact_paths":artifacts,"depends_on":deps.iter().map(|id| &titles[id]).collect::<Vec<_>>()})
         }).collect::<Vec<_>>();
         json!({"title":format!("[章 {}] {}",chapter.key,chapter.title),"description":format!("@book-index docs/books/{book_id}/chapters/{}/README.md\n{}", chapter.key, chapter.goal),"task_type":"code2book_chapter","subtasks":articles})
     }).collect::<Vec<_>>();

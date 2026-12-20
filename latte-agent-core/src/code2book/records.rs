@@ -526,6 +526,8 @@ impl Draft {
                 }
             }
             route.project_probes(cwd, &survey, &mut plan.outline, &plan.stages, &mut fixed);
+            planning::checkpoints::expand(cwd, &survey, &mut plan.outline, &mut plan.stages, &mut fixed)?;
+            plan.validate()?;
         }
         Ok(Some(Self {
             fixed,

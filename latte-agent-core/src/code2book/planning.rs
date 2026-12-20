@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) mod blueprint;
+pub(super) mod checkpoints;
 pub(super) mod placement;
 
 const MAX_CANDIDATES: usize = 256;
@@ -15,6 +16,8 @@ const MAX_CALL_CONTEXT_BYTES: usize = 8 * 1024;
 struct Profile {
     #[serde(default)]
     probes: BTreeMap<String, Probe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoints: Vec<checkpoints::Checkpoint>,
     identify: Vec<String>,
     markers: Vec<String>,
     navigation: Vec<String>,
@@ -135,6 +138,8 @@ struct Probe {
 pub(super) struct Route {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     probes: BTreeMap<String, Probe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoints: Vec<checkpoints::Checkpoint>,
     scanned: usize,
     skipped_files: usize,
     omitted_definitions: usize,
@@ -1011,6 +1016,9 @@ pub(super) fn discover(
                 }
             }
         }
+        if goal == DEFAULT_TOPIC {
+            route.checkpoints = profile.checkpoints;
+        }
         route.probes = profile.probes;
         route.groups = profile.groups;
     }
@@ -1034,6 +1042,8 @@ pub(super) fn discover(
         }
     }
     if !route.groups.is_empty() {
+        queue.extend(route.checkpoints.iter().flat_map(|c| c.edges())
+            .filter_map(|[name, _]| resolve(name)));
         queue.extend(profile.navigation.iter().filter_map(|s| resolve(s)));
     }
     for name in words.iter().copied().chain(["main", "run", "start"]) {
@@ -1075,6 +1085,7 @@ pub(super) fn discover(
                 .groups
                 .iter()
                 .flat_map(|g| &g.edges)
+                .chain(route.checkpoints.iter().flat_map(|c| c.edges()))
                 .any(|[a, b]| a == &n.name && b == s)
         };
         let calls: Vec<_> = n
@@ -1648,6 +1659,7 @@ pub(super) fn check_repairable_gaps(survey: &Survey, outline: &Outline) -> Resul
 }
 
 pub(super) fn check(survey: &Survey, outline: &Outline) -> Result<(), String> {
+    checkpoints::validate(survey, outline)?;
     gaps(survey, outline)?.verdict()
 }
 
@@ -3800,6 +3812,11 @@ mod tests {
         .unwrap();
         s.route.as_mut().unwrap().groups.push(next);
         let blueprint = blueprint::compile(cwd, &s).unwrap();
+        let outcomes: Vec<_> = blueprint.rows.iter()
+            .filter(|row| row["stages"].as_array().is_some_and(|s| s.iter().any(|v| v == "result")))
+            .map(|row| row["source"]["symbol"].as_str().unwrap())
+            .collect();
+        assert_eq!(outcomes, ["step2", "step5"]);
         let first = blueprint
             .rows
             .iter()

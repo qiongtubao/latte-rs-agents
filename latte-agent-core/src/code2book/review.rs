@@ -967,6 +967,11 @@ impl ReviewRound {
         {
             fixed.insert(format!("articles.{key}.coverage.stages"));
         }
+        if let Some(survey) = &survey {
+            for key in planning::checkpoints::results(survey, &outline)? {
+                fixed.insert(format!("articles.{key}.coverage.stages"));
+            }
+        }
         if let Some(route) = survey.and_then(|s| s.route) {
             for article in outline_articles(&outline) {
                 let Some(c) = article.coverage.as_ref() else {
@@ -1092,7 +1097,7 @@ impl ReviewRound {
     // expected outcome or branch stage to bypass a locked observation.
     fn field_options(&self, key: &str, global: bool) -> impl Iterator<Item = (usize, &'static str)> {
         let prefix = format!("articles.{key}.");
-        let pinned_entry = self.fixed.contains(&format!("{prefix}coverage.stages"));
+        let pinned_stages = self.fixed.contains(&format!("{prefix}coverage.stages"));
         let fixed = self
             .fixed
             .iter()
@@ -1104,7 +1109,7 @@ impl ReviewRound {
         let has_case = self.case_articles.contains(key);
         ARTICLE_FIELDS.iter().copied().enumerate().filter_map(move |(index, field)| {
             if (!global && matches!(field, "after" | "write_after"))
-                || (pinned_entry && field == "coverage.stages")
+                || (pinned_stages && field == "coverage.stages")
                 || (fixed && field.starts_with("coverage.")
                     && !(local_observation && field == "coverage.observe"))
                 || (!has_case && (field.ends_with(".case_id") || field.ends_with(".expected")))
@@ -1532,7 +1537,7 @@ impl ReviewRound {
                 .find(|i| locked_finding(&self.fixed, i) && i.target.ends_with(".coverage.stages"))
             {
                 return Err(format!(
-                    "{} 由已核验的入口调用固定为 entry，请保留其他有效问题。",
+                    "{} 由已核验的入口或结果路径固定，请保留其他有效问题。",
                     issue.target
                 ));
             }

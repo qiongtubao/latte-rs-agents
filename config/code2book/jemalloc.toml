@@ -124,3 +124,48 @@ edges = [
  ["je_mallctl", "ctl_byname"],
  ["thread_tcache_flush_ctl", "tcache_flush"],
 ]
+
+# Additional evidence for the default first-read operation. No line numbers.
+[[checkpoints]]
+key = "slow-entry"
+after = ["imalloc_fastpath"]
+before = "arena_malloc"
+lead = ["malloc_default", "imalloc"]
+calls = [["imalloc", "imalloc_body"], ["imalloc_body", "imalloc_no_sample"], ["imalloc_no_sample", "iallocztm"], ["iallocztm", "arena_malloc"]]
+title = "从慢路径回调进入 arena"
+question = "普通非采样小对象申请经过哪些调用到达 arena_malloc？"
+condition = "同线程清空缓存后申请 64 字节，选取进入 malloc_default 且未采样、未指定对齐的请求。"
+observe = "从回调进入 imalloc，在 imalloc_body 核对非采样分支，经 imalloc_no_sample 和 iallocztm 核对传给 arena_malloc 的大小和缓存参数。"
+
+[[checkpoints]]
+key = "refill-return"
+split = ["线程缓存与批量补货", "无缓存分配与 slab 管理", "区分已有 slab 和新 slab，验证单对象取块与返回地址。"]
+after = ["arena_cache_bin_fill_small"]
+calls = [["arena_cache_bin_fill_small","arena_slab_reg_alloc_batch"], ["arena_slab_reg_alloc_batch","bitmap_sfu"], ["arena_cache_bin_fill_small","cache_bin_finish_fill"], ["tcache_alloc_small_hard","cache_bin_alloc"]]
+result = true
+title = "批量取块后如何返回一个对象"
+question = "每次批量取块后 filled 如何变化，tcache_alloc_small_hard 返回的是哪个调用的结果？"
+condition = "启用线程缓存，清空后同线程申请 64 字节，跟踪进入批量补货的请求。"
+observe = "记录每次批量调用的 cnt、累加后的 filled 和传给 cache_bin_finish_fill 的实参。在 tcache_alloc_small_hard 中对照 cache_bin_alloc 调用后 ret 和函数返回值。"
+
+[[checkpoints]]
+key = "fresh-slab"
+after = ["arena_malloc_small"]
+before = "arena_slab_reg_alloc"
+calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"]]
+result = true
+title = "新 slab 的安装与首次取块"
+question = "重试仍失败时，新 slab 如何成为当前 slab 并提供第一个对象？"
+condition = "新建独立 arena，用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE 申请 64 字节，筛选重试仍返回 NULL 且新 slab 可用的请求。"
+observe = "区分新 slab 申请失败的返回分支，核对成功时安装新 slab 后调用 arena_slab_reg_alloc 的位置和返回指针。"
+
+[[checkpoints]]
+key = "allocation-result"
+after = ["imalloc_fastpath","refill-return","fresh-slab","arena_slab_reg_alloc"]
+calls = [["malloc_default","imalloc"], ["imalloc_fastpath","fastpath_success_finish"], ["arena_malloc","arena_malloc_hard"], ["je_malloc","imalloc_fastpath"]]
+result = true
+synthesis = true
+title = "对照各条路径的最终返回指针"
+question = "怎样把单次申请的内部返回值与调用方收到的指针对上？"
+condition = "分组执行同尺寸预热命中、清空后补货和关闭线程缓存的 64 字节申请，分别记录已有与新 slab 的取块样本。"
+observe = "对同一线程同一次成功申请，逐层对照取块、快路径或慢路径出口和调用方的指针。补货组比较重试取得的对象，不假设它是批量取出的第一个对象。"
