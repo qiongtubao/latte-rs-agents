@@ -150,7 +150,8 @@ pub(super) fn bind_question_alternatives(
     let authorized: BTreeSet<_> = issues.iter().map(|i| i.target.clone()).collect();
     for issue in issues {
         if !issue.alternatives.is_empty() { continue; }
-        let Some(owner) = issue.target.strip_suffix(".source") else { continue };
+        let Some(owner) = issue.target.strip_suffix(".source")
+            .or_else(|| issue.target.strip_suffix(".supporting_sources")) else { continue };
         let question = format!("{owner}.question");
         if !authorized.contains(&question) || before.get(&issue.target) != after.get(&issue.target)
             || before.get(&question) == after.get(&question)
@@ -158,6 +159,18 @@ pub(super) fn bind_question_alternatives(
             continue;
         }
         let text = issue.requirement.replace([' ', '`'], "");
+        // A citation may be the subject of the finding but explicitly
+        // preserved. Require a separate authorized, actual question edit.
+        // Keep the reported citation target on the ledger for re-review.
+        if text.split_once("请保留").is_some_and(|(_, instruction)| {
+            let words = planning::tokens(instruction);
+            (instruction.contains("问题") || words.contains("question") || words.contains("q2"))
+                && !["补充引文", "补引文", "新增", "替换", "删除引文", "扩展行段"].iter()
+                    .any(|edit| instruction.contains(edit))
+        }) {
+            issue.alternatives.push(question);
+            continue;
+        }
         if text.split(['。', '；', '\n']).any(|s| {
             s.contains("或收窄question") || s.split_once('若').is_some_and(|(_, condition)| {
                 condition.contains("，需相应收窄question") || condition.contains("，需收窄question")
@@ -468,7 +481,7 @@ impl ReviewRepair {
         let known = fields(&decode(draft).ok()?);
         let mut choices = BTreeMap::new();
         for (index, issue) in review.issues.iter().enumerate() {
-            if locked_finding(&round.fixed, issue) {
+            if round.fixed_aliases.contains_key(&issue.target) || locked_finding(&round.fixed, issue) {
                 return None;
             }
             if known.contains_key(&issue.target) {
@@ -634,6 +647,11 @@ impl ReviewRepair {
                             Selection::One(id) => std::slice::from_ref(id),
                             Selection::Many(ids) => ids.as_slice(),
                         };
+                    if selected == [0] {
+                        let target = issue["target"].as_str().unwrap_or("未知字段");
+                        let reason = issue["requirement"].as_str().unwrap_or_default();
+                        return Err(format!("审阅者确认 {target} 没有匹配的可写字段，请复核证据或实验配置。{}", reason.chars().take(180).collect::<String>()));
+                    }
                     let mut seen = BTreeSet::new();
                     if selected.is_empty() || selected.len() > candidates.len() {
                         return Err(invalid());
@@ -956,6 +974,11 @@ impl ReviewRound {
                                     path.clone(),
                                 );
                             }
+                            // A finding on the whole fixed control is a recipe
+                            // dispute. Normalize it only for the conflict gate.
+                            if prefix == "coverage.contrast" && field == "observe" {
+                                fixed_aliases.insert(format!("articles.{}.{prefix}", article.key), path.clone());
+                            }
                             fixed.insert(path);
                         }
                     }
@@ -1050,11 +1073,16 @@ impl ReviewRound {
             .fixed
             .iter()
             .any(|name| name.starts_with(&prefix) && !name.ends_with(".stages"));
+        // Projected probes inherit only the setup. Their observation is
+        // locally editable, exactly as in the draft patch validator.
+        let local_observation = self.scope.setup_owners.contains_key(key)
+            && !self.fixed.contains(&format!("{prefix}coverage.observe"));
         let has_case = self.case_articles.contains(key);
         ARTICLE_FIELDS.iter().copied().enumerate().filter_map(move |(index, field)| {
             if (!global && matches!(field, "after" | "write_after"))
                 || (pinned_entry && field == "coverage.stages")
-                || (fixed && field.starts_with("coverage."))
+                || (fixed && field.starts_with("coverage.")
+                    && !(local_observation && field == "coverage.observe"))
                 || (!has_case && (field.ends_with(".case_id") || field.ends_with(".expected")))
             {
                 return None;
@@ -2138,6 +2166,47 @@ mod tests {
         reply["issues"][0]["target"] = json!("page-0#2");
         reply["issues"].as_array_mut().unwrap().push(json!({"target":"page-0#6","requirement":"核对返回路径"}));
         assert!(!review_narrowed(&text, &bind(&reply)));
+    }
+
+    #[test]
+    fn retained_citation_can_follow_only_an_authorized_question_edit() {
+        let q = "articles.page-0.question";
+        let src = "articles.page-0.supporting_sources";
+        let before = BTreeMap::from([(q.into(), json!("old")), (src.into(), json!(["evidence"]))]);
+        let mut after = before.clone();
+        after.insert(q.into(), json!("new"));
+        let mut issues = vec![Issue { alternatives: vec![], target: src.into(),
+            requirement: "引文只到调用处，请保留，并在 q2 里明确只核对调用".into() }];
+        bind_question_alternatives(&mut issues, &before, &after);
+        assert!(issues[0].alternatives.is_empty());
+        issues.push(Issue { alternatives: vec![], target: q.into(), requirement: "限定范围".into() });
+        bind_question_alternatives(&mut issues, &before, &before);
+        assert!(issues[0].alternatives.is_empty());
+        bind_question_alternatives(&mut issues, &before, &after);
+        let ledger = IssueLedger::default().advance(&issues, &before, &after).unwrap();
+        assert_eq!(json!(ledger)[0]["reported_target"], src);
+        assert!(ledger.verify(&[]).is_err());
+    }
+
+    #[test]
+    fn shared_condition_does_not_lock_the_probes_own_observation() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["state"],"condition":"共同条件","observe":"独立观察"});
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.fixed.insert("articles.page-0.coverage.condition".into());
+        round.scope.setup_owners.insert("page-0".into(), "page-1".into());
+        assert_eq!(round.selected_field("page-0", "9", false), Some("coverage.observe"));
+        for id in ["7", "8", "10", "11", "12", "13"] {
+            assert_eq!(round.selected_field("page-0", id, false), None);
+        }
+        let raw = json!({"status":"revise","scope":["page-0"],
+            "issues":[{"target":"page-0#6","requirement":"coverage.observe 需限定结论"}]}).to_string();
+        let repair = ReviewRepair::new(&round, &raw, &text).unwrap();
+        let fixed = repair.apply(r#"{"targets":{"0":9}}"#).unwrap();
+        let bound = parse_record(&round.bind(&fixed, &text).unwrap()).unwrap();
+        assert_eq!(bound.issues[0].target, "articles.page-0.coverage.observe");
     }
 
     #[test]

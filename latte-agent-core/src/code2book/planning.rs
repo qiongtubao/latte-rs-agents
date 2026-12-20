@@ -143,16 +143,23 @@ pub(super) struct Route {
     unresolved: Vec<String>,
 }
 
-// Only upgrade the known pre-guard recipe on an unfinished run. A saved
+// Only upgrade known obsolete built-in recipes on an unfinished run. A saved
 // survey is not a request to rebind arbitrary cases to today's profile.
-pub(crate) fn upgrade_refill_checkpoint(
+pub(crate) fn upgrade_experiment_checkpoint(
     cwd: &Path,
     raw: &str,
     draft: &str,
 ) -> Option<(String, String)> {
     let mut survey: Survey = decode(raw).ok()?;
     let mut outline: Outline = decode(draft).ok()?;
-    upgrade_refill(survey.route.as_mut()?, &mut outline)?;
+    let route = survey.route.as_mut()?;
+    let profile: Profile =
+        toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).ok()?;
+    let mut changed = false;
+    for &legacy in LEGACY_EXPERIMENTS {
+        changed |= upgrade_experiment(route, &mut outline, &profile, legacy).is_some();
+    }
+    if !changed { return None; }
     let inventory = outline_evidence_inventory(draft);
     validate_outline(cwd, &survey, &mut outline, &inventory).ok()?;
     check(&survey, &outline).ok()?;
@@ -161,38 +168,69 @@ pub(crate) fn upgrade_refill_checkpoint(
     Some((compact(&survey).ok()?, outline_snapshot(&outline, &inventory, None).ok()?))
 }
 
-fn upgrade_refill(route: &mut Route, outline: &mut Outline) -> Option<()> {
-    const ID: &str = "cache_refill";
-    fn recipe(groups: &mut [Group]) -> Option<&mut ExperimentCase> {
-        let mut matches = groups.iter_mut()
-            .filter(|g| g.compare.as_deref() == Some("arena_malloc"))
-            .filter_map(|g| match g.cases.as_mut()? {
-                Cases::Structured(cases) => Some(cases),
-                _ => None,
-            })
-            .flatten()
-            .filter(|c| c.case_id == ID);
-        let case = matches.next()?;
-        matches.next().is_none().then_some(case)
-    }
-    let old = recipe(&mut route.groups)?;
-    let mut profile: Profile =
-        toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).ok()?;
-    let new = recipe(&mut profile.groups)?;
-    if old.expected != new.expected || old.fixed.as_ref()?.startup != "MALLOC_CONF=tcache:true"
-        || old.action != "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配"
-        || old.fixed.as_ref()?.observe != "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货"
+// Match the complete old contract. A matching case ID alone is insufficient
+// to modify an unfinished survey, especially when it has custom observations.
+type LegacyExperiment = (&'static str, &'static str, &'static str, &'static str, &'static str);
+const LEGACY_EXPERIMENTS: &[LegacyExperiment] = &[
+    ("arena_malloc", "cache_refill", "MALLOC_CONF=tcache:true",
+     "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配",
+     "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货"),
+    ("arena_malloc", "cache_bypass", "MALLOC_CONF=tcache:false",
+     "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象",
+     "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small"),
+    ("imalloc_fastpath", "empty_cache_miss", "MALLOC_CONF=tcache:true",
+     "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配",
+     "首次申请时预期两个 fastpath_success_finish 调用点均未命中，检查是否进入 tcache_alloc_small_hard 补货"),
+];
+
+fn upgrade_experiment(
+    route: &mut Route, outline: &mut Outline, profile: &Profile, legacy: LegacyExperiment,
+) -> Option<()> {
+    let (owner, id, startup, action, observation) = legacy;
+    let mut matches = route.groups.iter_mut()
+        .filter(|g| g.compare.as_deref() == Some(owner))
+        .filter_map(|g| match g.cases.as_mut()? {
+            Cases::Structured(cases) => Some(cases),
+            _ => None,
+        }).flatten().filter(|c| c.case_id == id);
+    let old = matches.next()?;
+    if matches.next().is_some() { return None; }
+    let new = profile.groups.iter()
+        .filter(|g| g.compare.as_deref() == Some(owner))
+        .filter_map(|g| match g.cases.as_ref()? {
+            Cases::Structured(cases) => Some(cases),
+            _ => None,
+        }).flatten().find(|c| c.case_id == id)?;
+    if old.expected != new.expected || old.fixed.as_ref()?.startup != startup
+        || old.action != action || old.fixed.as_ref()?.observe != observation
+        || old.review_hint != new.review_hint
     {
         return None;
     }
     let (setup, observation) = old.fixed_text()?;
     let (next_setup, next_observation) = new.fixed_text()?;
+    // Check every owner before changing any shared probe or either side.
     let mut changed = false;
+    for article in outline_articles(outline) {
+        let Some(c) = &article.coverage else { continue };
+        let Some(other) = &c.contrast else { continue };
+        for (case, event, condition, observe) in [
+            (&c.case_id, &c.expected, &c.condition, &c.observe),
+            (&other.case_id, &other.expected, &other.condition, &other.observe),
+        ] {
+            if case.as_deref() != Some(id) { continue; }
+            if event.as_ref() != Some(&old.expected) || *condition != setup || observe != observation {
+                return None;
+            }
+            changed = true;
+        }
+    }
+    if !changed { return None; }
     for article in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
         let Some(c) = article.coverage.as_mut() else { continue };
         if c.contrast.is_none() {
             // Different experiments can share the same historical setup.
-            if route.probes.get(&article.source.symbol).is_some_and(|p| p.case_id == ID)
+            if route.probes.get(&article.source.symbol).is_some_and(|p| p.case_id == id)
                 && c.condition == setup
             {
                 c.condition.clone_from(&next_setup);
@@ -200,23 +238,16 @@ fn upgrade_refill(route: &mut Route, outline: &mut Outline) -> Option<()> {
             continue;
         }
         let other = c.contrast.as_mut()?;
-        for (id, event, condition, observe) in [
-            (&c.case_id, &c.expected, &mut c.condition, &mut c.observe),
-            (&other.case_id, &other.expected, &mut other.condition, &mut other.observe),
+        for (case, condition, observe) in [
+            (&c.case_id, &mut c.condition, &mut c.observe),
+            (&other.case_id, &mut other.condition, &mut other.observe),
         ] {
-            if id.as_deref() != Some(ID) {
+            if case.as_deref() != Some(id) {
                 continue;
-            }
-            if event.as_ref() != Some(&old.expected) || *condition != setup || observe != observation {
-                return None;
             }
             condition.clone_from(&next_setup);
             next_observation.clone_into(observe);
-            changed = true;
         }
-    }
-    if !changed {
-        return None;
     }
     old.action.clone_from(&new.action);
     old.fixed.clone_from(&new.fixed);
@@ -3839,6 +3870,41 @@ mod tests {
     }
 
     #[test]
+    fn obsolete_control_is_rebound_only_when_every_owner_matches() {
+        for &legacy in &LEGACY_EXPERIMENTS[1..] {
+            let (owner, id, _, _, old) = legacy;
+            let load = || toml::from_str::<Profile>(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            let mut route = Route { groups: load().groups, ..Default::default() };
+            let group = route.groups.iter_mut().find(|g| g.compare.as_deref() == Some(owner)).unwrap();
+            let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
+            let case = cases.iter_mut().find(|c| c.case_id == id).unwrap();
+            let updated = case.fixed_text().unwrap().1.to_owned();
+            assert!(updated.contains(&case.expected.symbol));
+            assert!(!updated.contains("arena_malloc_small") && !updated.contains("tcache_alloc_small_hard"));
+            case.fixed.as_mut().unwrap().observe = old.into();
+            let mut row = article("a", 0, &["branch"]);
+            row["source"]["symbol"] = json!(owner);
+            row["coverage"]["contrast"] = json!({"case_id":id,"expected":case.expected,
+                "condition":case.fixed_text().unwrap().0,"observe":old});
+            let mut second = row.clone();
+            second["key"] = json!("b");
+            second["coverage"]["contrast"]["observe"] = json!("自定义");
+            let mut outline: Outline = serde_json::from_value(json!({"title":"书","promise":"目标",
+                "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"ch","title":"章","goal":"说明",
+                "articles":[row, second]}]}]})).unwrap();
+            let before = json!(outline);
+            let profile = load();
+            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_none());
+            assert_eq!(json!(outline), before);
+            outline.parts[0].chapters[0].articles.pop();
+            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_some());
+            let side = outline_articles(&outline).next().unwrap().coverage.as_ref().unwrap().contrast.as_ref().unwrap();
+            assert_eq!(side.observe, updated);
+            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_none());
+        }
+    }
+
+    #[test]
     fn refill_upgrade_distinguishes_shared_setup_and_preserves_custom_recipes() {
         let profile: Profile =
             toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
@@ -3877,6 +3943,10 @@ mod tests {
             .find(|g| g.compare.as_deref() == Some("arena_malloc")).unwrap();
         let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
         for case in cases { case.action.push('!'); }
+        let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let upgrade_refill = |route: &mut Route, outline: &mut Outline| {
+            upgrade_experiment(route, outline, &profile, LEGACY_EXPERIMENTS[0])
+        };
         assert!(upgrade_refill(&mut custom, &mut outline).is_none());
         upgrade_refill(&mut route, &mut outline).unwrap();
         let rows = &outline.parts[0].chapters[0].articles;
@@ -4719,6 +4789,13 @@ mod tests {
         let mut revise = json!({"status":"revise","reason":"修订实验","scope":["cache","free"],"approved_articles":["stable"],
             "issues":[{"target":"articles.cache.coverage.contrast.observe","requirement":"说明命中"},
                 {"target":"articles.free.coverage.condition","requirement":"明确前提"}]});
+        let mut group = revise.clone();
+        group["issues"][0]["target"] = json!("articles.cache.coverage.contrast");
+        let raw = group.to_string();
+        let mut grouped = ReviewRound::for_survey(&draft, None, Some(&survey_text)).unwrap();
+        assert!(grouped.bind(&raw, &draft).unwrap_err().contains("固定实验"));
+        assert!(ReviewRepair::new(&grouped, &raw, &draft).is_none());
+        assert!(grouped.prepare_correction(&raw, &draft).contains("明确前提"));
         assert!(round.bind(&revise.to_string(), &draft).unwrap_err().contains("固定实验"));
         for id in ["empty_cache_miss", "warm_cache_hit", "unknown"] {
             let mut alias = revise.clone();

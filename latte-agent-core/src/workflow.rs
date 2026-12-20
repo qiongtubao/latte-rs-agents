@@ -12822,14 +12822,14 @@ async fn run_workflow_inner_report(
                 .filter(|(_, draft)| !state.output("outline_review")
                     .and_then(|v| crate::code2book::outline_review_for(draft, v))
                     .is_some_and(|review| review.complete_for(draft)))
-                .and_then(|(raw, draft)| crate::code2book::upgrade_refill_checkpoint(&ctx.cwd, raw, draft))
+                .and_then(|(raw, draft)| crate::code2book::upgrade_experiment_checkpoint(&ctx.cwd, raw, draft))
             {
                 state.reset_material_progress();
                 state.rework_routes.clear();
                 state.completed.push(("survey".into(), Some("survey".into()), survey));
                 state.completed.push(("draft".into(), Some("outline_draft".into()), draft));
                 let _ = ctx.event_tx.send(ChatEvent::Status {
-                    message: "已更新旧版补货实验条件，保留原大纲并重新校验和审阅".into(),
+                    message: "已更新旧版固定实验，保留原大纲并重新校验和审阅".into(),
                 });
             }
         }

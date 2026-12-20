@@ -37,7 +37,7 @@ mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
 pub(crate) mod records;
-pub(crate) use planning::{gap_review, pending_gap_repair, upgrade_refill_checkpoint};
+pub(crate) use planning::{gap_review, pending_gap_repair, upgrade_experiment_checkpoint};
 
 const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;
@@ -4169,11 +4169,14 @@ fn outline_prose(text: String) -> String {
         .replace(" < ", " 小于 ");
     let text = CODE.replace_all(&text, "$1").into_owned();
     // A compact comparison between operands, never an HTML delimiter.
-    if text.contains('>') && !text.contains('<') {
-        static GT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"([a-zA-Z0-9_)\]])>([a-zA-Z0-9_(])").unwrap()
+    if text.contains('>') != text.contains('<') {
+        static COMPARISON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"([a-zA-Z0-9_)\]])([<>])([a-zA-Z0-9_(])").unwrap()
         });
-        return GT.replace_all(&text, "${1} 大于 ${2}").into_owned();
+        return COMPARISON.replace_all(&text, |m: &regex::Captures<'_>| {
+            let op = if &m[2] == ">" { "大于" } else { "小于" };
+            format!("{} {op} {}", &m[1], &m[3])
+        }).into_owned();
     }
     text
 }
@@ -8192,6 +8195,11 @@ mod outline_repair_tests {
     fn compact_shift_operators_are_not_markup() {
         assert_eq!(outline_prose("ncached_max>>lg_fill_div".into()), "ncached_max 右移 lg_fill_div");
         assert_eq!(outline_prose("n <<2".into()), "n 左移 2");
+        assert_eq!(outline_prose("size≤MAX、ind<SC_NBINS".into()), "size≤MAX、ind 小于 SC_NBINS");
+        assert_eq!(outline_prose("n<64".into()), "n 小于 64");
+        for raw in ["<code", "<span>bad", "a<tag>b", "a<b>"] {
+            assert!(content_error(&outline_prose(raw.into())).is_some());
+        }
         assert!(content_error(&outline_prose("<script>bad</script>".into())).is_some());
     }
 
