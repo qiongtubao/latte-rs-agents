@@ -64,17 +64,88 @@ pub(super) fn previous_prefix(cwd: &Path, current: &str, topic: &str) -> Option<
             return None;
         }
         let state = load_checkpoint(cwd, &id).ok()?;
-        if state.topic != prior
-            || state.workflow_name != name
-            || state.last_failure.as_ref()?.step_id.as_deref() != Some("write")
-            || state.completed.iter().any(|(step, _, _)| step == "write")
-        {
+        if state.topic != prior || state.workflow_name != name {
             return None;
         }
-        let saved = state.units.get(&UnitStream::Draft);
-        return (!saved.is_empty()).then(|| saved.to_vec());
+        let failure = state.last_failure.as_ref()?.step_id.as_deref()?;
+        if failure == "write" && !state.completed.iter().any(|(step, _, _)| step == "write") {
+            let saved = state.units.get(&UnitStream::Draft);
+            return (!saved.is_empty()).then(|| saved.to_vec());
+        }
+        if matches!(failure, "review" | "write") {
+            return rejected_draft(&state.completed).map(|receipt| vec![receipt]);
+        }
+        return None;
     }
     None
+}
+
+// A rejected draft is an unfinished write, not a completed step in the new
+// run. Keep its input and rejection together so a second interruption can
+// replay the same repair without inheriting any verdict or loop counters.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectedDraft {
+    draft: String,
+    feedback: String,
+}
+
+fn rejected_draft(steps: &[(String, Option<String>, String)]) -> Option<BatchReceipt> {
+    let [
+        (load, input, material),
+        ..,
+        (write, output, draft),
+        (check, checked, result),
+        (review, verdict, feedback),
+    ] = steps
+    else {
+        return None;
+    };
+    if load != "evidence"
+        || input.as_deref() != Some("material")
+        || write != "write"
+        || output.as_deref() != Some("article_draft")
+        || check != "check"
+        || checked.as_deref() != Some("article_check")
+        || review != "review"
+        || verdict.as_deref() != Some("article_review")
+        || parse_verdict_field(result, "VERDICT", &["PASS"]).is_err()
+        || parse_verdict_field(feedback, "VERDICT", &["REJECT"]).is_err()
+    {
+        return None;
+    }
+    let response = serde_json::to_string(&RejectedDraft {
+        draft: draft.clone(),
+        feedback: feedback.clone(),
+    })
+    .ok()?;
+    Some(BatchReceipt {
+        digest: repair_digest(material, &response),
+        response,
+    })
+}
+
+fn repair_digest(material: &str, response: &str) -> Vec<u8> {
+    let mut digest = b"article-repair-v1".to_vec();
+    digest.extend(nested_input_digest(material, response));
+    digest
+}
+
+pub(super) fn restore_repair(
+    saved: &[BatchReceipt],
+    material: &str,
+) -> Option<(crate::code2book::article_repair::Repair, String)> {
+    let [receipt] = saved else { return None };
+    if receipt.digest != repair_digest(material, &receipt.response) {
+        return None;
+    }
+    let seed: RejectedDraft = serde_json::from_str(&receipt.response).ok()?;
+    let repair = crate::code2book::article_repair::Repair::from_rejection(
+        material,
+        &seed.draft,
+        &seed.feedback,
+    )?;
+    Some((repair, seed.feedback))
 }
 
 pub(super) enum Progress {
@@ -265,6 +336,67 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             .record_failure(Some("review"), None, "reject", None)
             .unwrap();
         assert!(previous_prefix(cwd, &id(4), topic).is_none());
+    }
+
+    #[test]
+    fn rejected_draft_is_repaired_only_with_the_same_inputs_and_rechecked_after_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let name = crate::code2book::ARTICLE_WORKFLOW;
+        let topic = "book/ch/article";
+        let id = |n| format!("wf-{name}-{n}");
+        let log = |n| CheckpointLog::new(cwd, &id(n), name, topic, vec![], None);
+        let vars = crate::code2book::article_repair::tests::fixture();
+        let material = &vars["material"];
+        let draft = &vars["article_draft"];
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"answer\"]\n核实答案";
+        let first = log(1);
+        first
+            .record_step("evidence", Some("material"), material)
+            .unwrap();
+        first
+            .record_step("write", Some("article_draft"), draft)
+            .unwrap();
+        first
+            .record_step("check", Some("article_check"), "VERDICT: PASS")
+            .unwrap();
+        first
+            .record_step("review", Some("article_review"), feedback)
+            .unwrap();
+        first
+            .record_failure(Some("review"), None, "exhausted", None)
+            .unwrap();
+
+        let saved = previous_prefix(cwd, &id(2), topic).unwrap();
+        let (repair, note) = restore_repair(&saved, material).unwrap();
+        assert_eq!(note, feedback);
+        let direct = crate::code2book::article_repair::Repair::prepare(&vars, feedback)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repair.prompt(material), direct.prompt(material));
+        assert!(restore_repair(&saved, &material.replace("abc", "def")).is_none());
+        let mut tampered = saved.clone();
+        tampered[0].response.push(' ');
+        assert!(restore_repair(&tampered, material).is_none());
+        let second = log(2);
+        second
+            .record_step("evidence", Some("material"), material)
+            .unwrap();
+        second
+            .accept_unit(&UnitStream::Draft, 0, saved[0].clone())
+            .unwrap();
+        second
+            .record_failure(Some("write"), None, "interrupted", None)
+            .unwrap();
+        let again = previous_prefix(cwd, &id(3), topic).unwrap();
+        assert!(restore_repair(&again, material).is_some());
+        let mut steps = load_checkpoint(cwd, &id(1)).unwrap().completed;
+        steps[3].2 = "VERDICT: PASS".into();
+        assert!(rejected_draft(&steps).is_none());
+        steps[3].2 = "VERDICT: REJECT\nTARGETS: [\"notes.99\"]".into();
+        assert!(restore_repair(&[rejected_draft(&steps).unwrap()], material).is_none());
+        steps[2].2 = "VERDICT: REJECT".into();
+        assert!(rejected_draft(&steps).is_none());
     }
 
     #[test]

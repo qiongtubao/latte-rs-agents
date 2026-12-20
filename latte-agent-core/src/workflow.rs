@@ -17063,7 +17063,9 @@ async fn run_workflow_serial(
                 } else {
                     None
                 };
-                let article_patch = if let Some(feedback) = step_feedback.as_deref().filter(|_| {
+                let mut article_start = None;
+                let mut imported = None;
+                let mut article_patch = if let Some(feedback) = step_feedback.as_deref().filter(|_| {
                     wf.name == crate::code2book::ARTICLE_WORKFLOW
                         && step.output_key.as_deref() == Some("article_draft")
                 }) {
@@ -17072,6 +17074,43 @@ async fn run_workflow_serial(
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     }
                 } else { None };
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
+                    && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
+                {
+                    let Some(material) = step_vars.get("material") else {
+                        return WfOutcome::step_failed(&step.id, "分批写作缺少文章材料".to_string());
+                    };
+                    let prior = match crate::code2book::article_batches::prior(&ctx.cwd, topic, material) {
+                        Ok(prior) => prior.or_else(|| migrated_notes.take()),
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    };
+                    if resume.is_none() && entry == 0 && round == 0
+                        && prior.is_none() && !step_vars.contains_key("article_draft")
+                    {
+                        let (cwd, id, topic) = (ckpt.cwd.clone(), ckpt.wf_id.clone(), topic.to_owned());
+                        imported = tokio::task::spawn_blocking(move || article_batches::previous_prefix(&cwd, &id, &topic))
+                            .await.ok().flatten();
+                    }
+                    let saved = batch_resume.map(|state| state.units.get(&UnitStream::Draft))
+                        .or(imported.as_deref()).unwrap_or_default();
+                    let restored = if prior.is_none() && step_feedback.is_none()
+                        && !step_vars.contains_key("article_draft") && !topic.trim().starts_with("--force ")
+                    {
+                        article_batches::restore_repair(saved, material)
+                    } else { None };
+                    if let Some((repair, feedback)) = restored {
+                        if imported.is_some() {
+                            save_progress!(ckpt.accept_unit(&UnitStream::Draft, 0, saved[0].clone()));
+                        }
+                        article_patch = Some(Arc::new(repair));
+                        step_feedback = Some(feedback);
+                        let _ = ctx.event_tx.send(ChatEvent::Status {
+                            message: "已复核上次被拒的草稿，仅修订指定字段，随后重新校验和审阅全文".into(),
+                        });
+                    } else {
+                        article_start = Some((saved, prior, imported.is_some()));
+                    }
+                }
                 let outline_patch = patch_prompt.is_some();
                 let planning = book_draft && !outline_patch && one_speaker
                     && step.max_tool_calls == Some(0) && step.output_contract.schema.is_none();
@@ -17165,36 +17204,16 @@ async fn run_workflow_serial(
                     }
                 }
                 let mut writing = None;
-                if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
-                    && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
-                {
-                    let Some(material) = step_vars.get("material") else {
-                        return WfOutcome::step_failed(&step.id, "分批写作缺少文章材料".to_string());
-                    };
-                    let prior = match crate::code2book::article_batches::prior(&ctx.cwd, topic, material) {
-                        Ok(prior) => prior.or_else(|| migrated_notes.take()),
-                        Err(error) => return WfOutcome::step_failed(&step.id, error),
-                    };
-                    let imported = if resume.is_none() && entry == 0 && round == 0
-                        && prior.is_none() && !step_vars.contains_key("article_draft")
-                    {
-                        let (cwd, id, topic) = (ckpt.cwd.clone(), ckpt.wf_id.clone(), topic.to_owned());
-                        tokio::task::spawn_blocking(move || article_batches::previous_prefix(&cwd, &id, &topic))
-                            .await.ok().flatten()
-                    } else {
-                        None
-                    };
-                    let saved = batch_resume.map(|state| state.units.get(&UnitStream::Draft))
-                        .or(imported.as_deref()).unwrap_or_default();
+                if let Some((saved, prior, imported)) = article_start {
                     let (state, next) = match article_batches::Writing::start_with_prior(step, &step_vars, &speaker, saved, prior) {
                         Ok(value) => value,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
                     // Copy only the prefix revalidated against this run's material,
                     // prompt and speaker, before accepting the next batch.
-                    if let Some(receipts) = imported {
-                        for (index, receipt) in receipts.into_iter().take(state.index).enumerate() {
-                            save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
+                    if imported {
+                        for (index, receipt) in saved.iter().take(state.index).enumerate() {
+                            save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt.clone()));
                         }
                     }
                     if state.index > 0 {

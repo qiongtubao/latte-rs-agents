@@ -317,16 +317,28 @@ impl ReviewBaseline {
 }
 
 impl Repair {
+    pub(crate) fn from_rejection(snapshot: &str, raw: &str, feedback: &str) -> Option<Self> {
+        crate::workflow::parse_verdict_field(feedback, "VERDICT", &["REJECT"]).ok()?;
+        let repair = Self::prepare_snapshot(snapshot, raw, feedback).ok()??;
+        let draft: Draft = decode(raw).ok()?;
+        article_contract::check_submission(&draft, &repair.material).ok()?;
+        Some(repair)
+    }
+
     pub(crate) fn prepare(
         vars: &HashMap<String, String>,
         feedback: &str,
     ) -> Result<Option<Self>, String> {
         let raw = vars.get("article_draft").ok_or("修订缺少原始正文")?;
+        let snapshot = vars.get("material").ok_or("修订缺少原始材料")?;
+        Self::prepare_snapshot(snapshot, raw, feedback)
+    }
+
+    fn prepare_snapshot(snapshot: &str, raw: &str, feedback: &str) -> Result<Option<Self>, String> {
         // A syntactically incomplete first response has no editable snapshot.
         let Ok(draft) = decode::<Draft>(raw) else {
             return Ok(None);
         };
-        let snapshot = vars.get("material").ok_or("修订缺少原始材料")?;
         let material: Material = decode(snapshot)?;
         let before = json!(draft);
         let scope = targets(feedback)?;
