@@ -168,6 +168,13 @@ pub(super) fn restore_pending(
 }
 
 impl EvidenceRequest {
+    pub(super) fn withdrawal_id(&self, version: &Value) -> String {
+        // Stable across sorting, filtering, retries and checkpoint replay.
+        let digest = outline_version(&json!([version, self]).to_string());
+        let suffix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}#{suffix}", self.article)
+    }
+
     fn unqualified(&self) -> bool {
         self.path.is_none() && self.lines.is_none() && self.anchor.is_none()
     }
@@ -178,28 +185,42 @@ impl OutlineReview {
         // Resolve against the original set so list order cannot turn an
         // ambiguous withdrawal into a unique match.
         let mut removed = BTreeSet::new();
+        let version = json!(self.base);
         for withdrawal in &self.withdraw {
-            let item = &withdrawal.request();
-            let shorthand = item.unqualified() && !pending.contains(item);
+            let (id, item) = match withdrawal {
+                Withdrawal::Located(located) => (located.id.as_ref(), Some(located.request())),
+                Withdrawal::ById { id, .. } => (Some(id), None),
+            };
             let mut candidates = pending.iter().filter(|r| {
-                r.article == item.article && r.symbol == item.symbol && (shorthand || *r == item)
+                if let Some(id) = id {
+                    // An echoed locator may narrow the selection but cannot
+                    // override a stale ID or contradict the pinned request.
+                    return r.withdrawal_id(&version) == *id && item.as_ref().is_none_or(|echo| {
+                        echo.article == r.article && echo.symbol == r.symbol
+                            && (echo.path.is_none() || echo.path == r.path)
+                            && (echo.lines.is_none() || echo.lines == r.lines)
+                            && (echo.anchor.is_none() || echo.anchor == r.anchor)
+                    });
+                }
+                let Some(item) = &item else { return false };
+                if pending.contains(item) {
+                    return *r == item;
+                }
+                // Legacy shorthand must resolve uniquely in the original set.
+                r.article == item.article && r.symbol == item.symbol
+                    && item.lines.is_none() && item.anchor.is_none()
+                    && (item.path.is_none() || item.path == r.path)
             });
             let Some(found) = candidates.next() else {
-                return Err(format!(
-                    "{} 的 {} 不在当前草稿待补证清单中",
-                    item.article, item.symbol
-                ));
+                return Err("withdraw 不在当前草稿待补证清单中，请使用对应的 id".into());
             };
             if candidates.next().is_some()
                 || !removed.insert(found.clone())
                 || self.requests.contains(found)
-                || (item.unqualified()
-                    && self
-                        .requests
-                        .iter()
-                        .any(|r| r.article == item.article && r.symbol == item.symbol))
+                || (id.is_none() && item.as_ref().is_some_and(EvidenceRequest::unqualified)
+                    && self.requests.iter().any(|r| r.article == found.article && r.symbol == found.symbol))
             {
-                return Err("withdraw 请逐项复制 $supplement_pending 的定位字段，不能重复、含糊或同时重提同一请求".into());
+                return Err("withdraw 请使用 $supplement_pending 的 id，不能重复、含糊或同时重提同一请求".into());
             }
         }
         pending.retain(|r| !removed.contains(r));

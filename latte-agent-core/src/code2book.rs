@@ -319,7 +319,9 @@ pub(crate) struct EvidenceInventory(BTreeMap<String, Vec<Source>>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Withdrawal {
+struct LocatedWithdrawal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     article: String,
     symbol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +333,14 @@ struct Withdrawal {
     reason: String,
 }
 
-impl Withdrawal {
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Withdrawal {
+    ById { id: String, reason: String },
+    Located(LocatedWithdrawal),
+}
+
+impl LocatedWithdrawal {
     fn request(&self) -> EvidenceRequest {
         EvidenceRequest {
             article: self.article.clone(),
@@ -646,7 +655,7 @@ fn number_excerpts(value: &mut Value) {
 pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> String {
     decode::<BTreeMap<String, Value>>(raw)
         .and_then(|mut evidence| {
-            evidence.remove("$supplement_version");
+            let version = evidence.remove("$supplement_version");
             evidence.remove("$supplement_review");
             evidence.remove("$supplement_requests");
             evidence.remove("$neighbor_bytes");
@@ -675,6 +684,15 @@ pub(crate) fn evidence_for_review(raw: &str, targets: Option<&[String]>) -> Stri
                 for field in ["$supplemental", "$supplement_unresolved"] {
                     if let Some(by_article) = evidence.get_mut(field).and_then(Value::as_object_mut) {
                         by_article.retain(|article, _| keys.contains(article));
+                    }
+                }
+            }
+            // IDs belong only to the scoped reviewer view. Persist the original
+            // locators so old checkpoints and evidence consumers stay compatible.
+            if let (Some(version), Some(items)) = (version, evidence.get_mut("$supplement_pending").and_then(Value::as_array_mut)) {
+                for item in items {
+                    if let Ok(request) = serde_json::from_value::<EvidenceRequest>(item.clone()) {
+                        item["id"] = json!(request.withdrawal_id(&version));
                     }
                 }
             }
@@ -1120,13 +1138,25 @@ fn parse_review(
         return Err(format!("单轮取证请求过多，去重后有 {} 条，最多 {MAX_EVIDENCE_REQUESTS} 条。请优先提交阻断结论的请求", requests.len()));
     }
     let mut withdrawn = BTreeSet::new();
+    let mut ids = BTreeSet::new();
     for withdrawal in &withdraw {
+        let withdrawal = match withdrawal {
+            Withdrawal::ById { id, reason } => {
+                if !id.split_once('#').is_some_and(|(article, _)| in_review(article))
+                    || reason.trim().is_empty() || !ids.insert(id)
+                {
+                    return Err("withdraw 的 id 超出审阅范围、重复或缺少理由".into());
+                }
+                continue;
+            }
+            Withdrawal::Located(item) => item,
+        };
         let item = withdrawal.request();
         if !in_review(&item.article)
             || !identifier(&item.symbol)
             || withdrawal.reason.trim().is_empty()
             || requests.contains(&item)
-            || !withdrawn.insert(item)
+            || !withdrawn.insert((item, &withdrawal.id))
         {
             return Err(
                 "withdraw 必须逐项说明撤销理由，不能重复、超出范围或同时提交同一请求".into(),
@@ -1834,7 +1864,7 @@ pub(crate) fn validate_outline_approval_evidence(
     if let Some(ledger) = &review.ledger {
         if let Some(key) = pending.iter().map(|r| &r.article).find(|key| ledger.approved(key)) {
             let missing: Vec<_> = pending.iter().filter(|r| &r.article == key).collect();
-            return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过。误提时逐项复制到 withdraw 并添加 reason，口头撤销无效，否则提交 need_evidence 或 revise：{}", json!(missing)));
+            return Err(format!("文章 {key} 仍有未解决的取证请求，不能标记通过。误提时在 withdraw 中逐项提交 $supplement_pending 的 id 和 reason，否则提交 need_evidence 或 revise：{}", json!(missing)));
         }
     }
     if review.needs_evidence() && review.withdraw.is_empty() {
@@ -1862,7 +1892,7 @@ pub(crate) fn validate_outline_approval_evidence(
     }
     let missing = compact(&pending)?;
     Err(format!(
-        "当前草稿仍有阻断性补证未取得（{missing}），请补取缺失行段；误提时用 withdraw 复制对应请求并说明原因，或用 revise 修订相应篇目"
+        "当前草稿仍有阻断性补证未取得（{missing}），请补取缺失行段；误提时在 withdraw 中提交对应 id 和 reason，或用 revise 修订相应篇目"
     ))
 }
 
@@ -6334,7 +6364,41 @@ mod outline_repair_tests {
             assert!(check(json!([first,first])).is_err());
             assert!(check(json!([first,second])).is_ok());
             let view: Value = decode(&evidence_for_review(&evidence.to_string(), Some(&["purge".into()]))).unwrap();
-            assert_eq!(view["$supplement_pending"], json!([request(10), request(11)]));
+            let pending = &view["$supplement_pending"];
+            assert_eq!(pending[0]["lines"], request(10)["lines"]);
+            assert_eq!(pending[1]["lines"], request(11)["lines"]);
+            let by_id = |i: usize| json!({"id":pending[i]["id"],"reason":"误提"});
+            assert_ne!(by_id(0), by_id(1));
+            assert!(check(json!([by_id(1), by_id(0)])).is_ok());
+            let mut echoed = by_id(0);
+            echoed["article"] = json!("purge");
+            echoed["symbol"] = json!("pac_purge");
+            assert!(check(json!([echoed, by_id(1)])).is_ok());
+            echoed["path"] = json!("src/other.c");
+            assert!(check(json!([echoed, by_id(1)])).is_err());
+            assert!(check(json!([by_id(0), first, second])).is_err());
+            assert!(check(json!([by_id(0), by_id(0)])).is_err());
+            assert!(check(json!([by_id(0)])).is_err());
+            let path_only = json!({"article":"purge","symbol":"pac_purge","path":"src/pac.c","reason":"误提"});
+            assert!(check(json!([path_only, second])).is_err());
+            let mut single = evidence.clone();
+            single["$supplement_pending"] = json!([request(10)]);
+            let validate = |items: Value| {
+                let receipt = json!({"status":"pass","reason":"核实","withdraw":items});
+                let bound = bind_outline_review(&receipt.to_string(), &draft)?;
+                validate_outline_approval_evidence(&draft, &bound, Some(&single.to_string()))
+            };
+            assert!(validate(json!([path_only])).is_ok());
+            assert!(validate(json!([by_id(0)])).is_ok());
+            assert!(validate(json!([by_id(1)])).is_err());
+            let mut wrong = path_only.clone();
+            wrong["path"] = json!("src/other.c");
+            assert!(validate(json!([wrong])).is_err());
+            let mut stale = single.clone();
+            stale["$supplement_version"] = json!(outline_version("other draft"));
+            let old: Value = decode(&evidence_for_review(&stale.to_string(), None)).unwrap();
+            let id = &old["$supplement_pending"][0]["id"];
+            assert!(validate(json!([{"id":id,"reason":"误提"}])).is_err());
         }
     }
 
