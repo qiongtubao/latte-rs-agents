@@ -149,7 +149,9 @@ impl Candidate {
             Some(articles)
         }
         let changes = rows(incoming, keys)?;
-        if changes.is_empty() || changes.len() >= keys.len() { return None; }
+        if changes.is_empty() || (keys.len() > 1 && changes.len() >= keys.len()) {
+            return None;
+        }
         let mut articles = rows(self.value.as_ref()?, keys)?.clone();
         for change in changes {
             let Some(row) = articles.iter_mut().find(|row| row["key"] == change["key"]) else {

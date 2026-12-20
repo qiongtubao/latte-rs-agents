@@ -9,6 +9,34 @@ use std::sync::atomic::AtomicU32;
 pub(crate) const NAME: &str = "structured_output";
 pub(crate) type RecordDecoder = Arc<dyn Fn(&[Value]) -> Result<Value, Rejection> + Send + Sync>;
 
+// A scoped reviewer may receive one complete article patch per line.
+// Accept only distinct in-scope keys and no sibling operations. Stage and
+// validate the combined result once, so a bad line cannot partially apply.
+fn article_lines(text: &str, keys: &[String]) -> Option<Value> {
+    let mut articles = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if articles.len() >= keys.len() {
+            return None;
+        }
+        let mut envelope: Value = serde_json::from_str(line).ok()?;
+        if envelope.as_object()?.len() != 1 {
+            return None;
+        }
+        let rows = envelope.get_mut("articles")?.as_array_mut()?;
+        if rows.len() != 1 {
+            return None;
+        }
+        let row = rows.pop()?;
+        let key = row.get("key")?.as_str()?;
+        if !keys.iter().any(|k| k == key) || !seen.insert(key.to_owned()) {
+            return None;
+        }
+        articles.push(row);
+    }
+    (articles.len() > 1).then(|| json!({"articles":articles}))
+}
+
 // Keep a malformed line at its original index for atomic JSON Pointer edits.
 // A complete legacy object remains on the existing submission path.
 fn record_batch(raw: &str) -> Option<Value> {
@@ -468,6 +496,16 @@ impl Session {
                 value = Some(v);
             }
         }
+        if value.is_none() && !native {
+            if let Some(batch) = self
+                .correction_keys
+                .as_deref()
+                .and_then(|keys| article_lines(&text, keys))
+            {
+                text = batch.to_string();
+                value = Some(batch);
+            }
+        }
         if value.is_none() && self.record_decoder.is_some() {
             value = record_batch(&text);
         }
@@ -489,8 +527,17 @@ impl Session {
         if patch.is_none() {
             if let (Some(keys), Some(incoming)) = (&self.correction_keys, &mut value) {
                 if let Some(merged) = self.candidate.merge_article_correction(keys, incoming) {
-                    text = merged.to_string();
-                    *incoming = merged;
+                    // A single key may be a complete replacement or just the
+                    // missing fields. Prefer a valid standalone submission.
+                    if keys.len() > 1
+                        || self
+                            .extra
+                            .as_ref()
+                            .is_some_and(|check| check(&text).is_err())
+                    {
+                        text = merged.to_string();
+                        *incoming = merged;
+                    }
                 }
             }
         }
@@ -873,6 +920,58 @@ mod tests {
     }
 
     #[test]
+    fn scoped_article_lines_are_atomic_and_bounded_by_review_keys() {
+        let mut output = session("");
+        let keys = vec!["a".into(), "b".into()];
+        output.correction_keys = Some(keys.clone());
+        let a = r#"{"articles":[{"key":"a","question":"问题"}]}"#;
+        let b = r#"{"articles":[{"key":"b","title":"标题"}]}"#;
+        let text = format!("{a}\n{b}");
+        let result = output.submit(&text, false).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["articles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for bad in [
+            a,
+            "bad",
+            r#"{"articles":[{"key":"c"}]}"#,
+            r#"{"articles":[{"key":"b"}],"layout":[]}"#,
+        ] {
+            assert!(article_lines(&format!("{a}\n{bad}"), &keys).is_none());
+        }
+    }
+
+    #[test]
+    fn single_article_retry_merges_missing_fields_but_prefers_valid_replacements() {
+        let mut output = session("");
+        output.correction_keys = Some(vec!["entry".into()]);
+        output.extra = Some(Arc::new(|text| {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let row = &v["articles"][0];
+            if row["key"] != "entry" || row["source"].is_null() || row["question"].is_null() {
+                return Err("missing required fields".to_string().into());
+            }
+            Ok(())
+        }));
+        let original = json!({"articles":[{"key":"entry","source":{"start":3},"coverage":{"observe":"观察"}}]});
+        assert!(output.submit(&original.to_string(), false).is_err());
+        let delta = json!({"articles":[{"key":"entry","question":"问题"}]});
+        let accepted: Value =
+            serde_json::from_str(&output.submit(&delta.to_string(), false).unwrap()).unwrap();
+        let mut expected = original.clone();
+        expected["articles"][0]["question"] = json!("问题");
+        assert_eq!(accepted, expected);
+        let full = json!({"articles":[{"key":"entry","question":"更正","source":{"start":4}}]});
+        let accepted: Value =
+            serde_json::from_str(&output.submit(&full.to_string(), false).unwrap()).unwrap();
+        assert_eq!(accepted, full);
+    }
+
+    #[test]
     fn scoped_review_correction_rechecks_all_articles_and_preserves_sibling_fields() {
         let mut output = session("");
         output.correction_keys = Some((0..8).map(|i| format!("p{i}")).collect());
@@ -1000,7 +1099,7 @@ mod tests {
         let batch = r#"{"record":"plan","title":"书名","promise":"跟踪请求"}
 {"record":"part","title":"起步","goal":"验证过程"}
 {"record":"chapter","key":"first","title":"入口","goal":"了解分配"}
-{"record":"article","key":"a","title":"入口","question":"指针->字段","source":{"path":"a.c","symbol":"a","start":1,"end":25},"supporting_sources":[{"path":"b.c","symbol":"b","start":1,"end":30}],"stages":["entry","branch"]}
+{"record":"article","key":"a","title":"入口","question":"指针<字段>","source":{"path":"a.c","symbol":"a","start":1,"end":25},"supporting_sources":[{"path":"b.c","symbol":"b","start":1,"end":30}],"stages":["entry","branch"]}
 {"record":"chapter","key":"second","title":"出口","goal":"了解释放"}
 {"record":"article","key":"b","title":"出口","question":"怎样释放","after":["a"],"source":{"path":"c.c","symbol":"c","start":1,"end":38},"stages":["state","result"]}
 {"record":"end"}"#;

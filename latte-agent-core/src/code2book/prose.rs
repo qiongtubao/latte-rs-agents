@@ -75,7 +75,8 @@ impl OutlineReview {
             return Ok(vec![]);
         };
         let needs_source = self.issues.iter().any(|i| i.target.ends_with(".source"));
-        if (keys.len() <= 3 && !needs_source)
+        if keys.len() == 1
+            || (keys.len() <= 3 && !needs_source)
             || self.issues.is_empty()
             || self.base != outline_version(draft)
         {

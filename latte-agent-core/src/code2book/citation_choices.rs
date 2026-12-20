@@ -178,10 +178,11 @@ pub(super) fn normalize_plan_sources(
     let mut candidate = Vec::new();
     for source in sources() {
         let spans = if source.end.saturating_sub(source.start) >= MAX_EXCERPT {
-            let Some(spans) = definition_excerpts(cwd, survey, source, &names) else {
-                return;
-            };
-            spans
+            // Partial ranges are explicit selections. Preserve every line
+            // and commit only if the entire article still fits and verifies.
+            definition_excerpts(cwd, survey, source, &names).unwrap_or_else(|| {
+                supporting_windows(cwd, survey, source.clone(), MAX_SUPPORTING_SOURCES + 1)
+            })
         } else {
             vec![source.clone()]
         };
@@ -237,8 +238,15 @@ pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String
     let Some(id) = value.get("cite") else {
         return Ok(());
     };
+    // A quoted canonical decimal names the same graph choice. Never
+    // coerce signs, leading zeroes, fractions or whitespace.
     let source = id
         .as_u64()
+        .or_else(|| {
+            let digits = id.as_str()?;
+            let n = digits.parse::<u64>().ok()?;
+            (n.to_string() == digits).then_some(n)
+        })
         .and_then(|n| usize::try_from(n).ok())
         .and_then(|n| n.checked_sub(1).and_then(|i| choices.get(i)));
     let Some(source) = source else {
@@ -334,6 +342,24 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, (1..=end).collect::<Vec<_>>());
+        let mut selected: Article = serde_json::from_value(raw.clone()).unwrap();
+        selected.supporting_sources.clear();
+        selected.source.start = 7;
+        selected.source.end = 47;
+        run(&mut selected);
+        assert_eq!((selected.source.start, selected.source.end), (7, 30));
+        assert_eq!(selected.supporting_sources.len(), 1);
+        assert_eq!(
+            (
+                selected.supporting_sources[0].start,
+                selected.supporting_sources[0].end
+            ),
+            (31, 47)
+        );
+        let once = json!(selected);
+        run(&mut selected);
+        assert_eq!(json!(selected), once);
+
         let mut partial: Article = serde_json::from_value(raw).unwrap();
         partial.source.start = 2;
         let before = json!(partial);
@@ -410,13 +436,19 @@ mod tests {
         assert!(records::decoder(&survey).unwrap()(&rows).is_err());
         rows[3]["source"] = json!({"cite":2,"path":"a.c","symbol":"entry","start":38,"end":61});
         assert_eq!(decode_plan(&rows).unwrap(), plan);
+        rows[3]["source"] = json!({"cite":"2"});
+        assert_eq!(decode_plan(&rows).unwrap(), plan);
         for invalid in [
             json!({"cite":2,"path":"b.c"}),
             json!({"cite":2,"symbol":"other"}),
             json!({"cite":2,"definition":{}}),
             json!({"cite":99}),
             json!({"cite":0}),
-            json!({"cite":"1"}),
+            json!({"cite":"01"}),
+            json!({"cite":" 1"}),
+            json!({"cite":"+1"}),
+            json!({"cite":"1.0"}),
+            json!({"cite":"99"}),
             json!({"cite":1,"end":500}),
         ] {
             rows[3]["source"] = invalid;

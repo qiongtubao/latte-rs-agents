@@ -1005,23 +1005,17 @@ impl Gaps {
         if targets.next().is_some() || indexed_definition(survey, source).is_none() {
             return None;
         }
-        let route = survey.route.as_ref()?;
-        if route
-            .unresolved
-            .contains(&format!("{} -> {target}", source.symbol))
-        {
-            return None;
-        }
-        let defs = indexed_definitions(survey);
-        let sites = call_sites(&defs, &source.symbol, target);
-        let [(path, line)] = sites.as_slice() else {
-            return None;
-        };
-        if source.path != *path || *line < source.start || *line > source.end {
-            return None;
-        }
-        let call = verified_plan_call(cwd, survey, path, &source.symbol, target, *line)?;
-        if call.end > source.end {
+        // A repeated call is unambiguous only when every occurrence fits
+        // inside the submitted range and the same verified excerpt.
+        let call = verified_call_window(
+            cwd,
+            survey,
+            &indexed_definitions(survey),
+            &source.path,
+            &source.symbol,
+            std::iter::once(target.as_str()),
+        )?;
+        if call.start < source.start || call.end > source.end {
             return None;
         }
         let mut source = source.clone();
@@ -1372,6 +1366,64 @@ fn call_sites<'a>(
     sites
 }
 
+// A setup chapter can introduce a different operation (configuration, for
+// example). It must form a connected reading path, be required by the next
+// chapter and contain no evidence from the promised entry path. Derive this
+// boundary again on review and replay, including edits to dependencies.
+fn route_start(
+    outline: &Outline,
+    articles: &[&Article],
+    groups: &[&Group],
+    definitions: &Definitions<'_>,
+) -> usize {
+    let Some(setup) = outline.parts.first().and_then(|p| p.chapters.first()) else {
+        return 0;
+    };
+    let n = setup.articles.len();
+    let Some(entry) = articles.get(n) else {
+        return 0;
+    };
+    if n == 0
+        || !articles[..n]
+            .iter()
+            .map(|a| &a.key)
+            .eq(setup.articles.iter().map(|a| &a.key))
+    {
+        return 0;
+    }
+    let mut prior = HashSet::new();
+    for a in &articles[..=n] {
+        if !prior.is_empty() && !a.after.iter().any(|key| prior.contains(key)) {
+            return 0;
+        }
+        prior.insert(&a.key);
+    }
+    let mut found = false;
+    for group in groups {
+        let Some(caller) = &group.entry else { continue };
+        if articles[..n].iter().flat_map(|a| sources(a)).any(|s| {
+            group
+                .edges
+                .iter()
+                .flatten()
+                .any(|symbol| symbol == &s.symbol)
+        }) {
+            return 0;
+        }
+        for [name, callee] in &group.edges {
+            if name != caller {
+                continue;
+            }
+            let sites = call_sites(definitions, caller, callee);
+            if sites.len() != 1 || !cites_call(entry, caller, &sites) {
+                return 0;
+            }
+            found = true;
+        }
+    }
+    if found { n } else { 0 }
+}
+
 // The outline is already structurally valid. Move complete units, preserving
 // membership and every dependency. No experiment batch has been issued yet.
 pub(super) fn order_plan_entry(
@@ -1424,6 +1476,14 @@ pub(super) fn order_plan_entry(
         }
     }
     if let &[(p, c, a)] = owners.as_slice() {
+        let articles: Vec<_> = outline_articles(outline).collect();
+        let start = route_start(outline, &articles, &route.promised(&text), &definitions);
+        if start > 0
+            && covers(articles[start])
+            && stages[&articles[start].key].iter().any(|s| s == "entry")
+        {
+            return Ok(());
+        }
         outline.parts[..=p].rotate_right(1);
         let chapters = &mut outline.parts[0].chapters;
         chapters[..=c].rotate_right(1);
@@ -1635,7 +1695,8 @@ pub(super) fn reserve_fixed_branches(
             }
         }
     }
-    // Process constrained owners first. A non-first entry is redundant;
+    let start = route_start(outline, &articles, &route.promised(&text), &definitions);
+    // Keep both the setup and the main route entry labels.
     // a state/result pair has a choice only if another owner keeps one.
     let mut ordered: Vec<_> = required.into_iter().collect();
     ordered.sort_by_key(|&i| {
@@ -1648,7 +1709,7 @@ pub(super) fn reserve_fixed_branches(
         let labels = &candidate[key];
         let mut next = labels.clone();
         if labels.len() == 2 {
-            let remove = labels.iter().position(|s| i != 0 && s == "entry")
+            let remove = labels.iter().position(|s| i != 0 && i != start && s == "entry")
                 .or_else(|| labels.iter().position(|s| s != "entry"
                     && candidate.iter().any(|(other, values)| other != key && values.contains(s))))
                 .ok_or_else(|| format!("文章 {key} 的固定对照必须包含 branch，保留首篇 entry 及全书唯一阶段后无空位，请调整目录中的阶段分配"))?;
@@ -1864,12 +1925,12 @@ pub(super) fn allocate_plan_calls(
                 _ => continue,
             };
             let mut candidates = Vec::new();
-            for (i, article) in
-                articles
-                    .iter()
-                    .enumerate()
-                    .take(if entry { 1 } else { articles.len() })
-            {
+            // The first article may teach setup. Resolve an entry's
+            // evidence before testing whether its owner can move forward.
+            for (i, article) in articles.iter().enumerate() {
+                if entry && !stages[&article.key].iter().any(|label| label == "entry") {
+                    continue;
+                }
                 let primary = &article.source;
                 // Use only submitted evidence. An explicitly named edge with
                 // a verified predecessor can disambiguate several chapters
@@ -1918,6 +1979,22 @@ pub(super) fn allocate_plan_calls(
                     1
                 } else if primary.symbol == *callee && Some(primary.path.as_str()) == callee_path {
                     2
+                } else if entry
+                    && stages[&article.key].iter().any(|label| label == "entry")
+                    && article
+                        .supporting_sources
+                        .iter()
+                        .any(|s| s.symbol == *callee && Some(s.path.as_str()) == callee_path)
+                    && {
+                        let title = tokens(&article.title);
+                        (named_caller || title.contains(caller.as_str()))
+                            && (named_callee || title.contains(callee.as_str()))
+                    }
+                {
+                    // The declared entry explicitly names the edge and cites
+                    // its target. Bind the pinned call even if another excerpt
+                    // was submitted first. Never remove the writer's sources.
+                    2
                 } else if from_parent {
                     3
                 } else if comparison
@@ -1950,7 +2027,7 @@ pub(super) fn allocate_plan_calls(
                 } else {
                     continue;
                 };
-                candidates.push((rank, i));
+                candidates.push(((entry && i != 0, rank), i));
             }
             candidates.sort_unstable();
             let Some(&(rank, owner)) = candidates.first() else {
@@ -2276,7 +2353,9 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
             ));
         }
     }
-    for group in route.promised(&text) {
+    let groups = route.promised(&text);
+    let start = route_start(outline, &articles, &groups, &definitions);
+    for group in groups {
         let mut reported_contrast = false;
         let mut reported_fields = BTreeSet::new();
         for [name, callee] in &group.edges {
@@ -2290,9 +2369,9 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
             let compare = group.compare.as_ref() == Some(name);
             let mut cited = Vec::new();
             let mut errors = Vec::new();
-            let accepted = articles
+            let candidates = if first { &articles[start..articles.len().min(start + 1)] } else { &articles };
+            let accepted = candidates
                 .iter()
-                .take(if first { 1 } else { articles.len() })
                 .any(|a| {
                     if !cites_call(a, name, &sites) {
                         return false;
@@ -2310,7 +2389,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                 });
             // Once the first article owns the pinned entry call, inserting
             // another article ahead of it would reopen that call gap.
-            if let Some(article) = articles.first().filter(|article| {
+            if let Some(article) = candidates.first().filter(|article| {
                 first
                     && accepted
                     && article
@@ -2323,7 +2402,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                 }
                 report.edits.insert(article.key.clone());
                 report.messages.push(format!(
-                    "第一篇 {} 已引用 {name} 的入口调用点，需在 coverage.stages 中包含 entry",
+                    "主流程第一篇 {} 已引用 {name} 的入口调用点，需在 coverage.stages 中包含 entry",
                     article.key
                 ));
             }
@@ -2375,7 +2454,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                         .issues
                         .insert(Gap::Call(name.clone(), callee.clone()));
                     report.missing.insert(name.clone());
-                    for article in articles.iter().take(if first { 1 } else { articles.len() }) {
+                    for article in candidates {
                         if first || sources(article).any(|s| s.symbol == *name) {
                             report.allow_source_edit(article);
                         }
@@ -2389,7 +2468,7 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
                                 }));
                             }
                             report.messages.push(format!(
-                                "入口必须位于全书首篇。可修改 {} 并增补入口引文，同步调整标题、问题与实验以讲清入口。若原篇主题不同，优先插入独立入口篇，coverage.stages 用 [\"entry\"]，不需要对照实验。入口引文可用 {}。",
+                                "入口必须位于主流程首篇。可修改 {} 并增补入口引文，同步调整标题、问题与实验以讲清入口。若原篇主题不同，优先插入独立入口篇，coverage.stages 用 [\"entry\"]，不需要对照实验。入口引文可用 {}。",
                                 article.key,
                                 json!({"path":path, "symbol":name, "start":line,"end":line})
                             ));
@@ -3927,6 +4006,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn later_comparison_is_not_a_prerequisite_of_its_own_example() {
+        let dir = fixture();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("f1.rs"), "fn step1() {\n step2();\n step5();\n}").unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qam",
+                "Comparison",
+            ],
+        )
+        .unwrap();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups = serde_json::from_value(json!([{
+            "terms":["main"],"edges":[["step1","step2"],["step1","step5"],["step2","step3"],["step3","step4"]]
+        }])).unwrap();
+        let run = |last_line| {
+            let mut example = article("example", 3, &["state"]);
+            example["source"]["end"] = json!(2);
+            example["after"] = json!(["start"]);
+            let mut comparison = article("compare", 1, &["branch"]);
+            comparison["coverage"]["contrast"] = json!({"condition":"另一侧","observe":"观察变化"});
+            comparison["after"] = json!(["example"]);
+            comparison["source"]["end"] = json!(last_line);
+            let mut outline: Outline = serde_json::from_value(json!({"title":"main","promise":"跟踪请求",
+                "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+                "articles":[article("start",0,&["entry"]),example,comparison]}]}]})).unwrap();
+            let mut middle = article("middle", 2, &["state"]);
+            middle["source"]["end"] = json!(2);
+            let mut items: Vec<Insertion> =
+                serde_json::from_value(json!([{"article":middle}])).unwrap();
+            placement::schedule(cwd, &s, &mut outline, &mut items)?;
+            assert_eq!(
+                outline_articles(&outline).last().unwrap().after,
+                ["example"]
+            );
+            Ok::<_, String>(items.remove(0).article)
+        };
+        assert_eq!(run(3).unwrap().after, ["start"]);
+        assert!(run(2).is_err());
+    }
+
+    #[tokio::test]
+    async fn isolated_branch_needs_a_unique_verified_prerequisite() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups = serde_json::from_value(json!([
+            {"terms":["main"],"edges":[["main","step1"],["step3","step4"]]},
+            {"terms":["optional"],"requires":"main","edges":[["step7","step8"]]}
+        ]))
+        .unwrap();
+        let page = |key: &str, i| {
+            let mut a = article(key, i, &["state"]);
+            if i > 0 {
+                a["source"]["end"] = json!(2);
+            }
+            a
+        };
+        let run = |last| {
+            let mut outline: Outline = serde_json::from_value(json!({"title":"main optional","promise":"跟踪请求",
+                "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+                "articles":[page("start",0),page("end",last)]}]}]})).unwrap();
+            let mut items: Vec<Insertion> =
+                serde_json::from_value(json!([{"article":page("extra",7)}])).unwrap();
+            placement::schedule(cwd, &s, &mut outline, &mut items)?;
+            Ok::<_, String>(items.remove(0).article)
+        };
+        assert_eq!(run(5).unwrap().after, ["start"]);
+        assert!(run(3).is_err());
+    }
+
+    #[tokio::test]
     async fn graph_orders_content_only_insertions_and_preserves_writing_dependencies() {
         let dir = fixture();
         let cwd = dir.path();
@@ -4392,6 +4551,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_call_focus_preserves_every_site_or_declines() {
+        let repo = fixture();
+        let cwd = repo.path();
+        let body = format!(
+            "fn step8() {{\n{}    step9();\n{}    step9();\n}}\n",
+            "    // padding\n".repeat(26),
+            "    // retry\n".repeat(10),
+        );
+        std::fs::write(cwd.join("f8.rs"), body).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qam",
+                "Repeated call",
+            ],
+        )
+        .unwrap();
+        let s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let mut gaps = Gaps::default();
+        gaps.issues
+            .insert(Gap::Call("step8".into(), "step9".into()));
+        let mut source: Source =
+            serde_json::from_value(article("open", 8, &[])["source"].clone()).unwrap();
+        source.end = 38;
+        gaps.focus_call(cwd, &s, &mut source);
+        assert_eq!((source.start, source.end), (1, 38));
+        source.end = 40;
+        gaps.focus_call(cwd, &s, &mut source);
+        assert!(source.start <= 28 && source.end >= 39 && source.end - source.start < MAX_EXCERPT);
+    }
+
+    #[tokio::test]
     async fn gap_excerpt_requires_one_pinned_call_inside_the_submitted_range() {
         let repo = fixture();
         let cwd = repo.path();
@@ -4578,6 +4776,35 @@ mod tests {
             {"title":"路径","goal":"跟踪","chapters":[{"key":"rest","title":"收尾","goal":"复现",
             "articles":[article("finish",2,&["result"])]},{"key":"start","title":"入口","goal":"跟踪",
             "articles":[article("open",0,&["entry"])]}]}]});
+        let mut later: Outline = serde_json::from_value(original.clone()).unwrap();
+        later.parts[1].chapters[1].articles[0].source =
+            serde_json::from_value(article("callee", 1, &[])["source"].clone()).unwrap();
+        allocate_plan_calls(cwd, &s, &mut later, &mut stages.clone());
+        order_plan_entry(cwd, &s, &mut later, &stages).unwrap();
+        let promoted = outline_articles(&later).next().unwrap();
+        assert_eq!(promoted.key, "open");
+        assert_eq!(promoted.supporting_sources[0].symbol, "main");
+
+        let mut named: Outline = serde_json::from_value(original.clone()).unwrap();
+        let first = &mut named.parts[0].chapters[0].articles[0];
+        first
+            .supporting_sources
+            .push(serde_json::from_value(article("callee", 1, &[])["source"].clone()).unwrap());
+        allocate_plan_calls(cwd, &s, &mut named, &mut stages.clone());
+        assert_eq!(
+            named.parts[0].chapters[0].articles[0]
+                .supporting_sources
+                .len(),
+            1
+        );
+        named.parts[0].chapters[0].articles[0].title = "从 main 到 step1".into();
+        allocate_plan_calls(cwd, &s, &mut named, &mut stages.clone());
+        let first = &named.parts[0].chapters[0].articles[0];
+        assert_eq!(first.source.symbol, "step9");
+        assert_eq!(first.supporting_sources[1].symbol, "main");
+        order_plan_entry(cwd, &s, &mut named, &stages).unwrap();
+        assert_eq!(named.parts[0].title, "开始");
+
         let run = |o: &mut Outline| order_plan_entry(cwd, &s, o, &stages);
         let mut independent: Outline = serde_json::from_value(original.clone()).unwrap();
         run(&mut independent).unwrap();
@@ -4590,6 +4817,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["open", "finish", "control"]
         );
+
+        // A connected setup chapter is a genuine prerequisite. Neither
+        // move the entry across it nor lose this boundary on final review.
+        let mut prepared: Outline = serde_json::from_value(original.clone()).unwrap();
+        prepared.parts[1].chapters.swap(0, 1);
+        let entry = &mut prepared.parts[1].chapters[0].articles[0];
+        entry.after = vec!["control".into()];
+        entry.write_after = Some(entry.after.clone());
+        let before = json!(prepared);
+        run(&mut prepared).unwrap();
+        assert_eq!(json!(prepared), before);
+        check(&s, &prepared).unwrap();
+        let mut missing: Outline = serde_json::from_value(before.clone()).unwrap();
+        missing.parts[1].chapters[0].articles[0]
+            .coverage
+            .as_mut()
+            .unwrap()
+            .stages = vec!["state".into()];
+        assert!(check(&s, &missing).unwrap_err().contains("entry"));
+        let mut unrelated: Outline = serde_json::from_value(before).unwrap();
+        unrelated.parts[1].chapters[0].articles[0].after.clear();
+        assert!(run(&mut unrelated).is_err());
+        assert!(check(&s, &unrelated).is_err());
+        let mut premature = prepared;
+        premature.parts[0].chapters[0].articles[0].source =
+            serde_json::from_value(article("early", 1, &["entry"])["source"].clone()).unwrap();
+        assert!(run(&mut premature).is_err());
+        assert!(check(&s, &premature).is_err());
 
         for (index, field) in [
             (0, "after"),

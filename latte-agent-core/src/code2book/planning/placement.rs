@@ -105,6 +105,33 @@ pub(in crate::code2book) fn schedule(
             }
         }
     }
+    // A later comparison can cite the caller of an earlier lesson as
+    // well as its alternative branch. If it explicitly depends on that
+    // lesson, it cannot also be a prerequisite for the missing intermediate
+    // step. Discard only that inferred edge, never a submitted dependency.
+    for i in n..all.len() {
+        let Some(next) = upper[i] else { continue };
+        deps[i].retain(|&parent| {
+            if parent >= n || parent <= next || !old[parent].after.contains(&keys[next]) {
+                return true;
+            }
+            if !old[parent]
+                .coverage
+                .as_ref()
+                .is_some_and(|c| c.contrast.is_some() && c.stages.iter().any(|s| s == "branch"))
+            {
+                return true;
+            }
+            let mut incoming = calls[parent]
+                .iter()
+                .filter(|(_, to)| calls[i].iter().any(|(from, _)| to == from));
+            !incoming.all(|(from, to)| {
+                calls[parent]
+                    .iter()
+                    .any(|(other, target)| other == from && target != to)
+            })
+        });
+    }
     // A branch can precede two existing articles, with the earlier one
     // already a prerequisite of the later one. Inherit only the nearest
     // successor's prerequisites, never the successor itself.
@@ -133,6 +160,44 @@ pub(in crate::code2book) fn schedule(
                 .filter(|(_, a)| sources(a).any(|s| s.path == src.path && s.symbol == src.symbol))
                 .map(|(j, _)| j)
                 .collect();
+            // A profile may separate an operation from its optional branch.
+            // Use the explicitly required operation as a reading prerequisite
+            // only when verified edges identify exactly one original article.
+            // This establishes teaching order, never a new call graph edge.
+            if owners.is_empty() && !calls[i].is_empty() {
+                let groups = route.promised(&text);
+                let mut parents = BTreeSet::new();
+                for group in &groups {
+                    let Some(required) = &group.requires else {
+                        continue;
+                    };
+                    if !group
+                        .edges
+                        .iter()
+                        .any(|[from, to]| from == &src.symbol && calls[i].contains(&(from, to)))
+                    {
+                        continue;
+                    }
+                    for base in groups
+                        .iter()
+                        .filter(|g| g.requires.is_none() && g.terms.contains(required))
+                    {
+                        for (j, edges) in calls[..n].iter().enumerate() {
+                            if base
+                                .edges
+                                .iter()
+                                .any(|[from, to]| edges.contains(&(from, to)))
+                            {
+                                parents.insert(j);
+                            }
+                        }
+                    }
+                }
+                if parents.len() == 1 {
+                    deps[i].extend(parents);
+                    continue;
+                }
+            }
             let [owner] = owners.as_slice() else {
                 return Err(format!(
                     "{} 缺少可确定位置的相邻调用或唯一同符号原篇",

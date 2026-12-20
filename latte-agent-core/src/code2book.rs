@@ -2244,7 +2244,7 @@ impl OutlineReview {
         if self.gap_repair.is_some() || self.citation_repair.is_some() || self.approved || self.evidence_only {
             return None;
         }
-        self.article_scope().filter(|keys| keys.len() > 1)
+        self.article_scope().filter(|keys| !keys.is_empty())
     }
 
     fn repair_keys(&self, outline: &Outline) -> Vec<String> {
@@ -2701,6 +2701,16 @@ impl OutlineReview {
                     ) {
                         gaps.focus_call(cwd, survey, source);
                     }
+                }
+                // A supporting list can echo the primary citation. Compare
+                // the effective patch after removing exact duplicates only.
+                if let Some(sources) = &mut edit.supporting_sources {
+                    let primary = edit.source.as_ref().unwrap_or(&article.source);
+                    let mut unique = BTreeSet::new();
+                    sources.retain(|s| {
+                        s.citation() != primary.citation()
+                            && unique.insert((s.path.clone(), s.symbol.clone(), s.start, s.end))
+                    });
                 }
                 edit.title = edit.title.map(outline_prose);
                 edit.question = edit.question.map(outline_prose);
@@ -7091,6 +7101,9 @@ mod outline_repair_tests {
             )
         };
         let updated = revise(&edit, &evidence).unwrap();
+        let mut duplicate = edit.clone();
+        duplicate["articles"][0]["supporting_sources"] = json!([edit["articles"][0]["source"]]);
+        assert_eq!(revise(&duplicate, &evidence).unwrap(), updated);
         // A whole-article echo is common after a retry. Preserve inherited
         // write dependencies without materializing them in the snapshot.
         let mut echoed = edit.clone();

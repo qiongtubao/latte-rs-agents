@@ -144,7 +144,11 @@ fn assemble(
                     articles: Vec::new(),
                 });
             }
-            Record::Article(article) => {
+            Record::Article(mut article) => {
+                if planning {
+                    article.title = outline_prose(plain_inline(&article.title));
+                    article.question = outline_prose(plain_inline(&article.question));
+                }
                 let Some(chapter) = outline.parts.last_mut().and_then(|p| p.chapters.last_mut())
                 else {
                     if issues.is_empty() {
@@ -260,6 +264,15 @@ pub(crate) fn batch_object(text: &str) -> Result<Value, String> {
     }
 }
 
+// Remove paired Markdown delimiters only in display prose. Keep unmatched
+// ticks, fenced code and markup visible to the normal validation path.
+fn plain_inline(text: &str) -> String {
+    if text.contains("``") || text.matches('`').count() % 2 != 0 {
+        return text.to_owned();
+    }
+    text.replace('`', "")
+}
+
 // Models sometimes put contrast beside coverage. Move only unambiguous
 // fields before staging, so patch pointers and persisted responses agree.
 pub(crate) fn normalize_batch(batch: &mut Value) {
@@ -289,6 +302,15 @@ pub(crate) fn normalize_batch(batch: &mut Value) {
         {
             if let Some(id) = fields.remove("contrast_case_id") {
                 fields.get_mut("coverage").unwrap()["contrast"]["case_id"] = id;
+            }
+        }
+        for path in ["/coverage", "/coverage/contrast"] {
+            if let Some(side) = row.pointer_mut(path).and_then(Value::as_object_mut) {
+                for key in ["condition", "observe"] {
+                    if let Some(Value::String(text)) = side.get_mut(key) {
+                        *text = plain_inline(text);
+                    }
+                }
             }
         }
     }
@@ -702,6 +724,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_code_is_plain_prose_only_in_display_fields() {
+        let mut batch = json!({"articles":[{"key":"`id`","coverage":{
+            "condition":"检查 `size > 0`", "observe":"观察 `ptr->field`",
+            "contrast":{"condition":"检查 `<tag>`", "observe":"未闭合 `name"}
+        }}]});
+        normalize_batch(&mut batch);
+        let row = &batch["articles"][0];
+        assert_eq!(row["key"], "`id`");
+        assert_eq!(row["coverage"]["condition"], "检查 size > 0");
+        assert_eq!(row["coverage"]["observe"], "观察 ptr->field");
+        for key in ["condition", "observe"] {
+            assert!(
+                experiment_text_error(row["coverage"]["contrast"][key].as_str().unwrap()).is_some()
+            );
+        }
+        let once = batch.clone();
+        normalize_batch(&mut batch);
+        assert_eq!(batch, once);
+    }
+
+    #[test]
     fn planned_experiments_are_scoped_atomic_and_replayable() {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
@@ -748,7 +791,9 @@ mod tests {
             items.push(item);
         }
         rows.push(json!({"record":"end"}));
+        rows[3]["question"] = json!("如何读取 `ptr->field`？");
         let raw = assemble(&rows, None, &[]).unwrap().to_string();
+        assert!(raw.contains("如何读取 ptr→field？"));
         let mut repeated = rows.clone();
         repeated[5]["stages"] = json!(["branch", "branch"]);
         assert_eq!(assemble(&repeated, None, &[]).unwrap().to_string(), raw);
