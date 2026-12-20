@@ -695,7 +695,35 @@ pub(super) async fn loop_decision(
     review_engine: &Option<Arc<crate::advisor_monitor::AdvisorReviewEngine>>,
     ctx: &WorkflowRunContext,
     topic: &str,
+    after_save: Option<ChatEvent>,
+) -> Result<LoopNav, String> {
+    loop_decision_with_review(
+        wf,
+        step,
+        last_output,
+        ckpt,
+        vars,
+        review_engine,
+        ctx,
+        topic,
+        after_save,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn loop_decision_with_review(
+    wf: &WorkflowDef,
+    step: &WorkflowStepDef,
+    last_output: &str,
+    ckpt: &CheckpointLog,
+    vars: &HashMap<String, String>,
+    review_engine: &Option<Arc<crate::advisor_monitor::AdvisorReviewEngine>>,
+    ctx: &WorkflowRunContext,
+    topic: &str,
     mut after_save: Option<ChatEvent>,
+    baseline: Option<&crate::code2book::article_repair::ReviewBaseline>,
 ) -> Result<LoopNav, String> {
     let Some(cond) = &step.loop_until else {
         return Ok(LoopNav::Advance);
@@ -764,14 +792,18 @@ pub(super) async fn loop_decision(
         return Ok(LoopNav::Advance);
     }
     let metric_prev = previous.metric;
+    let mut fresh_scope = false;
     let metric_now = if wf.name == crate::code2book::ARTICLE_WORKFLOW
         && step.output_key.as_deref() == Some("article_review")
         && step.loop_progress_marker.as_deref() == Some("TARGETS:")
     {
         // Persist the best count across resume. Oscillation (1, 3, 2)
         // cannot earn another pass through the writer.
-        crate::code2book::article_repair::remaining_targets(control, vars)
-            .map(|count| metric_prev.map_or(count, |best| best.min(count)))
+        let remaining = crate::code2book::article_repair::remaining_targets(control, vars);
+        fresh_scope = remaining.zip(metric_prev).is_some_and(|(count, best)| {
+            count == best && baseline.is_some_and(|b| b.fresh_scope(previous.total, best))
+        });
+        remaining.map(|count| metric_prev.map_or(count, |best| best.min(count)))
     } else {
         step.loop_progress_marker
             .as_deref()
@@ -797,7 +829,7 @@ pub(super) async fn loop_decision(
     let extension = step
         .max_iterations_on_progress
         .zip(metric_now.zip(metric_prev))
-        .filter(|(cap, (now, prev))| now < prev && count < (*cap).min(10));
+        .filter(|(cap, (now, prev))| (now < prev || fresh_scope) && count < (*cap).min(10));
     let target = (next.total < limit && (count < max || extension.is_some()))
         .then(|| rework_target_id(step, control));
     persist(next, target)?;
@@ -809,7 +841,7 @@ pub(super) async fn loop_decision(
         ));
     }
     if count >= max {
-        // 仍在收敛（度量严格下降）且未到收敛上限 → 继续返工，不判死。
+        // Keep the same hard ceiling for shrinking and verified new scopes.
         if let Some((cap, (now, prev))) = extension {
             let cap = cap.min(10);
             let target_id = rework_target_id(step, control);
@@ -819,10 +851,14 @@ pub(super) async fn loop_decision(
                 .position(|s| s.id == target_id)
                 .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
             let marker = step.loop_progress_marker.as_deref().unwrap_or("");
+            let reason = if fresh_scope {
+                format!("上轮修订已核验，本轮仅有 {now} 个首次出现的待修字段")
+            } else {
+                format!("「{marker}」{prev} → {now} 仍在收敛")
+            };
             let _ = ctx.event_tx.send(ChatEvent::Status {
                 message: format!(
-                    "↩ 第 {count} 轮返工（已达 max_iterations={max}，但「{marker}」\
-                         {prev} → {now} 仍在收敛，放宽到 {cap} 轮）：跳回 '{target_id}' 重做"
+                    "↩ 第 {count} 轮返工（已达 max_iterations={max}，但{reason}，放宽到 {cap} 轮）：跳回 '{target_id}' 重做"
                 ),
             });
             return Ok(LoopNav::Rework(target_idx));

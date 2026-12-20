@@ -181,9 +181,12 @@ fn field<'a>(draft: &'a Value, key: &str) -> &'a Value {
     }
 }
 
-// Derived only from the last recorded rejection. This is a review aid, never
-// an approval. A replay without the exact rejected snapshot gets full review.
+// Each recorded rejection anchors the next review, never an approval.
+// A replay without the exact rejected snapshot gets full review.
 pub(crate) struct ReviewBaseline {
+    // Rebuilt from the ordered checkpoint receipts, only across exact patches.
+    prior_targets: BTreeSet<String>,
+    prior_rounds: usize,
     repair: Repair,
     material: String,
     feedback: String,
@@ -204,13 +207,36 @@ impl ReviewBaseline {
         if let Some(extra) = &supplement {
             sources.extend(extra.sources().cloned());
         }
+        let mut prior_targets = BTreeSet::new();
+        let mut prior_rounds = 0;
+        if let Some(old) = prior {
+            prior_targets.clone_from(&old.prior_targets);
+            prior_targets.extend(old.repair.scope.iter().cloned());
+            prior_rounds = old.prior_rounds + 1;
+        }
         Some(Self {
+            prior_targets,
+            prior_rounds,
             sources,
             supplement,
             repair,
             material: publication::sha256(vars.get("material")?.as_bytes()),
             feedback: response.chars().take(2400).collect(),
         })
+    }
+
+    // A lateral move is progress only when every prior edit was verified
+    // and no field has resurfaced. Whole-dictionary edits overlap all terms.
+    pub(crate) fn fresh_scope(&self, rounds: usize, best: i64) -> bool {
+        rounds > 0
+            && rounds == self.prior_rounds
+            && i64::try_from(self.repair.scope.len()) == Ok(best)
+            && self.repair.scope.iter().all(|key| {
+                !self.prior_targets.contains(key)
+                    && !(key.starts_with("terms.") && self.prior_targets.contains("terms"))
+                    && !(key == "terms"
+                        && self.prior_targets.iter().any(|k| k.starts_with("terms.")))
+            })
     }
 
     pub(super) fn reviewed_sources(
@@ -447,10 +473,10 @@ impl Repair {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn fixture() -> HashMap<String, String> {
+    pub(crate) fn fixture() -> HashMap<String, String> {
         let text = "根据当前分支判断是否提前返回";
         let draft = json!({"terms":{"指针":"变量地址"},"notes":{"42":text,"43":text},"introduction":text,"explanation":text,
             "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text});
@@ -644,6 +670,22 @@ mod tests {
         let followup = "VERDICT: REJECT\nTARGETS: [\"recap\"]\n核对小结";
         let next = ReviewBaseline::capture(root, &vars, followup, Some(&base)).await.unwrap();
         assert!(next.supplement.is_some());
+        assert!(next.fresh_scope(1, 1));
+        assert!(!next.fresh_scope(2, 1));
+        assert!(!next.fresh_scope(1, 0));
+        let repeated = ReviewBaseline::capture(root, &vars, feedback, Some(&base))
+            .await
+            .unwrap();
+        assert!(!repeated.fresh_scope(1, 2));
+        let mut revised = vars.clone();
+        let mut changed = draft.clone();
+        changed["recap"] = json!("根据条件确认返回分支，条件不满足时释放旧对象。");
+        revised.insert("article_draft".into(), changed.to_string());
+        assert!(next.focus(&revised).is_some());
+        let again = ReviewBaseline::capture(root, &revised, feedback, Some(&next))
+            .await
+            .unwrap();
+        assert!(!again.fresh_scope(2, 2));
         let mut stale = vars.clone();
         stale.get_mut("material").unwrap().push(' ');
         assert!(base.focus(&stale).is_none());
@@ -655,6 +697,7 @@ mod tests {
         assert!(base.focus(&vars).is_none());
         let diverged = ReviewBaseline::capture(root, &vars, followup, Some(&base)).await.unwrap();
         assert!(diverged.supplement.is_none());
+        assert!(!diverged.fresh_scope(1, 1));
     }
 
     #[test]

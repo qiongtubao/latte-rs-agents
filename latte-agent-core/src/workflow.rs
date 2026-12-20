@@ -18412,7 +18412,7 @@ async fn run_workflow_serial(
             // 迭代上限 max_iterations（缺省 3，硬上限 10），耗尽即失败。
             // 判定逻辑抽在 loop_decision，learn_loop 的确定性步
             // （read_confirm/quiz）共用同一套语义，两处改动须同步。
-            match loop_decision(
+            match rework::loop_decision_with_review(
                 wf,
                 step,
                 &last_output,
@@ -18422,6 +18422,7 @@ async fn run_workflow_serial(
                 ctx,
                 topic,
                 after_save,
+                article_baseline.as_ref(),
             )
             .await
             {
@@ -32662,6 +32663,81 @@ max_iterations = 2
             let quality = prompts.last().unwrap();
             assert!(quality.contains("质量第二处") && quality.contains("质量第一处"), "start={start}");
             assert!(!quality.contains("规格新问题"));
+        }
+    }
+
+    #[tokio::test]
+    async fn article_review_replays_fresh_fields_without_exceeding_the_hard_cap() {
+        use crate::code2book::article_repair::ReviewBaseline;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = test_ctx(test_config_at("http://127.0.0.1:1"));
+        ctx.cwd = dir.path().to_owned();
+        let wf: WorkflowDef = toml::from_str(include_str!(
+            "../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let gate = wf.steps.iter().find(|s| s.id == "review").unwrap();
+        let mut log = CheckpointLog::new(&ctx.cwd, "wf-original", &wf.name, "test", vec![], None);
+        let mut vars = crate::code2book::article_repair::tests::fixture();
+        log.record_step("evidence", Some("material"), &vars["material"])
+            .unwrap();
+        let mut baseline = None;
+        for (i, key) in [
+            "answer",
+            "recap",
+            "explanation",
+            "self_check",
+            "introduction",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if i == 2 {
+                let state = load_checkpoint(&ctx.cwd, "wf-original").unwrap();
+                log = CheckpointLog::resume_for_test(&ctx.cwd, "wf-copy", &state);
+                baseline = None;
+                let mut restored = HashMap::new();
+                for (_, output_key, output) in &state.completed {
+                    if let Some(name) = output_key {
+                        if name == "article_review" {
+                            baseline =
+                                ReviewBaseline::capture(&ctx.cwd, &restored, output, baseline.as_ref())
+                                    .await;
+                        }
+                        restored.insert(name.clone(), output.clone());
+                    }
+                }
+            }
+            log.record_step("write", Some("article_draft"), &vars["article_draft"])
+                .unwrap();
+            let feedback = format!("VERDICT: REJECT\nTARGETS: [\"{key}\"]\n核实判断条件");
+            baseline = ReviewBaseline::capture(&ctx.cwd, &vars, &feedback, baseline.as_ref()).await;
+            let decision = rework::loop_decision_with_review(
+                &wf,
+                gate,
+                &feedback,
+                &log,
+                &vars,
+                &None,
+                &ctx,
+                "test",
+                None,
+                baseline.as_ref(),
+            )
+            .await;
+            assert_eq!(log.progress("review").total, i + 1);
+            if i == 4 {
+                assert!(decision.err().unwrap().contains("不可放行"));
+                break;
+            }
+            assert!(
+                matches!(decision, Ok(LoopNav::Rework(_))),
+                "round {}",
+                i + 1
+            );
+            let mut draft: serde_json::Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+            draft[*key] = serde_json::json!(format!("条件成立时立即返回调用者，第{}处。", i + 1));
+            vars.insert("article_draft".into(), draft.to_string());
         }
     }
 
