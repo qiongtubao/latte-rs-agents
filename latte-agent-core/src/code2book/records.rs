@@ -93,7 +93,15 @@ fn assemble(
                     .unwrap()
                     .remove("stages")
                     .unwrap_or(Value::Null);
-                match serde_json::from_value::<Vec<String>>(value) {
+                // Stage labels are a set. An exact repeat conveys no extra
+                // requirement and should not consume a correction attempt.
+                let labels = serde_json::from_value::<Vec<String>>(value).map(|mut list| {
+                    if list.len() == 2 {
+                        list.dedup();
+                    }
+                    list
+                });
+                match labels {
                     Ok(list) if valid_stages(&list) => {
                         stages.insert(key, list);
                     }
@@ -346,6 +354,7 @@ impl Draft {
             &mut CheckedCitations::default(),
         )?;
         planning::allocate_plan_calls(cwd, &survey, &mut plan.outline, &mut plan.stages);
+        planning::order_plan_entry(cwd, &survey, &mut plan.outline, &plan.stages)?;
         Ok(Some(Self {
             plan,
             survey,
@@ -684,6 +693,11 @@ mod tests {
         }
         rows.push(json!({"record":"end"}));
         let raw = assemble(&rows, None, &[]).unwrap().to_string();
+        let mut repeated = rows.clone();
+        repeated[5]["stages"] = json!(["branch", "branch"]);
+        assert_eq!(assemble(&repeated, None, &[]).unwrap().to_string(), raw);
+        repeated[5]["stages"] = json!(["unknown", "unknown"]);
+        assert!(assemble(&repeated, None, &[]).is_err());
         let start = || Draft::start(cwd, &raw, &survey).unwrap().unwrap();
         let mut draft = start();
         draft

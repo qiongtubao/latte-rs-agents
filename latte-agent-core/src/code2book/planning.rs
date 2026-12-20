@@ -1136,6 +1136,103 @@ fn call_sites<'a>(
     sites
 }
 
+// The outline is already structurally valid. Move complete units, preserving
+// membership and every dependency. No experiment batch has been issued yet.
+pub(super) fn order_plan_entry(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    stages: &BTreeMap<String, Vec<String>>,
+) -> Result<(), crate::workflow::revision::Rejection> {
+    use crate::workflow::revision::{Issue, Rejection};
+    let Some(route) = &survey.route else {
+        return Ok(());
+    };
+    let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
+    let definitions = indexed_definitions(survey);
+    let mut required = BTreeMap::new();
+    for group in route.promised(&text) {
+        for [caller, callee] in &group.edges {
+            if group.entry.as_ref() != Some(caller)
+                || route.unresolved.contains(&format!("{caller} -> {callee}"))
+            {
+                continue;
+            }
+            let sites = call_sites(&definitions, caller, callee);
+            let [(path, line)] = sites.as_slice() else {
+                continue;
+            };
+            if let Some(source) = verified_plan_call(cwd, survey, path, caller, callee, *line) {
+                required.insert((caller, callee), source);
+            }
+        }
+    }
+    let covers = |a: &Article| {
+        required
+            .values()
+            .all(|s| cites_call(a, &s.symbol, &[(&s.path, s.start)]))
+    };
+    let first = &outline.parts[0].chapters[0].articles[0];
+    if covers(first) {
+        return Ok(());
+    }
+
+    let mut owners = Vec::new();
+    for (p, part) in outline.parts.iter().enumerate() {
+        for (c, chapter) in part.chapters.iter().enumerate() {
+            for (a, article) in chapter.articles.iter().enumerate() {
+                if stages[&article.key].iter().any(|s| s == "entry") && covers(article) {
+                    owners.push((p, c, a));
+                }
+            }
+        }
+    }
+    if let &[(p, c, a)] = owners.as_slice() {
+        outline.parts[..=p].rotate_right(1);
+        let chapters = &mut outline.parts[0].chapters;
+        chapters[..=c].rotate_right(1);
+        chapters[0].articles[..=a].rotate_right(1);
+
+        let mut earlier = HashSet::new();
+        let mut valid = true;
+        for article in outline_articles(outline) {
+            dependency_errors(article, &earlier, |_, _| valid = false);
+            earlier.insert(&article.key);
+        }
+        if valid {
+            return Ok(());
+        }
+        let chapters = &mut outline.parts[0].chapters;
+        chapters[0].articles[..=a].rotate_left(1);
+        chapters[..=c].rotate_left(1);
+        outline.parts[..=p].rotate_left(1);
+    }
+    let first = &outline.parts[0].chapters[0].articles[0];
+    let missing = required
+        .iter()
+        .filter(|(_, s)| !cites_call(first, &s.symbol, &[(&s.path, s.start)]))
+        .map(|((caller, callee), s)| {
+            format!("{caller} → {callee} ({}:{}–{})", s.path, s.start, s.end)
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    let message = format!("首篇 {} 缺少入口调用 {missing}，无法在保留阅读和写作依赖时唯一确定可前移的入口篇。请保留首篇 key 和依赖，修订首篇主题和引文。",first.key);
+    // plan / part / chapter always precede the first article.
+    let mut fields = vec!["source", "title", "question"];
+    if !first.supporting_sources.is_empty() {
+        fields.push("supporting_sources");
+    }
+    let issues = fields
+        .into_iter()
+        .map(|field| Issue {
+            path: format!("/records/3/{field}"),
+            code: "entry_call".into(),
+            message: message.clone(),
+        })
+        .collect();
+    Err(Rejection { issues, message })
+}
+
 // Bind only graph-proven calls before rendering any experiment prompt. Work
 // from the submitted citations so an inferred edge cannot create a
 // new owner for the next edge. Never evict a writer's evidence or stage.
@@ -1270,6 +1367,19 @@ pub(super) fn allocate_plan_calls(
                     2
                 } else if from_parent {
                     3
+                } else if comparison
+                    && stages[&article.key].iter().any(|label| label == "branch")
+                    && group
+                        .edges
+                        .iter()
+                        .any(|[parent, sibling]| parent == caller && sibling == &primary.symbol)
+                    && article
+                        .supporting_sources
+                        .iter()
+                        .any(|s| s.symbol == *callee && Some(s.path.as_str()) == callee_path)
+                {
+                    // This branch already quotes both sibling targets.
+                    4
                 } else {
                     continue;
                 };
@@ -1295,6 +1405,10 @@ pub(super) fn allocate_plan_calls(
     }
     // Reserve scarce evidence slots for the entry and fixed comparisons first.
     edges.sort_by_key(|e| (!e.0, !e.1));
+    let original_counts: Vec<_> = articles
+        .iter()
+        .map(|a| a.supporting_sources.len())
+        .collect();
     for (_, comparison, owner, caller, callee, path, line) in edges {
         let article = &mut articles[owner];
         let Some(labels) = stages.get_mut(&article.key) else {
@@ -1302,15 +1416,33 @@ pub(super) fn allocate_plan_calls(
         };
         let branch = labels.iter().any(|s| s == "branch");
         let covered = cites_call(article, &caller, &[(&path, line)]);
-        if !covered && article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
-            continue;
-        }
         let Some(mut source) = verified_plan_call(cwd, survey, &path, &caller, &callee, line)
         else {
             continue;
         };
         let mut candidate = (*article).clone();
         if !covered {
+            if candidate.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+                // Only join engine-added calls in the same pinned function.
+                // Keep submitted excerpts byte-for-byte, even at capacity.
+                let Some((index, prior)) = candidate
+                    .supporting_sources
+                    .iter()
+                    .enumerate()
+                    .skip(original_counts[owner])
+                    .find(|(_, s)| {
+                        comparison
+                            && s.path == path
+                            && s.symbol == caller
+                            && s.end.max(source.end) - s.start.min(source.start) < MAX_EXCERPT
+                    })
+                else {
+                    continue;
+                };
+                source.start = source.start.min(prior.start);
+                source.end = source.end.max(prior.end);
+                candidate.supporting_sources.remove(index);
+            }
             if sources(article)
                 .any(|s| s.path == path && s.start == source.start && s.end == source.end)
                 || checked_article_source(cwd, survey, &inventory, &article.key, &mut source)
@@ -3446,6 +3578,141 @@ mod tests {
         assert_eq!(status(&done), "VERDICT: PASS");
         assert!(!done.contains("coverage.contrast.observe"));
         assert!(revised_articles(&done).is_none());
+    }
+
+    #[tokio::test]
+    async fn compare_siblings_share_only_engine_generated_excerpts() {
+        let dir = fixture();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("f8.rs"), "fn step8() {\n step9();\n step7();\n}").unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qam",
+                "Sibling calls",
+            ],
+        )
+        .unwrap();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let mut group = profile
+            .groups
+            .into_iter()
+            .find(|g| g.has_fixed_pair())
+            .unwrap();
+        group.terms = vec!["main".into()];
+        group.entry = None;
+        group.compare = Some("step8".into());
+        group.edges = vec![
+            ["step8".into(), "step9".into()],
+            ["step8".into(), "step7".into()],
+        ];
+        s.route.as_mut().unwrap().groups = vec![group];
+        let mut target = article("finish", 9, &["branch"]);
+        target["supporting_sources"] = json!([
+            article("other", 7, &[])["source"],
+            article("other", 6, &[])["source"]
+        ]);
+        let raw = json!({"title":"跟踪请求","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("open",0,&["entry"]),target]}]}]});
+        let mut outline: Outline = serde_json::from_value(raw).unwrap();
+        let mut stages = BTreeMap::from([
+            ("open".into(), vec!["entry".into()]),
+            ("finish".into(), vec!["branch".into()]),
+        ]);
+        allocate_plan_calls(cwd, &s, &mut outline, &mut stages);
+        let citations = &outline.parts[0].chapters[0].articles[1].supporting_sources;
+        assert_eq!(citations.len(), 3);
+        assert_eq!(json!(&citations[..2]), target["supporting_sources"]);
+        assert_eq!(
+            (
+                citations[2].symbol.as_str(),
+                citations[2].start,
+                citations[2].end
+            ),
+            ("step8", 2, 3)
+        );
+        // A writer-supplied single-line excerpt must stay single-line.
+        let original = &mut outline.parts[0].chapters[0].articles[1].supporting_sources[2];
+        original.end = 2;
+        let before = json!(outline);
+        allocate_plan_calls(cwd, &s, &mut outline, &mut stages);
+        assert_eq!(json!(outline), before);
+    }
+
+    #[tokio::test]
+    async fn entry_order_preserves_membership_and_both_dependency_graphs() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.push(Group {
+            requires: None,
+            entry: Some("main".into()),
+            compare: None,
+            experiment: None,
+            cases: None,
+            terms: vec!["main".into()],
+            edges: vec![["main".into(), "step1".into()]],
+        });
+        let stages = BTreeMap::from([
+            ("control".into(), vec!["entry".into()]),
+            ("open".into(), vec!["entry".into()]),
+            ("finish".into(), vec!["result".into()]),
+        ]);
+        let original = json!({"title":"跟踪请求","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"control","title":"管理","goal":"复现",
+            "articles":[article("control",9,&["entry"])]}]},
+            {"title":"路径","goal":"跟踪","chapters":[{"key":"rest","title":"收尾","goal":"复现",
+            "articles":[article("finish",2,&["result"])]},{"key":"start","title":"入口","goal":"跟踪",
+            "articles":[article("open",0,&["entry"])]}]}]});
+        let run = |o: &mut Outline| order_plan_entry(cwd, &s, o, &stages);
+        let mut independent: Outline = serde_json::from_value(original.clone()).unwrap();
+        run(&mut independent).unwrap();
+        run(&mut independent).unwrap();
+        assert_eq!(independent.parts[0].title, "路径");
+        assert_eq!(independent.parts[0].chapters[0].key, "start");
+        assert_eq!(
+            outline_articles(&independent)
+                .map(|a| a.key.as_str())
+                .collect::<Vec<_>>(),
+            ["open", "finish", "control"]
+        );
+
+        for (index, field) in [
+            (0, "after"),
+            (1, "after"),
+            (0, "write_after"),
+            (1, "write_after"),
+        ] {
+            let mut blocked = original.clone();
+            blocked["parts"][1]["chapters"][index]["articles"][0][field] = json!(["control"]);
+            let mut outline: Outline = serde_json::from_value(blocked).unwrap();
+            let before = json!(outline);
+            let failure = run(&mut outline).unwrap_err();
+            assert!(failure.message.contains("main → step1"));
+            assert_eq!(
+                failure
+                    .issues
+                    .iter()
+                    .map(|i| i.path.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "/records/3/source",
+                    "/records/3/title",
+                    "/records/3/question"
+                ]
+            );
+            assert_eq!(json!(outline), before);
+        }
     }
 
     #[tokio::test]
