@@ -2376,7 +2376,12 @@ impl OutlineReview {
         let mut patches = BTreeMap::new();
         let Patch {
             title, promise, layout, articles, insertions,
-        } = decode_patch::<Patch>(patch)?;
+        } = decode_patch::<Patch>(patch).or_else(|error| {
+            let repaired = self.gap_repair.as_ref()
+                .and_then(|gaps| gaps.recover_insertion_sources(cwd, survey, patch))
+                .ok_or(error)?;
+            decode_patch::<Patch>(&repaired)
+        })?;
         let book_level = global && self.article_scope().is_none();
         if !book_level && (title.is_some() || promise.is_some() || layout.is_some()) {
             return Err("局部修订不能调整书名、全书目标或章节结构".into());
@@ -2483,6 +2488,13 @@ impl OutlineReview {
                     }
                     edit.supporting_sources = Some(sources);
                 }
+                if let Some(gaps) = &self.gap_repair {
+                    for source in edit.source.iter_mut().chain(
+                        edit.supporting_sources.iter_mut().flatten().take(MAX_SUPPORTING_SOURCES),
+                    ) {
+                        gaps.focus_call(cwd, survey, source);
+                    }
+                }
                 let changes_content = edit.title.as_ref().is_some_and(|t| t != &article.title)
                     || edit
                         .question
@@ -2556,6 +2568,14 @@ impl OutlineReview {
         let mut insertions = insertions;
         if let Some(route) = &survey.route {
             for item in &mut insertions {
+                if let Some(gaps) = &self.gap_repair {
+                    let article = &mut item.article;
+                    for source in std::iter::once(&mut article.source)
+                        .chain(article.supporting_sources.iter_mut().take(MAX_SUPPORTING_SOURCES))
+                    {
+                        gaps.focus_call(cwd, survey, source);
+                    }
+                }
                 route.bind_experiment(&mut item.article);
             }
         }

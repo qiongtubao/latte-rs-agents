@@ -984,7 +984,9 @@ mod tests {
         };
         let unrelated = patch(json!({"/records/3/question":"如何访问", "/records/5/title":"改名"}));
         assert!(s.submit(&unrelated, false).unwrap_err().contains("范围"));
-        let partial = patch(json!({"/records/3/question":"如何访问"}));
+        let echo = patch(json!({"/records/5/title":"出口"}));
+        assert!(s.submit(&echo, false).unwrap_err().contains("范围"));
+        let partial = patch(json!({"/records/3/question":"如何访问", "/records/5/title":"出口"}));
         let alias = |raw: &str| raw.replace("$workflow_update", "workflow_update");
         assert!(s.submit(&alias(&unrelated), false).unwrap_err().contains("范围"));
         assert!(s.submit(&alias(&partial).replace("\"revision\":1", "\"revision\":0"), false)

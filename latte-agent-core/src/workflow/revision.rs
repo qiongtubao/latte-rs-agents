@@ -334,6 +334,14 @@ impl Candidate {
                 path.push_str("/key");
             }
             if !self.issues.is_empty() && !self.allowed.contains(&path) {
+                // A planner may echo a citation already normalized locally.
+                // Compare with the submitted revision, never an earlier patch.
+                if !self.allowed.is_empty()
+                    && path.starts_with("/records/")
+                    && self.value.as_ref().and_then(|v| v.pointer(&path)) == Some(&value)
+                {
+                    continue;
+                }
                 return Err("补丁超出本次校验范围，请仅修改允许的路径或完整提交".into());
             }
             if paths.contains(&path) || !path.starts_with('/')
@@ -351,6 +359,9 @@ impl Candidate {
                 .pointer_mut(&path)
                 .ok_or_else(|| format!("候选中不存在 {path}"))? = value;
             paths.insert(path);
+        }
+        if paths.is_empty() {
+            return Err("补丁未修改本次校验范围内的字段".into());
         }
         Ok(candidate)
     }

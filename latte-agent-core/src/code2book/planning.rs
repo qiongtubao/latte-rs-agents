@@ -455,7 +455,7 @@ struct Node {
     calls: Vec<(usize, String)>,
 }
 
-fn tokens(text: &str) -> BTreeSet<&str> {
+pub(super) fn tokens(text: &str) -> BTreeSet<&str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
         .collect()
@@ -895,6 +895,111 @@ pub(super) struct Gaps {
 }
 
 impl Gaps {
+    // A repair may quote more than 24 lines around one open call.
+    // Narrow only within the submitted interval, never by symbol alone.
+    pub(super) fn focus_call(&self, cwd: &Path, survey: &Survey, source: &mut Source) {
+        if source.end.saturating_sub(source.start) < MAX_EXCERPT {
+            return;
+        }
+        if let Some((focused, _)) = self.gap_call(cwd, survey, source) {
+            *source = focused;
+        }
+    }
+
+    fn gap_call(&self, cwd: &Path, survey: &Survey, source: &Source) -> Option<(Source, &str)> {
+        let mut targets = self.issues.iter().filter_map(|gap| match gap {
+            Gap::Call(name, target) | Gap::Contrast(name, target) if name == &source.symbol => {
+                Some(target)
+            }
+            _ => None,
+        });
+        let target = targets.next()?;
+        if targets.next().is_some() || indexed_definition(survey, source).is_none() {
+            return None;
+        }
+        let route = survey.route.as_ref()?;
+        if route
+            .unresolved
+            .contains(&format!("{} -> {target}", source.symbol))
+        {
+            return None;
+        }
+        let defs = indexed_definitions(survey);
+        let sites = call_sites(&defs, &source.symbol, target);
+        let [(path, line)] = sites.as_slice() else {
+            return None;
+        };
+        if source.path != *path || *line < source.start || *line > source.end {
+            return None;
+        }
+        let call = verified_plan_call(cwd, survey, path, &source.symbol, target, *line)?;
+        if call.end > source.end {
+            return None;
+        }
+        let mut source = source.clone();
+        if source.end - source.start < MAX_EXCERPT {
+            return Some((source, target));
+        }
+        let padding = (MAX_EXCERPT - (call.end - call.start)) / 2;
+        source.start = call
+            .start
+            .saturating_sub(padding)
+            .clamp(source.start, source.end - (MAX_EXCERPT - 1));
+        source.end = source.start + MAX_EXCERPT - 1;
+        source.definition = None;
+        Some((source, target))
+    }
+
+    // A prose summary is never evidence. For an insertion only, promote
+    // the first submitted citation if every supplied source proves the next
+    // hop of one uninterrupted chain of outstanding calls, in that order.
+    pub(super) fn recover_insertion_sources(
+        &self,
+        cwd: &Path,
+        survey: &Survey,
+        raw: &str,
+    ) -> Option<String> {
+        let mut patch: Value = decode_patch(raw).ok()?;
+        let items = patch.get_mut("insertions")?.as_array_mut()?;
+        if items.len() > 24 {
+            return None;
+        }
+        let mut changed = false;
+        for item in items {
+            let article = item.get_mut("article")?;
+            // A single legal key is an unambiguous one-item dependency.
+            // Existence and order are still checked on the assembled graph.
+            for field in ["after", "write_after"] {
+                if let Some(id) = article.get(field).and_then(Value::as_str).filter(|id| key(id)) {
+                    article[field] = json!([id]);
+                    changed = true;
+                }
+            }
+            if !article.get("source")?.is_string() {
+                continue;
+            }
+            let supplied = article.get("supporting_sources")?.as_array()?;
+            if !(1..=MAX_SUPPORTING_SOURCES).contains(&supplied.len()) {
+                return None;
+            }
+            let mut chain = Vec::new();
+            let mut next = None;
+            for value in supplied {
+                let source: Source = serde_json::from_value(value.clone()).ok()?;
+                if next.is_some_and(|name: &str| name != source.symbol) {
+                    return None;
+                }
+                let (citation, target) = self.gap_call(cwd, survey, &source)?;
+                chain.push(citation);
+                next = Some(target);
+            }
+            article["source"] = json!(chain[0]);
+            article["supporting_sources"] = json!(&chain[1..]);
+            changed = true;
+        }
+        changed.then(|| patch.to_string())
+    }
+
     // When the only missing evidence is a single, pinned entry call,
     // a writer may promote it to primary without rewriting prior sources.
     pub(super) fn entry_update(&self, article: &Article, proposed: &Source) -> Option<Vec<Source>> {
@@ -1359,6 +1464,21 @@ pub(super) fn allocate_plan_calls(
                         (explicit || cites_call(article, parent, &prior))
                             && verified_plan_call(cwd, survey, file, parent, caller, *at).is_some()
                     });
+                // A submitted call into the primary function can anchor the
+                // preceding named hop, or the other arm of a fixed pair.
+                let cites_primary = |parent: &str| {
+                    let child = &primary.symbol;
+                    if route.unresolved.contains(&format!("{parent} -> {child}"))
+                        || !group.edges.iter().any(|[a, b]| a == parent && b == child)
+                        || !matches!(definitions.get(child.as_str()).map(Vec::as_slice),
+                            Some([(file, _)]) if *file == primary.path)
+                    {
+                        return false;
+                    }
+                    let sites = call_sites(&definitions, parent, child);
+                    matches!(sites.as_slice(), [(file, at)] if cites_call(article, parent, &sites)
+                        && verified_plan_call(cwd, survey, file, parent, child, *at).is_some())
+                };
                 let rank = if primary.symbol == *caller && primary.path == *path {
                     0
                 } else if from_parent && named_caller && named_callee {
@@ -1380,6 +1500,20 @@ pub(super) fn allocate_plan_calls(
                 {
                     // This branch already quotes both sibling targets.
                     4
+                } else if !entry
+                    && !comparison
+                    && named_caller
+                    && named_callee
+                    && cites_primary(callee)
+                {
+                    5
+                } else if comparison
+                    && !entry
+                    && stages[&article.key].iter().any(|label| label == "branch")
+                    && group.edges.iter().filter(|[a, _]| a == caller).count() == 2
+                    && cites_primary(caller)
+                {
+                    6
                 } else {
                     continue;
                 };
@@ -3581,6 +3715,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gap_excerpt_requires_one_pinned_call_inside_the_submitted_range() {
+        let repo = fixture();
+        let cwd = repo.path();
+        let body = format!(
+            "fn step8() {{\n{}    step9();\n}}\n",
+            "    // padding\n".repeat(36)
+        );
+        std::fs::write(cwd.join("f8.rs"), body).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qam",
+                "Long call",
+            ],
+        )
+        .unwrap();
+        let s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        let mut gaps = Gaps::default();
+        gaps.issues
+            .insert(Gap::Call("step8".into(), "step9".into()));
+        let mut source: Source =
+            serde_json::from_value(article("open", 8, &[])["source"].clone()).unwrap();
+        source.end = 31;
+        gaps.focus_call(cwd, &s, &mut source);
+        assert_eq!((source.start, source.end), (1, 31));
+        source.start = 4;
+        source.end = 39;
+        let mut ambiguous = source.clone();
+        gaps.focus_call(cwd, &s, &mut source);
+        assert_eq!((source.start, source.end), (16, 39));
+        gaps.issues
+            .insert(Gap::Call("step7".into(), "step8".into()));
+        let mut parent = article("open", 7, &[])["source"].clone();
+        parent["end"] = json!(2);
+        let patch = |sources: Value| {
+            json!({"articles":[],"insertions":[{"article":{
+                "source":"这段说明不能充当源码证据","supporting_sources":sources,"after":"intro","write_after":"intro"
+            }}]})
+            .to_string()
+        };
+        let raw = patch(json!([parent, ambiguous]));
+        let repaired: Value =
+            decode(&gaps.recover_insertion_sources(cwd, &s, &raw).unwrap()).unwrap();
+        let row = &repaired["insertions"][0]["article"];
+        assert_eq!(row["source"], parent);
+        assert_eq!(row["after"], json!(["intro"]));
+        assert_eq!(row["write_after"], json!(["intro"]));
+        assert_eq!(row["supporting_sources"], json!([source]));
+        for invalid in [
+            json!([]),
+            json!([ambiguous, parent]),
+            json!([parent, parent]),
+        ] {
+            assert!(gaps
+                .recover_insertion_sources(cwd, &s, &patch(invalid))
+                .is_none());
+        }
+        gaps.issues
+            .insert(Gap::Call("step8".into(), "other".into()));
+        gaps.focus_call(cwd, &s, &mut ambiguous);
+        assert_eq!((ambiguous.start, ambiguous.end), (4, 39));
+    }
+
+    #[tokio::test]
     async fn compare_siblings_share_only_engine_generated_excerpts() {
         let dir = fixture();
         let cwd = dir.path();
@@ -3647,6 +3852,28 @@ mod tests {
         let before = json!(outline);
         allocate_plan_calls(cwd, &s, &mut outline, &mut stages);
         assert_eq!(json!(outline), before);
+
+        // The fixed pair has exactly two arms. The existing citation of
+        // step8 -> step9 pins the owner of the other arm. The question also
+        // identifies the preceding hop into step8.
+        s.route.as_mut().unwrap().groups[0]
+            .edges
+            .push(["step7".into(), "step8".into()]);
+        let finish = &mut outline.parts[0].chapters[0].articles[1];
+        finish.question = "step7 怎样经 step8 进入 step9？".into();
+        finish.supporting_sources.drain(..2);
+        let mut no_anchor: Outline = serde_json::from_value(json!(outline)).unwrap();
+        no_anchor.parts[0].chapters[0].articles[1].supporting_sources[0].end = 1;
+        no_anchor.parts[0].chapters[0].articles[1].supporting_sources[0].start = 1;
+        allocate_plan_calls(cwd, &s, &mut no_anchor, &mut stages);
+        assert!(!no_anchor.parts[0].chapters[0].articles[1]
+            .supporting_sources
+            .iter()
+            .any(|s| s.symbol == "step7" || (s.symbol == "step8" && s.end == 3)));
+        allocate_plan_calls(cwd, &s, &mut outline, &mut stages);
+        let sources = &outline.parts[0].chapters[0].articles[1].supporting_sources;
+        assert!(sources.iter().any(|s| s.symbol == "step8" && s.start == 3));
+        assert!(sources.iter().any(|s| s.symbol == "step7" && s.start == 2));
     }
 
     #[tokio::test]

@@ -332,6 +332,7 @@ impl Draft {
         plan.validate()?;
         let survey: Survey = decode(survey)?;
         let inventory = EvidenceInventory::default();
+        let mut checked = CheckedCitations::default();
         for article in plan
             .outline
             .parts
@@ -345,13 +346,14 @@ impl Draft {
             {
                 repair_indexed_path(cwd, &survey, &inventory, &article.key, source);
             }
+            citation_choices::normalize_plan_sources(cwd, &survey, article, &inventory, &mut checked);
         }
         validate_outline_structure(
             cwd,
             &survey,
             &mut plan.outline,
             &inventory,
-            &mut CheckedCitations::default(),
+            &mut checked,
         )?;
         planning::allocate_plan_calls(cwd, &survey, &mut plan.outline, &mut plan.stages);
         planning::order_plan_entry(cwd, &survey, &mut plan.outline, &plan.stages)?;

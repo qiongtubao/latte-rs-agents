@@ -88,6 +88,122 @@ pub(super) fn prepare(survey: &mut Survey) -> Vec<Source> {
     choices
 }
 
+// Plan input may name an entire definition. Resolve that shorthand only
+// when both the survey and the syntax tree agree on its exact boundaries.
+fn definition_excerpts(
+    cwd: &Path,
+    survey: &Survey,
+    source: &Source,
+    names: &BTreeSet<&str>,
+) -> Option<Vec<Source>> {
+    let span = indexed_definition(survey, source)?;
+    if (span.start, span.end) != (source.start, source.end) {
+        return None;
+    }
+    let raw = source_text(cwd, &survey.revision, &source.path).ok()?;
+    let sites = symbols::index(graph_language(&source.path).ok()?, &raw).ok()?;
+    let owner = defining_site(&sites, source)?;
+    if (owner.start, owner.end) != (source.start, source.end) {
+        return None;
+    }
+    let mut anchors: Vec<_> = sites
+        .iter()
+        .filter(|s| owner.contains_call(s) && names.contains(s.name.as_str()))
+        .map(|s| (s.start, s.end))
+        .collect();
+    anchors.sort_unstable();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if anchors.is_empty() {
+        // With no named call, keep every line or leave the citation for
+        // correction. Never take just the first page of a long definition.
+        for start in (span.start..=span.end).step_by(MAX_EXCERPT) {
+            if ranges.len() > MAX_SUPPORTING_SOURCES {
+                return None;
+            }
+            ranges.push((start, (start + MAX_EXCERPT - 1).min(span.end)));
+        }
+    } else {
+        for (start, end) in anchors {
+            if end - start >= MAX_EXCERPT {
+                return None;
+            }
+            if let Some((lo, hi)) = ranges.last_mut() {
+                if end - *lo < MAX_EXCERPT {
+                    *hi = (*hi).max(end);
+                    continue;
+                }
+            }
+            if ranges.len() > MAX_SUPPORTING_SOURCES {
+                return None;
+            }
+            ranges.push((start, end));
+        }
+        for (start, end) in &mut ranges {
+            let padding = (MAX_EXCERPT - (*end - *start)) / 2;
+            *start = start
+                .saturating_sub(padding)
+                .clamp(span.start, span.end + 1 - MAX_EXCERPT);
+            *end = *start + MAX_EXCERPT - 1;
+        }
+    }
+    Some(
+        ranges
+            .into_iter()
+            .map(|(start, end)| Source {
+                start,
+                end,
+                definition: None,
+                ..source.clone()
+            })
+            .collect(),
+    )
+}
+
+// Keep original row and source offsets for diagnostics if any proposed
+// citation fails. Stage the complete article before changing its ordering.
+pub(super) fn normalize_plan_sources(
+    cwd: &Path,
+    survey: &Survey,
+    article: &mut Article,
+    inventory: &EvidenceInventory,
+    checked: &mut CheckedCitations,
+) {
+    if article.supporting_sources.len() > MAX_SUPPORTING_SOURCES {
+        return;
+    }
+    let sources = || std::iter::once(&article.source).chain(&article.supporting_sources);
+    let mut names = planning::tokens(&article.question);
+    names.extend(sources().map(|s| s.symbol.as_str()));
+    let mut unique = BTreeSet::new();
+    let mut candidate = Vec::new();
+    for source in sources() {
+        let spans = if source.end.saturating_sub(source.start) >= MAX_EXCERPT {
+            let Some(spans) = definition_excerpts(cwd, survey, source, &names) else {
+                return;
+            };
+            spans
+        } else {
+            vec![source.clone()]
+        };
+        for s in spans {
+            if unique.insert((s.path.clone(), s.symbol.clone(), s.start, s.end)) {
+                candidate.push(s);
+            }
+        }
+    }
+    if candidate.len() > MAX_SUPPORTING_SOURCES + 1 || candidate.iter().eq(sources()) {
+        return;
+    }
+    for source in &mut candidate {
+        if checked_article_source(cwd, survey, inventory, &article.key, source).is_err() {
+            return;
+        }
+        checked.insert((article.key.clone(), source.clone()), source.clone());
+    }
+    article.source = candidate.remove(0);
+    article.supporting_sources = candidate;
+}
+
 // Keep diagnostics short so a batch of overlong citations can be repaired
 // together. Never pick a replacement on behalf of the author.
 pub(super) fn range_hint(survey: &Survey, source: &Source) -> Option<String> {
@@ -150,6 +266,89 @@ pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_plan_excerpts_are_bounded_atomic_and_replayable() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let path = cwd.join("source.rs");
+        let body = format!(
+            "fn process() {{\n{}    flush(\n        1,\n    );\n{}    flush(2);\n}}\n",
+            "    tick();\n".repeat(26),
+            "    tick();\n".repeat(26)
+        );
+        std::fs::write(&path, &body).unwrap();
+        git(cwd, &["add", "source.rs"]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Snapshot",
+            ],
+        )
+        .unwrap();
+        std::fs::write(path, "fn process() {}").unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let end = body.lines().count();
+        let definition = json!({"path":"source.rs","symbol":"process","start":1,"end":end});
+        let survey: Survey = serde_json::from_value(
+            json!({"revision":revision.trim(),"format":"md","topic":"test",
+            "files":{"source.rs":{"result":{"definitions":[definition]}}}}),
+        )
+        .unwrap();
+        let raw = json!({"key":"open","title":"检查调用","question":"何时执行 flush？",
+            "source":definition,"supporting_sources":[definition]});
+        let run = |article: &mut Article| {
+            normalize_plan_sources(
+                cwd,
+                &survey,
+                article,
+                &EvidenceInventory::default(),
+                &mut CheckedCitations::default(),
+            );
+        };
+        let mut a: Article = serde_json::from_value(raw.clone()).unwrap();
+        run(&mut a);
+        assert!(a.source.start <= 28 && a.source.end >= 30);
+        assert_eq!(a.supporting_sources.len(), 1);
+        assert!(a.supporting_sources[0].end >= end - 1);
+        let once = json!(a);
+        run(&mut a);
+        assert_eq!(json!(a), once);
+        let mut fallback: Article = serde_json::from_value(raw.clone()).unwrap();
+        fallback.question = "flush_other 的行为？".into();
+        run(&mut fallback);
+        let lines: Vec<_> = std::iter::once(&fallback.source)
+            .chain(&fallback.supporting_sources)
+            .flat_map(|s| {
+                assert!(s.end - s.start < MAX_EXCERPT);
+                s.start..=s.end
+            })
+            .collect();
+        assert_eq!(lines, (1..=end).collect::<Vec<_>>());
+        let mut partial: Article = serde_json::from_value(raw).unwrap();
+        partial.source.start = 2;
+        let before = json!(partial);
+        run(&mut partial);
+        assert_eq!(json!(partial), before);
+        let mut full = fallback;
+        full.source.end = end;
+        full.supporting_sources[0].start = 3;
+        full.supporting_sources[0].end = 4;
+        full.supporting_sources[1].start = 6;
+        full.supporting_sources[1].end = 7;
+        let before = json!(full);
+        run(&mut full);
+        assert_eq!(json!(full), before);
+    }
 
     #[test]
     fn bounded_windows_cover_visible_calls_and_definition_edges() {
