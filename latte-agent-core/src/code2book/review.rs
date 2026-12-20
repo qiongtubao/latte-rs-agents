@@ -210,6 +210,13 @@ impl ReviewRepair {
                 return None;
             }
             if known.contains_key(&issue.target) {
+                // A field picker cannot repair the scope of a sibling issue.
+                // Keep the original receipt for a full correction instead.
+                if review.articles.is_some()
+                    && (issue.target.ends_with(".after") || issue.target.ends_with(".write_after"))
+                {
+                    return None;
+                }
                 continue;
             }
             let key = if let Some((key, selected)) = round.menu_target(issue, review.articles.is_none()) {
@@ -1050,6 +1057,19 @@ mod tests {
         let record = parse_record(&bound).unwrap();
         assert_eq!(record.issues[0].target, "articles.page-0.coverage.condition");
         assert_eq!(record.reason, "coverage.condition 需说明边界");
+    }
+
+    #[test]
+    fn a_local_dependency_error_requires_more_than_a_field_picker() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","scope":["page-1"],"issues":[
+            {"target":"articles.page-1.after","requirement":"先阅读入口"},
+            {"target":"page-1#99","requirement":"核对来源"}
+        ]})
+        .to_string();
+        assert!(round.bind(&raw, &text).is_err());
+        assert!(ReviewRepair::new(&round, &raw, &text).is_none());
     }
 
     #[test]

@@ -2942,6 +2942,20 @@ mod tests {
         let mut bad = rows;
         bad[0]["after"] = json!([]);
         assert!(decoder(&bad).is_err());
+        let next = serde_json::from_value(json!({
+            "terms":["detail"],"requires":"main","compare":"step4",
+            "edges":[["step4","step5"],["step5","step6"]]
+        }))
+        .unwrap();
+        s.route.as_mut().unwrap().groups.push(next);
+        let blueprint = blueprint::compile(cwd, &s).unwrap();
+        let first = blueprint
+            .rows
+            .iter()
+            .find(|row| row["key"] == "lesson-4")
+            .unwrap();
+        assert_eq!(first["after"], json!(["lesson-2"]));
+        assert_eq!(first["write_after"], json!([]));
         s.route
             .as_mut()
             .unwrap()

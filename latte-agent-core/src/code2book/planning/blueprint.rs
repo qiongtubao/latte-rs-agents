@@ -147,7 +147,21 @@ pub(in crate::code2book) fn compile(cwd: &Path, survey: &Survey) -> Option<Bluep
                 }
             }
             if after.is_empty() && from != entry {
-                after.insert(owners.get(entry)?.clone());
+                // A required route is a reading prerequisite even when the
+                // profile does not assert a direct call between the chapters.
+                let prerequisite = match &group.requires {
+                    Some(term) => {
+                        let mut parents =
+                            groups[..chapter].iter().filter(|g| g.terms.contains(term));
+                        let parent = parents.next()?;
+                        if parents.next().is_some() {
+                            return None;
+                        }
+                        parent.compare.as_deref().or(parent.entry.as_deref())?
+                    }
+                    None => entry,
+                };
+                after.insert(owners.get(prerequisite)?.clone());
             }
             let key = format!("lesson-{}", owners.len() + 1);
             let mut stages = Vec::new();

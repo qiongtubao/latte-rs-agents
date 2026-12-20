@@ -3854,6 +3854,16 @@ fn revision_windows(
             .min()
         {
             head.end = start - 1;
+        } else if supporting.iter().any(|s| {
+            s.path == primary.path
+                && s.symbol == primary.symbol
+                && s.start < primary.start
+                && s.end == primary.end
+                && indexed_definition(survey, s) == indexed_definition(survey, primary)
+        }) {
+            // Anchor the shared end once. The longer range below still owns
+            // the entire prefix, including any overflow from the primary.
+            head.start = primary.end - (MAX_EXCERPT - 1);
         }
     }
     let mut windows = supporting_windows(cwd, survey, head, MAX_SUPPORTING_SOURCES + 1);
@@ -3862,29 +3872,54 @@ fn revision_windows(
         return None;
     }
     for source in supporting {
-        let mut part = source.clone();
-        // An oversized supporting range can include the primary excerpt.
-        // Trim only a covered boundary of the same indexed definition.
-        if long(source)
-            && first.path == source.path
-            && first.symbol == source.symbol
-            && indexed_definition(survey, source).is_some()
-        {
-            if first.end == source.end && first.start > source.start {
-                part.end = first.start - 1;
-            } else if first.start == source.start && first.end < source.end {
-                part.start = first.end + 1;
+        let mut missing = vec![source.clone()];
+        // The primary can be in the middle of a requested definition. Keep
+        // existing windows intact and charge only the remaining intervals.
+        // Never infer identity from overlapping line numbers alone.
+        if long(source) {
+            if let Some(span) = indexed_definition(survey, source) {
+                for covered in std::iter::once(&first).chain(&windows) {
+                    if covered.path != source.path
+                        || covered.symbol != source.symbol
+                        || covered.start > covered.end
+                        || indexed_definition(survey, covered).as_ref() != Some(&span)
+                    {
+                        continue;
+                    }
+                    let mut rest = Vec::new();
+                    for range in missing {
+                        if range.end < covered.start || range.start > covered.end {
+                            rest.push(range);
+                            continue;
+                        }
+                        if range.start < covered.start {
+                            rest.push(Source {
+                                end: covered.start - 1,
+                                ..range.clone()
+                            });
+                        }
+                        if range.end > covered.end {
+                            rest.push(Source {
+                                start: covered.end + 1,
+                                ..range
+                            });
+                        }
+                    }
+                    missing = rest;
+                }
             }
         }
-        let slots = MAX_SUPPORTING_SOURCES.checked_sub(windows.len())?;
-        if slots == 0 {
-            return None;
+        for part in missing {
+            let slots = MAX_SUPPORTING_SOURCES.checked_sub(windows.len())?;
+            if slots == 0 {
+                return None;
+            }
+            let parts = supporting_windows(cwd, survey, part, slots);
+            if parts.iter().any(long) {
+                return None;
+            }
+            windows.extend(parts);
         }
-        let parts = supporting_windows(cwd, survey, part, slots);
-        if parts.iter().any(long) {
-            return None;
-        }
-        windows.extend(parts);
     }
     Some((first, windows))
 }
@@ -7362,6 +7397,55 @@ mod outline_repair_tests {
             material.supporting_evidence[0].code,
             ["    tx.send(message);"]
         );
+    }
+
+    #[test]
+    fn revision_reuses_interior_excerpt_without_losing_or_duplicating_lines() {
+        let survey: Survey = decode(
+            &json!({"revision":"pinned","topic":"测试","format":"md",
+            "files":{"a.c":{"result":{"definitions":[{"path":"a.c","symbol":"entry",
+                "start":257,"end":365}]}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let whole = Source {
+            path: "a.c".into(),
+            symbol: "entry".into(),
+            start: 257,
+            end: 338,
+            definition: None,
+        };
+        let middle = Source {
+            start: 272,
+            end: 295,
+            ..whole.clone()
+        };
+        let cwd = Path::new(".");
+        let tail = Source {
+            start: 314,
+            ..whole.clone()
+        };
+        for primary in [&middle, &whole, &tail] {
+            let (head, rest) = revision_windows(cwd, &survey, primary, &[whole.clone()]).unwrap();
+            if primary == &middle {
+                assert_eq!(head, middle);
+            }
+            assert_eq!(rest.len(), MAX_SUPPORTING_SOURCES);
+            let mut lines = Vec::new();
+            for s in std::iter::once(&head).chain(&rest) {
+                assert!(s.end - s.start < MAX_EXCERPT);
+                lines.extend(s.start..=s.end);
+            }
+            lines.sort_unstable();
+            assert!(lines.into_iter().eq(257..=338));
+        }
+        let other = Source {
+            symbol: "other".into(),
+            ..middle.clone()
+        };
+        assert!(revision_windows(cwd, &survey, &other, &[whole.clone()]).is_none());
+        let too_long = Source { end: 365, ..whole };
+        assert!(revision_windows(cwd, &survey, &middle, &[too_long]).is_none());
     }
 
     #[test]
