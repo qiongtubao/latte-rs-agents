@@ -17168,7 +17168,6 @@ async fn run_workflow_serial(
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {
-                    let saved = batch_resume.map_or(&[][..], |state| state.units.get(&UnitStream::Draft));
                     let Some(material) = step_vars.get("material") else {
                         return WfOutcome::step_failed(&step.id, "分批写作缺少文章材料".to_string());
                     };
@@ -17176,10 +17175,28 @@ async fn run_workflow_serial(
                         Ok(prior) => prior.or_else(|| migrated_notes.take()),
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
+                    let imported = if resume.is_none() && entry == 0 && round == 0
+                        && prior.is_none() && !step_vars.contains_key("article_draft")
+                    {
+                        let (cwd, id, topic) = (ckpt.cwd.clone(), ckpt.wf_id.clone(), topic.to_owned());
+                        tokio::task::spawn_blocking(move || article_batches::previous_prefix(&cwd, &id, &topic))
+                            .await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    let saved = batch_resume.map(|state| state.units.get(&UnitStream::Draft))
+                        .or(imported.as_deref()).unwrap_or_default();
                     let (state, next) = match article_batches::Writing::start_with_prior(step, &step_vars, &speaker, saved, prior) {
                         Ok(value) => value,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
+                    // Copy only the prefix revalidated against this run's material,
+                    // prompt and speaker, before accepting the next batch.
+                    if let Some(receipts) = imported {
+                        for (index, receipt) in receipts.into_iter().take(state.index).enumerate() {
+                            save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
+                        }
+                    }
                     if state.index > 0 {
                         let _ = ctx.event_tx.send(ChatEvent::Status {
                             message: format!("已复核并恢复 {} 批文章内容", state.index),

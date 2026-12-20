@@ -2,6 +2,81 @@
 use super::*;
 use crate::code2book::article_batches::{Batch, Output};
 
+// A board redispatch creates a new run, unlike an explicit resume. Look
+// only at the newest attempt for the same article. This is a cache lookup,
+// never permission to replay a tool, review decision or publication.
+pub(super) fn previous_prefix(cwd: &Path, current: &str, topic: &str) -> Option<Vec<BatchReceipt>> {
+    use std::io::{BufRead, BufReader, Read};
+
+    if topic.trim().starts_with("--force ") {
+        return None;
+    }
+    let output = crate::code2book::article_output_path(topic)?;
+    let name = crate::code2book::ARTICLE_WORKFLOW;
+    let prefix = format!("wf-{name}-");
+    let timestamp = |id: &str| id.strip_prefix(&prefix)?.parse::<u128>().ok();
+    let before = timestamp(current)?;
+    let mut recent = BTreeSet::new();
+    for entry in std::fs::read_dir(checkpoint_dir(cwd)).ok()?.flatten() {
+        let file = entry.file_name();
+        let Some(id) = file.to_str().and_then(|f| f.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        let Some(time) = timestamp(id).filter(|t| *t < before) else {
+            continue;
+        };
+        recent.insert((time, id.to_owned()));
+        if recent.len() > 64 {
+            recent.pop_first();
+        }
+    }
+    for (_, id) in recent.into_iter().rev() {
+        let path = checkpoint_path(cwd, &id);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mut line = String::new();
+        let file = std::fs::File::open(&path).ok()?;
+        BufReader::new(file.take(64 * 1024))
+            .read_line(&mut line)
+            .ok()?;
+        let Ok(CheckpointRecord::Meta {
+            wf_id,
+            workflow_name,
+            topic: prior,
+            ..
+        }) = serde_json::from_str(&line)
+        else {
+            continue;
+        };
+        if crate::code2book::article_output_path(&prior).as_ref() != Some(&output) {
+            continue;
+        }
+        if wf_id != id
+            || workflow_name != name
+            || prior.trim().starts_with("--force ")
+            || meta.len() > 4 * 1024 * 1024
+            || retirement_path(cwd, &id).exists()
+        {
+            return None;
+        }
+        let state = load_checkpoint(cwd, &id).ok()?;
+        if state.topic != prior
+            || state.workflow_name != name
+            || state.last_failure.as_ref()?.step_id.as_deref() != Some("write")
+            || state.completed.iter().any(|(step, _, _)| step == "write")
+        {
+            return None;
+        }
+        let saved = state.units.get(&UnitStream::Draft);
+        return (!saved.is_empty()).then(|| saved.to_vec());
+    }
+    None
+}
+
 pub(super) enum Progress {
     Complete(String),
     Continue(usize, BatchReceipt, String),
@@ -155,6 +230,41 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert!(error.issues[0].message.contains("notes.42"));
         assert_eq!(error.issues[1].path, "/notes/2/text");
         assert!(error.issues[1].message.contains("notes.41"));
+    }
+
+    #[test]
+    fn redispatch_uses_only_the_latest_failed_write_for_the_same_article() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let name = crate::code2book::ARTICLE_WORKFLOW;
+        let id = |n| format!("wf-{name}-{n}");
+        let topic = "book/ch/article";
+        let board = "[任务 LAT-1] 写文章\n描述：@book-article book/ch/article";
+        let log = |n, t: &str| CheckpointLog::new(cwd, &id(n), name, t, vec![], None);
+        let original = log(1, board);
+        let receipt = BatchReceipt {
+            digest: vec![1],
+            response: "saved".into(),
+        };
+        original
+            .accept_unit(&UnitStream::Draft, 0, receipt)
+            .unwrap();
+        assert!(previous_prefix(cwd, &id(2), topic).is_none());
+        original
+            .record_failure(Some("write"), None, "timeout", None)
+            .unwrap();
+        let _other = log(2, "book/ch/other");
+        assert_eq!(
+            previous_prefix(cwd, &id(3), topic).unwrap()[0].response,
+            "saved"
+        );
+        assert!(previous_prefix(cwd, &id(3), "--force book/ch/article").is_none());
+        assert!(previous_prefix(cwd, &id(3), "book/ch/different").is_none());
+        let newer = log(3, topic);
+        newer
+            .record_failure(Some("review"), None, "reject", None)
+            .unwrap();
+        assert!(previous_prefix(cwd, &id(4), topic).is_none());
     }
 
     #[test]
