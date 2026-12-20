@@ -13443,7 +13443,12 @@ async fn run_workflow_inner_report(
             *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none()
                 && !matches!(wf.name.as_str(), "code2book" | "book_outline" | crate::code2book::ARTICLE_WORKFLOW)
                 && load_checkpoint(&ctx.cwd, &wf_id).is_ok_and(|state| !state.units.has_progress());
+            let exhausted = saved.is_ok() && rework::exhausted_review(&ctx.cwd, &wf_id, &name);
             let msg = match saved {
+                Ok(()) if exhausted => format!(
+                    "大纲累计返工次数已用完，无法续跑。请核对未解决的问题后重新启动工作流（wf_id={wf_id}）。\n{}",
+                    failure.reason
+                ),
                 Ok(()) => format!(
                     "{}（已完成 {}/{total} 步，可用 resume 从断点续跑：wf_id={wf_id}）",
                     failure.reason, ckpt.completed()
@@ -13453,7 +13458,7 @@ async fn run_workflow_inner_report(
             let _ = ctx.event_tx.send(ChatEvent::WorkflowFinished {
                 name,
                 wf_id: wf_id.clone(),
-                status: "failed".into(),
+                status: if exhausted { "review_exhausted" } else { "failed" }.into(),
                 summary: msg.clone(),
             });
             Err(msg)
@@ -16020,7 +16025,10 @@ async fn run_workflow_serial(
                 if review_step.is_some_and(|step| {
                     state.loop_iters.get("review").is_some_and(|p| {
                         let limit = crate::code2book::review_limit(&vars["outline_draft"], &vars["outline_review"]);
-                        p.iters >= step.max_iterations.unwrap_or(3).min(10) || p.total >= limit
+                        let failed_review = state.last_failure.as_ref()
+                            .and_then(|f| f.step_id.as_deref()) == Some("review")
+                            && state.completed.last().is_some_and(|(id, _, _)| id == "review");
+                        rework::outline_resume_blocked(*p, step.max_iterations.unwrap_or(3).min(10), limit, failed_review)
                     })
                 }) {
                     return WfOutcome::step_failed("review", "大纲未通过审阅，返工次数已用完");

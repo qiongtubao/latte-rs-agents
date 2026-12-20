@@ -3669,7 +3669,7 @@ export function mountChat(opts: {
         // 从 checkpoint 续跑这条失败工作流。`wf_id` 显式带过去更确定
         // （若不传，后端反向扫 event_log 也行，但当前消息里的 wf_id
         // 就是失败那条本身，最准确）。点击后按钮禁用 + 反馈状态。
-        if (isFail) {
+        if (isFail && e.status !== "review_exhausted") {
           const resumeBtn = document.createElement("button");
           resumeBtn.className = "wf-resume-btn";
           resumeBtn.textContent = `🔄 续跑（wf_id=${e.wf_id}）`;

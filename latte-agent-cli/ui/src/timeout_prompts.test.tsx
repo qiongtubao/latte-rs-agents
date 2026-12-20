@@ -231,6 +231,17 @@ describe("并行波超时询问条", () => {
 
 
 describe("工作流超时处置", () => {
+  it("累计返工耗尽时保留失败消息，普通失败仍可续跑", () => {
+    const { chat, messagesEl } = mount();
+    const event = { type: "WorkflowFinished" as const, name: "code2book",
+      wf_id: "wf-code2book-1", status: "review_exhausted", summary: "累计返工次数已用完" };
+    chat.handleEvent(event);
+    expect(messagesEl.textContent).toContain(event.summary);
+    expect(messagesEl.querySelector(".wf-resume-btn")).toBeNull();
+    chat.handleEvent({ ...event, wf_id: "wf-code2book-2", status: "failed", summary: "中断" });
+    expect(messagesEl.querySelector(".wf-resume-btn")).not.toBeNull();
+  });
+
   it("分析按钮保留弹窗，中止才提交决定", async () => {
     const { chat, messagesEl } = mount();
     chat.handleEvent({ type: "WorkflowFinished", name: "review", wf_id: "wf-review",

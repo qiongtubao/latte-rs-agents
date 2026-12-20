@@ -537,6 +537,63 @@ fn control_text<'a>(
     }
 }
 
+// A user can request another repair after the automatic streak stops.
+// Keep both counters intact. The next rejection still hits the streak guard
+// unless the normal review checks establish progress.
+pub(super) fn outline_resume_blocked(
+    p: Progress,
+    max: usize,
+    limit: usize,
+    failed_review: bool,
+) -> bool {
+    p.total >= limit || (p.iters >= max && !failed_review)
+}
+
+pub(super) fn exhausted_review(cwd: &Path, id: &str, name: &str) -> bool {
+    if !matches!(name, "book_outline" | "code2book") {
+        return false;
+    }
+    let Ok(mut state) = load_checkpoint(cwd, id) else {
+        return false;
+    };
+    if name == "code2book" {
+        let Some(link) = state.nested.get("outline") else {
+            return false;
+        };
+        let Ok(child) = load_checkpoint(cwd, &link.child_wf_id) else {
+            return false;
+        };
+        state = child;
+    }
+    if state.workflow_name != "book_outline"
+        || state
+            .last_failure
+            .as_ref()
+            .and_then(|f| f.step_id.as_deref())
+            != Some("review")
+    {
+        return false;
+    }
+    let Some(p) = state.loop_iters.get("review") else {
+        return false;
+    };
+    let Some((id, _, receipt)) = state.completed.last() else {
+        return false;
+    };
+    let Some((_, _, draft)) = state
+        .completed
+        .iter()
+        .rev()
+        .find(|(id, _, _)| id == "draft")
+    else {
+        return false;
+    };
+    id == "review"
+        && crate::code2book::outline_review_for(draft, receipt)
+            .is_some_and(|r| !r.approved() && !r.needs_evidence())
+        && p.total >= crate::code2book::review_limit(draft, receipt)
+}
+
 fn saved_limit(wf: &WorkflowDef, state: &CheckpointState, step: &WorkflowStepDef, record: usize) -> usize {
     if wf.name != "book_outline" || step.id != "review" { return 10; }
     let Some((_, _, receipt)) = state.completed.get(record) else { return 10 };
@@ -948,6 +1005,21 @@ pub(super) async fn loop_decision_with_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_review_can_retry_beyond_streak_but_not_cumulative_limit() {
+        let p = Progress {
+            iters: 3,
+            total: 7,
+            metric: None,
+        };
+        assert!(outline_resume_blocked(p, 3, 10, false));
+        assert!(!outline_resume_blocked(p, 3, 10, true));
+        let next = p.rejected(None);
+        assert_eq!((next.iters, next.total), (4, 8));
+        assert!(outline_resume_blocked(next, 3, 8, true));
+        assert!(outline_resume_blocked(next.passed(), 3, 8, true));
+    }
 
     #[test]
     fn legacy_progress_and_evidence_survive_two_resumes() {
