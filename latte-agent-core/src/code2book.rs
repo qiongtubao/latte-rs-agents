@@ -2498,12 +2498,25 @@ impl OutlineReview {
         // supporting citations and the exact experiment contract even when
         // the reviewer suggests an alternative operation.
         let mut snippets = BTreeMap::new();
+        let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
         for article in &selected {
             let mut entry = evidence.get(&article.key)
                 .and_then(Value::as_object).cloned().unwrap_or_default();
             if complete.contains(&article.key) {
                 entry.remove("code");
                 entry.remove("definition_context");
+            }
+            // Older checkpoints have no callee context. Derive it from
+            // the pinned source even when the primary body was truncated.
+            entry.remove("local_call_context");
+            if call_bytes > 0 && article.coverage.is_some() {
+                if let Ok(raw) = source_text(cwd, &survey.revision, &article.source.path) {
+                    if let Some(calls) =
+                        review_calls::outline_context(&raw, article, &mut call_bytes)
+                    {
+                        entry.insert("local_call_context".into(), calls);
+                    }
+                }
             }
             entry.remove("experiment_cases");
             if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
@@ -5943,6 +5956,7 @@ pub(crate) async fn execute(
             .await;
             evidence.insert("$graph".into(), report);
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
+            let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
             let mut binding_remaining = 2048;
             let mut paths = argument_paths::Paths::new(cwd, &survey.revision);
             for article in outline
@@ -5974,6 +5988,9 @@ pub(crate) async fn execute(
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
                 add_binding_hints(&mut entry, &source, &raw, &mut binding_remaining);
+                if let Some(calls) = review_calls::outline_context(&raw, article, &mut call_bytes) {
+                    entry["local_call_context"] = calls;
+                }
                 if let Some(fact) = return_facts::extract(&source, &code) {
                     entry["direct_return"] = json!(fact);
                 }

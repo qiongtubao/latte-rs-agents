@@ -132,6 +132,80 @@ impl Supplement {
     }
 }
 
+// Keep implementation context separate from citations and approval. Reuse
+// the article repair resolver for calls named by the experiment or question.
+// Prefer direct calls, then one local helper that can affect their result.
+pub(super) fn outline_context(
+    raw: &str,
+    article: &Article,
+    remaining: &mut usize,
+) -> Option<Value> {
+    let coverage = article.coverage.as_ref()?;
+    let claims = format!(
+        "{} {} {}",
+        coverage.condition, coverage.observe, article.question
+    );
+    local_context(raw, &article.source, &claims, remaining)
+}
+
+fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize) -> Option<Value> {
+    if *remaining == 0 {
+        return None;
+    }
+    let mut selected = Supplement::default();
+    // Source order can put setup calls ahead of the operation being
+    // explained. Follow the most frequently named call one level deeper
+    // before spending the second slot on a sibling.
+    let mut direct = candidates(raw, source, claims);
+    direct.sort_by_cached_key(|call| {
+        std::cmp::Reverse(
+            claims
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| *word == call.name)
+                .count(),
+        )
+    });
+    let entry = |call: Call| {
+        let definition = call.local?;
+        (definition.source.symbol != source.symbol).then(|| Entry {
+            via: call.name,
+            call_path: source.path.clone(),
+            call_line: call.line,
+            definition,
+        })
+    };
+    for direct_call in direct.into_iter().filter_map(entry) {
+        selected.add(direct_call);
+        if selected.0.len() == 2 {
+            break;
+        }
+        if let Some(first) = selected.0.first() {
+            let body = &first.definition;
+            for helper in candidates(raw, &body.source, &body.code.join("\n"))
+                .into_iter()
+                .filter_map(entry)
+            {
+                selected.add(helper);
+                if selected.0.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if selected.0.len() == 2 {
+            break;
+        }
+    }
+    while !selected.0.is_empty() {
+        let value = json!(selected.0);
+        if let Some(left) = remaining.checked_sub(compact(&value).ok()?.len()) {
+            *remaining = left;
+            return Some(value);
+        }
+        selected.0.pop();
+    }
+    None
+}
+
 pub(super) async fn supplement(
     cwd: &Path,
     m: &Material,
@@ -243,6 +317,28 @@ pub(super) async fn supplement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_context_requires_named_local_call_and_bounds_helper_depth() {
+        let raw = "fn leaf() {}\nfn refill() { leaf(); }\nfn alloc() { refill(); }\nfn main() { leaf(); alloc(); }";
+        let source = Source {
+            path: "demo.rs".into(),
+            symbol: "main".into(),
+            start: 4,
+            end: 4,
+            definition: None,
+        };
+        let mut bytes = LIMIT;
+        assert!(local_context(raw, &source, "refill", &mut bytes).is_none());
+        let value = local_context(raw, &source, "leaf alloc alloc", &mut bytes).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 2);
+        assert_eq!(value[0]["via"], "alloc");
+        assert_eq!(value[1]["via"], "refill");
+        assert_eq!(bytes + compact(&value).unwrap().len(), LIMIT);
+        let mut tiny = 1;
+        assert!(local_context(raw, &source, "alloc", &mut tiny).is_none());
+        assert_eq!(tiny, 1);
+    }
 
     #[test]
     fn only_direct_named_calls_inside_the_excerpt_can_supply_source() {
