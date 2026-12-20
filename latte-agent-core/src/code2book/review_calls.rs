@@ -433,7 +433,7 @@ pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
         _ => format!("先把 {value} 作为参数传给 {helper}，再返回 {value}"),
     };
     Some(format!(
-        "本行调用 {callee}。在该函数末尾，{sequence}。调用方把返回值赋给 {target}。"
+        "本行直接调用 {callee}，将其返回值赋给 {target}。下面是 {callee} 内部的调用顺序：{sequence}。"
     ))
 }
 

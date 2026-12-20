@@ -870,6 +870,60 @@ fn contiguous_end(
     through
 }
 
+// The reviewer sees primary, supporting and supplemental excerpts together.
+// Only count actual code windows. Metadata about an omitted definition or a
+// similarly named symbol in another article cannot satisfy a line request.
+pub(super) fn visible_lines(request: &EvidenceRequest, article: &Value, extra: &Value) -> bool {
+    let (Some(path), Some(lines), None) = (&request.path, &request.lines, &request.anchor) else {
+        return false;
+    };
+    visible_ranges(article, &extra[&request.article], path, &request.symbol)
+        .iter().any(|&(start, end)| start <= lines.start && end >= lines.end)
+}
+
+fn visible_ranges(article: &Value, extra: &Value, path: &str, symbol: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<_> = std::iter::once(article)
+        .chain(article["supporting_evidence"].as_array().into_iter().flatten())
+        .chain(extra.as_array().into_iter().flatten())
+        .filter_map(|entry| {
+            let source = &entry["source"];
+            if source["path"] != path || source["symbol"] != symbol {
+                return None;
+            }
+            let start = usize::try_from(source["start"].as_u64()?).ok()?;
+            let end = usize::try_from(source["end"].as_u64()?).ok()?;
+            let code = entry["code"].as_array()?;
+            (start > 0 && end.checked_sub(start)? + 1 == code.len() && code.iter().all(Value::is_string))
+                .then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some((_, hi)) if start <= hi.saturating_add(1) => *hi = (*hi).max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+// Project the union for the primary symbol, excluding temporary review
+// supplements. A reviewer can distinguish a window boundary from a gap.
+pub(super) fn show_cited_ranges(article: &mut Value) {
+    let source = &article["source"];
+    let (Some(path), Some(symbol)) = (source["path"].as_str(), source["symbol"].as_str()) else {
+        return;
+    };
+    if article["supporting_evidence"].as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    let ranges = visible_ranges(article, &Value::Null, path, symbol);
+    if !ranges.is_empty() {
+        article["primary_symbol_cited_ranges"] = json!(ranges);
+    }
+}
+
 pub(super) fn covered_request(request: &EvidenceRequest, snippets: &Value) -> bool {
     let Some(path) = request.path.as_deref() else {
         return false;
@@ -1213,6 +1267,24 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn visible_lines_require_real_contiguous_code_for_the_same_owner() {
+        let request: EvidenceRequest = serde_json::from_value(json!({
+            "article":"page","path":"a.c","symbol":"run","lines":{"start":2,"end":5}
+        })).unwrap();
+        let mut article = json!({"source":{"path":"a.c","symbol":"run","start":1,"end":2},
+            "code":["a","b"],"supporting_evidence":[
+                {"source":{"path":"a.c","symbol":"run","start":3,"end":4},"code":["c","d"]}]});
+        let last = json!({"source":{"path":"a.c","symbol":"run","start":5,"end":5},"code":["e"]});
+        let extra = json!({"page":[last]});
+        assert!(visible_lines(&request, &article, &extra));
+        show_cited_ranges(&mut article);
+        assert_eq!(article["primary_symbol_cited_ranges"], json!([[1,4]]));
+        assert!(!visible_lines(&request, &article, &json!({"other":[last]})));
+        article["supporting_evidence"][0]["code"] = json!(["c"]);
+        assert!(!visible_lines(&request, &article, &extra));
     }
 
     #[test]

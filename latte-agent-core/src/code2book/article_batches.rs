@@ -848,6 +848,15 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let locked = "VERDICT: REJECT\nTARGETS: [\"notes.42\"]\n修改调用顺序";
         assert!(article_repair::review_conflict(&vars, locked).is_some());
         assert!(article_repair::check_rejection(locked, &raw.to_string(), &draft).is_err());
+        let mut complete = vars.clone();
+        let body = json!({"notes":{"42":fixed},"explanation":"解释调用关系"}).to_string();
+        complete.insert("article_draft".into(), body.clone());
+        let clarify = locked.replace("修改调用顺序", "补充 k 的来源");
+        assert!(article_repair::review_conflict(&complete, &clarify).is_none());
+        let explanation = article_repair::check_rejection(&clarify, &raw.to_string(), &body).unwrap();
+        assert!(explanation.starts_with("VERDICT: REJECT\nTARGETS: [\"explanation\"]"));
+        assert!(explanation.contains("notes.42") && explanation.contains("补充 k 的来源"));
+        assert_eq!(article_repair::check_rejection(&explanation, &raw.to_string(), &body).unwrap(), explanation);
         assert!(article_repair::review_conflict(&vars, feedback).is_none());
         let mixed = article_repair::check_rejection(
             &feedback.replace(",\"explanation\"", ""),

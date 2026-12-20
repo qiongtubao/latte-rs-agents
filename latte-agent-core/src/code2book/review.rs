@@ -93,6 +93,53 @@ pub(super) fn fields(outline: &Outline) -> BTreeMap<String, Value> {
     fields
 }
 
+// A finding can reference already-visible primary lines alongside an
+// external implementation. Bind a new excerpt only to a unique indexed
+// definition; ordinary pinned validation still runs before ledger advance.
+pub(super) fn requested_excerpt(survey: &Survey, article: &Article, issue: &Issue) -> Option<Source> {
+    static RANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+):([0-9]+)[–-]([0-9]+)").unwrap()
+    });
+    let mut found = None;
+    for hit in RANGE.captures_iter(&issue.requirement) {
+        let path = &hit[1];
+        let (start, end) = (hit[2].parse::<usize>().ok()?, hit[3].parse::<usize>().ok()?);
+        if start == 0 || start > end {
+            return None;
+        }
+        let mut files = survey.files.iter().filter(|(p, _)| Path::new(p).ends_with(path));
+        let (file, data) = files.next()?;
+        if files.next().is_some() {
+            return None;
+        }
+        let mut definitions = data["result"]["definitions"].as_array()?.iter().filter(|d| {
+            d["start"].as_u64().is_some_and(|lo| lo <= start as u64)
+                && d["end"].as_u64().is_some_and(|hi| hi >= end as u64)
+        });
+        let symbol = definitions.next()?["symbol"].as_str()?;
+        if definitions.next().is_some() {
+            return None;
+        }
+        let mut cited = std::iter::once(&article.source).chain(&article.supporting_sources)
+            .filter(|s| s.path == *file && s.symbol == symbol)
+            .map(|s| (s.start, s.end)).collect::<Vec<_>>();
+        cited.sort_unstable();
+        let mut through = start - 1;
+        for (lo, hi) in cited {
+            if lo > through.saturating_add(1) { break; }
+            through = through.max(hi);
+        }
+        if through >= end {
+            continue;
+        }
+        if found.is_some() || file == &article.source.path || end - start >= MAX_EXCERPT {
+            return None;
+        }
+        found = Some(Source { path: file.clone(), symbol: symbol.into(), start, end, definition: None });
+    }
+    found
+}
+
 // A reviewer may explicitly offer narrowing the question as an alternative
 // to changing the citation. Keep both findings open on the actual edit.
 pub(super) fn bind_question_alternatives(
@@ -102,6 +149,7 @@ pub(super) fn bind_question_alternatives(
 ) {
     let authorized: BTreeSet<_> = issues.iter().map(|i| i.target.clone()).collect();
     for issue in issues {
+        if !issue.alternatives.is_empty() { continue; }
         let Some(owner) = issue.target.strip_suffix(".source") else { continue };
         let question = format!("{owner}.question");
         if !authorized.contains(&question) || before.get(&issue.target) != after.get(&issue.target)
@@ -214,6 +262,7 @@ pub(super) fn link_conditions(review: &mut OutlineReview, draft: &str) {
                 )
             };
             review.issues.push(Issue {
+                alternatives: vec![],
                 target,
                 requirement,
             });
@@ -410,7 +459,7 @@ impl ReviewRepair {
         if let Ok((bound, ids)) = round.parse(raw, draft) {
             let missing = round.missing_approvals(&bound, &ids).ok()?;
             if !missing.is_empty() {
-                return Some(Self::Resolutions { receipt: decode(raw).ok()?, items: missing.review_items(&round.current), missing });
+                return Some(Self::Resolutions { receipt: decode(raw).ok()?, items: round.review_items(&missing), missing });
             }
         }
         if review.approved || review.evidence_only || review.issues.is_empty() {
@@ -611,8 +660,20 @@ const REVIEW_BATCH: usize = 4;
 // The reviewer can challenge the article's promise and its cited calls.
 // A request about unrelated indexed functions is a scope change. Rebind
 // the receipt before it can become a writer task, including on resume.
+// Keep explicit boolean experiment assignments scoped to the article
+// that supplied them. Two arms using opposite values are not a conflict.
+fn experiment_flags(text: &str) -> BTreeSet<(String, bool)> {
+    static FLAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([A-Z_][A-Z_0-9]*\s*=\s*[a-zA-Z_][a-zA-Z_0-9.]*)\s*:\s*(true|false)(?-u:\b)").unwrap()
+    });
+    FLAG.captures_iter(text).map(|c| {
+        (c[1].split_whitespace().collect(), &c[2] == "true")
+    }).collect()
+}
+
 #[derive(Default)]
 struct ReviewScope {
+    flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
     articles: BTreeMap<String, (String, BTreeSet<String>)>,
 }
@@ -626,6 +687,13 @@ impl ReviewScope {
             ..Self::default()
         };
         for a in outline_articles(outline) {
+            if let Some(c) = &a.coverage {
+                let mut flags = experiment_flags(&c.condition);
+                if let Some(other) = &c.contrast {
+                    flags.extend(experiment_flags(&other.condition));
+                }
+                scope.flags.insert(a.key.clone(), flags);
+            }
             let promise = format!("{} {} {}", a.title, a.question, json!(a.coverage));
             let mut local: BTreeSet<String> = planning::tokens(&promise)
                 .into_iter().map(str::to_owned).collect();
@@ -645,6 +713,29 @@ impl ReviewScope {
             scope.articles.insert(a.key.clone(), (a.question.clone(), local));
         }
         scope
+    }
+
+    fn misplaced_input(&self, issue: &Issue) -> Option<String> {
+        let (key, field) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+        if !matches!(field, "source" | "supporting_sources") {
+            return None;
+        }
+        let local = self.flags.get(key)?;
+        let cited = experiment_flags(&issue.requirement);
+        for (name, value) in &cited {
+            let other = (name.clone(), !*value);
+            let input = (name.clone(), *value);
+            if local.contains(&other) && !local.contains(&input) && !cited.contains(&other)
+                && self.flags.values().any(|flags| flags.contains(&input))
+            {
+                return Some(format!("{key} 实验输入是 {name}:{}，审阅引用的 {name}:{value} 属于其他文章。请按本篇实验重新核实。", !*value));
+            }
+        }
+        None
+    }
+
+    fn conflicts(&self, issue: &Issue) -> bool {
+        self.misplaced_input(issue).is_some() || self.unrelated(issue)
     }
 
     fn unrelated(&self, issue: &Issue) -> bool {
@@ -791,7 +882,7 @@ impl ReviewRound {
         // draft. The ledger still checks each approval's dependency hash.
         let recovery = prior.as_ref().filter(|r| {
             r.base == base && !r.approved && !r.needs_evidence()
-                && r.issues.iter().any(|i| locked_finding(&fixed, i) || scope.unrelated(i))
+                && r.issues.iter().any(|i| locked_finding(&fixed, i) || scope.conflicts(i))
         });
         let previous = prior
             .as_ref()
@@ -954,6 +1045,7 @@ impl ReviewRound {
                         return Err(invalid());
                     }
                     paired.push(Issue {
+                        alternatives: vec![],
                         target: format!("articles.{key}.{explicit}"),
                         requirement: issue.requirement.clone(),
                     });
@@ -961,6 +1053,9 @@ impl ReviewRound {
                 }
             };
             issue.target = format!("articles.{key}.{field}");
+        }
+        for issue in &mut review.issues {
+            self.bind_alternatives(issue)?;
         }
         for issue in paired {
             if !review
@@ -972,6 +1067,43 @@ impl ReviewRound {
             }
         }
         Ok((review, approved))
+    }
+
+    // Only evidence findings can offer a different way to support or
+    // narrow the same article's claim. Never open another article, a fixed
+    // experiment, a dependency or a book-wide field through a fallback.
+    fn bind_alternatives(&self, issue: &mut Issue) -> Result<(), String> {
+        if issue.alternatives.is_empty() {
+            return Ok(());
+        }
+        let (key, field) = issue.target.strip_prefix("articles.")
+            .and_then(|path| path.split_once('.'))
+            .ok_or("仅文章字段可提供 alternatives")?;
+        let mut choices = Vec::new();
+        for path in &issue.alternatives {
+            let raw = path.strip_prefix("articles.").unwrap_or(path);
+            let name = raw.strip_prefix(key).and_then(|s| s.strip_prefix('#').or_else(|| s.strip_prefix('.')))
+                .and_then(|id| self.selected_field(key, id, false))
+                .ok_or_else(|| format!("{path} 不是同篇可选字段"))?;
+            // A menu ID and a canonical path may name the same choice.
+            if name == field {
+                continue;
+            }
+            let evidence = |f: &str| matches!(f, "source" | "supporting_sources");
+            let claim = |f: &str| matches!(f, "question" | "coverage.observe" | "coverage.contrast.observe");
+            if !(evidence(field) && (evidence(name) || claim(name)) || claim(field) && evidence(name)) {
+                return Err(format!("{path} 不是引文问题可选的证据或结论字段"));
+            }
+            let canonical = format!("articles.{key}.{name}");
+            if !self.current.get(&canonical).is_some_and(|v| name == "supporting_sources" || !v.is_null()) {
+                return Err(format!("备选字段 {path} 不存在"));
+            }
+            if !choices.contains(&canonical) {
+                choices.push(canonical);
+            }
+        }
+        issue.alternatives = choices;
+        Ok(())
     }
 
     fn field_menu(&self) -> String {
@@ -991,7 +1123,7 @@ impl ReviewRound {
 
     fn retain_writable(&mut self, review: &OutlineReview) {
         for issue in &review.issues {
-            if !locked_finding(&self.fixed, issue) && !self.scope.unrelated(issue) && !self.retains(issue) {
+            if !locked_finding(&self.fixed, issue) && !self.scope.conflicts(issue) && !self.retains(issue) {
                 self.retained.push(issue.clone());
             }
         }
@@ -1027,7 +1159,7 @@ impl ReviewRound {
     }
 
     pub(crate) fn conflicts(&self, review: &OutlineReview) -> bool {
-        review.issues.iter().any(|issue| locked_finding(&self.fixed, issue) || self.scope.unrelated(issue))
+        review.issues.iter().any(|issue| locked_finding(&self.fixed, issue) || self.scope.conflicts(issue))
     }
 
     // Keep cross-article findings atomic. Versioned evidence requests have
@@ -1036,6 +1168,10 @@ impl ReviewRound {
         target.strip_prefix("articles.").and_then(|s| s.split_once('.'))
             .is_some_and(|(key, field)| !matches!(field, "after" | "write_after")
                 && self.targets.iter().any(|k| k == key))
+    }
+
+    fn review_items(&self, issues: &IssueLedger) -> Vec<Value> {
+        issues.review_items(&self.current, |i| self.scope.misplaced_input(i))
     }
 
     fn batch_issues(&self) -> IssueLedger {
@@ -1189,6 +1325,7 @@ impl ReviewRound {
         }
         focus.push_str("。全书字段用 title、promise、layout。全书字段及依赖调整仅限 scope 为 all，依赖字段用 articles.文章key.after 或 articles.文章key.write_after。\n");
         focus.push_str(&self.field_menu());
+        focus.push_str("\n引文问题可用 alternatives 列出同篇可替代的字段编号（文章key#编号），例如收窄 question 或 observe。任一路径改动后仍须逐项复审。");
         if self.fixed.iter().any(|path| path.ends_with(".condition")) {
             focus.push_str(&format!("\n以下路径的 condition 和 observe 由实验配置固定，禁止作为修订目标。按 experiment_cases 核实初始状态和预期事件，证据不足用 need_evidence，若选错实验请指出具体选例错误。{}",
                 self.fixed.iter().filter_map(|path| path.strip_suffix(".condition")).collect::<Vec<_>>().join(", ")));
@@ -1199,7 +1336,7 @@ impl ReviewRound {
         focus.push_str(&self.retained_prompt());
         let issues = self.batch_issues();
         if !issues.is_empty() {
-            focus.push_str(&format!("\n待核销问题和当前稿字段 {}。逐个核实每个字段下 checks 中的意见，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(issues.review_items(&self.current))));
+            focus.push_str(&format!("\n待核销问题和当前稿字段 {}。逐个核实每个字段下 checks 中的意见，仍未解决则 revise，证据不足则 need_evidence。仍需 revise 时可用 resolutions 标明已解决的旧问题及依据，同一字段不同时列为待修。最终 pass 必须另含 resolutions 数组，逐一提交 {{\"id\":1,\"evidence\":\"具体改动和核实依据\"}}，包括此前轮次的问题。", json!(self.review_items(&issues))));
         }
         focus
     }
@@ -1243,6 +1380,9 @@ impl ReviewRound {
         link_conditions(&mut review, draft);
         validate_issues(&review, draft, structured_revision)?;
         if self.conflicts(&review) {
+            if let Some(error) = review.issues.iter().find_map(|i| self.scope.misplaced_input(i)) {
+                return Err(error);
+            }
             if let Some(issue) = review.issues.iter().find(|i| self.scope.unrelated(i)) {
                 return Err(format!("{} 的要求只涉及本篇承诺和引用调用之外的函数，请重新核对当前问题，缺少证据时可申请补证", issue.target));
             }
@@ -1537,6 +1677,7 @@ mod tests {
         book["parts"][0]["chapters"][0]["articles"][0]["source"] = source.clone();
         let draft = book.to_string();
         let issue = Issue {
+            alternatives: vec![],
             target: "articles.page-0.source".into(),
             requirement: "固定片段止于第 422 行，需补充返回值".into(),
         };
@@ -1558,6 +1699,7 @@ mod tests {
             locked_finding(
                 &fixed,
                 &Issue {
+                    alternatives: vec![],
                     target: "articles.page-0.supporting_sources".into(),
                     requirement: requirement.into(),
                 },
@@ -1917,14 +2059,98 @@ mod tests {
         let before = BTreeMap::from([(q.into(), json!("old")), (src.into(), json!("same"))]);
         let mut after = before.clone();
         after.insert(q.into(), json!("new"));
-        let mut issues = vec![Issue { target: src.into(), requirement: "若保留原文，需收窄 question".into() }];
+        let mut issues = vec![Issue { alternatives: vec![], target: src.into(), requirement: "若保留原文，需收窄 question".into() }];
         bind_question_alternatives(&mut issues, &before, &after);
         assert_eq!(issues[0].target, src);
-        issues.push(Issue { target: q.into(), requirement: "限定范围".into() });
+        issues.push(Issue { alternatives: vec![], target: q.into(), requirement: "限定范围".into() });
         bind_question_alternatives(&mut issues, &before, &before);
         assert_eq!(issues[0].target, src);
         bind_question_alternatives(&mut issues, &before, &after);
         assert_eq!(issues[0].target, q);
+    }
+
+    #[test]
+    fn external_citation_requires_new_and_complete_coverage() {
+        let before: Outline = decode(&draft().to_string()).unwrap();
+        let mut article = outline_articles(&before).next().unwrap().clone();
+        let survey: Survey = decode(&json!({"revision":"pinned","topic":"sample","format":"md",
+            "files":{"src/a.rs":{"result":{"definitions":[{"symbol":"entry","start":1,"end":10}]}},
+                     "src/b.rs":{"result":{"definitions":[{"symbol":"helper","start":5,"end":10}]}}}}).to_string()).unwrap();
+        let resolve = |article: &Article, req: &str| requested_excerpt(&survey, article,
+            &Issue { target: "articles.page-0.source".into(), alternatives: vec![], requirement: req.into() });
+        let req = "a.rs:1-2 补充 src/b.rs:5-9";
+        let extra = resolve(&article, req).unwrap();
+        assert_eq!(extra.citation(), ("src/b.rs", "helper", 5, 9));
+        article.supporting_sources.push(extra);
+        assert!(resolve(&article, req).is_none());
+        for req in ["src/b.rs:5-11", "src/a.rs:5-9", "src/b.rs:5-9 和 src/c.rs:6-8"] {
+            assert!(resolve(&article, req).is_none());
+        }
+    }
+
+    #[test]
+    fn alternative_repairs_are_scoped_versioned_and_still_require_evidence() {
+        let mut value = draft();
+        value["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["entry"],"condition":"输入","observe":"结果"});
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        let receipt = |alts: &[&str]| json!({"status":"revise","reason":"证据不足","scope":["page-0"],
+            "issues":[{"target":"page-0#6","alternatives":alts,"requirement":"补充证据或限定结论"}]}).to_string();
+        for invalid in ["page-1#2","page-0#3","page-0#1","page-0#13"] {
+            assert!(round.bind(&receipt(&[invalid]), &text).is_err(), "{invalid}");
+        }
+        let raw = receipt(&["articles.page-0#6","page-0#2","page-0#9","articles.page-0.question"]);
+        let review = parse_record(&round.bind(&raw, &text).unwrap()).unwrap();
+        assert_eq!(review.issues[0].alternatives.len(), 2);
+        let before = &round.current;
+        let mut after = before.clone();
+        let apply = |after: &BTreeMap<String, Value>| IssueLedger::default().advance(&review.issues, before, after);
+        assert!(apply(&after).is_err());
+        after.insert("articles.page-0.question".into(), json!("仅观察入口"));
+        let ledger = apply(&after).unwrap();
+        let items = ledger.review_items(&after, |_| None);
+        assert_eq!(items[0]["target"], "articles.page-0.question");
+        assert_eq!(items[0]["checks"][0]["reported_target"], "articles.page-0.supporting_sources");
+        assert!(ledger.verify(&[]).is_err());
+        assert!(ledger.advance(&[], &after, before).is_err());
+        after.insert("articles.page-0.coverage.observe".into(), json!("缩小观察范围"));
+        assert!(apply(&after).is_err());
+        round.fixed.insert("articles.page-0.coverage.observe".into());
+        assert!(round.bind(&raw, &text).is_err());
+    }
+
+    #[test]
+    fn cross_article_input_reopens_only_misattributed_findings() {
+        let mut value = draft();
+        for (index, input) in [(0,"APP_CONF=cache:true"),(1,"APP_CONF=cache:false")] {
+            value["parts"][0]["chapters"][0]["articles"][index]["coverage"] =
+                json!({"stages":["entry"],"condition":input,"observe":"结果"});
+        }
+        let text = value.to_string();
+        let survey = json!({"revision":"pinned","topic":"example","format":"md","files":{}}).to_string();
+        let mut round = ReviewRound::for_survey(&text, None, Some(&survey)).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0","page-1"],"reason":"核实",
+            "issues":[{"target":"page-0#5","requirement":"补充 APP_CONF=cache:false 的证据"},
+                      {"target":"page-1#5","requirement":"核对 APP_CONF=cache:false 的实现"}]}).to_string();
+        assert!(round.bind(&raw, &text).unwrap_err().contains("APP_CONF=cache:true"));
+        round.prepare_correction(&raw, &text);
+        assert_eq!(round.retained.len(), 1);
+        assert_eq!(round.retained[0].target, "articles.page-1.source");
+        let prior = ReviewRound::new(&text, None).unwrap().bind(&raw, &text).unwrap();
+        let resumed = ReviewRound::for_survey(&text, Some(&prior), Some(&survey)).unwrap();
+        assert_eq!(resumed.retained.len(), 1);
+        assert!(resumed.conflicts(&parse_record(&prior).unwrap()));
+        let mut after = resumed.current.clone();
+        after.insert("articles.page-0.source".into(), json!({"start":3}));
+        let ledger = IssueLedger::default().advance(
+            &parse_record(&prior).unwrap().issues[..1], &resumed.current, &after,
+        ).unwrap();
+        let checks = resumed.review_items(&ledger);
+        assert_eq!(checks[0]["checks"][0]["disputed"], true);
+        assert!(!json!(checks).to_string().contains("补充 APP_CONF=cache:false 的证据"));
+        assert!(json!(ledger).to_string().contains("补充 APP_CONF=cache:false 的证据"));
+        assert!(ledger.verify(&[]).is_err());
     }
 
     #[test]
@@ -2168,7 +2394,7 @@ mod tests {
         let after = fields(&checked);
         assert_eq!(before, after);
         assert_eq!(versions(&checked).unwrap().ledger(Some(&ledger)).unwrap(), ledger);
-        let issue = Issue { target: "articles.page-0.source".into(), requirement: "补上调用行".into() };
+        let issue = Issue { alternatives: vec![], target: "articles.page-0.source".into(), requirement: "补上调用行".into() };
         assert!(IssueLedger::default().advance(&[issue], &before, &after).is_err());
         draft["parts"][0]["chapters"][0]["articles"][0]["source"]["end"] = json!(3);
         let changed: Outline = serde_json::from_value(draft).unwrap();

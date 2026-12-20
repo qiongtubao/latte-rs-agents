@@ -229,8 +229,18 @@ pub(crate) fn disputed_mapping(vars: &HashMap<String, String>, response: &str) -
     None
 }
 
-// A rejection of generated text alone cannot be fixed by rewriting
-// unrelated prose. Ask for independent review, never infer approval.
+// A generated call sequence is immutable. Its explanation is writable
+// only when we can reconstruct the call from this exact material and
+// the draft has a separate explanation. Never redirect a source conflict.
+fn explanation_route(fields: &[String], material: &Material, draft: &Value) -> bool {
+    draft["explanation"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && !fields.is_empty()
+        && fields.iter().all(|key| {
+            generated_target(key, material, draft)
+                && note_line(key).and_then(|line| review_calls::ordered_call(material, line)).is_some()
+        })
+}
+
 pub(crate) fn review_conflict(
     vars: &HashMap<String, String>,
     response: &str,
@@ -245,6 +255,9 @@ pub(crate) fn review_conflict(
     }
     let material: Material = decode(raw).ok()?;
     let draft: Value = decode(vars.get("article_draft")?).ok()?;
+    if explanation_route(&fields, &material, &draft) {
+        return None;
+    }
     fields.iter().all(|key|generated_target(key,&material,&draft))
         .then_some("上次仅指定了由固定函数定义生成的调用顺序。只对可修改的文字提出修订，若源码证据确有冲突请明确指出。")
 }
@@ -257,6 +270,15 @@ pub(super) fn check_rejection(
     let m: Material = decode(material)?;
     let before: Value = decode(draft)?;
     let mut fields = targets(response)?;
+    if explanation_route(&fields, &m, &before) {
+        if let Some(reason) = bit_transition::review_conflict(material, response) {
+            return Err(reason.into());
+        }
+        let targets = format!("TARGETS: [\"explanation\"]\n{} 由源码生成并保持只读。在 explanation 中补充相关解释，须与原调用顺序一致。", json!(fields));
+        return Ok(response.lines().map(|line| {
+            if line.trim().starts_with("TARGETS:") { targets.as_str() } else { line }
+        }).collect::<Vec<_>>().join("\n"));
+    }
     let original = fields.len();
     fields.retain(|key| !generated_target(key, &m, &before));
     if fields.is_empty() {
@@ -515,6 +537,14 @@ impl Repair {
                 related.insert("explanation".to_string());
                 related.insert("example_reason".to_string());
             } else if key.starts_with("example_") || key == "explanation" {
+                if key == "explanation" {
+                    for line in self.material.start_line..self.material.start_line + self.material.code.len() {
+                        let path = format!("notes.{line}");
+                        if generated_target(&path, &self.material, &self.before) {
+                            related.insert(path);
+                        }
+                    }
+                }
                 related.extend(
                     [
                         "example_input",

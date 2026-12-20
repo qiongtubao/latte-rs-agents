@@ -160,6 +160,10 @@ impl Ledger {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Issue {
     pub target: String,
+    /// Other validated paths that can address this same finding. The
+    /// chosen edit still needs its own resolution against the new draft.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
     pub requirement: String,
 }
 
@@ -197,6 +201,8 @@ struct Change {
     #[serde(default)]
     batch: usize,
     issue: Issue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_target: Option<String>,
     before: serde_json::Value,
     after: serde_json::Value,
 }
@@ -212,7 +218,11 @@ impl IssueLedger {
 
     // Keep historical values in the audit log. Only the current snapshot
     // can supply the value to adjudicate, including after several edits.
-    pub(crate) fn review_items(&self, current: &BTreeMap<String, serde_json::Value>) -> Vec<serde_json::Value> {
+    pub(crate) fn review_items(
+        &self,
+        current: &BTreeMap<String, serde_json::Value>,
+        challenge: impl Fn(&Issue) -> Option<String>,
+    ) -> Vec<serde_json::Value> {
         // Preserve first-seen field order and the original IDs within each field.
         let mut positions = BTreeMap::new();
         let mut groups: Vec<(&str, Vec<serde_json::Value>)> = Vec::new();
@@ -222,11 +232,21 @@ impl IssueLedger {
                 groups.push((target, Vec::new()));
                 groups.len() - 1
             });
-            groups[index].1.push(serde_json::json!({
+            let mut check = serde_json::json!({
                 "id": change.id,
                 "requirement": change.issue.requirement,
                 "changed_since_report": current.get(target).map(|v| v != &change.before),
-            }));
+            });
+            // The original finding stays in the audit log. A disputed
+            // premise still needs a resolution, but is not a new edit order.
+            if let Some(reason) = challenge(&change.issue) {
+                check["requirement"] = serde_json::json!(reason);
+                check["disputed"] = serde_json::json!(true);
+            }
+            if let Some(reported) = &change.reported_target {
+                check["reported_target"] = serde_json::json!(reported);
+            }
+            groups[index].1.push(check);
         }
         groups.into_iter().map(|(target, checks)| serde_json::json!({
             "target": target,
@@ -269,7 +289,18 @@ impl IssueLedger {
         let batch = self.0.len() + 1;
         let mut unchanged = Vec::new();
         for issue in issues {
-            let target = &issue.target;
+            // Prefer a real edit to the requested path. Do not silently
+            // guess between competing changes when that path was untouched.
+            let mut target = &issue.target;
+            if before.get(target) == after.get(target) {
+                let mut changed = issue.alternatives.iter().filter(|p| before.get(*p) != after.get(*p));
+                if let Some(path) = changed.next() {
+                    if changed.next().is_some() {
+                        return Err(format!("{target} 同时修改多项备选字段，无法唯一绑定，请只选一项"));
+                    }
+                    target = path;
+                }
+            }
             let old = before.get(target).ok_or_else(|| format!("未知修订字段 {target}"))?;
             let new = after.get(target).ok_or_else(|| format!("缺少修订字段 {target}"))?;
             if old == new {
@@ -281,7 +312,8 @@ impl IssueLedger {
             self.0.push(Change {
                 id: self.0.len() + 1,
                 batch,
-                issue: issue.clone(),
+                reported_target: (target != &issue.target).then(|| issue.target.clone()),
+                issue: Issue { target: target.clone(), requirement: issue.requirement.clone(), alternatives: vec![] },
                 before: old.clone(),
                 after: new.clone(),
             });

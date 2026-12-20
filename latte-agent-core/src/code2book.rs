@@ -736,7 +736,12 @@ fn review_view(raw: &str, targets: Option<&[String]>, cwd: Option<&Path>) -> Str
             if let Some((cwd, revision)) = cwd.zip(revision) {
                 review_evidence::project_code(cwd, revision, &mut evidence);
             }
-            evidence.values_mut().for_each(number_excerpts);
+            for (key, entry) in &mut evidence {
+                if !key.starts_with('$') {
+                    review_evidence::show_cited_ranges(entry);
+                }
+                number_excerpts(entry);
+            }
             compact(&evidence)
         })
         .unwrap_or_else(|_| raw.to_owned())
@@ -1731,6 +1736,8 @@ async fn supplement_review_evidence(
         let repeated = !history.insert(request.clone());
         let previously_failed = pending.contains(request);
         if covered_request(request, &supplemental)
+            || (!previously_failed && evidence.get(&request.article)
+                .is_some_and(|entry| review_evidence::visible_lines(request, entry, &supplemental)))
             || (repeated
                 && !previously_failed
                 && supplemental[&request.article]
@@ -2024,7 +2031,8 @@ pub(crate) fn validate_outline_approval_evidence(
             && review
                 .requests
                 .iter()
-                .all(|r| history.contains(r) || covered_request(r, &evidence["$supplemental"]))
+                .all(|r| history.contains(r) || covered_request(r, &evidence["$supplemental"])
+                    || review_evidence::visible_lines(r, &evidence[&r.article], &evidence["$supplemental"]))
         {
             return Err(
                 "本轮补证请求全部重复。请使用已有证据，改用更准确的行段或原文，或要求修订承诺"
@@ -2624,7 +2632,7 @@ impl OutlineReview {
             ("仅修订审阅点名的文章。保留全书结构和先修关系。原篇 articles 不要返回 after 或 write_after，仅 insertions 中的新篇需要填写依赖。", compact(&selected)?)
         };
         Ok(Some(format!(
-            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号。标题和问题不用尖括号，实验条件和观察允许源码运算符。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断字段与验收要求（逐项修改，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
+            "{instructions}{path_guide}所有描述字段使用单行中文，不要用反引号。标题和问题不用尖括号，实验条件和观察允许源码运算符。确保证据能直接回答问题；证据范围有限时收窄问题。根据下方固定版本原文选择连续的 1–24 行。对于已提供函数体的符号，可选择定义内部的行段并保留原 symbol。请直接返回 JSON，本步只接收补丁文本。\n主题：{}\n文章顺序：{}\n待修文章：{}\n若有 experiment_cases，必须保留对应 case_id 的 action 操作和 expected 结果。审阅建议与固定用例冲突时，保留原操作，补齐触发步骤或先修说明。\n原片段：{}\n带绝对行号的固定版本函数体：{}\n相关源码索引：{}\n按审阅请求补充的固定版本证据：{}\n审阅意见：{}\n阻断问题（每项修改 target 或其 alternatives 之一，未列出的原文保留）：{}\n只输出 JSON：{{\"articles\":[{{\"key\":\"原文章 key\",\"title\":\"修订标题\",\"question\":\"可验证的问题\",\"source\":{{\"path\":\"源码路径\",\"symbol\":\"符号\",\"start\":1,\"end\":3}}}}]}}。只提交 key 和要改的字段。coverage 按字段递归合并，未改动的 case_id、expected、contrast 和 stages 不要重写。追加引文用 add_sources 数组，只有明确替换全部辅助引文时才传 supporting_sources，合计最多 {MAX_SUPPORTING_SOURCES} 处，须保留已验证的调用点。行号错误须修订实际引用该行号的字段，仅改标题或引文范围无效。只修改待修文章，每篇一次。仅补篇时 articles 传空数组。{}\n全书目标为{}",
             survey.topic,
             compact(&order)?,
             input,
@@ -2799,6 +2807,7 @@ impl OutlineReview {
             }
         }
         let mut issues = self.issues.clone();
+        let mut requested = Vec::new();
         if !structural && self.correction_keys().is_some() && !patches.is_empty() {
             for article in outline_articles(&outline).filter(|a| scope.contains(&a.key)) {
                 let key = &article.key;
@@ -2817,6 +2826,31 @@ impl OutlineReview {
                                 key: key.clone(), add_sources: found.into_iter().collect(), ..Default::default()
                             }));
                         }
+                    }
+                }
+                // Resolve explicit external locations before asking the writer
+                // to change an already correct primary citation. Check coverage
+                // again after validation and window normalization below.
+                if let Some((_, edit)) = patches.get_mut(key) {
+                    for (id, issue) in issues.iter().enumerate().filter(|(_, i)| {
+                        i.target == format!("{prefix}source") && i.alternatives.is_empty()
+                    }) {
+                        if edit.source.as_ref().is_some_and(|s| s.citation() != article.source.citation()) {
+                            continue;
+                        }
+                        let Some(site) = review::requested_excerpt(survey, article, issue) else { continue };
+                        let explicit = edit.supporting_sources.as_ref().unwrap_or(&article.supporting_sources);
+                        if !explicit.iter().chain(&edit.add_sources).any(|s| s.covers_citation(&site)) {
+                            if explicit.len() + edit.add_sources.len() >= MAX_SUPPORTING_SOURCES {
+                                continue;
+                            }
+                            if let Some(replacement) = &mut edit.supporting_sources {
+                                replacement.push(site.clone());
+                            } else {
+                                edit.add_sources.push(site.clone());
+                            }
+                        }
+                        requested.push((id, key.clone(), site));
                     }
                 }
                 // Never force an unrelated primary edit for a verified external
@@ -2954,16 +2988,20 @@ impl OutlineReview {
                     }
                 }
                 if let Some(replacement) = &edit.supporting_sources {
-                    // A replacement and an append disagree unless every appended
-                    // line already survives in one of the resulting excerpts.
+                    // Echoing the original support list is an append, not a
+                    // conflicting replacement. Never drop an old window to fit.
                     let primary = edit.source.as_ref().unwrap_or(&article.source);
                     if !edit.add_sources.is_empty() {
-                        if structural || self.gap_repair.is_some() || !edit.add_sources.iter().all(|extra| {
-                            std::iter::once(primary).chain(replacement).any(|s| s.covers_citation(extra))
-                        }) {
+                        let echo = replacement.iter().map(Source::citation)
+                            .eq(article.supporting_sources.iter().map(Source::citation));
+                        let covered = |extra: &Source| std::iter::once(primary).chain(replacement)
+                            .any(|s| s.covers_citation(extra));
+                        if structural || self.gap_repair.is_some()
+                            || (!echo && !edit.add_sources.iter().all(covered))
+                        {
                             return Err("add_sources 与 supporting_sources 不能同时使用".into());
                         }
-                        edit.add_sources.clear();
+                        edit.add_sources.retain(|extra| !covered(extra));
                     }
                 }
                 // Use the same pinned, unique-path recovery as fresh drafts.
@@ -3254,8 +3292,15 @@ impl OutlineReview {
                 // actual edits and require explicit re-review of that feedback.
                 for (target, old) in &before {
                     if after.get(target).is_some_and(|new| new != old) {
-                        issues.push(Issue { target: target.clone(), requirement: self.reason.clone() });
+                        issues.push(Issue { target: target.clone(), requirement: self.reason.clone(), alternatives: vec![] });
                     }
+                }
+            }
+            for (id, key, site) in requested {
+                if outline_articles(&outline).any(|a| a.key == key
+                    && a.supporting_sources.iter().any(|s| s.covers_citation(&site)))
+                {
+                    issues[id].alternatives.push(format!("articles.{key}.supporting_sources"));
                 }
             }
             review::bind_question_alternatives(&mut issues, &before, &after);
@@ -6254,6 +6299,7 @@ pub(crate) async fn execute(
             evidence.insert("$graph".into(), report);
             evidence.insert("$review_projection".into(), json!({"revision":survey.revision,"version":1}));
             let mut exits = Vec::new();
+            let mut deferred_headers = Vec::new();
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
             let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
             let mut binding_remaining = 2048;
@@ -6312,6 +6358,8 @@ pub(crate) async fn execute(
                     if let Some(header) = experiment_header(cwd, &survey.revision, &source, &mut context_remaining) {
                         entry["definition_context"] = header;
                     }
+                } else if source.definition.as_ref().is_some_and(|span| span.start < source.start) {
+                    deferred_headers.push((article.key.clone(), source.clone()));
                 }
                 if let Some(calls) = hints.get(&article.source.symbol) {
                     entry["caller_hints"] = json!(calls);
@@ -6333,6 +6381,15 @@ pub(crate) async fn execute(
                     entry["supporting_evidence"] = json!(supporting);
                 }
                 evidence.insert(article.key.clone(), entry);
+            }
+            // A tail excerpt can omit the signature even without an experiment.
+            // Give experiments priority, then share the remaining byte budget.
+            for (key, source) in deferred_headers {
+                if let Some(header) = experiment_header(cwd, &survey.revision, &source, &mut context_remaining) {
+                    if let Some(entry) = evidence.get_mut(&key) {
+                        entry["definition_context"] = header;
+                    }
+                }
             }
             if let Some((record, review)) = vars.get("outline_review").and_then(|record| {
                 outline_review_for(draft, record)
