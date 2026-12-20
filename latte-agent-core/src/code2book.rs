@@ -534,6 +534,9 @@ pub(crate) fn normalize_outline_draft(
             }
         }
         planning::attach_named_calls(&mut draft, &survey);
+        if let Some(route) = &survey.route {
+            route.sync_goals(&mut draft);
+        }
     }
     outline_snapshot(&draft, evidence, None).unwrap_or_else(|_| raw.to_owned())
 }
@@ -2947,8 +2950,14 @@ impl OutlineReview {
                     }
                 }
                 let changed_coverage = if let Some(changes) = edit.coverage {
-                    let coverage = article.merge_coverage(changes, survey.route.as_ref())
+                    let shared = survey.route.as_ref().is_some_and(|route| route.shared_setup(article));
+                    let mut coverage = article.merge_coverage(changes, survey.route.as_ref())
                         .map_err(|error|format!("articles[{index}].coverage.{error}（文章 {}）", article.key))?;
+                    if shared && coverage.contrast.is_none() {
+                        if let Some(previous) = &article.coverage {
+                            coverage.condition.clone_from(&previous.condition);
+                        }
+                    }
                     let before = article.coverage.replace(coverage);
                     if let Some(route) = &survey.route {
                         route.bind_experiment(article);
@@ -3001,6 +3010,9 @@ impl OutlineReview {
             planning::placement::schedule(cwd, survey, &mut outline, &mut insertions)?;
         }
         planning::insert(&mut outline, allowed, insertions)?;
+        if let Some(route) = &survey.route {
+            route.sync_goals(&mut outline);
+        }
         if original.is_some_and(|before| before == json!(outline)) {
             return Err("全书补丁没有发生修订".into());
         }

@@ -638,6 +638,9 @@ impl ReviewRound {
                 let Some(c) = article.coverage.as_ref() else {
                     continue;
                 };
+                if route.shared_setup(article) {
+                    fixed.insert(format!("articles.{}.coverage.condition", article.key));
+                }
                 let ids = [
                     c.case_id.as_deref(),
                     c.contrast.as_ref().and_then(|v| v.case_id.as_deref()),

@@ -13,6 +13,8 @@ const MAX_CALL_CONTEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 struct Profile {
+    #[serde(default)]
+    probes: BTreeMap<String, Probe>,
     identify: Vec<String>,
     markers: Vec<String>,
     navigation: Vec<String>,
@@ -117,8 +119,22 @@ struct Group {
     edges: Vec<[String; 2]>,
 }
 
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    case_id: String,
+    call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard: Option<String>,
+    topic: String,
+    question: String,
+    observe: String,
+}
+
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    probes: BTreeMap<String, Probe>,
     scanned: usize,
     skipped_files: usize,
     omitted_definitions: usize,
@@ -373,6 +389,174 @@ impl Route {
         let mut coverage = side(first)?;
         coverage["contrast"] = side(second)?;
         Some(coverage)
+    }
+
+    // A probe is a projection of a comparison already allocated in this
+    // book. Neither a name match nor an unrelated profile activates it.
+    pub(super) fn project_probes(
+        &self,
+        survey: &Survey,
+        outline: &mut Outline,
+        stages: &BTreeMap<String, Vec<String>>,
+        fixed: &mut BTreeMap<String, Coverage>,
+    ) {
+        if self.probes.is_empty() {
+            return;
+        }
+        let defs = indexed_definitions(survey);
+        let mut setups = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        for a in outline_articles(outline) {
+            *counts.entry(a.source.symbol.clone()).or_insert(0usize) += 1;
+            if let Some(c) = fixed.get(&a.key) {
+                if let Some(other) = &c.contrast {
+                    for (id, condition) in [
+                        (&c.case_id, &c.condition),
+                        (&other.case_id, &other.condition),
+                    ] {
+                        if let Some(id) = id {
+                            setups
+                                .entry(id.clone())
+                                .and_modify(|v| *v = None)
+                                .or_insert(Some(condition.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        for a in outline
+            .parts
+            .iter_mut()
+            .flat_map(|p| &mut p.chapters)
+            .flat_map(|c| &mut c.articles)
+        {
+            let name = &a.source.symbol;
+            if counts[name] != 1 {
+                continue;
+            }
+            if let Some(c) = fixed.get(&a.key) {
+                if self.groups.iter().any(|g| {
+                    g.compare.as_ref() == Some(name)
+                        && g.check_contrast(&Article {
+                            coverage: Some(c.clone()),
+                            ..a.clone()
+                        })
+                        .is_ok()
+                }) {
+                    a.title = format!("{name} 的分支条件与路径对照");
+                    a.question = format!("对照两组实验，{} 在哪里分流，各自走向哪个调用点？", name);
+                }
+                continue;
+            }
+            let Some(probe) = self.probes.get(name) else {
+                continue;
+            };
+            let Some(Some(condition)) = setups.get(&probe.case_id) else {
+                continue;
+            };
+            let labels = &stages[&a.key];
+            if labels.iter().any(|stage| stage == "branch")
+                || !matches!(defs.get(name.as_str()).map(Vec::as_slice), Some([_]))
+                || !call_sites(&defs, name, &probe.call)
+                    .iter()
+                    .any(|(path, line)| {
+                        *path == a.source.path && (a.source.start..=a.source.end).contains(line)
+                    })
+            {
+                continue;
+            }
+            if let Some(guard) = &probe.guard {
+                let sites = call_sites(&defs, name, guard);
+                let [(path, line)] = sites.as_slice() else {
+                    continue;
+                };
+                if *path != a.source.path || *line > a.source.end {
+                    continue;
+                }
+                if *line < a.source.start
+                    && !a.supporting_sources.iter().any(|s| {
+                        s.symbol == *name && s.path == *path && (s.start..=s.end).contains(line)
+                    })
+                {
+                    if a.source.start - *line > MAX_EXCERPT
+                        || a.supporting_sources.len() >= MAX_SUPPORTING_SOURCES
+                    {
+                        continue;
+                    }
+                    a.supporting_sources.push(Source {
+                        start: *line,
+                        end: a.source.start - 1,
+                        ..a.source.clone()
+                    });
+                }
+            }
+            a.title = format!("{name} 的{}", probe.topic);
+            a.question.clone_from(&probe.question);
+            fixed.insert(
+                a.key.clone(),
+                Coverage {
+                    condition: condition.clone(),
+                    observe: probe.observe.clone(),
+                    stages: labels.clone(),
+                    case_id: None,
+                    expected: None,
+                    contrast: None,
+                },
+            );
+        }
+    }
+
+    // A projected step shares only the setup. Its local observation may
+    // still be corrected independently by the reviewer.
+    pub(super) fn shared_setup(&self, article: &Article) -> bool {
+        let Some(c) = &article.coverage else {
+            return false;
+        };
+        let Some(probe) = self.probes.get(&article.source.symbol) else {
+            return false;
+        };
+        c.contrast.is_none() && self.groups.iter().any(|g| {
+            matches!(&g.cases, Some(Cases::Structured(cases)) if cases.iter().any(|case|
+                case.case_id == probe.case_id && case.fixed_text().is_some_and(|(setup,_)| setup == c.condition)))
+        })
+    }
+
+    // Rebuild goals from the actual comparison owners. A chapter cannot
+    // add an extra outcome (e.g. simultaneous mutually exclusive exits).
+    pub(super) fn sync_goals(&self, outline: &mut Outline) {
+        if self.probes.is_empty() {
+            return;
+        }
+        for part in &mut outline.parts {
+            let mut owners = Vec::new();
+            for chapter in &mut part.chapters {
+                let comparisons: Vec<_> = chapter
+                    .articles
+                    .iter()
+                    .filter(|a| {
+                        self.groups.iter().any(|g| {
+                            g.has_fixed_pair()
+                                && g.compare.as_ref() == Some(&a.source.symbol)
+                                && g.check_contrast(a).is_ok()
+                        })
+                    })
+                    .map(|a| a.source.symbol.as_str())
+                    .collect();
+                if !comparisons.is_empty() {
+                    let names = comparisons.join("、");
+                    chapter.goal = format!(
+                        "沿本章调用路径，分别核对 {names} 的主实验与对照实验，说明触发条件如何改变执行路径和结果。"
+                    );
+                    owners.push(names);
+                }
+            }
+            if !owners.is_empty() {
+                part.goal = format!(
+                    "结合源码和分组实验，解释 {} 的分支条件，并从各条路径的实际调用点核对结果。",
+                    owners.join("、")
+                );
+            }
+        }
     }
 
     // Allocate before slicing the plan. A primary comparison outranks a
@@ -688,6 +872,7 @@ pub(super) fn discover(
                 }
             }
         }
+        route.probes = profile.probes;
         route.groups = profile.groups;
     }
     let mut queue = VecDeque::new();
@@ -3514,6 +3699,96 @@ mod tests {
         assert_eq!(gaps.issues.len(), 6);
         gaps.issues.insert(Gap::EntryStage);
         assert!(gaps.call_batch(&[&a, &b]).is_none());
+    }
+
+    #[tokio::test]
+    async fn projected_experiment_requires_one_owner_and_a_pinned_call() {
+        let dir = fixture();
+        let mut survey: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
+        let profile: Profile =
+            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+        let route = Route {
+            probes: profile.probes,
+            groups: profile.groups,
+            ..Default::default()
+        };
+        survey.files.insert("arena.c".into(), json!({"result":{"definitions":[
+            {"symbol":"arena_malloc","calls":[[335,"tcache_alloc_small"],[368,"arena_malloc_hard"]]},
+            {"symbol":"arena_malloc_small","calls":[[1891,"arena_bin_malloc_no_fresh_slab"]]}
+        ]}}));
+        let mut owner = article("owner", 1, &["branch"]);
+        owner["source"] = json!({"path":"arena.c","symbol":"arena_malloc","start":335,"end":335});
+        let mut probe = article("probe", 2, &["state"]);
+        probe["source"] =
+            json!({"path":"arena.c","symbol":"arena_malloc_small","start":1891,"end":1891});
+        let mut book: Outline = serde_json::from_value(json!({"title":"小对象 malloc","promise":"跟踪分配",
+            "parts":[{"title":"开始","goal":"错误承诺","chapters":[{"key":"cases","title":"第一章","goal":"错误承诺","articles":[owner,probe]}]}]})).unwrap();
+        let labels = BTreeMap::from([
+            ("owner".into(), vec!["branch".into()]),
+            ("probe".into(), vec!["state".into()]),
+        ]);
+        let owners = route.allocate_pairs(&survey, &book, &labels).unwrap();
+        let mut fixed = BTreeMap::new();
+        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        assert!(fixed.is_empty());
+        let mut fixed = owners.clone();
+        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        assert_eq!(
+            fixed["probe"].condition,
+            fixed["owner"].contrast.as_ref().unwrap().condition
+        );
+        assert!(fixed["probe"].condition.contains("tcache:false"));
+        assert_eq!(
+            book.parts[0].chapters[0].articles[0].title,
+            "arena_malloc 的分支条件与路径对照"
+        );
+        assert_eq!(
+            book.parts[0].chapters[0].articles[1].title,
+            "arena_malloc_small 的已有 slab 与放锁重试"
+        );
+        assert!(fixed["probe"].observe.contains("仅在返回 NULL"));
+        book.parts[0].chapters[0].articles[0].coverage = Some(fixed["owner"].clone());
+        route.sync_goals(&mut book);
+        assert!(book.parts[0].chapters[0].goal.contains("arena_malloc"));
+        assert!(!book.parts[0].goal.contains("错误承诺"));
+        let mut guarded: Outline = serde_json::from_value(json!(book)).unwrap();
+        let a = &mut guarded.parts[0].chapters[0].articles[1];
+        a.source = serde_json::from_value(
+            json!({"path":"bin.h","symbol":"tcache_alloc_small","start":156,"end":179}),
+        )
+        .unwrap();
+        survey.files.insert("bin.h".into(),json!({"result":{"definitions":[{
+            "symbol":"tcache_alloc_small","calls":[[136,"cache_bin_alloc"],[167,"tcache_alloc_small_hard"]]
+        }]}}));
+        let mut bound = owners.clone();
+        route.project_probes(&survey, &mut guarded, &labels, &mut bound);
+        let a = &mut guarded.parts[0].chapters[0].articles[1];
+        assert_eq!(
+            (a.supporting_sources[0].start, a.supporting_sources[0].end),
+            (136, 155)
+        );
+        a.coverage = Some(bound["probe"].clone());
+        assert!(route.shared_setup(a));
+        a.coverage.as_mut().unwrap().condition = "独立实验".into();
+        assert!(!route.shared_setup(a));
+        a.supporting_sources.clear();
+        survey.files.get_mut("bin.h").unwrap()["result"]["definitions"][0]["calls"][0][0] =
+            json!(100);
+        let mut bound = owners.clone();
+        route.project_probes(&survey, &mut guarded, &labels, &mut bound);
+        assert_eq!(bound, owners);
+        let mut fixed = owners.clone();
+        book.parts[0].chapters[0].articles[1].source.start = 1892;
+        book.parts[0].chapters[0].articles[1].source.end = 1892;
+        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        assert_eq!(fixed, owners);
+        book.parts[0].chapters[0].articles[1].source.start = 1891;
+        survey.files.insert(
+            "other.c".into(),
+            json!({"result":{"definitions":[{"symbol":"arena_malloc_small","calls":[]}]}}),
+        );
+        route.project_probes(&survey, &mut book, &labels, &mut fixed);
+        assert_eq!(fixed, owners);
     }
 
     #[tokio::test]

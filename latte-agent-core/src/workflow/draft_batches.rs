@@ -15,7 +15,7 @@ pub(super) async fn advance(
 ) -> Result<Option<String>, String> {
     if let Some(current) = state {
         let mut draft = current.lock();
-        if draft.apply(response)? {
+        if draft.apply(response)? || draft.advance_fixed()? {
             return Ok(None);
         }
         return Ok(Some(draft.prompt(cwd)));
@@ -24,6 +24,10 @@ pub(super) async fn advance(
     else {
         return Ok(None);
     };
+    if draft.advance_fixed()? {
+        *state = Some(Arc::new(Mutex::new(draft)));
+        return Ok(None);
+    }
     draft.prepare_paths(cwd).await;
     let prompt = draft.prompt(cwd);
     *state = Some(Arc::new(Mutex::new(draft)));

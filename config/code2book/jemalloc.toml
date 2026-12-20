@@ -3,6 +3,18 @@ markers = ["src/jemalloc.c", "include/jemalloc/jemalloc_defs.h.in", "include/jem
 identify = ["je_malloc", "je_free", "arena_malloc_small"]
 navigation = ["malloc_default", "imalloc", "imalloc_body", "imalloc_no_sample", "iallocztm", "free_default", "ifree", "idalloctm", "arena_handle_deferred_work", "decay_immediately", "ticker_geom_ticks", "ticker_geom_fixup", "arena_bin_malloc_with_fresh_slab", "je_mallctl", "ctl_byname"]
 # Show nearby conditions to the writer without requiring separate articles.
+# A probe inherits one startup and action from its comparison. Each row
+# describes one call site, never an assumed sequence of independent runs.
+[probes]
+je_malloc = { case_id = "empty_cache_miss", call = "imalloc_fastpath", topic = "申请参数与慢路径回调", question = "je_malloc 把申请大小和哪个回调交给 imalloc_fastpath？", observe = "在 je_malloc 调用 imalloc_fastpath 处核对 size 参数和传入的 malloc_default 回调，传入回调不代表已经执行回调。" }
+tcache_alloc_small = { case_id = "cache_refill", call = "tcache_alloc_small_hard", guard = "cache_bin_alloc", topic = "缓存未命中与补货结果", question = "tcache_alloc_small_hard 返回后，如何用 tcache_hard_success 判断补货是否成功？", observe = "检查 cache_bin_alloc 未命中、选仓成功且当前尺寸允许缓存时的补货调用。记录 tcache_hard_success，失败时核对提前返回 NULL 的位置。" }
+tcache_alloc_small_hard = { case_id = "cache_refill", call = "arena_cache_bin_fill_small", topic = "批量补货数量的计算", question = "传给 arena_cache_bin_fill_small 的 nfill 如何计算？", observe = "记录传给 arena_cache_bin_fill_small 的 nfill，再检查补货后重试 cache_bin_alloc 的结果。" }
+arena_cache_bin_fill_small = { case_id = "cache_refill", call = "arena_slab_reg_alloc_batch", topic = "剩余需求与 slab 空位", question = "arena_slab_reg_alloc_batch 的取块数量受哪两个值限制？", observe = "在 slabcur 存在且仍有空位的循环迭代，核对传给 arena_slab_reg_alloc_batch 的数量与剩余需求、空位数的关系。" }
+arena_malloc_hard = { case_id = "cache_bypass", call = "arena_malloc_small", topic = "选仓与小对象分流", question = "选仓成功后，哪个大小判断让请求进入 arena_malloc_small？", observe = "在成功选到 arena 后，核对 64 字节满足小对象上限并进入 arena_malloc_small 的分支。" }
+arena_malloc_small = { case_id = "cache_bypass", call = "arena_bin_malloc_no_fresh_slab", topic = "已有 slab 与放锁重试", question = "首次 arena_bin_malloc_no_fresh_slab 返回什么值才需要放锁申请新 slab？", observe = "记录首次 arena_bin_malloc_no_fresh_slab 的返回值。仅在返回 NULL 时检查放锁、申请新 slab、重新加锁和重试的顺序。" }
+arena_bin_malloc_no_fresh_slab = { case_id = "cache_bypass", call = "arena_slab_reg_alloc", topic = "取块前的空位检查", question = "调用 arena_slab_reg_alloc 前如何确认 slabcur 有可用空位？", observe = "持锁检查 slabcur。当前或换入的 slab 有空位时跟踪 arena_slab_reg_alloc，无法取得可用 slab 时核对提前返回 NULL 的位置。" }
+arena_slab_reg_alloc = { case_id = "cache_bypass", call = "bitmap_sfu", topic = "位图下标与返回地址", question = "bitmap_sfu 返回的 regind 怎样决定 region 地址？", observe = "在一次成功取块中记录 bitmap_sfu 返回的 regind，核对返回地址等于该 slab 基址加 reg_size 乘以 regind，并检查 nfree 减一。" }
+
 [experiment_paths]
 # The fixed experiment changes dirty_decay_ms after free. Follow this setter
 # separately from the ticker and explicit purge paths, which pass other flags.

@@ -490,10 +490,13 @@ impl Draft {
                 article.supporting_sources.push(source.clone());
             }
         }
-        let fixed = match &survey.route {
+        let mut fixed = match &survey.route {
             Some(route) => route.allocate_pairs(&survey, &plan.outline, &plan.stages)?,
             None => BTreeMap::new(),
         };
+        if let Some(route) = &survey.route {
+            route.project_probes(&survey, &mut plan.outline, &plan.stages, &mut fixed);
+        }
         Ok(Some(Self {
             fixed,
             plan,
@@ -829,6 +832,17 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
         Ok(self.completed == self.plan.stages.len())
     }
 
+    pub(crate) fn advance_fixed(&mut self) -> Result<bool, String> {
+        while self.completed < self.plan.stages.len()
+            && self.current().all(|a| self.fixed.contains_key(&a.key))
+        {
+            if self.apply(r#"{"articles":[]}"#)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.completed == self.plan.stages.len())
+    }
+
     pub(crate) fn final_batch(&self) -> bool {
         self.completed + BATCH >= self.plan.stages.len()
     }
@@ -963,9 +977,20 @@ mod tests {
         let mut echoed = json!({"articles":items});
         echoed["articles"][4] = json!({"key":"page-4"});
         assert!(draft.check(&echoed.to_string()).is_err());
+        let mut automatic = start();
+        for row in &items {
+            automatic.fixed.insert(
+                row["key"].as_str().unwrap().into(),
+                serde_json::from_value(row["coverage"].clone()).unwrap(),
+            );
+        }
+        assert!(automatic.advance_fixed().unwrap());
+        assert!(automatic.finish().is_ok());
         let mut reserved = start();
         reserved.fixed.insert("page-4".into(),
             serde_json::from_value(items[4]["coverage"].clone()).unwrap());
+        assert!(!reserved.advance_fixed().unwrap());
+        assert_eq!(reserved.completed, 0);
         assert!(reserved.check(&json!({"articles":items}).to_string()).is_err());
         assert!(!reserved.apply(&echoed.to_string()).unwrap());
         assert_eq!(reserved.completed, 4);
