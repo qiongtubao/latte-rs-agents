@@ -2155,7 +2155,33 @@ pub(crate) fn review_narrowed(draft: &str, verdict: &str) -> bool {
             return false;
         }
         if edited.iter().all(|key| ledger.approved(key) && !scope.contains(key)) {
-            return issues.verify(&review.resolutions).is_ok();
+            if issues.verify(&review.resolutions).is_ok() {
+                return true;
+            }
+            // A later article can still own historical findings. Its open
+            // issues must survive for final verification, but cannot turn
+            // an explicitly approved, disjoint edit into another failure.
+            let open = ledger.open();
+            return review.articles.is_some()
+                && review.issues.iter().all(|issue| {
+                    owner(&issue.target).is_some_and(|id| scope.iter().any(|key| key == id))
+                })
+                && edited.iter().all(|key| {
+                    issues.latest_resolved_for(&review.resolutions, |target| {
+                        owner(target) == Some(key.as_str())
+                    })
+                })
+                && issues.batch_progress(
+                    &[],
+                    &review.resolutions,
+                    |target| owner(target).is_some_and(|id| edited.iter().any(|key| key == id)),
+                    |target| {
+                        owner(target).is_some_and(|id| {
+                            open.iter().any(|key| key == id)
+                                && (ledger.pending_review(id) || scope.iter().any(|key| key == id))
+                        })
+                    },
+                );
         }
         // A batched rejection stops the scan. Articles never reached in
         // this scan are not failed edits, and cannot supply progress either.

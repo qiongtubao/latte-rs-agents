@@ -1950,6 +1950,36 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_approved_edit_ends_streak_without_closing_other_article_findings() {
+        let mut value = draft();
+        value[REVISED_ARTICLES] = json!(["page-0"]);
+        value[REVIEW_ISSUES] = json!([
+            {"id":1,"batch":1,"issue":{"target":"articles.page-1.question","requirement":"旧问题"},"before":"旧","after":"新"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-0.title","requirement":"说明入口"},"before":"旧","after":"新"}
+        ]);
+        let text = value.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let mut reply = json!({"status":"revise","reason":"另有问题","scope":["page-1"],
+            "approved_articles":["page-0"],
+            "issues":[{"target":"articles.page-1.title","requirement":"说明边界"}],
+            "resolutions":[{"id":2,"evidence":"已修正入口"}]});
+        let progress =
+            |v: &Value| review_narrowed(&text, &round.bind(&v.to_string(), &text).unwrap());
+        assert!(progress(&reply));
+        assert!(
+            round
+                .issues
+                .verify(&serde_json::from_value::<Vec<_>>(reply["resolutions"].clone()).unwrap())
+                .is_err()
+        );
+        reply["resolutions"] = json!([{"id":1,"evidence":"已修正旧问题"}]);
+        assert!(!progress(&reply));
+        reply["resolutions"] = json!([{"id":2,"evidence":"已修正入口"}]);
+        reply["approved_articles"] = json!([]);
+        assert!(!progress(&reply));
+    }
+
+    #[test]
     fn new_batch_requires_both_article_approval_and_prior_resolutions() {
         let mut value = draft();
         value[REVISED_ARTICLES] = json!(["page-0"]);
