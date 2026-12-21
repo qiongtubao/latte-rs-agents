@@ -396,6 +396,59 @@ mod tests {
                 .collect::<Vec<_>>(),
             [3, 5, 5, 1]
         );
+        // Replay the two long ranges from a failed revision against the
+        // real graph. The original call remains primary and the reviewer
+        // receives the full prefix and helper body from the same commit.
+        let original = encode(&outline).unwrap();
+        let receipt = json!({"status":"revise","reason":"补充证据","scope":["refill-return"],
+            "issues":[{"target":"articles.refill-return.supporting_sources","requirement":"核对补货调用的返回值"}]});
+        let (review, _) = parse_review(&receipt.to_string(), &original, None).unwrap();
+        let patch = json!({"articles":[{"key":"refill-return",
+            "source":{"path":"src/arena.c","symbol":"arena_cache_bin_fill_small","start":1338,"end":1402},
+            "supporting_sources":[
+                {"path":"src/arena.c","symbol":"arena_slab_reg_alloc_batch","start":437,"end":452},
+                {"path":"src/arena.c","symbol":"arena_cache_bin_fill_small","start":1454,"end":1477},
+                {"path":"src/tcache.c","symbol":"tcache_alloc_small_hard","start":228,"end":244},
+                {"path":"include/jemalloc/internal/cache_bin.h","symbol":"cache_bin_finish_fill","start":581,"end":591},
+                {"path":"include/jemalloc/internal/cache_bin.h","symbol":"cache_bin_alloc_impl","start":347,"end":391}
+            ]}]});
+        let apply = |patch: &Value| review.apply(cwd, &original, &raw, &patch.to_string(),
+            &EvidenceInventory::default(), None);
+        let revised = apply(&patch).unwrap();
+        let updated: Outline = decode(&revised).unwrap();
+        let a = outline_articles(&updated).find(|a| a.key == "refill-return").unwrap();
+        assert_eq!((a.source.start, a.source.end), (1379, 1402));
+        let mut evidence = BTreeMap::new();
+        seed_revised_evidence(cwd, &survey.revision, &revised, None, &mut evidence).unwrap();
+        let pages = evidence["$supplemental"]["refill-return"].as_array().unwrap();
+        assert_eq!(pages.len(), 4);
+        for (symbol, start, end) in [("arena_cache_bin_fill_small", 1338, 1378),
+                                     ("cache_bin_alloc_impl", 347, 391)] {
+            let lines = pages.iter().filter(|p| p["source"]["symbol"] == symbol)
+                .flat_map(|p| {
+                    let s: Source = serde_json::from_value(p["source"].clone()).unwrap();
+                    assert!(validate_citation_range(&s).is_ok());
+                    assert_eq!(p["code"], json!(excerpt(cwd, &survey.revision, &s).unwrap()));
+                    s.start..=s.end
+                }).collect::<Vec<_>>();
+            assert_eq!(lines, (start..=end).collect::<Vec<_>>());
+        }
+        let mut crossed = patch.clone();
+        crossed["articles"][0]["source"]["start"] = json!(1324);
+        assert!(apply(&crossed).is_err());
+        let receipt = json!({"status":"revise","reason":"核实入口","scope":["lesson-1"],
+            "issues":[{"target":"articles.lesson-1.supporting_sources","requirement":"补充回调签名"}]});
+        let (review, _) = parse_review(&receipt.to_string(), &original, None).unwrap();
+        let entry = json!({"articles":[{"key":"lesson-1",
+            "source":{"path":"src/jemalloc.c","symbol":"je_malloc","start":2786,"end":2818},
+            "add_sources":[
+                {"path":"src/jemalloc.c","symbol":"malloc_default","start":2698,"end":2711},
+                {"path":"src/jemalloc.c","symbol":"je_malloc","start":2819,"end":2822}
+            ]}]});
+        let revised = review.apply(cwd, &original, &raw, &entry.to_string(),
+            &EvidenceInventory::default(), None).unwrap();
+        let updated: Outline = decode(&revised).unwrap();
+        assert_eq!(pinned_entry(&survey, &updated), Some("lesson-1"));
         let removed = outline.parts[0].chapters[0].articles[2]
             .supporting_sources
             .pop()

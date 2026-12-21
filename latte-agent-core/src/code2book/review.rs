@@ -1258,6 +1258,17 @@ impl ReviewRound {
         let mut choices = Vec::new();
         for path in &issue.alternatives {
             let raw = path.strip_prefix("articles.").unwrap_or(path);
+            // Free-form advice following a local selector is not a
+            // replacement path. It must never grant a new way to resolve
+            // the issue. Keep the primary blocker and its requirement.
+            if let Some((id, note)) = raw.strip_prefix(key)
+                .and_then(|s| s.strip_prefix('#'))
+                .and_then(|s| s.split_once(char::is_whitespace))
+            {
+                if !note.trim().is_empty() && self.selected_field(key, id, false).is_some() {
+                    continue;
+                }
+            }
             let name = raw.strip_prefix(key).and_then(|s| s.strip_prefix('#').or_else(|| s.strip_prefix('.')))
                 .and_then(|id| self.selected_field(key, id, false))
                 .ok_or_else(|| format!("{path} 不是同篇可选字段"))?;
@@ -2406,6 +2417,22 @@ mod tests {
             after.insert(format!("articles.page-0.{field}"), json!("修改后"));
         }
         assert!(IssueLedger::default().advance(&review.issues, &round.current, &after).is_ok());
+    }
+
+    #[test]
+    fn annotated_choices_do_not_authorize_alternate_repairs() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let receipt = |note: &str| json!({"status":"revise","reason":"证据不足","scope":["page-0"],
+            "issues":[{"target":"page-0#6","alternatives":[note],"requirement":"补充证据"}]}).to_string();
+        let raw = receipt("page-0#2 或 #9 可收窄问题");
+        let review = parse_record(&round.bind(&raw, &text).unwrap()).unwrap();
+        assert_eq!(review.issues.len(), 1);
+        assert!(review.issues[0].alternatives.is_empty());
+        assert_eq!(review.issues[0].target, "articles.page-0.supporting_sources");
+        for bad in ["page-1#2 收窄问题", "page-0#99 收窄问题"] {
+            assert!(round.bind(&receipt(bad), &text).is_err());
+        }
     }
 
     #[test]

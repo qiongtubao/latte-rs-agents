@@ -15,6 +15,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 pub(crate) use review::review_limit;
 mod address;
 mod review;
+mod revision_evidence;
 mod prose;
 mod review_evidence;
 pub(crate) use review_evidence::LocatorRepair;
@@ -2811,6 +2812,7 @@ impl OutlineReview {
         sources: &mut CheckedCitations,
     ) -> Result<String, String> {
         let global = self.articles.is_none();
+        let mut paged = false;
         // A writer may echo the selected article, including its read-only
         // dependencies. Explicit null is not an omitted array.
         fn echoed_dependencies<'de, D: serde::Deserializer<'de>>(
@@ -3144,6 +3146,7 @@ impl OutlineReview {
                         }
                     }
                 }
+                let mut extra_pages = Vec::new();
                 // Revisions use the same pinned range limits as fresh plans.
                 // Keep all submitted lines and never displace another citation.
                 if self.citation_repair.is_none() && self.gap_repair.is_none() {
@@ -3156,6 +3159,12 @@ impl OutlineReview {
                     {
                         edit.source = Some(first);
                         edit.supporting_sources = Some(rest);
+                    } else if !structural {
+                        if let Some(pages) = revision_evidence::page(cwd, survey, article, primary, supporting) {
+                            edit.source = Some(pages.primary);
+                            edit.supporting_sources = Some(pages.supporting);
+                            extra_pages = pages.extra;
+                        }
                     }
                 }
                 if let Some(sources) = &mut edit.supporting_sources {
@@ -3232,6 +3241,10 @@ impl OutlineReview {
                         retained.remove(&article.key);
                     }
                     article.source = source;
+                }
+                if !extra_pages.is_empty() {
+                    paged = true;
+                    retained.entry(article.key.clone()).or_default().extend(extra_pages);
                 }
                 if let Some(title) = edit.title {
                     article.title = title;
@@ -3402,7 +3415,13 @@ impl OutlineReview {
         if !retained.is_empty() {
             snapshot[RETAINED_REVIEW_SOURCES] = json!(retained);
         }
-        encode(&snapshot)
+        let snapshot = encode(&snapshot)?;
+        if paged {
+            // Validate every page and the combined byte budget before the
+            // candidate can replace the draft or enter its next review.
+            seed_revised_evidence(cwd, &survey.revision, &snapshot, None, &mut BTreeMap::new())?;
+        }
+        Ok(snapshot)
     }
 }
 
