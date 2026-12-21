@@ -1,5 +1,6 @@
 //! Adapter between a book review receipt and the workflow item ledger.
 use super::*;
+mod item;
 use crate::workflow::review::{Ledger, Status, Versions};
 
 pub(super) fn issue_ledger(draft: &str) -> Result<IssueLedger, String> {
@@ -389,6 +390,7 @@ pub(crate) enum ReviewRepair {
     Targets {
         receipt: Value,
         choices: BTreeMap<usize, BTreeMap<usize, String>>,
+        note_choices: BTreeSet<usize>,
     },
 }
 
@@ -522,8 +524,31 @@ impl ReviewRepair {
         if choices.is_empty() {
             return None;
         }
+        // An unknown textual menu label may denote a comment. Only the
+        // reviewer can classify it, and only alongside a bound finding on
+        // the same article. Never demote a numbered or canonical target.
+        let mut note_choices = BTreeSet::new();
+        for &index in choices.keys() {
+            let issue = &review.issues[index];
+            let Some((key, label)) = issue.target.split_once('#') else { continue };
+            let key = key.strip_prefix("articles.").unwrap_or(key);
+            if label.is_empty() || label.chars().any(|c| c.is_numeric() || matches!(c, '#' | '.'))
+                || !issue.alternatives.is_empty() || round.selected_field(key, label, true).is_some()
+                || !review.articles.as_ref().is_some_and(|ids| ids.iter().any(|id| id == key))
+            {
+                continue;
+            }
+            if review.issues.iter().enumerate().any(|(i, other)| {
+                !choices.contains_key(&i) && !other.requirement.trim().is_empty()
+                    && (other.target.starts_with(&format!("articles.{key}.")) ||
+                        round.menu_target(other, false).is_some_and(|(owner, field)| owner == key && field.is_some()))
+            }) {
+                note_choices.insert(index);
+            }
+        }
         Some(Self::Targets {
             receipt: decode(raw).ok()?,
+            note_choices,
             choices,
         })
     }
@@ -548,13 +573,17 @@ impl ReviewRepair {
 待核实请求 {tasks}
 固定版本证据 {evidence}"#, receipt["reason"], tasks=json!(tasks))
             }
-            Self::Targets { receipt, choices } => {
+            Self::Targets { receipt, choices, note_choices } => {
                 // Do not send unrelated findings or approvals back for correction.
                 let mut tasks = json!({});
                 let mut template = json!({"targets":{}});
                 for (index, options) in choices {
                     let id = index.to_string();
                     tasks[&id] = json!({"requirement":receipt["issues"][*index]["requirement"],"options":options});
+                    if note_choices.contains(index) {
+                        tasks[&id]["label"] = receipt["issues"][*index]["target"].clone();
+                        tasks[&id]["note"] = json!("仅当原文只是状态说明、不要求修改时，可返回字符串 note 保留为备注");
+                    }
                     template["targets"][&id] = json!(0);
                 }
                 format!("仅为下列问题从各自 options 中选出能解决原要求的字段。无匹配项时保留 0 交由人工复核。\n{tasks}\n填入各自的字段编号并返回该 JSON 对象\n{template}")
@@ -581,8 +610,14 @@ impl ReviewRepair {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Selection {
+            Comment(Comment),
             One(usize),
             Many(Vec<usize>),
+        }
+        #[derive(Deserialize)]
+        enum Comment {
+            #[serde(rename = "note")]
+            Note,
         }
         match self {
             Self::Resolutions { mut receipt, missing, .. } => {
@@ -627,6 +662,7 @@ impl ReviewRepair {
             Self::Targets {
                 mut receipt,
                 choices,
+                note_choices,
             } => {
                 let fixes: Fixes = decode(raw)?;
                 if fixes.targets.len() != choices.len() {
@@ -636,6 +672,7 @@ impl ReviewRepair {
                 // finding must not shift the choices of the following findings.
                 let issues = receipt["issues"].as_array().ok_or("缺少审阅问题")?;
                 let mut expanded = Vec::new();
+                let mut notes = Vec::new();
                 for (index, issue) in issues.iter().enumerate() {
                     let Some(candidates) = choices.get(&index) else {
                         expanded.push(issue.clone());
@@ -644,6 +681,12 @@ impl ReviewRepair {
                     let invalid = || format!("issues[{index}] 未选择本篇可修订字段");
                     let selected =
                         match fixes.targets.get(&index.to_string()).ok_or_else(invalid)? {
+                            Selection::Comment(Comment::Note) => {
+                                if !note_choices.contains(&index) { return Err(invalid()); }
+                                notes.push(json!(format!("{} {}", issue["target"].as_str().ok_or_else(invalid)?,
+                                    issue["requirement"].as_str().ok_or_else(invalid)?)));
+                                continue;
+                            }
                             Selection::One(id) => std::slice::from_ref(id),
                             Selection::Many(ids) => ids.as_slice(),
                         };
@@ -665,6 +708,10 @@ impl ReviewRepair {
                         finding["target"] = json!(target);
                         expanded.push(finding);
                     }
+                }
+                if !notes.is_empty() {
+                    receipt.as_object_mut().ok_or("缺少审阅回执")?.entry("additional_notes")
+                        .or_insert_with(|| json!([])).as_array_mut().ok_or("备注格式错误")?.extend(notes);
                 }
                 receipt["issues"] = Value::Array(expanded);
                 compact(&receipt)
@@ -926,6 +973,8 @@ pub(crate) struct ReviewRound {
     scope: ReviewScope,
     current: BTreeMap<String, Value>,
     remaining: Vec<String>,
+    by_item: bool,
+    requested: BTreeSet<EvidenceRequest>,
     pending: BTreeSet<EvidenceRequest>,
     withdrawals: Vec<Withdrawal>,
     batched: bool,
@@ -1004,6 +1053,11 @@ impl ReviewRound {
             fixed.insert(format!("articles.{key}.coverage.stages"));
         }
         if let Some(survey) = &survey {
+            for key in planning::checkpoints::pinned_experiments(survey) {
+                for field in ["condition", "observe"] {
+                    fixed.insert(format!("articles.{key}.coverage.{field}"));
+                }
+            }
             for key in planning::checkpoints::results(survey, &outline)? {
                 fixed.insert(format!("articles.{key}.coverage.stages"));
             }
@@ -1091,6 +1145,8 @@ impl ReviewRound {
             scope,
             current: fields(&outline),
             remaining: Vec::new(),
+            by_item: false,
+            requested: BTreeSet::new(),
             pending: BTreeSet::new(),
             withdrawals: Vec::new(),
             batched: false,
@@ -1396,7 +1452,12 @@ impl ReviewRound {
         self.issues.targets().filter(|target| target.starts_with(&prefix)).nth(1).is_some()
     }
 
-    pub(crate) fn split_review(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
+    #[cfg(test)]
+    fn split_review(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
+        self.schedule_review(draft, evidence, false)
+    }
+
+    fn schedule_review(&mut self, draft: &str, evidence: &str, individual: bool) -> Result<(), String> {
         let external = self.issues.projected(|target| !self.local_issue(target));
         if external.verify(&self.resolved).is_err() || !self.retained.is_empty() {
             return Ok(());
@@ -1406,7 +1467,7 @@ impl ReviewRound {
             evidence.get("$supplement_pending"), evidence.get("$supplement_unresolved"),
         )?;
         if pending.is_empty() {
-            if self.targets.len() <= REVIEW_BATCH
+            if !individual && self.targets.len() <= REVIEW_BATCH
                 && !self.targets.iter().any(|k| self.intensive_review(k))
                 && self
                     .targets
@@ -1422,7 +1483,7 @@ impl ReviewRound {
             // Legacy summaries do not identify the individual failed windows.
             return Ok(());
         }
-        if self.targets.len() == 1 {
+        if !individual && self.targets.len() == 1 {
             self.batched = self.intensive_review(&self.targets[0]);
             self.pending = pending;
             return Ok(());
@@ -1436,6 +1497,12 @@ impl ReviewRound {
             return Err("分批前草稿或待审范围已变化，请重新核对".into());
         }
         keys.sort_by_key(|key| !pending.iter().any(|r| &r.article == key));
+        if individual {
+            self.requested = evidence.get("$supplement_requests").cloned()
+                .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?
+                .unwrap_or_default();
+        }
+        self.by_item = individual;
         self.pending = pending;
         self.remaining = keys;
         self.next_batch();
@@ -1453,7 +1520,7 @@ impl ReviewRound {
     fn next_batch(&mut self) {
         // A dense history is reviewed independently. Stop a preceding
         // batch at its boundary so reading order and checkpoint IDs agree.
-        let count = self.remaining.iter().take(REVIEW_BATCH)
+        let count = self.remaining.iter().take(if self.by_item { 1 } else { REVIEW_BATCH })
             .take_while(|key| self.same_menu(&self.remaining[0], key))
             .take_while(|key| !self.intensive_review(key) && !self.pending.iter().any(|r| &r.article == *key))
             .count().max(1);
@@ -1483,6 +1550,7 @@ impl ReviewRound {
             vars.insert("outline_evidence".into(), review_view(raw, Some(&self.targets), Some(cwd), Some(&self.scope)));
         }
         vars.insert("outline_review_focus".into(), self.focus());
+        self.project_item(draft, vars);
     }
 
     // Never serialize an intermediate PASS. Only the final binder may release
@@ -1611,6 +1679,12 @@ impl ReviewRound {
             }
             self.issues.narrowed(&review.issues, &review.resolutions)?;
         }
+        // All issue, scope and resolution checks above run as a revision.
+        // Collect requested evidence before editing; the ledger retains
+        // each blocker for this exact draft across batches and resumes.
+        if !review.requests.is_empty() && !review.issues.is_empty() {
+            review.evidence_only = true;
+        }
         let scope = review.article_scope();
         let (status, blocked) = if review.approved {
             (Status::Approved, BTreeSet::new())
@@ -1685,6 +1759,191 @@ mod tests {
 
     fn pass(ids: &[String]) -> String {
         json!({"status":"pass","approved_articles":ids,"reason":"已核对"}).to_string()
+    }
+
+    #[test]
+    fn mixed_revision_collects_evidence_without_losing_blockers_on_resume() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let mut reply = json!({"status":"revise","scope":["page-0","page-1"],"reason":"核实调用",
+            "issues":[{"target":"page-0#2","requirement":"核对入口"},
+                      {"target":"page-1#1","requirement":"限定标题"}],
+            "requests":[{"article":"page-0","symbol":"entry"}]});
+        let record = round.bind(&reply.to_string(), &text).unwrap();
+        let review = parse_record(&record).unwrap();
+        assert!(review.needs_evidence() && !review.approved());
+        assert_eq!(review.requests.len(), 1);
+        let resumed = ReviewRound::new(&text, Some(&record)).unwrap();
+        assert_eq!(resumed.retained.len(), 2);
+        assert!(resumed.bind(&pass(&resumed.targets), &text).is_err());
+        let next = json!({"status":"revise","scope":["page-0","page-1"],"reason":"已核对","issues":[]});
+        let fixed = parse_record(&resumed.bind(&next.to_string(), &text).unwrap()).unwrap();
+        assert!(!fixed.needs_evidence());
+        assert_eq!(fixed.issues.len(), 2);
+        reply["requests"][0]["article"] = json!("page-2");
+        assert!(round.bind(&reply.to_string(), &text).is_err());
+        reply["requests"][0]["article"] = json!("page-0");
+        reply["issues"][0]["target"] = json!("page-0#99");
+        assert!(round.bind(&reply.to_string(), &text).is_err());
+    }
+
+    #[test]
+    fn only_explicit_local_comments_can_leave_the_field_picker_as_notes() {
+        let text = draft().to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = json!({"status":"revise","scope":["page-0"],"reason":"复核",
+            "issues":[{"target":"page-0#认证位置","requirement":"这是状态说明"},
+                      {"target":"page-0#2","requirement":"核对问题"}]});
+        let fix = |v:&Value| ReviewRepair::new(&round, &v.to_string(), &text).unwrap();
+        let note = r#"{"targets":{"0":"note"}}"#;
+        let corrected = fix(&raw).apply(note).unwrap();
+        let bound = parse_record(&round.bind(&corrected, &text).unwrap()).unwrap();
+        assert_eq!(bound.issues.len(), 1);
+        assert_eq!(bound.issues[0].target, "articles.page-0.question");
+        assert!(bound.reason.contains("这是状态说明") && !bound.approved());
+        assert!(fix(&raw).apply(r#"{"targets":{"0":0}}"#).is_err());
+        let mut numbered = raw.clone();
+        numbered["issues"][0]["target"] = json!("page-0#99");
+        assert!(fix(&numbered).apply(note).is_err());
+        let mut alone = raw;
+        alone["issues"].as_array_mut().unwrap().pop();
+        assert!(fix(&alone).apply(note).is_err());
+    }
+
+    #[test]
+    fn item_receipts_are_bound_to_one_version_and_one_article() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let mut vars = Default::default();
+        round.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
+        assert!(!round.item_prompt(&vars).unwrap().contains("approved_articles"));
+        let pass = r#"{"decision":"pass","reason":"已核对"}"#;
+        let mut prior: Option<String> = None;
+        for i in 0..12 {
+            assert_eq!(round.targets, [format!("page-{i}")]);
+            let receipt = round.compile_decision(pass).unwrap();
+            if let Some(old) = prior.as_deref() {
+                assert!(round.bind(old, &text).is_err());
+            }
+            if i < 11 {
+                assert!(round.advance_batch(&receipt, &text, Some(&ReviewRetry::Revision)).is_err());
+                assert!(round.advance_batch(&receipt, &text, None).unwrap());
+            } else {
+                let bound = round.bind(&receipt, &text).unwrap();
+                assert!(parse_record(&bound).unwrap().complete_for(&text));
+                let mut changed = draft();
+                changed["parts"][0]["chapters"][0]["articles"][11]["title"] = json!("新题");
+                // An arbitrary edit cannot inherit approvals. Only the exact
+                // parent receipt and its authorized delta can carry them.
+                let unrelated = ReviewRound::new(&changed.to_string(), Some(&bound)).unwrap();
+                assert_eq!(unrelated.targets.len(), 12);
+                let revise = round.compile_decision(r#"{"decision":"revise","changes":[{"slot":"title","reason":"收窄标题"}]}"#).unwrap();
+                let rejected = round.bind(&revise, &text).unwrap();
+                changed[REVISED_ARTICLES] = json!(["page-11"]);
+                changed[REVIEW_PARENT] = json!(outline_version(&text));
+                let next = changed.to_string();
+                let mut resumed = ReviewRound::new(&next, Some(&rejected)).unwrap();
+                resumed.schedule_items(&next, "{}").unwrap();
+                assert_eq!(resumed.targets, ["page-11"]);
+                assert!(resumed.remaining.is_empty());
+            }
+            prior = Some(receipt);
+        }
+    }
+
+    #[test]
+    fn pinned_checkpoint_is_not_offered_for_prose_repair() {
+        let mut outline = draft();
+        outline["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["state"],"condition":"给定条件","observe":"观测结果"});
+        let text = outline.to_string();
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{},
+            "route":{"groups":[],"scanned":0,"skipped_files":0,"omitted_definitions":0,
+                "unresolved":[],"checkpoints":[{"key":"page-0","pinned_experiment":true,
+                "condition":"给定条件","observe":"观测结果"}]}}).to_string();
+        let mut round = ReviewRound::for_survey(&text, None, Some(&survey)).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        for field in ["condition", "observe", "question", "title"] {
+            let response = json!({"decision":"revise","changes":[{"slot":field,"reason":"核实条件"}]});
+            assert_eq!(round.compile_decision(&response.to_string()).is_ok(), matches!(field,"question"|"title"));
+        }
+    }
+
+    #[test]
+    fn item_decision_and_writer_cannot_choose_scope_or_citations() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        for bad in [
+            r#"{"decision":"pass","reason":"好了","approved_articles":["page-1"]}"#,
+            r#"{"decision":"revise","changes":[{"slot":"source","reason":"换行"}]}"#,
+            r#"{"decision":"revise","changes":[{"slot":"question","reason":"a"},{"slot":"question","reason":" "}]}"#,
+            r#"{"decision":"evidence","ids":[99],"reason":"补证"}"#,
+            r#"{"decision":"blocked","reason":"矛盾"}"#,
+        ] {
+            assert!(round.compile_decision(bad).is_err(), "{bad}");
+        }
+        let rev = round.compile_decision(r#"{"decision":"revise","changes":[
+            {"slot":"question","reason":"收窄问题"},
+            {"slot":"question","reason":"补充分支判据"},
+            {"slot":"question","reason":" 收窄问题 "}
+        ]}"#).unwrap();
+        let review = parse_record(&round.bind(&rev, &text).unwrap()).unwrap();
+        assert_eq!(review.issues.iter().map(|issue| issue.requirement.as_str()).collect::<Vec<_>>(),
+            ["收窄问题", "补充分支判据"]);
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{}});
+        let cwd = tempfile::tempdir().unwrap();
+        let batches = review.prose_batches(cwd.path(), &text, &survey.to_string(), None, &Default::default()).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert!(batch.rows(r#"{"key":"page-1","question":"换题"}"#).is_err());
+        assert!(batch.rows(r#"{"source":"fake"}"#).is_err());
+        for body in [
+            r#"{"question":"具体问题"}"#,
+            r#"{"page-0":{"question":"具体问题"}}"#,
+            r#"{"articles":[{"key":"page-0","question":"具体问题"}]}"#,
+        ] {
+            assert_eq!(batch.rows(body).unwrap(), [json!({"key":"page-0","question":"具体问题"})]);
+        }
+        for body in [
+            r#"{"page-1":{"question":"换题"}}"#,
+            r#"{"articles":[{"key":"page-1","question":"换题"}]}"#,
+            r#"{"articles":[{"key":"page-0","question":"换题","source":"fake"}]}"#,
+            r#"{"articles":[{"key":"page-0","question":"换题"},{"key":"page-1"}]}"#,
+        ] {
+            assert!(batch.rows(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn item_requests_use_only_current_unrequested_graph_symbols() {
+        let text = draft().to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.scope.symbols.extend(["callee".into(), "unrelated".into()]);
+        round.scope.articles.insert("page-0".into(), (String::new(), BTreeSet::from(["callee".into()])));
+        round.schedule_items(&text, "{}").unwrap();
+        let ask = r#"{"decision":"evidence","ids":[1],"reason":"核实具体调用"}"#;
+        let receipt: Value = decode(&round.compile_decision(ask).unwrap()).unwrap();
+        assert_eq!(receipt["requests"], json!([{"article":"page-0","symbol":"callee"}]));
+        assert!(round.compile_decision(&ask.replace("[1]", "[1,1]")).is_err());
+        assert!(round.compile_decision(&ask.replace("[1]", "[2]")).is_err());
+        round.requested.insert(serde_json::from_value(receipt["requests"][0].clone()).unwrap());
+        assert!(round.compile_decision(ask).is_err());
+    }
+
+    #[test]
+    fn item_fixed_recipe_cannot_be_reopened_by_selecting_a_text_slot() {
+        let mut book = draft();
+        book["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["result"],"condition":"输入","observe":"结果"});
+        let text = book.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let change = r#"{"decision":"revise","changes":[{"slot":"observe","reason":"界定结果"}]}"#;
+        assert!(round.compile_decision(change).is_ok());
+        round.fixed.insert("articles.page-0.coverage.observe".into());
+        assert!(round.compile_decision(change).is_err());
     }
 
     #[test]

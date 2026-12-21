@@ -11,7 +11,7 @@ tcache_alloc_small = { case_id = "cache_refill", call = "tcache_alloc_small_hard
 tcache_alloc_small_hard = { case_id = "cache_refill", call = "arena_cache_bin_fill_small", topic = "批量补货数量的计算", question = "传给 arena_cache_bin_fill_small 的 nfill 如何计算？", observe = "记录传给 arena_cache_bin_fill_small 的 nfill，再检查补货后重试 cache_bin_alloc 的结果。" }
 arena_cache_bin_fill_small = { case_id = "cache_refill", call = "arena_slab_reg_alloc_batch", topic = "剩余需求与 slab 空位", question = "arena_slab_reg_alloc_batch 的取块数量受哪两个值限制？", observe = "在 slabcur 存在且仍有空位的循环迭代，核对传给 arena_slab_reg_alloc_batch 的数量与剩余需求、空位数的关系。" }
 arena_malloc_hard = { case_id = "cache_bypass", call = "arena_malloc_small", topic = "选仓与小对象分流", question = "选仓成功后，哪个大小判断让请求进入 arena_malloc_small？", observe = "在成功选到 arena 后，核对 64 字节满足小对象上限并进入 arena_malloc_small 的分支。" }
-arena_malloc_small = { case_id = "cache_bypass", call = "arena_bin_malloc_no_fresh_slab", topic = "已有 slab 与放锁重试", question = "首次 arena_bin_malloc_no_fresh_slab 返回什么值才需要放锁申请新 slab？", observe = "记录首次 arena_bin_malloc_no_fresh_slab 的返回值。仅在返回 NULL 时检查放锁、申请新 slab、重新加锁和重试的顺序。" }
+arena_malloc_small = { case_id = "cache_bypass", call = "arena_bin_malloc_no_fresh_slab", topic = "持锁分配入口", question = "持有 bin 锁后，首先从哪里尝试获取空闲对象？", observe = "核对加锁后首次调用 arena_bin_malloc_no_fresh_slab 的参数与返回值，区分直接成功和需要新 slab 的情形。" }
 arena_bin_malloc_no_fresh_slab = { case_id = "cache_bypass", call = "arena_slab_reg_alloc", topic = "取块前的空位检查", question = "调用 arena_slab_reg_alloc 前如何确认 slabcur 有可用空位？", observe = "持锁检查 slabcur。当前或换入的 slab 有空位时跟踪 arena_slab_reg_alloc，无法取得可用 slab 时核对提前返回 NULL 的位置。" }
 arena_slab_reg_alloc = { case_id = "cache_bypass", call = "bitmap_sfu", topic = "位图下标与返回地址", question = "bitmap_sfu 返回的 regind 怎样决定 region 地址？", observe = "在一次成功取块中记录 bitmap_sfu 返回的 regind，核对返回地址等于该 slab 基址加 reg_size 乘以 regind，并检查 nfree 减一。" }
 
@@ -173,12 +173,14 @@ observe = "从重试取得的 ret 跟踪到 tcache_alloc_small 和 arena_malloc 
 [[checkpoints]]
 key = "fresh-slab"
 inputs = ["arena_malloc_small"]
-after = ["arena_malloc_small"]
+after = ["arena_malloc_small", "arena_bin_malloc_no_fresh_slab"]
 before = "arena_slab_reg_alloc"
-calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"]]
+title = "放锁申请新 slab 后为什么还要重试"
+question = "重新加锁后已有 slab 又能提供对象时，是否还需要使用预留的新 slab？"
+calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"], ["arena_malloc_small","arena_slab_alloc"]]
 result = true
-condition = "新建独立 arena，用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE 申请 64 字节，筛选重试仍返回 NULL 且新 slab 可用的请求。"
-observe = "区分新 slab 申请失败的返回分支，核对成功时安装新 slab 后调用 arena_slab_reg_alloc 的位置和返回指针。"
+condition = "新建独立 arena，用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE 申请 64 字节，跟踪首次尝试返回 NULL 后的分支，比较重新加锁后能否复用已有 slab。"
+observe = "记录放锁、申请新 slab、重新加锁、重试的顺序。重试成功则沿用已有对象；仍失败时区分无新 slab 的失败出口与安装新 slab 后调用 arena_slab_reg_alloc 的成功出口。"
 
 [[checkpoints]]
 key = "allocation-result"
@@ -189,5 +191,5 @@ pinned_experiment = true
 calls = [["malloc_default","imalloc"], ["imalloc_fastpath","fastpath_success_finish"], ["arena_malloc","arena_malloc_hard"], ["je_malloc","imalloc_fastpath"]]
 result = true
 synthesis = true
-condition = "同线程分组申请 64 字节。启用线程缓存时，清空后首次申请记录空缓存未命中，若进入补货则继续跟踪重试，释放后再次申请观察预热命中。另以关闭线程缓存的进程对照已有和新 slab 取块。"
+condition = "同线程申请 64 字节，记录四个观察点。启用缓存并清空后，首次申请观察空缓存未命中（empty_cache_miss）。若同一次请求进入补货（cache_refill），继续跟踪重试。释放后再次申请观察预热命中（warm_cache_hit）。另以关闭缓存的进程观察绕过缓存（cache_bypass），比较已有与新 slab 取块。"
 observe = "按同一次成功请求对照地址。命中时比较快路径取出的对象与 je_malloc 返回值。未命中时记录回调入口，补货组以缓存重试取得的对象为准，不假定是批量首项。绕过缓存组从单次取块开始。两条慢路径均核对结果参数、malloc_default 返回值及调用方所得指针。"

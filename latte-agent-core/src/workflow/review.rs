@@ -522,3 +522,27 @@ mod tests {
         .is_err());
     }
 }
+
+/// A reviewer reports a semantic decision on its current unit. The engine
+/// owns item identity, scope, dependency state, and final acceptance.
+#[derive(Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Decision {
+    Pass {
+        reason: String,
+        #[serde(default)]
+        checks: Vec<Resolution>,
+        #[serde(default)]
+        withdraw: Vec<String>,
+    },
+    Revise { changes: Vec<ChangeRequest> },
+    Evidence { ids: Vec<usize>, reason: String },
+    Blocked { reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeRequest {
+    pub slot: String,
+    pub reason: String,
+}

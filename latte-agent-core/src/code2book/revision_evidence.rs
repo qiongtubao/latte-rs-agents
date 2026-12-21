@@ -8,6 +8,37 @@ pub(super) struct Pages {
     pub extra: Vec<Source>,
 }
 
+// A reviewer may request the same evidence in adjacent pages. Keep
+// article anchors inline. Only newly echoed lines already present in the
+// version-bound review evidence can be omitted from an oversized patch.
+pub(super) fn reuse_pages(
+    sources: &mut Vec<Source>,
+    original: &[Source],
+    retained: &[Source],
+) -> bool {
+    if within_support_budget(sources) || sources.len() > MAX_SUPPORTING_WINDOWS {
+        return false;
+    }
+    let before = sources.len();
+    sources.retain(|s| {
+        validate_citation_range(s).is_err()
+            || original.iter().any(|old| {
+                old.path == s.path
+                    && old.symbol == s.symbol
+                    && old.start <= s.end
+                    && old.end >= s.start
+            })
+            || !(s.start..=s.end).all(|line| {
+                retained.iter().any(|page| {
+                    page.path == s.path
+                        && page.symbol == s.symbol
+                        && (page.start..=page.end).contains(&line)
+                })
+            })
+    });
+    before != sources.len()
+}
+
 fn long(s: &Source) -> bool {
     s.end.saturating_sub(s.start) >= MAX_EXCERPT
 }
@@ -141,6 +172,47 @@ pub(super) fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_review_pages_can_replace_new_inline_echoes() {
+        let span = |symbol: &str, start, end| Source {
+            path: "src/cache.c".into(),
+            symbol: symbol.into(),
+            start,
+            end,
+            definition: None,
+        };
+        let old = vec![span("a", 1, 24), span("b", 25, 44), span("c", 45, 68)];
+        let pages = [
+            span("finish", 581, 591),
+            span("alloc", 347, 370),
+            span("alloc", 371, 391),
+        ];
+        let mut submitted = old.clone();
+        submitted.extend([pages[0].clone(), span("alloc", 361, 373)]);
+        let mut complete = submitted.clone();
+        assert!(reuse_pages(&mut complete, &old, &pages));
+        assert_eq!(complete, old);
+        for bad in [
+            span("alloc", 372, 391),
+            span("other", 371, 391),
+            Source {
+                path: "different.c".into(),
+                ..pages[2].clone()
+            },
+        ] {
+            let mut rows = submitted.clone();
+            let mut incomplete = pages.clone();
+            incomplete[2] = bad;
+            reuse_pages(&mut rows, &old, &incomplete);
+            assert!(!within_support_budget(&rows));
+            assert_eq!(rows.last(), submitted.last());
+        }
+        let mut all = pages.to_vec();
+        all.extend(old.clone());
+        reuse_pages(&mut submitted, &old, &all);
+        assert_eq!(submitted, old);
+    }
 
     #[test]
     fn split_anchor_must_be_contiguous_and_match_the_symbol() {

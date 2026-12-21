@@ -4642,9 +4642,9 @@ mod tests {
         );
         assert_eq!(
             book.parts[0].chapters[0].articles[1].title,
-            "arena_malloc_small 的已有 slab 与放锁重试"
+            "arena_malloc_small 的持锁分配入口"
         );
-        assert!(fixed["probe"].observe.contains("仅在返回 NULL"));
+        assert!(fixed["probe"].observe.contains("首次调用 arena_bin_malloc_no_fresh_slab"));
         book.parts[0].chapters[0].articles[0].coverage = Some(fixed["owner"].clone());
         book.parts[0].chapters[0].articles[1].coverage = Some(fixed["probe"].clone());
         let probe = &book.parts[0].chapters[0].articles[1];

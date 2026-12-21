@@ -127,6 +127,12 @@ fn active(survey: &Survey) -> &[Checkpoint] {
         .map_or(&[], |r| r.checkpoints.as_slice())
 }
 
+// The reviewer and final validator share this policy. A fixed observation
+// cannot be sent back to the writer as an editable text field.
+pub(in crate::code2book) fn pinned_experiments(survey: &Survey) -> impl Iterator<Item = &str> {
+    active(survey).iter().filter(|c| c.pinned_experiment).map(|c| c.key.as_str())
+}
+
 pub(in crate::code2book) fn expand(
     cwd: &Path,
     survey: &Survey,
@@ -320,7 +326,32 @@ pub(in crate::code2book) fn expand(
             },
         );
     }
+    number_titles(survey, outline);
     Ok(())
+}
+
+// The model sees provisional chapter slots. Number only after the graph has
+// inserted checkpoints and split chapters. Never renumber article keys.
+pub(in crate::code2book) fn number_titles(survey: &Survey, outline: &mut Outline) {
+    if active(survey).is_empty() {
+        return;
+    }
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:(?:第\s*[0-9一二三四五六七八九十百]+\s*[章节篇]|[0-9]+(?:[.．][0-9]+)+[节章]?)(?:[\s、:：.．-]+|$))+").unwrap()
+    });
+    let label = |title: &str| {
+        let clean = PREFIX.replace(title.trim(), "");
+        if clean.is_empty() { title.trim().to_owned() } else { clean.into_owned() }
+    };
+    for (i, chapter) in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).enumerate() {
+        let n = i + 1;
+        chapter.title = format!("第 {n} 章　{}", label(&chapter.title));
+        for (j, article) in chapter.articles.iter_mut().enumerate() {
+            let text = label(&article.title);
+            let title = format!("{n}.{}　{text}", j + 1);
+            article.title = if fits_board_title(&article.key, &title) { title } else { text };
+        }
+    }
 }
 
 // A callback handoff may be cited by an earlier page than the branch
@@ -510,6 +541,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             [3, 7, 5, 1]
         );
+        let before = encode(&outline).unwrap();
+        let mut reordered: Outline = decode(&before).unwrap();
+        reordered.parts[0].chapters[0].articles[2].title = "2.9　观察点".into();
+        number_titles(&survey, &mut reordered);
+        assert_eq!(reordered.parts[0].chapters[0].articles[2].title, "1.3　观察点");
+        number_titles(&survey, &mut outline);
+        assert_eq!(before, encode(&outline).unwrap());
+        let keys = outline.parts[0].chapters[2].articles.iter().map(|a| a.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys, ["lesson-7", "lesson-8", "lesson-9", "fresh-slab", "lesson-10"]);
+        let result = outline_articles(&outline).last().unwrap();
         let page = |key: &str| outline_articles(&outline).find(|a| a.key == key).unwrap();
         assert!(page("refill-return").writing_dependencies().contains(&"refill-retry".into()));
         assert!(result.writing_dependencies().contains(&"return-handoff".into()));

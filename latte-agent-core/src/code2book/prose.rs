@@ -2,7 +2,20 @@
 //! dependency changes still use the atomic whole-review patch contract.
 use super::*;
 
+pub(super) fn prose_slot(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "title" => "title",
+        "question" => "question",
+        "coverage.condition" => "condition",
+        "coverage.observe" => "observe",
+        "coverage.contrast.condition" => "contrast_condition",
+        "coverage.contrast.observe" => "contrast_observe",
+        _ => return None,
+    })
+}
+
 pub(crate) struct ProseBatch {
+    slots: BTreeMap<&'static str, String>,
     pub(crate) prompt: String,
     pub(crate) keys: Vec<String>,
     review: OutlineReview,
@@ -79,8 +92,24 @@ impl OutlineReview {
         // Nested experiment edits are easy to close at the wrong level.
         // Collect one article at a time, then validate the entire patch.
         let nested = self.issues.iter().any(|i| i.target.contains(".coverage."));
-        if keys.len() == 1
-            || (keys.len() <= 3 && !needs_source && !nested)
+        let mut slots = BTreeMap::new();
+        let local_text = keys.len() == 1
+            && self.issues.iter().all(|i| {
+                i.alternatives.is_empty()
+                    && i.target
+                        .strip_prefix(&format!("articles.{}.", keys[0]))
+                        .is_some_and(|field| {
+                            let Some(slot) = prose_slot(field) else {
+                                return false;
+                            };
+                            slots.insert(slot, format!("/{}", field.replace('.', "/")));
+                            true
+                        })
+            });
+        if !local_text {
+            slots.clear();
+        }
+        if (!local_text && (keys.len() == 1 || (keys.len() <= 3 && !needs_source && !nested)))
             || self.issues.is_empty()
             || self.base != outline_version(draft)
         {
@@ -153,8 +182,18 @@ impl OutlineReview {
             });
             review.reason = "按本批阻断字段逐项修订。".into();
             let template = json!({"articles":group.iter().map(|k| &fields[k]).collect::<Vec<_>>()});
+            let wire = if local_text {
+                json!(
+                    slots
+                        .keys()
+                        .map(|name| (*name, "修订后的文字"))
+                        .collect::<BTreeMap<_, _>>()
+                )
+            } else {
+                template.clone()
+            };
             let mut prompt = review
-                .repair_prompt_inner(cwd, draft, survey, evidence, inventory, Some(&template))?
+                .repair_prompt_inner(cwd, draft, survey, evidence, inventory, Some(&wire))?
                 .ok_or("缺少本批修订材料")?;
             let citations: BTreeMap<_, _> = group
                 .iter()
@@ -178,6 +217,7 @@ impl OutlineReview {
                 .map(|a| a.key.clone())
                 .collect();
             batches.push(ProseBatch {
+                slots: slots.clone(),
                 can_add_contrast,
                 citations,
                 prompt,
@@ -192,6 +232,45 @@ impl OutlineReview {
 
 impl ProseBatch {
     pub(crate) fn rows(&self, raw: &str) -> Result<Vec<Value>, String> {
+        if !self.slots.is_empty() {
+            // Some writers wrap a single edit in the full patch envelope.
+            // Unwrap only an exact match for this batch's sole article.
+            let key = self.keys.first().filter(|_| self.keys.len() == 1)
+                .ok_or("文字槽位必须绑定单篇文章")?;
+            let input: Value = decode(raw)?;
+            let mut fields = match input.as_object() {
+                Some(obj) if obj.len() == 1 && obj.contains_key("articles") => {
+                    let Some([item]) = input["articles"].as_array().map(Vec::as_slice) else {
+                        return Err("只提交当前文章".into());
+                    };
+                    if item["key"].as_str() != Some(key.as_str()) {
+                        return Err("修订文章与当前任务不匹配".into());
+                    }
+                    item.clone()
+                }
+                Some(obj) if obj.len() == 1 && obj.get(key).is_some_and(Value::is_object) => input[key].clone(),
+                _ => input,
+            };
+            if let Some(id) = fields.as_object_mut().and_then(|o| o.remove("key")) {
+                if id.as_str() != Some(key.as_str()) {
+                    return Err("修订文章与当前任务不匹配".into());
+                }
+            }
+            let text: BTreeMap<String, String> = serde_json::from_value(fields)
+                .map_err(|_| "请按本篇模板提交文字字段")?;
+            if text.len() != self.slots.len() {
+                return Err("只提交模板中的全部文字字段".into());
+            }
+            let mut row = self.template["articles"][0].clone();
+            for (slot, path) in &self.slots {
+                let value = text
+                    .get(*slot)
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| format!("缺少修订文字 {slot}"))?;
+                *row.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(value);
+            }
+            return Ok(vec![row]);
+        }
         let input: Value = decode_patch(raw)?;
         let rows = input["articles"].as_array().ok_or("缺少本批 articles")?;
         if rows.len() != self.keys.len()

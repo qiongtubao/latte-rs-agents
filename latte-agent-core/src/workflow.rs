@@ -5927,7 +5927,8 @@ fn review_batch_digest(
 ) -> Vec<u8> {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     for value in [
-        "book-review-v1", draft, topic, speaker, &wf.render_task(step, vars),
+        "book-review-v2", draft, topic, speaker, &wf.render_task(step, vars),
+        vars.get("outline_item_prompt").map_or("", String::as_str),
         &crate::code2book::review_constraints(),
         vars.get("outline_review_focus").map_or("", String::as_str),
         vars.get("outline_evidence").map_or("", String::as_str),
@@ -14432,6 +14433,7 @@ struct SpeakerDispatch {
     gate_step: Option<Arc<WorkflowStepDef>>,
     direct_verdict: bool,
     result_check: Option<submission::Check>,
+    unit_label: Option<String>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
@@ -14502,6 +14504,7 @@ impl SpeakerDispatch {
             gate_step: None,
             direct_verdict: false,
             result_check: None,
+            unit_label: None,
             experiment_batch: None,
             correction_keys: None,
             record_decoder: None,
@@ -14866,7 +14869,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // from_role 统一归 manager：workflow 默认由 manager 出面执行，
         // wf_id 标记「流程内分派」，UI 渲染为 manager 气泡 + 工作流徽章。
         let label = inp.experiment_batch.as_ref().map(|(i, _)| format!("补全第 {i} 批文章实验。"));
-        let task = label.as_deref().or_else(|| crate::code2book::dispatch_summary(
+        let task = inp.unit_label.as_deref().or(label.as_deref()).or_else(|| crate::code2book::dispatch_summary(
             crate::step_journal::workflow_name_of(&inp.wf_id), &inp.step_id,
         )).unwrap_or(&inp.prompt);
         let _ = inp.event_tx.send(ChatEvent::DelegateStarted {
@@ -17069,7 +17072,7 @@ async fn run_workflow_serial(
                     };
                     let evidence = vars.get("outline_evidence").map(String::as_str);
                     if let Some(raw) = evidence.filter(|_| one_speaker && step.max_tool_calls == Some(0)) {
-                        if let Err(error) = round.split_review(draft, raw) {
+                        if let Err(error) = round.schedule_items(draft, raw) {
                             return WfOutcome::step_failed(&step.id, error);
                         }
                     }
@@ -17161,7 +17164,9 @@ async fn run_workflow_serial(
                     }
                     (prompt, numbered)
                 };
-                if book_review {
+                if let Some(item) = review_round.as_ref().and_then(|r| r.item_prompt(&step_vars)) {
+                    clean_prompt = item.to_owned();
+                } else if book_review {
                     clean_prompt.push_str(&crate::code2book::review_constraints());
                 }
                 if let Some(repair) = &article_patch {
@@ -17398,6 +17403,11 @@ async fn run_workflow_serial(
                     // the model, produces the eventual control line.
                     dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
+                    if let Some(round) = &review_round {
+                        if round.item_prompt(&step_vars).is_some() {
+                            dispatch.unit_label = Some(format!("核验大纲文章 {} 的学习目标与源码依据。", round.targets.join(", ")));
+                        }
+                    }
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
                     if let Some(state) = &writing {
@@ -17412,6 +17422,10 @@ async fn run_workflow_serial(
                         let review = outline_review.as_ref().expect("scoped review").clone();
                         let part = prose.get(batch_index).cloned();
                         dispatch.correction_keys = part.as_ref().map(|p| p.keys.clone()).or_else(|| review.correction_keys());
+                        dispatch.unit_label = Some(match &dispatch.correction_keys {
+                            Some(keys) => format!("按审阅意见修订大纲文章 {}。", keys.join(", ")),
+                            None => "按审阅意见修订大纲。".into(),
+                        });
                         let draft = prior_outline.expect("scoped draft").clone();
                         let survey = vars["survey"].clone();
                         let evidence = vars.get("outline_evidence").cloned();
@@ -18252,6 +18266,22 @@ async fn run_workflow_serial(
                         response = crate::code2book::normalize_outline_draft(&ctx.cwd, &response, vars.get("survey").map(String::as_str).unwrap_or_default(), &book_evidence);
                     }
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
+                        let item_review = round.item_prompt(&step_vars).is_some();
+                        if item_review {
+                            response = match round.compile_decision(&response) {
+                                Ok(receipt) => receipt,
+                                Err(e) if receipt_retry.is_none() => {
+                                    let Some(retry) = crate::code2book::ReviewRound::item_retry(&response) else {
+                                        return WfOutcome::review_paused(e);
+                                    };
+                                    receipt_retry = Some(retry);
+                                    let rejected = serde_json::json!(output_excerpt(&response, 2000));
+                                    prompt = format!("{full_prompt}\n上次未通过校验的答复（只读）{rejected}。校验结果：{e}。重新核对后只提交一项决定。");
+                                    continue;
+                                }
+                                Err(e) => return WfOutcome::review_paused(e),
+                            };
+                        }
                         if receipt_repair.as_ref().is_some_and(|repair| {
                             repair.retry_format(&response, &mut retried_repair_format)
                         }) {
@@ -18273,8 +18303,11 @@ async fn run_workflow_serial(
                                 // A new delegate receives only this batch's evidence. Keep
                                 // the speaker clock and token accounting across batches.
                                 round.prompt_vars(&ctx.cwd, draft, vars.get("outline_evidence").map(String::as_str), &mut step_vars);
-                                full_prompt = wf.render_task(step, &step_vars);
-                                full_prompt.push_str(&crate::code2book::review_constraints());
+                                full_prompt = round.item_prompt(&step_vars).map(str::to_owned).unwrap_or_else(|| {
+                                    let mut task = wf.render_task(step, &step_vars);
+                                    task.push_str(&crate::code2book::review_constraints());
+                                    task
+                                });
                                 prompt = full_prompt.clone();
                                 receipt_retry = None;
                                 attempted_field_selection = false;
@@ -18298,6 +18331,14 @@ async fn run_workflow_serial(
                         });
                         match bound {
                             Ok(bound) => response = bound,
+                            Err(error) if item_review => {
+                                if receipt_retry.is_some() {
+                                    return WfOutcome::review_paused(error);
+                                }
+                                receipt_retry = Some(crate::code2book::ReviewRetry::from_response(&response, draft));
+                                prompt = format!("{full_prompt}\n本项未通过校验：{error}。请只重交本项决定。");
+                                continue;
+                            }
                             Err(error) if receipt_retry.is_none() => {
                                 let reason = output_excerpt(&error, 240);
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
@@ -19230,6 +19271,7 @@ async fn run_dag_step(
                 gate_step: Some(Arc::new(step.clone())),
                 direct_verdict: one_speaker,
                 result_check: None,
+                unit_label: None,
                 experiment_batch: None,
                 correction_keys: None,
                 record_decoder: None,

@@ -811,6 +811,8 @@ enum ReviewSubmission {
         withdraw: Vec<Withdrawal>,
     },
     Revise {
+        #[serde(default, deserialize_with = "review_evidence::model_requests")]
+        requests: Vec<EvidenceRequest>,
         #[serde(default)]
         resolutions: Vec<Resolution>,
         #[serde(default)]
@@ -1133,6 +1135,7 @@ fn parse_review(
                     (false, true, None, requests, reason)
                 }
                 ReviewSubmission::Revise {
+                    requests,
                     approved_articles: ids,
                     mut reason,
                     scope,
@@ -1197,7 +1200,12 @@ fn parse_review(
                         ReviewScope::Articles(articles) if !articles.is_empty() => Some(articles),
                         _ => return Err("revise 的 scope 应为 all 或非空文章 key 数组".into()),
                     };
-                    (false, false, articles, Vec::new(), reason)
+                    // Validate the revision first. Only the version-bound
+                    // round may route a validated mixed receipt to evidence.
+                    if !requests.is_empty() && (articles.is_none() || issues.is_empty()) {
+                        return Err("同时申请补证时必须明确待修文章及阻断字段".into());
+                    }
+                    (false, false, articles, requests, reason)
                 }
             }
         };
@@ -2698,8 +2706,9 @@ impl OutlineReview {
             argument_paths::GUIDE
         } else { "" };
         if let Some(template) = template {
+            let identity = if template.get("articles").is_some() { "保持 key。" } else { "" };
             return Ok(Some(format!(
-                "修订本批文章。只按模板填写有变化的单行中文文字，保持 key。返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
+                "修订本批文章。只按模板填写有变化的单行中文文字。{identity}返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
                 compact(&self.issues)?, compact(&selected)?, compact(&snippets)?, compact(&bodies)?,
                 inventory.prompt(cwd, &survey.revision, keys)?
             )));
@@ -3196,6 +3205,14 @@ impl OutlineReview {
                 }
                 if !structural && self.citation_repair.is_none() && self.gap_repair.is_none() {
                     if let Some(sources) = &mut edit.supporting_sources {
+                        if let Some(pages) = retained.get(&article.key) {
+                            let primary = edit.source.as_ref().unwrap_or(&article.source);
+                            if primary.citation() == article.source.citation() {
+                                paged |= revision_evidence::reuse_pages(
+                                    sources, &article.supporting_sources, pages,
+                                );
+                            }
+                        }
                         planning::retain_comparison_calls(
                             survey,
                             article,
@@ -3357,6 +3374,7 @@ impl OutlineReview {
         planning::insert(&mut outline, allowed, insertions)?;
         if let Some(route) = &survey.route {
             route.sync_goals(&mut outline);
+            planning::checkpoints::number_titles(survey, &mut outline);
         }
         if original.is_some_and(|before| before == json!(outline)) {
             return Err("全书补丁没有发生修订".into());
