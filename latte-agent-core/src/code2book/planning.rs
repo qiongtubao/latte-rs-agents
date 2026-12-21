@@ -940,6 +940,7 @@ pub(super) fn discover(
         .map_err(|e| e.to_string())?;
     let callers: BTreeSet<_> = profile.groups.iter()
         .flat_map(|group| group.edges.iter().map(|edge| edge[0].as_str()))
+        .chain(profile.checkpoints.iter().flat_map(|c| c.statement_owners()))
         .collect();
     let mut sources = BTreeMap::new();
     let mut remaining = MAX_INDEX_BYTES;
@@ -1032,7 +1033,7 @@ pub(super) fn discover(
         }
         route.probes = profile.probes;
         route.groups = profile.groups;
-        checkpoints::resolve_paths(&mut route, &nodes, &by_name)?;
+        checkpoints::resolve_paths(&mut route, &nodes, &by_name, &sources)?;
     } else if goal == DEFAULT_TOPIC && route.skipped_files == 0 {
         if let Some(group) = inference::discover(cwd, revision, &nodes, &by_name) {
             route.inferred = true;

@@ -718,7 +718,12 @@ impl ReviewScope {
                 .filter(|id| outcomes.contains(id.as_str()) && a.after.contains(id))
                 .cloned().collect::<Vec<_>>();
             if outcomes.contains(a.key.as_str()) && inputs.len() >= 2 {
-                scope.evidence_inputs.insert(a.key.clone(), inputs);
+                let evidence = scope.evidence_inputs.entry(a.key.clone()).or_default();
+                for input in inputs {
+                    if !evidence.contains(&input) {
+                        evidence.push(input);
+                    }
+                }
             }
             if let Some(owner) = survey.route.as_ref().and_then(|r| r.setup_owner(outline, a)) {
                 scope.setup_owners.insert(a.key.clone(), owner.to_owned());

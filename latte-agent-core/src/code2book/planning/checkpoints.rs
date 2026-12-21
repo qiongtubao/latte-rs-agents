@@ -8,6 +8,15 @@ pub(super) struct Checkpoint {
     key: String,
     #[serde(default)]
     after: Vec<String>,
+    // Only consumers of approved results need to wait for other writers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    statements: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sites: Vec<Source>,
+    #[serde(default)]
+    pinned_experiment: bool,
     before: Option<String>,
     split: Option<[String; 3]>,
     lead: Option<[String; 2]>,
@@ -26,6 +35,10 @@ pub(super) struct Checkpoint {
 }
 
 impl Checkpoint {
+    pub(super) fn statement_owners(&self) -> impl Iterator<Item = &str> {
+        self.statements.iter().map(|[name, _]| name.as_str())
+    }
+
     pub(super) fn edges(&self) -> impl Iterator<Item = &[String; 2]> {
         self.lead.iter().chain(&self.calls)
     }
@@ -35,6 +48,7 @@ pub(super) fn resolve_paths(
     route: &mut Route,
     nodes: &[Node],
     names: &BTreeMap<&str, Vec<usize>>,
+    sources: &BTreeMap<&String, String>,
 ) -> Result<(), String> {
     if route.checkpoints.is_empty() {
         return Ok(());
@@ -42,6 +56,25 @@ pub(super) fn resolve_paths(
     let groups = blueprint::default_groups(route).ok_or("默认路径入口不唯一")?;
     let mut exits = blueprint::exits(&groups, false);
     for c in &mut route.checkpoints {
+        // An out-parameter assignment is not a call edge. Locate it once
+        // inside its unique pinned definition, never in the working tree.
+        c.sites.clear();
+        for [symbol, statement] in &c.statements {
+            let Some([id]) = names.get(symbol.as_str()).map(Vec::as_slice) else {
+                return Err(format!("{} 缺少唯一函数 {symbol}", c.key));
+            };
+            let n = &nodes[*id];
+            let raw = sources.get(&n.path).ok_or("缺少固定版本源码")?;
+            let mut lines = raw.lines().enumerate().take(n.end).skip(n.start - 1)
+                .filter(|(_, line)| line.trim() == statement.trim());
+            let (Some((index, _)), None) = (lines.next(), lines.next()) else {
+                return Err(format!("{} 无法唯一定位 {symbol} 中的 {statement}", c.key));
+            };
+            c.sites.push(Source {
+                path: n.path.clone(), symbol: symbol.clone(), start: index + 1, end: index + 1,
+                definition: Some(Definition { start: n.start, end: n.end }),
+            });
+        }
         if c.calls.is_empty() {
             let (Some([_, start]), Some(end)) = (&c.lead, &c.before) else {
                 return Err(format!("{} 缺少路径端点", c.key));
@@ -52,8 +85,8 @@ pub(super) fn resolve_paths(
         if c.synthesis && c.after.is_empty() {
             c.after = exits.iter().cloned().collect();
         } else if c.result && !c.synthesis {
-            if let Some(last) = c.after.last() {
-                exits.remove(last);
+            if let Some(original) = c.after.first() {
+                exits.remove(original);
             }
             exits.insert(c.key.clone());
         }
@@ -112,29 +145,53 @@ pub(in crate::code2book) fn expand(
             .ok_or_else(|| format!("固定版本缺少唯一调用证据 {from} → {to}"))
     };
     for c in active(survey) {
-        let after = c
+        let mut after = c
             .after
             .iter()
             .map(|name| owner(survey, outline, name))
             .collect::<Result<Vec<_>, _>>()?;
-        let anchor = after.last().ok_or("补充路径缺少先修文章")?;
+        // For a result with intervening checks, the first predecessor
+        // owns the original exit and the last anchors the insertion.
+        let outcome = after.first().cloned().ok_or("补充路径缺少先修文章")?;
+        let anchor = after.last().cloned().ok_or("补充路径缺少先修文章")?;
+        let mut write_after = if c.synthesis { after.clone() } else { vec![] };
+        for name in &c.inputs {
+            let input = owner(survey, outline, name)?;
+            if !after.contains(&input) {
+                after.push(input.clone());
+            }
+            if !write_after.contains(&input) {
+                write_after.push(input);
+            }
+        }
         let before = c
             .before
             .as_deref()
             .map(|name| owner(survey, outline, name))
             .transpose()?;
         let mut spans = c.calls.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
+        for site in &c.sites {
+            if spans.iter().any(|s| s.covers_citation(site)) {
+                continue;
+            }
+            let def = site.definition.as_ref().ok_or("语句缺少定义范围")?;
+            spans.push(Source {
+                start: site.start.saturating_sub(4).max(def.start),
+                end: (site.end + 12).min(def.end),
+                ..site.clone()
+            });
+        }
         if spans.is_empty()
-            || spans.len() > MAX_SUPPORTING_SOURCES + 1
+            || !within_support_budget(&spans[1..])
             || stages.contains_key(&c.key)
         {
             return Err(format!("无效的路径节点 {}", c.key));
         }
         // A follow-up outcome supersedes the provisional graph leaf.
         if c.result && !c.synthesis {
-            if let Some(labels) = stages.get_mut(anchor).filter(|s| s.len() > 1) {
+            if let Some(labels) = stages.get_mut(&outcome).filter(|s| s.len() > 1) {
                 labels.retain(|label| label != "result");
-                if let Some(case) = fixed.get_mut(anchor) {
+                if let Some(case) = fixed.get_mut(&outcome) {
                     case.stages.clone_from(labels);
                 }
             }
@@ -154,19 +211,19 @@ pub(in crate::code2book) fn expand(
             question: question.clone(),
             source: spans.remove(0),
             supporting_sources: spans,
-            write_after: Some(if c.synthesis { after.clone() } else { vec![] }),
+            write_after: Some(write_after),
             after: after.clone(),
             coverage: None,
         };
         let chapters = &mut outline.parts.first_mut().ok_or("缺少编")?.chapters;
         let chapter = chapters
             .iter_mut()
-            .find(|ch| ch.articles.iter().any(|a| &a.key == anchor))
+            .find(|ch| ch.articles.iter().any(|a| a.key == anchor))
             .ok_or("路径节点缺少所属章节")?;
         let index = chapter
             .articles
             .iter()
-            .position(|a| &a.key == anchor)
+            .position(|a| a.key == anchor)
             .ok_or("缺少先修节点")?;
         if let Some(edge) = &c.lead {
             // Attribute the callback body to the earlier article that
@@ -278,14 +335,18 @@ pub(in crate::code2book) fn handoffs(
     }
     let defs = indexed_definitions(survey);
     for c in active(survey) {
-        let Some([from, to]) = &c.lead else { continue };
-        let sites = call_sites(&defs, from, to);
+        let lead = c.lead.as_ref().map(|[from, to]| (from, call_sites(&defs, from, to)));
         let Some(page) = outline_articles(outline).find(|a| a.key == c.key) else {
             continue;
         };
+        if lead.is_none() && c.inputs.is_empty() {
+            continue;
+        }
         let keys = outline_articles(outline)
             .take_while(|a| a.key != c.key)
-            .filter(|a| page.after.contains(&a.key) || cites_call(a, from, &sites))
+            .filter(|a| page.writing_dependencies().contains(&a.key)
+                || lead.as_ref().is_some_and(|(from, sites)|
+                    page.after.contains(&a.key) || cites_call(a, from, sites)))
             .map(|a| a.key.clone())
             .collect();
         inputs.insert(c.key.clone(), keys);
@@ -330,10 +391,23 @@ pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String>
         let a = outline_articles(outline)
             .find(|a| a.key == c.key)
             .ok_or_else(|| format!("缺少路径节点 {}", c.key))?;
-        for name in &c.after {
+        if c.pinned_experiment && !a.coverage.as_ref().is_some_and(|v|
+            v.condition == c.condition && v.observe == c.observe && v.contrast.is_none()
+        ) {
+            return Err(format!("{} 固定实验的条件或观察目标被改写", c.key));
+        }
+        if c.sites.len() != c.statements.len() {
+            return Err(format!("{} 固定语句定位不完整", c.key));
+        }
+        for site in &c.sites {
+            if !sources(a).any(|s| s.covers_citation(site)) {
+                return Err(format!("{} 缺少 {} 的固定语句证据", c.key, site.symbol));
+            }
+        }
+        for name in c.after.iter().chain(&c.inputs) {
             let id = owner(survey, outline, name)?;
             if !a.after.contains(&id)
-                || (c.synthesis && !a.write_after.as_ref().unwrap_or(&a.after).contains(&id))
+                || ((c.synthesis || c.inputs.contains(name)) && !a.writing_dependencies().contains(&id))
             {
                 return Err(format!("{} 缺少依赖 {id}", c.key));
             }
@@ -367,6 +441,46 @@ pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_handoff_survives_revision_and_survey_replay() {
+        let mut survey: Survey = serde_json::from_value(json!({
+            "revision":"abc", "format":"md", "topic":"测试", "files":{}
+        })).unwrap();
+        let checkpoint = json!({
+            "key":"finish", "after":["start"], "inputs":["start"],
+            "pinned_experiment":true, "condition":"输入一个对象", "observe":"比较调用方的返回值",
+            "statements":[["finish","return value;"]],
+            "sites":[{"symbol":"finish","path":"a.c","start":6,"end":6}]
+        });
+        survey.route = Some(Route {
+            checkpoints: vec![serde_json::from_value(checkpoint).unwrap()],
+            ..Default::default()
+        });
+        let survey: Survey = decode(&encode(&survey).unwrap()).unwrap();
+        let mut outline: Outline = serde_json::from_value(json!({
+            "title":"书", "promise":"跟踪一次请求", "parts":[{"title":"开始","goal":"验证",
+            "chapters":[{"key":"one","title":"入口","goal":"跟踪","articles":[
+                {"key":"start","title":"入口","question":"如何调用？",
+                 "source":{"path":"a.c","symbol":"start","start":1,"end":3},"after":[]},
+                {"key":"finish","title":"返回","question":"如何返回？",
+                 "source":{"path":"a.c","symbol":"finish","start":4,"end":6},
+                 "after":["start"],"write_after":["start"],
+                 "coverage":{"stages":["state"],"condition":"输入一个对象","observe":"比较调用方的返回值"}}
+            ]}]}]
+        })).unwrap();
+        validate(&survey, &outline).unwrap();
+        fn last(o: &mut Outline) -> &mut Article { &mut o.parts[0].chapters[0].articles[1] }
+        last(&mut outline).write_after = Some(vec![]);
+        assert!(validate(&survey, &outline).unwrap_err().contains("缺少依赖"));
+        last(&mut outline).write_after = None;
+        last(&mut outline).source.end = 5;
+        assert!(validate(&survey, &outline).unwrap_err().contains("固定语句"));
+        last(&mut outline).source.end = 6;
+        last(&mut outline).coverage.as_mut().unwrap().observe = "只检查局部变量".into();
+        assert!(validate(&survey, &outline).unwrap_err().contains("固定实验"));
+    }
+
     #[test]
     #[ignore = "requires LATTE_CHECKOUT pointing to a pinned jemalloc checkout"]
     fn pinned_default_operation() {
@@ -387,15 +501,48 @@ mod tests {
         let result = outline_articles(&outline).last().unwrap();
         let code = excerpt(cwd, &survey.revision, &result.source).unwrap();
         assert!(code.iter().any(|line| line.contains("return ret;")));
-        assert_eq!(outline_articles(&outline).count(), 14);
+        assert_eq!(outline_articles(&outline).count(), 16);
         assert_eq!(
             outline.parts[0]
                 .chapters
                 .iter()
                 .map(|ch| ch.articles.len())
                 .collect::<Vec<_>>(),
-            [3, 5, 5, 1]
+            [3, 7, 5, 1]
         );
+        let page = |key: &str| outline_articles(&outline).find(|a| a.key == key).unwrap();
+        assert!(page("refill-return").writing_dependencies().contains(&"refill-retry".into()));
+        assert!(result.writing_dependencies().contains(&"return-handoff".into()));
+        assert!(handoffs(&survey, &outline)[&result.key].contains(&"return-handoff".into()));
+        for (key, text) in [("refill-retry", "goto label_refill;"),
+                            ("return-handoff", "*dopts->result = allocation;"),
+                            ("return-handoff", "return ret;")] {
+            assert!(sources(page(key)).any(|src| excerpt(cwd, &survey.revision, src).unwrap()
+                .iter().any(|line| line.trim() == text)), "{key}: {text}");
+        }
+        for kind in ["experiment", "input", "statement"] {
+            let mut bad: Outline = decode(&encode(&outline).unwrap()).unwrap();
+            let rows = &mut bad.parts[0].chapters;
+            match kind {
+                "experiment" => rows[3].articles[0].coverage.as_mut().unwrap().observe =
+                    "仅核对同一函数内部的指针".into(),
+                "input" => rows[3].articles[0].write_after.as_mut().unwrap()
+                    .retain(|k| k != "return-handoff"),
+                _ => rows[1].articles.last_mut().unwrap().supporting_sources
+                    .retain(|s| s.symbol != "imalloc_body"),
+            }
+            assert!(validate(&survey, &bad).is_err(), "{kind}");
+        }
+        let book: Book = serde_json::from_value(json!({
+            "schema_version":1, "revision":survey.revision, "format":"md", "outline":outline
+        })).unwrap();
+        let tree: Value = decode(&tasks(cwd, "replay", &book).unwrap()).unwrap();
+        let rows = tree["tasks"][0]["subtasks"].as_array().unwrap().iter()
+            .flat_map(|ch| ch["subtasks"].as_array().unwrap()).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.iter().map(|row| row["depends_on"].as_array().unwrap().len()).sum::<usize>(), 12);
+        assert!(rows.last().unwrap()["depends_on"].as_array().unwrap().iter()
+            .any(|title| title.as_str().unwrap().starts_with("[return-handoff]")));
         // Replay the two long ranges from a failed revision against the
         // real graph. The original call remains primary and the reviewer
         // receives the full prefix and helper body from the same commit.

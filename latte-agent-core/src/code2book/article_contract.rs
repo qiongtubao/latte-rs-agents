@@ -33,18 +33,16 @@ pub(super) fn reading_plan(
     outline: &Outline,
     article: &Article,
 ) -> Result<Option<ReadingPlan>, String> {
-    if article.after.is_empty()
-        || !article
-            .coverage
-            .as_ref()
-            .is_some_and(|c| c.stages.iter().any(|s| s == "result"))
-    {
+    let result = article.coverage.as_ref()
+        .is_some_and(|c| c.stages.iter().any(|s| s == "result"));
+    let dependencies = if result { &article.after[..] } else { article.writing_dependencies() };
+    if dependencies.is_empty() {
         return Ok(None);
     }
-    let mut remaining: HashSet<_> = article.after.iter().map(String::as_str).collect();
+    let mut remaining: HashSet<_> = dependencies.iter().map(String::as_str).collect();
     let mut plan = ReadingPlan {
         checks: Vec::new(),
-        omitted: article.after.len(),
+        omitted: dependencies.len(),
     };
     // Size the envelope with the largest possible omitted count. Never
     // truncate a condition or detach a contrast from its primary case.
@@ -413,6 +411,10 @@ mod tests {
         );
         result.coverage.as_mut().unwrap().stages = vec!["state".into()];
         assert!(reading_plan(&outline, &result).unwrap().is_none());
+        result.write_after = Some(vec!["first".into()]);
+        let plan = reading_plan(&outline, &result).unwrap().unwrap();
+        assert_eq!(plan.keys().collect::<Vec<_>>(), ["first"]);
+        assert_eq!(plan.omitted, 0);
     }
 
     #[test]

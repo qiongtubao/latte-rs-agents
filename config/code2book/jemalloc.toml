@@ -128,6 +128,7 @@ edges = [
 # Additional evidence for the default first-read operation. No line numbers.
 [[checkpoints]]
 key = "slow-entry"
+inputs = ["imalloc_fastpath"]
 after = ["imalloc_fastpath"]
 before = "arena_malloc"
 lead = ["malloc_default", "imalloc"]
@@ -135,16 +136,43 @@ condition = "同线程清空缓存后申请 64 字节，选取进入 malloc_defa
 observe = "从回调进入 imalloc，在 imalloc_body 核对非采样分支，经 imalloc_no_sample 和 iallocztm 核对传给 arena_malloc 的大小和缓存参数。"
 
 [[checkpoints]]
-key = "refill-return"
-split = ["线程缓存与批量补货", "无缓存分配与 slab 管理", "区分已有 slab 和新 slab，验证单对象取块与返回地址。"]
+key = "refill-retry"
+title = "补货时当前 slab 耗尽怎么办"
+question = "没有可用槽位时，何时复用非满 slab，何时在锁外申请，何时停止重试？"
 after = ["arena_cache_bin_fill_small"]
+inputs = ["arena_cache_bin_fill_small"]
+calls = [["arena_cache_bin_fill_small","arena_bin_refill_slabcur_no_fresh_slab"], ["arena_cache_bin_fill_small","arena_bin_refill_slabcur_with_fresh_slab"], ["arena_cache_bin_fill_small","arena_slab_alloc"]]
+statements = [["arena_cache_bin_fill_small","alloc_and_retry = true;"], ["arena_cache_bin_fill_small","assert(!alloc_and_retry);"]]
+pinned_experiment = true
+condition = "启用线程缓存，跟踪一次 64 字节补货中 filled 小于 nfill 且当前 slab 无空位的迭代，分别推演存在非满 slab 和需要申请新 slab 的情形。"
+observe = "先检查非满 slab，再检查预留的新 slab。记录放锁申请、回到循环重试及 made_progress 的变化。申请失败且重试无进展时停止，保留实际 filled，区分部分补货和零补货。"
+
+[[checkpoints]]
+key = "refill-return"
+pinned_experiment = true
+after = ["arena_cache_bin_fill_small", "refill-retry"]
+inputs = ["refill-retry", "tcache_alloc_small_hard"]
 calls = [["arena_cache_bin_fill_small","arena_slab_reg_alloc_batch"], ["arena_slab_reg_alloc_batch","bitmap_sfu"], ["arena_cache_bin_fill_small","cache_bin_finish_fill"], ["tcache_alloc_small_hard","cache_bin_alloc"]]
 result = true
 condition = "启用线程缓存，清空后同线程申请 64 字节，跟踪进入批量补货的请求。"
 observe = "记录每次批量调用的 cnt、累加后的 filled 和传给 cache_bin_finish_fill 的实参。在 tcache_alloc_small_hard 中对照 cache_bin_alloc 调用后 ret 和函数返回值。"
 
 [[checkpoints]]
+key = "return-handoff"
+title = "补货返回的指针如何传回调用方"
+question = "从缓存重试取得的对象如何经过小对象分配函数和结果参数，最终成为 malloc_default 的返回值？"
+split = ["线程缓存与批量补货", "无缓存分配与 slab 管理", "区分已有 slab 和新 slab，验证单对象取块与返回地址。"]
+after = ["refill-return"]
+inputs = ["slow-entry", "refill-return"]
+calls = [["tcache_alloc_small","tcache_alloc_small_hard"], ["arena_malloc","tcache_alloc_small"], ["malloc_default","imalloc"]]
+statements = [["tcache_alloc_small","return ret;"], ["imalloc_body","*dopts->result = allocation;"]]
+pinned_experiment = true
+condition = "同线程申请 64 字节，选取发生补货、重试成功、无对齐要求且未采样的同一次请求。"
+observe = "从重试取得的 ret 跟踪到 tcache_alloc_small 和 arena_malloc 的返回值。结合慢路径先修篇，核对 imalloc_body 写入结果参数的 allocation 与 malloc_default 返回的 ret。区分状态码与对象地址。"
+
+[[checkpoints]]
 key = "fresh-slab"
+inputs = ["arena_malloc_small"]
 after = ["arena_malloc_small"]
 before = "arena_slab_reg_alloc"
 calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"]]
@@ -154,8 +182,12 @@ observe = "区分新 slab 申请失败的返回分支，核对成功时安装新
 
 [[checkpoints]]
 key = "allocation-result"
+inputs = ["return-handoff"]
+title = "对照快路径、补货和绕过缓存时的返回值"
+question = "同一次申请中，如何从各分支实际取得的对象追踪到 je_malloc 返回给调用方的指针？"
+pinned_experiment = true
 calls = [["malloc_default","imalloc"], ["imalloc_fastpath","fastpath_success_finish"], ["arena_malloc","arena_malloc_hard"], ["je_malloc","imalloc_fastpath"]]
 result = true
 synthesis = true
-condition = "分组执行同尺寸预热命中、清空后补货和关闭线程缓存的 64 字节申请，分别记录已有与新 slab 的取块样本。"
-observe = "对同一线程同一次成功申请，逐层对照取块、快路径或慢路径出口和调用方的指针。补货组比较重试取得的对象，不假设它是批量取出的第一个对象。"
+condition = "同线程分组申请 64 字节。启用线程缓存时，清空后首次申请记录空缓存未命中，若进入补货则继续跟踪重试，释放后再次申请观察预热命中。另以关闭线程缓存的进程对照已有和新 slab 取块。"
+observe = "按同一次成功请求对照地址。命中时比较快路径取出的对象与 je_malloc 返回值。未命中时记录回调入口，补货组以缓存重试取得的对象为准，不假定是批量首项。绕过缓存组从单次取块开始。两条慢路径均核对结果参数、malloc_default 返回值及调用方所得指针。"

@@ -6115,6 +6115,16 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         "<nav><a href=\"index.html\">返回本章</a> · <a href=\"../../index.html\">总目录</a></nav><p>{}</p>",
         escape(&m.question)
     );
+    // Keep a synthesis's approved comparison visible even if the prose
+    // example covers just one branch. Do not present it as a measured trace.
+    if let Some(check) = m.coverage.as_ref().filter(|c| {
+        m.reading_plan.is_some() && c.stages.iter().any(|stage| stage == "result")
+    }) {
+        let condition = escape(&check.condition);
+        let target = escape(&check.observe);
+        let _ = write!(md, "\n## 验证计划\n\n{condition}\n\n{target}\n");
+        let _ = write!(html, "<h2>验证计划</h2><p>{condition}</p><p>{target}</p>");
+    }
     for (heading, body) in sections(d, m.experiment.as_ref()) {
         let _ = write!(md, "\n## {heading}\n\n{}\n", escape(&body).replace('\n', "\n\n"));
         let _ = write!(
