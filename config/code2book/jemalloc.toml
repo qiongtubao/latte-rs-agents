@@ -172,15 +172,16 @@ observe = "从重试取得的 ret 跟踪到 tcache_alloc_small 和 arena_malloc 
 
 [[checkpoints]]
 key = "fresh-slab"
+pinned_experiment = true
 inputs = ["arena_malloc_small"]
 after = ["arena_malloc_small", "arena_bin_malloc_no_fresh_slab"]
 before = "arena_slab_reg_alloc"
 title = "放锁申请新 slab 后为什么还要重试"
-question = "重新加锁后已有 slab 又能提供对象时，是否还需要使用预留的新 slab？"
-calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"], ["arena_malloc_small","arena_slab_alloc"]]
+question = "arena_malloc_small 重新加锁后重试，哪些分支会调用 arena_bin_malloc_with_fresh_slab，哪些分支会释放预留的 slab？"
+calls = [["arena_bin_malloc_with_fresh_slab","arena_slab_reg_alloc"], ["arena_malloc_small","arena_bin_malloc_with_fresh_slab"], ["arena_malloc_small","arena_slab_alloc"], ["arena_malloc_small","arena_slab_dalloc"]]
 result = true
 condition = "新建独立 arena，用 mallocx 指定该 arena 和 MALLOCX_TCACHE_NONE 申请 64 字节，跟踪首次尝试返回 NULL 后的分支，比较重新加锁后能否复用已有 slab。"
-observe = "记录放锁、申请新 slab、重新加锁、重试的顺序。重试成功则沿用已有对象；仍失败时区分无新 slab 的失败出口与安装新 slab 后调用 arena_slab_reg_alloc 的成功出口。"
+observe = "在 arena_malloc_small 中记录放锁、申请新 slab、重新加锁、重试的顺序。重试成功时沿用已有对象，若预留的 fresh_slab 非空，解锁后调用 arena_slab_dalloc 释放它。重试失败且无新 slab 时返回 NULL；有新 slab 时先调用 arena_bin_malloc_with_fresh_slab 取出对象，再将 fresh_slab 置为 NULL，跳过释放。"
 
 [[checkpoints]]
 key = "allocation-result"

@@ -213,7 +213,7 @@ impl ReviewRound {
                     .collect::<Vec<_>>();
                 json!({"status":"pass","approved_articles":[key],"reason":reason,"resolutions":checks,"withdraw":withdrawals})
             }
-            Decision::Revise { changes } => {
+            Decision::Revise { changes, checks } => {
                 let allowed = self.slots(key);
                 let mut used = BTreeSet::new();
                 let mut issues = Vec::new();
@@ -234,7 +234,10 @@ impl ReviewRound {
                 if issues.is_empty() {
                     return Err("没有待修改项".into());
                 }
-                json!({"status":"revise","scope":[key],"issues":issues})
+                // Keep the rejection binding. The same issue ledger as bulk
+                // review checks IDs and reopens any field blocked again.
+                self.batch_issues().narrowed(&[], &checks)?;
+                json!({"status":"revise","scope":[key],"issues":issues,"resolutions":checks})
             }
             Decision::Evidence { ids, reason } => {
                 if reason.trim().is_empty()

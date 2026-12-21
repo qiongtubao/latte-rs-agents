@@ -167,6 +167,9 @@ struct FallbackWindow {
     start: usize,
     request: usize,
     reserve_at: Duration,
+    // Only the immediate successor of a private timeout can undo
+    // this specific local cooldown, and only if its backups are blocked.
+    stalled_until: Option<Instant>,
 }
 
 impl FallbackWindow {
@@ -180,7 +183,7 @@ impl FallbackWindow {
         if shares > 1 && !first_content.is_zero() {
             reserve_at = reserve_at.min(elapsed.saturating_add(first_content));
         }
-        Self { start: 0, request, reserve_at }
+        Self { start: 0, request, reserve_at, stalled_until: None }
     }
 }
 
@@ -229,6 +232,7 @@ impl DispatchTimeBudget {
         let mut current = *window.borrow();
         if current.request == self.requests_started.load(std::sync::atomic::Ordering::Relaxed) {
             current.request += 1;
+            current.stalled_until = None;
             window.send_replace(current);
         }
     }
@@ -262,14 +266,22 @@ impl DispatchTimeBudget {
         {
             return false;
         }
-        self.timeout_handoff(chain, from).is_some()
+        let recoverable = latte_ai::stream_probe::StreamProbe::current_snapshot()
+            .is_some_and(|s| unanswered(&s));
+        self.timeout_handoff(chain, from, recoverable).is_some()
     }
 
-    fn timeout_handoff(&self, chain: &[ModelClient], from: &str) -> Option<String> {
+    fn timeout_handoff(&self, chain: &[ModelClient], from: &str, recoverable: bool) -> Option<String> {
         let model = chain.iter().find(|mc| mc.model.id == from)?;
         let to = self.handoff(chain, from)?;
         let _ = self.progress_timeout.set(from.to_owned());
-        model.set_cooldown(self.remaining());
+        let until = Instant::now() + self.remaining();
+        *model.cooldown_until.lock() = Some(until);
+        if recoverable {
+            if let Some(window) = &self.fallback_window {
+                window.send_modify(|next| next.stalled_until = Some(until));
+            }
+        }
         Some(to)
     }
 }
@@ -647,7 +659,41 @@ impl Agent {
 
         let start = budget.map_or(0, DispatchTimeBudget::chain_start);
         let mut previous: Option<&str> = None;
-        for mc in self.model_chain.iter().skip(start) {
+        // The workflow monitor has already cancelled the incomplete private
+        // response. Append at most one recovery candidate after all backups.
+        // A header watchdog can hand off inside this loop, while a content
+        // stall starts a new loop. Read the slot only after trying backups.
+        let recovery = std::iter::once_with(|| {
+            let b = budget?;
+            let slot = *b.fallback_window.as_ref()?.borrow();
+            let until = slot.stalled_until?;
+            let mc = self.model_chain.get(slot.start.checked_sub(1)?)?;
+            (b.owns_retry_slot(b.requests_started.load(std::sync::atomic::Ordering::Relaxed))
+                && b.progress_timeout.get() == Some(&mc.model.id))
+                .then_some((mc, Some((b, until))))
+        }).flatten();
+        let backups = self.model_chain.iter().skip(start).map(|mc| (mc, None));
+        for (mc, recovery) in backups.chain(recovery) {
+            if let Some((budget, until)) = recovery {
+                // Billing/auth failures on other accounts do not invalidate
+                // the original request. Never retry a rejected payload here.
+                if !permanent_account_failures(&failures)
+                    || rejected.reason(mc).is_some()
+                    || budget.remaining() <= UNANSWERED_BACKOFF
+                    || !meter.can_repeat(request_estimate(messages, p))
+                {
+                    break;
+                }
+                budget.clock.wait_for_budget(budget.clock.active_elapsed() + UNANSWERED_BACKOFF).await;
+                let mut cooldown = mc.cooldown_until.lock();
+                if *cooldown != Some(until) || budget.remaining().is_zero() {
+                    break;
+                }
+                *cooldown = None;
+                // The normal availability and admission checks below still
+                // enforce global disablement, breakers, request and token caps.
+                previous = None;
+            }
             if let Some(reason) = rejected.reason(mc) {
                 tried.push(mc.model.id.clone());
                 failures.push((mc.model.id.clone(), reason));
@@ -2765,15 +2811,16 @@ fn failures_are_all_billing(e: &AgentError) -> bool {
     }
 }
 
+fn permanent_account_failures(failures: &[(String, String)]) -> bool {
+    !failures.is_empty() && failures.iter().all(|(_, failure)| {
+        failure.starts_with(crate::billing::BILLING_FAILURE_PREFIX)
+            || failure.starts_with(crate::credentials::CREDENTIAL_FAILURE_PREFIX)
+    })
+}
+
 fn failures_are_all_permanent_accounts(e: &AgentError) -> bool {
     match e {
-        AgentError::ModelsUnavailable { failures, .. } => {
-            !failures.is_empty()
-                && failures.iter().all(|(_, failure)| {
-                    failure.starts_with(crate::billing::BILLING_FAILURE_PREFIX)
-                        || failure.starts_with(crate::credentials::CREDENTIAL_FAILURE_PREFIX)
-                })
-        }
+        AgentError::ModelsUnavailable { failures, .. } => permanent_account_failures(failures),
         _ => false,
     }
 }
@@ -5898,7 +5945,9 @@ impl AgentRunner {
             return std::future::pending().await;
         }
         let from = snapshot.model_id.clone();
-        let Some(to) = budget.timeout_handoff(&self.agent.model_chain, &from) else {
+        let recoverable = buffered && !snapshot.non_stream_retry
+            && (snapshot.content_bytes > 0 || unanswered(&snapshot));
+        let Some(to) = budget.timeout_handoff(&self.agent.model_chain, &from, recoverable) else {
             return std::future::pending().await;
         };
         StreamProbe::finish_current();
@@ -12346,6 +12395,63 @@ retry_on_cooldown_secs = 75
             }
         }
         assert!(backup.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_stall_recovers_once_after_a_blocked_backup_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for (status, no_headers) in [(402, false), (400, false), (402, true)] {
+            let backup = MockServer::start().await;
+            let reason = if status == 402 { "Insufficient Balance" } else { "invalid request" };
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"error":{"message":reason}})))
+                .mount(&backup).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut first = model_at(&backup, "stalled-primary");
+            first.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mut second = model_at(&backup, "rejected-backup");
+            second.api_key = format!("private-recovery-{status}-{no_headers}");
+            let server = tokio::spawn(async move {
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let (mut stalled, _) = listener.accept().await.unwrap();
+                stalled.read(&mut [0; 8192]).await.unwrap();
+                let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":"discard"}}]});
+                if !no_headers {
+                    stalled.write_all(format!("{headers}data: {chunk}\n\n").as_bytes()).await.unwrap();
+                }
+                let (mut fresh, _) = listener.accept().await.unwrap();
+                fresh.read(&mut [0; 8192]).await.unwrap();
+                fresh.write_all(format!("{headers}{}", openai_sse_body(&["recovered"])).as_bytes()).await.unwrap();
+            });
+            let agent = Agent::new_with_chain("test".into(), test_role(), vec![first, second],
+                GenerateParams::default()).unwrap();
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(5));
+            let limits = runner.dispatch_deadline.as_mut().unwrap();
+            limits.content_idle = Duration::from_millis(200);
+            if no_headers {
+                limits.response_headers = Duration::from_millis(200);
+            }
+            runner.stop_on_workflow_timeout(true);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let result = tokio::time::timeout(Duration::from_secs(6),
+                probe.scope(runner.run_turn(&[Message::user("hi")], None))).await.unwrap();
+            let requests = runner.dispatch_deadline.as_ref().unwrap().requests_started.load(std::sync::atomic::Ordering::Relaxed);
+            if status == 402 {
+                assert_eq!(result.unwrap(), "recovered");
+                assert_eq!(requests, 3);
+                assert!(!runner.agent.model_chain[1].is_available());
+                server.await.unwrap();
+            } else {
+                assert!(result.is_err());
+                assert_eq!(requests, 2);
+                server.abort();
+            }
+        }
     }
 
     #[tokio::test]

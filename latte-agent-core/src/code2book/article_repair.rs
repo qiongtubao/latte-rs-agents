@@ -104,6 +104,22 @@ fn note_line(key: &str) -> Option<usize> {
     raw.parse::<usize>().ok().filter(|n| n.to_string() == raw)
 }
 
+// A comment-only line has no annotation slot. Keep the finding in the
+// review, but route its explanation to prose, including on checkpoint replay.
+// An existing legacy note remains editable (e.g. to remove it).
+fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<String>, String> {
+    let mut fields = targets(feedback)?;
+    let count = fields.len();
+    fields.retain(|key| !note_line(key).is_some_and(|line| {
+        m.comment_only_lines.contains(&line)
+            && draft["notes"].get(line.to_string()).is_none()
+    }));
+    if fields.len() != count && !fields.iter().any(|key| key == "explanation") {
+        fields.push("explanation".into());
+    }
+    Ok(fields)
+}
+
 fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Result<(), String> {
     let whole_terms = fields.iter().any(|key| key == "terms");
     for key in fields {
@@ -161,13 +177,10 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
 // A review extension must be based on actual writable fields. A number
 // embedded in the reviewer's prose is not an authoritative progress signal.
 pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) -> Option<i64> {
-    let fields = targets(feedback).ok()?;
-    check_targets(
-        &fields,
-        &decode(vars.get("material")?).ok()?,
-        &decode(vars.get("article_draft")?).ok()?,
-    )
-    .ok()?;
+    let material = decode(vars.get("material")?).ok()?;
+    let draft = decode(vars.get("article_draft")?).ok()?;
+    let fields = writable_targets(feedback, &material, &draft).ok()?;
+    check_targets(&fields, &material, &draft).ok()?;
     i64::try_from(fields.len()).ok()
 }
 
@@ -289,7 +302,7 @@ pub(super) fn check_rejection(
 ) -> Result<String, String> {
     let m: Material = decode(material)?;
     let before: Value = decode(draft)?;
-    let mut fields = targets(response)?;
+    let mut fields = writable_targets(response, &m, &before)?;
     if explanation_route(&fields, &m, &before) {
         if let Some(reason) = bit_transition::review_conflict(material, response) {
             return Err(reason.into());
@@ -299,12 +312,11 @@ pub(super) fn check_rejection(
             if line.trim().starts_with("TARGETS:") { targets.as_str() } else { line }
         }).collect::<Vec<_>>().join("\n"));
     }
-    let original = fields.len();
     fields.retain(|key| !generated_target(key, &m, &before));
     if fields.is_empty() {
         return Err("拒绝仅指向自动生成的调用顺序，无法提交给写作者".into());
     }
-    if fields.len() == original {
+    if fields == targets(response)? {
         check_targets(&fields, &m, &before)?;
         return Ok(response.into());
     }
@@ -536,7 +548,7 @@ impl Repair {
         };
         let material: Material = decode(snapshot)?;
         let before = json!(draft);
-        let scope = targets(feedback)?;
+        let scope = writable_targets(feedback, &material, &before)?;
         check_targets(&scope, &material, &before)?;
         let hash = publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes());
         Ok(Some(Self {
@@ -907,6 +919,29 @@ pub(crate) mod tests {
             .unwrap()
             .apply(&raw)
             .is_err());
+    }
+
+    #[test]
+    fn comment_findings_route_to_prose_once_on_review_and_resume() {
+        let mut vars = fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        m["code"][1] = json!("/* why */");
+        m["comment_only_lines"] = json!([43]);
+        vars.insert("material".into(), m.to_string());
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"notes.43\",\"notes.42\"]\n核对第43行";
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        assert_eq!(writable_targets(feedback, &decode(&vars["material"]).unwrap(), &draft).unwrap(),
+            ["notes.43", "notes.42"]);
+        draft["notes"].as_object_mut().unwrap().remove("43");
+        vars.insert("article_draft".into(), draft.to_string());
+        let bound = check_rejection(feedback, &vars["material"], &vars["article_draft"]).unwrap();
+        assert!(bound.contains("核对第43行"));
+        for raw in [feedback, &bound] {
+            let repair = Repair::prepare(&vars, raw).unwrap().unwrap();
+            assert_eq!(repair.scope, ["notes.42", "explanation"]);
+        }
+        let mixed = feedback.replace("notes.42", "explanation");
+        assert_eq!(remaining_targets(&mixed, &vars), Some(1));
     }
 
     #[test]

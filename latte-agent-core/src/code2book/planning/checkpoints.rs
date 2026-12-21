@@ -561,10 +561,14 @@ mod tests {
             assert!(sources(page(key)).any(|src| excerpt(cwd, &survey.revision, src).unwrap()
                 .iter().any(|line| line.trim() == text)), "{key}: {text}");
         }
-        for kind in ["experiment", "input", "statement"] {
+        assert!(sources(page("fresh-slab")).any(|src| excerpt(cwd, &survey.revision, src).unwrap()
+            .iter().any(|line| line.contains("arena_slab_dalloc("))));
+        for kind in ["experiment", "slab-order", "input", "statement"] {
             let mut bad: Outline = decode(&encode(&outline).unwrap()).unwrap();
             let rows = &mut bad.parts[0].chapters;
             match kind {
+                "slab-order" => rows[2].articles.iter_mut().find(|a| a.key == "fresh-slab")
+                    .unwrap().coverage.as_mut().unwrap().observe = "先清空指针再安装新 slab".into(),
                 "experiment" => rows[3].articles[0].coverage.as_mut().unwrap().observe =
                     "仅核对同一函数内部的指针".into(),
                 "input" => rows[3].articles[0].write_after.as_mut().unwrap()

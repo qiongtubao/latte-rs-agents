@@ -539,7 +539,11 @@ pub(crate) enum Decision {
         #[serde(default)]
         withdraw: Vec<String>,
     },
-    Revise { changes: Vec<ChangeRequest> },
+    Revise {
+        changes: Vec<ChangeRequest>,
+        #[serde(default)]
+        checks: Vec<Resolution>,
+    },
     Evidence { ids: Vec<usize>, reason: String },
     Blocked { reason: String },
 }

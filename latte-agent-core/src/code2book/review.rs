@@ -3354,6 +3354,18 @@ mod tests {
             "issue":{"target":target,"requirement":"旧要求"},"before":"旧","after":"新"}]);
         let text = value.to_string();
         let round = ReviewRound::new(&text, None).unwrap();
+        let mut item = ReviewRound::new(&text, None).unwrap();
+        item.schedule_items(&text, "{}").unwrap();
+        let decision = json!({"decision":"revise",
+            "changes":[{"slot":"question","reason":"新要求"}],
+            "checks":[{"id":1,"evidence":"已修正旧问题"}]});
+        let receipt = item.compile_decision(&decision.to_string()).unwrap();
+        let bound = parse_record(&item.bind(&receipt, &text).unwrap()).unwrap();
+        assert!(!bound.approved && bound.resolutions.is_empty());
+        assert_eq!(bound.issues[0].target, target);
+        let mut invalid = decision;
+        invalid["checks"][0]["id"] = json!(9);
+        assert!(item.compile_decision(&invalid.to_string()).is_err());
         let mut reply = json!({"status":"revise","reason":"仍有缺口",
             "scope":["articles.page-0"],"issues":[{"target":target,"requirement":"新要求"}],
             "resolutions":[{"id":"1","evidence":"已修正旧问题"}]});
