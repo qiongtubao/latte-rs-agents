@@ -448,8 +448,58 @@ export function mountModelsPanel(opts: { container: UIBinding }): ModelsPanelCon
       opt.textContent = sameKey.length > 1
         ? `${m.key}  [${m.source}]${m.file_path ? `  ${m.file_path}` : ""}`
         : `${m.key}${m.name !== m.key ? `  —  ${m.name}` : ""}`;
+      const globalOff = sameKey.some(x => x.source === "global" && x.enabled === false);
+      if (globalOff) opt.textContent = "⏸ 全局停用 · " + opt.textContent;
+      else if (m.enabled === false) opt.textContent = "⏸ 项目停用 · " + opt.textContent;
       container.selectEl.appendChild(opt);
     }
+  }
+
+  function availability(entry: ModelWithSource): HTMLElement {
+    const row = document.createElement("label");
+    row.className = "models-availability";
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = entry.enabled !== false;
+    const global = entry.source === "global";
+    const scope = global ? "全局" : "项目";
+    toggle.setAttribute("aria-label", scope + "启用模型");
+    const text = document.createElement("strong");
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    const paint = () => {
+      text.textContent = scope + (toggle.checked ? "已启用" : "已停用");
+      hint.textContent = global
+        ? "切换即保存，所有项目从下一次请求生效。已发出的请求会继续。"
+        : "切换即保存，仅影响本项目。全局停用优先。";
+    };
+    paint();
+    toggle.addEventListener("change", async () => {
+      const previous = entry.enabled !== false;
+      if (isSaving) { toggle.checked = previous; return; }
+      const requested = toggle.checked;
+      isSaving = true;
+      toggle.disabled = true;
+      setStatus("正在保存模型开关…");
+      try {
+        const updated = await updateModel(entry.key, { enabled: requested }, global ? "global" : "project");
+        if (updated.enabled !== requested) throw new Error("服务器未确认模型状态");
+        entry.enabled = requested;
+        const selected = items[currentEntryIdx];
+        populateSelect();
+        selectEntry(selected ?? null);
+        setStatus(entry.key + " 已" + scope + (requested ? "启用" : "停用"));
+      } catch (error) {
+        toggle.checked = previous;
+        setStatus("开关保存失败：" + String(error), true);
+      } finally {
+        paint();
+        isSaving = false;
+        toggle.disabled = false;
+      }
+    });
+    row.append(toggle, text, hint);
+    return row;
   }
 
   function renderForm(): { inputs: Map<keyof ModelDef, FormInput> } {
@@ -474,6 +524,9 @@ export function mountModelsPanel(opts: { container: UIBinding }): ModelsPanelCon
       pathCode.title = current.file_path;
       meta.appendChild(pathCode);
       container.bodyEl.appendChild(meta);
+      const global = items.find(m => m.key === current.key && m.source === "global");
+      if (global) container.bodyEl.appendChild(availability(global));
+      if (current.source === "project") container.bodyEl.appendChild(availability(current));
     }
 
     const form = document.createElement("form");

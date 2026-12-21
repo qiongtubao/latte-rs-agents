@@ -260,7 +260,7 @@ pub fn load(
     // 不住它。
     let merged = global.merge_into_project(&project_cfg);
 
-    let resolver = ModelResolver::from_config(&merged)?;
+    let resolver = ModelResolver::from_layered_config(&merged, &project_cfg)?;
     warn_unresolvable_roles(&resolver);
 
     // Load project discussion config

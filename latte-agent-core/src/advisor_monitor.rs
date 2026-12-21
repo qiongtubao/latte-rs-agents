@@ -3831,6 +3831,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],

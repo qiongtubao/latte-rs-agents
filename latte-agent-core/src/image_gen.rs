@@ -28,7 +28,7 @@ const NO_IMAGE_MODEL_MSG: &str =
 pub fn pick_image_model(merged: &AgentConfig, role_chain: &[String]) -> Result<ModelDef, String> {
     for id in role_chain {
         if let Some(def) = merged.models.models.iter().find(|m| &m.name == id) {
-            if def.supports_image_generation {
+            if def.enabled && def.supports_image_generation && !crate::model_switch::disabled(&def.provider, &def.name) {
                 return Ok(def.clone());
             }
         }
@@ -37,7 +37,7 @@ pub fn pick_image_model(merged: &AgentConfig, role_chain: &[String]) -> Result<M
         .models
         .models
         .iter()
-        .filter(|m| m.supports_image_generation)
+        .filter(|m| m.enabled && m.supports_image_generation && !crate::model_switch::disabled(&m.provider, &m.name))
         .collect();
     capable.sort_by(|a, b| a.name.cmp(&b.name));
     capable
@@ -316,6 +316,7 @@ mod tests {
             cost_per_million_input: None,
             cost_per_million_output: None,
             tier: None,
+            enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
         }

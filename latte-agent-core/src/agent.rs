@@ -372,6 +372,9 @@ impl RequestRejections {
     }
 
     fn reason(&self, mc: &ModelClient) -> Option<String> {
+        if crate::model_switch::disabled(&mc.model.provider, &mc.model.name) {
+            return Some("已全局停用（未发请求）".into());
+        }
         if let Some(msg) = crate::billing::blocked(&mc.model) {
             return Some(format!("{}：{msg}", crate::billing::BILLING_FAILURE_PREFIX));
         }
@@ -422,7 +425,8 @@ impl ModelClient {
 
     /// Whether this model is currently usable (cooldown absent or elapsed).
     fn is_available(&self) -> bool {
-        if crate::billing::blocked(&self.model).is_some()
+        if crate::model_switch::disabled(&self.model.provider, &self.model.name)
+            || crate::billing::blocked(&self.model).is_some()
             || crate::credentials::blocked(&self.model).is_some()
             || crate::credentials::missing(&self.model)
             || crate::model_breaker::remaining(&self.model).is_some()
@@ -2138,6 +2142,7 @@ struct RunnerModelSource {
     tier: crate::model_resolver::ModelTier,
     chain_ids: Vec<String>,
     applied_generation: u64,
+    switch_generation: u64,
 }
 
 /// 把 ToolError 归类到 `ToolCallErrorKind`。
@@ -5407,6 +5412,7 @@ impl AgentRunner {
             tier,
             chain_ids,
             applied_generation,
+            switch_generation: crate::model_switch::generation(),
         });
         self
     }
@@ -5440,7 +5446,8 @@ impl AgentRunner {
             return;
         };
         let gen = src.resolver.generation();
-        if gen == src.applied_generation {
+        let switches = crate::model_switch::generation();
+        if gen == src.applied_generation && switches == src.switch_generation {
             return;
         }
         let resolver = src.resolver.clone();
@@ -5482,6 +5489,7 @@ impl AgentRunner {
         }
         if let Some(src) = self.model_source.as_mut() {
             src.applied_generation = gen;
+            src.switch_generation = switches;
         }
     }
 
@@ -10109,6 +10117,7 @@ mod tests {
                         cost_per_million_input: Some(0.0),
                         cost_per_million_output: Some(0.0),
                         tier: None,
+                        enabled: true,
                         retry_policy: Default::default(),
                         timeout_secs: None,
                     }],
@@ -10177,6 +10186,7 @@ mod tests {
                 cost_per_million_input: Some(0.0),
                 cost_per_million_output: Some(0.0),
                 tier: None,
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }
@@ -14643,6 +14653,7 @@ retry_on_cooldown_secs = 75
                     cost_per_million_input: Some(0.0),
                     cost_per_million_output: Some(0.0),
                     tier: None,
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],

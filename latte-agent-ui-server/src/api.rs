@@ -3469,6 +3469,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 },
@@ -3490,6 +3491,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 },
@@ -3511,6 +3513,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 },
@@ -3570,6 +3573,7 @@ max_tokens = 1
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: None,
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }];
@@ -4579,8 +4583,9 @@ pub struct UpdateModelRequest {
 
 /// 单个 model 的部分字段补丁：全字段 `Option`，`Some` 覆盖、`None` 保持。
 /// 字段名 / alias 与 [`ModelDef`] 一一对应，所以整表提交也能无损落进来。
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 pub struct ModelPatch {
+    pub enabled: Option<bool>,
     #[serde(default, alias = "model_name")]
     pub name: Option<String>,
     #[serde(default)]
@@ -4615,6 +4620,9 @@ impl ModelPatch {
     /// 把补丁里 `Some` 的字段合并进 `def`（`None` 字段保持不变）。
     /// 对应 oh-my-pi `{ ...existing, ...updates }`：只覆盖显式给出的键。
     fn apply_to(self, def: &mut ModelDef) {
+        if let Some(enabled) = self.enabled {
+            def.enabled = enabled;
+        }
         if let Some(v) = self.name {
             def.name = v;
         }
@@ -4811,6 +4819,28 @@ pub fn update_model(
             )));
         }
     };
+    if let Some(enabled) = patch.enabled.filter(|v| patch == (ModelPatch { enabled: Some(*v), ..Default::default() })) {
+        let mut cfg = b.merged.write();
+        let (path, def) = crate::models::ModelsState::set_enabled(&write_dir, key, enabled)
+            .map_err(|e| ApiError::bad_request(format!("切换模型状态失败：{e}")))?;
+        // A project overlay keeps its own switch. The global exclusion is
+        // enforced independently when selecting or dispatching a request.
+        let shadowed = source_label == "global" && crate::models::ModelsState::load(
+            &b.cwd.join(".latte/models.d"), &write_dir,
+        ).is_ok_and(|state| state.entries.get(key).is_some_and(|recs|
+            recs.iter().any(|(source, _, _)| *source == crate::models::ModelSource::Project)));
+        if !shadowed {
+            if let Some(slot) = cfg.models.models.iter_mut().find(|m| m.provider == def.provider && m.name == def.name) {
+                slot.enabled = enabled;
+            } else {
+                cfg.models.models.push(def.clone());
+            }
+        }
+        drop(cfg);
+        hot_reload_resolver(b);
+        return Ok(ModelWithSource { key: key.to_string(), source: source_label.to_string(),
+            file_path: path.display().to_string(), def });
+    }
     // 以 catalog 现值为基准（catalog 已是项目层合并 + 全局的最终生效值）。
     // 内存 catalog 是 server 启动/上次保存时的快照，磁盘上后加的文件
     // （如用户手动写的 `~/.latte/models.d/glm.toml`）可能不在里面 ——
@@ -5033,6 +5063,7 @@ mod model_patch_tests {
             cost_per_million_input: Some(2.5),
             cost_per_million_output: Some(10.0),
             tier: Some("standard".into()),
+            enabled: true,
             retry_policy: Default::default(),
             timeout_secs: Some(60),
         }
@@ -6694,6 +6725,7 @@ mod hot_reload_tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: None,
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 },

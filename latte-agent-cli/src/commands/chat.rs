@@ -1622,7 +1622,11 @@ async fn build_runner(
                 .with_role(role_id),
         )
     };
-    let mut runner = runner;
+    let mut runner = if primary_id.is_none() {
+        runner.with_model_hot_reload(Arc::new(resolver.clone()), tier, role.model_chain.clone())
+    } else {
+        runner
+    };
     runner.set_request_budget(latte_agent_core::workflow::top_level_request_budget());
     Ok((runner, role_id.to_string()))
 }
@@ -4663,6 +4667,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
@@ -4824,6 +4829,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
@@ -5040,6 +5046,7 @@ mod tests {
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("premium".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],

@@ -2814,6 +2814,18 @@ select {
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
 }
 
+.models-availability {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 0.88em;
+  cursor: pointer;
+}
+.models-availability input { width: auto; margin: 0; }
+.models-availability input:not(:checked) + strong { color: #b45309; }
+.models-availability .hint { flex: 1 1 220px; }
 .models-meta {
   padding: 8px 16px;
   font-size: 0.8em;

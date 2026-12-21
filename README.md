@@ -75,6 +75,10 @@ UI_BASE_URL=http://localhost:5173 pnpm exec playwright test  # vite 开发模式
 
 ### 模型配置
 
+在 Web 的 **Models** 面板选择模型，切换「全局启用模型」即可立即保存。开关只修改该模型的 `enabled`，不会提交表单里的其他编辑。项目层有同名模型时，全局停用优先。仅需对单个项目停用时，可使用对应项目记录的项目开关。
+
+也可以在 `~/.latte/models.d/*.toml` 中对应的 `[[models]]` 条目下设置 `enabled = false`。省略时默认启用，设置 `enabled = true` 可恢复。应用按 `provider/name` 识别模型。已发出的调用继续运行，后续请求跳过停用模型，遵循角色原有的模型链和档位配置。候选全部不可用时会报告原因。恢复启用不会清除限流、欠费或凭据异常导致的冷却。
+
 全局自动加载与 `chat --models-config` 共用 TOML 解析器。可指定单个文件或包含多个 `.toml` 文件的目录。支持 `[[models]]` 配合顶层 `[tiers]`、`[role_tiers.<角色>]`，也支持 `[[models.models]]` 配合下例的嵌套映射。单模型文件可直接从 `name`、`provider` 等字段开始，无需数组表头。
 
 ```toml

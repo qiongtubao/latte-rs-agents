@@ -205,6 +205,57 @@ impl ModelsState {
     }
 
     /// 在 `dir` 下找到包含 `key`（`provider/name`）的 model 文件。
+    /// Modify only the selected entry. A global toggle must never copy the
+    /// active project's credentials or overwrite unsaved editor fields.
+    pub fn set_enabled(dir: &Path, key: &str, enabled: bool) -> Result<(PathBuf, ModelDef)> {
+        let path = Self::find_file_containing(dir, key)
+            .ok_or_else(|| anyhow!("当前配置层未找到模型 {key}"))?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("toml");
+        let text = std::fs::read_to_string(&path)?;
+        let entries = parse_models_in_file(&text, ext);
+        let mut matches = entries.iter().enumerate()
+            .filter(|(_, def)| format!("{}/{}", def.provider, def.name) == key);
+        let (index, original) = matches.next().ok_or_else(|| anyhow!("未找到模型 {key}"))?;
+        if matches.next().is_some() {
+            return Err(anyhow!("模型 {key} 重复，无法唯一定位"));
+        }
+        let output = if ext == "toml" {
+            let mut doc = text.parse::<toml_edit::DocumentMut>()?;
+            let entry = if let Some(models) = doc.get_mut("models") {
+                let models = if models.is_table() {
+                    models.get_mut("models").ok_or_else(|| anyhow!("缺少 models.models"))?
+                } else { models };
+                models.get_mut(index).and_then(toml_edit::Item::as_table_like_mut)
+                    .ok_or_else(|| anyhow!("无法定位模型配置"))?
+            } else {
+                doc.as_table_mut() as &mut dyn toml_edit::TableLike
+            };
+            if let Some(toml_edit::Item::Value(toml_edit::Value::Boolean(old))) = entry.get_mut("enabled") {
+                let mut value = toml_edit::Formatted::new(enabled);
+                *value.decor_mut() = old.decor().clone();
+                *old = value;
+            } else {
+                entry.insert("enabled", toml_edit::value(enabled));
+            }
+            doc.to_string()
+        } else {
+            let mut doc: serde_yaml::Value = serde_yaml::from_str(&text)?;
+            let entry = if doc["models"].is_sequence() { &mut doc["models"][index] }
+                else if doc["models"]["models"].is_sequence() { &mut doc["models"]["models"][index] }
+                else { &mut doc };
+            entry["enabled"] = serde_yaml::Value::Bool(enabled);
+            serde_yaml::to_string(&doc)?
+        };
+        let mut def = original.clone();
+        def.enabled = enabled;
+        let written = parse_models_in_file(&output, ext);
+        if !written.get(index).is_some_and(|m| m.provider == def.provider && m.name == def.name && m.enabled == enabled) {
+            return Err(anyhow!("开关写入校验失败"));
+        }
+        atomic_write(&path, &output)?;
+        Ok((path, def))
+    }
+
     fn find_file_containing(dir: &Path, key: &str) -> Option<PathBuf> {
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let p = entry.path();
@@ -620,6 +671,55 @@ max_tokens = 8192\n\
     /// 写成一个新 flat 文件，源文件里的旧值继续生效，且多 model 文件
     /// 被绕过）。
     #[test]
+    fn enabled_patch_round_trips_without_rewriting_siblings_or_vendor_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("vendor.toml");
+        let body = r#"# vendor settings
+[[models]]
+name = "other"
+provider = "local"
+api = "openai"
+api_key = "fixture"
+base_url = "http://localhost"
+context_window = 10000
+max_tokens = 123
+
+[[models]]
+model_name = "primary"
+provider = "local"
+api = "openai"
+api_key = "fixture"
+base_url = "http://localhost"
+context_window = 10000
+max_tokens = 123
+vendor_setting = 42 # untouched
+"#;
+        std::fs::write(&file, body).unwrap();
+        for enabled in [false, true] {
+            let (_, def) = ModelsState::set_enabled(temp.path(), "local/primary", enabled).unwrap();
+            assert_eq!(def.enabled, enabled);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text, format!("{body}enabled = {enabled}\n"));
+            let catalog = latte_agent_core::global_config::GlobalConfig::load_file(&file).unwrap();
+            assert!(catalog.models[0].enabled);
+            assert_eq!(catalog.models[1].enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn enabled_patch_handles_nested_catalog_and_flat_model() {
+        for prefix in ["", "[[models.models]]\n"] {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("test.toml");
+            let body = toml::to_string(&sample_def()).unwrap();
+            std::fs::write(&file, format!("{prefix}{body}")).unwrap();
+            ModelsState::set_enabled(temp.path(), "openai/gpt-4o", false).unwrap();
+            let text = std::fs::read_to_string(file).unwrap();
+            assert!(!parse_models_in_file(&text, "toml")[0].enabled);
+        }
+    }
+
+    #[test]
     fn write_to_layer_updates_entry_in_vendor_split_file() {
         let tmp = std::env::temp_dir().join(format!("latte-models-inplace-{}", std::process::id()));
         let glob = tmp.join("global");
@@ -748,6 +848,7 @@ max_tokens = 4096\n\
             cost_per_million_input: Some(2.5),
             cost_per_million_output: Some(10.0),
             tier: Some("premium".into()),
+            enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
         }

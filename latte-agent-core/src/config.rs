@@ -705,6 +705,9 @@ pub struct ModelCatalog {
 /// plus a global backstop (`LATTE_AGENT_DELEGATE_TIMEOUT_SECS`, default 3h).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDef {
+    /// Manual routing switch. Old catalogs are enabled by default.
+    #[serde(default = "model_enabled_by_default")]
+    pub enabled: bool,
     /// Explicit circuit-breaker policy shared by all agents using this deployment.
     #[serde(flatten)]
     pub retry_policy: ModelRetryPolicy,
@@ -800,6 +803,8 @@ pub struct ModelDef {
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
+
+fn model_enabled_by_default() -> bool { true }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRetryPolicy {

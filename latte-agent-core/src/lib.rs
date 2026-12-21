@@ -61,6 +61,7 @@ pub mod edit_anchor;
 pub mod error;
 pub mod event_json;
 pub mod global_config;
+mod model_switch;
 pub mod goal;
 pub mod ground_truth;
 pub mod hooks;

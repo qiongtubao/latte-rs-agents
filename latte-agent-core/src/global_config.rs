@@ -108,15 +108,22 @@ impl GlobalConfig {
     /// optional. Errors only when a file exists but fails to parse.
     pub fn load_default() -> AgentResult<Self> {
         let mut merged = Self::default();
+        for path in Self::model_files()? {
+            merged.merge_from(&Self::load_file(&path)?);
+        }
+        Ok(merged)
+    }
+
+    pub(crate) fn model_files() -> AgentResult<Vec<PathBuf>> {
+        let mut files = Vec::new();
         let Some(dir) = Self::global_dir() else {
-            return Ok(merged);
+            return Ok(files);
         };
 
         // 1) Try the canonical single-file candidates first.
         for candidate in Self::default_candidates() {
             if candidate.exists() {
-                let part = Self::load_file(&candidate)?;
-                merged.merge_from(&part);
+                files.push(candidate);
             }
         }
 
@@ -139,13 +146,10 @@ impl GlobalConfig {
                 })
                 .collect();
             entries.sort();
-            for entry in &entries {
-                let part = Self::load_file(entry)?;
-                merged.merge_from(&part);
-            }
+            files.extend(entries);
         }
 
-        Ok(merged)
+        Ok(files)
     }
 
     /// Load a single config file. Auto-detects YAML vs TOML by extension and
@@ -537,6 +541,7 @@ models:
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("budget".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
@@ -564,6 +569,7 @@ models:
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: Some("budget".into()),
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }],
@@ -602,6 +608,7 @@ models:
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("budget".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
@@ -629,6 +636,7 @@ models:
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: Some("budget".into()),
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }],
@@ -668,6 +676,7 @@ models:
                     cost_per_million_input: None,
                     cost_per_million_output: None,
                     tier: Some("budget".into()),
+                    enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
                 }],
@@ -695,6 +704,7 @@ models:
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: Some("budget".into()),
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }],
@@ -726,6 +736,7 @@ models:
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: None,
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }],
@@ -772,6 +783,7 @@ models:
                 cost_per_million_input: None,
                 cost_per_million_output: None,
                 tier: None,
+                enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
             }],

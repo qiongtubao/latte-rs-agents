@@ -752,6 +752,7 @@ mod tests {
             cost_per_million_input: Some(0.0),
             cost_per_million_output: Some(0.0),
             tier: None,
+            enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
         }

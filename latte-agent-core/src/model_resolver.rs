@@ -78,6 +78,9 @@ pub struct ModelResolver {
 /// 解析器内部状态的一次性快照。
 #[derive(Debug, Clone)]
 struct ResolverSnapshot {
+    // When a process starts with a globally disabled model, its old snapshot
+    // must not veto an explicit re-enable from another process.
+    global_only: std::collections::BTreeSet<(String, String)>,
     /// All known models indexed by id.
     models: std::collections::HashMap<String, ModelDef>,
     /// Global tier → model_id mapping.
@@ -155,6 +158,7 @@ impl ResolverSnapshot {
             .collect();
 
         Ok(Self {
+            global_only: Default::default(),
             models,
             tier_defaults,
             role_tiers,
@@ -176,12 +180,22 @@ impl ModelResolver {
         })
     }
 
+    pub fn from_layered_config(merged: &AgentConfig, project: &AgentConfig) -> AgentResult<Self> {
+        let resolver = Self::from_config(merged)?;
+        std::sync::Arc::make_mut(&mut *resolver.inner.write()).global_only =
+            merged.models.models.iter().filter(|m| !project.models.models.iter()
+                .any(|p| p.provider == m.provider && p.name == m.name))
+                .map(|m| (m.provider.clone(), m.name.clone())).collect();
+        Ok(resolver)
+    }
+
     /// 用热更新后的 config 整体替换内部快照，代际 +1。已持有旧快照的
     /// 解析不受影响；下一次解析（新 session / 下一个 workflow step
     /// 分派 / 下一次 delegate / 长存 runner 的 turn 边界自查）自动
     /// 生效。
     pub fn reload_from_config(&self, config: &AgentConfig) -> AgentResult<()> {
-        let snap = ResolverSnapshot::from_config(config)?;
+        let mut snap = ResolverSnapshot::from_config(config)?;
+        snap.global_only = self.snapshot().global_only.clone();
         *self.inner.write() = std::sync::Arc::new(snap);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -622,6 +636,10 @@ impl ResolverSnapshot {
             .get(model_id)
             .ok_or_else(|| AgentError::ModelNotFound(model_id.into()))?;
 
+        let global_only = self.global_only.contains(&(def.provider.clone(), def.name.clone()));
+        if !crate::model_switch::enabled_for(def, global_only) {
+            return Err(AgentError::Config(format!("模型 {}/{} 已停用（enabled = false）", def.provider, def.name)));
+        }
         let api_type = match def.api.as_str() {
             "openai" | "openai-completions" => latte_ai::models::ApiType::OpenAiCompletions,
             "anthropic" | "anthropic-messages" => latte_ai::models::ApiType::AnthropicMessages,
@@ -757,6 +775,7 @@ mod tests {
             cost_per_million_input: Some(0.0),
             cost_per_million_output: Some(0.0),
             tier: tier.map(|s| s.into()),
+            enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
         }
@@ -1098,6 +1117,27 @@ mod tests {
 
     /// reload 后代际递增，且后续解析看到新配置（改 api_key 场景：
     /// 旧 resolver 对象不用替换，内容热更新）。
+    #[test]
+    fn disabled_models_stay_editable_but_are_excluded_from_all_selection_paths() {
+        let mut off = test_model_def("manual-off", Some("standard"));
+        off.enabled = false;
+        let mut config = catalog_with(vec![off, test_model_def("manual-on", None)]);
+        config.models.tiers = Some([("standard".into(), "manual-off".into())].into());
+        let resolver = ModelResolver::from_config(&config).unwrap();
+        assert!(!resolver.get_def("manual-off").unwrap().enabled);
+        assert!(resolver.resolve_id_or_name("manual-off").is_err());
+        assert!(resolver.resolve("test", ModelTier::Standard).is_err());
+        let ids = vec!["manual-off".into(), "manual-on".into()];
+        let chain = resolver.resolve_chain("test", ModelTier::Standard, &ids).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].name, "manual-on");
+        let err = resolver.resolve_chain("test", ModelTier::Standard, &ids[..1]).unwrap_err();
+        assert!(err.to_string().contains("已停用"));
+        config.models.models[0].enabled = true;
+        resolver.reload_from_config(&config).unwrap();
+        assert_eq!(resolver.resolve_chain("test", ModelTier::Standard, &ids).unwrap()[0].name, "manual-off");
+    }
+
     #[test]
     fn reload_from_config_bumps_generation_and_swaps_snapshot() {
         let resolver =

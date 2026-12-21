@@ -1156,6 +1156,7 @@ export async function deleteToolDoc(
 // `model_name` 字段已被 core 移除（合并进 `id`）；面板渲染和编辑表单用 `id` 即可。
 
 export interface ModelDef {
+  enabled?: boolean;
   name: string;
   api: string;
   provider: string;
@@ -1201,7 +1202,7 @@ export async function createModel(def: ModelDef): Promise<ModelWithSource> {
 
 export async function updateModel(
   key: string,
-  def: ModelDef,
+  def: Partial<ModelDef>,
   target: "project" | "global" = "project",
 ): Promise<ModelWithSource> {
   return getTransport().request(
