@@ -56,7 +56,10 @@ pub(crate) fn bind_article_review(
     let verdict = crate::workflow::parse_verdict_field(response, "VERDICT", &["PASS", "REJECT"])?;
     let presented = |key: &str| {
         vars.get(key)
-            .filter(|text| !text.trim().is_empty() && prompt.contains(text.as_str()))
+            .filter(|text| {
+                !text.trim().is_empty() && (prompt.contains(text.as_str())
+                    || (key == "material" && article_repair::presents_numbered_material(text, prompt)))
+            })
             .ok_or_else(|| format!("正文审阅缺少完整的 {key}，不能批准"))
     };
     let material = presented("material")?;
@@ -1043,6 +1046,22 @@ mod tests {
         );
         assert!(!receipt.exists());
         assert!(write_inputs(cwd, "book", &book, "child", &child_m, "policy").is_err());
+    }
+
+    #[test]
+    fn numbered_review_requires_all_evidence_and_seals_the_original_bytes() {
+        let raw = r#"{ "start_line": 17, "code": ["call();"], "revision": "fixed" }"#;
+        let vars = std::collections::HashMap::from([
+            ("material".to_string(), raw.to_string()),
+            ("article_draft".to_string(), "draft text".to_string()),
+        ]);
+        let prompt = article_repair::number_prompt_source(raw, &format!("{raw} / draft text")).unwrap();
+        let bind = |shown: &str| bind_article_review("VERDICT: PASS", shown, &vars, None);
+        let receipt = bind(&prompt).unwrap();
+        assert!(require_review(&receipt, raw, "draft text").is_ok());
+        for token in ["fixed", "17", "call();", "draft text"] {
+            assert!(bind(&prompt.replace(token, "changed")).is_err());
+        }
     }
 
     #[test]

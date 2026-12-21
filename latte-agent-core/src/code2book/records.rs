@@ -402,7 +402,7 @@ pub(crate) fn batch_object(text: &str) -> Result<Value, String> {
 
 // Remove paired Markdown delimiters only in display prose. Keep unmatched
 // ticks, fenced code and markup visible to the normal validation path.
-fn plain_inline(text: &str) -> String {
+pub(super) fn plain_inline(text: &str) -> String {
     if text.contains("``") || text.matches('`').count() % 2 != 0 {
         return text.to_owned();
     }

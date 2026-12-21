@@ -530,6 +530,10 @@ mod tests {
 pub(crate) enum Decision {
     Pass {
         reason: String,
+        // A provider may emit an explicit empty change list on success.
+        // The zero-length array rejects null, non-arrays and mixed verdicts.
+        #[serde(default)]
+        changes: [(); 0],
         #[serde(default)]
         checks: Vec<Resolution>,
         #[serde(default)]

@@ -193,6 +193,7 @@ impl ReviewRound {
         let decision: Decision = decode(raw)?;
         let receipt = match decision {
             Decision::Pass {
+                changes: [],
                 reason,
                 checks,
                 withdraw,
@@ -272,6 +273,15 @@ mod tests {
         assert_eq!(prior[0]["same_file_lines_shown_elsewhere"], json!([5]));
         assert_eq!(prior[1]["code"], json!(["5 run();"]));
         assert_eq!(prior[2]["code"], json!(["5 stop();", "6 run();"]));
+    }
+
+    #[test]
+    fn only_empty_changes_are_equivalent_to_an_omitted_list_on_pass() {
+        for changes in ["[]", "null", "{}", "false", "[null]", "[{}]"] {
+            let raw = format!(r#"{{"decision":"pass","reason":"已核对","changes":{changes}}}"#);
+            assert_eq!(decode::<Decision>(&raw).is_ok(), changes == "[]", "{raw}");
+        }
+        assert!(decode::<Decision>(r#"{"decision":"pass","reason":"已核对","changes":[],"notes":["须修改"]}"#).is_err());
     }
 
     #[test]

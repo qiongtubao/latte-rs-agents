@@ -267,7 +267,7 @@ impl ProseBatch {
                     .get(*slot)
                     .filter(|v| !v.trim().is_empty())
                     .ok_or_else(|| format!("缺少修订文字 {slot}"))?;
-                *row.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(value);
+                *row.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(records::plain_inline(value));
             }
             return Ok(vec![row]);
         }
@@ -295,7 +295,7 @@ impl ProseBatch {
                 }
             } else {
                 let text = src.as_str().ok_or("请按本批模板填写所有文字字段")?;
-                *dst = json!(text);
+                *dst = json!(records::plain_inline(text));
             }
             Ok(())
         }

@@ -1901,6 +1901,7 @@ mod tests {
         assert!(batch.rows(r#"{"source":"fake"}"#).is_err());
         for body in [
             r#"{"question":"具体问题"}"#,
+            r#"{"question":"具体`问题`"}"#,
             r#"{"page-0":{"question":"具体问题"}}"#,
             r#"{"articles":[{"key":"page-0","question":"具体问题"}]}"#,
         ] {
