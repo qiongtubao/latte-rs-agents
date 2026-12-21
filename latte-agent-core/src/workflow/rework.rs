@@ -369,6 +369,40 @@ fn uses_saved_route(wf: &WorkflowDef, state: &CheckpointState) -> bool {
     }
 }
 
+pub(super) enum ArticleRetry {
+    Unrelated,
+    Repair,
+    Exhausted(String),
+}
+
+pub(super) fn article_retry(
+    wf: &WorkflowDef,
+    state: &CheckpointState,
+) -> Result<ArticleRetry, String> {
+    if wf.name != crate::code2book::ARTICLE_WORKFLOW
+        || state.last_failure.as_ref().and_then(|f| f.step_id.as_deref()) != Some("review")
+        || state.rework_routes.contains_key("review")
+    {
+        return Ok(ArticleRetry::Unrelated);
+    }
+    let Some((id, key, output)) = state.completed.last() else { return Ok(ArticleRetry::Unrelated) };
+    if id != "review" || key.as_deref() != Some("article_review") {
+        return Ok(ArticleRetry::Unrelated);
+    }
+    let gate = wf.steps.iter().find(|step| step.id == *id).ok_or("缺少文章审阅步骤")?;
+    if loop_verdict(gate, output)? != Some("REJECT") {
+        return Ok(ArticleRetry::Unrelated);
+    }
+    let progress = state.loop_iters.get(id).ok_or("审阅断点缺少返工计数")?;
+    let limit = gate.max_iterations_on_progress.or(gate.max_iterations).unwrap_or(3).min(10);
+    if progress.total >= limit {
+        return Ok(ArticleRetry::Exhausted(format!(
+            "文章已累计拒绝 {} 次，达到返工上限 {limit}，请核对审阅意见后重新起草", progress.total
+        )));
+    }
+    Ok(ArticleRetry::Repair)
+}
+
 // A terminal rejection has no automatic jump. An explicit resume may use
 // the remaining progress allowance, but only to repair that exact draft.
 pub(super) fn resume_article_rejection(
@@ -376,26 +410,12 @@ pub(super) fn resume_article_rejection(
     state: &mut CheckpointState,
     topic: &str,
 ) -> Result<(), String> {
-    if wf.name != crate::code2book::ARTICLE_WORKFLOW
-        || state.last_failure.as_ref().and_then(|f| f.step_id.as_deref()) != Some("review")
-        || state.rework_routes.contains_key("review")
-    {
-        return Ok(());
+    match article_retry(wf, state)? {
+        ArticleRetry::Unrelated => return Ok(()),
+        ArticleRetry::Exhausted(reason) => return Err(reason),
+        ArticleRetry::Repair => {}
     }
-    let Some((id, key, output)) = state.completed.last() else { return Ok(()) };
-    if id != "review" || key.as_deref() != Some("article_review") {
-        return Ok(());
-    }
-    let gate = wf.steps.iter().find(|step| step.id == *id).ok_or("缺少文章审阅步骤")?;
-    if loop_verdict(gate, output)? != Some("REJECT") {
-        return Ok(());
-    }
-    let progress = state.loop_iters.get(id).ok_or("审阅断点缺少返工计数")?;
-    let limit = gate.max_iterations_on_progress.or(gate.max_iterations).unwrap_or(3).min(10);
-    if progress.total >= limit {
-        return Err(format!("文章已累计拒绝 {} 次，达到返工上限 {limit}，请核对审阅意见后重新起草", progress.total));
-    }
-    state.rework_routes.insert(id.clone(), SavedRoute {
+    state.rework_routes.insert("review".into(), SavedRoute {
         record: state.completed.len() - 1,
         target: "write".into(),
         policy: None,
@@ -584,7 +604,11 @@ pub(super) fn outline_resume_blocked(
     p.total >= limit || (p.iters >= max && !failed_review)
 }
 
-pub(super) fn exhausted_review(cwd: &Path, id: &str, name: &str) -> bool {
+pub(super) fn exhausted_review(cwd: &Path, id: &str, wf: &WorkflowDef) -> bool {
+    let name = wf.name.as_str();
+    if name == crate::code2book::ARTICLE_WORKFLOW {
+        return load_checkpoint(cwd, id).is_ok_and(|state| matches!(article_retry(wf, &state), Ok(ArticleRetry::Exhausted(_))));
+    }
     if !matches!(name, "book_outline" | "code2book") {
         return false;
     }
@@ -884,16 +908,17 @@ pub(super) async fn loop_decision_with_review(
         return Ok(LoopNav::Advance);
     }
     let metric_prev = previous.metric;
-    let mut fresh_scope = false;
+    let mut fresh_scope = None;
     let metric_now = if wf.name == crate::code2book::ARTICLE_WORKFLOW
         && step.output_key.as_deref() == Some("article_review")
         && step.loop_progress_marker.as_deref() == Some("TARGETS:")
     {
-        // Persist the best count across resume. Oscillation (1, 3, 2)
-        // cannot earn another pass through the writer.
+        // Persist the best count across resume. A larger set is progress
+        // only if all prior patches replay and every target is new.
         let remaining = crate::code2book::article_repair::remaining_targets(control, vars);
-        fresh_scope = remaining.zip(metric_prev).is_some_and(|(count, best)| {
-            count == best && baseline.is_some_and(|b| b.fresh_scope(previous.total, best))
+        fresh_scope = remaining.filter(|&count| {
+            metric_prev.is_some_and(|best| count >= best)
+                && baseline.is_some_and(|b| b.fresh_scope(previous.total, count))
         });
         remaining.map(|count| metric_prev.map_or(count, |best| best.min(count)))
     } else {
@@ -921,7 +946,7 @@ pub(super) async fn loop_decision_with_review(
     let extension = step
         .max_iterations_on_progress
         .zip(metric_now.zip(metric_prev))
-        .filter(|(cap, (now, prev))| (now < prev || fresh_scope) && count < (*cap).min(10));
+        .filter(|(cap, (now, prev))| (now < prev || fresh_scope.is_some()) && count < (*cap).min(10));
     let target = (next.total < limit && (count < max || extension.is_some()))
         .then(|| rework_target_id(step, control));
     persist(next, target)?;
@@ -943,8 +968,8 @@ pub(super) async fn loop_decision_with_review(
                 .position(|s| s.id == target_id)
                 .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
             let marker = step.loop_progress_marker.as_deref().unwrap_or("");
-            let reason = if fresh_scope {
-                format!("上轮修订已核验，本轮仅有 {now} 个首次出现的待修字段")
+            let reason = if let Some(fields) = fresh_scope {
+                format!("上轮修订已核验，本轮有 {fields} 个首次出现的待修字段")
             } else {
                 format!("「{marker}」{prev} → {now} 仍在收敛")
             };

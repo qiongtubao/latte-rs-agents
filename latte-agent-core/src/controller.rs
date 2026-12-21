@@ -657,6 +657,9 @@ pub enum ChatEvent {
     WorkflowStarted {
         name: String,
         topic: String,
+        /// One-based position in a deterministic series, not a new routing choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        series_position: Option<(usize, usize)>,
         wf_id: String,
     },
     /// A workflow step is about to run (`index`/`total` are 1-based).
@@ -1694,7 +1697,7 @@ impl ChatController {
                 } = ev
                 {
                     let mut slot = state_slot.write();
-                    if status == "ok" || crate::workflow::workflow_is_waiting_for_decision(&status) {
+                    if !crate::workflow::workflow_failure_is_resumable(&status) {
                         *slot = None;
                     } else if !wf_id.is_empty() {
                         use std::time::{SystemTime, UNIX_EPOCH};

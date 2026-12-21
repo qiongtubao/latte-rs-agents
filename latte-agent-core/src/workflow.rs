@@ -5373,6 +5373,10 @@ fn model_notice_covers_warning(soft: u64, slow: u64, in_flight: bool) -> bool {
     in_flight && slow > 0 && soft >= slow
 }
 
+pub fn workflow_failure_is_resumable(status: &str) -> bool {
+    !matches!(status, "ok" | "review_exhausted") && !workflow_is_waiting_for_decision(status)
+}
+
 pub fn workflow_is_waiting_for_decision(status: &str) -> bool {
     matches!(status, WORKFLOW_TIMEOUT_WAITING | WORKFLOW_REVIEW_WAITING)
 }
@@ -6438,6 +6442,17 @@ pub fn prepare_tool_effects_for_resume(
     validate_checkpoint_id(wf_id)?;
     if staged_publication_for_resume(cwd, wf_id, workflow, state, topic)?.is_some() {
         return Ok(Default::default());
+    }
+    // Web acknowledges the resume before spawning the worker. Surface an
+    // exhausted checkpoint synchronously, except when new inputs reset it.
+    if let rework::ArticleRetry::Exhausted(reason) = rework::article_retry(workflow, state)? {
+        if let Some(loaded) = state.output("material") {
+            if crate::code2book::article_resume(cwd, topic, workflow, loaded)?
+                == crate::code2book::ArticleResume::Continue
+            {
+                return Err(reason);
+            }
+        }
     }
     staged_drafts_for_resume(cwd, wf_id, workflow, state, topic)?;
     validate_reconciled_command(cwd, wf_id, workflow, state, topic)?;
@@ -12646,12 +12661,12 @@ pub(crate) async fn run_workflow_report(
     if wf.name == "learn_plan" {
         if let Some(outline_id) = topic.trim().strip_prefix("outline:") {
             let book = load_workflow("code2book_plan", &ctx.cwd)?;
-            return run_workflow_inner_report(&book, outline_id.trim(), ctx, None, None, None, recoverable)
+            return run_workflow_inner_report(&book, outline_id.trim(), ctx, None, None, None, None, recoverable)
                 .await
                 .map(|(out, _)| out);
         }
     }
-    run_workflow_inner_report(wf, topic, ctx, None, None, None, recoverable)
+    run_workflow_inner_report(wf, topic, ctx, None, None, None, None, recoverable)
         .await
         .map(|(out, _)| out)
 }
@@ -12737,7 +12752,7 @@ async fn run_article_series(
             *recoverable = false;
             let position = format!("整书增量更新 [{}/{}] {}", index + 1, total, article);
             let _ = ctx.event_tx.send(ChatEvent::Status { message: position.clone() });
-            let (out, _) = run_workflow_inner_report(wf, &article, &series, None, None, None, recoverable)
+            let (out, _) = run_workflow_inner_report(wf, &article, &series, None, None, None, Some((index + 1, total)), recoverable)
                 .await
                 .map_err(|error| {
                     if is_cancelled_by_user(&error) {
@@ -12751,6 +12766,11 @@ async fn run_article_series(
         Ok(reports.join("\n"))
     }.await;
     report_meter(ctx, &wf.name, owned.as_deref());
+    if result.is_ok() {
+        let _ = ctx.event_tx.send(ChatEvent::Status {
+            message: format!("整书增量更新完成，共 {total} 篇"),
+        });
+    }
     result
 }
 
@@ -12808,7 +12828,7 @@ async fn run_workflow_inner(
     nested_link: Option<NestedLink>,
     parent_answers: Option<Arc<AnswerLog>>,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
-    run_workflow_inner_report(wf, topic, ctx, resume_wf_id, nested_link, parent_answers, &mut false).await
+    run_workflow_inner_report(wf, topic, ctx, resume_wf_id, nested_link, parent_answers, None, &mut false).await
 }
 
 async fn run_workflow_inner_report(
@@ -12818,6 +12838,7 @@ async fn run_workflow_inner_report(
     resume_wf_id: Option<&str>,
     nested_link: Option<NestedLink>,
     parent_answers: Option<Arc<AnswerLog>>,
+    series_position: Option<(usize, usize)>,
     recoverable: &mut bool,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
@@ -12980,7 +13001,15 @@ async fn run_workflow_inner_report(
                 .and_then(|id| wf.steps.iter().position(|step| &step.id == id))
             {
                 state.retry_pending.extend(wf.steps[index..].iter().map(|step| step.id.clone()));
-                state.retry_feedback = Some(failure.clone());
+                // A routed rejection is already replayed in full to the writer.
+                // Do not feed the old truncated failure to the next reviewer.
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && wf.steps[index].id == "review"
+                    && state.rework_routes.contains_key("review")
+                {
+                    state.retry_feedback = None;
+                } else {
+                    state.retry_feedback = Some(failure.clone());
+                }
             }
         }
         if wf.name == "book_outline" {
@@ -13181,6 +13210,7 @@ async fn run_workflow_inner_report(
         }
     }
     let _ = ctx.event_tx.send(ChatEvent::WorkflowStarted {
+        series_position,
         name: name.clone(),
         topic: topic.clone(),
         wf_id: wf_id.clone(),
@@ -13512,10 +13542,11 @@ async fn run_workflow_inner_report(
             *recoverable = ordinary_failure && saved.is_ok() && ctx.root_wf_id.is_none()
                 && !matches!(wf.name.as_str(), "code2book" | "book_outline" | crate::code2book::ARTICLE_WORKFLOW)
                 && load_checkpoint(&ctx.cwd, &wf_id).is_ok_and(|state| !state.units.has_progress());
-            let exhausted = saved.is_ok() && rework::exhausted_review(&ctx.cwd, &wf_id, &name);
+            let exhausted = saved.is_ok() && rework::exhausted_review(&ctx.cwd, &wf_id, wf);
+            let subject = if name == crate::code2book::ARTICLE_WORKFLOW { "文章" } else { "大纲" };
             let msg = match saved {
                 Ok(()) if exhausted => format!(
-                    "大纲累计返工次数已用完，无法续跑。请核对未解决的问题后重新启动工作流（wf_id={wf_id}）。\n{}",
+                    "{subject}累计返工次数已用完，无法续跑。请核对未解决的问题后重新启动工作流（wf_id={wf_id}）。\n{}",
                     failure.reason
                 ),
                 Ok(()) => format!(
@@ -14481,6 +14512,7 @@ struct SpeakerDispatch {
     result_check: Option<submission::Check>,
     unit_label: Option<String>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
+    article_base: Option<String>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
     require_records: bool,
@@ -14552,6 +14584,7 @@ impl SpeakerDispatch {
             result_check: None,
             unit_label: None,
             experiment_batch: None,
+            article_base: None,
             correction_keys: None,
             record_decoder: None,
             require_records: false,
@@ -15141,6 +15174,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
+                    session.article_base = inp.article_base.clone();
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
                     session.require_records = inp.require_records;
@@ -17150,7 +17184,7 @@ async fn run_workflow_serial(
                         && step.output_key.as_deref() == Some("article_draft")
                 }) {
                     match crate::code2book::article_repair::Repair::prepare(&step_vars, feedback) {
-                        Ok(patch) => patch.map(Arc::new),
+                        Ok(patch) => patch.map(|p| Arc::new(p.bind_review(article_baseline.as_ref()))),
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     }
                 } else { None };
@@ -17460,6 +17494,7 @@ async fn run_workflow_serial(
                         let batch = state.batch.clone();
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
+                        dispatch.article_base = Some(repair.base().to_owned());
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
                         dispatch.experiment_batch = Some((batch_index, current.clone()));
@@ -19319,6 +19354,7 @@ async fn run_dag_step(
                 result_check: None,
                 unit_label: None,
                 experiment_batch: None,
+                article_base: None,
                 correction_keys: None,
                 record_decoder: None,
                 require_records: false,
@@ -24549,6 +24585,7 @@ min_chars = 10
             let summaries: Vec<_> = status.iter().filter(|s| s.contains("收尾：")).collect();
             assert_eq!(summaries.len(), 1, "{status:?}");
             assert!(status.iter().any(|s| s.contains("[2/2] second")));
+            assert_eq!(status.iter().any(|s| s.contains("整书增量更新完成，共 2 篇")), !enforce);
             let calls = server.received_requests().await.unwrap().len();
             if enforce {
                 let error = result.unwrap_err();
@@ -32925,7 +32962,9 @@ max_iterations = 2
             }
             log.record_step("write", Some("article_draft"), &vars["article_draft"])
                 .unwrap();
-            let feedback = format!("VERDICT: REJECT\nTARGETS: [\"{key}\"]\n核实判断条件");
+            // More issues than the previous best, but no repeated fields.
+            let fields = if i == 2 { vec![*key, "notes.42"] } else { vec![*key] };
+            let feedback = format!("VERDICT: REJECT\nTARGETS: {}\n核实判断条件", serde_json::json!(fields));
             baseline = ReviewBaseline::capture(&ctx.cwd, &vars, &feedback, baseline.as_ref()).await;
             let decision = rework::loop_decision_with_review(
                 &wf,
@@ -32945,6 +32984,7 @@ max_iterations = 2
                 assert!(decision.err().unwrap().contains("不可放行"));
                 log.record_failure(Some("review"), None, "rejected", None).unwrap();
                 let mut state = load_checkpoint(&ctx.cwd, "wf-copy").unwrap();
+                assert!(rework::exhausted_review(&ctx.cwd, "wf-copy", &wf));
                 let error = rework::resume_article_rejection(&wf, &mut state, "test").unwrap_err();
                 assert!(error.contains("返工上限"));
                 let progress = state.loop_iters.get_mut("review").unwrap();
@@ -32963,6 +33003,10 @@ max_iterations = 2
                 i + 1
             );
             let mut draft: serde_json::Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+            if i == 2 {
+                assert_eq!(log.progress("review").metric, Some(1));
+                draft["notes"]["42"] = serde_json::json!("输入非空时会直接返回调用者");
+            }
             draft[*key] = serde_json::json!(format!("条件成立时立即返回调用者，第{}处。", i + 1));
             vars.insert("article_draft".into(), draft.to_string());
         }

@@ -266,12 +266,14 @@ pub(crate) struct Session {
     limit: u32,
     pub(super) direct_verdict: bool,
     pub(super) experiment_batch: Option<BatchNormalizer>,
+    pub(super) article_base: Option<String>,
     pub(super) correction_keys: Option<Vec<String>>,
     pub(super) record_decoder: Option<RecordDecoder>,
     pub(super) require_records: bool,
     verdict_error: bool,
     article_error: Option<String>,
     malformed_delta: bool,
+    combined_patch: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
     scope: Option<(String, String)>,
@@ -309,12 +311,14 @@ impl Session {
             limit,
             direct_verdict: false,
             experiment_batch: None,
+            article_base: None,
             correction_keys: None,
             record_decoder: None,
             require_records: false,
             verdict_error: false,
             article_error: None,
             malformed_delta: false,
+            combined_patch: false,
             candidate: Default::default(),
             journal: None,
             scope: None,
@@ -334,6 +338,10 @@ impl Session {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         hash.update(format!("{key:?}|{:?}|", self.step).as_bytes());
         hash.update(prompt.as_bytes());
+        if let Some(base) = &self.article_base {
+            hash.update(b"\0article-base\0");
+            hash.update(base.as_bytes());
+        }
         let id: String = hash
             .finish()
             .as_ref()
@@ -518,6 +526,7 @@ impl Session {
     }
 
     pub(crate) fn submit(&mut self, raw: &str, native: bool) -> Result<String, String> {
+        self.combined_patch = false;
         self.verdict_error = false;
         let before = self.candidate.revision;
         let result = self.evaluate(raw, native);
@@ -692,7 +701,18 @@ impl Session {
         }
         if patch.is_none() && self.step.output_key.as_deref() == Some("article_draft") {
             if let Some(incoming) = &mut value {
-                if let Some(merged) = self.candidate.article_retry(incoming)? {
+                // Only the live repair session can supply the snapshot.
+                // Keep explicit versions intact so stale edits still fail.
+                if let Some(base) = &self.article_base {
+                    if incoming.get("base").is_none() && incoming["changes"].is_array() {
+                        incoming["base"] = json!(base);
+                        text = incoming.to_string();
+                    }
+                }
+                self.combined_patch = self.candidate.complete_article_patch(incoming)?;
+                if self.combined_patch {
+                    text = incoming.to_string();
+                } else if let Some(merged) = self.candidate.article_retry(incoming)? {
                     text = merged.to_string();
                     *incoming = merged;
                 }
@@ -784,7 +804,10 @@ impl Session {
         let limit = self.limit.max(u32::from(self.verdict_error && self.step.max_retries == 0));
         // One format-only recovery per shared step budget. The dispatch
         // deadline stays fixed and zero-retry workflows remain opt-out.
-        let limit = limit.saturating_add(u32::from(self.malformed_delta && self.limit > 0));
+        // Complementary submissions can reveal a no-op only after all
+        // fields are present. Allow one pointer correction, never a new loop.
+        let fix_noop = self.combined_patch && self.candidate.only_unchanged();
+        let limit = limit.saturating_add(u32::from((self.malformed_delta || fix_noop) && self.limit > 0));
         let used = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -839,6 +862,38 @@ mod tests {
         assert!(s.submit(r#"{"explanation":"仍不合格"}"#, false).is_err());
         let next = s.submit(r#"{"explanation":"修正"}"#, false).unwrap();
         assert_eq!(object(&next).unwrap()["terms"]["x"], "保留");
+    }
+
+    #[test]
+    fn complementary_repairs_preserve_fields_and_recheck_unchanged_values() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let vars = fixture();
+        let repair = Repair::prepare(&vars, r#"TARGETS: ["notes.42","terms.指针","recap"]"#)
+            .unwrap().unwrap();
+        let original: Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+        let base = repair.base().to_owned();
+        assert!(!repair.prompt("").contains(&base));
+        let mut s = session("output_key='article_draft'");
+        s.article_base = Some(base.clone());
+        s.extra = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
+        let first = json!({"changes":[
+            {"target":"notes.42","value":"输入非空时会直接返回调用者"},
+            {"target":"terms.指针","value":original["terms"]["指针"]}]});
+        let err = s.submit(&first.to_string(), false).unwrap_err();
+        assert!(s.retry(&err).is_some());
+        let mut next = json!({"base":"stale","changes":[
+            {"target":"recap","value":"本节核实输入与结果之间的对应关系。"}]});
+        assert!(s.submit(&next.to_string(), false).is_err());
+        next.as_object_mut().unwrap().remove("base");
+        let err = s.submit(&next.to_string(), false).unwrap_err();
+        assert!(err.contains("没有变化"), "{err}");
+        assert!(s.retry(&err).unwrap().contains("/changes/2/value"));
+        assert!(s.retry(&err).is_none());
+        let final_edit = json!({"changes":[
+            {"target":"terms.指针","value":"保存变量所在的地址"}]});
+        let accepted = s.submit(&final_edit.to_string(), false).unwrap();
+        assert_eq!(object(&accepted).unwrap()["base"], base);
+        assert_eq!(object(&accepted).unwrap()["changes"].as_array().unwrap().len(), 3);
     }
 
     #[test]

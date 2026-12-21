@@ -2141,7 +2141,7 @@ impl MonitorState {
                 let closes = crate::workflow::deliverables_produced_by_plan_submit();
                 self.tally_dispatch(false, &closes);
             }
-            ChatEvent::WorkflowStarted { name, topic, wf_id } => {
+            ChatEvent::WorkflowStarted { name, topic, wf_id, series_position } => {
                 // 嵌套标注：栈非空说明这是外层 workflow 的步骤里拉起的
                 // 子 workflow，不是又一次独立派发。
                 let nesting = match self.workflow_stack.last() {
@@ -2154,7 +2154,9 @@ impl MonitorState {
                 ));
                 // 只统计顶层启动（栈空）：workflow 步骤里拉起的子流程
                 // 不是 manager 的又一次分派决策。
-                if self.workflow_stack.is_empty() {
+                // The engine selected each article from an approved outline.
+                // Keep the stack and failure monitoring, skip routing advice.
+                if self.workflow_stack.is_empty() && series_position.is_none() {
                     // 路由审查在这里触发，而不是在 `ToolUse{workflow}`：
                     // 上面那条 `[workflow started]` 已经进摘要，advisor
                     // 一定能看见被审查的那次分派（见 ToolUse 分支的注释）。
@@ -2984,11 +2986,13 @@ mod tests {
     fn workflow_started_marks_nesting_in_transcript() {
         let mut s = state();
         s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "design_and_plan".into(),
             topic: "t".into(),
             wf_id: "wf-outer".into(),
         });
         s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "explore".into(),
             topic: "t".into(),
             wf_id: "wf-inner".into(),
@@ -3014,6 +3018,7 @@ mod tests {
             summary: "done".into(),
         });
         s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "code_review".into(),
             topic: "t".into(),
             wf_id: "wf-next".into(),
@@ -3049,6 +3054,7 @@ mod tests {
         );
         // workflow 真正启动时才触发，且摘要里已有对应行。
         let out = s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "learn".into(),
             topic: "jemalloc".into(),
             wf_id: "wf-1".into(),
@@ -3061,16 +3067,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scheduled_articles_do_not_request_manager_routing_reviews() {
+        let mut s = state();
+        let name = crate::code2book::ARTICLE_WORKFLOW;
+        for i in 1..=3 {
+            let mut start = wf_started(name);
+            if let ChatEvent::WorkflowStarted { series_position, .. } = &mut start {
+                *series_position = Some((i, 3));
+            }
+            assert!(!s.observe(&start).review_requested);
+            s.observe(&wf_finished(name));
+        }
+        assert!(s.workflow_stack.is_empty());
+        assert!(s.observe(&wf_started(name)).review_requested);
+    }
+
     /// 嵌套子 workflow 不重复触发路由审查（它不是 manager 的又一次分派）。
     #[test]
     fn nested_workflow_start_does_not_request_review() {
         let mut s = state();
         s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "design_and_plan".into(),
             topic: "t".into(),
             wf_id: "wf-outer".into(),
         });
         let out = s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "explore".into(),
             topic: "t".into(),
             wf_id: "wf-inner".into(),
@@ -3100,6 +3124,7 @@ mod tests {
     // ── 交付物缺口：按「点名的交付物」判，不按轮数 ─────────────────
     fn wf_started(name: &str) -> ChatEvent {
         ChatEvent::WorkflowStarted {
+            series_position: None,
             name: name.into(),
             topic: "t".into(),
             wf_id: format!("wf-{name}"),
@@ -3356,6 +3381,7 @@ mod tests {
     fn d7_fires_on_workflow_finished_not_ok() {
         let mut s = state();
         let out = s.observe(&ChatEvent::WorkflowStarted {
+            series_position: None,
             name: "design_brainstorm".into(),
             topic: "设计新功能".into(),
             wf_id: "wf-1".into(),

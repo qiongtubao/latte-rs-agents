@@ -19,6 +19,7 @@ import type { ChatEvent } from "./api";
 // 签名要与真实 API 一致：vi.fn(async () => true) 会把 mock 推导成
 // 零参函数，调用处传 subId 就报 TS2554（build 里的 tsc 会拦下来）。
 const cancelSubagent = vi.fn(async (_subId: string) => true);
+const sendCommand = vi.fn(async (_command: string) => {});
 const cancelTurn = vi.fn(async () => {});
 const timeoutDecision = vi.fn(async (_choiceId: string, action: string) => (
   action === "verify_write" ? { verified_writes: 1 } : action === "confirm_command" ? { command_confirmed: true } : { analysis: "先核实文件是否已写入" }
@@ -27,6 +28,7 @@ vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
   return {
     ...actual,
+    sendCommand: (command: string) => sendCommand(command),
     cancelSubagent: (subId: string) => cancelSubagent(subId),
     cancelTurn: () => cancelTurn(),
     sendWorkflowTimeoutDecision: (id: string, action: string) => timeoutDecision(id, action),
@@ -80,7 +82,7 @@ function mount() {
     document.body.appendChild(el);
   }
   const chat = mountChat({ container, initialRole: "manager" });
-  return { chat, messagesEl: container.messagesEl };
+  return { chat, container, messagesEl: container.messagesEl };
 }
 
 const warn = (
@@ -122,6 +124,16 @@ beforeEach(() => {
   cancelSubagent.mockClear();
   cancelTurn.mockClear();
   timeoutDecision.mockClear();
+});
+
+it("恢复被拒绝后保留命令、显示原因并恢复发送按钮", async () => {
+  const { container } = mount();
+  sendCommand.mockRejectedValueOnce(new Error("文章已达到返工上限"));
+  container.inputEl.value = "/wf-resume wf-failed";
+  container.formEl.dispatchEvent(new Event("submit", { cancelable: true }));
+  await vi.waitFor(() => expect(container.sendBtn.disabled).toBe(false));
+  expect(container.inputEl.value).toBe("/wf-resume wf-failed");
+  expect(container.messagesEl.textContent).toContain("文章已达到返工上限");
 });
 
 describe("并行波超时询问条", () => {

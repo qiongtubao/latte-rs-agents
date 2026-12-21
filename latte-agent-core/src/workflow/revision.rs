@@ -121,6 +121,38 @@ impl Candidate {
         self.merge_allowed(base, &raw)
     }
 
+    // Combine only a structurally checked, incomplete patch and a delta
+    // against the same snapshot. Keep incoming indices stable for diagnostics.
+    pub(super) fn complete_article_patch(&self, raw: &mut Value) -> Result<bool, String> {
+        if !matches!(self.issues.as_slice(), [issue] if issue.code == "incomplete_article_patch") {
+            return Ok(false);
+        }
+        let Some(base) = &self.value else { return Ok(false) };
+        if raw.get("base").and_then(Value::as_str).is_none() || raw["base"] != base["base"] {
+            return Err("补丁版本不匹配，请原样复制 base".into());
+        }
+        let Some(previous) = base["changes"].as_array() else { return Ok(false) };
+        let Some(rows) = raw.get_mut("changes").and_then(Value::as_array_mut) else {
+            return Ok(false);
+        };
+        let fields: BTreeSet<_> = rows.iter().filter_map(|r| r["target"].as_str()).collect();
+        if fields.len() != rows.len() || rows.is_empty() {
+            return Ok(false);
+        }
+        let carried: Vec<_> = previous.iter().filter(|row| {
+            row["target"].as_str().is_some_and(|key| !fields.contains(key))
+        }).cloned().collect();
+        let gained = !carried.is_empty() && rows.len() + carried.len() > previous.len();
+        if gained {
+            rows.extend(carried);
+        }
+        Ok(gained)
+    }
+
+    pub(super) fn only_unchanged(&self) -> bool {
+        !self.issues.is_empty() && self.issues.iter().all(|i| i.code == "unchanged")
+    }
+
     // A native article retry can be a plain object containing only the
     // rejected fields. Resolve row identities before interpreting the original
     // JSON pointers. A partial array never replaces the original array.

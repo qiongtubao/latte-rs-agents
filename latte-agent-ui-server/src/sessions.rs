@@ -482,7 +482,9 @@ fn scan_resumable_workflows(
     // 最近一条失败的 Finished。
     let failed = finished
         .into_iter()
-        .filter(|(_, (_, status, _, _))| status != "ok")
+        .filter(|(id, (_, status, _, _))| {
+            !superseded.contains(id) && latte_agent_core::workflow::workflow_failure_is_resumable(status)
+        })
         .max_by_key(|(_, (idx, _, _, _))| *idx)
         .map(|(wf_id, (_, _, name, summary))| FailedWorkflow {
             name,
@@ -1454,6 +1456,19 @@ mod tests {
     fn last_resumable_workflow_from_log_skips_missing_wf_id() {
         let log = make_log(&[r#"{"type":"WorkflowFinished","status":"failed"}"#]);
         assert!(last_resumable_workflow_from_log(&log).is_none());
+    }
+
+    #[test]
+    fn resumed_failure_does_not_reopen_after_success_or_review_exhaustion() {
+        for status in ["ok", "review_exhausted"] {
+            let log = make_log(&[
+                r#"{"type":"WorkflowFinished","wf_id":"wf-old","status":"failed"}"#,
+                r#"{"type":"Status","message":"从断点续跑（checkpoint wf-old）"}"#,
+                r#"{"type":"WorkflowStarted","wf_id":"wf-new","name":"code2book_write_article"}"#,
+                &format!(r#"{{"type":"WorkflowFinished","wf_id":"wf-new","status":"{status}"}}"#),
+            ]);
+            assert!(last_resumable_workflow_from_log(&log).is_none());
+        }
     }
 
     /// 多个 status=failed 事件混合 status=ok：reverse scan 应找到

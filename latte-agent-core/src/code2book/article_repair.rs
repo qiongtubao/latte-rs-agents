@@ -357,6 +357,7 @@ struct TermRename {
 
 pub(crate) struct Repair {
     before: Value,
+    revised_last_round: BTreeSet<String>,
     scope: Vec<String>,
     base: String,
     material: Material,
@@ -388,7 +389,7 @@ pub(crate) struct ReviewBaseline {
 impl ReviewBaseline {
     pub(crate) async fn capture(cwd: &Path, vars: &HashMap<String, String>, response: &str, prior: Option<&Self>) -> Option<Self> {
         crate::workflow::parse_verdict_field(response, "VERDICT", &["REJECT"]).ok()?;
-        let repair = Repair::prepare(vars, response).ok()??;
+        let mut repair = Repair::prepare(vars, response).ok()??;
         let payload: Value = decode(vars.get("material")?).ok()?;
         let prior = prior.filter(|old| old.focus(vars, "").is_some());
         let previous = prior.and_then(|old| old.supplement.as_ref());
@@ -401,6 +402,15 @@ impl ReviewBaseline {
         let mut prior_targets = BTreeSet::new();
         let mut prior_rounds = 0;
         if let Some(old) = prior {
+            // Only a verified immediate predecessor can prove an edit. A
+            // repeated target is still required and is sent back for review.
+            for key in &repair.scope {
+                if old.repair.scope.contains(key)
+                    && field(&old.repair.before, key) != field(&repair.before, key)
+                {
+                    repair.revised_last_round.insert(key.clone());
+                }
+            }
             prior_targets.clone_from(&old.prior_targets);
             prior_targets.extend(old.repair.scope.iter().cloned());
             prior_rounds = old.prior_rounds + 1;
@@ -418,10 +428,10 @@ impl ReviewBaseline {
 
     // A lateral move is progress only when every prior edit was verified
     // and no field has resurfaced. Whole-dictionary edits overlap all terms.
-    pub(crate) fn fresh_scope(&self, rounds: usize, best: i64) -> bool {
+    pub(crate) fn fresh_scope(&self, rounds: usize, count: i64) -> bool {
         rounds > 0
             && rounds == self.prior_rounds
-            && i64::try_from(self.repair.scope.len()) == Ok(best)
+            && i64::try_from(self.repair.scope.len()) == Ok(count)
             && self.repair.scope.iter().all(|key| {
                 !self.prior_targets.contains(key)
                     && !(key.starts_with("terms.") && self.prior_targets.contains("terms"))
@@ -491,8 +501,11 @@ impl ReviewBaseline {
         if decode::<Value>(&replay).ok()? != current {
             return None;
         }
-        let related = repair.related();
-        let mut context = json!({"changed":repair.scope,"related":related,"previous_review":self.feedback});
+        let mut related = repair.related();
+        let (changed, retained): (Vec<_>, Vec<_>) = repair.scope.iter()
+            .partition(|key| field(&repair.before, key) != field(&current, key));
+        related.extend(retained.into_iter().cloned());
+        let mut context = json!({"changed":changed,"related":related,"previous_review":self.feedback});
         // The standard review template already contains the full current draft.
         if !prompt.contains(vars.get("article_draft")?) {
             let current_values: BTreeMap<_, _> = repair
@@ -524,6 +537,17 @@ impl ReviewBaseline {
 }
 
 impl Repair {
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub(crate) fn bind_review(mut self, review: Option<&ReviewBaseline>) -> Self {
+        if let Some(previous) = review.filter(|r| r.repair.base == self.base) {
+            self.revised_last_round.clone_from(&previous.repair.revised_last_round);
+        }
+        self
+    }
+
     pub(crate) fn from_rejection(snapshot: &str, raw: &str, feedback: &str) -> Option<Self> {
         crate::workflow::parse_verdict_field(feedback, "VERDICT", &["REJECT"]).ok()?;
         let repair = Self::prepare_snapshot(snapshot, raw, feedback).ok()??;
@@ -553,6 +577,7 @@ impl Repair {
         let hash = publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes());
         Ok(Some(Self {
             before,
+            revised_last_round: BTreeSet::new(),
             scope,
             base: hash[..24].to_owned(),
             material,
@@ -618,7 +643,7 @@ impl Repair {
             "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
-            json!({"base":self.base,"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
+            json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
         )
     }
 
@@ -632,7 +657,7 @@ impl Repair {
 
     fn apply_patch(&self, patch: Patch) -> Result<String, Rejection> {
         if patch.base != self.base {
-            return Err("补丁版本不匹配，请原样复制 base".to_owned().into());
+            return Err("补丁版本不匹配，请只提交当前修订的 changes".to_owned().into());
         }
         let mut pending = self.scope.iter().collect::<BTreeSet<_>>();
         let mut next = self.before.clone();
@@ -757,7 +782,19 @@ impl Repair {
             for issue in unchanged {
                 message.push_str(&format!("，{}", issue.message));
             }
-            return Err(message.into());
+            return Err(Rejection {
+                issues: vec![Issue {
+                    path: String::new(),
+                    code: "incomplete_article_patch".into(),
+                    message: format!("缺少待修字段 {}", json!(pending)),
+                }],
+                message,
+            });
+        }
+        if next != self.before && !self.revised_last_round.is_empty() {
+            unchanged.retain(|issue| !self.revised_last_round.iter().any(|key| {
+                positions.get(key).is_some_and(|index| issue.path == format!("/changes/{index}/value"))
+            }));
         }
         if !unchanged.is_empty() {
             return Err(Rejection {
@@ -899,10 +936,39 @@ pub(crate) mod tests {
         );
         patch["changes"].as_array_mut().unwrap().pop();
         let incomplete = repair.apply_checked(&patch.to_string()).unwrap_err();
-        assert!(incomplete.issues.is_empty());
+        assert_eq!(incomplete.issues[0].code, "incomplete_article_patch");
+        assert!(incomplete.issues[0].path.is_empty());
         assert!(
             incomplete.message.contains("缺少待修字段") && incomplete.message.contains("recap")
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_target_can_be_confirmed_only_after_a_verified_edit() {
+        let mut vars = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = ReviewBaseline::capture(root, &vars,
+            "VERDICT: REJECT\nTARGETS: [\"notes.42\"]", None).await.unwrap();
+        let mut draft = first.repair.before.clone();
+        draft["notes"]["42"] = json!("输入非空时会直接返回调用者");
+        vars.insert("article_draft".into(), draft.to_string());
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"notes.42\",\"recap\"]";
+        let review = ReviewBaseline::capture(root, &vars, feedback, Some(&first)).await.unwrap();
+        let repair = Repair::prepare(&vars, feedback).unwrap().unwrap();
+        let mut edit = json!({"base":repair.base,"changes":[
+            {"target":"notes.42","value":draft["notes"]["42"]},
+            {"target":"recap","value":"本节核实输入与结果之间的对应关系。"}]});
+        assert!(repair.apply(&edit.to_string()).is_err());
+        let repair = repair.bind_review(Some(&review));
+        let revised = repair.apply(&edit.to_string()).unwrap();
+        vars.insert("article_draft".into(), revised);
+        let focus = review.focus(&vars, "").unwrap();
+        assert!(focus.contains(r#""changed":["recap"]"#) && focus.contains("notes.42"));
+        edit["changes"][1]["value"] = draft["recap"].clone();
+        assert!(repair.apply(&edit.to_string()).is_err());
+        edit["changes"].as_array_mut().unwrap().remove(0);
+        assert!(repair.apply(&edit.to_string()).is_err());
     }
 
     #[test]

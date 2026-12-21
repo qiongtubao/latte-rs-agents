@@ -2236,28 +2236,38 @@ export function mountChat(opts: {
   container.formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     const rawText = container.inputEl.value.trim();
+    const previousStatus = currentStatus;
     if (!rawText) return;
     container.inputEl.value = "";
     // 发送期间禁用 send 按钮防双击；abort 按钮保持可用 —— 用户
     // 可能想把刚发的卡住 turn 中途打断。
     container.sendBtn.disabled = true;
 
-    if (rawText.startsWith("/")) {
-      addMessage({ kind: "system", content: `→ ${rawText}` });
-      await sendCommand(rawText);
-    } else {
-      // 所有用户输入都交给 manager；@manager 等价于不指定角色。
-      // 用户气泡不做本地乐观渲染 —— 等后端 UserMessage 事件回显，
-      // 实时与回放走同一路径，不会双份。
-      const messageText = rawText.replace(/^@manager\s+/i, "").trim();
-      setStatus("thinking");
-      updateStatusPillLabel("正在调用 LLM…");
-      container.footerMsg.textContent = "⟳ 等待 manager 响应…";
-      turnStartTime = Date.now();
-      await sendMessage(messageText || rawText);
-      startWaitTimer();
+    try {
+      if (rawText.startsWith("/")) {
+        addMessage({ kind: "system", content: `→ ${rawText}` });
+        await sendCommand(rawText);
+      } else {
+        // 所有用户输入都交给 manager；@manager 等价于不指定角色。
+        // 用户气泡不做本地乐观渲染 —— 等后端 UserMessage 事件回显，
+        // 实时与回放走同一路径，不会双份。
+        const messageText = rawText.replace(/^@manager\s+/i, "").trim();
+        setStatus("thinking");
+        updateStatusPillLabel("正在调用 LLM…");
+        container.footerMsg.textContent = "⟳ 等待 manager 响应…";
+        turnStartTime = Date.now();
+        await sendMessage(messageText || rawText);
+        startWaitTimer();
+      }
+    } catch (error) {
+      if (!container.inputEl.value) container.inputEl.value = rawText;
+      const message = error instanceof Error ? error.message : String(error);
+      addMessage({ kind: "system", content: `发送失败，${message}` });
+      container.footerMsg.textContent = message;
+      if (!rawText.startsWith("/") && currentStatus === "thinking") setStatus(previousStatus);
+    } finally {
+      container.sendBtn.disabled = false;
     }
-    container.sendBtn.disabled = false;
   });
 
   // ── /command autocomplete ──
