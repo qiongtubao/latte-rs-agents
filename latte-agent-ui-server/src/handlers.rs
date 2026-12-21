@@ -349,11 +349,11 @@ pub(crate) struct CommandRequest {
 pub(crate) async fn chat_command(
     State(state): State<AppState>,
     Json(req): Json<CommandRequest>,
-) -> StatusCode {
-    match api::chat_command(&state.backend, req.session_id.as_deref(), &req.command).await {
-        Ok(()) => StatusCode::ACCEPTED,
-        Err(_) => StatusCode::NOT_FOUND,
-    }
+) -> Result<StatusCode, (StatusCode, String)> {
+    api::chat_command(&state.backend, req.session_id.as_deref(), &req.command)
+        .await
+        .map(|_| StatusCode::ACCEPTED)
+        .map_err(Into::into)
 }
 
 #[derive(Deserialize)]

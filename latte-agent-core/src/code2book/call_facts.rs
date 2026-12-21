@@ -238,7 +238,49 @@ fn signature(raw: &str, symbol: &str, first: usize, count: usize) -> Option<Valu
     if text.len() > 512 || !text.ends_with(')') || name != symbol {
         return None;
     }
-    Some(json!({"line":line,"declaration":text}))
+    let mut result = json!({"line":line,"declaration":text});
+    if first > line + 1 {
+        if let Some(local) = preceding_local(raw, first, count) {
+            result["preceding_local"] = local;
+        }
+    }
+    Some(result)
+}
+
+// Include a complete adjacent initializer only as context. Parse in the
+// original file so a declaration inside a block comment is never evidence.
+fn preceding_local(raw: &str, first: usize, count: usize) -> Option<Value> {
+    let row = first.checked_sub(2)?;
+    let mut lines = raw.lines().skip(row);
+    let source = lines.next()?;
+    if source.len() > 512 || !source.trim_end().ends_with(';') {
+        return None;
+    }
+    let tree = return_facts::parse_c(raw)?;
+    let start = tree_sitter::Point::new(row, source.len() - source.trim_start().len());
+    let end = tree_sitter::Point::new(row, source.trim_end().len());
+    let node = tree.root_node().named_descendant_for_point_range(start, end)?;
+    if node.kind() != "declaration" || node.has_error() || node.start_position() != start
+        || node.end_position() != end || node.parent()?.kind() != "compound_statement"
+    {
+        return None;
+    }
+    let init = node.child_by_field_name("declarator")?;
+    if init.kind() != "init_declarator" {
+        return None;
+    }
+    let mut name = init.child_by_field_name("declarator")?;
+    while name.kind() == "pointer_declarator" {
+        name = name.child_by_field_name("declarator")?;
+    }
+    if name.kind() != "identifier" {
+        return None;
+    }
+    let ident = name.utf8_text(raw.as_bytes()).ok()?;
+    if !lines.take(count).any(|line| crate::learn_cite::contains_word(line, ident)) {
+        return None;
+    }
+    Some(json!({"line":first - 1,"source":source}))
 }
 
 pub(super) fn writer_context(m: &Material) -> BTreeMap<&'static str, Value> {
@@ -339,6 +381,16 @@ mod tests {
         assert!(forwarded(&raw.replace("return impl", "return 1 + impl"), &source).is_none());
         assert!(forwarded(&raw.replace("deeper(x)", &"\n".repeat(65)), &source).is_none());
         assert!(forwarded(raw, &Source { end: 2, ..source }).is_none());
+    }
+
+    #[test]
+    fn signature_includes_adjacent_initializer_without_expanding_the_excerpt() {
+        let raw = "void check(void) {\n  cache_t *cache = get_cache();\n  assert(cache);\n}";
+        let view = signature(raw, "check", 3, 1).unwrap();
+        assert_eq!(view["preceding_local"], json!({"line":2,"source":"  cache_t *cache = get_cache();"}));
+        assert!(preceding_local(&raw.replace("assert(cache)", "assert(cache_ok)"), 3, 1).is_none());
+        assert!(preceding_local("void f() { /*\nint x = 1;\n*/ use(x); }", 3, 1).is_none());
+        assert!(preceding_local("void f() {\nint x;\nuse(x); }", 3, 1).is_none());
     }
 
     #[test]

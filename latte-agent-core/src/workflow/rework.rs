@@ -369,6 +369,41 @@ fn uses_saved_route(wf: &WorkflowDef, state: &CheckpointState) -> bool {
     }
 }
 
+// A terminal rejection has no automatic jump. An explicit resume may use
+// the remaining progress allowance, but only to repair that exact draft.
+pub(super) fn resume_article_rejection(
+    wf: &WorkflowDef,
+    state: &mut CheckpointState,
+    topic: &str,
+) -> Result<(), String> {
+    if wf.name != crate::code2book::ARTICLE_WORKFLOW
+        || state.last_failure.as_ref().and_then(|f| f.step_id.as_deref()) != Some("review")
+        || state.rework_routes.contains_key("review")
+    {
+        return Ok(());
+    }
+    let Some((id, key, output)) = state.completed.last() else { return Ok(()) };
+    if id != "review" || key.as_deref() != Some("article_review") {
+        return Ok(());
+    }
+    let gate = wf.steps.iter().find(|step| step.id == *id).ok_or("缺少文章审阅步骤")?;
+    if loop_verdict(gate, output)? != Some("REJECT") {
+        return Ok(());
+    }
+    let progress = state.loop_iters.get(id).ok_or("审阅断点缺少返工计数")?;
+    let limit = gate.max_iterations_on_progress.or(gate.max_iterations).unwrap_or(3).min(10);
+    if progress.total >= limit {
+        return Err(format!("文章已累计拒绝 {} 次，达到返工上限 {limit}，请核对审阅意见后重新起草", progress.total));
+    }
+    state.rework_routes.insert(id.clone(), SavedRoute {
+        record: state.completed.len() - 1,
+        target: "write".into(),
+        policy: None,
+        gate_targets: Vec::new(),
+    });
+    validate_resume(wf, state, topic)
+}
+
 /// Run before copying checkpoints or recovering any external effects.
 pub(super) fn validate_resume(
     wf: &WorkflowDef,

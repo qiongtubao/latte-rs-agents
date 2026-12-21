@@ -2077,6 +2077,15 @@ pub async fn chat_command(
 ) -> Result<(), ApiError> {
     let h = resolve_session(b, session_id)?;
     h.touch();
+    let mut args = command.split_whitespace();
+    if args.next() == Some("/wf-resume") {
+        let (Some(id), None) = (args.next(), args.next()) else {
+            return Err(ApiError::bad_request("usage: /wf-resume <wf_id>"));
+        };
+        return spawn_workflow_resume(b, &h.session_id, Some(id.to_owned()), None)
+            .await
+            .map(|_| ());
+    }
     let controller = h
         .controller_or_spawn()
         .await
@@ -2839,6 +2848,13 @@ async fn spawn_workflow_resume_for_choice(
         .controller_or_spawn()
         .await
         .map_err(|e| ApiError::internal(format!("spawn controller: {e}")))?;
+
+    if controller.has_active_workflow() {
+        return Err(ApiError {
+            status: 409,
+            message: "a workflow is already running on this session".into(),
+        });
+    }
 
     // 续跑目标：显式 wf_id 优先；缺省 = 该 session 最近可续跑的
     // workflow。
@@ -5941,6 +5957,22 @@ mod workflow_resume_tests {
         .await
         .unwrap_err();
         assert_eq!(err.status, 404);
+    }
+
+    #[tokio::test]
+    async fn chat_command_resume_requires_an_explicit_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = make_backend(dir.path());
+        let sid = add_session(&b, "ui-s1").await;
+        for command in ["/wf-resume", "/wf-resume a b"] {
+            let err = chat_command(&b, Some(&sid), command).await.unwrap_err();
+            assert_eq!(err.status, 400);
+        }
+        let err = chat_command(&b, Some(&sid), "/wf-resume wf-missing-123")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+        assert!(err.message.contains("wf-missing-123"), "{}", err.message);
     }
 
     /// wf_id 缺省且 session 没有失败快照 → 404。

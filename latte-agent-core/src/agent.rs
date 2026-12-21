@@ -12412,6 +12412,7 @@ retry_on_cooldown_secs = 75
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut first = model_at(&backup, "stalled-primary");
             first.base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mut notices = crate::billing::subscribe();
             let mut second = model_at(&backup, "rejected-backup");
             second.api_key = format!("private-recovery-{status}-{no_headers}");
             let server = tokio::spawn(async move {
@@ -12444,7 +12445,11 @@ retry_on_cooldown_secs = 75
             if status == 402 {
                 assert_eq!(result.unwrap(), "recovered");
                 assert_eq!(requests, 3);
-                assert!(!runner.agent.model_chain[1].is_available());
+                // Parallel manual-resume tests can clear the global registry.
+                // Observe the actual removal event and requests for this turn.
+                assert!(std::iter::from_fn(|| notices.try_recv().ok())
+                    .any(|notice| notice.models.iter().any(|id| id == "rejected-backup")));
+                assert_eq!(backup.received_requests().await.unwrap().len(), 1);
                 server.await.unwrap();
             } else {
                 assert!(result.is_err());

@@ -111,11 +111,13 @@ impl Supplement {
     }
 
     fn add(&mut self, item: Entry) {
-        if self.0.len() >= 2
-            || self
-                .sources()
-                .any(|source| source == &item.definition.source)
-        {
+        if self.0.len() < 2 {
+            self.add_within_budget(item);
+        }
+    }
+
+    fn add_within_budget(&mut self, item: Entry) {
+        if self.sources().any(|source| source == &item.definition.source) {
             return;
         }
         self.0.push(item);
@@ -717,9 +719,15 @@ pub(super) async fn supplement(
             break;
         }
     }
-    // A current request takes priority. Fill spare space with the previous
-    // verified round only, never with old verdicts or old patch permissions.
+    // Keep already verified definitions still named by this review. A new
+    // lookup must not evict their evidence simply because it occurs earlier
+    // in the excerpt. No extra lookups or bytes beyond LIMIT.
     if let Some(prior) = previous {
+        for item in &prior.0 {
+            if names.contains(item.definition.source.symbol.as_str()) {
+                selected.add_within_budget(item.clone());
+            }
+        }
         for item in &prior.0 {
             selected.add(item.clone());
         }
@@ -935,6 +943,12 @@ mod tests {
                 && latest.contains("void c() {}")
                 && !latest.contains("linked")
         );
+        let retained = supplement(root, &m, "a b c linked", &Value::Null, Some(&next))
+            .await
+            .unwrap();
+        assert!(retained.sources().any(|s| s.symbol == "linked"));
+        assert!(retained.sources().count() > 2);
+        assert!(compact(&retained.0).unwrap().len() <= LIMIT);
         let brief = supplement(root, &m, "a b c large", &Value::Null, None)
             .await
             .unwrap()

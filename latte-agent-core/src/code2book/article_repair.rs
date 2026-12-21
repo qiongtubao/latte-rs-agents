@@ -640,11 +640,28 @@ impl Repair {
         // change order, not the merged article or the reviewer's target order.
         let mut unchanged = Vec::new();
         let mut positions = HashMap::new();
+        let edits_terms = self.scope.iter().any(|key| key.starts_with("terms."));
+        let edits_notes = self.scope.iter().any(|key| note_line(key).is_some());
+        let mut suggestions = BTreeSet::new();
         for (index, Change { target, value }) in patch.changes.into_iter().enumerate() {
-            positions.insert(target.clone(), index);
             if !pending.remove(&target) {
+                // Project optional vocabulary and neighboring annotations
+                // onto the authorized scope. Never merge those suggestions
+                // or shift the original correction indices.
+                let extra_term = edits_terms && target.strip_prefix("terms.").is_some_and(|term| {
+                    !term.trim().is_empty() && self.before["terms"].get(term).is_none()
+                });
+                let extra_note = edits_notes && note_line(&target).is_some_and(|line| {
+                    self.before["notes"].get(line.to_string()).is_some()
+                });
+                if (extra_term || extra_note) && value.is_string() && !positions.contains_key(&target)
+                    && suggestions.insert(target.clone())
+                {
+                    continue;
+                }
                 return Err(format!("字段 {target} 重复或超出修订范围").into());
             }
+            positions.insert(target.clone(), index);
             let value = match (target.as_str(), value) {
                 (
                     "introduction" | "explanation" | "recap" | "self_check" | "answer"
@@ -912,6 +929,12 @@ pub(crate) mod tests {
             decode::<Value>(&repair.apply(&raw).unwrap()).unwrap(),
             expected
         );
+        let extra = json!({"target":"notes.43","value":"越界修改"});
+        let projected = patch(json!([extra, change]));
+        assert_eq!(decode::<Value>(&repair.apply(&projected).unwrap()).unwrap(), expected);
+        assert!(repair.apply(&patch(json!([extra]))).is_err());
+        assert!(repair.apply(&patch(json!([extra, change, extra]))).is_err());
+        assert!(repair.apply(&patch(json!([change, {"target":"notes.999","value":value}]))).is_err());
         assert!(repair.apply(&expected.to_string()).is_err());
         vars.insert("article_draft".into(), expected.to_string());
         assert!(Repair::prepare(&vars, feedback)
@@ -1042,6 +1065,24 @@ pub(crate) mod tests {
         before["terms"]["arena_malloc"] = json!("从指定区域分配内存");
         before["terms"].as_object_mut().unwrap().remove("a.b");
         assert_eq!(after, before);
+
+        let mut extra = patch.clone();
+        let suggestion = json!({"target":"terms.extra","value":"可选的解释"});
+        extra["changes"].as_array_mut().unwrap().insert(0, suggestion.clone());
+        let projected: Value = decode(&repair.apply(&extra.to_string()).unwrap()).unwrap();
+        assert_eq!(projected, before);
+        for bad in [
+            suggestion,
+            json!({"target":"terms.指针","value":"未授权的改写"}),
+            json!({"target":"terms.arena_malloc","value":"重复修改"}),
+            json!({"target":"terms.new","value":null}),
+        ] {
+            let mut invalid = extra.clone();
+            invalid["changes"].as_array_mut().unwrap().push(bad);
+            assert!(repair.apply(&invalid.to_string()).is_err());
+        }
+        extra["changes"].as_array_mut().unwrap().pop();
+        assert!(repair.apply(&extra.to_string()).is_err());
     }
 
     #[tokio::test]

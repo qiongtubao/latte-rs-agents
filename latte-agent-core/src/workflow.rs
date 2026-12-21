@@ -12640,14 +12640,7 @@ pub(crate) async fn run_workflow_report(
                 return Err("单篇看板任务不能切换到整书重跑".into());
             }
             let articles = crate::code2book::incremental_articles(&ctx.cwd, id.trim())?;
-            let mut reports = Vec::new();
-            for article in articles {
-                let (out, _) = run_workflow_inner_report(wf, &article, ctx, None, None, None, recoverable)
-                    .await
-                    .map_err(|error| format!("{article}：{error}"))?;
-                reports.push(out);
-            }
-            return Ok(reports.join("\n"));
+            return run_article_series(wf, articles, ctx, recoverable).await;
         }
     }
     if wf.name == "learn_plan" {
@@ -12661,6 +12654,104 @@ pub(crate) async fn run_workflow_report(
     run_workflow_inner_report(wf, topic, ctx, None, None, None, recoverable)
         .await
         .map(|(out, _)| out)
+}
+
+fn create_workflow_meter(ctx: &WorkflowRunContext) -> Option<Arc<crate::agent::SharedTokenBudget>> {
+    if ctx.token_budget.is_none() {
+        let section = &ctx.merged.token_budget;
+        Some(Arc::new(crate::agent::SharedTokenBudget::with_enforcement(
+            workflow_token_budget(section),
+            section.enforce(),
+        )))
+    } else {
+        None
+    }
+}
+
+fn announce_meter(ctx: &WorkflowRunContext, created_token_budget: Option<&crate::agent::SharedTokenBudget>) {
+    if let Some(budget) = created_token_budget {
+        if budget.budget() > 0 {
+            // 两种模式必须说清是哪一种：只统计时提示「达到上限就停请求」是
+            // 错误承诺，用户会照它规划，然后在越过上限时发现 workflow 照跑。
+            let message = if budget.enforcing() {
+                format!(
+                    "🧮 本次 workflow（含全部嵌套流程）共享 {} token 硬上限；每个首次分派动态预留 {:.0}% 剩余额度给校验返修，请求发送前先预占预算，达到后保留 checkpoint 并停止新模型请求",
+                    budget.budget(),
+                    workflow_repair_reserve_ratio() * 100.0
+                )
+            } else {
+                format!(
+                    "🧮 本次 workflow（含全部嵌套流程）统一记账，参考上限 {} token；当前**只统计不拦截**——用量照常累计到收尾报告，超限也不会中断（要拦截：`[token_budget] enforce = true`）",
+                    budget.budget()
+                )
+            };
+            let _ = ctx.event_tx.send(ChatEvent::Status { message });
+        }
+    }
+}
+
+fn report_meter(ctx: &WorkflowRunContext, name: &str, created_token_budget: Option<&crate::agent::SharedTokenBudget>) {
+    // 收尾报账。只统计模式下这是**唯一**能看见真实消耗的地方——没有它，
+    // 「关掉拦截」就等于把用量变成不可见的成本。只由计量器的创建者
+    // （顶层 run）发，嵌套 run 共用同一个计数器，各报一次会重复四倍。
+    if let Some(budget) = created_token_budget {
+        let (used, missing, estimated_gap) = budget.usage_summary();
+        if used > 0 || missing > 0 {
+            let mode = if estimated_gap > 0 {
+                format!("硬上限 {}，预算另计估算差额 {estimated_gap} token", budget.budget())
+            } else if budget.enforcing() {
+                format!("硬上限 {}", budget.budget())
+            } else {
+                format!("参考上限 {}，只统计未拦截", budget.budget())
+            };
+            let summary = match (used, missing) {
+                (_, 0) => format!("本次共消耗 {used} token"),
+                (0, _) => format!("用量未知，{missing} 次调用缺少完整用量"),
+                _ => format!("已报告 {used} token，另有 {missing} 次调用用量不完整"),
+            };
+            let _ = ctx.event_tx.send(ChatEvent::Status {
+                message: format!("🧮 workflow '{name}' 收尾：{summary}（{mode}）"),
+            });
+        }
+    }
+}
+
+// One user command owns the meter. Each article still gets its own step
+// deadlines, checkpoint and publication boundary. Report usage on failure too.
+async fn run_article_series(
+    wf: &WorkflowDef,
+    articles: Vec<String>,
+    ctx: &WorkflowRunContext,
+    recoverable: &mut bool,
+) -> Result<String, String> {
+    let owned = create_workflow_meter(ctx);
+    let series = WorkflowRunContext {
+        token_budget: owned.clone().or_else(|| ctx.token_budget.clone()),
+        ..ctx.clone()
+    };
+    announce_meter(ctx, owned.as_deref());
+    let total = articles.len();
+    let mut reports = Vec::with_capacity(total);
+    let result = async {
+        for (index, article) in articles.into_iter().enumerate() {
+            *recoverable = false;
+            let position = format!("整书增量更新 [{}/{}] {}", index + 1, total, article);
+            let _ = ctx.event_tx.send(ChatEvent::Status { message: position.clone() });
+            let (out, _) = run_workflow_inner_report(wf, &article, &series, None, None, None, recoverable)
+                .await
+                .map_err(|error| {
+                    if is_cancelled_by_user(&error) {
+                        error
+                    } else {
+                        format!("{position}，已完成 {index} 篇：{error}")
+                    }
+                })?;
+            reports.push(out);
+        }
+        Ok(reports.join("\n"))
+    }.await;
+    report_meter(ctx, &wf.name, owned.as_deref());
+    result
 }
 
 /// Resume a previously interrupted workflow run from its checkpoint
@@ -12856,6 +12947,9 @@ async fn run_workflow_inner_report(
                     });
                 }
             }
+            if !article_reloaded {
+                rework::resume_article_rejection(wf, &mut state, &topic)?;
+            }
         }
         if uses_dag {
             // Copy feedback separately from terminal status. Only a new
@@ -12950,15 +13044,7 @@ async fn run_workflow_inner_report(
     } else {
         None
     };
-    let created_token_budget = if ctx.token_budget.is_none() {
-        let section = &ctx.merged.token_budget;
-        Some(Arc::new(crate::agent::SharedTokenBudget::with_enforcement(
-            workflow_token_budget(section),
-            section.enforce(),
-        )))
-    } else {
-        None
-    };
+    let created_token_budget = create_workflow_meter(ctx);
     // A resumed run inherits the original task boundary when its host cannot
     // reconstruct task metadata (for example after server restart).
     let mut effective_artifact_paths = ctx.artifact_paths.clone().or_else(|| {
@@ -13007,25 +13093,7 @@ async fn run_workflow_inner_report(
             ),
         });
     }
-    if let Some(budget) = &created_token_budget {
-        if budget.budget() > 0 {
-            // 两种模式必须说清是哪一种：只统计时提示「达到上限就停请求」是
-            // 错误承诺，用户会照它规划，然后在越过上限时发现 workflow 照跑。
-            let message = if budget.enforcing() {
-                format!(
-                    "🧮 本次 workflow（含全部嵌套流程）共享 {} token 硬上限；每个首次分派动态预留 {:.0}% 剩余额度给校验返修，请求发送前先预占预算，达到后保留 checkpoint 并停止新模型请求",
-                    budget.budget(),
-                    workflow_repair_reserve_ratio() * 100.0
-                )
-            } else {
-                format!(
-                    "🧮 本次 workflow（含全部嵌套流程）统一记账，参考上限 {} token；当前**只统计不拦截**——用量照常累计到收尾报告，超限也不会中断（要拦截：`[token_budget] enforce = true`）",
-                    budget.budget()
-                )
-            };
-            let _ = ctx.event_tx.send(ChatEvent::Status { message });
-        }
-    }
+    announce_meter(ctx, created_token_budget.as_deref());
     let (ckpt, meta) = CheckpointLog::prepare(
         &ctx.cwd,
         &wf_id,
@@ -13203,29 +13271,7 @@ async fn run_workflow_inner_report(
         }
     };
 
-    // 收尾报账。只统计模式下这是**唯一**能看见真实消耗的地方——没有它，
-    // 「关掉拦截」就等于把用量变成不可见的成本。只由计量器的创建者
-    // （顶层 run）发，嵌套 run 共用同一个计数器，各报一次会重复四倍。
-    if let Some(budget) = &created_token_budget {
-        let (used, missing, estimated_gap) = budget.usage_summary();
-        if used > 0 || missing > 0 {
-            let mode = if estimated_gap > 0 {
-                format!("硬上限 {}，预算另计估算差额 {estimated_gap} token", budget.budget())
-            } else if budget.enforcing() {
-                format!("硬上限 {}", budget.budget())
-            } else {
-                format!("参考上限 {}，只统计未拦截", budget.budget())
-            };
-            let summary = match (used, missing) {
-                (_, 0) => format!("本次共消耗 {used} token"),
-                (0, _) => format!("用量未知，{missing} 次调用缺少完整用量"),
-                _ => format!("已报告 {used} token，另有 {missing} 次调用用量不完整"),
-            };
-            let _ = ctx.event_tx.send(ChatEvent::Status {
-                message: format!("🧮 workflow '{name}' 收尾：{summary}（{mode}）"),
-            });
-        }
-    }
+    report_meter(ctx, &name, created_token_budget.as_deref());
 
     let result = match outcome {
         WfOutcome::Ok(last_output, keyed_outputs) => {
@@ -24479,6 +24525,44 @@ min_chars = 10
         .expect("valid TOML")
     }
 
+    #[tokio::test]
+    async fn article_series_owns_one_meter_and_reports_partial_usage_on_failure() {
+        for enforce in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let mut answer: serde_json::Value = serde_json::from_str(&openai_body(
+                "这是一份足够详实的产出，覆盖方案概述与取舍依据。"
+            )).unwrap();
+            answer["usage"] = serde_json::json!({
+                "prompt_tokens": 100000, "completion_tokens": 5, "total_tokens": 100005
+            });
+            Mock::given(method("POST")).and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer)).mount(&server).await;
+            let mut cfg = (*budget_test_config_at(&server.uri())).clone();
+            cfg.token_budget.enforce = Some(enforce);
+            cfg.token_budget.workflow_limit = Some(100000);
+            let (mut ctx, mut rx) = test_ctx(Arc::new(cfg));
+            let dir = tempfile::tempdir().unwrap();
+            ctx.cwd = dir.path().to_owned();
+            let result = run_article_series(&budget_wf(), vec!["first".into(), "second".into()],
+                &ctx, &mut false).await;
+            let (_, status) = drain_turns_and_status(&mut rx);
+            let summaries: Vec<_> = status.iter().filter(|s| s.contains("收尾：")).collect();
+            assert_eq!(summaries.len(), 1, "{status:?}");
+            assert!(status.iter().any(|s| s.contains("[2/2] second")));
+            let calls = server.received_requests().await.unwrap().len();
+            if enforce {
+                let error = result.unwrap_err();
+                assert!(error.contains("已完成 1 篇") && error.contains("token 预算"), "{error}");
+                assert_eq!(calls, 1);
+                assert!(summaries[0].contains("100005"));
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(calls, 2);
+                assert!(summaries[0].contains("200010"));
+            }
+        }
+    }
+
     /// 默认（`[token_budget]` 不配 enforce）：预算给 1 token 也必须跑完、
     /// 请求真的发出去，并如实记账。
     ///
@@ -32859,6 +32943,18 @@ max_iterations = 2
             assert_eq!(log.progress("review").total, i + 1);
             if i == 4 {
                 assert!(decision.err().unwrap().contains("不可放行"));
+                log.record_failure(Some("review"), None, "rejected", None).unwrap();
+                let mut state = load_checkpoint(&ctx.cwd, "wf-copy").unwrap();
+                let error = rework::resume_article_rejection(&wf, &mut state, "test").unwrap_err();
+                assert!(error.contains("返工上限"));
+                let progress = state.loop_iters.get_mut("review").unwrap();
+                progress.total = 4;
+                progress.iters = 4;
+                rework::resume_article_rejection(&wf, &mut state, "test").unwrap();
+                let jump = rework::serial_reservation(&wf, &state).unwrap();
+                assert_eq!(wf.steps[jump.target].id, "write");
+                assert!(jump.restore_feedback(&wf, &state, &mut HashMap::new())
+                    .unwrap().contains("introduction"));
                 break;
             }
             assert!(
