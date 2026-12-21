@@ -108,11 +108,28 @@ pub(super) struct ArticleContract<'a> {
     upstream: Upstream,
 }
 
+// Only skip verified comment-only lines. A range can start in a block
+// comment, so parsing a standalone excerpt would classify it incorrectly.
+pub(super) fn comment_only_lines(m: &Material, raw: &str) -> BTreeSet<usize> {
+    let Some(offset) = m.start_line.checked_sub(1) else { return BTreeSet::new() };
+    if !raw.lines().skip(offset).take(m.code.len()).eq(m.code.iter().map(String::as_str)) {
+        return BTreeSet::new();
+    }
+    let Some(projected) = review_evidence::executable_lines(&m.source_path, raw) else {
+        return BTreeSet::new();
+    };
+    projected.lines().skip(offset).zip(&m.code).enumerate()
+        .filter_map(|(i, (code, original))|
+            (code.trim().is_empty() && needs_note(original)).then_some(m.start_line + i))
+        .collect()
+}
+
 pub(super) fn required_note_lines(m: &Material) -> impl Iterator<Item = usize> + '_ {
     m.code
         .iter()
         .enumerate()
         .filter_map(|(offset, line)| needs_note(line).then_some(m.start_line + offset))
+        .filter(|number| !m.comment_only_lines.contains(number))
 }
 
 impl<'a> ArticleContract<'a> {
@@ -380,6 +397,20 @@ mod tests {
                 "contrast":{"condition":"无缓存","observe":"重新分配"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn block_comments_crossing_the_excerpt_do_not_consume_note_slots() {
+        let raw = "void f() { /* begin\n * 中文解释\n */ int x = 1;\n const char *s = \"/* not a comment */\";\n /* only comment */\n return; }";
+        let mut m = material();
+        m.source_path = "sample.c".into();
+        m.start_line = 2;
+        m.code = raw.lines().skip(1).map(str::to_owned).collect();
+        let original = json!(m);
+        m.comment_only_lines = comment_only_lines(&m, raw);
+        assert_eq!(json!(m), original);
+        assert_eq!(required_note_lines(&m).collect::<Vec<_>>(), [3, 4, 6]);
+        assert!(comment_only_lines(&m, &raw.replace("中文解释", "other")).is_empty());
     }
 
     #[test]

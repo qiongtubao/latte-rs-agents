@@ -46,18 +46,23 @@ fn graph_copy_keeps_operators_distinct_from_markup() {
     assert!(content_error(&graph_copy("a<tag>b", true)).is_some());
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyRow {
+    record: String,
+    title: String,
+    text: String,
+}
+
+pub(crate) fn valid_graph_copy(row: &Value) -> bool {
+    CopyRow::deserialize(row).is_ok()
+}
+
 pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDecoder)> {
     let survey: Survey = decode(raw).ok()?;
     let planning::blueprint::Blueprint { rows, prompt } =
         planning::blueprint::compile(cwd, &survey)?;
     let decoder: RecordDecoder = std::sync::Arc::new(move |records| {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct CopyRow {
-            record: String,
-            title: String,
-            text: String,
-        }
         let mut copy = BTreeMap::new();
         for row in records {
             let item = CopyRow::deserialize(row)

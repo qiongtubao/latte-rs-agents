@@ -21,12 +21,16 @@ fn complete_records(base: &Value, incoming: &Value, decode: &RecordDecoder) -> O
     if old.is_empty() || new.is_empty() || old.len() > 74 || new.len() > 74 {
         return None;
     }
-    // A malformed JSONL row is staged as raw text. Only replace that slot
-    // when its leading record id is intact and the retry names the same id.
+    // A rejected row may be raw JSONL or a parsed object with invalid fields.
+    // Only replace an identifiable broken slot, never a valid sibling.
+    use crate::code2book::records::valid_graph_copy;
     let mut rows = old.clone();
     for row in new {
         let id = row.get("record")?.as_str()?;
         let mut slots = rows.iter_mut().filter(|old| {
+            if old.get("record").and_then(Value::as_str) == Some(id) {
+                return !valid_graph_copy(old) && valid_graph_copy(row);
+            }
             let Some(line) = old.as_str() else { return false };
             let Some(rest) = line.strip_prefix('{')
                 .and_then(|s| s.trim_start().strip_prefix(r#""record""#))
@@ -1507,6 +1511,39 @@ mod tests {
         assert!(repaired.contains("保留原题") && repaired.contains("补充章节"));
         let merged = s.submit(chapter, false).unwrap();
         assert!(merged.contains("保留原题") && merged.contains("补充章节"));
+    }
+
+    #[test]
+    fn graph_retry_repairs_only_invalid_objects_and_preserves_blueprint_order() {
+        let mut s = session("");
+        s.require_records = true;
+        s.record_decoder = Some(Arc::new(|rows| {
+            if rows.len() == 4 && rows.iter().all(crate::code2book::records::valid_graph_copy) {
+                Ok(json!({"assembled":rows}))
+            } else {
+                Err("invalid graph copy".to_owned().into())
+            }
+        }));
+        let original = r#"{"record":"part","title":"保留原题","text":"目标"}
+{"record":"ch-1","terms":["a"],"text":"第一章"}
+{"record":"lesson-1","title":"文章","text":"问题"}
+{"record":"ch-2","terms":["b"],"text":"第二章"}"#;
+        assert!(s.submit(original, false).is_err());
+        let fix = r#"{"record":"ch-2","title":"乙","text":"第二章"}
+{"record":"ch-1","title":"甲","text":"第一章"}"#;
+        let base = s.candidate.value.as_ref().unwrap();
+        let decode = s.record_decoder.as_ref().unwrap();
+        for extra in ["part", "ch-1"] {
+            let mixed = format!(r#"{fix}
+{{"record":"{extra}","title":"覆盖","text":"重复"}}"#);
+            assert!(complete_records(base, &record_batch(&mixed).unwrap(), decode).is_none());
+        }
+        let result: Value = serde_json::from_str(&s.submit(fix, false).unwrap()).unwrap();
+        let rows = &result["assembled"];
+        assert_eq!(rows[0]["title"], "保留原题");
+        assert_eq!(rows[1]["title"], "甲");
+        assert_eq!(rows[2]["title"], "文章");
+        assert_eq!(rows[3]["title"], "乙");
     }
 
     #[test]

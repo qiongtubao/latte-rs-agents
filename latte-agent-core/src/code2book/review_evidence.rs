@@ -1389,7 +1389,7 @@ mod tests {
 // A reviewer cannot edit comments in the pinned repository. Project the
 // executable lines only in the review copy. Parse the entire file so that
 // comments spanning the excerpt boundary and string literals remain distinct.
-fn executable_lines(path: &str, raw: &str) -> Option<String> {
+pub(super) fn executable_lines(path: &str, raw: &str) -> Option<String> {
     let mut parser = symbols::parser_for(graph_language(path).ok()?).ok()?;
     let tree = parser.parse(raw, None)?;
     let mut bytes = raw.as_bytes().to_vec();
@@ -1453,7 +1453,7 @@ pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<S
         }
     }
     for (key, value) in evidence {
-        if !key.starts_with('$') || key == "$shared_setup_evidence" {
+        if !key.starts_with('$') || matches!(key.as_str(), "$shared_setup_evidence" | "$prerequisite_evidence") {
             visit(value, &mut project);
         }
     }

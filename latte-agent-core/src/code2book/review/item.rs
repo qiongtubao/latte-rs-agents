@@ -5,6 +5,62 @@ use crate::workflow::review::Decision;
 
 const PROMPT: &str = "outline_item_prompt";
 
+// Compact only the single-item reviewer view. The approved citation ranges,
+// checkpoints and writer inputs retain their original code, including blanks.
+fn compact_evidence(raw: &str, key: &str) -> String {
+    fn visit(value: &mut Value, seen: &mut BTreeSet<(String, String)>) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(|v| visit(v, seen)),
+            Value::Object(fields) => {
+                if let Some(path) = fields
+                    .get("source")
+                    .and_then(|s| s["path"].as_str())
+                    .map(str::to_owned)
+                {
+                    if let Some(Value::Array(lines)) = fields.get_mut("code") {
+                        let mut shared = Vec::new();
+                        lines.retain(|line| {
+                            let Some(text) = line.as_str() else {
+                                return true;
+                            };
+                            let Some((number, code)) = text.split_once(' ') else {
+                                return true;
+                            };
+                            let Ok(n) = number.parse::<usize>() else {
+                                return true;
+                            };
+                            if code.trim().is_empty() {
+                                return false;
+                            }
+                            if seen.insert((path.clone(), text.to_owned())) {
+                                return true;
+                            }
+                            shared.push(n);
+                            false
+                        });
+                        if !shared.is_empty() {
+                            fields.insert("same_file_lines_shown_elsewhere".into(), json!(shared));
+                        }
+                    }
+                }
+                fields.values_mut().for_each(|v| visit(v, seen));
+            }
+            _ => {}
+        }
+    }
+    let Ok(mut view) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    let mut seen = BTreeSet::new();
+    // The local article always owns the first copy, ahead of shared context.
+    for field in [key, "$shared_setup_evidence", "$prerequisite_evidence"] {
+        if let Some(entry) = view.get_mut(field) {
+            visit(entry, &mut seen);
+        }
+    }
+    compact(&view).unwrap_or_else(|_| raw.to_owned())
+}
+
 impl ReviewRound {
     pub(crate) fn schedule_items(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
         self.schedule_review(draft, evidence, true)
@@ -76,7 +132,10 @@ impl ReviewRound {
             }
         }
         let slots = self.slots(key);
-        let evidence = vars.get("outline_evidence").map_or("{}", String::as_str);
+        let evidence = compact_evidence(
+            vars.get("outline_evidence").map_or("{}", String::as_str),
+            key,
+        );
         let old = self.review_items(&self.batch_issues());
         let pending = self.unresolved(key);
         let mut prompt = format!(
@@ -200,6 +259,20 @@ impl ReviewRound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_item_keeps_distinct_files_and_conflicting_text() {
+        let local = json!({"source":{"path":"a.c","start":4,"end":5},"code":["4 ", "5 run();"]});
+        let view = json!({"page":local, "$prerequisite_evidence":{"prior":[local,
+            {"source":{"path":"b.c"},"code":["5 run();"]},
+            {"source":{"path":"a.c"},"code":["5 stop();","6 run();"]}]}});
+        let reduced: Value = decode(&compact_evidence(&view.to_string(), "page")).unwrap();
+        assert_eq!(reduced["page"]["code"], json!(["5 run();"]));
+        let prior = &reduced["$prerequisite_evidence"]["prior"];
+        assert_eq!(prior[0]["same_file_lines_shown_elsewhere"], json!([5]));
+        assert_eq!(prior[1]["code"], json!(["5 run();"]));
+        assert_eq!(prior[2]["code"], json!(["5 stop();", "6 run();"]));
+    }
 
     #[test]
     fn mixed_pass_requires_a_clean_decision_but_explicit_rejection_stays_binding() {

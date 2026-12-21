@@ -3527,6 +3527,10 @@ struct Material {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reading_plan: Option<article_contract::ReadingPlan>,
     code: Vec<String>,
+    // Recomputed from the pinned file for validation and export. Keep the
+    // derived mask out of historical approval digests.
+    #[serde(default, skip_serializing)]
+    comment_only_lines: BTreeSet<usize>,
     start_line: usize,
     source_path: String,
     symbol: String,
@@ -5837,6 +5841,8 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         .find(|a| a.key == article_key)
         .ok_or("找不到文章")?;
     let mut m = article_material(cwd, book, chapter, article)?;
+    let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
+    m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
     Ok(m)
 }
@@ -5863,6 +5869,7 @@ fn article_material(
         previous,
         reading_plan: article_contract::reading_plan(&book.outline, article)?,
         code: excerpt(cwd, &book.revision, &article.source)?,
+        comment_only_lines: BTreeSet::new(),
         start_line: article.source.start,
         source_path: article.source.path.clone(),
         symbol: article.source.symbol.clone(),
@@ -6374,6 +6381,9 @@ fn article_inputs(
         &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
     );
     facts.insert("article_contract", json!(contract));
+    if !material.comment_only_lines.is_empty() {
+        facts.insert("comment_only_lines", json!(material.comment_only_lines));
+    }
     let mut policy = format!("{:?}", workflow.steps);
     if !facts.is_empty() {
         policy.push_str(&compact(&facts)?);
