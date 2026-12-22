@@ -5316,33 +5316,39 @@ fn validate_outline_articles(
     validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
-// A citation may intentionally cover only a few statements. Only compare
-// ranges explicitly presented as the named function's definition, and
-// recompute the boundary from the pinned file rather than model metadata.
-fn definition_claim_error(cwd: &Path, revision: &str, source: &Source, text: &str) -> Option<String> {
-    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:的)?(?:完整)?(?:函数)?定义\s*[(（]\s*([A-Za-z0-9_./-]+):([0-9]+)\s*[-–—]\s*([0-9]+)\s*[)）]").unwrap()
+// Check explicit whole-definition claims against the same pinned boundaries
+// in both writer submissions and reviewer findings. Partial excerpts are valid.
+fn check_definition_claim(
+    source: &Source, text: &str, lookup: impl FnOnce() -> Option<Definition>,
+) -> Option<String> {
+    static CLAIMS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
+        let name = r"(?P<symbol>[A-Za-z_][A-Za-z0-9_]*)";
+        let span = r"(?P<path>[A-Za-z0-9_./-]+):(?P<start>[0-9]+)\s*[-–—]\s*(?P<end>[0-9]+)";
+        [
+            format!(r"{name}\s*的?(?:完整)?(?:函数)?定义\s*[(（]\s*{span}\s*[)）]"),
+            format!(r"{name}\s*[是为]\s*{span}\s*的完整定义"),
+            format!(r"{span}\s*[是为]\s*{name}\s*的完整定义"),
+        ].iter().map(|pattern| regex::Regex::new(pattern).unwrap()).collect()
     });
-    let mut bounds = None;
-    for hit in CLAIM.captures_iter(text) {
-        if hit[1] != source.symbol || !Path::new(&source.path).ends_with(&hit[2]) {
-            continue;
-        }
-        if bounds.is_none() {
-            let raw = source_text(cwd, revision, &source.path).ok()?;
-            bounds = covering_definition(&raw, source).ok()?;
-        }
-        let definition = bounds.as_ref()?;
-        if hit[3].parse::<usize>().ok() != Some(definition.start)
-            || hit[4].parse::<usize>().ok() != Some(definition.end)
-        {
-            return Some(format!(
-                "{} 的完整定义为 {}:{}-{}，本篇主引文为 {}-{}。请按证据区分定义和局部片段。",
-                source.symbol, source.path, definition.start, definition.end, source.start, source.end
-            ));
-        }
-    }
-    None
+    let mut claims = CLAIMS.iter().flat_map(|re| re.captures_iter(text))
+        .filter(|hit| hit["symbol"] == source.symbol && Path::new(&source.path).ends_with(&hit["path"]))
+        .peekable();
+    claims.peek()?;
+    let definition = lookup()?;
+    claims.any(|hit| {
+        hit["start"].parse::<usize>().ok() != Some(definition.start)
+            || hit["end"].parse::<usize>().ok() != Some(definition.end)
+    }).then(|| format!(
+        "{} 的完整定义为 {}:{}-{}，本篇主引文为 {}-{}。请按证据区分定义和局部片段。",
+        source.symbol, source.path, definition.start, definition.end, source.start, source.end
+    ))
+}
+
+fn definition_claim_error(cwd: &Path, revision: &str, source: &Source, text: &str) -> Option<String> {
+    check_definition_claim(source, text, || {
+        let raw = source_text(cwd, revision, &source.path).ok()?;
+        covering_definition(&raw, source).ok()?
+    })
 }
 
 fn validate_outline_structure(

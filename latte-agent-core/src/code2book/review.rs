@@ -744,6 +744,7 @@ pub(super) struct ReviewScope {
     setup_owners: BTreeMap<String, String>,
     evidence_inputs: BTreeMap<String, Vec<String>>,
     citations: BTreeMap<String, Vec<Source>>,
+    bounds: BTreeMap<String, Definition>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
     articles: BTreeMap<String, (String, BTreeSet<String>)>,
@@ -783,6 +784,19 @@ impl ReviewScope {
                     flags.extend(experiment_flags(&other.condition));
                 }
                 scope.flags.insert(a.key.clone(), flags);
+            }
+            // Use only an unambiguous indexed definition containing the
+            // primary citation. Never rely on a range supplied by the writer.
+            let primary = &a.source;
+            let mut matching = definitions.get(primary.symbol.as_str()).into_iter().flatten()
+                .filter_map(|(path, site)| {
+                    let start = usize::try_from(site["start"].as_u64()?).ok()?;
+                    let end = usize::try_from(site["end"].as_u64()?).ok()?;
+                    (*path == primary.path && start > 0 && start <= primary.start && primary.end <= end)
+                        .then_some(Definition { start, end })
+                });
+            if let (Some(site), None) = (matching.next(), matching.next()) {
+                scope.bounds.insert(a.key.clone(), site);
             }
             let promise = format!("{} {} {}", a.title, a.question, json!(a.coverage));
             let mut local: BTreeSet<String> = planning::tokens(&promise)
@@ -863,6 +877,11 @@ impl ReviewScope {
 
     fn challenge(&self, issue: &Issue) -> Option<String> {
         let (key, field) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+        if let Some(primary) = self.citations.get(key).and_then(|sources| sources.first()) {
+            if let Some(reason) = check_definition_claim(primary, &issue.requirement, || self.bounds.get(key).cloned()) {
+                return Some(reason);
+            }
+        }
         if !matches!(field, "source" | "supporting_sources") {
             return None;
         }
@@ -2001,6 +2020,26 @@ mod tests {
         round.requested.insert(serde_json::from_value(receipt["requests"][0].clone()).unwrap());
         assert!(round.compile_decision(ask).is_err());
         assert!(round.compile_decision(&named).is_err());
+    }
+
+    #[test]
+    fn challenge_wrong_definition_bounds_even_on_prose_findings() {
+        let mut scope = ReviewScope::default();
+        scope.citations.insert("page".into(), vec![Source {
+            path: "src/main.c".into(), symbol: "run".into(), start: 5, end: 7, definition: None,
+        }]);
+        scope.bounds.insert("page".into(), Definition { start: 5, end: 24 });
+        let challenge = |text: &str| scope.challenge(&Issue {
+            target: "articles.page.question".into(), alternatives: vec![], requirement: text.into(),
+        });
+        for wrong in ["run 是 main.c:5-12 的完整定义", "src/main.c:5-12 是 run 的完整定义",
+            "从 run 函数定义（main.c:5-12）看"] {
+            assert!(challenge(wrong).unwrap().contains("src/main.c:5-24"));
+        }
+        for valid in ["run 是 main.c:5-24 的完整定义", "main.c:5-7 是 run 的片段",
+            "main.c:5-7 是 other 的完整定义", "other.c:5-7 是 run 的完整定义"] {
+            assert!(challenge(valid).is_none());
+        }
     }
 
     #[test]
