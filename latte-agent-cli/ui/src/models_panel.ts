@@ -28,6 +28,7 @@ interface UIBinding {
   onTestClick: (opts: { def: ModelDef; key: string | null }) => void;
 }
 export interface ModelsPanelController {
+  getModels(): ModelWithSource[];
   isOpen(): boolean;
   open(): void;
   /** 打开面板并选中指定 model。接受 `provider/name` 全键或裸 name
@@ -744,6 +745,7 @@ export function mountModelsPanel(opts: { container: UIBinding }): ModelsPanelCon
   }
 
   return {
+    getModels: () => items.slice(),
     isOpen: () => !container.panelEl.classList.contains("hidden"),
     open: () => {
       container.panelEl.classList.remove("hidden");

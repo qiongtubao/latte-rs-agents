@@ -1,4 +1,4 @@
-import type { SessionInfo, ModelWithSource, ChatEvent } from "./api";
+import type { SessionInfo, ChatEvent } from "./api";
 import {
   ensureSession, listSessions, createSession,
   switchSession, getSession, subscribeEvents, fetchSubsession,
@@ -270,7 +270,6 @@ async function main(): Promise<void> {
     },
   });
   // 模型管理面板：下拉菜单 + 表单编辑器
-  const modelsItems: ModelWithSource[] = [];  // shared ref for test dialog
   const modelsPanel = mountModelsPanel({
     container: {
       panelEl: $("models-panel"),
@@ -310,6 +309,8 @@ async function main(): Promise<void> {
       tabBtns: document.querySelectorAll<HTMLButtonElement>(".test-tab"),
       tabPanes: document.querySelectorAll<HTMLElement>(".test-pane"),
       promptInput: $("test-prompt") as HTMLTextAreaElement,
+      httpPrompt: $("test-prompt-http") as HTMLTextAreaElement,
+      imagePrompt: $("test-prompt-image") as HTMLTextAreaElement,
       imageFileInput: $("test-image-input") as HTMLInputElement,
       imagePreviewEl: $("test-image-preview"),
       imageClearBtn: $("test-image-clear") as HTMLButtonElement,
@@ -322,7 +323,7 @@ async function main(): Promise<void> {
       resultBodyEl: $("test-result-body"),
       resultAvailableModelsEl: $("test-result-available"),
     },
-    getModels: () => modelsItems,
+    getModels: modelsPanel.getModels,
   });
 
   // 挂载日志面板：方便排查页面无响应等问题

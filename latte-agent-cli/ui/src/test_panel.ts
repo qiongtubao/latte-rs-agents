@@ -14,7 +14,6 @@
 //   4. 图片输入：multipart + base64 列表塞进 user content。
 //   5. 图片生成：能力探测展示（不支持时给说明）。
 import {
-  listModels,
   testModel,
   getModelCapabilities,
   type ModelDef,
@@ -29,7 +28,7 @@ interface UIBinding {
   overlayEl: HTMLElement;
   /** 「×」关闭按钮。 */
   closeBtn: HTMLButtonElement;
-  /** 顶部 model selector（option 的 value 是 `provider/name`，空串代表未选）。 */
+  /** 按选项位置绑定当前表单和各来源的已保存模型。 */
   modelSelect: HTMLSelectElement;
   /** 「查看能力」按钮 —— 调 `getModelCapabilities`。 */
   capabilitiesBtn: HTMLButtonElement;
@@ -39,8 +38,10 @@ interface UIBinding {
   tabBtns: NodeListOf<HTMLButtonElement> | HTMLButtonElement[];
   /** 5 个 tab pane。 */
   tabPanes: NodeListOf<HTMLElement> | HTMLElement[];
-  /** 共用 prompt textarea（连通测试不用）。 */
+  /** 每个测试页签使用自己的输入。 */
   promptInput: HTMLTextAreaElement;
+  httpPrompt: HTMLTextAreaElement;
+  imagePrompt: HTMLTextAreaElement;
   /** 图片输入 tab：file input + 缩略图容器 + 清空按钮。 */
   imageFileInput: HTMLInputElement;
   imagePreviewEl: HTMLElement;
@@ -71,10 +72,10 @@ export function mountTestDialog(opts: {
   const { container, getModels } = opts;
   let isOpen = false;
   let currentDef: ModelDef | null = null;
-  let currentKey: string | null = null;
+  let choices: Array<{ key: string | null; def: ModelDef }> = [];
+  let generation = 0;
   let images: string[] = [];
   let running = false;
-  let lastCapabilities: ModelCapabilities | null = null;
 
   // 关闭（× / Esc / overlay 点击）
   container.closeBtn.addEventListener("click", () => close());
@@ -99,25 +100,23 @@ export function mountTestDialog(opts: {
     });
   });
 
-  // model 选择变化时，自动拉能力
-  container.modelSelect.addEventListener("change", () => {
-    const key = container.modelSelect.value;
-    currentKey = key || null;
-    if (key) {
-      void refreshCapabilities(key);
-    } else {
-      lastCapabilities = null;
-      renderCapabilityBadges(null);
-    }
-  });
+  // Keep the unsaved form and each saved definition distinct, even
+  // when the project and global catalogs use the same provider/name.
+  function selectTarget(): void {
+    generation++;
+    const choice = choices[container.modelSelect.selectedIndex];
+    currentDef = choice?.def ?? null;
+    setResult(null);
+    renderCapabilityBadges(null);
+    setStatus("就绪");
+    if (choice?.key) void refreshCapabilities(choice.key);
+  }
 
+  container.modelSelect.addEventListener("change", selectTarget);
   container.capabilitiesBtn.addEventListener("click", () => {
-    const key = container.modelSelect.value;
-    if (key) {
-      void refreshCapabilities(key);
-    } else {
-      setStatus("请先选一个 model", true);
-    }
+    const key = choices[container.modelSelect.selectedIndex]?.key;
+    if (key) void refreshCapabilities(key);
+    else setStatus("保存模型后可查询能力", true);
   });
 
   // 图片上传
@@ -156,6 +155,7 @@ export function mountTestDialog(opts: {
   function close(): void {
     container.overlayEl.classList.add("hidden");
     isOpen = false;
+    generation++;
   }
 
   function setStatus(msg: string, error = false): void {
@@ -164,53 +164,36 @@ export function mountTestDialog(opts: {
   }
 
   function open(opts: { def: ModelDef; key: string | null }): void {
-    currentDef = opts.def;
-    currentKey = opts.key;
-    refreshModelSelect();
-    if (opts.key) {
-      container.modelSelect.value = opts.key;
-      void refreshCapabilities(opts.key);
-    } else {
-      container.modelSelect.value = "";
-      lastCapabilities = null;
-      renderCapabilityBadges(null);
+    const select = container.modelSelect;
+    choices = [opts];
+    const label = `${opts.def.provider}/${opts.def.name}`;
+    select.replaceChildren(new Option(`${label}（当前表单）`, label));
+    for (const { key, source, file_path, ...def } of getModels()) {
+      choices.push({ key, def });
+      select.add(new Option(`${key}（${source} · ${file_path}）`, `saved-${choices.length - 1}`));
     }
-    // 清空之前的结果与图片
+    select.selectedIndex = 0;
     container.promptInput.value = "你好，请用一句话介绍自己。";
+    container.httpPrompt.value = "";
+    container.imagePrompt.value = "";
     images = [];
     container.imageFileInput.value = "";
     renderImagePreview();
-    setResult(null);
-    setStatus("就绪");
     container.overlayEl.classList.remove("hidden");
     isOpen = true;
-  }
-
-  function refreshModelSelect(): void {
-    const models = getModels();
-    container.modelSelect.replaceChildren();
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = "（选择 model）";
-    container.modelSelect.appendChild(placeholder);
-    for (const m of models) {
-      const opt = document.createElement("option");
-      opt.value = m.key;
-      opt.textContent = `${m.key}${m.name !== m.key ? `  —  ${m.name}` : ""}`;
-      container.modelSelect.appendChild(opt);
-    }
+    selectTarget();
   }
 
   async function refreshCapabilities(key: string): Promise<void> {
-    setStatus("查询能力中…");
+    const target = generation;
     try {
       const caps = await getModelCapabilities(key);
-      lastCapabilities = caps;
+      if (target !== generation) return;
       renderCapabilityBadges(caps);
-      setStatus("已查询能力");
     } catch (e) {
-      setStatus(`查询能力失败: ${(e as Error).message}`, true);
-      renderCapabilityBadges(null);
+      if (target === generation) {
+        container.capabilityBadgesEl.textContent = `查询能力失败: ${(e as Error).message}`;
+      }
     }
   }
 
@@ -258,14 +241,16 @@ export function mountTestDialog(opts: {
       container.resultAvailableModelsEl.textContent = "";
       return;
     }
+    const connectivity = r.mode === "connectivity";
+    const success = connectivity ? "接口可达，尚未验证模型调用权限" : "调用成功";
     container.resultStatusEl.textContent = r.ok
-      ? `✓ OK (${r.status ?? "—"})`
+      ? `✓ ${success} (${r.status ?? "—"})`
       : `✗ ${r.error ?? "失败"}`;
     container.resultStatusEl.classList.toggle("error", !r.ok);
     container.resultStatusEl.classList.toggle("ok", r.ok);
     // 把实际下发的输出上限显示出来。只看「通了」判断不了上限配得对不对
     // —— 这个面板以前写死 1024，配置里那个值从来没被测到过。
-    const cap =
+    const cap = connectivity ? "" :
       r.max_tokens_sent === undefined
         ? " · max_tokens 未下发（用厂商默认）"
         : ` · max_tokens=${r.max_tokens_sent}`;
@@ -287,7 +272,10 @@ export function mountTestDialog(opts: {
     }
     // image 模式复用 http 模式 + images 字段
     const actualMode: TestMode = mode === "image" ? "http" : mode;
-    const prompt = container.promptInput.value.trim();
+    const target = generation;
+    const input = mode === "http" ? container.httpPrompt
+      : mode === "image" ? container.imagePrompt : container.promptInput;
+    const prompt = input.value.trim();
     const useImages = mode === "image" ? images : [];
 
     if (actualMode !== "connectivity" && !prompt) {
@@ -299,8 +287,9 @@ export function mountTestDialog(opts: {
       return;
     }
     running = true;
-    setStatus(`运行 ${mode} 测试中…`);
     setResult(null);
+    setStatus(`运行 ${mode} 测试中…`);
+    container.modelSelect.disabled = true;
     try {
       const resp = await testModel({
         def: currentDef,
@@ -308,9 +297,9 @@ export function mountTestDialog(opts: {
         prompt,
         images: useImages.length > 0 ? useImages : undefined,
       });
-      setResult(resp);
-      setStatus(resp.ok ? `✓ ${mode} 测试通过` : `✗ ${mode} 测试失败`);
+      if (target === generation) setResult(resp);
     } catch (e) {
+      if (target !== generation) return;
       setResult({
         ok: false,
         mode: actualMode,
@@ -320,6 +309,7 @@ export function mountTestDialog(opts: {
       setStatus(`✗ ${mode} 测试失败: ${(e as Error).message}`, true);
     } finally {
       running = false;
+      container.modelSelect.disabled = false;
     }
   }
 
