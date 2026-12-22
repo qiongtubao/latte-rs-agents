@@ -166,9 +166,9 @@ struct FallbackWindow {
     start: usize,
     request: usize,
     reserve_at: Duration,
-    // Only the immediate successor of a private timeout can undo
-    // this specific local cooldown, and only if its backups are blocked.
-    stalled_until: Option<Instant>,
+    // The fallback cursor moves after every attempt. Keep the original
+    // chain index and its exact cooldown together until the backups finish.
+    recovery: Option<(usize, Instant)>,
 }
 
 impl FallbackWindow {
@@ -182,7 +182,7 @@ impl FallbackWindow {
         if shares > 1 && !first_content.is_zero() {
             reserve_at = reserve_at.min(elapsed.saturating_add(first_content));
         }
-        Self { start: 0, request, reserve_at, stalled_until: None }
+        Self { start: 0, request, reserve_at, recovery: None }
     }
 }
 
@@ -231,7 +231,7 @@ impl DispatchTimeBudget {
         let mut current = *window.borrow();
         if current.request == self.requests_started.load(std::sync::atomic::Ordering::Relaxed) {
             current.request += 1;
-            current.stalled_until = None;
+            current.recovery = None;
             window.send_replace(current);
         }
     }
@@ -249,6 +249,7 @@ impl DispatchTimeBudget {
             current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(), self.progress.for_model(Some(next)).first_content,
         );
         slot.start = start;
+        slot.recovery = current.recovery;
         window.send_replace(slot);
         Some(next.model.id.clone())
     }
@@ -271,15 +272,15 @@ impl DispatchTimeBudget {
     }
 
     fn timeout_handoff(&self, chain: &[ModelClient], from: &str, recoverable: bool) -> Option<String> {
-        let model = chain.iter().find(|mc| mc.model.id == from)?;
+        let index = chain.iter().position(|mc| mc.model.id == from)?;
         let to = self.handoff(chain, from)?;
-        let _ = self.progress_timeout.set(from.to_owned());
+        let first = self.progress_timeout.set(from.to_owned()).is_ok();
         let until = Instant::now() + self.remaining();
-        *model.cooldown_until.lock() = Some(until);
-        if recoverable {
-            if let Some(window) = &self.fallback_window {
-                window.send_modify(|next| next.stalled_until = Some(until));
-            }
+        *chain[index].cooldown_until.lock() = Some(until);
+        // A second stall is not a permanent account rejection. It must
+        // invalidate the first recovery without opening another one.
+        if let Some(window) = &self.fallback_window {
+            window.send_modify(|next| next.recovery = (first && recoverable).then_some((index, until)));
         }
         Some(to)
     }
@@ -665,8 +666,8 @@ impl Agent {
         let recovery = std::iter::once_with(|| {
             let b = budget?;
             let slot = *b.fallback_window.as_ref()?.borrow();
-            let until = slot.stalled_until?;
-            let mc = self.model_chain.get(slot.start.checked_sub(1)?)?;
+            let (index, until) = slot.recovery?;
+            let mc = self.model_chain.get(index)?;
             (b.owns_retry_slot(b.requests_started.load(std::sync::atomic::Ordering::Relaxed))
                 && b.progress_timeout.get() == Some(&mc.model.id))
                 .then_some((mc, Some((b, until))))
@@ -12711,7 +12712,10 @@ retry_on_cooldown_secs = 75
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-        for (status, no_headers) in [(402, false), (400, false), (402, true)] {
+        for (status, no_headers, extra) in [
+            (402, false, false), (400, false, false), (402, true, false),
+            (400, true, true), (403, true, true), (402, false, true),
+        ] {
             let backup = MockServer::start().await;
             let reason = if status == 402 { "Insufficient Balance" } else { "invalid request" };
             Mock::given(method("POST"))
@@ -12723,7 +12727,19 @@ retry_on_cooldown_secs = 75
             first.base_url = format!("http://{}", listener.local_addr().unwrap());
             let mut notices = crate::billing::subscribe();
             let mut second = model_at(&backup, "rejected-backup");
-            second.api_key = format!("private-recovery-{status}-{no_headers}");
+            second.api_key = format!("private-recovery-{status}-{no_headers}-{extra}");
+            let denied = MockServer::start().await;
+            let mut chain = vec![first];
+            if extra {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(401)
+                        .set_body_json(serde_json::json!({"error":{"message":"unauthorized"}})))
+                    .mount(&denied).await;
+                let mut middle = model_at(&denied, "unauthorized-backup");
+                middle.api_key = format!("denied-{status}-{no_headers}");
+                chain.push(middle);
+            }
+            chain.push(second);
             let server = tokio::spawn(async move {
                 let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 let (mut stalled, _) = listener.accept().await.unwrap();
@@ -12736,7 +12752,7 @@ retry_on_cooldown_secs = 75
                 fresh.read(&mut [0; 8192]).await.unwrap();
                 fresh.write_all(format!("{headers}{}", openai_sse_body(&["recovered"])).as_bytes()).await.unwrap();
             });
-            let agent = Agent::new_with_chain("test".into(), test_role(), vec![first, second],
+            let agent = Agent::new_with_chain("test".into(), test_role(), chain,
                 GenerateParams::default()).unwrap();
             let mut runner = AgentRunner::new(agent)
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -12751,17 +12767,20 @@ retry_on_cooldown_secs = 75
             let result = tokio::time::timeout(Duration::from_secs(6),
                 probe.scope(runner.run_turn(&[Message::user("hi")], None))).await.unwrap();
             let requests = runner.dispatch_deadline.as_ref().unwrap().requests_started.load(std::sync::atomic::Ordering::Relaxed);
-            if status == 402 {
+            assert_eq!(denied.received_requests().await.unwrap().len(), usize::from(extra));
+            assert_eq!(backup.received_requests().await.unwrap().len(), 1);
+            if matches!(status, 402 | 403) {
                 assert_eq!(result.unwrap(), "recovered");
-                assert_eq!(requests, 3);
+                assert_eq!(requests, 3 + usize::from(extra));
                 // Observe the actual removal event and requests for this turn.
-                assert!(std::iter::from_fn(|| notices.try_recv().ok())
-                    .any(|notice| notice.models.iter().any(|id| id == "rejected-backup")));
-                assert_eq!(backup.received_requests().await.unwrap().len(), 1);
+                if status == 402 {
+                    assert!(std::iter::from_fn(|| notices.try_recv().ok())
+                        .any(|notice| notice.models.iter().any(|id| id == "rejected-backup")));
+                }
                 server.await.unwrap();
             } else {
                 assert!(result.is_err());
-                assert_eq!(requests, 2);
+                assert_eq!(requests, 2 + usize::from(extra));
                 server.abort();
             }
         }
