@@ -1450,7 +1450,10 @@ fn macro_context(cwd: &Path, revision: &str, name: &str) -> Option<Value> {
         "code":code,"kind":"macro_definition"}))
 }
 
-pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<String, Value>) {
+pub(super) fn project_code(
+    cwd: &Path, revision: &str, evidence: &mut BTreeMap<String, Value>,
+    scope: Option<&review::ReviewScope>,
+) {
     let mut files = BTreeMap::new();
     let mut lookups = 2;
     let mut project = |source: &Source, lines: &mut Vec<Value>| {
@@ -1506,9 +1509,29 @@ pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<S
             _ => {}
         }
     }
-    for (key, value) in evidence {
+    for (key, value) in evidence.iter_mut() {
         if !key.starts_with('$') || matches!(key.as_str(), "$shared_setup_evidence" | "$prerequisite_evidence") {
             visit(value, &mut project);
+        }
+    }
+    // Reuse only already verified Git blobs. Rebuild on every projection;
+    // a persisted suggestion cannot supply executable lines or grant edits.
+    let mut remaining = MAX_REVIEW_TAIL_BYTES;
+    for (key, value) in evidence {
+        let Some(fields) = value.as_object_mut() else { continue };
+        fields.remove("experiment_line_context");
+        let Some((path, requested)) = scope.and_then(|s| s.experiment_context(key, revision)) else { continue };
+        let Some(Some((_, code))) = files.get(path) else { continue };
+        let lines: Vec<_> = code.lines().enumerate()
+            .filter(|(i, line)| requested.contains(&(i + 1)) && !line.trim().is_empty())
+            .map(|(i, line)| format!("{} {}", i + 1, line.trim_end()))
+            .collect();
+        if lines.is_empty() { continue; }
+        let context = json!({"path":path, "lines":lines});
+        let bytes = context.to_string().len();
+        if bytes <= remaining {
+            fields.insert("experiment_line_context".into(), context);
+            remaining -= bytes;
         }
     }
 }
@@ -1531,7 +1554,7 @@ fn macro_context_uses_only_unique_pinned_object_definitions() {
     let mut view = BTreeMap::from([("lesson".into(), json!({
         "source":{"path":"a.c","symbol":"f","start":2,"end":2},"code":[" SETUP;"]
     }))]);
-    project_code(cwd, rev, &mut view);
+    project_code(cwd, rev, &mut view, None);
     let hint = &view["lesson"]["macro_context"];
     assert_eq!(hint["source"]["path"], "a.h");
     assert_eq!(hint["code"][1], "  int x = init()");

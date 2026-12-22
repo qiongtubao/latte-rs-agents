@@ -745,6 +745,7 @@ pub(super) struct ReviewScope {
     evidence_inputs: BTreeMap<String, Vec<String>>,
     citations: BTreeMap<String, Vec<Source>>,
     bounds: BTreeMap<String, Definition>,
+    experiment_lines: BTreeMap<String, BTreeSet<usize>>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
     articles: BTreeMap<String, (String, BTreeSet<String>)>,
@@ -796,6 +797,10 @@ impl ReviewScope {
                         .then_some(Definition { start, end })
                 });
             if let (Some(site), None) = (matching.next(), matching.next()) {
+                let lines = planning::experiment_lines(a, &site, survey);
+                if !lines.is_empty() {
+                    scope.experiment_lines.insert(a.key.clone(), lines);
+                }
                 scope.bounds.insert(a.key.clone(), site);
             }
             let promise = format!("{} {} {}", a.title, a.question, json!(a.coverage));
@@ -818,6 +823,16 @@ impl ReviewScope {
             scope.articles.insert(a.key.clone(), (a.question.clone(), local));
         }
         scope
+    }
+
+    pub(super) fn experiment_context<'a>(
+        &'a self, key: &str, revision: &str,
+    ) -> Option<(&'a str, &'a BTreeSet<usize>)> {
+        if self.revision != revision {
+            return None;
+        }
+        let source = self.citations.get(key)?.first()?;
+        Some((&source.path, self.experiment_lines.get(key)?))
     }
 
     // Local review may omit the comparison that supplied a probe's setup.

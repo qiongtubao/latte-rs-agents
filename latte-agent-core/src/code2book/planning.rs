@@ -1809,6 +1809,36 @@ impl<'a> ReferenceLines<'a> {
     }
 }
 
+pub(super) static EXPERIMENT_FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"《([^《》:]+)》|([a-zA-Z0-9_./+-]+\.[a-zA-Z0-9_]+):([0-9]+(?:[-–—][0-9]+)?)").unwrap()
+    });
+
+// This context is not a new citation. Only show lines inside the indexed
+// definition of the primary symbol; omit lines already in the main excerpt.
+pub(super) fn experiment_lines(article: &Article, span: &Definition, survey: &Survey) -> BTreeSet<usize> {
+    let source = &article.source;
+    let mut result = BTreeSet::new();
+    for (_, text) in article.review_fields().filter(|(field, _)| field.starts_with("coverage.")) {
+        for hit in EXPERIMENT_FILE.captures_iter(text) {
+            let (Some(file), Some(range)) = (hit.get(2), hit.get(3)) else { continue };
+            let name = file.as_str().strip_prefix("./").unwrap_or(file.as_str());
+            if !Path::new(&source.path).ends_with(name)
+                || (name.contains('/') && name != source.path)
+                || survey.files.keys().any(|p| p != &source.path && Path::new(p).ends_with(name))
+            {
+                continue;
+            }
+            let range = range.as_str();
+            let (lo, hi) = range.split_once(['-', '–', '—']).unwrap_or((range, range));
+            let (Ok(lo), Ok(hi)) = (lo.parse::<usize>(), hi.parse::<usize>()) else { continue };
+            if lo >= span.start && lo <= hi && hi <= span.end && hi - lo < MAX_REPAIR_FUNCTION_LINES {
+                result.extend((lo..=hi).filter(|n| !(source.start..=source.end).contains(n)));
+            }
+        }
+    }
+    result
+}
+
 // Treat only explicit file locators as citations. Dotted expressions in
 // prose are often field accesses. The survey is partial, so an unindexed
 // file (e.g. a macro header) is left to pinned evidence review.
@@ -1820,10 +1850,7 @@ pub(super) fn experiment_reference_error(
     text: &str,
     lines: &mut ReferenceLines<'_>,
 ) -> Option<String> {
-    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"《([^《》:]+)》|([a-zA-Z0-9_./+-]+\.[a-zA-Z0-9_]+):([0-9]+(?:[-–—][0-9]+)?)").unwrap()
-    });
-    if !FILE.is_match(text) {
+    if !EXPERIMENT_FILE.is_match(text) {
         return None;
     }
     // Generated recipes are owned by the engine, not editable prose.
@@ -1841,7 +1868,7 @@ pub(super) fn experiment_reference_error(
     }) {
         return Some(reason);
     }
-    for capture in FILE.captures_iter(text) {
+    for capture in EXPERIMENT_FILE.captures_iter(text) {
         let name = capture.get(1).or_else(|| capture.get(2))?.as_str().trim();
         let name = name.strip_prefix("./").unwrap_or(name);
         let matches = |path: &str| path == name

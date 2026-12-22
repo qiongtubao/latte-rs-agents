@@ -758,7 +758,7 @@ fn review_view(
                 if let Some(scope) = scope {
                     scope.share_setups(cwd, revision, &mut evidence);
                 }
-                review_evidence::project_code(cwd, revision, &mut evidence);
+                review_evidence::project_code(cwd, revision, &mut evidence, scope);
             }
             for (key, entry) in &mut evidence {
                 if !key.starts_with('$') {
@@ -2565,7 +2565,7 @@ impl OutlineReview {
                 .is_some_and(|(owner, field)| owner == key && matches!(field, "source" | "supporting_sources"))
         }));
         let original = evidence.clone();
-        review_evidence::project_code(cwd, revision, &mut evidence);
+        review_evidence::project_code(cwd, revision, &mut evidence, None);
         evidence != original
     }
 
@@ -8942,6 +8942,25 @@ mod outline_repair_tests {
             end: 2,
             definition: None,
         };
+        let mut indexed: Survey = decode(&json!(survey).to_string()).unwrap();
+        indexed.files.insert("store.c".into(), json!({"result":{"definitions":[{
+            "path":"store.c", "symbol":"publish", "start":1, "end":9
+        }]}}));
+        a.coverage.as_mut().unwrap().observe =
+            "核对 store.c:1-5 和 store.c:6-7，排除越界 store.c:8-12".into();
+        let evidence = json!({
+            "$review_projection":{"revision":revision.trim()},
+            "arena-dalloc-entry":{"source":a.source,"code":raw.lines().take(2).collect::<Vec<_>>(),
+                "experiment_line_context":{"lines":["伪造"]}}
+        }).to_string();
+        let round = review::ReviewRound::for_survey(&json!(outline).to_string(), None, Some(&json!(indexed).to_string())).unwrap();
+        let mut vars = std::collections::HashMap::new();
+        round.prompt_vars(cwd, &json!(outline).to_string(), Some(&evidence), &mut vars);
+        let view: Value = decode(&vars["outline_evidence"]).unwrap();
+        let lines = &view["arena-dalloc-entry"]["experiment_line_context"]["lines"];
+        assert_eq!(lines.as_array().unwrap().len(), 5);
+        assert!(lines[0].as_str().unwrap().starts_with("3 "));
+        assert!(lines[4].as_str().unwrap().starts_with("7 "));
         for text in [
             "在 store.c:2-5 行核对是否对 table 的写入发生",
             "在 store.c:2-5 行核对对 row 的写入",
