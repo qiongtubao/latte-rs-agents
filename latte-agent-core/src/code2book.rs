@@ -5316,6 +5316,35 @@ fn validate_outline_articles(
     validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
+// A citation may intentionally cover only a few statements. Only compare
+// ranges explicitly presented as the named function's definition, and
+// recompute the boundary from the pinned file rather than model metadata.
+fn definition_claim_error(cwd: &Path, revision: &str, source: &Source, text: &str) -> Option<String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:的)?(?:完整)?(?:函数)?定义\s*[(（]\s*([A-Za-z0-9_./-]+):([0-9]+)\s*[-–—]\s*([0-9]+)\s*[)）]").unwrap()
+    });
+    let mut bounds = None;
+    for hit in CLAIM.captures_iter(text) {
+        if hit[1] != source.symbol || !Path::new(&source.path).ends_with(&hit[2]) {
+            continue;
+        }
+        if bounds.is_none() {
+            let raw = source_text(cwd, revision, &source.path).ok()?;
+            bounds = covering_definition(&raw, source).ok()?;
+        }
+        let definition = bounds.as_ref()?;
+        if hit[3].parse::<usize>().ok() != Some(definition.start)
+            || hit[4].parse::<usize>().ok() != Some(definition.end)
+        {
+            return Some(format!(
+                "{} 的完整定义为 {}:{}-{}，本篇主引文为 {}-{}。请按证据区分定义和局部片段。",
+                source.symbol, source.path, definition.start, definition.end, source.start, source.end
+            ));
+        }
+    }
+    None
+}
+
 fn validate_outline_structure(
     cwd: &Path,
     survey: &Survey,
@@ -5399,6 +5428,9 @@ fn validate_outline_structure(
                             &format!("/{field}"),
                             format!("文章 {id} 的 {field} {reason}"),
                         );
+                    }
+                    if let Some(error) = definition_claim_error(cwd, &survey.revision, &article.source, text) {
+                        report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));
                     }
                 }
                 if !questions.insert(&article.question) {

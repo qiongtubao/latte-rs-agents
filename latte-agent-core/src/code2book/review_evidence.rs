@@ -1413,21 +1413,59 @@ pub(super) fn executable_lines(path: &str, raw: &str) -> Option<String> {
     }
 }
 
+// A bare C macro statement has no call edge. Show its pinned definition
+// as read-only context, without claiming which build configuration is active.
+fn macro_context(cwd: &Path, revision: &str, name: &str) -> Option<Value> {
+    if !identifier(name) || name.bytes().any(|b| b.is_ascii_lowercase())
+        || revision.len() < 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let pattern = format!(r"^[[:blank:]]*#[[:blank:]]*(define|undef)[[:blank:]]+{name}([^a-zA-Z0-9_]|$)");
+    let hits = git(cwd, &["grep", "-l", "-z", "-E", "-e", &pattern, revision, "--", "*.h", "*.c"]).ok()?;
+    let hit = std::str::from_utf8(&hits).ok()?.strip_suffix('\0')?;
+    if hit.contains('\0') { return None; }
+    let path = hit.strip_prefix(revision)?.strip_prefix(':')?;
+    let raw = source_text(cwd, revision, path).ok()?;
+    let re = regex::Regex::new(&format!("(?m){pattern}")).ok()?;
+    let mut directives = re.find_iter(&raw);
+    let at = directives.next()?.start();
+    if directives.next().is_some() { return None; }
+    let offset = at + raw[at..].find('#')?;
+    let tree = symbols::parser_for("c").ok()?.parse(&raw, None)?;
+    let mut node = tree.root_node().descendant_for_byte_range(offset, offset + 1)?;
+    while node.kind() != "preproc_def" { node = node.parent()?; }
+    if node.has_error() || node.start_byte() != offset
+        || node.child_by_field_name("name")?.utf8_text(raw.as_bytes()).ok()? != name
+    {
+        return None;
+    }
+    let text = node.utf8_text(raw.as_bytes()).ok()?.trim_end();
+    if text.len() > 1024 || text.lines().count() > 12 || text.ends_with('\\') {
+        return None;
+    }
+    let start = node.start_position().row + 1;
+    let code: Vec<_> = text.lines().collect();
+    Some(json!({"source":{"symbol":name,"path":path,"start":start,"end":start+code.len()-1},
+        "code":code,"kind":"macro_definition"}))
+}
+
 pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<String, Value>) {
     let mut files = BTreeMap::new();
+    let mut lookups = 2;
     let mut project = |source: &Source, lines: &mut Vec<Value>| {
         if validate_citation_range(source).is_err() || lines.len() != source.end - source.start + 1 {
-            return;
+            return None;
         }
         let file = files.entry(source.path.clone()).or_insert_with(|| {
             let raw = source_text(cwd, revision, &source.path).ok()?;
             let code = executable_lines(&source.path, &raw)?;
             Some((raw, code))
         });
-        let Some((raw, code)) = file else { return };
+        let Some((raw, code)) = file else { return None };
         let start = source.start - 1;
         if !raw.lines().skip(start).take(lines.len()).map(Some).eq(lines.iter().map(Value::as_str)) {
-            return;
+            return None;
         }
         let excerpt: Vec<_> = code.lines().skip(start).take(lines.len()).collect();
         if excerpt.iter().any(|s| !s.trim().is_empty()) {
@@ -1437,17 +1475,33 @@ pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<S
                 }
             }
         }
+        if lookups == 0 || graph_language(&source.path).ok()? != "c" { return None; }
+        let name = lines.iter().filter_map(Value::as_str)
+            .filter_map(|line| line.trim().strip_suffix(';').map(str::trim))
+            .find(|name| identifier(name) && name.bytes().any(|b| b.is_ascii_uppercase())
+                && !name.bytes().any(|b| b.is_ascii_lowercase()))?;
+        lookups -= 1;
+        let mut hint = macro_context(cwd, revision, name)?;
+        if let Ok(Some(bounds)) = covering_definition(raw, source) {
+            hint["enclosing_function"] = json!({
+                "path":source.path, "symbol":source.symbol, "start":bounds.start, "end":bounds.end
+            });
+        }
+        Some(hint)
     };
-    fn visit(value: &mut Value, project: &mut impl FnMut(&Source, &mut Vec<Value>)) {
+    fn visit(value: &mut Value, project: &mut impl FnMut(&Source, &mut Vec<Value>) -> Option<Value>) {
         match value {
             Value::Array(values) => values.iter_mut().for_each(|v| visit(v, project)),
             Value::Object(fields) => {
+                fields.remove("macro_context");
+                let mut hint = None;
                 if let Some(source) = fields.get("source").and_then(|s| serde_json::from_value(s.clone()).ok()) {
                     if let Some(Value::Array(lines)) = fields.get_mut("code") {
-                        project(&source, lines);
+                        hint = project(&source, lines);
                     }
                 }
                 fields.values_mut().for_each(|v| visit(v, project));
+                if let Some(context) = hint { fields.insert("macro_context".into(), context); }
             }
             _ => {}
         }
@@ -1456,6 +1510,42 @@ pub(super) fn project_code(cwd: &Path, revision: &str, evidence: &mut BTreeMap<S
         if !key.starts_with('$') || matches!(key.as_str(), "$shared_setup_evidence" | "$prerequisite_evidence") {
             visit(value, &mut project);
         }
+    }
+}
+
+#[test]
+fn macro_context_uses_only_unique_pinned_object_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    git(cwd, &["init", "-q"]).unwrap();
+    let header = "#define SETUP \\\n  int x = init()\n#define DUP 1\n#define DUP 2\n#define CALL(x) (x)\n#define OTHER 1\n";
+    std::fs::write(cwd.join("a.h"), header).unwrap();
+    std::fs::write(cwd.join("b.h"), "#define OTHER 2\n").unwrap();
+    std::fs::write(cwd.join("a.c"), "void f() {\n SETUP;\n}\n").unwrap();
+    git(cwd, &["add", "."]).unwrap();
+    git(cwd, &["-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "-qm", "pin"]).unwrap();
+    let rev = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+    let rev = rev.trim();
+    std::fs::write(cwd.join("a.h"), "#define SETUP dirty\n").unwrap();
+    let mut view = BTreeMap::from([("lesson".into(), json!({
+        "source":{"path":"a.c","symbol":"f","start":2,"end":2},"code":[" SETUP;"]
+    }))]);
+    project_code(cwd, rev, &mut view);
+    let hint = &view["lesson"]["macro_context"];
+    assert_eq!(hint["source"]["path"], "a.h");
+    assert_eq!(hint["code"][1], "  int x = init()");
+    assert_eq!(hint["enclosing_function"]["end"], 3);
+    let source: Source = serde_json::from_value(view["lesson"]["source"].clone()).unwrap();
+    let check = |text| definition_claim_error(cwd, rev, &source, text);
+    assert!(check("从 f 函数定义（a.c:1-2）看").unwrap().contains("a.c:1-3"));
+    for valid in ["f 的完整定义（a.c:1-3）", "f 片段（a.c:1-2）",
+        "g 函数定义（a.c:1-2）", "f 函数定义（b.c:1-2）"] {
+        assert!(check(valid).is_none());
+    }
+    assert_eq!(view["lesson"]["source"]["end"], 2);
+    for bad in ["DUP", "OTHER", "CALL", "setup", "SETUP|OTHER"] {
+        assert!(macro_context(cwd, rev, bad).is_none());
     }
 }
 
