@@ -3425,8 +3425,16 @@ mod tests {
         assert!(prompt.contains(r#""id":1"#) && !prompt.contains(r#""id":2"#));
         assert!(round.compile_decision(&pass(0)).is_err());
         assert!(round.compile_decision(&pass(2)).is_err());
-        let second = round.compile_decision(&pass(1)).unwrap();
+        let with_notes = |ids: &[usize]| json!({"decision":"pass","reason":"已核对",
+            "checks":ids.iter().map(|id| json!({"id":id,"evidence":format!("依据{id}")})).collect::<Vec<_>>()
+        }).to_string();
+        for invalid in [&[1,1][..], &[1,3], &[2,1], &[1,2,2]] {
+            assert!(round.compile_decision(&with_notes(invalid)).is_err());
+        }
+        let second = round.compile_decision(&with_notes(&[1,2,3])).unwrap();
         let canonical: Value = decode(&second).unwrap();
+        assert_eq!(canonical["resolutions"].as_array().unwrap().len(), 1);
+        assert!(canonical["reason"].as_str().unwrap().contains("依据3"));
         assert_eq!(canonical["resolutions"][0]["id"], 2);
         assert!(round.advance_batch(&second, &text, None).unwrap());
         assert_eq!(round.resolved.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);

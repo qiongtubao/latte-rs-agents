@@ -188,8 +188,24 @@ impl ReviewRound {
         }
         let key = &self.targets[0];
         let mut decision: Decision = decode(raw)?;
+        let (_, ids) = self.batch_issues().local_checks();
+        // Some reviewers append observations after the complete numbered
+        // checklist. Only an exact 1..N prefix may close issues. Preserve
+        // contiguous extras as commentary without creating ledger entries.
+        if let Decision::Pass { checks, reason, .. } = &mut decision {
+            if !ids.is_empty()
+                && !reason.trim().is_empty()
+                && checks.len() > ids.len()
+                && checks.iter().enumerate().all(|(i, check)| {
+                    check.id == i + 1 && !check.evidence.trim().is_empty()
+                })
+            {
+                for note in checks.drain(ids.len()..) {
+                    write!(reason, "\n补充观察 {} · {}", note.id, note.evidence).unwrap();
+                }
+            }
+        }
         if let Decision::Pass { checks, .. } | Decision::Revise { checks, .. } = &mut decision {
-            let (_, ids) = self.batch_issues().local_checks();
             for check in checks {
                 check.id = check.id.checked_sub(1)
                     .and_then(|index| ids.get(index).copied())
