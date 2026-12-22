@@ -2459,6 +2459,7 @@ pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview
 // by the reviewer. Derive those permissions from the pinned draft, never
 // from arbitrary text in the checkpoint or a writer's patch.
 pub(crate) fn outline_repair_for(
+    cwd: &Path,
     draft: &str,
     raw: Option<&str>,
     check: Option<&str>,
@@ -2469,11 +2470,12 @@ pub(crate) fn outline_repair_for(
     let Some(survey) = survey.and_then(|s| decode::<Survey>(s).ok()) else { return prior };
     let outline: Outline = decode(draft).ok()?;
     let definitions = planning::indexed_definitions(&survey);
+    let mut lines = planning::ReferenceLines::new(Some(cwd));
     let mut findings = Vec::new();
     for article in outline_articles(&outline) {
         for (field, text) in article.review_fields().filter(|(f, _)| f.starts_with("coverage.")) {
             if let Some(reason) = planning::experiment_reference_error(
-                &survey, &definitions, article, field, text,
+                &survey, &definitions, article, field, text, &mut lines,
             ) {
                 findings.push((&article.key, field, reason));
             }
@@ -5165,6 +5167,7 @@ fn missing_stages(outline: &Outline) -> BTreeSet<&'static str> {
 }
 
 fn validate_experiments<'a>(
+    cwd: Option<&Path>,
     outline: &'a Outline,
     required: bool,
     survey: Option<&Survey>,
@@ -5172,15 +5175,9 @@ fn validate_experiments<'a>(
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
-    validate_experiment_articles(outline_articles(outline), survey)
-}
-
-fn validate_experiment_articles<'a>(
-    articles: impl Iterator<Item = &'a Article>,
-    survey: Option<&Survey>,
-) -> Result<(), String> {
+    let articles = outline_articles(outline);
     let mut errors = Vec::new();
-    experiment_errors(articles.enumerate(), survey, |_, _, message| {
+    experiment_errors(cwd, articles.enumerate(), survey, |_, _, message| {
         errors.push(message)
     });
     if errors.is_empty() {
@@ -5246,10 +5243,12 @@ fn experiment_conflicts(prior: &ExperimentTargets, targets: &ExperimentTargets) 
 }
 
 fn experiment_errors<'a>(
+    cwd: Option<&Path>,
     articles: impl Iterator<Item = (usize, &'a Article)>,
     survey: Option<&Survey>,
     mut report: impl FnMut(usize, &str, String),
 ) {
+    let mut lines = planning::ReferenceLines::new(cwd);
     let indexed = survey.map(|s| (s, planning::indexed_definitions(s)));
     let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
     for (index, article) in articles {
@@ -5279,7 +5278,7 @@ fn experiment_errors<'a>(
                     report(&format!("{field}.{name}"), error);
                     valid = false;
                 } else if let Some(error) = indexed.as_ref().and_then(|(s, definitions)| {
-                    planning::experiment_reference_error(s, definitions, article, &format!("{field}.{name}"), value)
+                    planning::experiment_reference_error(s, definitions, article, &format!("{field}.{name}"), value, &mut lines)
                 }) {
                     report(&format!("{field}.{name}"), &error);
                     valid = false;
@@ -5368,7 +5367,7 @@ fn validate_outline_articles(
 ) -> Result<(), String> {
     validate_outline_structure(cwd, survey, outline, inventory, checked)
         .map_err(|failure| failure.message)?;
-    validate_experiments(outline, survey.coverage_contract.is_some(), Some(survey))
+    validate_experiments(Some(cwd), outline, survey.coverage_contract.is_some(), Some(survey))
 }
 
 // Check explicit whole-definition claims against the same pinned boundaries
@@ -5383,16 +5382,23 @@ fn check_definition_claim(
             format!(r"{name}\s*的?(?:完整)?(?:函数)?定义\s*[(（]\s*{span}\s*[)）]"),
             format!(r"{name}\s*[是为]\s*{span}\s*的完整定义"),
             format!(r"{span}\s*[是为]\s*{name}\s*的完整定义"),
+            format!(r"{span}\s*的(?:完整)?函数定义(?:[，。；：、]|执行|$)"),
         ].iter().map(|pattern| regex::Regex::new(pattern).unwrap()).collect()
     });
     let mut claims = CLAIMS.iter().flat_map(|re| re.captures_iter(text))
-        .filter(|hit| hit["symbol"] == source.symbol && Path::new(&source.path).ends_with(&hit["path"]))
+        .filter(|hit| {
+            Path::new(&source.path).ends_with(&hit["path"])
+                && hit.name("symbol").is_none_or(|name| name.as_str() == source.symbol)
+        })
         .peekable();
     claims.peek()?;
     let definition = lookup()?;
     claims.any(|hit| {
-        hit["start"].parse::<usize>().ok() != Some(definition.start)
-            || hit["end"].parse::<usize>().ok() != Some(definition.end)
+        let start = hit["start"].parse::<usize>().ok();
+        // Without a symbol, a different starting line may name another function.
+        (hit.name("symbol").is_some() || start == Some(definition.start))
+            && (start != Some(definition.start)
+                || hit["end"].parse::<usize>().ok() != Some(definition.end))
     }).then(|| format!(
         "{} 的完整定义为 {}:{}-{}，本篇主引文为 {}-{}。请按证据区分定义和局部片段。",
         source.symbol, source.path, definition.start, definition.end, source.start, source.end
@@ -7131,7 +7137,7 @@ mod outline_repair_tests {
             "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[article("one"),article("two")]}]}]})).unwrap();
         let validate = |outline: &Outline, required| {
-            validate_experiments(outline, required, None).and_then(|_| validate_stages(outline, None))
+            validate_experiments(None, outline, required, None).and_then(|_| validate_stages(outline, None))
         };
         assert!(validate(&outline, false).is_ok());
         assert!(validate(&outline, true).is_err());
@@ -8887,11 +8893,39 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn experiment_line_ranges_use_the_pinned_blob() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let file = cwd.join("arena.h");
+        std::fs::write(&file, "first\nlast\n").unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=t@example.org",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "snapshot"]).unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(&file, "first\nlast\nextra\n").unwrap();
+        let survey: Survey = decode(&json!({
+            "revision":revision.trim(),"format":"md","topic":"test","files":{"arena.h":{}}
+        }).to_string()).unwrap();
+        let mut outline: Outline = decode(&line_review_draft()).unwrap();
+        for (locator, valid) in [("1-2", true), ("2", true), ("3", false), ("1-3", false),
+                                 ("2-1", false), ("0", false), ("1–3", false)] {
+            outline.parts[0].chapters[0].articles[0].coverage.as_mut().unwrap().observe =
+                format!("核对《arena.h:{locator}》");
+            let result = validate_experiments(Some(cwd), &outline, true, Some(&survey));
+            assert_eq!(result.is_ok(), valid, "{locator}: {result:?}");
+            if let Err(message) = result {
+                assert!(message.contains("coverage.observe") && message.contains("1-2"), "{message}");
+            }
+        }
+    }
+
+    #[test]
     fn experiment_locators_require_local_or_direct_evidence() {
         let mut outline: Outline = decode(&line_review_draft()).unwrap();
         let survey: Survey = decode(&json!({
             "revision":"fixture","format":"md","topic":"test","files":{
-                "arena.h":{"result":{"definitions":[{"symbol":"arena_dalloc","calls":[[510,"inside"],[531,"later"]]}]}},
+                "arena.h":{"result":{"definitions":[{"path":"arena.h","symbol":"arena_dalloc","start":507,"end":545,"calls":[[510,"inside"],[531,"later"]]}]}},
                 "src/client.c":{"result":{"definitions":[{"symbol":"start","calls":[[1,"arena_dalloc"]]}]}},
                 "src/ok.c":{"result":{"definitions":[{"symbol":"inside"}]}},
                 "src/out.c":{"result":{"definitions":[{"symbol":"later"}]}},
@@ -8900,6 +8934,10 @@ mod outline_repair_tests {
         }).to_string()).unwrap();
         for (text, valid) in [
             ("在《arena.h》检查", true),
+            ("按 arena.h:507-530 的函数定义执行", false),
+            ("按 arena.h:507-545 的函数定义执行", true),
+            ("按 arena.h:507-530 的函数定义开头核对", true),
+            ("对照 arena.h:450-490 的函数定义执行", true),
             ("对照 client.c:1 和 src/ok.c:2", true),
             ("检查 out.c 字段和宏定义 macros.h:1", true),
             ("对照《client.c》和《out.c》", false),
@@ -8907,7 +8945,7 @@ mod outline_repair_tests {
             ("核对《ok.c》", false),
         ] {
             outline.parts[0].chapters[0].articles[0].coverage.as_mut().unwrap().condition = text.into();
-            let result = validate_experiments(&outline, true, Some(&survey));
+            let result = validate_experiments(None, &outline, true, Some(&survey));
             assert_eq!(result.is_ok(), valid, "{text}: {result:?}");
             if let Err(message) = result {
                 assert!(message.contains("coverage.condition"), "{message}");
@@ -8915,14 +8953,14 @@ mod outline_repair_tests {
         }
         let draft = json!(outline).to_string();
         let data = json!(survey).to_string();
-        let check = verdict(validate_experiments(&outline, true, Some(&survey)));
-        let repair = outline_repair_for(&draft, None, Some(&check), Some(&data)).unwrap();
+        let check = verdict(validate_experiments(None, &outline, true, Some(&survey)));
+        let repair = outline_repair_for(Path::new("."), &draft, None, Some(&check), Some(&data)).unwrap();
         assert_eq!(repair.issues[0].target, "articles.arena-dalloc-entry.coverage.condition");
-        assert!(outline_repair_for(&draft, None, Some("VERDICT: PASS"), Some(&data)).is_none());
+        assert!(outline_repair_for(Path::new("."), &draft, None, Some("VERDICT: PASS"), Some(&data)).is_none());
         let mut old = repair;
         old.issues[0].target = "articles.arena-dalloc-entry.question".into();
         let raw = render_review(&old).unwrap();
-        let merged = outline_repair_for(&draft, Some(&raw), None, Some(&data)).unwrap();
+        let merged = outline_repair_for(Path::new("."), &draft, Some(&raw), None, Some(&data)).unwrap();
         assert_eq!(merged.issues.len(), 2);
         assert!(merged.issues[0].target.ends_with(".question"));
         let article = &mut outline.parts[0].chapters[0].articles[0];
@@ -8930,7 +8968,7 @@ mod outline_repair_tests {
             path:"src/out.c".into(), symbol:"later".into(), start:1, end:3, definition:None,
         });
         article.coverage.as_mut().unwrap().condition = "核对《out.c》".into();
-        validate_experiments(&outline, true, Some(&survey)).unwrap();
+        validate_experiments(None, &outline, true, Some(&survey)).unwrap();
     }
 
     #[test]
@@ -8947,7 +8985,7 @@ mod outline_repair_tests {
                 .as_mut()
                 .unwrap()
                 .observe = text.into();
-            let error = validate_experiments(&outline, true, None).unwrap_err();
+            let error = validate_experiments(None, &outline, true, None).unwrap_err();
             assert!(
                 error.contains("coverage.observe") && error.contains(hint),
                 "{error}"

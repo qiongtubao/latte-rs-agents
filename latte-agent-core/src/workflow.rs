@@ -17126,6 +17126,7 @@ async fn run_workflow_serial(
                                 crate::code2book::citation_review(&ctx.cwd, draft, survey, check))
                         })
                         .or_else(|| prior_outline.and_then(|draft| crate::code2book::outline_repair_for(
+                            &ctx.cwd,
                             draft,
                             vars.get("outline_review").map(String::as_str),
                             vars.get("outline_check").map(String::as_str),

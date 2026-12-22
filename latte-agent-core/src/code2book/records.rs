@@ -539,6 +539,7 @@ struct Experiment {
 // The writer can fill only this slice of the plan. No model-provided layout,
 // citation or dependency is ever merged from a detail response.
 pub(crate) struct Draft {
+    cwd: std::path::PathBuf,
     plan: Plan,
     survey: Survey,
     fixed: BTreeMap<String, Coverage>,
@@ -617,6 +618,7 @@ impl Draft {
             plan.validate()?;
         }
         Ok(Some(Self {
+            cwd: cwd.to_owned(),
             fixed,
             plan,
             survey,
@@ -912,6 +914,7 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
                 Some(filled)
             }).collect();
         experiment_errors(
+            Some(&self.cwd),
             outline_articles(&self.plan.outline)
                 .take(self.completed)
                 .chain(reserved.iter())

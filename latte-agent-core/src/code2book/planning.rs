@@ -770,7 +770,7 @@ impl Route {
             Some(filled)
         }).collect();
         let mut failures = Vec::new();
-        experiment_errors(fixed.iter().enumerate(), Some(survey), |_, _, e| failures.push(e));
+        experiment_errors(None, fixed.iter().enumerate(), Some(survey), |_, _, e| failures.push(e));
         if !failures.is_empty() {
             return Err(failures.join("\n"));
         }
@@ -1761,6 +1761,39 @@ pub(super) fn indexed_definitions(survey: &Survey) -> Definitions<'_> {
     definitions
 }
 
+// A batch can mention the same file many times. Read its pinned blob once
+// and keep only the line count for the lifetime of this validation.
+pub(super) struct ReferenceLines<'a> {
+    cwd: Option<&'a Path>,
+    counts: BTreeMap<String, usize>,
+}
+
+impl<'a> ReferenceLines<'a> {
+    pub(super) fn new(cwd: Option<&'a Path>) -> Self {
+        Self { cwd, counts: BTreeMap::new() }
+    }
+
+    fn check(&mut self, survey: &Survey, path: &str, range: &str) -> Option<String> {
+        let cwd = self.cwd?;
+        let count = if let Some(count) = self.counts.get(path) {
+            *count
+        } else {
+            let raw = match source_text(cwd, &survey.revision, path) {
+                Ok(raw) => raw,
+                Err(error) => return Some(format!("无法核对 {path} 的固定版本行号：{error}")),
+            };
+            let count = raw.lines().count();
+            self.counts.insert(path.to_owned(), count);
+            count
+        };
+        let (start, end) = range.split_once(['-', '–', '—']).unwrap_or((range, range));
+        let start = start.parse::<usize>().unwrap_or(0);
+        let end = end.parse::<usize>().unwrap_or(0);
+        (start == 0 || end < start || end > count)
+            .then(|| format!("引用 {path}:{range} 行号无效，固定版本范围为 1-{count}"))
+    }
+}
+
 // Treat only explicit file locators as citations. Dotted expressions in
 // prose are often field accesses. The survey is partial, so an unindexed
 // file (e.g. a macro header) is left to pinned evidence review.
@@ -1770,9 +1803,10 @@ pub(super) fn experiment_reference_error(
     article: &Article,
     field: &str,
     text: &str,
+    lines: &mut ReferenceLines<'_>,
 ) -> Option<String> {
     static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"《([^《》]+)》|([a-zA-Z0-9_./+-]+\.[a-zA-Z0-9_]+):[0-9]+").unwrap()
+        regex::Regex::new(r"《([^《》:]+)》|([a-zA-Z0-9_./+-]+\.[a-zA-Z0-9_]+):([0-9]+(?:[-–—][0-9]+)?)").unwrap()
     });
     if !FILE.is_match(text) {
         return None;
@@ -1787,6 +1821,11 @@ pub(super) fn experiment_reference_error(
     {
         return None;
     }
+    if let Some(reason) = check_definition_claim(&article.source, text, || {
+        indexed_definition(survey, &article.source)
+    }) {
+        return Some(reason);
+    }
     for capture in FILE.captures_iter(text) {
         let name = capture.get(1).or_else(|| capture.get(2))?.as_str().trim();
         let name = name.strip_prefix("./").unwrap_or(name);
@@ -1798,6 +1837,11 @@ pub(super) fn experiment_reference_error(
         let Some(path) = paths.pop_first() else { continue };
         if !paths.is_empty() {
             return Some(format!("引用的 {name} 对应多个源码文件，请写明仓库相对路径"));
+        }
+        if let Some(range) = capture.get(3) {
+            if let Some(error) = lines.check(survey, path, range.as_str()) {
+                return Some(error);
+            }
         }
         if sources(article).any(|s| s.path == path) {
             continue;
@@ -5395,8 +5439,8 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let b = branch("bypass", 368, "cache_bypass", "cache_refill");
         let mut outline: Outline = serde_json::from_value(json!({"title":"跟踪请求","promise":"跟踪分配",
             "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"cases","title":"第一章","goal":"复现","articles":[a,b]}]}]})).unwrap();
-        validate_experiments(&outline, true, Some(&s)).unwrap();
-        assert!(validate_experiments(&outline, true, None).is_err());
+        validate_experiments(None, &outline, true, Some(&s)).unwrap();
+        assert!(validate_experiments(None, &outline, true, None).is_err());
         // A missing second branch should grant citation edits only if the
         // fixed comparison would overlap the first one's target.
         s.topic = "检查分流".into();
@@ -5446,7 +5490,7 @@ int serve(int x) {{ return route(x, &recover); }}"#,
             let src = &mut outline.parts[0].chapters[0].articles[1].source;
             src.start = start;
             src.end = end;
-            assert!(validate_experiments(&outline, true, Some(&s))
+            assert!(validate_experiments(None, &outline, true, Some(&s))
                 .unwrap_err()
                 .contains("重复"));
         }
