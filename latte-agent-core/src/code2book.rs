@@ -5841,6 +5841,38 @@ pub(crate) fn verify_series_prefix(
     Ok(())
 }
 
+/// Execution ownership is distinct from the short publication lock. A
+/// competing run should fail before invoking any model, not queue a stale
+/// second rewrite. Force, board and resume paths share one resource key.
+pub(crate) fn claim_article(cwd: &Path, topic: &str) -> Result<std::fs::File, String> {
+    let (book, chapter, article) = article_ref(topic)?;
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let path = output_target(&root, &format!(
+        ".latte/article-locks/{book}/{chapter}/{article}.lock"
+    ))?;
+    latte_doc_core::lock(&path, std::time::Duration::ZERO).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("文章 {book}/{chapter}/{article} 已有写作或修订任务在执行，未重复启动")
+        } else {
+            format!("无法取得文章任务锁：{e}")
+        }
+    })
+}
+
+#[test]
+fn article_ownership_is_shared_by_force_board_and_normal_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let claim = |topic| claim_article(dir.path(), topic);
+    let held = claim("book/ch/page").unwrap();
+    for alias in ["--force book/ch/page", "描述：@book-article book/ch/page"] {
+        assert!(claim(alias).unwrap_err().contains("未重复启动"));
+    }
+    let _other = claim("book/ch/other").unwrap();
+    drop(held);
+    claim("book/ch/page").unwrap();
+}
+
 fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {
     let topic = topic.trim().strip_prefix("--force ").unwrap_or(topic);
     let value = topic
@@ -6685,7 +6717,7 @@ pub(crate) async fn execute(
                 argument_calls: argument_paths::reviewed_calls(vars.get("outline_evidence").map(String::as_str)),
             };
             validate_book_materials(cwd, &book)?;
-            let _guard = publication::lock(cwd, wf_id)?;
+            let _guard = publication::lock_for_run(cwd, wf_id, ctx).await?;
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
@@ -6709,7 +6741,7 @@ pub(crate) async fn execute(
             if matches!(action, Action::LoadArticle) {
                 configured_experiment(cwd, &reference).await?;
             }
-            let _guard = publication::lock(cwd, id)?;
+            let _guard = publication::lock_for_run(cwd, id, ctx).await?;
             let book = load_locked(cwd, id)?;
             let (md_path, html_path) = paths(id, chapter, article);
             if let Some(allowed) = ctx.artifact_paths.as_ref() {

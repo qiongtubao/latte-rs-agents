@@ -6,22 +6,28 @@ use ring::digest::{SHA256, digest};
 
 // Hold the open descriptor across the entire read/modify/write sequence.
 // The file is never unlinked: all CLI and Web processes lock the same inode.
-pub(super) fn lock(cwd: &Path, id: &str) -> Result<std::fs::File, String> {
+fn lock_path(cwd: &Path, id: &str) -> Result<std::path::PathBuf, String> {
     if !key(id) {
         return Err("无效的大纲 ID".into());
     }
-    let path = output_target(cwd, &format!(".latte/code2book/{id}/publication.lock"))?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("打开书籍发布锁失败：{e}"))?;
-    file.lock().map_err(|e| format!("锁定书籍失败：{e}"))?;
+    output_target(cwd, &format!(".latte/code2book/{id}/publication.lock"))
+}
+
+pub(super) fn lock(cwd: &Path, id: &str) -> Result<std::fs::File, String> {
+    let file = latte_doc_core::lock(&lock_path(cwd, id)?, latte_doc_core::DEFAULT_WAIT)
+        .map_err(|e| format!("锁定书籍失败：{e}"))?;
+    rollback::recover(cwd, id)?;
+    Ok(file)
+}
+
+pub(super) async fn lock_for_run(cwd: &Path, id: &str, ctx: &WorkflowRunContext) -> Result<std::fs::File, String> {
+    use std::sync::atomic::Ordering;
+    let cancelled = || ctx.cancel_flag.load(Ordering::SeqCst)
+        || ctx.turn_cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+    let file = latte_doc_core::lock_async(&lock_path(cwd, id)?, latte_doc_core::DEFAULT_WAIT, cancelled)
+        .await.map_err(|e| if e.kind() == std::io::ErrorKind::Interrupted {
+            "运行已取消".to_owned()
+        } else { format!("锁定书籍失败：{e}") })?;
     rollback::recover(cwd, id)?;
     Ok(file)
 }

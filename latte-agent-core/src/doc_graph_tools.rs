@@ -170,18 +170,22 @@ pub fn write_doc_md(
     body: &str,
     now_unix: i64,
 ) -> Result<String, String> {
+    let (path, rel) = document_destination(cwd, title, doc_type)?;
+    let base = latte_doc_core::Revision::read(&path).map_err(|e| e.to_string())?;
+    let front = build_frontmatter(title, doc_type, sources, tags, now_unix);
+    latte_doc_core::Writer::acquire(&path)
+        .and_then(|writer| writer.compare_replace(base, format!("{front}{body}").as_bytes()))
+        .map_err(|e| format!("写文档失败: {e}"))?;
+    Ok(rel)
+}
+
+fn document_destination(cwd: &Path, title: &str, doc_type: &str) -> Result<(PathBuf, String), String> {
     let slug = slugify(title);
     if slug.is_empty() {
         return Err("title 不能生成有效 slug（全为非字母数字/空白）".into());
     }
-    let type_dir = doc_type_dir(doc_type);
-    let rel = format!("{type_dir}/{slug}.md");
-    let dir = cwd.join(".latte-review").join("docs").join(&type_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-    let path = dir.join(format!("{slug}.md"));
-    let front = build_frontmatter(title, doc_type, sources, tags, now_unix);
-    std::fs::write(&path, format!("{front}{body}")).map_err(|e| format!("写文档失败: {e}"))?;
-    Ok(rel)
+    let rel = format!("{}/{slug}.md", doc_type_dir(doc_type));
+    Ok((cwd.join(".latte-review/docs").join(&rel), rel))
 }
 
 /// `.docs-dirty` 标记：相对路径 → URL-safe 文件名（`/` → `.`，防路径穿越）。
@@ -431,10 +435,17 @@ pub fn register_doc_graph_tools(
                 return Err(tool_err("body 不能为空（正文是文档的核心）".into()));
             }
             let now = unix_now();
-            let rel = match write_doc_md(&cwd, &title, &doc_type, &sources, &tags, &body, now) {
-                Ok(r) => r,
-                Err(e) => return Err(tool_err(e)),
-            };
+            let (path, rel) = document_destination(&cwd, &title, &doc_type).map_err(tool_err)?;
+            let base = latte_doc_core::Revision::read(&path).map_err(|e| tool_err(e.to_string()))?;
+            let front = build_frontmatter(&title, &doc_type, &sources, &tags, now);
+            // Dropping a waiting tool future cancels acquisition. Only a
+            // commit already holding its guard may finish in the background.
+            let writer = latte_doc_core::Writer::acquire_async(&path).await
+                .map_err(|e| tool_err(e.to_string()))?;
+            tokio::task::spawn_blocking(move ||
+                writer.compare_replace(base, format!("{front}{body}").as_bytes())
+            ).await.map_err(|e| tool_err(e.to_string()))?
+                .map_err(|e| tool_err(format!("写文档失败: {e}")))?;
             if let Err(e) = mark_doc_dirty(&cwd, &rel) {
                 eprintln!("[doc_write] mark dirty {rel}: {e}");
             }
@@ -489,13 +500,14 @@ pub fn register_doc_graph_tools(
             let now = unix_now();
             // 确保 graph 最新（尽力而为：binary 缺失则读已有 graph.json）。
             let _ = run_scan(&cwd).await;
+            let index_rel = "index.md";
+            let index_path = cwd.join(".latte-review").join("docs").join(index_rel);
+            let writer = latte_doc_core::Writer::acquire_async(&index_path).await
+                .map_err(|e| tool_err(e.to_string()))?;
             match generate_index(&cwd, now) {
                 Ok(markdown) => {
-                    let index_rel = "index.md";
-                    let index_path = cwd.join(".latte-review").join("docs").join(index_rel);
-                    if std::fs::write(&index_path, &markdown).is_ok() {
-                        let _ = mark_doc_dirty(&cwd, index_rel);
-                    }
+                    writer.replace(markdown.as_bytes()).map_err(|e| tool_err(e.to_string()))?;
+                    let _ = mark_doc_dirty(&cwd, index_rel);
                     Ok(serde_json::json!({
                         "ok": true,
                         "index_path": index_path.display().to_string(),

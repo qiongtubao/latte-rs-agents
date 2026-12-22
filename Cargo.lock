@@ -1378,6 +1378,7 @@ dependencies = [
  "ignore",
  "jsonschema",
  "latte-ai",
+ "latte-doc-core",
  "latte-doc-review-graph",
  "latte-router",
  "latte-rs-agent-tools",
@@ -1464,6 +1465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "latte-doc-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "latte-doc-review-graph"
 version = "0.1.0"
 dependencies = [
@@ -1471,6 +1482,7 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
+ "latte-doc-core",
  "regex",
  "serde",
  "serde_json",

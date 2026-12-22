@@ -12928,6 +12928,15 @@ async fn run_workflow_inner_report(
     let mut verified_write_steps = std::collections::HashSet::new();
     let mut resumed_staging = None;
     let mut article_reloaded = false;
+    let claim_article = |topic: &str| {
+        (wf.name == crate::code2book::ARTICLE_WORKFLOW)
+            .then(|| crate::code2book::claim_article(&ctx.cwd, topic))
+            .transpose()
+            .inspect_err(|message| {
+                let _ = ctx.event_tx.send(ChatEvent::Status { message: message.clone() });
+            })
+    };
+    let _article_owner;
     if let Some(rid) = resume_wf_id {
         let mut state = load_checkpoint(&ctx.cwd, rid)?;
         if ctx.root_wf_id.is_none() {
@@ -12944,6 +12953,7 @@ async fn run_workflow_inner_report(
         if topic.trim().is_empty() {
             topic = state.topic.clone();
         }
+        _article_owner = claim_article(&topic)?;
         rework::validate_resume(wf, &state, &topic)?;
         if let Some(publication) = staged_publication_for_resume(&ctx.cwd, rid, wf, &state, &topic)? {
             let _activity = ctx.session_id.as_deref()
@@ -13084,6 +13094,8 @@ async fn run_workflow_inner_report(
             }
         }
         resume = Some(state);
+    } else {
+        _article_owner = claim_article(&topic)?;
     }
     if decisions.parallel && resume.as_ref().is_none_or(|state| {
         state.topic != topic || !parallel_checkpoint_can_resume(wf, state, &ctx.merged)
