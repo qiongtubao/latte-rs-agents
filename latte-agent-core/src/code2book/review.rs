@@ -3436,6 +3436,33 @@ mod tests {
     }
 
     #[test]
+    fn item_retry_reports_only_local_missing_checks_before_binding() {
+        let mut value = draft();
+        value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,
+            "issue":{"target":"articles.page-0.title","requirement":"前篇"},"before":"旧","after":"新"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-1.question","requirement":"本篇问题"},
+                "before":"旧问题","after":"新问题"},
+            {"id":3,"batch":2,"issue":{"target":"articles.page-1.title","requirement":"本篇标题"},
+                "before":"旧题","after":"新题"}]);
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let pass = |ids: &[usize]| json!({"decision":"pass","reason":"已核对",
+            "checks":ids.iter().map(|id| json!({"id":id,"evidence":"已修正"})).collect::<Vec<_>>()
+        }).to_string();
+        let first = round.compile_decision(&pass(&[1])).unwrap();
+        assert!(round.advance_batch(&first, &text, None).unwrap());
+        for (ids, expected) in [(&[][..], "[1, 2]"), (&[1], "[2]")] {
+            let error = round.compile_decision(&pass(ids)).unwrap_err();
+            assert!(error.contains("checks") && error.contains(expected) && !error.contains('3'));
+        }
+        assert!(round.compile_decision(&pass(&[2,3])).is_err());
+        let receipt: Value = decode(&round.compile_decision(&pass(&[1,2])).unwrap()).unwrap();
+        assert_eq!(receipt["resolutions"][0]["id"], 2);
+        assert_eq!(receipt["resolutions"][1]["id"], 3);
+    }
+
+    #[test]
     fn item_checks_round_trip_only_the_current_articles_ids() {
         let mut value = draft();
         value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,

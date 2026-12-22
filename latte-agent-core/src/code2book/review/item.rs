@@ -221,7 +221,7 @@ impl ReviewRound {
         }
         let key = &self.targets[0];
         let mut decision = parse_item_decision(raw)?;
-        let (_, ids) = self.batch_issues().local_checks();
+        let (local, ids) = self.batch_issues().local_checks();
         // Some reviewers append observations after the complete numbered
         // checklist. Only an exact 1..N prefix may close issues. Preserve
         // contiguous extras as commentary without creating ledger entries.
@@ -238,7 +238,15 @@ impl ReviewRound {
                 }
             }
         }
+        let passing = matches!(decision, Decision::Pass { .. });
         if let Decision::Pass { checks, .. } | Decision::Revise { checks, .. } = &mut decision {
+            // Validate in the same namespace as the prompt. Durable IDs
+            // belong only in the receipt, never in correction feedback.
+            let missing = local.missing_for(checks, |_| true)?;
+            if passing && !missing.is_empty() {
+                let (_, pending) = missing.local_checks();
+                return Err(format!("本篇 checks 缺少编号 {pending:?}，请逐项填写 id 和 evidence"));
+            }
             for check in checks {
                 check.id = check.id.checked_sub(1)
                     .and_then(|index| ids.get(index).copied())
