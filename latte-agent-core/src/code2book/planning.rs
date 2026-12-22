@@ -135,12 +135,16 @@ enum FrontierStop {
 
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
+    #[serde(skip)]
+    ancestors: Vec<operation::Lesson>,
     #[serde(default, skip_serializing_if="Vec::is_empty")]
     operation: Vec<operation::Lesson>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<Volume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followup_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,6 +179,8 @@ pub(super) struct SourceScope {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<Volume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     followup_start: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     later_starts: Vec<usize>,
@@ -182,13 +188,26 @@ pub(super) struct SourceScope {
     frontier_stop: Option<FrontierStop>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct Volume {
+    parent: String,
+    number: usize,
+    // Qualified references never enter the local task DAG.
+    links: BTreeMap<String, Vec<String>>,
+}
+
 impl SourceScope {
+    pub(super) fn can_continue(&self) -> bool {
+        self.skipped_files == 0 && !self.pending_definitions.is_empty()
+    }
+
     pub(super) fn from_survey(survey: &Survey) -> Option<Self> {
         let route = survey.route.as_ref()?;
         if !fixed_operation(survey) {
             return None;
         }
         Some(Self {
+            volume: route.volume.clone(),
             scanned_files: route.scanned,
             skipped_files: route.skipped_files,
             skipped_paths: route.skipped_paths.clone(),
@@ -206,10 +225,13 @@ impl SourceScope {
             "源码范围为 {} 个函数。扫描了 {} 个候选文件，跳过 {} 个。另有 {} 组调用方与目标未单独展开。",
             self.planned_symbols.len(), self.scanned_files, self.skipped_files, self.deferred_calls.len()
         );
+        if let Some(v) = &self.volume {
+            let _ = write!(summary, "第 {} 卷，接续 {}。", v.number, v.parent);
+        }
         if !self.pending_definitions.is_empty() {
             let _ = write!(summary, "其中 {} 个函数已定位，尚未展开。", self.pending_definitions.len());
             match self.frontier_stop {
-                Some(FrontierStop::EditionFull) => summary.push_str("首版篇数已达上限。"),
+                Some(FrontierStop::EditionFull) => summary.push_str("本卷篇数已达上限。"),
                 Some(FrontierStop::ProbeLimit) => summary.push_str("本次候选函数检查已达上限。"),
                 Some(FrontierStop::NoWholeFunctionFits) => summary.push_str("剩余篇幅不足以容纳完整函数。"),
                 None => {}
@@ -857,12 +879,34 @@ fn call_context(
     Some(json!(lines))
 }
 
+pub(super) fn history(cwd: &Path, revision: &str, parent: Option<&str>) -> Result<Vec<(String, Book)>, String> {
+    let mut books = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut next = parent.map(str::to_owned);
+    while let Some(id) = next {
+        if !key(&id) || !seen.insert(id.clone()) {
+            return Err("续卷需要有效且无循环的大纲 ID".into());
+        }
+        let book = snapshot(cwd, &id)?;
+        if book.revision != revision {
+            return Err(format!("大纲 {id} 与当前固定源码版本不同，无法续卷"));
+        }
+        let scope = book.source_scope.as_ref().filter(|s| s.can_continue())
+            .ok_or_else(|| format!("大纲 {id} 缺少完整索引或没有待展开函数"))?;
+        next = scope.volume.as_ref().map(|v| v.parent.clone());
+        books.push((id, book));
+    }
+    books.reverse();
+    Ok(books)
+}
+
 pub(super) fn discover(
     cwd: &Path,
     revision: &str,
     paths: &[String],
     goal: &str,
     files: &mut BTreeMap<String, Value>,
+    history: Vec<(String, Book)>,
 ) -> Result<Route, String> {
     let mut context_budget = MAX_CALL_CONTEXT_BYTES;
     let words = tokens(goal);
@@ -1017,8 +1061,20 @@ pub(super) fn discover(
             }
         }
     }
-    if !route.operation.is_empty() {
+    for (number, (id, book)) in history.into_iter().enumerate() {
+        // Replay on the same immutable index. Saved prose and pending rows
+        // never supply executable edges, priority or source locations.
+        operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections);
+        operation::advance(&mut route, id, book, number + 2)?;
+        queue.clear();
+        connections.clear();
+        route.groups.clear();
+    }
+    if !route.operation.is_empty() || route.volume.is_some() {
         let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections);
+        if route.volume.is_some() && !route.operation.iter().any(|l| l.has_result()) {
+            return Err("本轮未找到能完整容纳且覆盖返回路径的续卷，未生成新大纲".into());
+        }
         for i in pinned.into_iter().rev() {
             queue.push_front(i);
         }
@@ -3754,7 +3810,7 @@ mod tests {
             "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin many files"]).unwrap();
         let head = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
         let mut files = BTreeMap::new();
-        let route = discover(cwd, head.trim(), &paths, "跟踪 `late` 和 `step8`", &mut files).unwrap();
+        let route = discover(cwd, head.trim(), &paths, "跟踪 `late` 和 `step8`", &mut files, vec![]).unwrap();
         assert_eq!(route.scanned, 262);
         assert_eq!(route.skipped_files, 2);
         assert_eq!(route.skipped_paths["large.rs"], "file_too_large");
@@ -3854,8 +3910,8 @@ int serve(int x) {{ return route(x, &recover); }}"#));
     fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
         let dir = fixture();
         let cwd = dir.path();
-        let mut code = String::from("int step30(int x) { if(x) return 1; return 0; }\n");
-        for i in (0..30).rev() {
+        let mut code = String::from("int step50(int x) { if(x) return 1; return 0; }\n");
+        for i in (0..50).rev() {
             code.push_str(&format!("int step{i}(int x) {{ if(x) return step{}(x); return 0; }}\n", i+1));
         }
         code.push_str(r#"int recover(int x) { return step0(x); }
@@ -3865,9 +3921,10 @@ int route(int x, int (*fallback)(int)) {
 }
 int serve(int x) { return route(x, &recover); }"#);
         std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["rm", "-q", "--cached", "*.rs"]).unwrap();
         git(cwd, &["add", "lib.c"]).unwrap();
         git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
-            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin chain", "--", "lib.c"]).unwrap();
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin chain"]).unwrap();
         let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
         let survey: Survey = decode(&raw).unwrap();
         let scope = SourceScope::from_survey(&survey).unwrap();
@@ -3879,6 +3936,53 @@ int serve(int x) { return route(x, &recover); }"#);
         assert_eq!(next.symbol, "step21");
         assert_eq!(next.callers, ["lesson-24"]);
         assert_eq!(survey_pinned(cwd, "paths=lib.c").unwrap(), raw);
+
+        let save = |raw: &str, id: &str| {
+            let survey: Survey = decode(raw).unwrap();
+            let bp = blueprint::compile(cwd, &survey).unwrap();
+            let (_, decoder) = records::graph_planner(cwd, raw).unwrap();
+            let copy = bp.rows.iter().skip(1).enumerate()
+                .filter(|(_, row)| row.get("title").is_none())
+                .map(|(i, row)| {
+                    let key = row.get("key").and_then(Value::as_str).unwrap_or("part");
+                    json!({"record":key, "title":format!("检查第{i}步"), "text":format!("第{i}步观察什么？")})
+                }).collect::<Vec<_>>();
+            let value = decoder(&copy).unwrap();
+            let mut outline: Outline = decode(&value["_outline_plan"]["outline"].to_string()).unwrap();
+            for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
+                a.coverage = Some(serde_json::from_value(json!({
+                    "stages":value["_outline_plan"]["stages"][&a.key],
+                    "condition":"输入一个整数", "observe":"核对返回值"
+                })).unwrap());
+            }
+            let book = Book {
+                source_scope: SourceScope::from_survey(&survey),
+                schema_version: SCHEMA, revision: survey.revision, format: survey.format,
+                outline, review_sources: None, argument_calls: BTreeMap::new(), migration: None,
+            };
+            atomic_write(cwd, &book_store(id), &encode(&book).unwrap()).unwrap();
+            book
+        };
+        let mut first = save(&raw, "first");
+        let second = survey_pinned(cwd, "--continue first").unwrap();
+        assert_eq!(second, survey_pinned(cwd, "--continue first").unwrap());
+        let next = save(&second, "second");
+        let scope = next.source_scope.unwrap();
+        assert_eq!(scope.volume.unwrap().links["lesson-2"], ["first/lesson-24"]);
+        assert!(scope.planned_symbols.contains("step21"));
+        assert!(!scope.planned_symbols.contains("step19"));
+        let third = survey_pinned(cwd, "--continue second").unwrap();
+        let last = save(&third, "third").source_scope.unwrap();
+        assert_eq!(last.volume.unwrap().number, 3);
+        assert!(last.planned_symbols.contains("step50"));
+        assert!(survey_pinned(cwd, "--continue third").unwrap_err().contains("没有待展开"));
+        assert_eq!(raw, survey_pinned(cwd, "paths=lib.c").unwrap());
+        first.source_scope.as_mut().unwrap().pending_definitions[0].start += 1;
+        atomic_write(cwd, &book_store("first"), &encode(&first).unwrap()).unwrap();
+        assert!(survey_pinned(cwd, "--continue second").unwrap_err().contains("无法重现"));
+        first.revision = "old".into();
+        atomic_write(cwd, &book_store("first"), &encode(&first).unwrap()).unwrap();
+        assert!(survey_pinned(cwd, "--continue second").unwrap_err().contains("版本不同"));
     }
 
     #[test]

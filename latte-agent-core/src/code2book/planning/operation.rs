@@ -281,7 +281,7 @@ pub(super) struct Deferred {
 
 /// A definition to inspect in a later batch, not an accepted lesson.
 /// Locations are relative to the containing survey/book revision.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Pending {
     pub(super) path: String,
     pub(super) symbol: String,
@@ -290,16 +290,61 @@ pub(super) struct Pending {
     pub(super) callers: Vec<String>,
 }
 
+fn owners(route: &Route) -> impl Iterator<Item = &Lesson> {
+    route.ancestors.iter().chain(&route.operation)
+}
+
+pub(super) fn advance(
+    route: &mut Route,
+    id: String,
+    book: Book,
+    number: usize,
+) -> Result<(), String> {
+    let scope = book.source_scope.ok_or("缺少上卷范围")?;
+    if scope.volume != route.volume
+        || scope.scanned_files != route.scanned
+        || route.skipped_files != 0
+        || scope.pending_definitions != route.pending_definitions
+        || scope.planned_symbols
+            != route
+                .operation
+                .iter()
+                .map(|l| l.source.symbol.clone())
+                .collect()
+    {
+        return Err(format!("大纲 {id} 的源码范围或待展开队列无法重现"));
+    }
+    validate_lessons(&route.operation, &book.outline)?;
+    let skip = usize::from(route.volume.is_some());
+    for mut lesson in route.operation.drain(..).skip(skip) {
+        lesson.key = format!("{id}/{}", lesson.key);
+        route.ancestors.push(lesson);
+    }
+    route.deferred_calls.retain(|d| {
+        route
+            .pending_definitions
+            .iter()
+            .any(|p| p.symbol == d.callee)
+    });
+    route.pending_definitions.clear();
+    route.followup_start = None;
+    route.later_starts.clear();
+    route.frontier_stop = None;
+    route.volume = Some(Volume {
+        parent: id,
+        number,
+        links: BTreeMap::new(),
+    });
+    Ok(())
+}
+
 fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) -> Vec<Pending> {
     let mut targets = BTreeMap::new();
     for call in &route.deferred_calls {
         // A deeper call may have been deferred before a shallower path
         // admitted the same definition in the current pass.
         if !matches!(call.reason.as_str(), "budget" | "depth")
-            || route
-                .operation
-                .iter()
-                .any(|l| l.source.symbol == call.callee)
+            || owners(route).any(|l| l.source.symbol == call.callee)
         {
             continue;
         }
@@ -307,9 +352,7 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
             continue;
         };
         let node = &nodes[index];
-        let Some((order, owner)) = route
-            .operation
-            .iter()
+        let Some((order, owner)) = owners(route)
             .enumerate()
             .find(|(_, lesson)| lesson.owns(&call.caller, call.line))
         else {
@@ -338,6 +381,10 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
 }
 
 impl Lesson {
+    pub(super) fn has_result(&self) -> bool {
+        self.stages.iter().any(|s| s == "result")
+    }
+
     fn owns(&self, caller: &str, line: usize) -> bool {
         self.source.symbol == caller && (self.source.start..=self.source.end).contains(&line)
             || self.source.symbol == caller
@@ -425,11 +472,7 @@ fn value_calls(
         if !matches!(call.reason.as_str(), "budget" | "depth") {
             continue;
         }
-        let Some(owner) = route
-            .operation
-            .iter()
-            .find(|l| l.owns(&call.caller, call.line))
-        else {
+        let Some(owner) = owners(route).find(|l| l.owns(&call.caller, call.line)) else {
             continue;
         };
         let path = &owner.source.path;
@@ -495,10 +538,8 @@ fn schedule_followup(
     }
     let used = value_calls(frontier, route, sources);
     queue.sort_by_key(|target| {
-        let local = route
-            .operation
-            .iter()
-            .any(|l| target.callers.contains(&l.key) && l.source.path == target.path);
+        let local =
+            owners(route).any(|l| target.callers.contains(&l.key) && l.source.path == target.path);
         (
             !used.contains(&target.symbol),
             !local,
@@ -508,7 +549,8 @@ fn schedule_followup(
         )
     });
     for candidate in queue {
-        let remaining = MAX_BOOK_ARTICLES - route.operation.len();
+        let anchor = route.volume.is_some() && route.operation.is_empty();
+        let remaining = MAX_BOOK_ARTICLES - route.operation.len() - usize::from(anchor);
         // Close a wave at a function boundary. A single large function
         // may span several experiment batches, but never two waves.
         if remaining == 0
@@ -555,11 +597,38 @@ fn schedule_followup(
                 connections.insert([call.caller.clone(), call.callee.clone()]);
             }
         }
+        let (external, mut local): (Vec<_>, Vec<_>) =
+            candidate.callers.into_iter().partition(|k| k.contains('/'));
+        if anchor {
+            let Some(owner) = route.ancestors.iter().find(|l| external.contains(&l.key)) else {
+                continue;
+            };
+            *chapter += 1;
+            route.operation.push(Lesson {
+                jumps: vec![],
+                diagnostics: BTreeSet::new(),
+                chapter: "ch-1".into(),
+                key: "lesson-1".into(),
+                source: owner.source.clone(),
+                supporting_sources: owner.supporting_sources.clone(),
+                stages: vec!["entry".into(), "state".into()],
+                after: vec![],
+                write_after: vec![],
+            });
+            local.push("lesson-1".into());
+        }
+        if let Some(volume) = &mut route.volume {
+            if !external.is_empty() {
+                volume
+                    .links
+                    .insert(format!("lesson-{}", route.operation.len() + 1), external);
+            }
+        }
         *chapter += 1;
-        append_definition(route, node, *chapter, candidate.callers, body);
+        append_definition(route, node, *chapter, local, body);
         admitted.push(j);
     }
-    if !admitted.is_empty() {
+    if start > 0 && !admitted.is_empty() {
         if route.followup_start.is_none() {
             route.followup_start = Some(start);
         } else {
@@ -632,7 +701,12 @@ pub(super) fn expand(
                 route.deferred_calls.push(defer("unresolved_or_ambiguous"));
                 continue;
             };
-            if pinned.contains(&j) {
+            if pinned.contains(&j)
+                || route
+                    .ancestors
+                    .iter()
+                    .any(|l| l.source.symbol == nodes[j].name)
+            {
                 continue;
             }
             if nodes[j].path != caller.path {
@@ -729,6 +803,11 @@ pub(super) fn expand(
                 end,
                 ..lesson.source.clone()
             });
+        }
+    }
+    if route.volume.is_some() {
+        if let Some(entry) = route.operation.first() {
+            pinned.insert(0, by_name[entry.source.symbol.as_str()][0]);
         }
     }
     if route.skipped_files == 0 {
@@ -862,7 +941,11 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
     let lessons = active(survey);
     let entry = &lessons.first()?.source.symbol;
     let dispatch = &lessons.get(1)?.source.symbol;
-    let title = format!("从 {entry} 到 {dispatch} 的分支与返回");
+    let volume = survey.route.as_ref()?.volume.as_ref();
+    let prefix = volume
+        .map(|v| format!("第 {} 卷 · ", v.number))
+        .unwrap_or_default();
+    let title = format!("{prefix}从 {entry} 到 {dispatch} 的分支与返回");
     let promise =
         format!("从 {entry} 的调用点出发，能对照不同输入，解释 {dispatch} 的分支条件和返回路径。");
     let mut rows = vec![
@@ -914,14 +997,23 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
             rows.push(json!({"record":"chapter","key":chapter}));
             guide.push(json!({"record":chapter,"function":lesson.source.symbol}));
         }
-        // The entry is a single proven return expression. Do not turn
-        // comments before it into promises about downstream behavior.
+        // A continuation starts at a call site, not necessarily a return.
         if lesson.key == lessons[0].key {
+            let (title, question) = if volume.is_some() {
+                (
+                    format!("{entry} 如何调用 {dispatch}"),
+                    format!("{entry} 在何处调用 {dispatch}，传入哪些实参？"),
+                )
+            } else {
+                (
+                    format!("{entry} 如何转交给 {dispatch}"),
+                    format!("{entry} 调用 {dispatch} 时传入哪些实参，又如何返回调用结果？"),
+                )
+            };
             rows.push(json!({"record":"article","key":lesson.key,"source":lesson.source,
                 "supporting_sources":lesson.supporting_sources,"stages":lesson.stages,
                 "after":lesson.after,"write_after":lesson.write_after,
-                "title":format!("{entry} 如何转交给 {dispatch}"),
-                "question":format!("{entry} 调用 {dispatch} 时传入哪些实参，又如何返回调用结果？")}));
+                "title":title,"question":question}));
             continue;
         }
         let evidence = std::iter::once(&lesson.source)
@@ -936,7 +1028,10 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
 }
 
 pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String> {
-    let lessons = active(survey);
+    validate_lessons(active(survey), outline)
+}
+
+fn validate_lessons(lessons: &[Lesson], outline: &Outline) -> Result<(), String> {
     if lessons.is_empty() {
         return Ok(());
     }

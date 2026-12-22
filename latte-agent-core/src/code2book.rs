@@ -4036,8 +4036,18 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
     if let Some(id) = topic.trim().strip_prefix("--migrate ") {
         return migration::survey(cwd, id.trim());
     }
-    let (format, mut paths, outline, goal) = topic_parts(topic)?;
+    let parent = topic
+        .trim()
+        .strip_prefix("--continue")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .map(str::trim);
+    let (mut format, mut paths, outline, goal) =
+        topic_parts(if parent.is_some() { "" } else { topic })?;
     let revision = crate::task_worktree::code2book_revision(cwd).map_err(|e| e.to_string())?;
+    let history = planning::history(cwd, &revision, parent)?;
+    if let Some((_, book)) = history.last() {
+        format = book.format;
+    }
     let auto_select = paths.is_empty();
     let mut project_intro = None;
     if auto_select {
@@ -4108,7 +4118,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         .transpose()?;
     let named_symbols = requested_symbols(&goal);
     let mut files = BTreeMap::new();
-    let route = planning::discover(cwd, &revision, &paths, &goal, &mut files)?;
+    let route = planning::discover(cwd, &revision, &paths, &goal, &mut files, history)?;
     if auto_select && !files.is_empty() {
         paths.clear();
     }
@@ -6761,8 +6771,14 @@ pub(crate) async fn execute(
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
+            let next = book
+                .source_scope
+                .as_ref()
+                .filter(|s| s.can_continue())
+                .map(|_| format!("可用 `/code2book --continue {wf_id}` 重新核验待展开调用并尝试续卷。\n"))
+                .unwrap_or_default();
             Ok(format!(
-                "已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\nBOOK_OUTLINE: {wf_id}"
+                "已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\n{next}BOOK_OUTLINE: {wf_id}"
             ))
         }
         Action::OutlineReference => {
