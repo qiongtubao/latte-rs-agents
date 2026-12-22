@@ -170,7 +170,12 @@ fn record_batch(raw: &str) -> Option<Value> {
     // A provider can wrap one record across physical lines. Accept only
     // a fully consumed stream of record objects; otherwise preserve the
     // original indices for the existing malformed-line correction path.
-    let stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    // Some transports leak the complete DSML closing sequence after
+    // JSONL. Only allow the exact terminal frame on the strict path.
+    // Malformed input still goes through correction with its original lines.
+    const CLOSERS: &str = "</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+    let payload = body.strip_suffix(CLOSERS).unwrap_or(body);
+    let stream = serde_json::Deserializer::from_str(payload).into_iter::<Value>();
     if let Ok(rows) = stream.take(75).collect::<Result<Vec<_>, _>>() {
         if (1..=74).contains(&rows.len()) && rows.iter().all(|r| r.get("record").is_some()) {
             return Some(json!({"records":rows}));
@@ -1653,6 +1658,25 @@ mod tests {
         let bad = record_batch(&format!("{rows} trailing")).unwrap();
         assert!(bad["records"].as_array().unwrap().iter().any(Value::is_string));
         assert!(record_batch(&rows.repeat(38)).is_none());
+    }
+
+    #[test]
+    fn record_stream_accepts_only_complete_trailing_transport_closers() {
+        let rows = r#"{"record":"part","title":"A","text":"B"}
+{"record":"lesson-4","title":"C","text":"D"}"#;
+        let frame = "</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let clean = record_batch(rows).unwrap();
+        assert_eq!(record_batch(&format!("{rows}{frame}")).unwrap(), clean);
+        for bad in [
+            format!("{rows}{frame}extra"),
+            format!("{rows}{frame}{frame}"),
+            format!("{rows}</｜｜DSML｜｜ parameter>"),
+            format!("{rows}{{{frame}"),
+            format!("{rows}{frame}\n{rows}"),
+        ] {
+            let staged = record_batch(&bad).unwrap();
+            assert!(staged["records"].as_array().unwrap().iter().any(Value::is_string));
+        }
     }
 
     #[test]
