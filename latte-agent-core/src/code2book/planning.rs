@@ -5,6 +5,7 @@ pub(super) mod blueprint;
 pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
+mod operation;
 pub(super) mod placement;
 
 const MAX_CANDIDATES: usize = 256;
@@ -127,6 +128,8 @@ struct Probe {
 
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    operation: Vec<operation::Lesson>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -916,6 +919,11 @@ pub(super) fn discover(
                 && inference::production(&n.path) && n.path == nodes[target].path
                 && wrappers.insert(i)
             {
+                if route.operation.is_empty() {
+                    if let Some(plan) = operation::plan(n, &nodes[*callee], Some(&nodes[target]), &sources) {
+                        route.operation = plan;
+                    }
+                }
                 queue.extend([i, *callee, target]);
                 if wrappers.len() == 4 { break; }
             }
@@ -927,6 +935,16 @@ pub(super) fn discover(
                 && links[i].iter().any(|&j| !links[j].is_empty())
                 && files_seen.insert(&n.path)).then_some(i)
         }).take(4));
+    }
+    if goal == DEFAULT_TOPIC && route.operation.is_empty() && route.groups.is_empty() {
+        for &i in queue.iter().take(4) {
+            let ([child], 1) = (links[i].as_slice(), nodes[i].calls.len()) else { continue; };
+            if let Some(plan) = operation::plan(&nodes[i], &nodes[*child], None, &sources) {
+                route.operation = plan;
+                queue.push_front(*child);
+                break;
+            }
+        }
     }
     let mut seen = BTreeSet::new();
     let mut fallback = 0;
@@ -2264,6 +2282,10 @@ impl OutlineReview {
     }
 }
 
+pub(super) fn fixed_operation(survey: &Survey) -> bool {
+    !operation::active(survey).is_empty()
+}
+
 // Bind only graph-proven calls before rendering any experiment prompt. Work
 // from the submitted citations so an inferred edge cannot create a
 // new owner for the next edge. Never evict a writer's evidence or stage.
@@ -2273,6 +2295,7 @@ pub(super) fn allocate_plan_calls(
     outline: &mut Outline,
     stages: &mut BTreeMap<String, Vec<String>>,
 ) {
+    if !operation::active(survey).is_empty() { return; }
     let Some(route) = &survey.route else { return };
     let text = format!("{} {} {}", survey.topic, outline.title, outline.promise);
     let groups = route.promised(&text);
@@ -3617,6 +3640,63 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn long_dispatch_is_stable_across_copy_edits_and_replay() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let code = format!(
+            "int recover(int x) {{ return -x; }}\nint route(int x, int (*fallback)(int)) {{\n if(x<0) return fallback(x);\n{} return x;\n}}\nint serve(int x) {{ return route(x, &recover); }}",
+            " x += 1;\n".repeat(34)
+        );
+        std::fs::write(cwd.join("lib.c"),code).unwrap();
+        git(cwd,&["add","lib.c"]).unwrap();
+        git(cwd,&["-c","user.name=Test","-c","user.email=test@example.com",
+                   "-c","core.hooksPath=/dev/null","commit","-qm","Pin route","--","lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        std::fs::write(cwd.join("lib.c"),"int changed(void) { return 1; }").unwrap();
+        assert_eq!(raw, survey_pinned(cwd, "paths=lib.c").unwrap());
+        let survey: Survey = decode(&raw).unwrap();
+        let bp = blueprint::compile(cwd,&survey).unwrap();
+        let (_, decoder) = records::graph_planner(cwd,&raw).unwrap();
+        let mut copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
+            let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
+            json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
+        }).collect::<Vec<_>>();
+        let first = decoder(&copy).unwrap();
+        assert!(records::Draft::start(cwd,&first.to_string(),&raw).unwrap().is_some());
+        let mut extended = copy.clone();
+        for row in &mut extended { row["title"] = row["record"].clone(); }
+        extended.push(json!({"record":"ch-3","title":"扩展","text":"额外章节"}));
+        extended.push(json!({"record":"lesson-100","title":"扩展","text":"额外文章"}));
+        let projected = decoder(&extended).unwrap();
+        assert!(!projected.to_string().contains("额外章节"));
+        assert!(!projected.to_string().contains("额外文章"));
+        assert_ne!(projected["_outline_plan"]["outline"]["parts"][0]["title"], "part");
+        extended.remove(0);
+        assert!(decoder(&extended).is_err());
+        copy.reverse();
+        for row in &mut copy { row["title"] = json!(format!("另一个标题{}", row["record"])); }
+        let second = decoder(&copy).unwrap();
+        let get = |value:&Value| decode::<Outline>(&value["_outline_plan"]["outline"].to_string()).unwrap();
+        let shape = |value:&Value| outline_articles(&get(value))
+            .map(|a|json!([a.key,a.source,a.after,a.write_after])).collect::<Vec<_>>();
+        assert_eq!(shape(&first),shape(&second));
+        let mut outline = get(&first);
+        assert_eq!(outline.parts[0].chapters.len(),2);
+        for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
+            assert!(a.source.end - a.source.start < MAX_EXCERPT);
+            a.coverage=Some(serde_json::from_value(json!({"stages":first["_outline_plan"]["stages"][&a.key],
+                "condition":"输入一个整数","observe":"核对返回值"})).unwrap());
+        }
+        operation::validate(&survey,&outline).unwrap();
+        let row = &mut outline.parts[0].chapters[0].articles[1];
+        row.write_after = Some(vec![]);
+        assert!(operation::validate(&survey,&outline).is_err());
+        outline.parts[0].chapters[0].articles.remove(1);
+        assert!(operation::validate(&survey,&outline).is_err());
+        assert!(operation::active(&decode(&survey_pinned(cwd,"paths=lib.c -- 指定其他主题").unwrap()).unwrap()).is_empty());
     }
 
     #[test]

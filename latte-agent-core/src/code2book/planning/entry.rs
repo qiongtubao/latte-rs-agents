@@ -8,7 +8,7 @@ pub(in crate::code2book) fn bind(
     outline: &mut Outline,
 ) -> Result<(), crate::workflow::revision::Rejection> {
     use crate::workflow::revision::{Issue, Rejection};
-    if survey.prior_outline.is_some()
+    if !operation::active(survey).is_empty() || survey.prior_outline.is_some()
         || survey.migration.is_some()
         || !survey.route.as_ref().is_some_and(|r| r.groups.is_empty())
     {

@@ -346,6 +346,7 @@ pub(in crate::code2book) fn results(
 }
 
 pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String> {
+    operation::validate(survey, outline)?;
     inference::validate(survey, outline)?;
     for key in results(survey, outline)? {
         if !outline_articles(outline).any(|a| {

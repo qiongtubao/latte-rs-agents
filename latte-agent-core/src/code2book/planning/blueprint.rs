@@ -110,6 +110,9 @@ pub(in crate::code2book) fn compile(cwd: &Path, survey: &Survey) -> Option<Bluep
     if survey.prior_outline.is_some() || survey.migration.is_some() {
         return None;
     }
+    if !operation::active(survey).is_empty() {
+        return operation::compile(cwd, survey);
+    }
     let route = survey.route.as_ref()?;
     let groups = if survey.topic == DEFAULT_TOPIC {
         default_groups(route)?
@@ -291,6 +294,10 @@ pub(in crate::code2book) fn compile(cwd: &Path, survey: &Survey) -> Option<Bluep
         );
     }
     guide.extend(checkpoints::copy_guide(survey));
+    Some(copy_task(survey, rows, guide, &promise))
+}
+
+pub(super) fn copy_task(survey: &Survey, rows: Vec<Value>, guide: Vec<Value>, promise: &str) -> Blueprint {
     let prompt = format!(
         r#"为初学者写中文代码书目录。主题：{}
 引擎已依据固定版本源码划分一编、各章及文章。按下列 record 逐项填写单行中文标题和正文，仅返回 JSONL，每行一个 {{"record":"原标识","title":"标题","text":"正文"}}。
@@ -299,5 +306,5 @@ pub(in crate::code2book) fn compile(cwd: &Path, survey: &Survey) -> Option<Bluep
         survey.topic,
         json!(guide)
     );
-    Some(Blueprint { rows, prompt })
+    Blueprint { rows, prompt }
 }

@@ -62,6 +62,7 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
     let survey: Survey = decode(raw).ok()?;
     let planning::blueprint::Blueprint { rows, prompt } =
         planning::blueprint::compile(cwd, &survey)?;
+    let fixed = planning::fixed_operation(&survey);
     let decoder: RecordDecoder = std::sync::Arc::new(move |records| {
         let mut copy = BTreeMap::new();
         for row in records {
@@ -72,7 +73,7 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
             }
         }
         let mut filled = rows.clone();
-        for row in filled.iter_mut().skip(1) {
+        for (index, row) in filled.iter_mut().enumerate().skip(1) {
             let (id, field) = match row["record"].as_str() {
                 Some("part") => ("part", "goal"),
                 Some("chapter") => (row["key"].as_str().unwrap(), "goal"),
@@ -80,6 +81,15 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
             };
             let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
             let mut title = graph_copy(&item.title, false);
+            if fixed && title == id {
+                title = match row["record"].as_str() {
+                    Some("part") => rows[0]["title"].as_str().unwrap().to_owned(),
+                    Some("chapter") => format!("跟踪 {} 的执行路径",
+                        rows[index + 1]["source"]["symbol"].as_str().unwrap()),
+                    _ => format!("{} 的源码片段（第 {}–{} 行）",
+                        row["source"]["symbol"].as_str().unwrap(), row["source"]["start"], row["source"]["end"]),
+                };
+            }
             if field == "question" && !fits_board_title(id, &title) {
                 let caller = row["source"]["symbol"].as_str().ok_or_else(|| "缺少调用者".to_owned())?;
                 title = format!("跟踪 {caller} 的调用路径");
@@ -102,7 +112,8 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
         copy.retain(|id, _| !symbols.contains_key(id.as_str()));
         // 模型只能填文案。全部计划项均存在后，丢弃超出图计划的续写篇目。
         let count = filled.iter().filter(|row| row["record"] == "article").count();
-        if !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
+        // All required keys are present. Surplus rows cannot enter a fixed plan.
+        if !fixed && !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
             return Err("目录含未知标识".to_owned().into());
         }
         filled.push(json!({"record":"end"}));
