@@ -89,6 +89,164 @@ pub(super) fn stores_through_parameter(function: Node<'_>, raw: &str) -> bool {
     false
 }
 
+// An explicit write to a named parameter needs evidence in the cited
+// window. A local record assembled there and passed to a later call is
+// not such evidence. Do not infer the callee's effects from its name.
+pub(super) fn write_target(suffix: &str) -> Option<&str> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^\s*行?\s*(?:核对|检查|观察|验证)?\s*对\s*([^，。；：？！\n]{1,100}?)的(?:持久)?写入",
+        )
+        .unwrap()
+    });
+    let claim = CLAIM.captures(suffix)?;
+    let target = claim.get(1)?.as_str();
+    if ["是否", "没有", "并未", "不涉及", "可能", "局部"]
+        .iter()
+        .any(|s| target.contains(s))
+    {
+        return None;
+    }
+    Some(target)
+}
+
+pub(super) fn write_evidence_error(
+    raw: &str,
+    source: &Source,
+    start: usize,
+    end: usize,
+    target: &str,
+) -> Option<String> {
+    if graph_language(&source.path).ok()? != "c" {
+        return None;
+    }
+    let sites = symbols::index("c", raw).ok()?;
+    let owner = defining_site(&sites, source)?;
+    if start < owner.start
+        || end >= owner.end
+        || owner.end - owner.start >= MAX_REPAIR_FUNCTION_LINES
+    {
+        return None;
+    }
+    let tree = return_facts::parse_c(raw)?;
+    let function = owner.syntax_node(&tree)?;
+    let has = crate::learn_cite::contains_word;
+    let excerpt = raw
+        .lines()
+        .skip(start - 1)
+        .take(end - start + 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let missing: Vec<_> = parameters(function)?
+        .into_iter()
+        .filter_map(|p| pointer_name(p, raw))
+        .filter(|name| has(target, name) && !has(&excerpt, name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    // Only ordinary block-local records, direct dot assignments and an
+    // adjacent standalone call. Pointers, static storage and aliases are
+    // outside this check. Tree traversal is bounded by the definition.
+    let mut pending = vec![function.child_by_field_name("body")?];
+    while let Some(node) = pending.pop() {
+        if node.start_position().row >= end || node.end_position().row + 1 < start {
+            continue;
+        }
+        let nodes = children(node)?;
+        if node.kind() == "compound_statement" {
+            for (i, decl) in nodes.iter().enumerate() {
+                if decl.kind() != "declaration"
+                    || decl.start_position().row + 1 < start
+                    || children(*decl)?.len() != 2
+                {
+                    continue;
+                }
+                let Some(local) = decl.child_by_field_name("declarator") else {
+                    continue;
+                };
+                if local.kind() != "identifier" {
+                    continue;
+                }
+                let name = &raw[local.byte_range()];
+                let rest = &nodes[i + 1..];
+                let count = rest
+                    .iter()
+                    .take_while(|stmt| {
+                        stmt.end_position().row < end && assigns_field(**stmt, name, raw)
+                    })
+                    .count();
+                if count == 0 {
+                    continue;
+                }
+                let Some(next) = rest.get(count) else {
+                    continue;
+                };
+                if next.start_position().row < end || next.kind() != "expression_statement" {
+                    continue;
+                }
+                let call = next.named_child(0)?;
+                if call.kind() != "call_expression" {
+                    continue;
+                }
+                let args = call.child_by_field_name("arguments")?;
+                if !children(args)?
+                    .iter()
+                    .any(|a| a.kind() == "identifier" && &raw[a.byte_range()] == name)
+                {
+                    continue;
+                }
+                let Some(param) = missing.iter().find(|p| has(&raw[args.byte_range()], p)) else {
+                    continue;
+                };
+                let callee = call.child_by_field_name("function")?;
+                return Some(format!(
+                    "{}:{start}-{end} 中的字段赋值目标是局部变量 {name}，片段未引用参数 {param}，不能据此认定对它写入。{}:{}-{} 的 {} 调用同时使用两者，请分开核对局部赋值和调用效果。",
+                    source.path,
+                    source.path,
+                    call.start_position().row + 1,
+                    call.end_position().row + 1,
+                    &raw[callee.byte_range()]
+                ));
+            }
+        }
+        pending.extend(nodes);
+    }
+    None
+}
+
+fn assigns_field(stmt: Node<'_>, name: &str, raw: &str) -> bool {
+    if stmt.kind() != "expression_statement" {
+        return false;
+    }
+    let Some(expr) = stmt
+        .named_child(0)
+        .filter(|n| n.kind() == "assignment_expression")
+    else {
+        return false;
+    };
+    let Some(mut lhs) = expr
+        .child_by_field_name("left")
+        .filter(|n| n.kind() == "field_expression")
+    else {
+        return false;
+    };
+    while lhs.kind() == "field_expression" {
+        if !lhs
+            .child_by_field_name("operator")
+            .is_some_and(|op| op.kind() == ".")
+        {
+            return false;
+        }
+        let Some(base) = lhs.child_by_field_name("argument") else {
+            return false;
+        };
+        lhs = base;
+    }
+    lhs.kind() == "identifier" && &raw[lhs.byte_range()] == name
+}
+
 // Reject even a previous read. This deliberately excludes shadowing, writes,
 // alias escapes and macro arguments before a value is tested or forwarded.
 fn untouched(raw: &str, body: Node<'_>, before: Node<'_>, name: &str) -> bool {

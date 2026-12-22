@@ -1761,8 +1761,8 @@ pub(super) fn indexed_definitions(survey: &Survey) -> Definitions<'_> {
     definitions
 }
 
-// A batch can mention the same file many times. Read its pinned blob once
-// and keep only the line count for the lifetime of this validation.
+// A batch can mention the same file many times. Cache line counts,
+// loading source again only when a claim needs syntax evidence.
 pub(super) struct ReferenceLines<'a> {
     cwd: Option<&'a Path>,
     counts: BTreeMap<String, usize>,
@@ -1773,24 +1773,39 @@ impl<'a> ReferenceLines<'a> {
         Self { cwd, counts: BTreeMap::new() }
     }
 
-    fn check(&mut self, survey: &Survey, path: &str, range: &str) -> Option<String> {
+    fn check(
+        &mut self,
+        survey: &Survey,
+        source: &Source,
+        path: &str,
+        range: &str,
+        suffix: &str,
+    ) -> Option<String> {
         let cwd = self.cwd?;
-        let count = if let Some(count) = self.counts.get(path) {
-            *count
-        } else {
-            let raw = match source_text(cwd, &survey.revision, path) {
-                Ok(raw) => raw,
-                Err(error) => return Some(format!("无法核对 {path} 的固定版本行号：{error}")),
-            };
-            let count = raw.lines().count();
-            self.counts.insert(path.to_owned(), count);
-            count
+        let target = (path == source.path)
+            .then(|| argument_paths::write_target(suffix))
+            .flatten();
+        let mut content = None;
+        let count = match self.counts.get(path) {
+            Some(count) if target.is_none() => *count,
+            _ => {
+                let raw = match source_text(cwd, &survey.revision, path) {
+                    Ok(raw) => raw,
+                    Err(error) => return Some(format!("无法核对 {path} 的固定版本行号：{error}")),
+                };
+                let count = raw.lines().count();
+                self.counts.insert(path.to_owned(), count);
+                content = Some(raw);
+                count
+            }
         };
         let (start, end) = range.split_once(['-', '–', '—']).unwrap_or((range, range));
         let start = start.parse::<usize>().unwrap_or(0);
         let end = end.parse::<usize>().unwrap_or(0);
-        (start == 0 || end < start || end > count)
-            .then(|| format!("引用 {path}:{range} 行号无效，固定版本范围为 1-{count}"))
+        if start == 0 || end < start || end > count {
+            return Some(format!("引用 {path}:{range} 行号无效，固定版本范围为 1-{count}"));
+        }
+        argument_paths::write_evidence_error(content.as_deref()?, source, start, end, target?)
     }
 }
 
@@ -1839,7 +1854,9 @@ pub(super) fn experiment_reference_error(
             return Some(format!("引用的 {name} 对应多个源码文件，请写明仓库相对路径"));
         }
         if let Some(range) = capture.get(3) {
-            if let Some(error) = lines.check(survey, path, range.as_str()) {
+            if let Some(error) = lines.check(
+                survey, &article.source, path, range.as_str(), &text[range.end()..],
+            ) {
                 return Some(error);
             }
         }

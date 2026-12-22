@@ -8893,6 +8893,95 @@ mod outline_repair_tests {
     }
 
     #[test]
+    fn experiment_write_claim_requires_evidence_for_the_named_parameter() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let file = cwd.join("store.c");
+        let raw = "void publish(table_t *table, item_t *item) {
+        if (item) {
+            row_t row;
+            row.value = item;
+            row.meta.key = key_of(item);
+            submit(&table->index,
+                row);
+        }
+    }";
+        std::fs::write(&file, raw).unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "snapshot",
+            ],
+        )
+        .unwrap();
+        let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(&file, "unrelated working tree").unwrap();
+        let survey: Survey = decode(
+            &json!({
+                "revision":revision.trim(),"format":"md","topic":"test","files":{"store.c":{}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut outline: Outline = decode(&line_review_draft()).unwrap();
+        let a = &mut outline.parts[0].chapters[0].articles[0];
+        a.source = Source {
+            path: "store.c".into(),
+            symbol: "publish".into(),
+            start: 1,
+            end: 2,
+            definition: None,
+        };
+        for text in [
+            "在 store.c:2-5 行核对是否对 table 的写入发生",
+            "在 store.c:2-5 行核对对 row 的写入",
+            "在 store.c:2-7 行核对对 table 的写入",
+            "在 store.c:2-5 行核对对 table 的写入",
+        ] {
+            outline.parts[0].chapters[0].articles[0]
+                .coverage
+                .as_mut()
+                .unwrap()
+                .observe = text.into();
+            let result = validate_experiments(Some(cwd), &outline, true, Some(&survey));
+            if text == "在 store.c:2-5 行核对对 table 的写入" {
+                let message = result.unwrap_err();
+                assert!(
+                    message.contains("coverage.observe")
+                        && message.contains("store.c:6-7")
+                        && message.contains("row"),
+                    "{message}"
+                );
+                let check = verdict(Err(message));
+                let repair = outline_repair_for(
+                    cwd,
+                    &json!(outline).to_string(),
+                    None,
+                    Some(&check),
+                    Some(&json!(survey).to_string()),
+                )
+                .unwrap();
+                assert_eq!(
+                    repair.issues[0].target,
+                    "articles.arena-dalloc-entry.coverage.observe"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn experiment_line_ranges_use_the_pinned_blob() {
         let repo = tempfile::tempdir().unwrap();
         let cwd = repo.path();
