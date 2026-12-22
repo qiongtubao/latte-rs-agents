@@ -946,6 +946,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_prefix_in_quoted_source_literal_is_not_markup() {
+        let value = r#"观察报错为 "<worker-2>: allocation failed\n""#;
+        assert!(experiment_text_error(value).is_none());
+        assert!(!escape(value).contains("<worker-2>"));
+        for invalid in [
+            r#"观察 <worker>: allocation failed\n"#,
+            r#"观察 "<worker>: missing terminator""#,
+            r#"观察 "<script>alert(1)</script>""#,
+            r#"观察 "<worker attr=x>: failure\n""#,
+            r#"观察 "<worker>: <em>failure</em>\n""#,
+            r#"观察 "<worker>: failure\n" <br>"#,
+        ] {
+            assert!(experiment_text_error(invalid).is_some(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn dotted_indexes_are_not_html_in_experiment_prose() {
         assert!(experiment_text_error("观察 stats.arenas.<i>.bins.<j>.slabs 的变化").is_none());
         for text in [

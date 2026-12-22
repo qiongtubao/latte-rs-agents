@@ -5100,6 +5100,13 @@ fn experiment_text_error(text: &str) -> Option<&'static str> {
         )
         .unwrap()
     });
+    // A quoted diagnostic format string can start with an angle-delimited
+    // component name. Require a complete literal, an escaped line ending,
+    // and no attributes, closing tags or nested markup. Keep the exact bytes
+    // for source comparison; both renderers escape the observation.
+    static DIAGNOSTIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^<[a-zA-Z][a-zA-Z0-9-]*>: [^"<>\r\n\\]+\\n""#).unwrap()
+    });
     // A dotted key can contain an index placeholder such as
     // counters.group.<i>.total. Renderers escape experiment prose.
     if MARKUP.find_iter(text).any(|tag| {
@@ -5111,7 +5118,8 @@ fn experiment_text_error(text: &str) -> Option<&'static str> {
                 [.., b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_', b'.']
             )
             && matches!(after, [b'.', b'a'..=b'z' | b'A'..=b'Z' | b'_', ..]);
-        !index
+        let diagnostic = before.last() == Some(&b'"') && DIAGNOSTIC.is_match(&text[tag.start()..]);
+        !index && !diagnostic
     }) {
         Some("不能包含 HTML 标签")
     } else {
