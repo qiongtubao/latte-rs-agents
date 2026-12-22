@@ -406,7 +406,17 @@ impl Plan {
 // Use the same bounded redundant-closer repair as outline patches.
 // Do not salvage envelopes, partial JSON or verdicts here.
 pub(crate) fn batch_object(text: &str) -> Result<Value, String> {
-    let batch: Value = decode_patch(text)?;
+    let batch: Value = decode_patch(text).or_else(|error| {
+        let batch: Value = repair_item_boundaries(text, error.clone(), true)?;
+        let details: Details = serde_json::from_value(batch.clone()).map_err(|_| error.clone())?;
+        let mut keys = BTreeSet::new();
+        if details.articles.len() > BATCH || details.articles.iter().any(|a| {
+            a.key.trim().is_empty() || !keys.insert(&a.key) || !a.coverage.is_object()
+        }) {
+            return Err(error);
+        }
+        Ok(batch)
+    })?;
     if batch.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("articles")) {
         Ok(batch)
     } else {
@@ -950,6 +960,23 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_experiment_payloads_can_close_at_row_boundaries() {
+        let raw = r#"{"articles":[{"key":"a","coverage":{"observe":"},{ ]","contrast":{"observe":"x"}},{"key":"b","coverage":{"observe":"y"}]}"#;
+        let batch = batch_object(raw).unwrap();
+        assert_eq!(batch["articles"][0]["coverage"]["observe"], "},{ ]");
+        assert_eq!(batch["articles"][1]["key"], "b");
+        for bad in [
+            raw.replace(r#""b""#, r#""a""#),
+            raw.replace(r#""coverage""#, r#""decision""#),
+            raw.replace(r#""y""#, ""),
+            raw.trim_end_matches('}').to_owned(),
+            format!("{raw} trailing"),
+        ] {
+            assert!(batch_object(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn diagnostic_prefix_in_quoted_source_literal_is_not_markup() {

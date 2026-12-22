@@ -4216,6 +4216,16 @@ fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> 
         }
         return Err(error);
     }
+    repair_item_boundaries(raw, error, false)
+}
+
+// Only experiment batches have a closed schema with a known row limit.
+// A comma before another object cannot separate object fields, and a
+// closing array cannot occur inside an open row. Never invent a value.
+fn repair_item_boundaries<T: serde::de::DeserializeOwned>(
+    raw: &str, error: String, experiments: bool,
+) -> Result<T, String> {
+    let mut inserted = 0;
     let mut stack = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -4235,7 +4245,19 @@ fn decode_patch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> 
         match b {
             b'"' => quoted = true,
             b'{' | b'[' if stack.len() < 128 => stack.push(b),
-            b'}' if stack == b"{[" && raw[..i].ends_with('}')
+            b',' | b']' if experiments && stack == b"{[{"
+                && raw[..i].trim_end().ends_with('}')
+                && (b == b']' || raw[i + 1..].trim_start().starts_with('{')) =>
+            {
+                inserted += 1;
+                if inserted > records::BATCH { return Err(error); }
+                fixed.push_str(&raw[start..i]);
+                fixed.push('}');
+                start = i;
+                stack.pop();
+                if b == b']' { stack.pop(); }
+            }
+            b'}' if !experiments && stack == b"{[" && raw[..i].ends_with('}')
                 && raw[i + 1..].trim_start().starts_with([',', ']']) =>
             {
                 fixed.push_str(&raw[start..i]);
