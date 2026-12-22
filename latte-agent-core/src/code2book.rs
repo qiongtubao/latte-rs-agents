@@ -6125,6 +6125,8 @@ fn prediction_text<'a>(text: &'a str, label: &str) -> &'a str {
 }
 
 mod article_blocks;
+mod framing_review;
+pub(crate) use framing_review::FramingReview;
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -6371,6 +6373,12 @@ struct ArticlePolicy {
 }
 
 impl ArticlePolicy {
+    fn local_digest(steps: &str, payload: &Value) -> Result<String, String> {
+        Ok(publication::sha256(
+            compact(&(steps, article_batches::local_material(payload)))?.as_bytes(),
+        ))
+    }
+
     fn evidence(&self) -> Value {
         json!({"local": self.local_digest, "full": publication::sha256(self.full.as_bytes())})
     }
@@ -6450,9 +6458,7 @@ fn prepare_article(
         payload[key] = value;
     }
     payload["_write_inputs"] = json!(inputs);
-    let local_digest = publication::sha256(
-        compact(&(steps, article_batches::local_material(&payload)))?.as_bytes(),
-    );
+    let local_digest = ArticlePolicy::local_digest(&steps, &payload)?;
     Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))
 }
 

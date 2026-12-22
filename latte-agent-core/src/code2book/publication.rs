@@ -44,7 +44,7 @@ fn journal(id: &str) -> String {
 
 // The model supplies only the verdict. The serial runner binds it to the
 // inputs it actually presented before saving the review checkpoint.
-fn review_pass(material: &str, draft: &str, sources: &BTreeSet<Source>) -> Result<String, String> {
+pub(super) fn review_pass(material: &str, draft: &str, sources: &BTreeSet<Source>) -> Result<String, String> {
     if !sources.is_empty() {
         let hash = sha256(compact(&(material, draft, sources))?.as_bytes());
         return Ok(format!("VERDICT: PASS\nBOOK_REVIEW_SHA256: {hash}\nBOOK_REVIEW_SOURCES: {}", compact(sources)?));

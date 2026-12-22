@@ -81,7 +81,7 @@ impl Failure {
     }
 }
 
-fn targets(feedback: &str) -> Result<Vec<String>, String> {
+pub(super) fn targets(feedback: &str) -> Result<Vec<String>, String> {
     let mut lines = feedback
         .lines()
         .filter_map(|s| s.trim().strip_prefix("TARGETS:"));
@@ -550,6 +550,17 @@ impl ReviewBaseline {
         (self.repair.scope == patch.scope && self.repair.before == patch.before
             && publication::sha256(vars.get("material")?.as_bytes()) == self.material)
             .then(|| self.supplement.as_ref()?.prompt()).flatten()
+    }
+
+    pub(super) fn framing_feedback(&self, vars: &HashMap<String, String>) -> Option<&str> {
+        if self.supplement.is_some() || !self.sources.is_empty()
+            || self.repair.scope.iter().any(|k| !matches!(k.as_str(), "introduction" | "recap"))
+        {
+            return None;
+        }
+        // Require an exact replay of the last rejected edit before narrowing.
+        self.focus(vars, "")?;
+        Some(&self.feedback)
     }
 
     pub(crate) fn focus(&self, vars: &HashMap<String, String>, prompt: &str) -> Option<String> {

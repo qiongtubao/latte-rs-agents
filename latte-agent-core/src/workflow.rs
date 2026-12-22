@@ -17475,7 +17475,21 @@ async fn run_workflow_serial(
                 // 记忆），重试必须把验收批注拼回完整 prompt，保证模型
                 // 仍拿得到任务上下文（与 DAG 引擎一致）。批注同时写进
                 // step_transcript，让同 step 的后续 speaker 看到返工。
-                let mut prompt = full_prompt.clone();
+                // Keep the original prompt available for an independent full review.
+                let mut framing_review = if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                    && step.output_key.as_deref() == Some("article_review")
+                    && resume.is_none() && step_transcript.is_empty() && !loop_repair && round == 0
+                {
+                    crate::code2book::FramingReview::prepare(&ctx.cwd, topic, wf, step, article_baseline.as_ref(), &step_vars).await
+                } else { None };
+                let mut prompt = if let Some(review) = &framing_review {
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: "本篇局部证据与验收稿一致，仅复审开场和小结".into(),
+                    });
+                    review.prompt.clone()
+                } else {
+                    full_prompt.clone()
+                };
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
@@ -18520,6 +18534,22 @@ async fn run_workflow_serial(
                             response = check.reconcile(response);
                         }
                         let rejected = parse_verdict_field(&response, "VERDICT", &["REJECT"]).is_ok();
+                        // An out-of-scope claim is not a malformed verdict.
+                        // Require a fresh decision on the full evidence before
+                        // permitting any edit to a previously accepted field.
+                        if rejected && attempt == 0 && framing_review.is_some()
+                            && crate::code2book::FramingReview::needs_full_review(&response)
+                        {
+                            if step.max_retries == 0 {
+                                return WfOutcome::step_failed(&step.id, "局部复审发现范围外问题，需要全文复核");
+                            }
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: "局部复审涉及其他段落，转全文独立核查".into(),
+                            });
+                            attempt += 1;
+                            prompt = full_prompt.clone();
+                            continue;
+                        }
                         if rejected_article && !rejected {
                             return WfOutcome::step_failed(&step.id, "修正拒绝回执时不能改判通过，请保留拒绝意见并指定待修字段");
                         }
@@ -18552,13 +18582,21 @@ async fn run_workflow_serial(
                                 continue;
                             }
                         }
-                        response = match crate::code2book::bind_article_review(&response, &prompt, &step_vars, article_baseline.as_ref()) {
+                        let bound = match framing_review.as_ref().filter(|r| r.prompt == prompt) {
+                            Some(review) => review.bind(&response, &prompt, &step_vars),
+                            None => crate::code2book::bind_article_review(&response, &prompt, &step_vars, article_baseline.as_ref()),
+                        };
+                        response = match bound {
                             Ok(bound) => bound,
                             Err(error) if attempt < step.max_retries => {
                                 attempt += 1;
                                 rejected_article = rejected;
                                 let prior = serde_json::json!(output_excerpt(&response, 1500));
-                                prompt = format!("{full_prompt}\n上次回执：{prior}。格式无效：{error}。只修正格式，原裁决为 REJECT 时仍须拒绝，并列出 TARGETS 字段。");
+                                let detail = format!("\n上次回执：{prior}。格式无效：{error}。只修正格式，原裁决为 REJECT 时仍须拒绝，并列出 TARGETS 字段。");
+                                prompt = match framing_review.as_mut().filter(|r| r.prompt == prompt) {
+                                    Some(review) => review.correction(&detail),
+                                    None => format!("{full_prompt}{detail}"),
+                                };
                                 continue;
                             }
                             Err(error) => return WfOutcome::step_failed(&step.id, error),

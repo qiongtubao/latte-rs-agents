@@ -326,6 +326,14 @@ pub(super) fn migrated_notes(
 }
 
 pub(crate) fn prior(cwd: &Path, topic: &str, material: &str) -> Result<Option<Prior>, String> {
+    let Some(receipt) = prior_receipt(cwd, topic, material)? else { return Ok(None) };
+    Ok(Some(Prior {
+        draft: serde_json::from_value(receipt.clone()).map_err(|e| e.to_string())?,
+        signatures: receipt["_blocks"].clone(),
+    }))
+}
+
+pub(super) fn prior_receipt(cwd: &Path, topic: &str, material: &str) -> Result<Option<Value>, String> {
     let payload: Value = decode(material)?;
     let base = payload["_article_base"]
         .as_str()
@@ -346,10 +354,7 @@ pub(crate) fn prior(cwd: &Path, topic: &str, material: &str) -> Result<Option<Pr
     if !publication::verified_blocks(&receipt)? {
         return Ok(None);
     }
-    Ok(Some(Prior {
-        draft: decode(&raw)?,
-        signatures: receipt["_blocks"].clone(),
-    }))
+    Ok(Some(receipt))
 }
 
 impl Batch {
