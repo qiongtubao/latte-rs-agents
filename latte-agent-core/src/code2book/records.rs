@@ -9,10 +9,17 @@ use crate::workflow::submission::RecordDecoder;
 // an answer. Preserve unlabelled text and adjacent follow-up questions.
 fn graph_copy(text: &str, question: bool) -> String {
     let mut text = text.trim();
-    if let Some(rest) = text.strip_prefix("问题：").filter(|_| question) {
-        if let Some((q, suffix)) = rest.split_once('？') {
-            if !q.is_empty() && !suffix.contains(['？', '?']) {
-                text = &rest[..q.len() + '？'.len_utf8()];
+    if question && text.matches(['？', '?']).count() == 1 {
+        // A labelled field may follow a source introduction. Match only
+        // at a sentence boundary, never inside prose or a quoted example.
+        let mut fields = text.split('。').map(str::trim_start).filter_map(|sentence| {
+            sentence.strip_prefix("问题：").or_else(|| sentence.strip_prefix("问题是："))
+        });
+        if let (Some(rest), None) = (fields.next(), fields.next()) {
+            if let Some((q, _)) = rest.split_once('？') {
+                if !q.trim().is_empty() {
+                    text = rest[..q.len() + '？'.len_utf8()].trim_start();
+                }
             }
         }
     }
@@ -20,6 +27,22 @@ fn graph_copy(text: &str, question: bool) -> String {
     // wording while fitting the single-line outline field.
     let line = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     outline_prose(plain_inline(&line))
+}
+
+#[test]
+fn graph_copy_projects_only_an_unambiguous_labelled_question() {
+    let source = "见函数定义。问题是：分支返回什么？实验求值。> 待确认：默认值。";
+    assert_eq!(graph_copy(source, true), "分支返回什么？");
+    assert_ne!(graph_copy(source, false), "分支返回什么？");
+    for ambiguous in [
+        "如何调用？问题是：如何返回？",
+        "另一个问题是：如何返回？",
+        "问题：调用。问题：如何返回？",
+        "原文是「问题是：如何返回？」",
+        "说明。问题是：？",
+    ] {
+        assert_eq!(graph_copy(ambiguous, true), ambiguous);
+    }
 }
 
 #[test]
