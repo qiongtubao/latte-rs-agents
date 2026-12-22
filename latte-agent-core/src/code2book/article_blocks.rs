@@ -94,6 +94,22 @@ pub(super) fn sections(
     ]
 }
 
+pub(super) fn published_sections(d: &Draft, m: &Material) -> Vec<(&'static str, Vec<Paragraph>)> {
+    let mut result = sections(d, m.experiment.as_ref());
+    for (_, paragraphs) in &mut result {
+        for p in paragraphs {
+            if matches!(p.id.as_deref(), Some("example_reason" | "explanation"))
+                && p.text.contains(argument_paths::references::PREFIX)
+            {
+                if let Ok(expanded) = argument_paths::references::resolve(m, &p.text, true) {
+                    p.text = expanded;
+                }
+            }
+        }
+    }
+    result
+}
+
 pub(super) fn render(paragraph: Paragraph, md: &mut String, html: &mut String) {
     let escaped = escape(&paragraph.text);
     let body = escaped.replace('\n', "\n\n");
@@ -113,7 +129,7 @@ pub(super) fn render(paragraph: Paragraph, md: &mut String, html: &mut String) {
 // Compare the payload a reader sees. Adding a discarded coverage label
 // cannot count as progress on a rejected paragraph.
 fn editable(d: &Draft, m: &Material) -> BTreeMap<String, String> {
-    sections(d, m.experiment.as_ref())
+    published_sections(d, m)
         .into_iter()
         .flat_map(|(_, paragraphs)| paragraphs)
         .filter_map(|p| Some((p.id?, p.text)))
@@ -214,12 +230,23 @@ pub(super) fn check_patch(
 // Check the final assembled Markdown, including assets and source fences,
 // before either publication path stages any file.
 pub(super) fn verify(md: &str, m: &Material, d: &Draft) -> Result<(), String> {
+    // A valid paragraph must not point at a missing or edited call example.
+    if let Some(paths) = &m.argument_paths {
+        let mut expected = String::new();
+        argument_paths::render(paths, &m.symbol, &mut expected, &mut String::new());
+        if !expected.is_empty() && !md.contains(&expected) {
+            return Err("发布页面的参数传递示例与固定源码不符".into());
+        }
+    }
     let actual = latte_doc_core::blocks::bodies(md)?;
     let mut count = 0;
-    for (_, paragraphs) in sections(d, m.experiment.as_ref()) {
+    for (_, paragraphs) in published_sections(d, m) {
         for p in paragraphs {
             let Some(id) = p.id else { continue };
             count += 1;
+            if p.text.contains(argument_paths::references::PREFIX) {
+                return Err(format!("发布段落存在未解析的实参引用：{id}"));
+            }
             let expected = escape(&p.text).replace('\n', "\n\n");
             if actual.get(id.as_str()).copied() != Some(expected.as_str()) {
                 return Err(format!("发布段落与验收稿不符：{id}"));

@@ -6223,6 +6223,14 @@ fn check_paragraph(
     material: &Material,
     failures: &mut article_repair::Failure,
 ) {
+    let prose = match argument_paths::references::check(material, field, text) {
+        Ok(prose) => prose,
+        Err(reason) => {
+            failures.add(field, reason);
+            return;
+        }
+    };
+    let text = prose.as_ref();
     if let Some(reason) = argument_paths::boolean::conflict(material, text) {
         failures.add(field, reason);
     }
@@ -6284,6 +6292,11 @@ fn check_body(
         failures.add("terms", "请用日常语言解释在文章首次出现的术语");
     } else {
         for (term, meaning) in terms {
+            if let Err(reason) = argument_paths::references::check(material, "terms", term)
+                .and_then(|_| argument_paths::references::check(material, "terms", meaning))
+            {
+                failures.add("terms", reason);
+            }
             if let Some(reason) = argument_paths::boolean::conflict(material, meaning) {
                 failures.add(&format!("terms.{term}"), reason);
             }
@@ -6298,6 +6311,9 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     check_paragraph("recap", &d.recap, material, &mut failures);
     check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
     for (line, note) in &d.notes {
+        if let Err(reason) = argument_paths::references::check(material, "notes", note) {
+            failures.add(&format!("notes.{line}"), reason);
+        }
         if let Some(reason) = argument_paths::boolean::conflict(material, note) {
             failures.add(&format!("notes.{line}"), reason);
         }
@@ -6381,7 +6397,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         let _ = write!(md, "\n## 验证计划\n\n{condition}\n\n{target}\n");
         let _ = write!(html, "<h2>验证计划</h2><p>{condition}</p><p>{target}</p>");
     }
-    for (heading, paragraphs) in article_blocks::sections(d, m.experiment.as_ref()) {
+    for (heading, paragraphs) in article_blocks::published_sections(d, m) {
         let _ = write!(md, "\n## {heading}\n");
         let _ = write!(html, "<h2>{heading}</h2>");
         for paragraph in paragraphs {
@@ -6617,7 +6633,14 @@ fn prepare_article(
     }
     if let Some(paths) = &material.argument_paths {
         facts.insert("argument_paths", paths.clone());
-        facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
+        let refs = argument_paths::references::catalog(&material);
+        if !refs.is_empty() {
+            facts.insert("argument_refs", json!(refs));
+        }
+        facts.insert("argument_paths_guide", json!(format!(
+            "{} argument_refs 的序号从 1 起，依次对应 paths 和 additional_inputs 中的各行。example_reason 和 explanation 可直接引用对应的完整标记，系统自动展示实参。",
+            argument_paths::GUIDE
+        )));
     }
     let selected = outline_articles(&book.outline).find(|a| a.key == article);
     if let Some(item) = selected.filter(|a| a.coverage.is_some()) {

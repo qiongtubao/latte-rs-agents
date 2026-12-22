@@ -145,7 +145,10 @@ impl<'a> ArticleContract<'a> {
             explanation.push("supporting_evidence");
         }
         let mut reason = vec!["code"];
-        for key in ["forwarded_context", "local_call_context", "continuation", "address_calculation"] {
+        for key in [
+            "forwarded_context", "local_call_context", "continuation", "address_calculation",
+            "argument_refs",
+        ] {
             if facts.contains_key(key) {
                 explanation.push(key);
                 reason.push(key);

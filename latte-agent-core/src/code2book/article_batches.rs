@@ -470,6 +470,7 @@ impl Batch {
     fn note_error(&self, line: usize, text: &str) -> Option<String> {
         article_contract::note_error(&self.material, line, text)
             .map(str::to_owned)
+            .or_else(|| argument_paths::references::check(&self.material, "notes", text).err())
             .or_else(|| argument_paths::boolean::conflict(&self.material, text))
     }
 
