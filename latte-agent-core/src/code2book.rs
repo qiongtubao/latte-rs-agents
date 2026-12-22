@@ -3445,6 +3445,8 @@ impl OutlineReview {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Book {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_scope: Option<planning::SourceScope>,
     schema_version: u32,
     revision: String,
     format: Format,
@@ -5432,6 +5434,9 @@ fn stage_bytes(root: &Path, relative: &str, bytes: &[u8]) -> Result<tempfile::Te
 fn outline_markdown(book: &Book) -> String {
     let outline = &book.outline;
     let mut out = format!("# {}\n\n{}\n", outline.title, outline.promise);
+    if let Some(scope) = &book.source_scope {
+        let _ = writeln!(out, "\n> {}", scope.summary());
+    }
     for part in &outline.parts {
         let _ = write!(out, "\n## {}\n\n{}\n", part.title, part.goal);
         for chapter in &part.chapters {
@@ -6707,6 +6712,7 @@ pub(crate) async fn execute(
             )?;
             let review_sources = Some(canonical_review_sources(&outline, sources)?);
             let book = Book {
+                source_scope: planning::SourceScope::from_survey(&survey),
                 schema_version: SCHEMA,
                 revision: survey.revision,
                 format: survey.format,
@@ -8426,6 +8432,7 @@ mod outline_repair_tests {
             outline_articles(&after).next()
         );
         let book = Book {
+            source_scope: None,
             schema_version: SCHEMA,
             revision: decode::<Survey>(&survey).unwrap().revision,
             format: Format::Md,

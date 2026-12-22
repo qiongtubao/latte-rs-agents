@@ -24,7 +24,7 @@ struct Span {
 
 // Keep the entire statement, including predicate, both arms and result.
 // Do not split oversized statements or select one preprocessor arm.
-fn spans(n: &Node, raw: &str, forward: Option<&str>) -> Option<Vec<Span>> {
+fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec<Span>> {
     let lang = graph_language(&n.path).ok()?;
     let tree = symbols::parser_for(lang).ok()?.parse(raw, None)?;
     let sites = symbols::index(lang, raw).ok()?;
@@ -60,7 +60,7 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>) -> Option<Vec<Span>> {
     for (index, stmt) in stmts.iter().enumerate() {
         let start = stmt.start_position().row + 1;
         let end = stmt.end_position().row + 1;
-        if end - start >= MAX_EXCERPT || stmt.kind().starts_with("preproc") {
+        if end - start >= limit || stmt.kind().starts_with("preproc") {
             return None;
         }
         let branch = matches!(
@@ -114,14 +114,19 @@ pub(super) fn plan(
     if entry.name == dispatch.name || !inference::production(&dispatch.path) {
         return None;
     }
-    let one = spans(entry, sources.get(&entry.path)?, Some(&dispatch.name))?;
+    let one = spans(
+        entry,
+        sources.get(&entry.path)?,
+        Some(&dispatch.name),
+        MAX_EXCERPT,
+    )?;
     let [wrapper] = one.as_slice() else {
         return None;
     };
     if !wrapper.returns || wrapper.branch {
         return None;
     }
-    let body = spans(dispatch, sources.get(&dispatch.path)?, None)?;
+    let body = spans(dispatch, sources.get(&dispatch.path)?, None, MAX_EXCERPT)?;
     if !body.iter().any(|s| s.branch) || !body.last()?.returns {
         return None;
     }
@@ -164,7 +169,7 @@ pub(super) fn plan(
         if target.name == entry.name || target.name == dispatch.name {
             return None;
         }
-        let implementation = spans(target, sources.get(&target.path)?, None)?;
+        let implementation = spans(target, sources.get(&target.path)?, None, MAX_EXCERPT)?;
         for span in &implementation {
             let mut stages = vec!["state".into()];
             if span.returns {
@@ -199,6 +204,181 @@ pub(super) fn plan(
     Some(lessons)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Deferred {
+    pub(super) caller: String,
+    pub(super) line: usize,
+    pub(super) callee: String,
+    pub(super) reason: String,
+}
+
+const MAX_DEPTH: usize = 2;
+const MAX_LESSONS: usize = 18;
+const MAX_PROBES: usize = 12;
+
+// Follow the implementation behind the supplied callback first, then the
+// dispatcher. A graph edge is evidence of a call site, not runtime execution.
+pub(super) fn expand(
+    route: &mut Route,
+    nodes: &[Node],
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    sources: &BTreeMap<&String, String>,
+    connections: &mut BTreeSet<[String; 2]>,
+) -> Vec<usize> {
+    let mut pinned = Vec::new();
+    for lesson in &route.operation {
+        if let Some(&[i]) = by_name
+            .get(lesson.source.symbol.as_str())
+            .map(Vec::as_slice)
+        {
+            if !pinned.contains(&i) {
+                pinned.push(i);
+            }
+        }
+    }
+    let mut stack: Vec<_> = pinned.iter().skip(1).map(|&i| (i, 0)).collect();
+    let mut chapter = route
+        .operation
+        .iter()
+        .map(|l| &l.chapter)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut probes = 0;
+    let mut attempted = BTreeMap::new();
+    while let Some((i, depth)) = stack.pop() {
+        let caller = &nodes[i];
+        let mut calls = Vec::new();
+        let mut unique = BTreeSet::new();
+        for (line, name) in &caller.calls {
+            if !unique.insert(name) {
+                continue;
+            }
+            let defer = |reason: &str| Deferred {
+                caller: caller.name.clone(),
+                line: *line,
+                callee: name.clone(),
+                reason: reason.into(),
+            };
+            let Some(&[j]) = by_name.get(name.as_str()).map(Vec::as_slice) else {
+                route.deferred_calls.push(defer("unresolved_or_ambiguous"));
+                continue;
+            };
+            if pinned.contains(&j) {
+                continue;
+            }
+            if nodes[j].path != caller.path {
+                // A unique name in a partial cross-file index is insufficient.
+                if route.skipped_files != 0 {
+                    route.deferred_calls.push(defer("partial_index"));
+                    continue;
+                }
+                if !inference::production(&nodes[j].path)
+                    || graph_language(&nodes[j].path).ok() != graph_language(&caller.path).ok()
+                {
+                    route.deferred_calls.push(defer("outside_source_scope"));
+                    continue;
+                }
+            }
+            calls.push((j, defer));
+        }
+        // Prefer substantial local implementations over tiny setup helpers.
+        calls.sort_by_key(|(j, _)| {
+            (
+                nodes[*j].path != caller.path,
+                std::cmp::Reverse(nodes[*j].end - nodes[*j].start),
+            )
+        });
+        let mut children = Vec::new();
+        for (j, defer) in calls {
+            let child = &nodes[j];
+            if depth >= MAX_DEPTH {
+                route.deferred_calls.push(defer("depth"));
+                continue;
+            }
+            if let Some(&reason) = attempted.get(&j) {
+                route.deferred_calls.push(defer(reason));
+                continue;
+            }
+            if probes >= MAX_PROBES || route.operation.len() >= MAX_LESSONS {
+                route.deferred_calls.push(defer("budget"));
+                continue;
+            }
+            probes += 1;
+            let spans = sources
+                .get(&child.path)
+                .and_then(|raw| spans(child, raw, None, 2 * MAX_EXCERPT));
+            let reason = match &spans {
+                None => Some("unsupported_body"),
+                Some(body) if !body.iter().any(|s| s.branch) => Some("non_branching"),
+                Some(body) if body.len() + route.operation.len() > MAX_LESSONS => Some("budget"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                attempted.insert(j, reason);
+                route.deferred_calls.push(defer(reason));
+                continue;
+            }
+            let call = defer("");
+            let Some(owner) = route.operation.iter().find(|l| {
+                l.source.symbol == caller.name
+                    && std::iter::once(&l.source)
+                        .chain(&l.supporting_sources)
+                        .any(|s| (s.start..=s.end).contains(&call.line))
+            }) else {
+                route.deferred_calls.push(defer("missing_call_site"));
+                continue;
+            };
+            let mut dependency = owner.key.clone();
+            chapter += 1;
+            for span in spans.unwrap() {
+                let key = format!("lesson-{}", route.operation.len() + 1);
+                let mut stages = vec![if span.branch { "branch" } else { "state" }.into()];
+                if span.returns {
+                    stages.push("result".into());
+                }
+                let source = Source {
+                    path: child.path.clone(),
+                    symbol: child.name.clone(),
+                    start: span.start,
+                    end: span.end.min(span.start + MAX_EXCERPT - 1),
+                    definition: Some(Definition {
+                        start: child.start,
+                        end: child.end,
+                    }),
+                };
+                // A long statement is one atomic lesson with contiguous windows.
+                let supporting_sources = if source.end < span.end {
+                    vec![Source {
+                        start: source.end + 1,
+                        end: span.end,
+                        ..source.clone()
+                    }]
+                } else {
+                    vec![]
+                };
+                route.operation.push(Lesson {
+                    chapter: format!("ch-{chapter}"),
+                    key: key.clone(),
+                    source,
+                    supporting_sources,
+                    stages,
+                    after: vec![dependency.clone()],
+                    write_after: vec![dependency],
+                });
+                dependency = key;
+            }
+            connections.insert([caller.name.clone(), child.name.clone()]);
+            pinned.push(j);
+            children.push((j, depth + 1));
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    route
+        .deferred_calls
+        .retain(|d| !route.operation.iter().any(|l| l.source.symbol == d.callee));
+    pinned
+}
+
 pub(super) fn active(survey: &Survey) -> &[Lesson] {
     if survey.topic != DEFAULT_TOPIC || survey.prior_outline.is_some() || survey.migration.is_some()
     {
@@ -208,6 +388,13 @@ pub(super) fn active(survey: &Survey) -> &[Lesson] {
         .route
         .as_ref()
         .map_or(&[], |r| r.operation.as_slice())
+}
+
+pub(super) fn symbols_in_plan(survey: &Survey) -> BTreeSet<String> {
+    active(survey)
+        .iter()
+        .map(|l| l.source.symbol.clone())
+        .collect()
 }
 
 pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprint> {
@@ -239,10 +426,8 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
                 "question":format!("{entry} 调用 {dispatch} 时传入哪些实参，又如何返回调用结果？")}));
             continue;
         }
-        let evidence = lesson
-            .supporting_sources
-            .iter()
-            .chain(std::iter::once(&lesson.source))
+        let evidence = std::iter::once(&lesson.source)
+            .chain(&lesson.supporting_sources)
             .map(|s| Some(json!({"source":s, "code":excerpt(cwd,&survey.revision,s).ok()?})))
             .collect::<Option<Vec<_>>>()?;
         guide.push(json!({"record":lesson.key,"stages":lesson.stages,"evidence":evidence}));

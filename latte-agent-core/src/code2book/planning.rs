@@ -130,6 +130,8 @@ struct Probe {
 pub(super) struct Route {
     #[serde(default, skip_serializing_if="Vec::is_empty")]
     operation: Vec<operation::Lesson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deferred_calls: Vec<operation::Deferred>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -141,6 +143,36 @@ pub(super) struct Route {
     omitted_definitions: usize,
     groups: Vec<Group>,
     unresolved: Vec<String>,
+}
+
+/// Scope of a pinned graph traversal. This counts caller/target pairs, not
+/// dynamic calls or uncovered lines. Keep it separate from model prose.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct SourceScope {
+    scanned_files: usize,
+    skipped_files: usize,
+    planned_symbols: BTreeSet<String>,
+    deferred_calls: Vec<operation::Deferred>,
+}
+
+impl SourceScope {
+    pub(super) fn from_survey(survey: &Survey) -> Option<Self> {
+        let route = survey.route.as_ref()?;
+        if !fixed_operation(survey) || route.deferred_calls.is_empty() {
+            return None;
+        }
+        Some(Self {
+            scanned_files: route.scanned,
+            skipped_files: route.skipped_files,
+            planned_symbols: operation::symbols_in_plan(survey),
+            deferred_calls: route.deferred_calls.clone(),
+        })
+    }
+
+    pub(super) fn summary(&self) -> String {
+        format!("源码范围为 {} 个函数。扫描了 {} 个候选文件，跳过 {} 个。另有 {} 组调用方与目标未单独展开。",
+            self.planned_symbols.len(), self.scanned_files, self.skipped_files, self.deferred_calls.len())
+    }
 }
 
 impl Route {
@@ -944,6 +976,12 @@ pub(super) fn discover(
                 queue.push_front(*child);
                 break;
             }
+        }
+    }
+    if !route.operation.is_empty() {
+        let pinned = operation::expand(&mut route, &nodes, &by_name, &sources, &mut connections);
+        for i in pinned.into_iter().rev() {
+            queue.push_front(i);
         }
     }
     let mut seen = BTreeSet::new();
@@ -3640,6 +3678,60 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn recursive_operation_owns_long_branches_and_reports_its_frontier() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let code = format!(
+            r#"int recover(int x);
+int later(int x) {{ if(x) return 1; return 0; }}
+int inner(int x) {{
+    if (x > 0) {{
+{}        x = later(x);
+    }}
+    return recover(x);
+}}
+int worker(int x);
+int recover(int x) {{ return worker(x); }}
+int route(int x, int (*fallback)(int)) {{
+    if (x < 0) return fallback(x);
+    return x;
+}}
+int serve(int x) {{ return route(x, &recover); }}"#,
+            "        x += 1;\n".repeat(26)
+        );
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        std::fs::write(cwd.join("worker.c"),
+            "int inner(int x);\nint worker(int x) {\n if (x) return inner(x);\n return inner(0);\n}").unwrap();
+        git(cwd, &["add", "lib.c", "worker.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin recursive graph", "--", "lib.c", "worker.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c,worker.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let bp = blueprint::compile(cwd, &survey).unwrap();
+        let articles: Vec<_> = bp.rows.iter().filter(|r| r["record"] == "article").collect();
+        let symbols: Vec<_> = articles.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect();
+        assert_eq!(symbols, ["serve", "route", "recover", "worker", "inner", "inner"]);
+        assert_eq!(articles[3]["source"]["path"], "worker.c");
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.planned_symbols.len(), 5);
+        assert!(scope.summary().contains("5 个函数"));
+        let branch = articles[4];
+        assert_eq!(branch["after"], json!([articles[3]["key"]]));
+        assert_eq!(branch["write_after"], branch["after"]);
+        assert_eq!(branch["source"]["end"].as_u64().unwrap() + 1,
+            branch["supporting_sources"][0]["start"].as_u64().unwrap());
+        assert!(survey.route.as_ref().unwrap().deferred_calls.iter()
+            .any(|d| d.caller == "inner" && d.callee == "later" && d.reason == "depth"));
+        let (_, decoder) = records::graph_planner(cwd, &raw).unwrap();
+        let copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
+            let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
+            json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
+        }).collect::<Vec<_>>();
+        let first = decoder(&copy).unwrap();
+        assert!(records::Draft::start(cwd, &first.to_string(), &raw).unwrap().is_some());
     }
 
     #[test]
