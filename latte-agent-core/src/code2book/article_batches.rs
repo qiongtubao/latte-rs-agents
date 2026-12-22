@@ -410,7 +410,7 @@ impl Batch {
             || draft
                 .notes
                 .iter()
-                .any(|(&n, t)| article_contract::note_error(&self.material, n, t).is_some())
+                .any(|(&n, t)| self.note_error(n, t).is_some())
         {
             return Ok(());
         }
@@ -465,6 +465,12 @@ impl Batch {
 
     pub(crate) fn framing_only(&self) -> bool {
         self.body.is_some()
+    }
+
+    fn note_error(&self, line: usize, text: &str) -> Option<String> {
+        article_contract::note_error(&self.material, line, text)
+            .map(str::to_owned)
+            .or_else(|| argument_paths::boolean::conflict(&self.material, text))
     }
 
     fn pending(&self) -> Vec<usize> {
@@ -668,7 +674,7 @@ impl Batch {
                 let text = article_contract::structural_note(m, line)
                     .map(str::to_owned)
                     .unwrap_or(text);
-                if let Some(error) = article_contract::note_error(&self.material, line, &text) {
+                if let Some(error) = self.note_error(line, &text) {
                     let path = format!("/notes/{index}/text");
                     let message = format!("源码第 {line} 行（notes.{line}）{error}");
                     issues.push(Issue { path, code: "article_note".into(), message });
@@ -751,6 +757,38 @@ mod tests {
             ("`in`", "`out`")
         );
         assert_eq!(example.example_reason, "直接传入 size");
+    }
+
+    #[test]
+    fn conflicting_call_argument_rejects_only_the_named_note_without_advancing() {
+        let workflow: WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["argument_paths"] = json!({"parameter":"ready","paths":[{
+            "from_path":"src/test.c","from":["entry",5,1,false],"via":["relay",1,"enabled"]
+        }]});
+        let batch = Batch::start(&payload.to_string(), &workflow.steps[0], None).unwrap();
+        let submit = |flag: bool| {
+            batch.accept_checked(&json!({"notes":[
+                {"line":42,"text":"检查条件并决定是否返回"},
+                {"line":43,"text":format!("src/test.c:5 传入 enabled={flag}。")}
+            ]}).to_string())
+        };
+        let rejected = submit(true).err().unwrap();
+        assert_eq!(rejected.issues.len(), 1);
+        assert_eq!(rejected.issues[0].path, "/notes/1/text");
+        assert!(rejected.message.contains("enabled=false"));
+        assert_eq!(batch.pending(), [42, 43]);
+        assert!(submit(false).is_ok());
     }
 
     #[test]

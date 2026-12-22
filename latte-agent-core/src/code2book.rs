@@ -3611,7 +3611,7 @@ struct Material {
     #[serde(skip)]
     callers: Vec<call_facts::Caller>,
     // Reconstructed from pinned calls, never supplied by a draft.
-    #[serde(skip)]
+    #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
 }
 
@@ -6223,6 +6223,9 @@ fn check_paragraph(
     material: &Material,
     failures: &mut article_repair::Failure,
 ) {
+    if let Some(reason) = argument_paths::boolean::conflict(material, text) {
+        failures.add(field, reason);
+    }
     if material.experiment.is_none() && field != "self_check" {
         if let Some(mark) = measurement_claim(text) {
             failures.add(field, format!(
@@ -6279,6 +6282,12 @@ fn check_body(
         || terms.iter().any(|(term, meaning)| term.trim().is_empty() || article_text_error(meaning).is_some())
     {
         failures.add("terms", "请用日常语言解释在文章首次出现的术语");
+    } else {
+        for (term, meaning) in terms {
+            if let Some(reason) = argument_paths::boolean::conflict(material, meaning) {
+                failures.add(&format!("terms.{term}"), reason);
+            }
+        }
     }
 }
 
@@ -6288,6 +6297,11 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     check_paragraph("introduction", &d.introduction, material, &mut failures);
     check_paragraph("recap", &d.recap, material, &mut failures);
     check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
+    for (line, note) in &d.notes {
+        if let Some(reason) = argument_paths::boolean::conflict(material, note) {
+            failures.add(&format!("notes.{line}"), reason);
+        }
+    }
     for number in article_contract::required_note_lines(material) {
         if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             failures.add(&format!("notes.{number}"), "源码讲解缺失或格式无效");

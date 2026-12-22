@@ -2,6 +2,47 @@
 //! chosen for a test is not a claim that the source always passes it.
 use super::*;
 
+// Only literal claims about one named argument at a specific outer call.
+// A forwarded value is not a statement about every call to the leaf.
+pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
+    let facts = m.argument_paths.as_ref()?;
+    if !text.contains(':') || !(text.contains("true") || text.contains("false")) {
+        return None;
+    }
+    static ASSERTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:在\s*)?([a-zA-Z0-9_./-]+):([0-9]+)\s*",
+            r"(?:[（(]([a-zA-Z_][a-zA-Z_0-9]*)[）)]\s*)?(?:处\s*)?",
+            r"(?:调用\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*时\s*)?",
+            r"传入(?:的)?\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:=|为)\s*(true|false)$"
+        )).unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        let Some(hit) = ASSERTION.captures(sentence.trim()) else { continue };
+        let Ok(line) = hit[2].parse::<u64>() else { continue };
+        let inputs = std::iter::once(facts)
+            .chain(facts["additional_inputs"].as_array().into_iter().flatten());
+        let mut matches = inputs
+            .flat_map(|input| input["paths"].as_array().into_iter().flatten())
+            .filter(|row| {
+                row["from_path"] == &hit[1]
+                    && row["from"][1] == line
+                    && hit.get(3).is_none_or(|name| row["from"][0] == name.as_str())
+                    && hit.get(4).is_none_or(|name| row["via"][0] == name.as_str())
+                    && row["via"][2] == &hit[5]
+            });
+        let Some(row) = matches.next() else { continue };
+        let Some(actual) = row["from"][3].as_bool() else { continue };
+        if matches.next().is_none() && actual != (&hit[6] == "true") {
+            return Some(format!(
+                "{}:{} 调用 {} 时传入 {}={actual}，与正文中的 {} 不符",
+                &hit[1], &hit[2], row["via"][0].as_str()?, &hit[5], &hit[6]
+            ));
+        }
+    }
+    None
+}
+
 // The survey truncates edges. Search only pinned survey paths and verify
 // every candidate with the same argument decoder as the first hop.
 fn alternatives(
@@ -213,6 +254,32 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     assert_eq!(fact["position"], 2);
     assert_eq!(fact["paths"][0]["from"], json!(["a", 1, 1, false]));
     assert_eq!(fact["paths"][1]["from"], json!(["b", 2, 1, true]));
+    let vars = article_repair::tests::fixture();
+    let mut payload: Value = decode(&vars["material"]).unwrap();
+    payload["argument_paths"] = fact.clone();
+    let m: Material = decode(&payload.to_string()).unwrap();
+    assert!(json!(m).get("argument_paths").is_none());
+    for safe in [
+        "entry.c:1 传入 enabled=false。",
+        "entry.c:2 传入 enabled=true。",
+        "假设 entry.c:1 传入 enabled=true。",
+        "entry.c:1 传入 enabled=true？",
+        "entry.c:1 传入 enabled=true && other。",
+        "entry.c:1 调用 other 时传入 enabled=true。",
+        "entry.c:1（b）传入 enabled=true。",
+        "other/entry.c:1 传入 enabled=true。",
+        "entry.c:1 传入 ready=true。",
+    ] {
+        assert!(conflict(&m, safe).is_none(), "{safe}");
+    }
+    let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+    draft["explanation"] = json!("在 entry.c:1（a）调用 relay 时传入 enabled=true。");
+    draft["notes"]["42"] = json!("entry.c:2 传入的 enabled 为 false。");
+    draft["terms"]["开关"] = json!("entry.c:1 传入 enabled=true。");
+    let error = validate_draft(&draft.to_string(), &m).unwrap_err();
+    for field in ["explanation", "notes.42", "terms.开关", "enabled=false", "enabled=true"] {
+        assert!(error.contains(field), "{error}");
+    }
     hints[1].as_object_mut().unwrap().remove("callsite");
     let stored = reviewed_calls(Some(
         &json!({"page":{"caller_hints":hints,"argument_paths":fact}}).to_string(),
