@@ -252,7 +252,13 @@ impl ReviewRound {
                     // Both wire forms must resolve against this article's remaining menu.
                     let name = match id {
                         EvidenceId::Index(i) => menu.get(&i).copied(),
-                        EvidenceId::Symbol(symbol) => menu.values().copied().find(|&s| s == symbol),
+                        EvidenceId::Symbol(symbol) => {
+                            // The JSON object shown to the model has string keys.
+                            // Accept only their canonical spelling, never a loose parse.
+                            menu.iter().find_map(|(id, &name)| {
+                                (symbol == name || symbol == id.to_string()).then_some(name)
+                            })
+                        },
                     }.ok_or("补证编号或函数名不在当前候选中")?;
                     if !seen.insert(name) {
                         return Err("补证候选重复".into());

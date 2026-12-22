@@ -5,6 +5,10 @@ use super::*;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Lesson {
+    // Only during graph construction. Supplemental targets must not steal
+    // ownership of calls from the lesson explaining the target itself.
+    #[serde(skip)]
+    jumps: Vec<(usize, usize)>,
     chapter: String,
     key: String,
     source: Source,
@@ -16,6 +20,7 @@ pub(super) struct Lesson {
 }
 
 struct Span {
+    jumps: Vec<(usize, usize)>,
     start: usize,
     end: usize,
     branch: bool,
@@ -87,6 +92,7 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec
                 return None;
             }
             out.push(Span {
+                jumps: Vec::new(),
                 start,
                 end,
                 branch,
@@ -102,7 +108,64 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec
     if n.end - last.start < MAX_EXCERPT {
         last.end = n.end;
     }
+    if lang == "c" {
+        attach_jump_ranges(&stmts, raw, &mut out);
+    }
     Some(out)
+}
+
+// Only direct gotos to top-level labels in this definition. Stop at the next
+// label and require a complete local exit inside a single evidence window.
+fn attach_jump_ranges(stmts: &[tree_sitter::Node<'_>], raw: &str, spans: &mut [Span]) {
+    let label = |node: tree_sitter::Node<'_>| {
+        node.child_by_field_name("label")?
+            .utf8_text(raw.as_bytes())
+            .ok()
+    };
+    let mut exits = BTreeMap::new();
+    for (index, stmt) in stmts.iter().enumerate() {
+        if stmt.kind() != "labeled_statement" {
+            continue;
+        }
+        let Some(name) = label(*stmt) else { continue };
+        let start = stmt.start_position().row + 1;
+        // In the C grammar the first statement belongs to the label.
+        // In particular, "fail: return -1;" has no following sibling.
+        let first = stmt
+            .named_children(&mut stmt.walk())
+            .find(|child| !child.is_extra() && child.kind() != "statement_identifier");
+        for exit in first.into_iter().chain(stmts[index + 1..].iter().copied()) {
+            let end = exit.end_position().row + 1;
+            if end - start >= MAX_EXCERPT
+                || matches!(exit.kind(), "labeled_statement" | "goto_statement")
+            {
+                break;
+            }
+            if exit.kind() == "return_statement" {
+                exits.insert(name, (start, end));
+                break;
+            }
+        }
+    }
+    if exits.is_empty() {
+        return;
+    }
+    let mut stack = stmts.to_vec();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "goto_statement" {
+            let Some(&(start, end)) = label(node).and_then(|name| exits.get(name)) else {
+                continue;
+            };
+            let line = node.start_position().row + 1;
+            if let Some(span) = spans.iter_mut().find(|s| (s.start..=s.end).contains(&line)) {
+                if (end < span.start || start > span.end) && !span.jumps.contains(&(start, end)) {
+                    span.jumps.push((start, end));
+                }
+            }
+        } else if node.kind() != "function_definition" {
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+    }
 }
 
 pub(super) fn plan(
@@ -139,6 +202,7 @@ pub(super) fn plan(
             vec![]
         };
         lessons.push(Lesson {
+            jumps: span.jumps.clone(),
             supporting_sources: vec![],
             chapter: chapter.into(),
             key: format!("lesson-{}", lessons.len() + 1),
@@ -265,10 +329,13 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
 
 impl Lesson {
     fn owns(&self, caller: &str, line: usize) -> bool {
-        self.source.symbol == caller
-            && std::iter::once(&self.source)
-                .chain(&self.supporting_sources)
-                .any(|s| (s.start..=s.end).contains(&line))
+        self.source.symbol == caller && (self.source.start..=self.source.end).contains(&line)
+            || self.source.symbol == caller
+                && self.supporting_sources.iter().any(|s| {
+                    s.symbol == caller
+                        && s.start == self.source.end + 1
+                        && (s.start..=s.end).contains(&line)
+                })
     }
 }
 
@@ -416,6 +483,7 @@ pub(super) fn expand(
                     vec![]
                 };
                 route.operation.push(Lesson {
+                    jumps: span.jumps,
                     chapter: format!("ch-{chapter}"),
                     key: key.clone(),
                     source,
@@ -436,7 +504,96 @@ pub(super) fn expand(
         .deferred_calls
         .retain(|d| !route.operation.iter().any(|l| l.source.symbol == d.callee));
     route.pending_definitions = pending(route, nodes, by_name);
+    for lesson in &mut route.operation {
+        let available = MAX_SUPPORTING_SOURCES.saturating_sub(lesson.supporting_sources.len());
+        lesson.jumps.sort_unstable();
+        for (start, end) in lesson.jumps.drain(..).take(available) {
+            lesson.supporting_sources.push(Source {
+                start,
+                end,
+                ..lesson.source.clone()
+            });
+        }
+    }
+    if route.skipped_files == 0 {
+        attach_forwarders(route, nodes, by_name, sources, &mut pinned);
+    }
     pinned
+}
+
+// Tiny forwarding bodies often select a policy via a literal argument.
+// Include the actual call expression without allocating another lesson.
+// Do this last so supplemental citations never change graph ownership.
+fn attach_forwarders(
+    route: &mut Route,
+    nodes: &[Node],
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    sources: &mut index::Sources<'_>,
+    pinned: &mut Vec<usize>,
+) {
+    let owners = pinned.clone();
+    let mut verified = BTreeMap::new();
+    for lesson in &mut route.operation {
+        let Some(&[i]) = by_name
+            .get(lesson.source.symbol.as_str())
+            .map(Vec::as_slice)
+        else {
+            continue;
+        };
+        let caller = &nodes[i];
+        if graph_language(&caller.path).ok() != Some("c") {
+            continue;
+        }
+        for (line, name) in &caller.calls {
+            if lesson.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+                break;
+            }
+            if !lesson.owns(&caller.name, *line)
+                || lesson.supporting_sources.iter().any(|s| s.symbol == *name)
+            {
+                continue;
+            }
+            let Some(&[j]) = by_name.get(name.as_str()).map(Vec::as_slice) else {
+                continue;
+            };
+            let target = &nodes[j];
+            let [(_, callee)] = target.calls.as_slice() else {
+                continue;
+            };
+            if owners.contains(&j)
+                || target.end - target.start >= 8
+                || !inference::production(&target.path)
+                || graph_language(&target.path).ok() != Some("c")
+            {
+                continue;
+            }
+            if !verified.contains_key(&j) && verified.len() >= MAX_PROBES {
+                continue;
+            }
+            let ok = verified.entry(j).or_insert_with(|| {
+                sources
+                    .get(&target.path)
+                    .and_then(|raw| spans(target, raw, Some(callee), MAX_EXCERPT))
+                    .is_some()
+            });
+            if !*ok {
+                continue;
+            }
+            lesson.supporting_sources.push(Source {
+                path: target.path.clone(),
+                symbol: target.name.clone(),
+                start: target.start,
+                end: target.end,
+                definition: Some(Definition {
+                    start: target.start,
+                    end: target.end,
+                }),
+            });
+            if !pinned.contains(&j) {
+                pinned.push(j);
+            }
+        }
+    }
 }
 
 pub(super) fn active(survey: &Survey) -> &[Lesson] {
@@ -538,4 +695,30 @@ pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String>
         return Err("固定路径出现未规划的文章".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_evidence_stops_at_the_matching_exit_in_the_same_function() {
+        let raw = format!(
+            "int run(int x) {{\n if(x < 0) goto fail;\n // goto other;\n{} return x;\nfail:\n x = -1;\n return x;\nother:\n return 0;\n}}",
+            " x += 1;\n".repeat(26)
+        );
+        let node = Node {
+            path: "worker.c".into(),
+            name: "run".into(),
+            start: 1,
+            end: raw.lines().count(),
+            calls: vec![],
+        };
+        let windows = spans(&node, &raw, None, MAX_EXCERPT).unwrap();
+        assert_eq!(windows[0].jumps, [(31, 33)]);
+        assert!(windows[1..].iter().all(|span| span.jumps.is_empty()));
+        let direct = raw.replace("goto fail;", "goto other;");
+        let windows = spans(&node, &direct, None, MAX_EXCERPT).unwrap();
+        assert_eq!(windows[0].jumps, [(34, 35)]);
+    }
 }

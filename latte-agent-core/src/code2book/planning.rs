@@ -3789,7 +3789,7 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let dir = fixture();
         let cwd = dir.path();
         let code = format!(
-            "int recover(int x) {{ return -x; }}\nint route(int x, int (*fallback)(int)) {{\n if(x<0) return fallback(x);\n{} return x;\n}}\nint serve(int x) {{ return route(x, &recover); }}",
+            "int normalize(int x) {{ return adjust(x, 1); }}\nint recover(int x) {{ return -x; }}\nint route(int x, int (*fallback)(int)) {{\n if(x<0) return fallback(x);\n x = normalize(x);\n{} return x;\n}}\nint serve(int x) {{ return route(x, &recover); }}",
             " x += 1;\n".repeat(34)
         );
         std::fs::write(cwd.join("lib.c"),code).unwrap();
@@ -3801,6 +3801,8 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         assert_eq!(raw, survey_pinned(cwd, "paths=lib.c").unwrap());
         let survey: Survey = decode(&raw).unwrap();
         let bp = blueprint::compile(cwd,&survey).unwrap();
+        assert!(bp.rows.iter().any(|r| r["source"]["symbol"] == "route"
+            && r["supporting_sources"][0]["symbol"] == "normalize"));
         let (_, decoder) = records::graph_planner(cwd,&raw).unwrap();
         let mut copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
             let id = row.get("key").and_then(Value::as_str).unwrap_or("part");

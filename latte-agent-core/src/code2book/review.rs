@@ -1929,7 +1929,9 @@ mod tests {
         assert_eq!(receipt["requests"], json!([{"article":"page-0","symbol":"callee"}]));
         let named = ask.replace("[1]", r#"["callee"]"#);
         assert_eq!(round.compile_decision(&named).unwrap(), round.compile_decision(ask).unwrap());
-        for invalid in [r#"["unrelated"]"#, r#"[1,"callee"]"#, r#"["1"]"#] {
+        let quoted = ask.replace("[1]", r#"["1"]"#);
+        assert_eq!(round.compile_decision(&quoted).unwrap(), round.compile_decision(ask).unwrap());
+        for invalid in [r#"["unrelated"]"#, r#"[1,"callee"]"#, r#"["01"]"#, r#"["2"]"#, r#"[1,"1"]"#] {
             assert!(round.compile_decision(&ask.replace("[1]", invalid)).is_err());
         }
         assert!(round.compile_decision(&ask.replace("[1]", "[1,1]")).is_err());
