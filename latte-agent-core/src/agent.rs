@@ -3348,7 +3348,7 @@ struct ProgressLimits {
     first_content: Duration,
     content_idle: Duration,
     adaptive_headers: bool,
-    headers_require_backup: bool,
+    model_header_override: bool,
 }
 
 impl ProgressOverrides {
@@ -3368,12 +3368,12 @@ impl ProgressOverrides {
         let Some(mc) = client else { return self.resolve(None) };
         let model = &mc.model;
         let headers = model.response_headers_timeout_secs.filter(|s| *s > 0);
-        let only_with_backup = headers.is_some() && self.response_headers.is_none();
+        let model_header_override = headers.is_some() && self.response_headers.is_none();
         self.response_headers = self.response_headers.or_else(|| headers.map(Duration::from_secs));
         self.first_output = self.first_output.or_else(|| model.first_event_window().map(Duration::from_secs));
         self.content_idle = self.content_idle.or_else(|| model.idle_window().map(Duration::from_secs));
         let mut limits = self.resolve(model.timeout_secs);
-        limits.headers_require_backup = only_with_backup;
+        limits.model_header_override = model_header_override;
         limits
     }
 
@@ -3387,7 +3387,7 @@ impl ProgressOverrides {
             first_output: limit(self.first_output, 120),
             first_content: limit(self.first_content, 180),
             content_idle: limit(self.content_idle, 60),
-            headers_require_backup: false,
+            model_header_override: false,
             adaptive_headers: self.response_headers.is_none() && model.is_none(),
         }
     }
@@ -3409,11 +3409,17 @@ impl HeaderHistory {
         self.0.push_back((now, Duration::from_millis(headers_ms)));
     }
 
-    fn limit(&self, now: Instant, ceiling: Duration) -> Duration {
-        if self.0.len() < Self::SAMPLES || now.saturating_duration_since(self.0[0].0) > Duration::from_secs(600) {
-            return ceiling;
+    fn recent_slowest(&self, now: Instant) -> Option<Duration> {
+        if self.0.len() < Self::SAMPLES
+            || now.saturating_duration_since(self.0[0].0) > Duration::from_secs(600)
+        {
+            return None;
         }
-        let slowest = self.0.iter().map(|(_, elapsed)| *elapsed).max().unwrap_or_default();
+        self.0.iter().map(|(_, elapsed)| *elapsed).max()
+    }
+
+    fn limit(&self, now: Instant, ceiling: Duration) -> Duration {
+        let Some(slowest) = self.recent_slowest(now) else { return ceiling };
         ceiling.min(slowest.saturating_mul(4).max(Duration::from_secs(30)))
     }
 }
@@ -3560,10 +3566,13 @@ async fn initial_event_timeout(
     } else {
         limits.response_headers
     };
+    let sole = budget.sole_candidate.as_deref();
     let headers = !limit.is_zero() && limit < remaining
         && budget.owns_retry_slot(request)
-        && (chain.len() > 1 || (!limits.headers_require_backup
-            && limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining));
+        && match sole {
+            Some(_) => limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining,
+            None => chain.len() > 1,
+        };
     let output = budget.stop_on_timeout && !limits.first_output.is_zero() && limits.first_output < remaining;
     let mut wake = match (headers, output) {
         (true, true) => limit.min(limits.first_output),
@@ -3617,10 +3626,33 @@ async fn initial_event_timeout(
     if !meter.can_repeat(reserved) {
         return pending().await;
     }
-    if chain.len() == 1 {
-        if snapshot.model_id != chain[0].model.id
-            || Duration::from_millis(snapshot.elapsed_ms).saturating_add(UNANSWERED_BACKOFF) >= budget.remaining()
+    if let Some(key) = sole {
+        // Count eligible deployments, not configured rows. A 403 can leave
+        // a single usable deployment in a multi-model chain.
+        let mut available = chain.iter().filter(|mc| mc.is_available());
+        let Some(client) = available.next() else { return pending().await };
+        if available.next().is_some() || snapshot.model_id != client.model.id
+            || crate::credentials::deployment_key(&client.model) != key
         {
+            return pending().await;
+        }
+        let elapsed = Duration::from_millis(snapshot.elapsed_ms);
+        let mut reserve = elapsed;
+        if limits.model_header_override {
+            // An explicit switch window is safe for a same-deployment retry
+            // only after recent fast successes and with a full attempt left.
+            let Some(shared) = meter.budget else { return pending().await };
+            let slowest = {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.header_history.get(key).and_then(|h| h.recent_slowest(Instant::now()))
+            };
+            if !slowest.is_some_and(|s| s.saturating_mul(4) <= limit) {
+                return pending().await;
+            }
+            let Some(first) = client.model.first_event_window() else { return pending().await };
+            reserve = reserve.max(Duration::from_secs(first));
+        }
+        if reserve.saturating_add(UNANSWERED_BACKOFF) >= budget.remaining() {
             return pending().await;
         }
     } else if !chain.iter().skip_while(|mc| mc.model.id != snapshot.model_id)
@@ -11909,6 +11941,15 @@ retry_on_cooldown_secs = 75
 
     #[tokio::test]
     async fn blocked_deployments_do_not_prevent_a_single_unanswered_retry() {
+        exercise_sole_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn warm_sole_deployment_retries_at_explicit_header_deadline() {
+        exercise_sole_retry(true).await;
+    }
+
+    async fn exercise_sole_retry(warm: bool) {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
         for stream in [false, true] {
@@ -11923,7 +11964,16 @@ retry_on_cooldown_secs = 75
                     .set_body_string(openai_sse_body(&["recovered"])))
                 .mount(&server).await;
             let mut active = model_at(&server, "active");
-            active.timeout_secs = Some(1);
+            let shared = Arc::new(SharedTokenBudget::with_enforcement(100_000, false));
+            active.timeout_secs = Some(if warm { 10 } else { 1 });
+            if warm {
+                active.response_headers_timeout_secs = Some(1);
+                let mut state = shared.state.lock().unwrap();
+                let history = state.header_history.entry(crate::credentials::deployment_key(&active)).or_default();
+                for _ in 0..HeaderHistory::SAMPLES {
+                    history.record(Instant::now(), 100);
+                }
+            }
             let blocked = model_at(&denied, "blocked");
             crate::credentials::mark(&blocked, &AiError::Api { status: 403, message: "denied".into() });
             let models = if stream { vec![blocked, active] } else { vec![active, blocked] };
@@ -11936,11 +11986,13 @@ retry_on_cooldown_secs = 75
                 &Default::default(), &Default::default(), count, true, None,
             );
             let mut runner = AgentRunner::new(agent)
+                .with_shared_token_budget(shared)
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
             runner.set_dispatch_deadline(clock, Duration::from_secs(15));
             runner.configure_workflow_timeouts(true, allowed);
             let probe = latte_ai::stream_probe::StreamProbe::default();
-            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
+            let result = tokio::time::timeout(Duration::from_secs(6),
+                probe.scope(runner.run_turn(&[Message::user("hi")], None))).await.unwrap();
             assert_eq!(result.unwrap(), "recovered");
             assert!(denied.received_requests().await.unwrap().is_empty());
             assert_eq!(crate::credentials::clear_for(&model_at(&denied, "blocked")), 1);
@@ -12103,12 +12155,12 @@ retry_on_cooldown_secs = 75
     }
 
     #[tokio::test]
-    async fn phase_header_timeout_hands_off_only_with_a_backup() {
+    async fn phase_header_timeout_keeps_a_cold_or_underbudget_sole_deployment() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
         if std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some() {
             return;
         }
-        let exercise = |stream, with_backup| async move {
+        let exercise = |stream, with_backup, sample_ms: Option<u64>, seconds| async move {
             let primary = MockServer::builder().start().await;
             let backup = MockServer::builder().start().await;
             let reply = |text: &'static str| ResponseTemplate::new(200)
@@ -12123,6 +12175,14 @@ retry_on_cooldown_secs = 75
             first.response_headers_timeout_secs = Some(1);
             first.first_event_timeout_secs = Some(5);
             first.idle_timeout_secs = Some(4);
+            let shared = Arc::new(SharedTokenBudget::with_enforcement(100_000, false));
+            if let Some(ms) = sample_ms {
+                let mut state = shared.state.lock().unwrap();
+                let history = state.header_history.entry(crate::credentials::deployment_key(&first)).or_default();
+                for _ in 0..HeaderHistory::SAMPLES {
+                    history.record(Instant::now(), ms);
+                }
+            }
             let mut models = vec![first];
             if with_backup {
                 models.push(model_at(&backup, "backup"));
@@ -12134,14 +12194,19 @@ retry_on_cooldown_secs = 75
             assert_eq!(limits.content_idle.as_secs(), 4);
             assert_eq!(limits.first_content.as_secs(), 6);
             let mut runner = AgentRunner::new(agent)
+                .with_shared_token_budget(shared)
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
-            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(30));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(seconds));
             runner.stop_on_workflow_timeout(true);
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
             assert_eq!(result, if with_backup { "backup" } else { "late" });
         };
-        tokio::join!(exercise(true, true), exercise(false, true), exercise(true, false), exercise(false, false));
+        tokio::join!(
+            exercise(true, true, None, 30), exercise(false, true, None, 30),
+            exercise(true, false, None, 30), exercise(false, false, None, 30),
+            exercise(true, false, Some(100), 5), exercise(false, false, Some(500), 30),
+        );
     }
 
     #[tokio::test]
