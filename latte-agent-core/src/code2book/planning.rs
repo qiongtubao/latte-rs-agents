@@ -5,11 +5,10 @@ pub(super) mod blueprint;
 pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
+mod index;
 mod operation;
 pub(super) mod placement;
 
-const MAX_CANDIDATES: usize = 256;
-const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROUTE_FILES: usize = 24;
 pub(super) const MAX_ROUTE_DEFINITIONS: usize = 80;
 pub(super) const MAX_CALLS_PER_DEFINITION: usize = 8;
@@ -132,6 +131,8 @@ pub(super) struct Route {
     operation: Vec<operation::Lesson>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deferred_calls: Vec<operation::Deferred>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_definitions: Vec<operation::Pending>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -140,6 +141,8 @@ pub(super) struct Route {
     checkpoints: Vec<checkpoints::Checkpoint>,
     scanned: usize,
     skipped_files: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_paths: BTreeMap<String, String>,
     omitted_definitions: usize,
     groups: Vec<Group>,
     unresolved: Vec<String>,
@@ -151,27 +154,39 @@ pub(super) struct Route {
 pub(super) struct SourceScope {
     scanned_files: usize,
     skipped_files: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_paths: BTreeMap<String, String>,
     planned_symbols: BTreeSet<String>,
     deferred_calls: Vec<operation::Deferred>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_definitions: Vec<operation::Pending>,
 }
 
 impl SourceScope {
     pub(super) fn from_survey(survey: &Survey) -> Option<Self> {
         let route = survey.route.as_ref()?;
-        if !fixed_operation(survey) || route.deferred_calls.is_empty() {
+        if !fixed_operation(survey) {
             return None;
         }
         Some(Self {
             scanned_files: route.scanned,
             skipped_files: route.skipped_files,
+            skipped_paths: route.skipped_paths.clone(),
             planned_symbols: operation::symbols_in_plan(survey),
             deferred_calls: route.deferred_calls.clone(),
+            pending_definitions: route.pending_definitions.clone(),
         })
     }
 
     pub(super) fn summary(&self) -> String {
-        format!("源码范围为 {} 个函数。扫描了 {} 个候选文件，跳过 {} 个。另有 {} 组调用方与目标未单独展开。",
-            self.planned_symbols.len(), self.scanned_files, self.skipped_files, self.deferred_calls.len())
+        let mut summary = format!(
+            "源码范围为 {} 个函数。扫描了 {} 个候选文件，跳过 {} 个。另有 {} 组调用方与目标未单独展开。",
+            self.planned_symbols.len(), self.scanned_files, self.skipped_files, self.deferred_calls.len()
+        );
+        if !self.pending_definitions.is_empty() {
+            let _ = write!(summary, "其中 {} 个函数已定位，待后续批次检查。", self.pending_definitions.len());
+        }
+        summary
     }
 }
 
@@ -826,21 +841,17 @@ pub(super) fn discover(
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
     let mut callbacks = Vec::new();
-    let mut sources = BTreeMap::new();
-    let mut remaining = MAX_INDEX_BYTES;
-    for path in paths.iter().take(MAX_CANDIDATES) {
-        if remaining == 0 {
-            break;
-        }
-        let Ok(raw) = source_text(cwd, revision, path) else {
-            continue;
+    let mut sources = index::Sources::new(cwd, revision);
+    for path in paths {
+        let raw = match sources.read(path) {
+            Ok(raw) => raw,
+            Err(reason) => {
+                route.skipped_paths.insert(path.clone(), reason.into());
+                continue;
+            }
         };
-        if raw.len() > remaining {
-            continue;
-        }
-        remaining -= raw.len();
         let language = graph_language(path)?;
-        let sites = symbols::index(language, &raw)?;
+        let sites = symbols::index(language, raw)?;
         route.scanned += 1;
         // AST preorder gives each call to the closest enclosing function.
         let mut stack: Vec<(usize, usize)> = vec![];
@@ -863,7 +874,7 @@ pub(super) fn discover(
                     if let Some(&(i, _)) = stack.last() {
                         nodes[i].calls.push((site.start, site.name.clone()));
                         if goal == DEFAULT_TOPIC && language == "c" {
-                            callbacks.extend(address_arguments(site, &raw)
+                            callbacks.extend(address_arguments(site, raw)
                                 .map(|name| (i, name.to_owned())));
                         }
                     }
@@ -871,7 +882,6 @@ pub(super) fn discover(
                 _ => {}
             }
         }
-        sources.insert(path, raw);
     }
     route.skipped_files = paths.len() - route.scanned;
     let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
@@ -952,7 +962,7 @@ pub(super) fn discover(
                 && wrappers.insert(i)
             {
                 if route.operation.is_empty() {
-                    if let Some(plan) = operation::plan(n, &nodes[*callee], Some(&nodes[target]), &sources) {
+                    if let Some(plan) = operation::plan(n, &nodes[*callee], Some(&nodes[target]), &mut sources) {
                         route.operation = plan;
                     }
                 }
@@ -971,7 +981,7 @@ pub(super) fn discover(
     if goal == DEFAULT_TOPIC && route.operation.is_empty() && route.groups.is_empty() {
         for &i in queue.iter().take(4) {
             let ([child], 1) = (links[i].as_slice(), nodes[i].calls.len()) else { continue; };
-            if let Some(plan) = operation::plan(&nodes[i], &nodes[*child], None, &sources) {
+            if let Some(plan) = operation::plan(&nodes[i], &nodes[*child], None, &mut sources) {
                 route.operation = plan;
                 queue.push_front(*child);
                 break;
@@ -979,7 +989,7 @@ pub(super) fn discover(
         }
     }
     if !route.operation.is_empty() {
-        let pinned = operation::expand(&mut route, &nodes, &by_name, &sources, &mut connections);
+        let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections);
         for i in pinned.into_iter().rev() {
             queue.push_front(i);
         }
@@ -3681,6 +3691,43 @@ mod tests {
     }
 
     #[test]
+    fn index_outlives_the_source_cache_and_reports_only_actual_skips() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut paths = vec!["f8.rs".to_owned()];
+        let padding = format!("// {}\n", "x".repeat(34 * 1024));
+        for i in 0..260 {
+            let path = format!("pad {i}.rs");
+            std::fs::write(cwd.join(&path), &padding).unwrap();
+            paths.push(path);
+        }
+        for (path, data) in [
+            ("large.rs", vec![b' '; MAX_SOURCE_BYTES + 1]),
+            ("bad.rs", vec![0xff]),
+            ("late.rs", b"fn late() { step8(); }".to_vec()),
+        ] {
+            std::fs::write(cwd.join(path), data).unwrap();
+            paths.push(path.to_owned());
+        }
+        git(cwd, &["add", "--", "pad *.rs", "large.rs", "bad.rs", "late.rs"]).unwrap();
+        git(cwd, &["-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin many files"]).unwrap();
+        let head = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let mut files = BTreeMap::new();
+        let route = discover(cwd, head.trim(), &paths, "跟踪 `late` 和 `step8`", &mut files).unwrap();
+        assert_eq!(route.scanned, 262);
+        assert_eq!(route.skipped_files, 2);
+        assert_eq!(route.skipped_paths["large.rs"], "file_too_large");
+        assert_eq!(route.skipped_paths["bad.rs"], "invalid_utf8");
+        assert_eq!(files["late.rs"]["result"]["definitions"][0]["symbol"], "late");
+        let first = &files["f8.rs"]["result"]["definitions"][0];
+        assert_eq!(first["symbol"], "step8");
+        assert!(first["call_context"].to_string().contains("step9()"));
+        assert!(!first.to_string().contains("changed"));
+        assert!(files.len() <= MAX_ROUTE_FILES);
+    }
+
+    #[test]
     fn recursive_operation_owns_long_branches_and_reports_its_frontier() {
         let dir = fixture();
         let cwd = dir.path();
@@ -3718,6 +3765,9 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let scope = SourceScope::from_survey(&survey).unwrap();
         assert_eq!(scope.planned_symbols.len(), 5);
         assert!(scope.summary().contains("5 个函数"));
+        let [next] = scope.pending_definitions.as_slice() else { panic!("expected one pending target") };
+        assert_eq!((&*next.path, &*next.symbol, next.start, next.end), ("lib.c", "later", 2, 2));
+        assert_eq!(next.callers, ["lesson-5"]);
         let branch = articles[4];
         assert_eq!(branch["after"], json!([articles[3]["key"]]));
         assert_eq!(branch["write_after"], branch["after"]);

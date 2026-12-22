@@ -109,7 +109,7 @@ pub(super) fn plan(
     entry: &Node,
     dispatch: &Node,
     callback: Option<&Node>,
-    sources: &BTreeMap<&String, String>,
+    sources: &mut index::Sources<'_>,
 ) -> Option<Vec<Lesson>> {
     if entry.name == dispatch.name || !inference::production(&dispatch.path) {
         return None;
@@ -212,6 +212,66 @@ pub(super) struct Deferred {
     pub(super) reason: String,
 }
 
+/// A definition to inspect in a later batch, not an accepted lesson.
+/// Locations are relative to the containing survey/book revision.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Pending {
+    pub(super) path: String,
+    pub(super) symbol: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) callers: Vec<String>,
+}
+
+fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) -> Vec<Pending> {
+    let mut targets = BTreeMap::new();
+    for call in &route.deferred_calls {
+        if !matches!(call.reason.as_str(), "budget" | "depth") {
+            continue;
+        }
+        let Some(&[index]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        let node = &nodes[index];
+        let Some((order, owner)) = route
+            .operation
+            .iter()
+            .enumerate()
+            .find(|(_, lesson)| lesson.owns(&call.caller, call.line))
+        else {
+            continue;
+        };
+        let (first, target) = targets.entry(index).or_insert_with(|| {
+            (
+                order,
+                Pending {
+                    path: node.path.clone(),
+                    symbol: node.name.clone(),
+                    start: node.start,
+                    end: node.end,
+                    callers: vec![],
+                },
+            )
+        });
+        *first = (*first).min(order);
+        if !target.callers.contains(&owner.key) {
+            target.callers.push(owner.key.clone());
+        }
+    }
+    let mut queue: Vec<_> = targets.into_values().collect();
+    queue.sort_by_key(|(order, _)| *order);
+    queue.into_iter().map(|(_, target)| target).collect()
+}
+
+impl Lesson {
+    fn owns(&self, caller: &str, line: usize) -> bool {
+        self.source.symbol == caller
+            && std::iter::once(&self.source)
+                .chain(&self.supporting_sources)
+                .any(|s| (s.start..=s.end).contains(&line))
+    }
+}
+
 const MAX_DEPTH: usize = 2;
 const MAX_LESSONS: usize = 18;
 const MAX_PROBES: usize = 12;
@@ -222,7 +282,7 @@ pub(super) fn expand(
     route: &mut Route,
     nodes: &[Node],
     by_name: &BTreeMap<&str, Vec<usize>>,
-    sources: &BTreeMap<&String, String>,
+    sources: &mut index::Sources<'_>,
     connections: &mut BTreeSet<[String; 2]>,
 ) -> Vec<usize> {
     let mut pinned = Vec::new();
@@ -319,12 +379,11 @@ pub(super) fn expand(
                 continue;
             }
             let call = defer("");
-            let Some(owner) = route.operation.iter().find(|l| {
-                l.source.symbol == caller.name
-                    && std::iter::once(&l.source)
-                        .chain(&l.supporting_sources)
-                        .any(|s| (s.start..=s.end).contains(&call.line))
-            }) else {
+            let Some(owner) = route
+                .operation
+                .iter()
+                .find(|l| l.owns(&caller.name, call.line))
+            else {
                 route.deferred_calls.push(defer("missing_call_site"));
                 continue;
             };
@@ -376,6 +435,7 @@ pub(super) fn expand(
     route
         .deferred_calls
         .retain(|d| !route.operation.iter().any(|l| l.source.symbol == d.callee));
+    route.pending_definitions = pending(route, nodes, by_name);
     pinned
 }
 
