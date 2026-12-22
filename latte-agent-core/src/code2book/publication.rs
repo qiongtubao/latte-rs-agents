@@ -215,7 +215,7 @@ pub(super) fn write_inputs(
     ))
 }
 
-pub(super) fn reuse(
+pub(super) fn reusable_draft(
     cwd: &Path,
     id: &str,
     book: &Book,
@@ -223,16 +223,16 @@ pub(super) fn reuse(
     article: &str,
     m: &Material,
     inputs: &str,
-) -> Result<bool, String> {
+) -> Result<Option<(Value, Draft)>, String> {
     let path = published_draft(id, chapter, article);
     let raw = match std::fs::read_to_string(cwd.join(&path)) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("读取验收稿 {path} 失败：{e}")),
     };
     let receipt: Value = decode(&raw)?;
     if receipt["_write_inputs"] != inputs || receipt.get("_review_seal").is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     check_seal(cwd, id, book, article, &receipt)?;
     let draft = validate_draft(&raw, m)?;
@@ -244,8 +244,23 @@ pub(super) fn reuse(
     // A valid historical receipt can still fail newer submission checks.
     // Leave it available for offline export and verified block restoration.
     if article_contract::check_submission(&draft, m).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some((receipt, draft)))
+}
+
+pub(super) fn reuse(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    chapter: &str,
+    article: &str,
+    m: &Material,
+    inputs: &str,
+) -> Result<bool, String> {
+    let Some((receipt, draft)) = reusable_draft(cwd, id, book, chapter, article, m, inputs)? else {
+        return Ok(false);
+    };
     let pending = Pending {
         topic: format!("{id}/{chapter}/{article}"),
         receipt,

@@ -5790,7 +5790,12 @@ pub fn import_tree(cwd: &Path, outline_path: &str) -> Result<Value, String> {
 
 // A validated outline is already topologically ordered. Always recheck the
 // current receipt after processing its predecessors, including on retries.
-pub(crate) fn incremental_articles(cwd: &Path, id: &str) -> Result<Vec<String>, String> {
+pub(crate) struct ArticleSeries {
+    pub topics: Vec<String>,
+    pub outline_digest: String,
+}
+
+pub(crate) fn incremental_articles(cwd: &Path, id: &str) -> Result<ArticleSeries, String> {
     let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf());
     let book = load_book(&project, id)?;
@@ -5807,7 +5812,33 @@ pub(crate) fn incremental_articles(cwd: &Path, id: &str) -> Result<Vec<String>, 
             topics.push(topic);
         }
     }
-    Ok(topics)
+    Ok(ArticleSeries {
+        topics,
+        outline_digest: publication::sha256(compact(&book)?.as_bytes()),
+    })
+}
+
+// A series checkpoint identifies a position, not permission to skip an
+// unverified prefix. Reuse the publication checks without republishing.
+pub(crate) fn verify_series_prefix(
+    cwd: &Path, id: &str, series: &ArticleSeries, completed: usize,
+    workflow: &crate::workflow::WorkflowDef,
+) -> Result<(), String> {
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let _guard = publication::lock(&root, id)?;
+    let book = snapshot(&root, id)?;
+    if publication::sha256(compact(&book)?.as_bytes()) != series.outline_digest {
+        return Err("续跑期间大纲已变化，请重新运行整书增量更新".into());
+    }
+    for topic in series.topics.iter().take(completed) {
+        let (_, chapter, article) = article_ref(topic)?;
+        let (material, _, inputs) = article_inputs(&root, topic, &book, workflow)?;
+        if publication::reusable_draft(&root, id, &book, chapter, article, &material, &inputs)?.is_none() {
+            return Err(format!("已完成的文章 {topic} 需要重新验收，请运行 /book-write --incremental {id}"));
+        }
+    }
+    Ok(())
 }
 
 fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {

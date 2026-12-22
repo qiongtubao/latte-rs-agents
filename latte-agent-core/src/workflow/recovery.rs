@@ -159,6 +159,7 @@ impl CheckpointLog {
             None,
             None,
             &[],
+            state.article_cursor.clone(),
         );
         log.publish_resume(meta, None, state).unwrap();
         log

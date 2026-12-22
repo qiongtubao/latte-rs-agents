@@ -266,7 +266,7 @@ pub(crate) struct Session {
     limit: u32,
     pub(super) direct_verdict: bool,
     pub(super) experiment_batch: Option<BatchNormalizer>,
-    pub(super) article_base: Option<String>,
+    pub(super) article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     pub(super) correction_keys: Option<Vec<String>>,
     pub(super) record_decoder: Option<RecordDecoder>,
     pub(super) require_records: bool,
@@ -311,7 +311,7 @@ impl Session {
             limit,
             direct_verdict: false,
             experiment_batch: None,
-            article_base: None,
+            article_binding: None,
             correction_keys: None,
             record_decoder: None,
             require_records: false,
@@ -338,9 +338,9 @@ impl Session {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         hash.update(format!("{key:?}|{:?}|", self.step).as_bytes());
         hash.update(prompt.as_bytes());
-        if let Some(base) = &self.article_base {
+        if let Some(binding) = &self.article_binding {
             hash.update(b"\0article-base\0");
-            hash.update(base.as_bytes());
+            hash.update(binding.base.as_bytes());
         }
         let id: String = hash
             .finish()
@@ -701,13 +701,9 @@ impl Session {
         }
         if patch.is_none() && self.step.output_key.as_deref() == Some("article_draft") {
             if let Some(incoming) = &mut value {
-                // Only the live repair session can supply the snapshot.
-                // Keep explicit versions intact so stale edits still fail.
-                if let Some(base) = &self.article_base {
-                    if incoming.get("base").is_none() && incoming["changes"].is_array() {
-                        incoming["base"] = json!(base);
-                        text = incoming.to_string();
-                    }
+                if let Some(binding) = &self.article_binding {
+                    binding.bind(incoming)?;
+                    text = incoming.to_string();
                 }
                 self.combined_patch = self.candidate.complete_article_patch(incoming)?;
                 if self.combined_patch {
@@ -865,16 +861,73 @@ mod tests {
     }
 
     #[test]
+    fn full_patch_projects_only_authorized_targets_before_staging() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let mut vars = fixture();
+        let mut draft = object(&vars["article_draft"]).unwrap();
+        draft["terms"]["地址"] = json!("变量存储的位置");
+        vars.insert("article_draft".into(), draft.to_string());
+        let repair = Arc::new(Repair::prepare(&vars, r#"TARGETS: ["recap","terms.指针"]"#)
+            .unwrap().unwrap());
+        let mut s = session("output_key='article_draft'");
+        s.article_binding = Some(repair.binding());
+        let check = repair.clone();
+        s.extra = Some(Arc::new(move |text| check.apply_checked(text).map(drop)));
+        let extra = json!({"target":"terms.地址","value":{"name":"地址","meaning":"覆盖原定义"}});
+        let mut patch = json!({"changes":[extra,
+            {"target":"recap","value":"本节核实输入与结果之间的对应关系。"},
+            {"target":"notes.42","value":"不应覆盖原注释"},
+            {"target":"terms.指针","value":null}]});
+        patch["changes"].as_array_mut().unwrap().push(extra);
+        assert!(s.submit(&patch.to_string(), false).is_err());
+        patch["changes"].as_array_mut().unwrap().pop();
+        let accepted = s.submit(&patch.to_string(), false).unwrap();
+        assert_eq!(object(&accepted).unwrap()["changes"].as_array().unwrap().len(), 2);
+        let result = object(&repair.apply(&accepted).unwrap()).unwrap();
+        assert_eq!(result["terms"]["地址"], draft["terms"]["地址"]);
+        assert_eq!(result["notes"], draft["notes"]);
+        assert!(result["terms"].get("指针").is_none());
+    }
+
+    #[test]
+    fn glossary_collision_can_be_corrected_without_resending_prose() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let mut vars = fixture();
+        let mut draft = object(&vars["article_draft"]).unwrap();
+        draft["terms"]["地址"] = json!("变量存储的位置");
+        vars.insert("article_draft".into(), draft.to_string());
+        let repair = Repair::prepare(&vars, r#"TARGETS: ["recap","terms.指针"]"#)
+            .unwrap().unwrap();
+        assert!(repair.prompt("").contains("occupied_term_names"));
+        let mut s = session("output_key='article_draft'");
+        s.article_binding = Some(repair.binding());
+        let repair = Arc::new(repair);
+        let check = repair.clone();
+        s.extra = Some(Arc::new(move |text| check.apply_checked(text).map(drop)));
+        let first = json!({"changes":[
+            {"target":"recap","value":"本节核实输入与结果之间的对应关系。"},
+            {"target":"terms.指针","value":{"name":"地址","meaning":"覆盖原定义"}}]});
+        let err = s.submit(&first.to_string(), false).unwrap_err();
+        assert!(s.retry(&err).unwrap().contains("/changes/1/value"));
+        let correction = json!({"changes":[{"target":"terms.指针","value":null}]});
+        let accepted = s.submit(&correction.to_string(), false).unwrap();
+        let result = object(&repair.apply(&accepted).unwrap()).unwrap();
+        assert_eq!(result["recap"], first["changes"][0]["value"]);
+        assert_eq!(result["terms"]["地址"], draft["terms"]["地址"]);
+        assert!(result["terms"].get("指针").is_none());
+    }
+
+    #[test]
     fn complementary_repairs_preserve_fields_and_recheck_unchanged_values() {
         use crate::code2book::article_repair::{Repair, tests::fixture};
         let vars = fixture();
         let repair = Repair::prepare(&vars, r#"TARGETS: ["notes.42","terms.指针","recap"]"#)
             .unwrap().unwrap();
         let original: Value = serde_json::from_str(&vars["article_draft"]).unwrap();
-        let base = repair.base().to_owned();
+        let base = repair.binding().base;
         assert!(!repair.prompt("").contains(&base));
         let mut s = session("output_key='article_draft'");
-        s.article_base = Some(base.clone());
+        s.article_binding = Some(repair.binding());
         s.extra = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
         let first = json!({"changes":[
             {"target":"notes.42","value":"输入非空时会直接返回调用者"},

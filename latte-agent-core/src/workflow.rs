@@ -5944,12 +5944,32 @@ fn review_batch_digest(
     hash.finish().as_ref().to_vec()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArticleCursor {
+    index: usize,
+    total: usize,
+    outline_digest: String,
+}
+
+impl ArticleCursor {
+    fn validate(&self, series: &crate::code2book::ArticleSeries, topic: &str) -> Result<(), String> {
+        if self.total != series.topics.len() || self.outline_digest != series.outline_digest
+            || series.topics.get(self.index).map(String::as_str) != Some(topic)
+        {
+            return Err("整书大纲或文章顺序已变化，请重新运行整书增量更新".into());
+        }
+        Ok(())
+    }
+}
+
 /// One line in a workflow-run checkpoint file (JSONL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointRecord {
     /// First line of every checkpoint file: run identity.
     Meta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        article_cursor: Option<ArticleCursor>,
         wf_id: String,
         workflow_name: String,
         topic: String,
@@ -6271,6 +6291,7 @@ struct CheckpointFailure {
 /// pub 是给 UI-server 的 `POST /api/workflows/resume` 做启动前校验
 /// （404 检查 + 读 workflow 名）用；`completed` 仅引擎内部使用。
 pub struct CheckpointState {
+    article_cursor: Option<ArticleCursor>,
     units: progress::Ledger,
     pub workflow_name: String,
     pub topic: String,
@@ -6440,6 +6461,15 @@ pub fn prepare_tool_effects_for_resume(
     topic: &str,
 ) -> Result<std::collections::HashSet<String>, String> {
     validate_checkpoint_id(wf_id)?;
+    if let Some(cursor) = &state.article_cursor {
+        if workflow.name != crate::code2book::ARTICLE_WORKFLOW || state.artifact_paths.is_some()
+            || state.topic != topic
+        {
+            return Err("不能更改整书续跑的任务主题或写入范围".into());
+        }
+        let id = topic.split('/').next().unwrap_or_default();
+        cursor.validate(&crate::code2book::incremental_articles(cwd, id)?, topic)?;
+    }
     if staged_publication_for_resume(cwd, wf_id, workflow, state, topic)?.is_some() {
         return Ok(Default::default());
     }
@@ -6629,6 +6659,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 fan_out_inputs.insert(step_id, digest);
             }
             CheckpointRecord::Meta {
+                article_cursor,
                 workflow_name,
                 topic,
                 session_id,
@@ -6638,7 +6669,7 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
                 ..
             } => {
                 if meta.is_none() {
-                    meta = Some((workflow_name, topic, session_id, recovery_source, artifact_paths, started_at));
+                    meta = Some((workflow_name, topic, session_id, recovery_source, artifact_paths, started_at, article_cursor));
                 }
             }
             CheckpointRecord::Step {
@@ -6779,9 +6810,10 @@ pub fn load_checkpoint(cwd: &Path, wf_id: &str) -> Result<CheckpointState, Strin
             }
         }
     }
-    let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at) =
+    let (workflow_name, topic, session_id, recovery_source, artifact_paths, started_at, article_cursor) =
         meta.ok_or_else(|| format!("checkpoint '{wf_id}' has no meta line (corrupt?)"))?;
     Ok(CheckpointState {
+        article_cursor,
         units,
         nested,
         completed_children,
@@ -7150,7 +7182,7 @@ impl CheckpointLog {
         resumed: impl IntoIterator<Item = String>,
         session_id: Option<String>,
     ) -> Self {
-        let (log, meta) = Self::prepare(cwd, wf_id, workflow_name, topic, resumed, session_id, None, &[]);
+        let (log, meta) = Self::prepare(cwd, wf_id, workflow_name, topic, resumed, session_id, None, &[], None);
         append_checkpoint(cwd, wf_id, &meta);
         log
     }
@@ -7164,8 +7196,10 @@ impl CheckpointLog {
         session_id: Option<String>,
         artifact_paths: Option<Vec<String>>,
         recoveries: &[crate::pending_ask::PendingAsk],
+        article_cursor: Option<ArticleCursor>,
     ) -> (Self, CheckpointRecord) {
         let meta = CheckpointRecord::Meta {
+            article_cursor,
             wf_id: wf_id.to_string(),
             workflow_name: workflow_name.to_string(),
             topic: topic.to_string(),
@@ -12655,7 +12689,7 @@ pub(crate) async fn run_workflow_report(
                 return Err("单篇看板任务不能切换到整书重跑".into());
             }
             let articles = crate::code2book::incremental_articles(&ctx.cwd, id.trim())?;
-            return run_article_series(wf, articles, ctx, recoverable).await;
+            return run_article_series(wf, articles, None, ctx, recoverable).await;
         }
     }
     if wf.name == "learn_plan" {
@@ -12735,7 +12769,8 @@ fn report_meter(ctx: &WorkflowRunContext, name: &str, created_token_budget: Opti
 // deadlines, checkpoint and publication boundary. Report usage on failure too.
 async fn run_article_series(
     wf: &WorkflowDef,
-    articles: Vec<String>,
+    articles: crate::code2book::ArticleSeries,
+    resume: Option<(usize, &str)>,
     ctx: &WorkflowRunContext,
     recoverable: &mut bool,
 ) -> Result<String, String> {
@@ -12745,14 +12780,17 @@ async fn run_article_series(
         ..ctx.clone()
     };
     announce_meter(ctx, owned.as_deref());
-    let total = articles.len();
-    let mut reports = Vec::with_capacity(total);
+    let total = articles.topics.len();
+    let start = resume.map_or(0, |(index, _)| index);
+    let mut reports = Vec::with_capacity(total - start);
     let result = async {
-        for (index, article) in articles.into_iter().enumerate() {
+        for (index, article) in articles.topics.into_iter().enumerate().skip(start) {
             *recoverable = false;
             let position = format!("整书增量更新 [{}/{}] {}", index + 1, total, article);
             let _ = ctx.event_tx.send(ChatEvent::Status { message: position.clone() });
-            let (out, _) = run_workflow_inner_report(wf, &article, &series, None, None, None, Some((index + 1, total)), recoverable)
+            let cursor = ArticleCursor { index, total, outline_digest: articles.outline_digest.clone() };
+            let checkpoint = resume.filter(|(at, _)| *at == index).map(|(_, id)| id);
+            let (out, _) = run_workflow_inner_report(wf, &article, &series, checkpoint, None, None, Some(cursor), recoverable)
                 .await
                 .map_err(|error| {
                     if is_cancelled_by_user(&error) {
@@ -12790,6 +12828,27 @@ pub async fn run_workflow_resume(
     ctx: &WorkflowRunContext,
     resume_wf_id: &str,
 ) -> Result<String, String> {
+    if wf.name == crate::code2book::ARTICLE_WORKFLOW {
+        let state = load_checkpoint(&ctx.cwd, resume_wf_id)?;
+        if let Some(cursor) = &state.article_cursor {
+            let topic = if topic.trim().is_empty() { &state.topic } else { topic };
+            if ctx.artifact_paths.is_some() || state.artifact_paths.is_some()
+                || state.workflow_name != wf.name || topic != state.topic
+            {
+                return Err("不能更改整书续跑的任务主题或写入范围".into());
+            }
+            let id = topic.split('/').next().unwrap_or_default();
+            let series = crate::code2book::incremental_articles(&ctx.cwd, id)?;
+            cursor.validate(&series, topic)?;
+            crate::code2book::verify_series_prefix(&ctx.cwd, id, &series, cursor.index, wf)
+                .inspect_err(|reason| {
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: format!("整书续跑前校验失败，{reason}"),
+                    });
+                })?;
+            return run_article_series(wf, series, Some((cursor.index, resume_wf_id)), ctx, &mut false).await;
+        }
+    }
     run_workflow_inner(wf, topic, ctx, Some(resume_wf_id), None, None)
         .await
         .map(|(out, _)| out)
@@ -12838,7 +12897,7 @@ async fn run_workflow_inner_report(
     resume_wf_id: Option<&str>,
     nested_link: Option<NestedLink>,
     parent_answers: Option<Arc<AnswerLog>>,
-    series_position: Option<(usize, usize)>,
+    article_cursor: Option<ArticleCursor>,
     recoverable: &mut bool,
 ) -> Result<(String, std::collections::HashMap<String, String>), String> {
     wf.validate()?;
@@ -13123,6 +13182,7 @@ async fn run_workflow_inner_report(
         });
     }
     announce_meter(ctx, created_token_budget.as_deref());
+    let series_position = article_cursor.as_ref().map(|cursor| (cursor.index + 1, cursor.total));
     let (ckpt, meta) = CheckpointLog::prepare(
         &ctx.cwd,
         &wf_id,
@@ -13140,6 +13200,7 @@ async fn run_workflow_inner_report(
         ctx.session_id.clone(),
         ctx.artifact_paths.clone(),
         &choice_recoveries,
+        article_cursor,
     );
     let policy = (generic_parallel_recovery(wf) || supports_staged_draft_resume(wf))
         .then(|| CheckpointRecord::ParallelPolicy {
@@ -14512,7 +14573,7 @@ struct SpeakerDispatch {
     result_check: Option<submission::Check>,
     unit_label: Option<String>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
-    article_base: Option<String>,
+    article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
     require_records: bool,
@@ -14584,7 +14645,7 @@ impl SpeakerDispatch {
             result_check: None,
             unit_label: None,
             experiment_batch: None,
-            article_base: None,
+            article_binding: None,
             correction_keys: None,
             record_decoder: None,
             require_records: false,
@@ -15174,7 +15235,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
-                    session.article_base = inp.article_base.clone();
+                    session.article_binding = inp.article_binding.clone();
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
                     session.require_records = inp.require_records;
@@ -17494,7 +17555,7 @@ async fn run_workflow_serial(
                         let batch = state.batch.clone();
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
-                        dispatch.article_base = Some(repair.base().to_owned());
+                        dispatch.article_binding = Some(repair.binding());
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
                         dispatch.experiment_batch = Some((batch_index, current.clone()));
@@ -19354,7 +19415,7 @@ async fn run_dag_step(
                 result_check: None,
                 unit_label: None,
                 experiment_batch: None,
-                article_base: None,
+                article_binding: None,
                 correction_keys: None,
                 record_decoder: None,
                 require_records: false,
@@ -20532,6 +20593,7 @@ mod remove_session_runs_tests {
                 cwd,
                 wf,
                 &CheckpointRecord::Meta {
+                    article_cursor: None,
                     wf_id: wf.into(),
                     workflow_name: "w".into(),
                     topic: "t".into(),
@@ -24561,6 +24623,22 @@ min_chars = 10
         .expect("valid TOML")
     }
 
+    #[test]
+    fn article_cursor_rejects_reordered_and_replaced_outlines() {
+        let series = crate::code2book::ArticleSeries {
+            topics: vec!["book/ch/first".into(), "book/ch/second".into()],
+            outline_digest: "original".into(),
+        };
+        let mut cursor = ArticleCursor { index: 1, total: 2, outline_digest: "original".into() };
+        cursor.validate(&series, "book/ch/second").unwrap();
+        assert!(cursor.validate(&series, "book/ch/first").is_err());
+        cursor.outline_digest = "changed".into();
+        assert!(cursor.validate(&series, "book/ch/second").is_err());
+        cursor.outline_digest = "original".into();
+        cursor.index = usize::MAX;
+        assert!(cursor.validate(&series, "book/ch/second").is_err());
+    }
+
     #[tokio::test]
     async fn article_series_owns_one_meter_and_reports_partial_usage_on_failure() {
         for enforce in [false, true] {
@@ -24579,7 +24657,9 @@ min_chars = 10
             let (mut ctx, mut rx) = test_ctx(Arc::new(cfg));
             let dir = tempfile::tempdir().unwrap();
             ctx.cwd = dir.path().to_owned();
-            let result = run_article_series(&budget_wf(), vec!["first".into(), "second".into()],
+            let result = run_article_series(&budget_wf(), crate::code2book::ArticleSeries {
+                topics: vec!["first".into(), "second".into()], outline_digest: "test".into(),
+            }, None,
                 &ctx, &mut false).await;
             let (_, status) = drain_turns_and_status(&mut rx);
             let summaries: Vec<_> = status.iter().filter(|s| s.contains("收尾：")).collect();

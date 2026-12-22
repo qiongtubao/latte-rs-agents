@@ -355,6 +355,41 @@ struct TermRename {
     meaning: String,
 }
 
+// The model proposes values. The session owns both the snapshot and
+// the exact set of addressable fields; the domain validator stays strict.
+#[derive(Clone)]
+pub(crate) struct PatchBinding {
+    pub(crate) base: String,
+    targets: BTreeSet<String>,
+}
+
+impl PatchBinding {
+    pub(crate) fn bind(&self, candidate: &mut Value) -> Result<(), String> {
+        if candidate.get("base").is_some_and(|id| id != &self.base) {
+            return Err("补丁版本不匹配".into());
+        }
+        let Some(rows) = candidate.get_mut("changes").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let mut seen = BTreeSet::new();
+        for row in rows.iter() {
+            let Some(target) = row["target"].as_str().filter(|s| !s.is_empty()) else {
+                return Err("补丁字段缺少 target".into());
+            };
+            if row.get("value").is_none() || !seen.insert(target.to_owned()) {
+                return Err(format!("字段 {target} 重复或缺少 value"));
+            }
+        }
+        // Never infer an omitted target or a deletion from an extra edit.
+        // Project before staging so correction pointers address the stored rows.
+        if self.targets.is_subset(&seen) {
+            rows.retain(|row| row["target"].as_str().is_some_and(|key| self.targets.contains(key)));
+        }
+        candidate["base"] = json!(self.base);
+        Ok(())
+    }
+}
+
 pub(crate) struct Repair {
     before: Value,
     revised_last_round: BTreeSet<String>,
@@ -477,6 +512,9 @@ impl ReviewBaseline {
             .filter(|k| !old.contains_key(*k))
             .collect::<Vec<_>>();
         let rename = match (removed.as_slice(), added.as_slice()) {
+            // The whole dictionary is replayed as one value below. Its
+            // additions need no inference about individual renames.
+            _ if repair.scope.iter().any(|key| key == "terms") => None,
             ([from], [to]) => Some((format!("terms.{from}"), *to)),
             (_, []) => None,
             _ => return None,
@@ -537,8 +575,8 @@ impl ReviewBaseline {
 }
 
 impl Repair {
-    pub(crate) fn base(&self) -> &str {
-        &self.base
+    pub(crate) fn binding(&self) -> PatchBinding {
+        PatchBinding { base: self.base.clone(), targets: self.scope.iter().cloned().collect() }
     }
 
     pub(crate) fn bind_review(mut self, review: Option<&ReviewBaseline>) -> Self {
@@ -631,7 +669,7 @@ impl Repair {
         for key in &self.scope {
             selected.insert(key, field(&self.before, key));
         }
-        let related: BTreeMap<_, _> = self
+        let mut related: BTreeMap<_, _> = self
             .related()
             .into_iter()
             .map(|key| {
@@ -639,6 +677,12 @@ impl Repair {
                 (key, value)
             })
             .collect();
+        let occupied;
+        if self.scope.iter().any(|key| key.starts_with("terms.")) {
+            occupied = json!(self.before["terms"].as_object()
+                .map(|terms| terms.keys().collect::<Vec<_>>()).unwrap_or_default());
+            related.insert("occupied_term_names".to_owned(), &occupied);
+        }
         format!(
             "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
@@ -664,6 +708,7 @@ impl Repair {
         // The submitted candidate is a patch. Point back into its actual
         // change order, not the merged article or the reviewer's target order.
         let mut unchanged = Vec::new();
+        let mut conflicts = Vec::new();
         let mut positions = HashMap::new();
         let edits_terms = self.scope.iter().any(|key| key.starts_with("terms."));
         let edits_notes = self.scope.iter().any(|key| note_line(key).is_some());
@@ -732,7 +777,19 @@ impl Repair {
                         || terms.contains_key(&rename.name)
                         || !terms.contains_key(term)
                     {
-                        return Err("词条改名需要已授权的原词和未占用的新词名".to_owned().into());
+                        // Keep other edits staged and let the existing pointer
+                        // correction path address only the conflicting value.
+                        let message = if terms.contains_key(&rename.name) {
+                            format!("{target} 不能改名为已有词条 {}。保留已有定义，修订原词释义，或在原词重复时用 null 删除原词", rename.name)
+                        } else {
+                            format!("{target} 改名需要已授权的原词和未占用的新词名")
+                        };
+                        conflicts.push(Issue {
+                            path: format!("/changes/{index}/value"),
+                            code: "article_patch".into(),
+                            message,
+                        });
+                        continue;
                     }
                     terms.remove(term);
                     terms.insert(
@@ -779,7 +836,7 @@ impl Repair {
                 json!(pending),
                 json!(self.scope)
             );
-            for issue in unchanged {
+            for issue in unchanged.into_iter().chain(conflicts) {
                 message.push_str(&format!("，{}", issue.message));
             }
             return Err(Rejection {
@@ -796,14 +853,15 @@ impl Repair {
                 positions.get(key).is_some_and(|index| issue.path == format!("/changes/{index}/value"))
             }));
         }
-        if !unchanged.is_empty() {
+        conflicts.extend(unchanged);
+        if !conflicts.is_empty() {
             return Err(Rejection {
-                message: unchanged
+                message: conflicts
                     .iter()
                     .map(|i| i.message.as_str())
                     .collect::<Vec<_>>()
                     .join("，"),
-                issues: unchanged,
+                issues: conflicts,
             });
         }
         let text = compact(&next)?;
@@ -1073,6 +1131,26 @@ pub(crate) mod tests {
         assert_eq!(view[2], json!({"line":2802,"source":" * bar"}));
         assert_eq!(view[1], json!({"line":2801,"source":""}));
         assert_eq!(view.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn whole_glossary_additions_replay_without_inferred_renames() {
+        let mut vars = fixture();
+        let root = Path::new(".");
+        let feedback = r#"VERDICT: REJECT
+TARGETS: ["terms"]"#;
+        let base = ReviewBaseline::capture(root, &vars, feedback, None).await.unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["对象"] = json!("一块存储区域");
+        draft["terms"]["长度"] = json!("区域的字节数");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.focus(&vars, "").is_some());
+        let next = ReviewBaseline::capture(root, &vars, "VERDICT: REJECT\nTARGETS: [\"answer\"]", Some(&base))
+            .await.unwrap();
+        assert!(next.fresh_scope(1, 1));
+        draft["answer"] = json!("额外修改");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.focus(&vars, "").is_none());
     }
 
     #[tokio::test]
