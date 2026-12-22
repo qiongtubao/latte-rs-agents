@@ -4676,22 +4676,6 @@ async fn build_runner(
             )
             .map_err(|e| AgentError::Tool(format!("register todo: {e}")))?;
         }
-        // Any role with doc-graph tools in allowed_tools gets the 4 doc-graph
-        // tools（scan/context/write/index）。cwd 是 agent 工作目录。
-        {
-            let has = [
-                "doc_graph_scan",
-                "doc_graph_context",
-                "doc_write",
-                "doc_index",
-            ]
-            .iter()
-            .any(|t| role.allowed_tools.iter().any(|a| a == t));
-            if has {
-                crate::doc_graph_tools::register_doc_graph_tools(&tm, cwd.to_path_buf())
-                    .map_err(|e| AgentError::Tool(format!("register doc_graph tools: {e}")))?;
-            }
-        }
         // Dynamic tools are registered above (delegate/workflow/ask/etc.) after
         // the builtin manager was initially enriched. Enrich once more so the
         // model receives their project/global SUMMARY + DETAILS too. The base
@@ -5440,6 +5424,14 @@ pub async fn build_tool_manager_at(
         keep.insert("code_graph".into());
     }
 
+    // Bind project tools after caching the process-wide pool. Apply the
+    // same per-tool allowlist to CLI, Web, and workflow runners.
+    let docs = ["doc_graph_scan", "doc_graph_context", "doc_write", "doc_index"]
+        .iter().any(|name| keep.contains(*name));
+    if docs {
+        crate::doc_graph_tools::register_doc_graph_tools(&mgr, cwd.to_path_buf())
+            .map_err(|e| format!("register doc_graph tools: {e}"))?;
+    }
     for tool_id in mgr.get_tool_names() {
         let short = tool_id
             .rsplit_once('.')
@@ -5450,6 +5442,9 @@ pub async fn build_tool_manager_at(
         }
     }
 
+    if docs {
+        enrich_registered_tools(&mgr, cwd);
+    }
     crate::tool_docs::register_live_manager(cwd, &mgr);
     Ok(mgr)
 }

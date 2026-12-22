@@ -8,7 +8,7 @@
 //!   + 写 `.latte/.docs-dirty/` 标记 + 重建图。
 //! - `doc_index`：生成 `docs/index.md` 目录表。
 //!
-//! CLI binary 定位：env `LATTE_REVIEW_BIN` > PATH 里的 `latte-review`。
+//! 默认直接使用 Graph 库，显式设置 LATTE_REVIEW_BIN 时使用外部 CLI。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,8 +38,29 @@ pub struct ScanStats {
     pub orphan_count: usize,
 }
 
+fn use_graph_library() -> bool {
+    std::env::var("LATTE_REVIEW_BIN").map_or(true, |v| v.trim().is_empty())
+}
+
 /// 调 `latte-review scan -C <cwd> --json`，返回 stats。
 pub async fn run_scan(cwd: &Path) -> Result<ScanStats, String> {
+    if use_graph_library() {
+        let root = cwd.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            use latte_doc_review_graph::{graph::builder, util::config::Config};
+            let root = root.canonicalize().map_err(|e| e.to_string())?;
+            let config = Config::load(&root.join(".latte-review/config.toml")).map_err(|e| e.to_string())?;
+            let (graph, _) = builder::scan_docs_incremental(
+                &root.join("docs"), &config, &root.join(".latte-review/cache/fingerprints.json"),
+            ).map_err(|e| e.to_string())?;
+            Ok(ScanStats {
+                node_count: graph.stats.node_count,
+                edge_count: graph.stats.edge_count,
+                community_count: graph.stats.community_count,
+                orphan_count: graph.stats.orphan_count,
+            })
+        }).await.map_err(|e| e.to_string())?;
+    }
     let bin = resolve_latte_review_bin()?;
     let out = tokio::process::Command::new(&bin)
         .args(["scan", "-C"])
@@ -60,6 +81,18 @@ pub async fn run_scan(cwd: &Path) -> Result<ScanStats, String> {
 
 /// 调 `latte-review context -C <cwd> "<query>" --json`，返回 bundle。
 pub async fn run_context(cwd: &Path, query: &str) -> Result<serde_json::Value, String> {
+    if use_graph_library() {
+        let root = cwd.to_owned();
+        let query = query.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            use latte_doc_review_graph::{context, graph::builder};
+            let graph = builder::read_graph(&root.join(".latte-review/graph.json"))
+                .map_err(|e| e.to_string())?;
+            let bundle = context::build(&graph, &root, &query, 4000, &context::ContextConfig::default())
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?;
+    }
     let bin = resolve_latte_review_bin()?;
     let out = tokio::process::Command::new(&bin)
         .args(["context", "-C"])
@@ -159,6 +192,27 @@ pub fn build_frontmatter(
     s
 }
 
+fn block_request(input: &serde_json::Value) -> Result<Option<(String, String)>, String> {
+    match (input.get("block_id"), input.get("previous_body")) {
+        (None, None) => Ok(None),
+        (Some(serde_json::Value::String(id)), Some(serde_json::Value::String(old)))
+            if !id.trim().is_empty() && input.get("sources").is_none() && input.get("tags").is_none() =>
+                Ok(Some((id.clone(), old.clone()))),
+        _ => Err("局部修改须同时提供 block_id 和 previous_body，不能同时修改 sources 或 tags".into()),
+    }
+}
+
+fn check_full_write(path: &Path, next: &str) -> Result<(), String> {
+    latte_doc_core::blocks::has_blocks(next)?;
+    match std::fs::read_to_string(path) {
+        Ok(current) if latte_doc_core::blocks::has_blocks(&current)? =>
+            Err("已有分块文档，请使用 block_id 和 previous_body 局部修改".into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// 写 `.md` 到 `<cwd>/.latte-review/docs/{type_dir}/{slug}.md`，返回相对路径
 /// `{type_dir}/{slug}.md`。已存在则覆盖（updated 保持不变）。
 pub fn write_doc_md(
@@ -173,6 +227,7 @@ pub fn write_doc_md(
     let (path, rel) = document_destination(cwd, title, doc_type)?;
     let base = latte_doc_core::Revision::read(&path).map_err(|e| e.to_string())?;
     let front = build_frontmatter(title, doc_type, sources, tags, now_unix);
+    check_full_write(&path, &format!("{front}{body}"))?;
     latte_doc_core::Writer::acquire(&path)
         .and_then(|writer| writer.compare_replace(base, format!("{front}{body}").as_bytes()))
         .map_err(|e| format!("写文档失败: {e}"))?;
@@ -347,7 +402,7 @@ pub fn register_doc_graph_tools(
     tm.register(
         Tool::builder(
             "doc_graph_scan".to_string(),
-            "重建 doc-graph 知识图谱索引（扫描 .latte-review/docs/ 下所有 .md，更新 .latte-review/graph.json）。无参数。在写过/改过文档后调用。".to_string(),
+            "重建 doc-graph 知识图谱索引（扫描 docs/ 和 .latte-review/docs/ 下所有 .md，更新 .latte-review/graph.json）。无参数。在写过/改过文档后调用。".to_string(),
             ToolInputSchema { properties: vec![].into_iter().collect(), ..Default::default() },
             scan_handler,
         )
@@ -436,23 +491,34 @@ pub fn register_doc_graph_tools(
             }
             let now = unix_now();
             let (path, rel) = document_destination(&cwd, &title, &doc_type).map_err(tool_err)?;
-            let base = latte_doc_core::Revision::read(&path).map_err(|e| tool_err(e.to_string()))?;
-            let front = build_frontmatter(&title, &doc_type, &sources, &tags, now);
+            let edit = block_request(&input).map_err(tool_err)?;
+            let full = if edit.is_none() {
+                let base = latte_doc_core::Revision::read(&path).map_err(|e| tool_err(e.to_string()))?;
+                let front = build_frontmatter(&title, &doc_type, &sources, &tags, now);
+                let content = format!("{front}{body}");
+                check_full_write(&path, &content).map_err(tool_err)?;
+                Some((base, content))
+            } else {
+                None
+            };
             // Dropping a waiting tool future cancels acquisition. Only a
             // commit already holding its guard may finish in the background.
             let writer = latte_doc_core::Writer::acquire_async(&path).await
                 .map_err(|e| tool_err(e.to_string()))?;
-            tokio::task::spawn_blocking(move ||
-                writer.compare_replace(base, format!("{front}{body}").as_bytes())
-            ).await.map_err(|e| tool_err(e.to_string()))?
+            tokio::task::spawn_blocking(move || {
+                if let Some((id, old)) = edit {
+                    writer.patch_block(&id, &old, &body)
+                } else {
+                    let (base, content) = full.expect("full write prepared");
+                    writer.compare_replace(base, content.as_bytes())
+                }
+            }).await.map_err(|e| tool_err(e.to_string()))?
                 .map_err(|e| tool_err(format!("写文档失败: {e}")))?;
             if let Err(e) = mark_doc_dirty(&cwd, &rel) {
                 eprintln!("[doc_write] mark dirty {rel}: {e}");
             }
-            // 重建图索引（尽力而为——binary 缺失时返回成功但标注未更新）。
-            let stats = run_scan(&cwd).await.ok();
-            match stats {
-                Some(s) => Ok(serde_json::json!({
+            match run_scan(&cwd).await {
+                Ok(s) => Ok(serde_json::json!({
                     "ok": true,
                     "path": rel,
                     "title": title,
@@ -460,11 +526,12 @@ pub fn register_doc_graph_tools(
                     "edge_count": s.edge_count,
                     "note": "文档已保存，图索引已重建",
                 })),
-                None => Ok(serde_json::json!({
+                Err(error) => Ok(serde_json::json!({
                     "ok": true,
                     "path": rel,
                     "title": title,
-                    "note": "文档已保存；但 latte-review 不可用，图索引未重建（用 doc_graph_scan 手动重建）",
+                    "index_error": error,
+                    "note": "文档已保存，图索引未重建，可用 doc_graph_scan 重试",
                 })),
             }
         })
@@ -479,7 +546,9 @@ pub fn register_doc_graph_tools(
                     ("doc_type".into(), prop(PropertyType::String, "文档类型：entity/concept/feature/spec/task/bug/component。默认 entity。")),
                     ("sources".into(), prop(PropertyType::Array, "来源文件/代码路径数组（可选）。").with_items(prop(PropertyType::String, "来源文件或代码路径。"))),
                     ("tags".into(), prop(PropertyType::Array, "标签数组（可选）。").with_items(prop(PropertyType::String, "标签。"))),
-                    ("body".into(), prop(PropertyType::String, "Markdown 正文（必填）。")),
+                    ("body".into(), prop(PropertyType::String, "Markdown 正文或目标块的新正文。新文档可用独占行 <!-- latte:block ID --> 和 <!-- latte:end --> 包围段落。")),
+                    ("block_id".into(), prop(PropertyType::String, "已有分块文档的唯一目标 ID，和 previous_body 一起传，不传 sources、tags。")),
+                    ("previous_body".into(), prop(PropertyType::String, "目标块的原正文，逐字匹配，不含标记行及其分隔换行。")),
                 ].into_iter().collect(),
                 required: Some(vec!["title".into(), "body".into()]),
                 ..Default::default()
@@ -545,6 +614,34 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn doc_write_preserves_metadata_and_rejects_stale_or_partial_requests() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let tm = crate::controller::build_tool_manager_at(dir.path(), &["doc_write".into()])
+            .await.unwrap();
+        assert!(tm.get_tool("doc_index").is_none());
+        let reader = crate::controller::build_tool_manager_at(dir.path(), &["doc_graph_context".into()])
+            .await.unwrap();
+        assert!(reader.get_tool("doc_graph_context").is_some());
+        assert!(reader.get_tool("doc_write").is_none());
+        assert!(reader.get_tool("doc_index").is_none());
+        let doc = "# Intro\n<!-- latte:block why -->\nold\n<!-- latte:end -->\n尾注";
+        let create = json!({"title":"Intro", "body":doc, "tags":["keep"]});
+        tm.execute("doc_write", create.clone(), None).await.unwrap();
+        let (path, _) = document_destination(dir.path(), "Intro", "entity").unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let edit = json!({"title":"Intro", "block_id":"why", "previous_body":"old", "body":"new"});
+        let report = tm.execute("doc_write", edit.clone(), None).await.unwrap();
+        assert_eq!(report["node_count"], 1, "{report}");
+        let context = run_context(dir.path(), "Intro").await.unwrap();
+        assert!(context.to_string().contains("new"), "{context}");
+        for bad in [edit, create, json!({"title":"Intro", "block_id":"why", "body":"oops"})] {
+            assert!(tm.execute("doc_write", bad, None).await.is_err());
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original.replace("\nold\n", "\nnew\n"));
+    }
 
     #[test]
     fn slugify_kebab() {

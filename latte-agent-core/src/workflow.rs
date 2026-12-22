@@ -39,7 +39,7 @@ use tokio::sync::broadcast;
 use crate::agent::{Agent, AgentRunner};
 use crate::config::AgentConfig;
 use crate::controller::{
-    build_tool_manager, register_plan_tool, ChatEvent, ChoiceOption, ChoiceQuestion,
+    register_plan_tool, ChatEvent, ChoiceOption, ChoiceQuestion,
 };
 use crate::model_resolver::ModelResolver;
 
@@ -14340,7 +14340,7 @@ async fn build_role_runner(
     let runner = if role.allowed_tools.is_empty() {
         AgentRunner::new(agent)
     } else {
-        let rtm = build_tool_manager(&role.allowed_tools)
+        let rtm = crate::controller::build_tool_manager_at(cwd, &role.allowed_tools)
             .await
             .map_err(|e| format!("tools for '{role_id}': {e}"))?;
         // 文档暂存：staging 启用时把 write/read 换成暂存包装版（写
@@ -14435,22 +14435,6 @@ async fn build_role_runner(
             )
             .map_err(|e| format!("register todo for '{role_id}': {e}"))?;
             todo_state = Some(state);
-        }
-        // doc-graph 工具（scan/context/write/index）：与 controller::build_runner
-        // 对齐，让带 doc_graph_* 工具的角色在 workflow 里也能维护图谱。
-        {
-            let has = [
-                "doc_graph_scan",
-                "doc_graph_context",
-                "doc_write",
-                "doc_index",
-            ]
-            .iter()
-            .any(|t| role.allowed_tools.iter().any(|a| a == t));
-            if has {
-                crate::doc_graph_tools::register_doc_graph_tools(&rtm, cwd.to_path_buf())
-                    .map_err(|e| format!("register doc_graph tools for '{role_id}': {e}"))?;
-            }
         }
         // 熔断：与 controller delegate 路径对齐，给 specialist
         // runner 的自动刹车只有死循环熔断；wall-clock 靠下面的
@@ -30989,7 +30973,7 @@ output_key = "draft"
             Message::user("draft"), Message::assistant_with_tool_calls("", calls),
         ], 0, &[]).unwrap();
         let operation = crate::tool_effects::Operation::begin(&journal, "write", "original-write", &args).unwrap();
-        let tm = build_tool_manager(&["write".into()]).await.unwrap();
+        let tm = crate::controller::build_tool_manager(&["write".into()]).await.unwrap();
         let result = operation.execute(dir.path(), tm.execute("write", args.clone(), None)).await;
         assert!(result.is_ok(), "{result:?}");
         if !lose_receipt {
@@ -32537,7 +32521,7 @@ output_key = "quality"
         let dir = tempfile::tempdir().expect("tempdir");
         let sections = dir.path().join(".latte/learn/demo/sections");
         std::fs::create_dir_all(&sections).expect("mkdir");
-        let tm = build_tool_manager(&["write".to_string()])
+        let tm = crate::controller::build_tool_manager(&["write".to_string()])
             .await
             .expect("write manager");
         let mut vars = HashMap::new();
@@ -32594,7 +32578,7 @@ output_key = "quality"
         std::fs::create_dir_all(forbidden.parent().unwrap()).expect("mkdir");
         std::fs::write(&forbidden, "not review input").expect("write forbidden fixture");
 
-        let tm = build_tool_manager(&["read".to_string()])
+        let tm = crate::controller::build_tool_manager(&["read".to_string()])
             .await
             .expect("read manager");
         wrap_read_path_allowlist(&tm, dir.path(), &[".latte/learn/*/draft.md".to_string()]);
@@ -32623,7 +32607,7 @@ output_key = "quality"
         std::fs::write(&plan, "ANSWER").unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a.c"), "int x;").unwrap();
-        let tm = build_tool_manager(&["read".to_string(), "search".to_string()])
+        let tm = crate::controller::build_tool_manager(&["read".to_string(), "search".to_string()])
             .await
             .unwrap();
         wrap_read_path_allowlist(&tm, dir.path(), &["!.latte/learn/*/plan.json".to_string()]);
