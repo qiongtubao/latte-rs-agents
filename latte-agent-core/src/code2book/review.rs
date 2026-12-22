@@ -1,6 +1,8 @@
 //! Adapter between a book review receipt and the workflow item ledger.
 use super::*;
 mod item;
+mod levels;
+pub(super) use levels::Levels;
 use crate::workflow::review::{Ledger, Status, Versions};
 
 pub(super) fn issue_ledger(draft: &str) -> Result<IssueLedger, String> {
@@ -1045,6 +1047,11 @@ impl ReviewRound {
         let mut fixed = BTreeSet::new();
         let mut fixed_aliases = BTreeMap::new();
         let survey = survey.map(decode::<Survey>).transpose()?;
+        // Validate the complete pinned route before projecting local evidence.
+        // SaveOutline independently repeats this check on the final draft.
+        if let Some(survey) = survey.as_ref().filter(|s| planning::fixed_operation(s)) {
+            planning::check(survey, &outline)?;
+        }
         let scope = ReviewScope::new(&outline, survey.as_ref());
         if let Some(key) = survey
             .as_ref()
@@ -1718,8 +1725,16 @@ impl ReviewRound {
             .map(|id| (id.as_str(), Status::Approved))
             .chain(blocked.into_iter().map(|id| (id, status)))
             .chain(retained);
-        review.ledger = Some(self.ledger.decide(decisions, review.approved).map_err(|why|
-            format!("{why}。请用 approved_articles 逐一列出本轮通过的 key，仍有问题时提交修订或补证请求"))?);
+        let ledger = self.ledger.decide(decisions, review.approved).map_err(|why|
+            format!("{why}。请用 approved_articles 逐一列出本轮通过的 key，仍有问题时提交修订或补证请求"))?;
+        if self.by_item {
+            let levels = Levels::collect(&decode(draft)?, &ledger)?;
+            if review.approved {
+                levels.require_book()?;
+            }
+            review.levels = Some(levels);
+        }
+        review.ledger = Some(ledger);
         render_review(&review)
     }
 }
@@ -1734,6 +1749,11 @@ pub(super) fn require_complete(outline: &Outline, review: &OutlineReview) -> Res
         .as_ref()
         .ok_or("缺少逐篇审阅记录，请重新审阅大纲")?;
     let current = versions(outline)?.ledger(Some(ledger))?;
+    let levels = Levels::collect(outline, &current)?;
+    if review.levels.as_ref().is_some_and(|saved| saved != &levels) {
+        return Err("章节归属、目标或验收状态已变化，请重新审阅大纲".into());
+    }
+    levels.require_book()?;
     if !review.approved || current != *ledger || !current.open().is_empty() {
         return Err("大纲仍有未通过、内容已变化或范围不匹配的审阅项".into());
     }

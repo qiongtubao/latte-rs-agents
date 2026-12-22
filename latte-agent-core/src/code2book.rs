@@ -405,6 +405,8 @@ pub(crate) struct OutlineReview {
     resolutions: Vec<Resolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ledger: Option<crate::workflow::review::Ledger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    levels: Option<review::Levels>,
     #[serde(skip)]
     gap_repair: Option<planning::Gaps>,
     #[serde(skip)]
@@ -1315,6 +1317,7 @@ fn parse_review(
         issues,
         resolutions,
         ledger: None,
+        levels: None,
         gap_repair: None,
         citation_repair: None,
         base: outline_version(draft),
@@ -4293,6 +4296,15 @@ fn outline_prose(text: String) -> String {
     if text.contains('>') != text.contains('<') {
         static COMPARISON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"([a-zA-Z0-9_)\]])([<>])([a-zA-Z0-9_(])").unwrap()
+        });
+        // A numeric list can elide the left operand, e.g. “0、>1”.
+        // Only accept a number at a list boundary, never a tag name.
+        static THRESHOLD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(^|[、，,：:（(])[ \t]*([<>])[ \t]*([0-9])").unwrap()
+        });
+        let text = THRESHOLD.replace_all(&text, |m: &regex::Captures<'_>| {
+            let op = if &m[2] == ">" { "大于" } else { "小于" };
+            format!("{}{op} {}", &m[1], &m[3])
         });
         return COMPARISON.replace_all(&text, |m: &regex::Captures<'_>| {
             let op = if &m[2] == ">" { "大于" } else { "小于" };
@@ -8526,7 +8538,9 @@ mod outline_repair_tests {
         assert_eq!(outline_prose("n <<2".into()), "n 左移 2");
         assert_eq!(outline_prose("size≤MAX、ind<SC_NBINS".into()), "size≤MAX、ind 小于 SC_NBINS");
         assert_eq!(outline_prose("n<64".into()), "n 小于 64");
-        for raw in ["<code", "<span>bad", "a<tag>b", "a<b>"] {
+        assert_eq!(outline_prose("分支：1、>1 或 0".into()), "分支：1、大于 1 或 0");
+        assert_eq!(outline_prose("分支：< 10、<20".into()), "分支：小于 10、小于 20");
+        for raw in ["<code", "<span>bad", "a<tag>b", "a<b>", "分支：<tag", "分支：>x", "分支：<1>"] {
             assert!(content_error(&outline_prose(raw.into())).is_some());
         }
         assert!(content_error(&outline_prose("<script>bad</script>".into())).is_some());

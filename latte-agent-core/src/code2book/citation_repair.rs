@@ -68,6 +68,7 @@ pub(crate) fn citation_review(
         issues: vec![],
         resolutions: vec![],
         ledger: None,
+        levels: None,
         base: outline_version(draft),
         approved: false,
         evidence_only: false,

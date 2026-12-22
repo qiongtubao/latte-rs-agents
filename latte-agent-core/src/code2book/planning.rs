@@ -3408,6 +3408,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         issues: vec![],
         resolutions: vec![],
         ledger: None,
+        levels: None,
         base: outline_version(draft),
         approved: false,
         evidence_only: false,

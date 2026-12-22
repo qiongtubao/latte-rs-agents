@@ -17450,7 +17450,14 @@ async fn run_workflow_serial(
                         base_prompt = format!("{base_prompt}\n\n【上轮审查反馈】\n{feedback}");
                     }
                 }
-                let mut full_prompt = if step_transcript.is_empty() {
+                // Item receipts replay against the scoped prompt. A step-level
+                // failure may describe another article or a superseded goal.
+                // Keep the bound findings, never append unscoped retry prose.
+                let mut full_prompt = if let Some(item) = review_round.as_ref()
+                    .and_then(|round| round.item_prompt(&step_vars))
+                {
+                    item.to_owned()
+                } else if step_transcript.is_empty() {
                     base_prompt
                 } else {
                     format!("{base_prompt}\n\n--- Preceding discussion in this step ---\n{step_transcript}")
@@ -27077,7 +27084,7 @@ task = "check {{outline_review_focus}}"
         let original = digest(&vars, "draft", "reviewer");
         assert_ne!(original, digest(&vars, "changed", "reviewer"));
         assert_ne!(original, digest(&vars, "draft", "alternate"));
-        for key in ["outline_evidence", "outline_review_focus", "outline_review"] {
+        for key in ["outline_evidence", "outline_review_focus", "outline_review", "outline_item_prompt"] {
             let mut changed = vars.clone();
             changed.insert(key.to_owned(), "changed".into());
             assert_ne!(original, digest(&changed, "draft", "reviewer"));
