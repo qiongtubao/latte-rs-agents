@@ -218,6 +218,15 @@ impl IssueLedger {
         self.0.is_empty()
     }
 
+    // Number only the projected copy. Durable receipts, prior resolutions
+    // and batch boundaries always use the original ledger IDs.
+    pub(crate) fn local_checks(mut self) -> (Self, Vec<usize>) {
+        let ids = self.0.iter_mut().enumerate()
+            .map(|(index, change)| std::mem::replace(&mut change.id, index + 1))
+            .collect();
+        (self, ids)
+    }
+
     // Keep historical values in the audit log. Only the current snapshot
     // can supply the value to adjudicate, including after several edits.
     pub(crate) fn review_items(

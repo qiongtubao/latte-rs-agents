@@ -3406,6 +3406,33 @@ mod tests {
     }
 
     #[test]
+    fn item_checks_round_trip_only_the_current_articles_ids() {
+        let mut value = draft();
+        value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,
+            "issue":{"target":"articles.page-0.title","requirement":"前篇"},"before":"旧","after":"新"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-1.question","requirement":"本篇"},
+                "before":"旧问题","after":"新问题"}]);
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let pass = |id| json!({"decision":"pass","reason":"已核对",
+            "checks":[{"id":id,"evidence":"已修正"}]}).to_string();
+        let first = round.compile_decision(&pass(1)).unwrap();
+        assert!(round.advance_batch(&first, &text, None).unwrap());
+        let mut vars = Default::default();
+        round.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
+        let prompt = round.item_prompt(&vars).unwrap();
+        assert!(prompt.contains(r#""id":1"#) && !prompt.contains(r#""id":2"#));
+        assert!(round.compile_decision(&pass(0)).is_err());
+        assert!(round.compile_decision(&pass(2)).is_err());
+        let second = round.compile_decision(&pass(1)).unwrap();
+        let canonical: Value = decode(&second).unwrap();
+        assert_eq!(canonical["resolutions"][0]["id"], 2);
+        assert!(round.advance_batch(&second, &text, None).unwrap());
+        assert_eq!(round.resolved.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
     fn reblocked_field_stays_pending_even_when_reviewer_claims_resolution() {
         let mut value = draft();
         let target = "articles.page-0.question";
