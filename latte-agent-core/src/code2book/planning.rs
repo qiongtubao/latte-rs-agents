@@ -125,6 +125,14 @@ struct Probe {
     observe: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum FrontierStop {
+    EditionFull,
+    ProbeLimit,
+    NoWholeFunctionFits,
+}
+
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
     #[serde(default, skip_serializing_if="Vec::is_empty")]
@@ -135,6 +143,10 @@ pub(super) struct Route {
     pending_definitions: Vec<operation::Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followup_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    later_starts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier_stop: Option<FrontierStop>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -164,6 +176,10 @@ pub(super) struct SourceScope {
     pending_definitions: Vec<operation::Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followup_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    later_starts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier_stop: Option<FrontierStop>,
 }
 
 impl SourceScope {
@@ -180,6 +196,8 @@ impl SourceScope {
             deferred_calls: route.deferred_calls.clone(),
             pending_definitions: route.pending_definitions.clone(),
             followup_start: route.followup_start,
+            later_starts: route.later_starts.clone(),
+            frontier_stop: route.frontier_stop,
         })
     }
 
@@ -189,7 +207,13 @@ impl SourceScope {
             self.planned_symbols.len(), self.scanned_files, self.skipped_files, self.deferred_calls.len()
         );
         if !self.pending_definitions.is_empty() {
-            let _ = write!(summary, "其中 {} 个函数已定位，待后续批次检查。", self.pending_definitions.len());
+            let _ = write!(summary, "其中 {} 个函数已定位，尚未展开。", self.pending_definitions.len());
+            match self.frontier_stop {
+                Some(FrontierStop::EditionFull) => summary.push_str("首版篇数已达上限。"),
+                Some(FrontierStop::ProbeLimit) => summary.push_str("本次候选函数检查已达上限。"),
+                Some(FrontierStop::NoWholeFunctionFits) => summary.push_str("剩余篇幅不足以容纳完整函数。"),
+                None => {}
+            }
         }
         summary
     }
@@ -1319,7 +1343,7 @@ impl Gaps {
     ) -> Option<String> {
         let mut patch: Value = decode_patch(raw).ok()?;
         let items = patch.get_mut("insertions")?.as_array_mut()?;
-        if items.len() > 24 {
+        if items.len() > MAX_BOOK_ARTICLES {
             return None;
         }
         let mut changed = false;
@@ -2335,9 +2359,14 @@ impl OutlineReview {
     }
 }
 
-pub(super) fn followup_start(survey: &Survey) -> Option<usize> {
+pub(super) fn next_wave(survey: &Survey, completed: usize) -> Option<usize> {
     let route = survey.route.as_ref()?;
-    route.followup_start.filter(|&start| start > 0 && start < operation::active(survey).len())
+    let len = operation::active(survey).len();
+    // Older surveys carry only the first boundary.
+    std::iter::once(route.followup_start?)
+        .chain(route.later_starts.iter().copied())
+        .filter(|&start| completed < start && start < len)
+        .min()
 }
 
 pub(super) fn fixed_operation(survey: &Survey) -> bool {
@@ -3609,7 +3638,7 @@ pub(super) fn insert(
     if insertions.is_empty() {
         return Ok(());
     }
-    if outline_articles(outline).count() + insertions.len() > 24 {
+    if outline_articles(outline).count() + insertions.len() > MAX_BOOK_ARTICLES {
         return Err("补篇后超过 24 篇".into());
     }
     let mut before = BTreeMap::<String, Vec<Article>>::new();
@@ -3741,7 +3770,7 @@ mod tests {
     fn followup_prioritizes_value_calls_and_never_partially_admits_a_function() {
         let dir = fixture();
         let cwd = dir.path();
-        let raw = format!(r#"int audit(int x) {{ if(x) return 1; return 0; }}
+        let source = |lines| format!(r#"int audit(int x) {{ if(x) return 1; return 0; }}
 int big(int x) {{
  if(x < 0) return 0;
 {} return x;
@@ -3758,8 +3787,8 @@ int route(int x, int (*fallback)(int)) {{
  if (x < 0) return fallback(x);
  return x;
 }}
-int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(160));
-        std::fs::write(cwd.join("lib.c"), raw).unwrap();
+int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines));
+        std::fs::write(cwd.join("lib.c"), source(MAX_BOOK_ARTICLES * MAX_EXCERPT)).unwrap();
         git(cwd, &["add", "lib.c"]).unwrap();
         git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
             "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin frontier", "--", "lib.c"]).unwrap();
@@ -3771,22 +3800,98 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(160));
             .skip(scope.followup_start.unwrap()).collect();
         assert_eq!(extra.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect::<Vec<_>>(),
             ["choose", "audit"]);
+        assert_eq!(scope.frontier_stop, Some(FrontierStop::NoWholeFunctionFits));
         assert!(!scope.planned_symbols.contains("big"));
         assert!(scope.pending_definitions.iter().any(|d| d.symbol == "big"));
         assert!(!bp.prompt.contains(extra[0]["key"].as_str().unwrap()));
         assert!(extra.iter().all(|r| r["question"].is_string() && r["title"].is_string()));
+
+        // Seven lessons exceeded the former six-slot limit, but fit this edition.
+        std::fs::write(cwd.join("lib.c"), source(160)).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fit the whole function", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.later_starts, [scope.followup_start.unwrap() + 7]);
+        assert!(scope.pending_definitions.is_empty());
+        let bp = blueprint::compile(cwd, &survey).unwrap();
+        assert_eq!(bp.rows.iter().filter(|r| r["source"]["symbol"] == "big").count(), 7);
     }
 
     #[test]
-    fn recursive_operation_owns_long_branches_and_reports_its_frontier() {
+    fn wide_frontier_stops_after_shared_probe_budget() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut code = String::new();
+        let mut calls = String::new();
+        for i in 0..30 {
+            code.push_str(&format!("int plain{i}(int x) {{ return x; }}\n"));
+            calls.push_str(&format!("plain{i}(x); "));
+        }
+        code.push_str(&format!(r#"int inner(int x) {{ if(x) {{ {calls} }} return x; }}
+int worker(int x) {{ if(x) return inner(x); return 0; }}
+int recover(int x) {{ return worker(x); }}
+int route(int x, int (*fallback)(int)) {{
+    if (x < 0) return fallback(x);
+    return x;
+}}
+int serve(int x) {{ return route(x, &recover); }}"#));
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin wide graph", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.frontier_stop, Some(FrontierStop::ProbeLimit));
+        assert_eq!(scope.pending_definitions.len(), 6);
+        assert_eq!(scope.followup_start, None);
+    }
+
+    #[test]
+    fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut code = String::from("int step30(int x) { if(x) return 1; return 0; }\n");
+        for i in (0..30).rev() {
+            code.push_str(&format!("int step{i}(int x) {{ if(x) return step{}(x); return 0; }}\n", i+1));
+        }
+        code.push_str(r#"int recover(int x) { return step0(x); }
+int route(int x, int (*fallback)(int)) {
+    if (x < 0) return fallback(x);
+    return x;
+}
+int serve(int x) { return route(x, &recover); }"#);
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin chain", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.planned_symbols.len(), MAX_BOOK_ARTICLES);
+        assert_eq!(scope.followup_start, Some(5));
+        assert_eq!(scope.later_starts, (6..MAX_BOOK_ARTICLES).collect::<Vec<_>>());
+        let [next] = scope.pending_definitions.as_slice() else { panic!("expected one pending target") };
+        assert_eq!(scope.frontier_stop, Some(FrontierStop::EditionFull));
+        assert_eq!(next.symbol, "step21");
+        assert_eq!(next.callers, ["lesson-24"]);
+        assert_eq!(survey_pinned(cwd, "paths=lib.c").unwrap(), raw);
+    }
+
+    #[test]
+    fn recursive_operation_drains_waves_and_replays_each_boundary() {
         let dir = fixture();
         let cwd = dir.path();
         let code = format!(
             r#"int recover(int x);
-int last(int x) {{ if(x) return 1; return 0; }}
+int plain(int x) {{ return x; }}
+int last(int x) {{ if(x) return plain(x); return 0; }}
 int later(int x) {{ if(x) return last(x); return 0; }}
 int inner(int x) {{
     if (x > 0) {{
+        plain(x);
 {}        x = later(x);
     }}
     return recover(x);
@@ -3811,22 +3916,31 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let bp = blueprint::compile(cwd, &survey).unwrap();
         let articles: Vec<_> = bp.rows.iter().filter(|r| r["record"] == "article").collect();
         let symbols: Vec<_> = articles.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect();
-        assert_eq!(symbols, ["serve", "route", "recover", "worker", "inner", "inner", "later"]);
+        assert_eq!(symbols, ["serve", "route", "recover", "worker", "inner", "inner", "later", "last"]);
         assert_eq!(articles[3]["source"]["path"], "worker.c");
         let scope = SourceScope::from_survey(&survey).unwrap();
         assert_eq!(scope.followup_start, Some(6));
         assert_eq!(articles[6]["after"], json!(["lesson-5"]));
-        assert_eq!(scope.planned_symbols.len(), 6);
-        assert!(scope.summary().contains("6 个函数"));
-        let [next] = scope.pending_definitions.as_slice() else { panic!("expected one pending target") };
-        assert_eq!((&*next.path, &*next.symbol, next.start, next.end), ("lib.c", "last", 2, 2));
-        assert_eq!(next.callers, ["lesson-7"]);
+        assert_eq!(scope.later_starts, [7]);
+        assert_eq!(scope.frontier_stop, None);
+        assert_eq!(articles[7]["after"], json!(["lesson-7"]));
+        assert_eq!(articles[7]["write_after"], articles[7]["after"]);
+        assert_eq!(scope.planned_symbols.len(), 7);
+        assert!(scope.summary().contains("7 个函数"));
+        assert!(scope.pending_definitions.is_empty());
+        assert!(scope.deferred_calls.iter().any(|d| d.caller == "last"
+            && d.callee == "plain" && d.reason == "non_branching"));
+        let mut legacy: Value = serde_json::from_str(&raw).unwrap();
+        legacy["route"].as_object_mut().unwrap().remove("later_starts");
+        let legacy: Survey = decode(&legacy.to_string()).unwrap();
+        assert_eq!(next_wave(&legacy, 0), Some(6));
+        assert_eq!(next_wave(&legacy, 6), None);
         let branch = articles[4];
         assert_eq!(branch["after"], json!([articles[3]["key"]]));
         assert_eq!(branch["write_after"], branch["after"]);
         assert_eq!(branch["source"]["end"].as_u64().unwrap() + 1,
             branch["supporting_sources"][0]["start"].as_u64().unwrap());
-        assert!(survey.route.as_ref().unwrap().deferred_calls.iter()
+        assert!(!survey.route.as_ref().unwrap().deferred_calls.iter()
             .any(|d| d.caller == "later" && d.callee == "last" && d.reason == "depth"));
         let (_, decoder) = records::graph_planner(cwd, &raw).unwrap();
         let copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
@@ -3850,10 +3964,13 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         assert!(!draft.final_batch());
         assert!(draft.apply(&batch(4..7)).is_err(), "must not cross the wave boundary");
         assert!(!draft.apply(&batch(4..6)).unwrap());
+        assert!(!draft.final_batch());
+        assert!(draft.apply(&batch(6..8)).is_err());
+        assert!(!draft.apply(&batch(6..7)).unwrap());
         assert!(draft.final_batch());
-        assert!(draft.apply(&batch(6..7)).unwrap());
+        assert!(draft.apply(&batch(7..8)).unwrap());
         let mut replay = start();
-        for range in [0..4, 4..6, 6..7] {
+        for range in [0..4, 4..6, 6..7, 7..8] {
             replay.apply(&batch(range)).unwrap();
         }
         assert_eq!(draft.finish().unwrap(), replay.finish().unwrap());

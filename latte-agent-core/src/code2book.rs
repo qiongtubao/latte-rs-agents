@@ -44,6 +44,7 @@ const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_TARGET_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BOOK_ARTICLES: usize = 24;
 const MAX_EXCERPT: usize = 24;
 const MAX_REPAIR_SOURCE_BYTES: usize = 12 * 1024;
 // A review accumulates evidence across multiple passes, unlike a repair prompt.
@@ -5281,7 +5282,7 @@ fn validate_outline_structure(
     use crate::workflow::revision::{Issue, Rejection};
 
     // Bound source reads even for a hand-crafted checkpoint bypassing JSONL assembly.
-    if outline_articles(outline).take(25).count() > 24 {
+    if outline_articles(outline).take(MAX_BOOK_ARTICLES + 1).count() > MAX_BOOK_ARTICLES {
         return Err(String::from("首版每本书需要 2–24 篇文章").into());
     }
     let mut verify = |article: &str, source: &mut Source| -> Result<(), String> {

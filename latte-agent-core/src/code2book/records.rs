@@ -318,7 +318,7 @@ fn assemble(
         return Err(issues.join("\n").into());
     }
     if !finished
-        || !(2..=24).contains(&count)
+        || !(2..=MAX_BOOK_ARTICLES).contains(&count)
         || outline
             .parts
             .iter()
@@ -350,7 +350,7 @@ fn assemble(
     serde_json::to_value(outline).map_err(|e| e.to_string().into())
 }
 
-const BATCH: usize = 4;
+pub(super) const BATCH: usize = 4;
 
 pub(super) fn valid_stages(list: &[String]) -> bool {
     (1..=2).contains(&list.len())
@@ -389,7 +389,7 @@ impl Plan {
                 }
             }
         }
-        if !(2..=24).contains(&keys.len()) || keys.len() != self.stages.len() || !missing.is_empty()
+        if !(2..=MAX_BOOK_ARTICLES).contains(&keys.len()) || keys.len() != self.stages.len() || !missing.is_empty()
         {
             errors.push(format!(
                 "每篇必须指定 stages，全书 2–24 篇，第一篇含 entry，缺少环节 {missing:?}"
@@ -592,11 +592,9 @@ impl Draft {
         }))
     }
 
-    // The final base batch and the first recursive batch have independent
-    // receipts. Replay must use exactly the same boundary as live dispatch.
+    // Every wave has independent receipts, including on replay.
     fn batch_size(&self) -> usize {
-        planning::followup_start(&self.survey)
-            .filter(|&start| self.completed < start)
+        planning::next_wave(&self.survey, self.completed)
             .map_or(BATCH, |start| BATCH.min(start - self.completed))
     }
 

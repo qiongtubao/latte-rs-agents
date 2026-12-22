@@ -353,9 +353,16 @@ const MAX_DEPTH: usize = 2;
 const MAX_LESSONS: usize = 18;
 const MAX_PROBES: usize = 12;
 
-// Reserve the remaining first-edition slots for one breadth-first pass.
-// A newly admitted definition cannot enqueue itself in the same pass.
-const FOLLOWUP_SLOTS: usize = 6;
+// Shared across waves. A rejected body cannot fit later as capacity shrinks.
+#[derive(Default)]
+struct Frontier {
+    inspected: BTreeSet<usize>,
+    rejected: BTreeMap<usize, &'static str>,
+    // Per pinned survey. Never reuse sites across revisions.
+    values: BTreeMap<String, BTreeSet<(usize, String)>>,
+}
+
+const MAX_FRONTIER_PROBES: usize = 2 * MAX_PROBES;
 const SHORT_BODY_LINES: usize = 8;
 
 fn append_definition(
@@ -408,63 +415,60 @@ fn append_definition(
 
 // Rank calls by how their result is used. A frequently called logging
 // helper must not displace a value that actually drives control flow.
-fn value_calls(route: &Route, sources: &mut index::Sources<'_>) -> BTreeSet<String> {
+fn value_calls(
+    frontier: &mut Frontier,
+    route: &Route,
+    sources: &mut index::Sources<'_>,
+) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
-    let mut paths = BTreeMap::<&str, BTreeSet<(usize, &str)>>::new();
     for call in &route.deferred_calls {
         if !matches!(call.reason.as_str(), "budget" | "depth") {
             continue;
         }
-        if let Some(owner) = route
+        let Some(owner) = route
             .operation
             .iter()
             .find(|l| l.owns(&call.caller, call.line))
-        {
-            paths
-                .entry(&owner.source.path)
-                .or_default()
-                .insert((call.line, &call.callee));
-        }
-    }
-    for (path, calls) in paths {
-        let Some(raw) = sources.get(path) else {
-            continue;
-        };
-        let Ok(lang) = graph_language(path) else {
-            continue;
-        };
-        let Some(tree) = symbols::parser_for(lang)
-            .ok()
-            .and_then(|mut p| p.parse(raw, None))
         else {
             continue;
         };
-        let Ok(sites) = symbols::index(lang, raw) else {
-            continue;
-        };
-        for site in sites.iter().filter(|s| s.kind == Kind::Call) {
-            if !calls.contains(&(site.start, site.name.as_str())) {
-                continue;
-            }
-            let mut cursor = site.syntax_node(&tree).and_then(|n| n.parent());
-            while let Some(node) = cursor {
-                match node.kind() {
-                    "assignment_expression"
-                    | "init_declarator"
-                    | "return_statement"
-                    | "if_statement"
-                    | "switch_statement"
-                    | "conditional_expression" => {
-                        used.insert(site.name.clone());
-                        break;
-                    }
-                    "expression_statement" | "compound_statement" | "function_definition" => break,
-                    _ => cursor = node.parent(),
-                }
-            }
+        let path = &owner.source.path;
+        let sites = frontier
+            .values
+            .entry(path.clone())
+            .or_insert_with(|| value_sites(path, sources).unwrap_or_default());
+        if sites.contains(&(call.line, call.callee.clone())) {
+            used.insert(call.callee.clone());
         }
     }
     used
+}
+
+fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<(usize, String)>> {
+    let raw = sources.get(path)?;
+    let lang = graph_language(path).ok()?;
+    let tree = symbols::parser_for(lang).ok()?.parse(raw, None)?;
+    let sites = symbols::index(lang, raw).ok()?;
+    let mut used = BTreeSet::new();
+    for site in sites.iter().filter(|s| s.kind == Kind::Call) {
+        let mut cursor = site.syntax_node(&tree).and_then(|n| n.parent());
+        while let Some(node) = cursor {
+            match node.kind() {
+                "assignment_expression"
+                | "init_declarator"
+                | "return_statement"
+                | "if_statement"
+                | "switch_statement"
+                | "conditional_expression" => {
+                    used.insert((site.start, site.name.clone()));
+                    break;
+                }
+                "expression_statement" | "compound_statement" | "function_definition" => break,
+                _ => cursor = node.parent(),
+            }
+        }
+    }
+    Some(used)
 }
 
 // Freeze the frontier before admitting children. Every candidate must still
@@ -472,6 +476,7 @@ fn value_calls(route: &Route, sources: &mut index::Sources<'_>) -> BTreeSet<Stri
 // Only whole functions consume slots, so a large candidate cannot strand a
 // partial chapter or starve a later small candidate.
 fn schedule_followup(
+    frontier: &mut Frontier,
     route: &mut Route,
     nodes: &[Node],
     by_name: &BTreeMap<&str, Vec<usize>>,
@@ -481,11 +486,14 @@ fn schedule_followup(
 ) -> Vec<usize> {
     let start = route.operation.len();
     let mut admitted = Vec::new();
+    if start >= MAX_BOOK_ARTICLES || frontier.inspected.len() >= MAX_FRONTIER_PROBES {
+        return admitted;
+    }
     let mut queue = pending(route, nodes, by_name);
     if queue.is_empty() {
         return Vec::new();
     }
-    let used = value_calls(route, sources);
+    let used = value_calls(frontier, route, sources);
     queue.sort_by_key(|target| {
         let local = route
             .operation
@@ -499,16 +507,24 @@ fn schedule_followup(
             std::cmp::Reverse(target.callers.len()),
         )
     });
-    for candidate in queue.into_iter().take(MAX_PROBES) {
-        let remaining = FOLLOWUP_SLOTS - (route.operation.len() - start);
-        if remaining == 0 {
+    for candidate in queue {
+        let remaining = MAX_BOOK_ARTICLES - route.operation.len();
+        // Close a wave at a function boundary. A single large function
+        // may span several experiment batches, but never two waves.
+        if remaining == 0
+            || route.operation.len() - start >= records::BATCH
+            || frontier.inspected.len() >= MAX_FRONTIER_PROBES
+        {
             break;
         }
         let Some(&[j]) = by_name.get(candidate.symbol.as_str()).map(Vec::as_slice) else {
             continue;
         };
         let node = &nodes[j];
-        if node.path != candidate.path || node.start != candidate.start || node.end != candidate.end
+        if node.path != candidate.path
+            || node.start != candidate.start
+            || node.end != candidate.end
+            || !frontier.inspected.insert(j)
         {
             continue;
         }
@@ -523,6 +539,7 @@ fn schedule_followup(
                     Some(body) if !body.iter().any(|s| s.branch) => "non_branching",
                     _ => "budget",
                 };
+                frontier.rejected.insert(j, reason);
                 for call in &mut route.deferred_calls {
                     if call.callee == candidate.symbol
                         && matches!(call.reason.as_str(), "budget" | "depth")
@@ -543,7 +560,11 @@ fn schedule_followup(
         admitted.push(j);
     }
     if !admitted.is_empty() {
-        route.followup_start = Some(start);
+        if route.followup_start.is_none() {
+            route.followup_start = Some(start);
+        } else {
+            route.later_starts.push(start);
+        }
     }
     admitted
 }
@@ -576,15 +597,20 @@ pub(super) fn expand(
         .collect::<BTreeSet<_>>()
         .len();
     let mut probes = 0;
-    let mut attempted = BTreeMap::new();
-    let mut scheduled = false;
+    let mut frontier = Frontier::default();
     loop {
-        if stack.is_empty() && !scheduled {
-            scheduled = true;
-            let added =
-                schedule_followup(route, nodes, by_name, sources, connections, &mut chapter);
-            // Inspect outgoing edges for the next frontier without granting
-            // another recursive budget within this run.
+        if stack.is_empty() {
+            let added = schedule_followup(
+                &mut frontier,
+                route,
+                nodes,
+                by_name,
+                sources,
+                connections,
+                &mut chapter,
+            );
+            // Each successful wave consumes at least one edition slot.
+            // Inspect even the last wave so its children remain visible.
             stack.extend(added.iter().rev().map(|&i| (i, MAX_DEPTH)));
             pinned.extend(added);
         }
@@ -634,12 +660,14 @@ pub(super) fn expand(
         let mut children = Vec::new();
         for (j, defer) in calls {
             let child = &nodes[j];
-            if depth >= MAX_DEPTH {
-                route.deferred_calls.push(defer("depth"));
+            // New callers must inherit an earlier rejection, even on the
+            // last wave where no further probes are available.
+            if let Some(&reason) = frontier.rejected.get(&j) {
+                route.deferred_calls.push(defer(reason));
                 continue;
             }
-            if let Some(&reason) = attempted.get(&j) {
-                route.deferred_calls.push(defer(reason));
+            if depth >= MAX_DEPTH {
+                route.deferred_calls.push(defer("depth"));
                 continue;
             }
             if probes >= MAX_PROBES || route.operation.len() >= MAX_LESSONS {
@@ -657,7 +685,7 @@ pub(super) fn expand(
                 _ => None,
             };
             if let Some(reason) = reason {
-                attempted.insert(j, reason);
+                frontier.rejected.insert(j, reason);
                 route.deferred_calls.push(defer(reason));
                 continue;
             }
@@ -683,6 +711,15 @@ pub(super) fn expand(
         .deferred_calls
         .retain(|d| !route.operation.iter().any(|l| l.source.symbol == d.callee));
     route.pending_definitions = pending(route, nodes, by_name);
+    route.frontier_stop = if route.pending_definitions.is_empty() {
+        None
+    } else if route.operation.len() >= MAX_BOOK_ARTICLES {
+        Some(FrontierStop::EditionFull)
+    } else if frontier.inspected.len() >= MAX_FRONTIER_PROBES {
+        Some(FrontierStop::ProbeLimit)
+    } else {
+        Some(FrontierStop::NoWholeFunctionFits)
+    };
     for lesson in &mut route.operation {
         let available = MAX_SUPPORTING_SOURCES.saturating_sub(lesson.supporting_sources.len());
         lesson.jumps.sort_unstable();

@@ -15,7 +15,7 @@ pub(in crate::code2book) fn schedule(
     }
     let old: Vec<_> = outline_articles(outline).collect();
     let n = old.len();
-    if n == 0 || n + items.len() > 24 {
+    if n == 0 || n + items.len() > MAX_BOOK_ARTICLES {
         return Err("补篇后全书需有 1–24 篇".into());
     }
     if items.iter().any(|i| {
