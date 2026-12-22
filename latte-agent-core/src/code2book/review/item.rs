@@ -5,6 +5,39 @@ use crate::workflow::review::{Decision, EvidenceId};
 
 const PROMPT: &str = "outline_item_prompt";
 
+// A reviewer may quote a short label inside its final reason without
+// escaping either quote. Accept one pair embedded between word characters.
+// Never infer a decision, close a truncated string or drop another field.
+fn parse_item_decision(raw: &str) -> Result<Decision, String> {
+    decode(raw).or_else(|error| {
+        let text = raw.trim();
+        let Some((head, tail)) = text.rsplit_once(r#""reason":""#) else {
+            return Err(error);
+        };
+        let Some(prose) = tail.strip_suffix(r#""}"#) else {
+            return Err(error);
+        };
+        let mut parts = prose.split('"');
+        let (Some(left), Some(label), Some(right), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(error);
+        };
+        if !left.ends_with(char::is_alphanumeric)
+            || !right.starts_with(char::is_alphanumeric)
+            || !label.chars().any(char::is_alphanumeric)
+            || !label.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+            || prose.contains(['\\', '{', '}', '[', ']'])
+            || prose.chars().any(char::is_control)
+        {
+            return Err(error);
+        }
+        let quoted = serde_json::Value::String(prose.into());
+        let fixed = format!(r#"{head}"reason":{quoted}}}"#);
+        serde_json::from_str(&fixed).map_err(|_| error)
+    })
+}
+
 // Compact only the single-item reviewer view. The approved citation ranges,
 // checkpoints and writer inputs retain their original code, including blanks.
 fn compact_evidence(raw: &str, key: &str) -> String {
@@ -187,7 +220,7 @@ impl ReviewRound {
             return Ok(raw.to_owned());
         }
         let key = &self.targets[0];
-        let mut decision: Decision = decode(raw)?;
+        let mut decision = parse_item_decision(raw)?;
         let (_, ids) = self.batch_issues().local_checks();
         // Some reviewers append observations after the complete numbered
         // checklist. Only an exact 1..N prefix may close issues. Preserve
@@ -310,6 +343,25 @@ mod tests {
         assert_eq!(prior[0]["same_file_lines_shown_elsewhere"], json!([5]));
         assert_eq!(prior[1]["code"], json!(["5 run();"]));
         assert_eq!(prior[2]["code"], json!(["5 stop();", "6 run();"]));
+    }
+
+    #[test]
+    fn embedded_label_quotes_preserve_the_exact_reason_and_receipt_shape() {
+        for reason in [r#"与"有效 bins 数组"的前置假设相符。"#, r#"标题"第 144 行起"与 start=144 一致。"#] {
+            let raw = format!(r#"{{"decision":"pass","reason":"{reason}"}}"#);
+            let Decision::Pass { reason: actual, .. } = parse_item_decision(&raw).unwrap() else { panic!() };
+            assert_eq!(actual, reason);
+        }
+        for raw in [
+            r#"{"decision":"pass","reason":"标题"不完整"}"#,
+            r#"{"decision":"pass","reason":"前"字段":"值"后"}"#,
+            r#"{"decision":"pass","reason":"前"字段"后","changes":[{}]}"#,
+            r#"{"decision":"pass","decision":"blocked","reason":"前"字段"后"}"#,
+            r#"{"decision":"pass","notes":[],"reason":"前"字段"后"}"#,
+            r#"{"decision":"pass","reason":"前"字段"后"} {}"#,
+        ] {
+            assert!(parse_item_decision(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]
