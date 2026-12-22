@@ -262,6 +262,16 @@ fn value_origins_keep_positions_and_drop_stale_initializers() {
     ];
     let fact = paths.for_source(&source, raw, &hints).unwrap();
     assert_eq!(fact["parameter"], "on");
+    let (mut md, mut html) = (String::new(), String::new());
+    super::render(&fact, "sink", &mut md, &mut html);
+    for page in [md, html] {
+        assert_eq!(page.matches("参数传递示例").count(), 1);
+        assert!(page.contains("传入 false"));
+        assert!(page.contains("传入 true"));
+        assert!(page.contains("第 3 行初始化为 convert(n)"));
+        assert!(page.contains("传入 bin（调用者的第 1 个参数）"));
+        assert!(page.contains("转发给 sink 的第 1 个参数 slot"));
+    }
     let other = &fact["additional_inputs"][0];
     assert_eq!(other["parameter"], "slot");
     assert_eq!(other["position"], 1);

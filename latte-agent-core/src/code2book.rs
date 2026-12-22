@@ -3610,6 +3610,9 @@ struct Material {
     // Keep derived context out of the legacy material approval digest.
     #[serde(skip)]
     callers: Vec<call_facts::Caller>,
+    // Reconstructed from pinned calls, never supplied by a draft.
+    #[serde(skip)]
+    argument_paths: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6086,6 +6089,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
+    m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
     Ok(m)
 }
 
@@ -6102,6 +6106,7 @@ fn article_material(
         .collect();
     Ok(Material {
         callers: Vec::new(),
+        argument_paths: None,
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6379,6 +6384,9 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
                 escape(&source),
                 escape(&code)
             );
+            if let Some(paths) = &m.argument_paths {
+                argument_paths::render(paths, &m.symbol, &mut md, &mut html);
+            }
             for evidence in &m.supporting_evidence {
                 let citation = format!(
                     "{}:{}–{} · {} · {}",
@@ -6593,8 +6601,8 @@ fn prepare_article(
     if material.reading_plan.is_some() {
         facts.insert("reading_plan_guide", json!(article_contract::READING_GUIDE));
     }
-    if let Some(paths) = argument_paths::for_writer(cwd, book, article) {
-        facts.insert("argument_paths", paths);
+    if let Some(paths) = &material.argument_paths {
+        facts.insert("argument_paths", paths.clone());
         facts.insert("argument_paths_guide", json!(argument_paths::GUIDE));
     }
     let selected = outline_articles(&book.outline).find(|a| a.key == article);

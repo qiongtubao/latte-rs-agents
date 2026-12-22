@@ -245,6 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn derived_arguments_stay_outside_editable_blocks_and_draft_data() {
+        let (mut m, d) = fixture();
+        let original = compact(&m).unwrap();
+        m.argument_paths = Some(json!({"parameter":"slot","position":1,"paths":[{
+            "from":["caller",7,2,"n < 5 && a[i]"],"from_path":"a.c",
+            "via":["relay",4,"id"],"via_path":"b.c"
+        }]}));
+        assert_eq!(compact(&m).unwrap(), original);
+        let (md, html) = render_article(&m, &d);
+        verify(&md, &m, &d).unwrap();
+        assert!(md.contains(r"n &lt; 5 &amp;&amp; a\[i\]"));
+        assert!(html.contains("n &lt; 5 &amp;&amp; a[i]"));
+    }
+
+    #[test]
     fn one_edit_roundtrips_through_the_shared_patch_protocol() {
         let (m, mut d) = fixture();
         d.terms.insert("key.中文<&".into(), "definition".into());

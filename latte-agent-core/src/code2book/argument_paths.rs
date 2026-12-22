@@ -587,6 +587,73 @@ pub(super) fn for_writer(cwd: &Path, book: &Book, article: &str) -> Option<Value
     Paths::new(cwd, &book.revision).for_source(source, &raw, &hints[..hints.len().min(10)])
 }
 
+// Display concrete call sites, without inferring which branch runs.
+pub(super) fn render(paths: &Value, symbol: &str, md: &mut String, html: &mut String) {
+    fn example(input: &Value, row: &Value, symbol: &str) -> Option<String> {
+        let from = &row["from"];
+        let via = &row["via"];
+        let value = match &from[3] {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            _ => return None,
+        };
+        let mut text = format!(
+            "{}（{}:{}）向 {} 的第 {} 个参数 {} 传入 {}",
+            from[0].as_str()?,
+            row["from_path"].as_str()?,
+            from[1].as_u64()?,
+            via[0].as_str()?,
+            from[2].as_u64()?,
+            via[2].as_str()?,
+            value
+        );
+        let init = &row["initializer"];
+        if let Some(expr) = init["expression"].as_str() {
+            write!(text, "（第 {} 行初始化为 {expr}）", init["line"].as_u64()?).ok()?;
+        } else if let Some(pos) = row["parameter_position"].as_u64() {
+            write!(text, "（调用者的第 {pos} 个参数）").ok()?;
+        }
+        write!(
+            text,
+            "，再由 {}:{} 转发给 {} 的第 {} 个参数 {}。",
+            row["via_path"].as_str()?,
+            via[1].as_u64()?,
+            symbol,
+            input["position"].as_u64()?,
+            input["parameter"].as_str()?
+        )
+        .ok()?;
+        Some(text)
+    }
+
+    let inputs =
+        std::iter::once(paths).chain(paths["additional_inputs"].as_array().into_iter().flatten());
+    let mut started = false;
+    for input in inputs {
+        for row in input["paths"].as_array().into_iter().flatten() {
+            let Some(text) = example(input, row, symbol) else {
+                continue;
+            };
+            if !started {
+                let note = "以下示例来自固定版本的静态调用点，实际执行取决于分支条件。";
+                let _ = write!(md, "\n### 参数传递示例\n\n{note}\n");
+                let _ = write!(html, "<h3>参数传递示例</h3><p>{note}</p>");
+                started = true;
+            }
+            let safe = escape(&text.replace(['\n', '\r'], " "));
+            md.push_str("\n- ");
+            for ch in safe.chars() {
+                if matches!(ch, '\\' | '*' | '_' | '[' | ']' | '`' | '~' | '|') {
+                    md.push('\\');
+                }
+                md.push(ch);
+            }
+            md.push('\n');
+            let _ = write!(html, "<p>{safe}</p>");
+        }
+    }
+}
+
 pub(super) struct Paths<'a> {
     cwd: &'a Path,
     revision: &'a str,
@@ -730,9 +797,11 @@ mod tests {
         let evidence=json!({"page":{"caller_hints":hints,"argument_paths":{"untrusted":true}},"unrelated":{"caller_hints":hints}}).to_string();
         book.argument_calls = reviewed_calls(Some(&evidence));
         assert_eq!(book.argument_calls.len(), 1);
-        assert_eq!(for_writer(cwd, &book, "page").unwrap(), result);
+        let m = material(cwd, "book/sample/page", &book).unwrap();
+        assert_eq!(m.argument_paths.unwrap(), result);
         book.argument_calls.get_mut("page").unwrap()[0]["callsite"] = json!("leaf(flag, stale)");
-        assert!(for_writer(cwd, &book, "page").is_none());
+        let stale = material(cwd, "book/sample/page", &book).unwrap();
+        assert!(stale.argument_paths.is_none());
         hints[0]["callsite"] = json!("leaf(flag, other)");
         assert!(paths.for_source(&source, raw, &hints).is_none());
         hints[0]["callsite"] = json!("leaf(flag, /* value */ x)");
