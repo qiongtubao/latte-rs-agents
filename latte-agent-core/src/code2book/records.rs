@@ -79,7 +79,7 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
                 Some("chapter") => (row["key"].as_str().unwrap(), "goal"),
                 _ => (row["key"].as_str().unwrap(), "question"),
             };
-            if fixed && row["question"].is_string() && row["title"].is_string() {
+            if fixed && row[field].is_string() && row["title"].is_string() {
                 continue;
             }
             let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
@@ -592,10 +592,18 @@ impl Draft {
         }))
     }
 
+    // The final base batch and the first recursive batch have independent
+    // receipts. Replay must use exactly the same boundary as live dispatch.
+    fn batch_size(&self) -> usize {
+        planning::followup_start(&self.survey)
+            .filter(|&start| self.completed < start)
+            .map_or(BATCH, |start| BATCH.min(start - self.completed))
+    }
+
     fn current(&self) -> impl Iterator<Item = &Article> {
         outline_articles(&self.plan.outline)
             .skip(self.completed)
-            .take(BATCH)
+            .take(self.batch_size())
     }
 
     pub(crate) async fn prepare_paths(&mut self, cwd: &Path) {
@@ -930,7 +938,7 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
     }
 
     pub(crate) fn final_batch(&self) -> bool {
-        self.completed + BATCH >= self.plan.stages.len()
+        self.completed + self.batch_size() >= self.plan.stages.len()
     }
 
     pub(crate) fn finish(&self) -> Result<String, String> {

@@ -133,6 +133,8 @@ pub(super) struct Route {
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followup_start: Option<usize>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -160,6 +162,8 @@ pub(super) struct SourceScope {
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followup_start: Option<usize>,
 }
 
 impl SourceScope {
@@ -175,6 +179,7 @@ impl SourceScope {
             planned_symbols: operation::symbols_in_plan(survey),
             deferred_calls: route.deferred_calls.clone(),
             pending_definitions: route.pending_definitions.clone(),
+            followup_start: route.followup_start,
         })
     }
 
@@ -2330,6 +2335,11 @@ impl OutlineReview {
     }
 }
 
+pub(super) fn followup_start(survey: &Survey) -> Option<usize> {
+    let route = survey.route.as_ref()?;
+    route.followup_start.filter(|&start| start > 0 && start < operation::active(survey).len())
+}
+
 pub(super) fn fixed_operation(survey: &Survey) -> bool {
     !operation::active(survey).is_empty()
 }
@@ -3728,12 +3738,53 @@ mod tests {
     }
 
     #[test]
+    fn followup_prioritizes_value_calls_and_never_partially_admits_a_function() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let raw = format!(r#"int audit(int x) {{ if(x) return 1; return 0; }}
+int big(int x) {{
+ if(x < 0) return 0;
+{} return x;
+}}
+int choose(int x) {{ if(x < 0) return 0; return x; }}
+int inner(int x) {{
+ audit(x);
+ if (big(x)) return choose(x);
+ return 0;
+}}
+int worker(int x) {{ if(x) return inner(x); return 0; }}
+int recover(int x) {{ return worker(x); }}
+int route(int x, int (*fallback)(int)) {{
+ if (x < 0) return fallback(x);
+ return x;
+}}
+int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(160));
+        std::fs::write(cwd.join("lib.c"), raw).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin frontier", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        let bp = blueprint::compile(cwd, &survey).unwrap();
+        let extra: Vec<_> = bp.rows.iter().filter(|r| r["record"] == "article")
+            .skip(scope.followup_start.unwrap()).collect();
+        assert_eq!(extra.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["choose", "audit"]);
+        assert!(!scope.planned_symbols.contains("big"));
+        assert!(scope.pending_definitions.iter().any(|d| d.symbol == "big"));
+        assert!(!bp.prompt.contains(extra[0]["key"].as_str().unwrap()));
+        assert!(extra.iter().all(|r| r["question"].is_string() && r["title"].is_string()));
+    }
+
+    #[test]
     fn recursive_operation_owns_long_branches_and_reports_its_frontier() {
         let dir = fixture();
         let cwd = dir.path();
         let code = format!(
             r#"int recover(int x);
-int later(int x) {{ if(x) return 1; return 0; }}
+int last(int x) {{ if(x) return 1; return 0; }}
+int later(int x) {{ if(x) return last(x); return 0; }}
 int inner(int x) {{
     if (x > 0) {{
 {}        x = later(x);
@@ -3760,28 +3811,52 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let bp = blueprint::compile(cwd, &survey).unwrap();
         let articles: Vec<_> = bp.rows.iter().filter(|r| r["record"] == "article").collect();
         let symbols: Vec<_> = articles.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect();
-        assert_eq!(symbols, ["serve", "route", "recover", "worker", "inner", "inner"]);
+        assert_eq!(symbols, ["serve", "route", "recover", "worker", "inner", "inner", "later"]);
         assert_eq!(articles[3]["source"]["path"], "worker.c");
         let scope = SourceScope::from_survey(&survey).unwrap();
-        assert_eq!(scope.planned_symbols.len(), 5);
-        assert!(scope.summary().contains("5 个函数"));
+        assert_eq!(scope.followup_start, Some(6));
+        assert_eq!(articles[6]["after"], json!(["lesson-5"]));
+        assert_eq!(scope.planned_symbols.len(), 6);
+        assert!(scope.summary().contains("6 个函数"));
         let [next] = scope.pending_definitions.as_slice() else { panic!("expected one pending target") };
-        assert_eq!((&*next.path, &*next.symbol, next.start, next.end), ("lib.c", "later", 2, 2));
-        assert_eq!(next.callers, ["lesson-5"]);
+        assert_eq!((&*next.path, &*next.symbol, next.start, next.end), ("lib.c", "last", 2, 2));
+        assert_eq!(next.callers, ["lesson-7"]);
         let branch = articles[4];
         assert_eq!(branch["after"], json!([articles[3]["key"]]));
         assert_eq!(branch["write_after"], branch["after"]);
         assert_eq!(branch["source"]["end"].as_u64().unwrap() + 1,
             branch["supporting_sources"][0]["start"].as_u64().unwrap());
         assert!(survey.route.as_ref().unwrap().deferred_calls.iter()
-            .any(|d| d.caller == "inner" && d.callee == "later" && d.reason == "depth"));
+            .any(|d| d.caller == "later" && d.callee == "last" && d.reason == "depth"));
         let (_, decoder) = records::graph_planner(cwd, &raw).unwrap();
         let copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
             let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
             json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
         }).collect::<Vec<_>>();
         let first = decoder(&copy).unwrap();
-        assert!(records::Draft::start(cwd, &first.to_string(), &raw).unwrap().is_some());
+        let start = || records::Draft::start(cwd, &first.to_string(), &raw).unwrap().unwrap();
+        let rows: Vec<_> = articles.iter().enumerate().map(|(i, article)| {
+            let mut coverage = json!({"stages":article["stages"],
+                "condition":format!("输入第{i}项"),"observe":format!("记录第{i}步输出")});
+            if article["stages"].as_array().unwrap().iter().any(|s| s == "branch") {
+                coverage["contrast"] = json!({"condition":format!("输入负数第{i}项"),
+                    "observe":format!("返回第{i}项错误")});
+            }
+            json!({"key":article["key"],"coverage":coverage})
+        }).collect();
+        let batch = |range: std::ops::Range<usize>| json!({"articles":&rows[range]}).to_string();
+        let mut draft = start();
+        assert!(!draft.apply(&batch(0..4)).unwrap());
+        assert!(!draft.final_batch());
+        assert!(draft.apply(&batch(4..7)).is_err(), "must not cross the wave boundary");
+        assert!(!draft.apply(&batch(4..6)).unwrap());
+        assert!(draft.final_batch());
+        assert!(draft.apply(&batch(6..7)).unwrap());
+        let mut replay = start();
+        for range in [0..4, 4..6, 6..7] {
+            replay.apply(&batch(range)).unwrap();
+        }
+        assert_eq!(draft.finish().unwrap(), replay.finish().unwrap());
     }
 
     #[test]

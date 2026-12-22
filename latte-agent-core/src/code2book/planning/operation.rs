@@ -101,11 +101,11 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec
         }
     }
     let first = out.first_mut()?;
-    if first.end - n.start < MAX_EXCERPT {
+    if first.end - n.start < limit {
         first.start = n.start;
     }
     let last = out.last_mut()?;
-    if n.end - last.start < MAX_EXCERPT {
+    if n.end - last.start < limit {
         last.end = n.end;
     }
     if lang == "c" {
@@ -290,7 +290,14 @@ pub(super) struct Pending {
 fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) -> Vec<Pending> {
     let mut targets = BTreeMap::new();
     for call in &route.deferred_calls {
-        if !matches!(call.reason.as_str(), "budget" | "depth") {
+        // A deeper call may have been deferred before a shallower path
+        // admitted the same definition in the current pass.
+        if !matches!(call.reason.as_str(), "budget" | "depth")
+            || route
+                .operation
+                .iter()
+                .any(|l| l.source.symbol == call.callee)
+        {
             continue;
         }
         let Some(&[index]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
@@ -343,6 +350,200 @@ const MAX_DEPTH: usize = 2;
 const MAX_LESSONS: usize = 18;
 const MAX_PROBES: usize = 12;
 
+// Reserve the remaining first-edition slots for one breadth-first pass.
+// A newly admitted definition cannot enqueue itself in the same pass.
+const FOLLOWUP_SLOTS: usize = 6;
+const SHORT_BODY_LINES: usize = 8;
+
+fn append_definition(
+    route: &mut Route,
+    child: &Node,
+    chapter: usize,
+    mut dependencies: Vec<String>,
+    body: Vec<Span>,
+) {
+    for span in body {
+        let key = format!("lesson-{}", route.operation.len() + 1);
+        let mut stages = vec![if span.branch { "branch" } else { "state" }.into()];
+        if span.returns {
+            stages.push("result".into());
+        }
+        let source = Source {
+            path: child.path.clone(),
+            symbol: child.name.clone(),
+            start: span.start,
+            end: span.end.min(span.start + MAX_EXCERPT - 1),
+            definition: Some(Definition {
+                start: child.start,
+                end: child.end,
+            }),
+        };
+        // A long statement is one atomic lesson with contiguous windows.
+        let supporting_sources = if source.end < span.end {
+            vec![Source {
+                start: source.end + 1,
+                end: span.end,
+                ..source.clone()
+            }]
+        } else {
+            vec![]
+        };
+        route.operation.push(Lesson {
+            jumps: span.jumps,
+            chapter: format!("ch-{chapter}"),
+            key: key.clone(),
+            source,
+            supporting_sources,
+            stages,
+            after: dependencies.clone(),
+            write_after: std::mem::take(&mut dependencies),
+        });
+        dependencies = vec![key];
+    }
+}
+
+// Rank calls by how their result is used. A frequently called logging
+// helper must not displace a value that actually drives control flow.
+fn value_calls(route: &Route, sources: &mut index::Sources<'_>) -> BTreeSet<String> {
+    let mut used = BTreeSet::new();
+    let mut paths = BTreeMap::<&str, BTreeSet<(usize, &str)>>::new();
+    for call in &route.deferred_calls {
+        if !matches!(call.reason.as_str(), "budget" | "depth") {
+            continue;
+        }
+        if let Some(owner) = route
+            .operation
+            .iter()
+            .find(|l| l.owns(&call.caller, call.line))
+        {
+            paths
+                .entry(&owner.source.path)
+                .or_default()
+                .insert((call.line, &call.callee));
+        }
+    }
+    for (path, calls) in paths {
+        let Some(raw) = sources.get(path) else {
+            continue;
+        };
+        let Ok(lang) = graph_language(path) else {
+            continue;
+        };
+        let Some(tree) = symbols::parser_for(lang)
+            .ok()
+            .and_then(|mut p| p.parse(raw, None))
+        else {
+            continue;
+        };
+        let Ok(sites) = symbols::index(lang, raw) else {
+            continue;
+        };
+        for site in sites.iter().filter(|s| s.kind == Kind::Call) {
+            if !calls.contains(&(site.start, site.name.as_str())) {
+                continue;
+            }
+            let mut cursor = site.syntax_node(&tree).and_then(|n| n.parent());
+            while let Some(node) = cursor {
+                match node.kind() {
+                    "assignment_expression"
+                    | "init_declarator"
+                    | "return_statement"
+                    | "if_statement"
+                    | "switch_statement"
+                    | "conditional_expression" => {
+                        used.insert(site.name.clone());
+                        break;
+                    }
+                    "expression_statement" | "compound_statement" | "function_definition" => break,
+                    _ => cursor = node.parent(),
+                }
+            }
+        }
+    }
+    used
+}
+
+// Freeze the frontier before admitting children. Every candidate must still
+// identify the same unique definition and retain its original call owners.
+// Only whole functions consume slots, so a large candidate cannot strand a
+// partial chapter or starve a later small candidate.
+fn schedule_followup(
+    route: &mut Route,
+    nodes: &[Node],
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    sources: &mut index::Sources<'_>,
+    connections: &mut BTreeSet<[String; 2]>,
+    chapter: &mut usize,
+) -> Vec<usize> {
+    let start = route.operation.len();
+    let mut admitted = Vec::new();
+    let mut queue = pending(route, nodes, by_name);
+    if queue.is_empty() {
+        return Vec::new();
+    }
+    let used = value_calls(route, sources);
+    queue.sort_by_key(|target| {
+        let local = route
+            .operation
+            .iter()
+            .any(|l| target.callers.contains(&l.key) && l.source.path == target.path);
+        (
+            !used.contains(&target.symbol),
+            !local,
+            // Short adapters can already be cited at their call site.
+            target.end - target.start < SHORT_BODY_LINES,
+            std::cmp::Reverse(target.callers.len()),
+        )
+    });
+    for candidate in queue.into_iter().take(MAX_PROBES) {
+        let remaining = FOLLOWUP_SLOTS - (route.operation.len() - start);
+        if remaining == 0 {
+            break;
+        }
+        let Some(&[j]) = by_name.get(candidate.symbol.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        let node = &nodes[j];
+        if node.path != candidate.path || node.start != candidate.start || node.end != candidate.end
+        {
+            continue;
+        }
+        let result = sources
+            .get(&node.path)
+            .and_then(|raw| spans(node, raw, None, 2 * MAX_EXCERPT));
+        let body = match result {
+            Some(body) if body.iter().any(|s| s.branch) && body.len() <= remaining => body,
+            other => {
+                let reason = match other {
+                    None => "unsupported_body",
+                    Some(body) if !body.iter().any(|s| s.branch) => "non_branching",
+                    _ => "budget",
+                };
+                for call in &mut route.deferred_calls {
+                    if call.callee == candidate.symbol
+                        && matches!(call.reason.as_str(), "budget" | "depth")
+                    {
+                        call.reason = reason.into();
+                    }
+                }
+                continue;
+            }
+        };
+        for call in &route.deferred_calls {
+            if call.callee == candidate.symbol {
+                connections.insert([call.caller.clone(), call.callee.clone()]);
+            }
+        }
+        *chapter += 1;
+        append_definition(route, node, *chapter, candidate.callers, body);
+        admitted.push(j);
+    }
+    if !admitted.is_empty() {
+        route.followup_start = Some(start);
+    }
+    admitted
+}
+
 // Follow the implementation behind the supplied callback first, then the
 // dispatcher. A graph edge is evidence of a call site, not runtime execution.
 pub(super) fn expand(
@@ -372,7 +573,18 @@ pub(super) fn expand(
         .len();
     let mut probes = 0;
     let mut attempted = BTreeMap::new();
-    while let Some((i, depth)) = stack.pop() {
+    let mut scheduled = false;
+    loop {
+        if stack.is_empty() && !scheduled {
+            scheduled = true;
+            let added =
+                schedule_followup(route, nodes, by_name, sources, connections, &mut chapter);
+            // Inspect outgoing edges for the next frontier without granting
+            // another recursive budget within this run.
+            stack.extend(added.iter().rev().map(|&i| (i, MAX_DEPTH)));
+            pinned.extend(added);
+        }
+        let Some((i, depth)) = stack.pop() else { break };
         let caller = &nodes[i];
         let mut calls = Vec::new();
         let mut unique = BTreeSet::new();
@@ -454,46 +666,9 @@ pub(super) fn expand(
                 route.deferred_calls.push(defer("missing_call_site"));
                 continue;
             };
-            let mut dependency = owner.key.clone();
+            let dependencies = vec![owner.key.clone()];
             chapter += 1;
-            for span in spans.unwrap() {
-                let key = format!("lesson-{}", route.operation.len() + 1);
-                let mut stages = vec![if span.branch { "branch" } else { "state" }.into()];
-                if span.returns {
-                    stages.push("result".into());
-                }
-                let source = Source {
-                    path: child.path.clone(),
-                    symbol: child.name.clone(),
-                    start: span.start,
-                    end: span.end.min(span.start + MAX_EXCERPT - 1),
-                    definition: Some(Definition {
-                        start: child.start,
-                        end: child.end,
-                    }),
-                };
-                // A long statement is one atomic lesson with contiguous windows.
-                let supporting_sources = if source.end < span.end {
-                    vec![Source {
-                        start: source.end + 1,
-                        end: span.end,
-                        ..source.clone()
-                    }]
-                } else {
-                    vec![]
-                };
-                route.operation.push(Lesson {
-                    jumps: span.jumps,
-                    chapter: format!("ch-{chapter}"),
-                    key: key.clone(),
-                    source,
-                    supporting_sources,
-                    stages,
-                    after: vec![dependency.clone()],
-                    write_after: vec![dependency],
-                });
-                dependency = key;
-            }
+            append_definition(route, child, chapter, dependencies, spans.unwrap());
             connections.insert([caller.name.clone(), child.name.clone()]);
             pinned.push(j);
             children.push((j, depth + 1));
@@ -561,7 +736,7 @@ fn attach_forwarders(
                 continue;
             };
             if owners.contains(&j)
-                || target.end - target.start >= 8
+                || target.end - target.start >= SHORT_BODY_LINES
                 || !inference::production(&target.path)
                 || graph_language(&target.path).ok() != Some("c")
             {
@@ -627,7 +802,44 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
     ];
     let mut guide = vec![json!({"record":"part"})];
     let mut chapter = "";
-    for lesson in lessons {
+    let boundary = survey
+        .route
+        .as_ref()?
+        .followup_start
+        .unwrap_or(lessons.len());
+    for (index, lesson) in lessons.iter().enumerate() {
+        // Follow-up definitions have their own experiment batches. Do not
+        // inflate the initial model call or let it reorder the base plan.
+        if index >= boundary {
+            let symbol = &lesson.source.symbol;
+            if chapter != lesson.chapter {
+                chapter = &lesson.chapter;
+                rows.push(json!({"record":"chapter","key":chapter,
+                    "title":format!("追踪 {symbol} 的实现"),
+                    "goal":format!("能从调用点进入 {symbol}，对照源码解释不同输入下的执行路径。")}));
+            }
+            let start = lesson.source.start;
+            let (focus, question) = match (
+                lesson.stages.iter().any(|s| s == "branch"),
+                lesson.stages.iter().any(|s| s == "result"),
+            ) {
+                (true, true) => ("分支与返回", "哪些条件改变执行路径，返回结果有什么差异"),
+                (true, false) => ("分支条件", "判断依赖哪些值，不同取值会执行哪些语句"),
+                (false, true) => ("结果来源", "返回的值来自哪里，如何验证"),
+                (false, false) => ("状态变化", "哪些值被读取或写入，如何核对这些变化"),
+            };
+            let mut title = format!("{symbol} 的{focus}（第 {start} 行起）");
+            if !fits_board_title(&lesson.key, &title) {
+                title = format!("第 {start} 行起的{focus}");
+            }
+            rows.push(
+                json!({"record":"article","key":lesson.key,"source":lesson.source,
+                "supporting_sources":lesson.supporting_sources,"stages":lesson.stages,
+                "after":lesson.after,"write_after":lesson.write_after,
+                "title":title,"question":format!("从 {symbol} 第 {start} 行开始，{question}？")}),
+            );
+            continue;
+        }
         if chapter != lesson.chapter {
             chapter = &lesson.chapter;
             rows.push(json!({"record":"chapter","key":chapter}));
