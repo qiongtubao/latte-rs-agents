@@ -599,9 +599,14 @@ pub(super) fn outline_resume_blocked(
     p: Progress,
     max: usize,
     limit: usize,
-    failed_review: bool,
+    failed: Option<&str>,
+    last_completed: Option<&str>,
 ) -> bool {
-    p.total >= limit || (p.iters >= max && !failed_review)
+    // A rejected draft can fail to produce a replacement (e.g. a missing
+    // field). It has not been reviewed again. Resume the pending edit only
+    // while the same rejection is still the latest completed step.
+    let pending = last_completed == Some("review") && matches!(failed, Some("review" | "draft"));
+    p.total >= limit || (p.iters >= max && !pending)
 }
 
 pub(super) fn exhausted_review(cwd: &Path, id: &str, wf: &WorkflowDef) -> bool {
@@ -625,11 +630,10 @@ pub(super) fn exhausted_review(cwd: &Path, id: &str, wf: &WorkflowDef) -> bool {
         state = child;
     }
     if state.workflow_name != "book_outline"
-        || state
-            .last_failure
-            .as_ref()
-            .and_then(|f| f.step_id.as_deref())
-            != Some("review")
+        || !matches!(
+            state.last_failure.as_ref().and_then(|f| f.step_id.as_deref()),
+            Some("review" | "draft")
+        )
     {
         return false;
     }
@@ -1073,12 +1077,17 @@ mod tests {
             total: 7,
             metric: None,
         };
-        assert!(outline_resume_blocked(p, 3, 10, false));
-        assert!(!outline_resume_blocked(p, 3, 10, true));
+        let last = Some("review");
+        assert!(outline_resume_blocked(p, 3, 10, None, last));
+        assert!(outline_resume_blocked(p, 3, 10, Some("check"), last));
+        assert!(outline_resume_blocked(p, 3, 10, Some("draft"), Some("draft")));
         let next = p.rejected(None);
         assert_eq!((next.iters, next.total), (4, 8));
-        assert!(outline_resume_blocked(next, 3, 8, true));
-        assert!(outline_resume_blocked(next.passed(), 3, 8, true));
+        for failure in [Some("review"), Some("draft")] {
+            assert!(!outline_resume_blocked(p, 3, 10, failure, last));
+            assert!(outline_resume_blocked(next, 3, 8, failure, last));
+            assert!(outline_resume_blocked(next.passed(), 3, 8, failure, last));
+        }
     }
 
     #[test]

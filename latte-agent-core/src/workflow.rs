@@ -16173,10 +16173,11 @@ async fn run_workflow_serial(
                 if review_step.is_some_and(|step| {
                     state.loop_iters.get("review").is_some_and(|p| {
                         let limit = crate::code2book::review_limit(&vars["outline_draft"], &vars["outline_review"]);
-                        let failed_review = state.last_failure.as_ref()
-                            .and_then(|f| f.step_id.as_deref()) == Some("review")
-                            && state.completed.last().is_some_and(|(id, _, _)| id == "review");
-                        rework::outline_resume_blocked(*p, step.max_iterations.unwrap_or(3).min(10), limit, failed_review)
+                        rework::outline_resume_blocked(
+                            *p, step.max_iterations.unwrap_or(3).min(10), limit,
+                            state.last_failure.as_ref().and_then(|f| f.step_id.as_deref()),
+                            state.completed.last().map(|(id, _, _)| id.as_str()),
+                        )
                     })
                 }) {
                     return WfOutcome::step_failed("review", "大纲未通过审阅，返工次数已用完");
