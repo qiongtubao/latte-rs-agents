@@ -133,8 +133,18 @@ enum FrontierStop {
     NoWholeFunctionFits,
 }
 
+// Missing in legacy books. Replay their original probe order before
+// applying the current admission rules to a new volume.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FrontierPolicy {
+    WholeDefinitions,
+}
+
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
+    #[serde(skip)]
+    layouts: operation::Layouts,
     #[serde(skip)]
     ancestors: Vec<operation::Lesson>,
     #[serde(default, skip_serializing_if="Vec::is_empty")]
@@ -143,6 +153,8 @@ pub(super) struct Route {
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier_policy: Option<FrontierPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<Volume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +191,8 @@ pub(super) struct SourceScope {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier_policy: Option<FrontierPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<Volume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followup_start: Option<usize>,
@@ -214,6 +228,7 @@ impl SourceScope {
             planned_symbols: operation::symbols_in_plan(survey),
             deferred_calls: route.deferred_calls.clone(),
             pending_definitions: route.pending_definitions.clone(),
+            frontier_policy: route.frontier_policy,
             followup_start: route.followup_start,
             later_starts: route.later_starts.clone(),
             frontier_stop: route.frontier_stop,
@@ -227,6 +242,19 @@ impl SourceScope {
         );
         if let Some(v) = &self.volume {
             let _ = write!(summary, "第 {} 卷，接续 {}。", v.number, v.parent);
+        }
+        if self.frontier_policy.is_some() {
+            for (reason, note) in [
+                ("non_branching", "没有可独立讲解的顶层分支"),
+                ("unsupported_body", "无法划分完整源码片段"),
+                ("exceeds_volume", "超过单卷容量，需另行拆分"),
+            ] {
+                let count = self.deferred_calls.iter().filter(|d| d.reason == reason)
+                    .map(|d| &d.callee).collect::<BTreeSet<_>>().len();
+                if count > 0 {
+                    let _ = write!(summary, "{} 个函数{}。", count, note);
+                }
+            }
         }
         if !self.pending_definitions.is_empty() {
             let _ = write!(summary, "其中 {} 个函数已定位，尚未展开。", self.pending_definitions.len());
@@ -1064,14 +1092,16 @@ pub(super) fn discover(
     for (number, (id, book)) in history.into_iter().enumerate() {
         // Replay on the same immutable index. Saved prose and pending rows
         // never supply executable edges, priority or source locations.
-        operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections);
+        route.frontier_policy = book.source_scope.as_ref().and_then(|s| s.frontier_policy);
+        operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections)?;
         operation::advance(&mut route, id, book, number + 2)?;
         queue.clear();
         connections.clear();
         route.groups.clear();
     }
     if !route.operation.is_empty() || route.volume.is_some() {
-        let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections);
+        route.frontier_policy = Some(FrontierPolicy::WholeDefinitions);
+        let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections)?;
         if route.volume.is_some() && !route.operation.iter().any(|l| l.has_result()) {
             return Err("本轮未找到能完整容纳且覆盖返回路径的续卷，未生成新大纲".into());
         }
@@ -3857,11 +3887,25 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines))
             .skip(scope.followup_start.unwrap()).collect();
         assert_eq!(extra.iter().map(|r| r["source"]["symbol"].as_str().unwrap()).collect::<Vec<_>>(),
             ["choose", "audit"]);
-        assert_eq!(scope.frontier_stop, Some(FrontierStop::NoWholeFunctionFits));
+        assert_eq!(scope.frontier_stop, None);
         assert!(!scope.planned_symbols.contains("big"));
-        assert!(scope.pending_definitions.iter().any(|d| d.symbol == "big"));
+        assert!(!scope.can_continue());
+        assert!(scope.deferred_calls.iter().any(|d| d.callee == "big" && d.reason == "exceeds_volume"));
+        assert!(scope.summary().contains("超过单卷容量"));
         assert!(!bp.prompt.contains(extra[0]["key"].as_str().unwrap()));
         assert!(extra.iter().all(|r| r["question"].is_string() && r["title"].is_string()));
+
+        // Too large for the remaining slots, but fits a fresh continuation.
+        std::fs::write(cwd.join("lib.c"), source(500)).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fit next volume", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.frontier_stop, Some(FrontierStop::NoWholeFunctionFits));
+        assert!(scope.can_continue());
+        assert_eq!(scope.pending_definitions.len(), 1);
+        assert_eq!(scope.pending_definitions[0].symbol, "big");
 
         // Seven lessons exceeded the former six-slot limit, but fit this edition.
         std::fs::write(cwd.join("lib.c"), source(160)).unwrap();
@@ -3877,7 +3921,7 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines))
     }
 
     #[test]
-    fn wide_frontier_stops_after_shared_probe_budget() {
+    fn plain_calls_do_not_starve_a_late_branch_or_advertise_empty_volumes() {
         let dir = fixture();
         let cwd = dir.path();
         let mut code = String::new();
@@ -3886,6 +3930,8 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines))
             code.push_str(&format!("int plain{i}(int x) {{ return x; }}\n"));
             calls.push_str(&format!("plain{i}(x); "));
         }
+        code.push_str("int needed(int x) { if (x) return 7; return 0; }\n");
+        calls.push_str("needed(x);");
         code.push_str(&format!(r#"int inner(int x) {{ if(x) {{ {calls} }} return x; }}
 int worker(int x) {{ if(x) return inner(x); return 0; }}
 int recover(int x) {{ return worker(x); }}
@@ -3901,9 +3947,12 @@ int serve(int x) {{ return route(x, &recover); }}"#));
         let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
         let survey: Survey = decode(&raw).unwrap();
         let scope = SourceScope::from_survey(&survey).unwrap();
-        assert_eq!(scope.frontier_stop, Some(FrontierStop::ProbeLimit));
-        assert_eq!(scope.pending_definitions.len(), 6);
-        assert_eq!(scope.followup_start, None);
+        assert_eq!(scope.frontier_stop, None);
+        assert!(scope.pending_definitions.is_empty());
+        assert!(scope.planned_symbols.contains("needed"));
+        assert!(scope.followup_start.is_some());
+        assert_eq!(scope.deferred_calls.iter().filter(|d| d.reason == "non_branching").count(), 30);
+        assert!(!scope.can_continue());
     }
 
     #[test]

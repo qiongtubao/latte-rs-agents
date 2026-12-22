@@ -21,6 +21,7 @@ pub(super) struct Lesson {
     write_after: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
 struct Span {
     jumps: Vec<(usize, usize)>,
     start: usize,
@@ -38,7 +39,18 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec
     let site = sites.iter().find(|s| {
         s.kind == Kind::Definition && s.name == n.name && s.start == n.start && s.end == n.end
     })?;
-    let body = site.syntax_node(&tree)?.child_by_field_name("body")?;
+    layout(site, &tree, lang, raw, forward, limit)
+}
+
+fn layout(
+    site: &symbols::Site,
+    tree: &tree_sitter::Tree,
+    lang: &str,
+    raw: &str,
+    forward: Option<&str>,
+    limit: usize,
+) -> Option<Vec<Span>> {
+    let body = site.syntax_node(tree)?.child_by_field_name("body")?;
     if body.has_error() {
         return None;
     }
@@ -103,12 +115,12 @@ fn spans(n: &Node, raw: &str, forward: Option<&str>, limit: usize) -> Option<Vec
         }
     }
     let first = out.first_mut()?;
-    if first.end - n.start < limit {
-        first.start = n.start;
+    if first.end - site.start < limit {
+        first.start = site.start;
     }
     let last = out.last_mut()?;
-    if n.end - last.start < limit {
-        last.end = n.end;
+    if site.end - last.start < limit {
+        last.end = site.end;
     }
     if lang == "c" {
         attach_jump_ranges(&stmts, raw, &mut out);
@@ -514,6 +526,72 @@ fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<
     Some(used)
 }
 
+// A survey is pinned to one revision and one node table. Parse each
+// candidate file once across all waves and volumes. Cache layouts only for
+// unique definitions that could fit alongside a continuation's entry.
+#[derive(Default, Debug)]
+pub(super) struct Layouts {
+    files: BTreeSet<String>,
+    bodies: BTreeMap<usize, Result<Vec<Span>, &'static str>>,
+}
+
+impl Layouts {
+    fn index_file(
+        &mut self,
+        path: &str,
+        raw: &str,
+        by_name: &BTreeMap<&str, Vec<usize>>,
+    ) -> Result<(), String> {
+        let lang = graph_language(path)?;
+        let sites = symbols::index(lang, raw)?;
+        let tree = symbols::parser_for(lang)?
+            .parse(raw, None)
+            .ok_or("无法解析候选源码")?;
+        for site in sites.iter().filter(|s| s.kind == Kind::Definition) {
+            let Some(&[id]) = by_name.get(site.name.as_str()).map(Vec::as_slice) else {
+                continue;
+            };
+            let body = match layout(site, &tree, lang, raw, None, 2 * MAX_EXCERPT) {
+                None => Err("unsupported_body"),
+                Some(body) if !body.iter().any(|span| span.branch) => Err("non_branching"),
+                Some(body) if body.len() >= MAX_BOOK_ARTICLES => Err("exceeds_volume"),
+                Some(body) => Ok(body),
+            };
+            self.bodies.insert(id, body);
+        }
+        Ok(())
+    }
+}
+
+fn classify(
+    route: &mut Route,
+    nodes: &[Node],
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    sources: &mut index::Sources<'_>,
+) -> Result<(), String> {
+    for call in &mut route.deferred_calls {
+        if !matches!(call.reason.as_str(), "budget" | "depth") {
+            continue;
+        }
+        let Some(&[id]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        let path = &nodes[id].path;
+        if route.layouts.files.insert(path.clone()) {
+            let raw = sources
+                .read(path)
+                .map_err(|why| format!("读取候选源码 {path} 失败，{why}"))?;
+            route.layouts.index_file(path, raw, by_name)?;
+        }
+        match route.layouts.bodies.get(&id) {
+            Some(Ok(_)) => {}
+            Some(Err(reason)) => call.reason = (*reason).into(),
+            None => return Err(format!("无法重现 {} 的唯一源码定义", call.callee)),
+        }
+    }
+    Ok(())
+}
+
 // Freeze the frontier before admitting children. Every candidate must still
 // identify the same unique definition and retain its original call owners.
 // Only whole functions consume slots, so a large candidate cannot strand a
@@ -570,9 +648,18 @@ fn schedule_followup(
         {
             continue;
         }
-        let result = sources
-            .get(&node.path)
-            .and_then(|raw| spans(node, raw, None, 2 * MAX_EXCERPT));
+        let result = if route.frontier_policy.is_some() {
+            route
+                .layouts
+                .bodies
+                .get(&j)
+                .and_then(|body| body.as_ref().ok())
+                .cloned()
+        } else {
+            sources
+                .get(&node.path)
+                .and_then(|raw| spans(node, raw, None, 2 * MAX_EXCERPT))
+        };
         let body = match result {
             Some(body) if body.iter().any(|s| s.branch) && body.len() <= remaining => body,
             other => {
@@ -646,7 +733,7 @@ pub(super) fn expand(
     by_name: &BTreeMap<&str, Vec<usize>>,
     sources: &mut index::Sources<'_>,
     connections: &mut BTreeSet<[String; 2]>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, String> {
     let mut pinned = Vec::new();
     for lesson in &route.operation {
         if let Some(&[i]) = by_name
@@ -669,6 +756,10 @@ pub(super) fn expand(
     let mut frontier = Frontier::default();
     loop {
         if stack.is_empty() {
+            // Even the last, full wave must publish a usable next queue.
+            if route.frontier_policy.is_some() {
+                classify(route, nodes, by_name, sources)?;
+            }
             let added = schedule_followup(
                 &mut frontier,
                 route,
@@ -822,7 +913,7 @@ pub(super) fn expand(
             }
         }
     }
-    pinned
+    Ok(pinned)
 }
 
 // Only the quoted display form of a newline-terminated diagnostic may be
@@ -1010,10 +1101,12 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
                     format!("{entry} 调用 {dispatch} 时传入哪些实参，又如何返回调用结果？"),
                 )
             };
-            rows.push(json!({"record":"article","key":lesson.key,"source":lesson.source,
+            rows.push(
+                json!({"record":"article","key":lesson.key,"source":lesson.source,
                 "supporting_sources":lesson.supporting_sources,"stages":lesson.stages,
                 "after":lesson.after,"write_after":lesson.write_after,
-                "title":title,"question":question}));
+                "title":title,"question":question}),
+            );
             continue;
         }
         let evidence = std::iter::once(&lesson.source)
