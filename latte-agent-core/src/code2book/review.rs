@@ -966,7 +966,18 @@ impl ReviewScope {
             if local.contains(name) { return false; }
             external = true;
         }
-        external
+        // A helper can be mentioned for comparison while the requested
+        // change concerns an exact location in this article's evidence.
+        static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"([a-zA-Z0-9_./-]+\.[a-zA-Z0-9_]+):([0-9]+)(?:[-–—]([0-9]+))?").unwrap()
+        });
+        external && !LOCATION.captures_iter(&request).any(|hit| {
+            let Ok(start) = hit[2].parse::<usize>() else { return false };
+            let Ok(end) = hit.get(3).map_or(&hit[2], |m| m.as_str()).parse::<usize>() else { return false };
+            self.citations.get(key).into_iter().flatten().any(|source| {
+                source.path == hit[1] && source.start <= start && start <= end && end <= source.end
+            })
+        })
     }
 }
 
@@ -1990,6 +2001,25 @@ mod tests {
         round.requested.insert(serde_json::from_value(receipt["requests"][0].clone()).unwrap());
         assert!(round.compile_decision(ask).is_err());
         assert!(round.compile_decision(&named).is_err());
+    }
+
+    #[test]
+    fn question_review_can_anchor_a_comparison_to_a_pinned_line() {
+        let mut scope = ReviewScope::default();
+        scope.symbols.insert("helper".into());
+        scope.articles.insert("page".into(), ("原问题 src/main.c:323".into(), BTreeSet::new()));
+        scope.citations.insert("page".into(), vec![Source {
+            path: "src/main.c".into(), symbol: "run".into(), start: 323, end: 324, definition: None,
+        }]);
+        let unrelated = |text: &str| scope.unrelated(&Issue {
+            target: "articles.page.question".into(), alternatives: vec![], requirement: text.into(),
+        });
+        assert!(!unrelated("核对 `src/main.c:323` 的返回值与 helper 的关系"));
+        assert!(!unrelated("核对 src/main.c:323-324 与 helper"));
+        for other in ["other/main.c:323", "main.c:323", "src/main.c:3230", "src/main.c:323-325",
+            "第 323 行", "原问题 src/main.c:323"] {
+            assert!(unrelated(&format!("{other} 讨论 helper")), "{other}");
+        }
     }
 
     #[test]
