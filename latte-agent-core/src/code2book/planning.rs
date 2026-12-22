@@ -13,22 +13,6 @@ pub(super) const MAX_ROUTE_DEFINITIONS: usize = 80;
 pub(super) const MAX_CALLS_PER_DEFINITION: usize = 8;
 const MAX_CALL_CONTEXT_BYTES: usize = 8 * 1024;
 
-#[derive(Deserialize)]
-struct Profile {
-    #[serde(default)]
-    probes: BTreeMap<String, Probe>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    checkpoints: Vec<checkpoints::Checkpoint>,
-    identify: Vec<String>,
-    markers: Vec<String>,
-    navigation: Vec<String>,
-    #[serde(default)]
-    context_calls: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    experiment_paths: BTreeMap<String, Vec<[String; 2]>>,
-    groups: Vec<Group>,
-}
-
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(untagged)]
 enum Cases {
@@ -81,15 +65,20 @@ impl LegacyCase {
         let contains = |text: &str, options: &[String]| {
             let words = tokens(text);
             options.iter().any(|term| {
-                if term == "tcache:false" {
-                    // A default-cache experiment may explicitly rule out
-                    // this flag. Check each mention so a later setting counts.
+                if term.split_once([':', '=']).is_some_and(|(key, value)| {
+                    identifier(key) && matches!(value, "true" | "false")
+                }) {
+                    // A legacy condition can explicitly rule out a boolean
+                    // flag, including one nested in an environment assignment.
+                    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
                     text.match_indices(term.as_str()).any(|(i, _)| {
+                        if text[..i].ends_with(word) || text[i + term.len()..].starts_with(word) {
+                            return false;
+                        }
                         let prefix = text[..i].trim_end();
-                        let prefix = prefix
-                            .strip_suffix("MALLOC_CONF=")
-                            .unwrap_or(prefix)
-                            .trim_end();
+                        let prefix = prefix.strip_suffix('=').map_or(prefix, |lhs| {
+                            lhs.trim_end().trim_end_matches(word).trim_end()
+                        });
                         !["非", "不设", "未设", "不设置", "未设置", "不使用", "未使用"]
                             .iter()
                             .any(|marker| prefix.ends_with(marker))
@@ -146,159 +135,8 @@ pub(super) struct Route {
     scanned: usize,
     skipped_files: usize,
     omitted_definitions: usize,
-    #[serde(deserialize_with = "restore_groups")]
     groups: Vec<Group>,
     unresolved: Vec<String>,
-}
-
-// Only upgrade known obsolete built-in recipes on an unfinished run. A saved
-// survey is not a request to rebind arbitrary cases to today's profile.
-pub(crate) fn upgrade_experiment_checkpoint(
-    cwd: &Path,
-    raw: &str,
-    draft: &str,
-) -> Option<(String, String)> {
-    let mut survey: Survey = decode(raw).ok()?;
-    let mut outline: Outline = decode(draft).ok()?;
-    let route = survey.route.as_mut()?;
-    let profile: Profile =
-        toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).ok()?;
-    let mut changed = false;
-    for &legacy in LEGACY_EXPERIMENTS {
-        changed |= upgrade_experiment(route, &mut outline, &profile, legacy).is_some();
-    }
-    if !changed { return None; }
-    let inventory = outline_evidence_inventory(draft);
-    validate_outline(cwd, &survey, &mut outline, &inventory).ok()?;
-    check(&survey, &outline).ok()?;
-    // A changed experiment invalidates the review baseline, not the
-    // article text, reading order, targeted evidence or pinned Git revision.
-    Some((compact(&survey).ok()?, outline_snapshot(&outline, &inventory, None).ok()?))
-}
-
-// Match the complete old contract. A matching case ID alone is insufficient
-// to modify an unfinished survey, especially when it has custom observations.
-type LegacyExperiment = (&'static str, &'static str, &'static str, &'static str, &'static str);
-const LEGACY_EXPERIMENTS: &[LegacyExperiment] = &[
-    ("arena_malloc", "cache_refill", "MALLOC_CONF=tcache:true",
-     "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配",
-     "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货"),
-    ("arena_malloc", "cache_bypass", "MALLOC_CONF=tcache:false",
-     "用 mallctl 确认 opt.tcache 关闭后申请 64 字节对象",
-     "预期命中 arena_malloc_hard 并进入 arena_malloc_small，跳过 arena_cache_bin_fill_small"),
-    ("imalloc_fastpath", "empty_cache_miss", "MALLOC_CONF=tcache:true",
-     "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配",
-     "首次申请时预期两个 fastpath_success_finish 调用点均未命中，检查是否进入 tcache_alloc_small_hard 补货"),
-];
-
-fn upgrade_experiment(
-    route: &mut Route, outline: &mut Outline, profile: &Profile, legacy: LegacyExperiment,
-) -> Option<()> {
-    let (owner, id, startup, action, observation) = legacy;
-    let mut matches = route.groups.iter_mut()
-        .filter(|g| g.compare.as_deref() == Some(owner))
-        .filter_map(|g| match g.cases.as_mut()? {
-            Cases::Structured(cases) => Some(cases),
-            _ => None,
-        }).flatten().filter(|c| c.case_id == id);
-    let old = matches.next()?;
-    if matches.next().is_some() { return None; }
-    let new = profile.groups.iter()
-        .filter(|g| g.compare.as_deref() == Some(owner))
-        .filter_map(|g| match g.cases.as_ref()? {
-            Cases::Structured(cases) => Some(cases),
-            _ => None,
-        }).flatten().find(|c| c.case_id == id)?;
-    if old.expected != new.expected || old.fixed.as_ref()?.startup != startup
-        || old.action != action || old.fixed.as_ref()?.observe != observation
-        || old.review_hint != new.review_hint
-    {
-        return None;
-    }
-    let (setup, observation) = old.fixed_text()?;
-    let (next_setup, next_observation) = new.fixed_text()?;
-    // Check every owner before changing any shared probe or either side.
-    let mut changed = false;
-    for article in outline_articles(outline) {
-        let Some(c) = &article.coverage else { continue };
-        let Some(other) = &c.contrast else { continue };
-        for (case, event, condition, observe) in [
-            (&c.case_id, &c.expected, &c.condition, &c.observe),
-            (&other.case_id, &other.expected, &other.condition, &other.observe),
-        ] {
-            if case.as_deref() != Some(id) { continue; }
-            if event.as_ref() != Some(&old.expected) || *condition != setup || observe != observation {
-                return None;
-            }
-            changed = true;
-        }
-    }
-    if !changed { return None; }
-    for article in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
-        let Some(c) = article.coverage.as_mut() else { continue };
-        if c.contrast.is_none() {
-            // Different experiments can share the same historical setup.
-            if route.probes.get(&article.source.symbol).is_some_and(|p| p.case_id == id)
-                && c.condition == setup
-            {
-                c.condition.clone_from(&next_setup);
-            }
-            continue;
-        }
-        let other = c.contrast.as_mut()?;
-        for (case, condition, observe) in [
-            (&c.case_id, &mut c.condition, &mut c.observe),
-            (&other.case_id, &mut other.condition, &mut other.observe),
-        ] {
-            if case.as_deref() != Some(id) {
-                continue;
-            }
-            condition.clone_from(&next_setup);
-            next_observation.clone_into(observe);
-        }
-    }
-    old.action.clone_from(&new.action);
-    old.fixed.clone_from(&new.fixed);
-    Some(())
-}
-
-// Older structured surveys had only an event and free-form instructions.
-// Restore a missing recipe only for the same comparison, case and event.
-// Never rewrite a saved draft or an existing pinned recipe on resume.
-fn restore_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Group>, D::Error> {
-    let mut groups = Vec::<Group>::deserialize(d)?;
-    if groups.is_empty() {
-        return Ok(groups);
-    }
-    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
-        .map_err(serde::de::Error::custom)?;
-    for group in &mut groups {
-        let Some(Cases::Structured(cases)) = &mut group.cases else {
-            continue;
-        };
-        let Some(Cases::Structured(known)) = profile
-            .groups
-            .iter()
-            .find(|g| g.compare.is_some() && g.compare == group.compare)
-            .and_then(|g| g.cases.as_ref())
-        else {
-            continue;
-        };
-        for case in cases.iter_mut() {
-            if let Some(template) = known.iter().find(|t| {
-                t.fixed.is_some() && t.case_id == case.case_id && t.expected == case.expected
-            }) {
-                if case.fixed.is_none() {
-                    case.action.clone_from(&template.action);
-                    case.fixed.clone_from(&template.fixed);
-                }
-                if case.review_hint.is_none() && case.fixed_text() == template.fixed_text() {
-                    case.review_hint.clone_from(&template.review_hint);
-                }
-            }
-        }
-    }
-    Ok(groups)
 }
 
 impl Route {
@@ -398,7 +236,7 @@ impl Route {
     }
 
     // Bind before hashing the draft. A model selects the case and expected
-    // event, while the profile owns the reproducible steps for fixed cases.
+    // event, while the saved survey owns the steps for fixed cases.
     pub(super) fn bind_experiment(&self, article: &mut Article) {
         let fixed = self.fixed_experiments(article);
         let Some(c) = article.coverage.as_mut() else {
@@ -467,13 +305,28 @@ impl Route {
     }
 
     pub(super) fn experiment_context(
-        &self, cwd: &Path, revision: &str, article: &Article, remaining: &mut usize,
+        &self, cwd: &Path, survey: &Survey, article: &Article, remaining: &mut usize,
     ) -> Option<Value> {
-        let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).ok()?;
+        let definitions = indexed_definitions(survey);
         self.experiment_groups(article).into_iter().find_map(|group| {
             let target = group.compare.as_ref()?;
-            let path = profile.experiment_paths.get(target)?;
-            pinned_experiment_path(cwd, revision, path, target, remaining)
+            // Only reconstruct an unambiguous chain recorded in this survey.
+            let mut cursor = target;
+            let mut path = Vec::new();
+            while Some(cursor) != group.entry.as_ref() {
+                let mut parents = group.edges.iter().filter(|[_, to]| to == cursor);
+                let [parent, _] = parents.next()?;
+                if parents.next().is_some() || path.len() == 12 {
+                    return None;
+                }
+                let [(file, _)] = definitions.get(parent.as_str())?.as_slice() else {
+                    return None;
+                };
+                path.push([file.to_string(), parent.clone()]);
+                cursor = parent;
+            }
+            path.reverse();
+            pinned_experiment_path(cwd, &survey.revision, &path, target, remaining)
         })
     }
 
@@ -902,7 +755,7 @@ fn call_context(
     for line in anchors {
         let nearby = |i: usize| {
             let code = lines.get(i.checked_sub(1)?)?.trim();
-            // The profile is C. Prefer conditions and lock operations over
+            // Prefer nearby conditions and operations over
             // standalone comments, but always retain the actual call line.
             if i != line && (code.is_empty() || code.starts_with("//")
                 || code.starts_with("/*") || code.starts_with("* ") || code == "*/")
@@ -936,12 +789,6 @@ pub(super) fn discover(
     let named_short = |n: &Node| n.end.saturating_sub(n.start) < 24 && words.contains(n.name.as_str());
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
-    let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml"))
-        .map_err(|e| e.to_string())?;
-    let callers: BTreeSet<_> = profile.groups.iter()
-        .flat_map(|group| group.edges.iter().map(|edge| edge[0].as_str()))
-        .chain(profile.checkpoints.iter().flat_map(|c| c.statement_owners()))
-        .collect();
     let mut sources = BTreeMap::new();
     let mut remaining = MAX_INDEX_BYTES;
     for path in paths.iter().take(MAX_CANDIDATES) {
@@ -958,7 +805,6 @@ pub(super) fn discover(
         let sites = symbols::index(graph_language(path)?, &raw)?;
         route.scanned += 1;
         // AST preorder gives each call to the closest enclosing function.
-        let first = nodes.len();
         let mut stack: Vec<(usize, usize)> = vec![];
         for site in sites.iter() {
             while stack.last().is_some_and(|&(_, end)| end < site.byte_end()) {
@@ -983,11 +829,7 @@ pub(super) fn discover(
                 _ => {}
             }
         }
-        // Reuse the bounded Git reads. Never fetch extra files or consult the
-        // working tree just to show a branch condition.
-        if nodes[first..].iter().any(|n| callers.contains(n.name.as_str()) || named_short(n)) {
-            sources.insert(path, raw);
-        }
+        sources.insert(path, raw);
     }
     route.skipped_files = paths.len() - route.scanned;
     let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
@@ -995,46 +837,7 @@ pub(super) fn discover(
         by_name.entry(&n.name).or_default().push(i);
     }
     let resolve = |name: &str| by_name.get(name).filter(|v| v.len() == 1).map(|v| v[0]);
-    // A limited paths= survey cannot prove the repository lacks an entry.
-    // Check tracked names only, never add out-of-scope sources to the survey.
-    let identified = profile.identify.iter().all(|s| resolve(s).is_some());
-    let markers_present = if identified || profile.markers.is_empty() {
-        false
-    } else {
-        let mut args = vec!["ls-tree", "-r", "--name-only", "-z", revision, "--"];
-        args.extend(profile.markers.iter().map(String::as_str));
-        let listed = git(cwd, &args)?;
-        let listed = String::from_utf8_lossy(&listed);
-        let tracked: BTreeSet<_> = listed.split('\0').collect();
-        profile.markers.iter().all(|p| tracked.contains(p.as_str()))
-    };
-    if identified || markers_present {
-        for group in &profile.groups {
-            if let Some(Cases::Structured([a, b])) = &group.cases {
-                if group.compare.is_none()
-                    || a.case_id == b.case_id
-                    || [a, b].iter().any(|case| {
-                        !identifier(&case.case_id)
-                            || case.action.trim().is_empty()
-                            || !identifier(&case.expected.symbol)
-                            || case.fixed.as_ref().is_some_and(|f| {
-                                f.startup.trim().is_empty()
-                                    || !content(&f.observe)
-                                    || !content(&case.action)
-                            })
-                    })
-                {
-                    return Err(format!("无效的实验对照配置 {:?}", group.compare));
-                }
-            }
-        }
-        if goal == DEFAULT_TOPIC {
-            route.checkpoints = profile.checkpoints;
-        }
-        route.probes = profile.probes;
-        route.groups = profile.groups;
-        checkpoints::resolve_paths(&mut route, &nodes, &by_name, &sources)?;
-    } else if goal == DEFAULT_TOPIC && route.skipped_files == 0 {
+    if goal == DEFAULT_TOPIC && route.skipped_files == 0 {
         if let Some(group) = inference::discover(cwd, revision, &nodes, &by_name) {
             route.inferred = true;
             route.groups.push(group);
@@ -1043,9 +846,21 @@ pub(super) fn discover(
     let mut queue = VecDeque::new();
     // Keep distinct candidate definitions for explicit requests. Only
     // unambiguous calls may extend the traversal across files.
-    for name in requested_symbols(goal) {
+    let requested = requested_symbols(goal);
+    for &name in &requested {
         if let Some(indices) = by_name.get(name) {
             queue.extend(indices.iter().copied().take(6));
+        }
+    }
+    // Prefer unique connecting calls for explicitly named endpoints.
+    // They guide evidence selection without imposing a fixed experiment.
+    let mut connections = BTreeSet::new();
+    if route.skipped_files == 0 {
+        for pair in requested.windows(2) {
+            if let Some(edges) = inference::bridge(&nodes, &by_name, pair[0], pair[1]) {
+                queue.extend(edges.iter().filter_map(|[from, _]| resolve(from)));
+                connections.extend(edges);
+            }
         }
     }
     if route.inferred {
@@ -1062,13 +877,8 @@ pub(super) fn discover(
             }
         }
     }
-    if !route.groups.is_empty() && !route.inferred {
-        queue.extend(route.checkpoints.iter().flat_map(|c| c.edges())
-            .filter_map(|[name, _]| resolve(name)));
-        queue.extend(profile.navigation.iter().filter_map(|s| resolve(s)));
-    }
     for name in words.iter().copied().chain(["main", "run", "start"]) {
-        if let Some(i) = resolve(name) {
+        if let Some(i) = resolve(name).filter(|&i| inference::production(&nodes[i].path)) {
             queue.push_back(i)
         }
     }
@@ -1081,6 +891,18 @@ pub(super) fn discover(
                 reverse[j].push(i);
             }
         }
+    }
+    if queue.is_empty() && goal == DEFAULT_TOPIC {
+        // Source files already follow survey relevance order. Start from
+        // production roots with a second hop, not the first helper in a file.
+        // These are navigation seeds only, never mandatory experiment paths.
+        let mut files_seen = BTreeSet::new();
+        queue.extend(nodes.iter().enumerate().filter_map(|(i, n)| {
+            (inference::production(&n.path) && resolve(&n.name) == Some(i)
+                && reverse[i].iter().all(|&j| !inference::production(&nodes[j].path))
+                && links[i].iter().any(|&j| !links[j].is_empty())
+                && files_seen.insert(&n.path)).then_some(i)
+        }).take(4));
     }
     let mut seen = BTreeSet::new();
     let mut fallback = 0;
@@ -1106,7 +928,7 @@ pub(super) fn discover(
                 .groups
                 .iter()
                 .flat_map(|g| &g.edges)
-                .chain(route.checkpoints.iter().flat_map(|c| c.edges()))
+                .chain(&connections)
                 .any(|[a, b]| a == &n.name && b == s)
         };
         let calls: Vec<_> = n
@@ -1120,9 +942,7 @@ pub(super) fn discover(
         let (mut calls, mut rest): (Vec<_>, Vec<_>) = calls
             .into_iter()
             .partition(|(_, s)| important(s) && required.insert(s.as_str()));
-        let extra = profile.context_calls.get(&n.name);
-        let contextual = |name: &String| extra.is_some_and(|names| names.contains(name));
-        rest.sort_by_key(|(_, name)| (!important(name), !contextual(name)));
+        rest.sort_by_key(|(_, name)| !important(name));
         calls.extend(rest);
         calls.truncate(MAX_CALLS_PER_DEFINITION);
         let omitted = n.calls.len() - calls.len();
@@ -1133,17 +953,18 @@ pub(super) fn discover(
             "path":n.path,"symbol":n.name,"start":n.start,"end":n.end,
             "calls":calls,"omitted_calls":omitted
         });
-        if !required.is_empty() {
+        let show_calls = goal == DEFAULT_TOPIC && route.groups.is_empty();
+        if !required.is_empty() || (show_calls && !calls.is_empty()) {
             if let Some(raw) = sources.get(&n.path) {
                 let anchors = calls.iter()
-                    .filter(|(_, s)| important(s) || contextual(s))
+                    .filter(|(_, s)| show_calls || important(s))
                     .map(|(line, _)| *line);
                 if let Some(lines) = call_context(raw, n, anchors, &mut context_budget) {
                     definition["call_context"] = lines;
                 }
             }
         }
-        // Outside a route profile, names and signatures alone cannot tell
+        // Without a pinned route, names and signatures alone cannot tell
         // the planner which operation a leaf performs. Keep all its lines
         // or none, within the same shared budget as call-site windows.
         if route.groups.is_empty() && named_short(n) && resolve(&n.name) == Some(i) {
@@ -1154,8 +975,11 @@ pub(super) fn discover(
             }
         }
         definitions.push(definition);
-        queue.extend(&links[i]);
-        queue.extend(&reverse[i]);
+        for &next in links[i].iter().chain(&reverse[i]) {
+            if goal != DEFAULT_TOPIC || inference::production(&nodes[next].path) {
+                queue.push_back(next);
+            }
+        }
     }
     route.omitted_definitions = nodes.len() - seen.len();
     for [name, callee] in route.groups.iter().flat_map(|group| &group.edges) {
@@ -3715,6 +3539,14 @@ pub(super) fn insert(
 mod tests {
     use super::*;
 
+    // Legacy experiment fixtures, never loaded by production.
+    #[derive(Deserialize)]
+    struct Profile {
+        #[serde(default)]
+        probes: BTreeMap<String, Probe>,
+        groups: Vec<Group>,
+    }
+
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -3745,6 +3577,25 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn library_entry_follows_source_and_declines_ambiguous_roots() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let publish = |extra: &str| {
+            std::fs::write(cwd.join("f0.rs"), format!(
+                "pub fn render() {{ choose(true); }}\nfn choose(b:bool) {{ if b {{ red(); }} else {{ blue(); }} }}\nfn red() {{}}\nfn blue() {{}}\n{extra}"
+            )).unwrap();
+            git(cwd, &["-c","user.name=Test","-c","user.email=test@example.com",
+                       "-c","core.hooksPath=/dev/null","commit","-qm","Pin library","--","f0.rs"]).unwrap();
+            decode::<Survey>(&survey_pinned(cwd, "paths=f0.rs").unwrap()).unwrap()
+        };
+        let single = publish("");
+        assert_eq!(single.route.as_ref().unwrap().groups[0].entry.as_deref(), Some("render"));
+        assert!(blueprint::compile(cwd, &single).is_some());
+        let ambiguous = publish("pub fn preview() { choose(false); }");
+        assert!(ambiguous.route.unwrap().groups.is_empty());
     }
 
     #[test]
@@ -3949,95 +3800,6 @@ mod tests {
         assert_eq!(short, used - 1);
         assert!(pinned_experiment_path(cwd, revision.trim(), &path, "changed", &mut budget).is_none());
         assert_eq!(budget, 2048 - used);
-    }
-
-    #[test]
-    fn obsolete_control_is_rebound_only_when_every_owner_matches() {
-        for &legacy in &LEGACY_EXPERIMENTS[1..] {
-            let (owner, id, _, _, old) = legacy;
-            let load = || toml::from_str::<Profile>(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
-            let mut route = Route { groups: load().groups, ..Default::default() };
-            let group = route.groups.iter_mut().find(|g| g.compare.as_deref() == Some(owner)).unwrap();
-            let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
-            let case = cases.iter_mut().find(|c| c.case_id == id).unwrap();
-            let updated = case.fixed_text().unwrap().1.to_owned();
-            assert!(updated.contains(&case.expected.symbol));
-            assert!(!updated.contains("arena_malloc_small") && !updated.contains("tcache_alloc_small_hard"));
-            case.fixed.as_mut().unwrap().observe = old.into();
-            let mut row = article("a", 0, &["branch"]);
-            row["source"]["symbol"] = json!(owner);
-            row["coverage"]["contrast"] = json!({"case_id":id,"expected":case.expected,
-                "condition":case.fixed_text().unwrap().0,"observe":old});
-            let mut second = row.clone();
-            second["key"] = json!("b");
-            second["coverage"]["contrast"]["observe"] = json!("自定义");
-            let mut outline: Outline = serde_json::from_value(json!({"title":"书","promise":"目标",
-                "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"ch","title":"章","goal":"说明",
-                "articles":[row, second]}]}]})).unwrap();
-            let before = json!(outline);
-            let profile = load();
-            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_none());
-            assert_eq!(json!(outline), before);
-            outline.parts[0].chapters[0].articles.pop();
-            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_some());
-            let side = outline_articles(&outline).next().unwrap().coverage.as_ref().unwrap().contrast.as_ref().unwrap();
-            assert_eq!(side.observe, updated);
-            assert!(upgrade_experiment(&mut route, &mut outline, &profile, legacy).is_none());
-        }
-    }
-
-    #[test]
-    fn refill_upgrade_distinguishes_shared_setup_and_preserves_custom_recipes() {
-        let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
-        let mut route = Route {
-            groups: profile.groups,
-            probes: profile.probes,
-            ..Default::default()
-        };
-        let group = route.groups.iter_mut()
-            .find(|g| g.compare.as_deref() == Some("arena_malloc")).unwrap();
-        let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
-        let recipe = cases.iter_mut().find(|c| c.case_id == "cache_refill").unwrap();
-        let (new_setup, new_observe) = recipe.fixed_text().unwrap();
-        let new_observe = new_observe.to_owned();
-        recipe.action = "确认 opt.tcache 开启，调用 thread.tcache.flush 后在同线程首次申请 64 字节，中间不做其他分配".into();
-        recipe.fixed.as_mut().unwrap().observe = "预期缓存未命中，经 tcache_alloc_small_hard 进入 arena_cache_bin_fill_small 批量补货".into();
-        let (setup, observe) = recipe.fixed_text().unwrap();
-        let mut branch = article("compare", 0, &["branch"]);
-        branch["source"]["symbol"] = json!("arena_malloc");
-        branch["coverage"]["contrast"] = json!({
-            "case_id":recipe.case_id, "expected":recipe.expected, "condition":setup, "observe":observe
-        });
-        let mut probe = article("probe", 1, &["state"]);
-        probe["source"]["symbol"] = json!("tcache_alloc_small");
-        probe["coverage"]["condition"] = json!(setup);
-        let mut other = article("other", 2, &["entry"]);
-        other["source"]["symbol"] = json!("je_malloc");
-        other["coverage"]["condition"] = json!(setup);
-        let mut outline: Outline = serde_json::from_value(json!({
-            "title":"book","promise":"goal","parts":[{"title":"part","goal":"goal","chapters":[{
-                "key":"ch","title":"chapter","goal":"goal","articles":[branch,probe,other]
-            }]}]
-        })).unwrap();
-        let mut custom: Route = serde_json::from_value(json!(route)).unwrap();
-        let group = custom.groups.iter_mut()
-            .find(|g| g.compare.as_deref() == Some("arena_malloc")).unwrap();
-        let Some(Cases::Structured(cases)) = &mut group.cases else { panic!() };
-        for case in cases { case.action.push('!'); }
-        let profile: Profile = toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
-        let upgrade_refill = |route: &mut Route, outline: &mut Outline| {
-            upgrade_experiment(route, outline, &profile, LEGACY_EXPERIMENTS[0])
-        };
-        assert!(upgrade_refill(&mut custom, &mut outline).is_none());
-        upgrade_refill(&mut route, &mut outline).unwrap();
-        let rows = &outline.parts[0].chapters[0].articles;
-        let side = rows[0].coverage.as_ref().unwrap().contrast.as_ref().unwrap();
-        assert_eq!(side.condition, new_setup);
-        assert_eq!(side.observe, new_observe);
-        assert_eq!(rows[1].coverage.as_ref().unwrap().condition, new_setup);
-        assert_eq!(json!(rows[2]), other);
-        assert!(upgrade_refill(&mut route, &mut outline).is_none());
     }
 
     fn article(key: &str, i: usize, stages: &[&str]) -> Value {
@@ -4369,7 +4131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_files_cannot_hide_a_promised_entry() {
+    async fn tracked_markers_cannot_inject_out_of_scope_plans() {
         let dir = fixture();
         let cwd = dir.path();
         for path in [
@@ -4402,31 +4164,14 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("src/arena.c"), "void changed(void) {}").unwrap();
         std::fs::remove_file(cwd.join("src/jemalloc.c")).unwrap();
-        let error = survey(cwd, "paths=src/arena.c -- 跟踪 je_malloc(64) 的小对象分配")
-            .await
-            .unwrap_err();
-        assert!(
-            error.contains("je_malloc -> imalloc_fastpath") && error.contains("arena_malloc_hard"),
-            "{error}"
-        );
-        let raw = survey(cwd, "paths=src/arena.c -- 只看局部状态")
-            .await
-            .unwrap();
+        let raw = survey(cwd, "paths=src/arena.c -- 只看 arena_dalloc_no_tcache")
+            .await.unwrap();
         let s: Survey = decode(&raw).unwrap();
         assert_eq!(s.files.len(), 1);
         let context = &s.files["src/arena.c"]["result"]["definitions"][0]["call_context"];
         assert_eq!(context[1], "2 if (is_slab(ptr)) {");
-        assert_eq!(context[2], "3 arena_dalloc_small(ptr);");
         let route = s.route.unwrap();
-        assert!(matches!(
-            route
-                .promised("malloc(64)")
-                .into_iter()
-                .find(|g| g.compare.as_deref() == Some("arena_malloc"))
-                .unwrap()
-                .cases,
-            Some(Cases::Structured(_))
-        ));
+        assert!(route.groups.is_empty() && route.probes.is_empty() && route.checkpoints.is_empty());
     }
 
     #[test]
@@ -4442,6 +4187,18 @@ mod tests {
         let mut short = 4;
         assert!(call_context(raw, &caller, [3].into_iter(), &mut short).is_none());
         assert_eq!(short, 4);
+    }
+
+    #[test]
+    fn legacy_boolean_flags_are_project_independent() {
+        let case = LegacyCase {
+            condition_any: vec!["trace:true".into()],
+            observe_any: vec!["write_log".into()],
+            exclude_condition: vec![],
+        };
+        assert!(!case.matches("未设置 ENGINE_OPTIONS=trace:true", "write_log"));
+        assert!(!case.matches("retrace:true 或 trace:true_extra", "write_log"));
+        assert!(case.matches("不使用 trace:true，随后设置 APP=trace:true", "write_log"));
     }
 
     #[test]
@@ -4604,7 +4361,7 @@ mod tests {
         let dir = fixture();
         let mut survey: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let route = Route {
             probes: profile.probes,
             groups: profile.groups,
@@ -4702,7 +4459,7 @@ mod tests {
         let dir = fixture();
         let mut survey: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         survey.route.as_mut().unwrap().groups = profile.groups;
         survey.files.insert("arena.h".into(), json!({"result":{"definitions":[{
             "symbol":"arena_malloc","calls":[[335,"tcache_alloc_small"],[368,"arena_malloc_hard"]]
@@ -4741,7 +4498,7 @@ mod tests {
         let dir = fixture();
         let mut s: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let route = s.route.as_mut().unwrap();
         route.groups = profile.groups;
         s.files.insert("arena.h".into(), json!({"result":{"definitions":[{
@@ -4821,7 +4578,7 @@ mod tests {
         let dir = fixture();
         let mut s: Survey = decode(&survey(dir.path(), "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let route = s.route.as_mut().unwrap();
         route.groups = profile.groups;
         let mut entry: Article = serde_json::from_value(article("open", 0, &["entry"])).unwrap();
@@ -4856,7 +4613,7 @@ mod tests {
         let cwd = dir.path();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         s.route.as_mut().unwrap().groups = profile.groups;
         let survey_text = compact(&s).unwrap();
         let mut a = article("cache", 0, &["entry", "branch"]);
@@ -4922,7 +4679,7 @@ mod tests {
         let cwd = dir.path();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let route = s.route.as_mut().unwrap();
         route.groups = profile.groups;
         let survey_text = compact(&s).unwrap();
@@ -4996,7 +4753,7 @@ mod tests {
     #[test]
     fn structured_cases_match_both_orders_and_report_the_exact_field() {
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut count = 0;
         let route = Route {
             groups: profile.groups,
@@ -5072,9 +4829,9 @@ mod tests {
     }
 
     #[test]
-    fn fixed_experiments_restore_old_surveys_and_block_stale_approvals() {
+    fn only_saved_fixed_experiments_block_stale_approvals() {
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let group = profile
             .groups
             .into_iter()
@@ -5086,6 +4843,7 @@ mod tests {
         });
         let mut raw = article("decay", 1, &["branch"]);
         raw["source"]["symbol"] = json!("pac_decay_stashed");
+        let pinned = saved.clone();
         let cases = saved["groups"][0]["cases"].as_array_mut().unwrap();
         for case in cases.iter_mut() {
             case.as_object_mut().unwrap().remove("fixed");
@@ -5097,7 +4855,9 @@ mod tests {
         c["expected"] = cases[0]["expected"].clone();
         c["contrast"] = json!({"condition":"设置 MALLOC_CONF=muzzy:0","observe":"直接归还系统",
             "case_id":cases[1]["case_id"],"expected":cases[1]["expected"]});
-        let route: Route = serde_json::from_value(saved).unwrap();
+        let restored: Route = serde_json::from_value(saved).unwrap();
+        assert!(!restored.groups[0].has_fixed_pair());
+        let route: Route = serde_json::from_value(pinned).unwrap();
         let group = &route.groups[0];
         let mut a: Article = serde_json::from_value(raw).unwrap();
         let issue = group.check_contrast(&a).unwrap_err().unwrap();
@@ -5270,7 +5030,7 @@ mod tests {
         let cwd = dir.path();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut group = profile.groups.into_iter().find(|g| g.has_fixed_pair()).unwrap();
         group.terms = vec!["main".into()];
         group.requires = None;
@@ -6042,7 +5802,7 @@ mod tests {
         .unwrap();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut group = profile
             .groups
             .into_iter()
@@ -6240,7 +6000,7 @@ mod tests {
         let cwd = dir.path();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut comparison = profile
             .groups
             .into_iter()
@@ -6346,7 +6106,7 @@ mod tests {
         .unwrap();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut group = profile
             .groups
             .into_iter()
@@ -6434,7 +6194,7 @@ mod tests {
         let cwd = dir.path();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut comparison = profile
             .groups
             .into_iter()
@@ -6567,7 +6327,7 @@ mod tests {
         ]).unwrap();
         let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
         let profile: Profile =
-            toml::from_str(include_str!("../../../config/code2book/jemalloc.toml")).unwrap();
+            toml::from_str(include_str!("../../tests/fixtures/legacy_book.toml")).unwrap();
         let mut group = profile.groups.into_iter().find(Group::has_fixed_pair).unwrap();
         group.terms = vec!["main".into()];
         group.compare = Some("main".into());

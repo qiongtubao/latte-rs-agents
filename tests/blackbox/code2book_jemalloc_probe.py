@@ -175,7 +175,7 @@ def run(root, tmp):
             raise AssertionError(f"{conf or 'default'}\n{result.stdout}")
         print("PASS", conf or "default", *stats, hits)
 
-    profile = Path(__file__).resolve().parents[2] / "config/code2book/jemalloc.toml"
+    profile = Path(__file__).resolve().parents[2] / "latte-agent-core/tests/fixtures/legacy_book.toml"
     groups = tomllib.loads(profile.read_text())["groups"]
     cases = {}
     for group in groups:

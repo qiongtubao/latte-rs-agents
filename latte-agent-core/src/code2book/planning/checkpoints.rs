@@ -34,66 +34,6 @@ pub(super) struct Checkpoint {
     observe: String,
 }
 
-impl Checkpoint {
-    pub(super) fn statement_owners(&self) -> impl Iterator<Item = &str> {
-        self.statements.iter().map(|[name, _]| name.as_str())
-    }
-
-    pub(super) fn edges(&self) -> impl Iterator<Item = &[String; 2]> {
-        self.lead.iter().chain(&self.calls)
-    }
-}
-
-pub(super) fn resolve_paths(
-    route: &mut Route,
-    nodes: &[Node],
-    names: &BTreeMap<&str, Vec<usize>>,
-    sources: &BTreeMap<&String, String>,
-) -> Result<(), String> {
-    if route.checkpoints.is_empty() {
-        return Ok(());
-    }
-    let groups = blueprint::default_groups(route).ok_or("默认路径入口不唯一")?;
-    let mut exits = blueprint::exits(&groups, false);
-    for c in &mut route.checkpoints {
-        // An out-parameter assignment is not a call edge. Locate it once
-        // inside its unique pinned definition, never in the working tree.
-        c.sites.clear();
-        for [symbol, statement] in &c.statements {
-            let Some([id]) = names.get(symbol.as_str()).map(Vec::as_slice) else {
-                return Err(format!("{} 缺少唯一函数 {symbol}", c.key));
-            };
-            let n = &nodes[*id];
-            let raw = sources.get(&n.path).ok_or("缺少固定版本源码")?;
-            let mut lines = raw.lines().enumerate().take(n.end).skip(n.start - 1)
-                .filter(|(_, line)| line.trim() == statement.trim());
-            let (Some((index, _)), None) = (lines.next(), lines.next()) else {
-                return Err(format!("{} 无法唯一定位 {symbol} 中的 {statement}", c.key));
-            };
-            c.sites.push(Source {
-                path: n.path.clone(), symbol: symbol.clone(), start: index + 1, end: index + 1,
-                definition: Some(Definition { start: n.start, end: n.end }),
-            });
-        }
-        if c.calls.is_empty() {
-            let (Some([_, start]), Some(end)) = (&c.lead, &c.before) else {
-                return Err(format!("{} 缺少路径端点", c.key));
-            };
-            c.calls = inference::bridge(nodes, names, start, end)
-                .ok_or_else(|| format!("无法确认唯一短路径 {start} → {end}"))?;
-        }
-        if c.synthesis && c.after.is_empty() {
-            c.after = exits.iter().cloned().collect();
-        } else if c.result && !c.synthesis {
-            if let Some(original) = c.after.first() {
-                exits.remove(original);
-            }
-            exits.insert(c.key.clone());
-        }
-    }
-    Ok(())
-}
-
 pub(in crate::code2book) fn copy_guide(survey: &Survey) -> Vec<Value> {
     active(survey)
         .iter()
@@ -513,143 +453,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires LATTE_CHECKOUT pointing to a pinned jemalloc checkout"]
+    #[ignore = "requires LATTE_CHECKOUT pointing to a local repository"]
     fn pinned_default_operation() {
         let path = std::env::var("LATTE_CHECKOUT").unwrap();
-        let cwd = Path::new(&path);
-        let raw = survey_pinned(cwd, "").unwrap();
+        let raw = survey_pinned(Path::new(&path), "").unwrap();
         let survey: Survey = decode(&raw).unwrap();
-        let (prompt, decoder) = records::graph_planner(cwd, &raw).unwrap();
-        let guide: Vec<Value> = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
-        let rows = guide.iter().enumerate().map(|(i,r)| json!({"record":r["record"],"title":format!("检查第{i}步"),"text":format!("第{i}步有哪些结果？")})).collect::<Vec<_>>();
-        let mut draft = records::Draft::start(cwd, &decoder(&rows).unwrap().to_string(), &raw)
-            .unwrap()
-            .unwrap();
-        assert!(draft.advance_fixed().unwrap());
-        let mut outline: Outline = decode(&draft.finish().unwrap()).unwrap();
-        validate_outline(cwd, &survey, &mut outline, &EvidenceInventory::default()).unwrap();
-        check(&survey, &outline).unwrap();
-        let result = outline_articles(&outline).last().unwrap();
-        let code = excerpt(cwd, &survey.revision, &result.source).unwrap();
-        assert!(code.iter().any(|line| line.contains("return ret;")));
-        assert_eq!(outline_articles(&outline).count(), 16);
-        assert_eq!(
-            outline.parts[0]
-                .chapters
-                .iter()
-                .map(|ch| ch.articles.len())
-                .collect::<Vec<_>>(),
-            [3, 7, 5, 1]
-        );
-        let before = encode(&outline).unwrap();
-        let mut reordered: Outline = decode(&before).unwrap();
-        reordered.parts[0].chapters[0].articles[2].title = "2.9　观察点".into();
-        number_titles(&survey, &mut reordered);
-        assert_eq!(reordered.parts[0].chapters[0].articles[2].title, "1.3　观察点");
-        number_titles(&survey, &mut outline);
-        assert_eq!(before, encode(&outline).unwrap());
-        let keys = outline.parts[0].chapters[2].articles.iter().map(|a| a.key.as_str()).collect::<Vec<_>>();
-        assert_eq!(keys, ["lesson-7", "lesson-8", "lesson-9", "fresh-slab", "lesson-10"]);
-        let result = outline_articles(&outline).last().unwrap();
-        let page = |key: &str| outline_articles(&outline).find(|a| a.key == key).unwrap();
-        assert!(page("refill-return").writing_dependencies().contains(&"refill-retry".into()));
-        assert!(result.writing_dependencies().contains(&"return-handoff".into()));
-        assert!(handoffs(&survey, &outline)[&result.key].contains(&"return-handoff".into()));
-        for (key, text) in [("refill-retry", "goto label_refill;"),
-                            ("return-handoff", "*dopts->result = allocation;"),
-                            ("return-handoff", "return ret;")] {
-            assert!(sources(page(key)).any(|src| excerpt(cwd, &survey.revision, src).unwrap()
-                .iter().any(|line| line.trim() == text)), "{key}: {text}");
-        }
-        assert!(sources(page("fresh-slab")).any(|src| excerpt(cwd, &survey.revision, src).unwrap()
-            .iter().any(|line| line.contains("arena_slab_dalloc("))));
-        for kind in ["experiment", "slab-order", "input", "statement"] {
-            let mut bad: Outline = decode(&encode(&outline).unwrap()).unwrap();
-            let rows = &mut bad.parts[0].chapters;
-            match kind {
-                "slab-order" => rows[2].articles.iter_mut().find(|a| a.key == "fresh-slab")
-                    .unwrap().coverage.as_mut().unwrap().observe = "先清空指针再安装新 slab".into(),
-                "experiment" => rows[3].articles[0].coverage.as_mut().unwrap().observe =
-                    "仅核对同一函数内部的指针".into(),
-                "input" => rows[3].articles[0].write_after.as_mut().unwrap()
-                    .retain(|k| k != "return-handoff"),
-                _ => rows[1].articles.last_mut().unwrap().supporting_sources
-                    .retain(|s| s.symbol != "imalloc_body"),
-            }
-            assert!(validate(&survey, &bad).is_err(), "{kind}");
-        }
-        let book: Book = serde_json::from_value(json!({
-            "schema_version":1, "revision":survey.revision, "format":"md", "outline":outline
-        })).unwrap();
-        let tree: Value = decode(&tasks(cwd, "replay", &book).unwrap()).unwrap();
-        let rows = tree["tasks"][0]["subtasks"].as_array().unwrap().iter()
-            .flat_map(|ch| ch["subtasks"].as_array().unwrap()).collect::<Vec<_>>();
-        assert_eq!(rows.len(), 16);
-        assert_eq!(rows.iter().map(|row| row["depends_on"].as_array().unwrap().len()).sum::<usize>(), 12);
-        assert!(rows.last().unwrap()["depends_on"].as_array().unwrap().iter()
-            .any(|title| title.as_str().unwrap().starts_with("[return-handoff]")));
-        // Replay the two long ranges from a failed revision against the
-        // real graph. The original call remains primary and the reviewer
-        // receives the full prefix and helper body from the same commit.
-        let original = encode(&outline).unwrap();
-        let receipt = json!({"status":"revise","reason":"补充证据","scope":["refill-return"],
-            "issues":[{"target":"articles.refill-return.supporting_sources","requirement":"核对补货调用的返回值"}]});
-        let (review, _) = parse_review(&receipt.to_string(), &original, None).unwrap();
-        let patch = json!({"articles":[{"key":"refill-return",
-            "source":{"path":"src/arena.c","symbol":"arena_cache_bin_fill_small","start":1338,"end":1402},
-            "supporting_sources":[
-                {"path":"src/arena.c","symbol":"arena_slab_reg_alloc_batch","start":437,"end":452},
-                {"path":"src/arena.c","symbol":"arena_cache_bin_fill_small","start":1454,"end":1477},
-                {"path":"src/tcache.c","symbol":"tcache_alloc_small_hard","start":228,"end":244},
-                {"path":"include/jemalloc/internal/cache_bin.h","symbol":"cache_bin_finish_fill","start":581,"end":591},
-                {"path":"include/jemalloc/internal/cache_bin.h","symbol":"cache_bin_alloc_impl","start":347,"end":391}
-            ]}]});
-        let apply = |patch: &Value| review.apply(cwd, &original, &raw, &patch.to_string(),
-            &EvidenceInventory::default(), None);
-        let revised = apply(&patch).unwrap();
-        let updated: Outline = decode(&revised).unwrap();
-        let a = outline_articles(&updated).find(|a| a.key == "refill-return").unwrap();
-        assert_eq!((a.source.start, a.source.end), (1379, 1402));
-        let mut evidence = BTreeMap::new();
-        seed_revised_evidence(cwd, &survey.revision, &revised, None, &mut evidence).unwrap();
-        let pages = evidence["$supplemental"]["refill-return"].as_array().unwrap();
-        assert_eq!(pages.len(), 4);
-        for (symbol, start, end) in [("arena_cache_bin_fill_small", 1338, 1378),
-                                     ("cache_bin_alloc_impl", 347, 391)] {
-            let lines = pages.iter().filter(|p| p["source"]["symbol"] == symbol)
-                .flat_map(|p| {
-                    let s: Source = serde_json::from_value(p["source"].clone()).unwrap();
-                    assert!(validate_citation_range(&s).is_ok());
-                    assert_eq!(p["code"], json!(excerpt(cwd, &survey.revision, &s).unwrap()));
-                    s.start..=s.end
-                }).collect::<Vec<_>>();
-            assert_eq!(lines, (start..=end).collect::<Vec<_>>());
-        }
-        let mut crossed = patch.clone();
-        crossed["articles"][0]["source"]["start"] = json!(1324);
-        assert!(apply(&crossed).is_err());
-        let receipt = json!({"status":"revise","reason":"核实入口","scope":["lesson-1"],
-            "issues":[{"target":"articles.lesson-1.supporting_sources","requirement":"补充回调签名"}]});
-        let (review, _) = parse_review(&receipt.to_string(), &original, None).unwrap();
-        let entry = json!({"articles":[{"key":"lesson-1",
-            "source":{"path":"src/jemalloc.c","symbol":"je_malloc","start":2786,"end":2818},
-            "add_sources":[
-                {"path":"src/jemalloc.c","symbol":"malloc_default","start":2698,"end":2711},
-                {"path":"src/jemalloc.c","symbol":"je_malloc","start":2819,"end":2822}
-            ]}]});
-        let revised = review.apply(cwd, &original, &raw, &entry.to_string(),
-            &EvidenceInventory::default(), None).unwrap();
-        let updated: Outline = decode(&revised).unwrap();
-        assert_eq!(pinned_entry(&survey, &updated), Some("lesson-1"));
-        let removed = outline.parts[0].chapters[0].articles[2]
-            .supporting_sources
-            .pop()
-            .unwrap();
-        assert!(validate(&survey, &outline).is_err());
-        outline.parts[0].chapters[0].articles[2]
-            .supporting_sources
-            .push(removed);
-        outline.parts[0].chapters.last_mut().unwrap().articles[0].write_after = Some(vec![]);
-        assert!(check(&survey, &outline).is_err());
+        let route = survey.route.as_ref().unwrap();
+        assert!(route.probes.is_empty() && route.checkpoints.is_empty());
+        assert!(route.groups.is_empty() || route.inferred);
+        assert!(indexed_definitions(&survey).values().flatten().any(|(_, def)| {
+            def["calls"].as_array().is_some_and(|calls| !calls.is_empty())
+        }));
     }
 }

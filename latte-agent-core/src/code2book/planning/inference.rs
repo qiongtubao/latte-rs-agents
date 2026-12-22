@@ -35,6 +35,24 @@ fn opposite_arms(cwd: &Path, revision: &str, node: &Node, targets: &[String]) ->
         .then_some(())
 }
 
+// Keep examples and tests available for explicit topics without allowing
+// their entry points to displace the library under study.
+pub(super) fn production(path: &str) -> bool {
+    !path.split('/').any(|p| {
+        matches!(
+            p,
+            "test"
+                | "tests"
+                | "fixtures"
+                | "examples"
+                | "scripts"
+                | "bindings"
+                | "bench"
+                | "benches"
+        )
+    }) && !path.ends_with("_test.go")
+}
+
 pub(super) fn discover(
     cwd: &Path,
     revision: &str,
@@ -45,14 +63,38 @@ pub(super) fn discover(
         [i] => Some(*i),
         _ => None,
     };
-    let entry = unique("main")?;
+    let entry = match names.get("main") {
+        Some(_) => unique("main").filter(|&i| production(&nodes[i].path))?,
+        None => {
+            // A library with a single connected entry can be handled like
+            // an executable. Ambiguous roots stay in the evidence planner.
+            let called: BTreeSet<_> = nodes
+                .iter()
+                .filter(|n| production(&n.path))
+                .flat_map(|n| n.calls.iter().map(|(_, name)| name.as_str()))
+                .collect();
+            let mut roots = nodes.iter().filter(|n| {
+                production(&n.path)
+                    && !called.contains(n.name.as_str())
+                    && n.calls
+                        .iter()
+                        .any(|(_, name)| names.contains_key(name.as_str()))
+            });
+            let first = unique(&roots.next()?.name)?;
+            if roots.next().is_some() {
+                return None;
+            }
+            first
+        }
+    };
     let mut queue = VecDeque::from([entry]);
     let mut seen = BTreeSet::new();
     let mut edges = Vec::new();
     let mut compare = None;
     while let Some(i) = queue.pop_front() {
         let n = &nodes[i];
-        if !seen.insert(i)
+        if !production(&n.path)
+            || !seen.insert(i)
             || seen.len() > 12
             || n.end - n.start >= MAX_EXCERPT
             || !identifier(&n.name)
@@ -79,11 +121,11 @@ pub(super) fn discover(
     }
     Some(Group {
         requires: None,
-        entry: Some("main".into()),
+        entry: Some(nodes[entry].name.clone()),
         compare: Some(compare?),
         experiment: None,
         cases: None,
-        terms: vec!["main".into()],
+        terms: vec![nodes[entry].name.clone()],
         edges,
     })
 }

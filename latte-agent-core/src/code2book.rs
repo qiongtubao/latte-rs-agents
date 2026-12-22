@@ -38,7 +38,7 @@ mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
 pub(crate) mod records;
-pub(crate) use planning::{gap_review, pending_gap_repair, upgrade_experiment_checkpoint};
+pub(crate) use planning::{gap_review, pending_gap_repair};
 
 const SCHEMA: u32 = 1;
 const MAX_SOURCE_FILES: usize = 6;
@@ -6592,7 +6592,7 @@ pub(crate) async fn execute(
                 if let Some(cases) = survey.route.as_ref().and_then(|r| r.review_cases(article)) {
                     entry["experiment_cases"] = cases;
                     if let Some(path) = survey.route.as_ref().and_then(|route|
-                        route.experiment_context(cwd, &survey.revision, article, &mut context_remaining))
+                        route.experiment_context(cwd, &survey, article, &mut context_remaining))
                     {
                         entry["experiment_path"] = path;
                     }

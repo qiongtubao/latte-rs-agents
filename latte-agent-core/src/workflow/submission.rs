@@ -89,6 +89,49 @@ fn article_rejection(mut failure: Rejection, keys: &[String], value: &Value) -> 
     failure
 }
 
+// A single-article prose template uses flat strings, unlike a structural
+// article patch. Recover a strict subset of the staged fields only. The
+// caller must still check the entire result against the current template.
+fn merge_prose_delta(keys: &[String], prior: &Value, incoming: &Value) -> Option<Value> {
+    let [key] = keys else { return None };
+    fn fields<'a>(key: &str, value: &'a Value) -> Option<&'a serde_json::Map<String, Value>> {
+        let obj = value.as_object()?;
+        let row = if obj.len() == 1 && obj.contains_key("articles") {
+            let [row] = value["articles"].as_array()?.as_slice() else {
+                return None;
+            };
+            if row["key"].as_str()? != key {
+                return None;
+            }
+            row.as_object()?
+        } else if obj.len() == 1 && obj.get(key).is_some_and(Value::is_object) {
+            obj[key].as_object()?
+        } else {
+            obj
+        };
+        row.iter()
+            .all(|(name, v)| match name.as_str() {
+                "key" => v.as_str() == Some(key),
+                "title" | "question" | "condition" | "observe" | "contrast_condition"
+                | "contrast_observe" => v.is_string(),
+                _ => false,
+            })
+            .then_some(row)
+    }
+    let mut merged = fields(key, prior)?.clone();
+    merged.remove("key");
+    let mut changes = fields(key, incoming)?.clone();
+    changes.remove("key");
+    if changes.is_empty()
+        || changes.len() >= merged.len()
+        || changes.keys().any(|k| !merged.contains_key(k))
+    {
+        return None;
+    }
+    merged.extend(changes);
+    Some(Value::Object(merged))
+}
+
 // A scoped reviewer may receive one complete article patch per line.
 // Accept only distinct in-scope keys and no sibling operations. Stage and
 // validate the combined result once, so a bad line cannot partially apply.
@@ -682,6 +725,15 @@ impl Session {
         }
         if patch.is_none() {
             if let (Some(keys), Some(incoming)) = (&self.correction_keys, &mut value) {
+                if let Some(merged) = self.candidate.value.as_ref()
+                    .and_then(|prior| merge_prose_delta(keys, prior, incoming))
+                    // Validate the reconstructed candidate below, so a failed
+                    // correction reports its actual defect, not missing fields.
+                    .filter(|_| self.extra.as_ref().is_some_and(|check| check(&text).is_err()))
+                {
+                    text = merged.to_string();
+                    *incoming = merged;
+                }
                 if crate::code2book::records::nest_coverage(incoming) {
                     text = incoming.to_string();
                 }
@@ -1340,6 +1392,31 @@ mod tests {
         let both = json!({"articles":[{"key":"entry","supporting_sources":[2],"add_sources":[3]}]});
         let merged = output.candidate.merge_article_correction(&keys,&both).unwrap();
         assert_eq!(merged["articles"][0]["add_sources"],json!([3]));
+    }
+
+    #[test]
+    fn short_title_correction_preserves_the_other_prose_slots() {
+        let keys = vec!["entry".to_string()];
+        let original = json!({"title":"too long","question":"why","condition":"start","observe":"end"});
+        for delta in [json!({"title":"ok"}), json!({"articles":[{"key":"entry","title":"ok"}]})] {
+            let mut output = session("");
+            output.correction_keys = Some(keys.clone());
+            output.extra = Some(Arc::new(|text| {
+                let v: Value = serde_json::from_str(text).unwrap();
+                if v != json!({"title":"ok","question":"why","condition":"start","observe":"end"}) {
+                    return Err("invalid template".to_string().into());
+                }
+                Ok(())
+            }));
+            assert!(output.submit(&original.to_string(), false).is_err());
+            assert!(output.submit(r#"{"title":"still too long"}"#, false).is_err());
+            assert_eq!(output.candidate.value.as_ref().unwrap()["question"], "why");
+            assert!(output.submit(&delta.to_string(), false).is_ok());
+        }
+        for bad in [json!({"key":"other","title":"ok"}), json!({"source":"fake"}),
+                    json!({"title":null}), json!({"contrast_condition":"unexpected"})] {
+            assert!(merge_prose_delta(&keys, &original, &bad).is_none());
+        }
     }
 
     #[test]

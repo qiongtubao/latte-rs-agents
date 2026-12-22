@@ -12999,27 +12999,6 @@ async fn run_workflow_inner_report(
                 }
             }
         }
-        if !uses_dag && wf.name == "book_outline"
-            && wf.steps.iter().map(|s| s.id.as_str()).eq(["survey", "draft", "check", "review_evidence", "review", "save"])
-            && matches!(wf.steps[0].book_action, Some(crate::code2book::Action::Survey))
-            && state.output("outline_link").is_none()
-            && state.pending_invalidation.is_empty()
-        {
-            if let Some((survey, draft)) = state.output("survey").zip(state.output("outline_draft"))
-                .filter(|(_, draft)| !state.output("outline_review")
-                    .and_then(|v| crate::code2book::outline_review_for(draft, v))
-                    .is_some_and(|review| review.complete_for(draft)))
-                .and_then(|(raw, draft)| crate::code2book::upgrade_experiment_checkpoint(&ctx.cwd, raw, draft))
-            {
-                state.reset_material_progress();
-                state.rework_routes.clear();
-                state.completed.push(("survey".into(), Some("survey".into()), survey));
-                state.completed.push(("draft".into(), Some("outline_draft".into()), draft));
-                let _ = ctx.event_tx.send(ChatEvent::Status {
-                    message: "已更新旧版固定实验，保留原大纲并重新校验和审阅".into(),
-                });
-            }
-        }
         if !uses_dag && wf.name == crate::code2book::ARTICLE_WORKFLOW
             && matches!(wf.steps.first().and_then(|s| s.book_action), Some(crate::code2book::Action::LoadArticle))
             && state.output("published_article").is_none()
