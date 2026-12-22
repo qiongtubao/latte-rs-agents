@@ -289,6 +289,22 @@ pub(super) struct Deferred {
     pub(super) line: usize,
     pub(super) callee: String,
     pub(super) reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forwarded: Option<Forwarded>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Forwarded {
+    via: Vec<Source>,
+    target: String,
+}
+
+impl Deferred {
+    // Keep caller, line and callee as a real edge even when a lesson
+    // further down this path is the unit of scheduling.
+    fn target(&self) -> &str {
+        self.forwarded.as_ref().map_or(&self.callee, |p| &p.target)
+    }
 }
 
 /// A definition to inspect in a later batch, not an accepted lesson.
@@ -302,6 +318,8 @@ pub(super) struct Pending {
     pub(super) callers: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) state_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    via: Vec<Source>,
 }
 
 fn owners(route: &Route) -> impl Iterator<Item = &Lesson> {
@@ -316,6 +334,7 @@ pub(super) fn advance(
 ) -> Result<(), String> {
     let scope = book.source_scope.ok_or("缺少上卷范围")?;
     if scope.volume != route.volume
+        || scope.forwarded != route.forwarded
         || scope.scanned_files != route.scanned
         || route.skipped_files != 0
         || scope.pending_definitions != route.pending_definitions
@@ -336,7 +355,10 @@ pub(super) fn advance(
     }
     // Older policies discarded non-branching targets. Revisit only
     // replayed edges, never an edge supplied by the saved model output.
-    if !matches!(route.frontier_policy, Some(FrontierPolicy::PointerStores)) {
+    if !matches!(
+        route.frontier_policy,
+        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
+    ) {
         route.legacy_calls.extend(
             route
                 .deferred_calls
@@ -345,11 +367,21 @@ pub(super) fn advance(
                 .cloned(),
         );
     }
+    if !matches!(route.frontier_policy, Some(FrontierPolicy::ForwardingPaths)) {
+        route.layouts.legacy.extend(
+            route
+                .deferred_calls
+                .iter()
+                .filter(|d| d.reason == "non_branching")
+                .cloned(),
+        );
+    }
+    route.forwarded.clear();
     route.deferred_calls.retain(|d| {
         route
             .pending_definitions
             .iter()
-            .any(|p| p.symbol == d.callee)
+            .any(|p| p.symbol == d.target())
     });
     route.pending_definitions.clear();
     route.followup_start = None;
@@ -369,11 +401,11 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
         // A deeper call may have been deferred before a shallower path
         // admitted the same definition in the current pass.
         if !matches!(call.reason.as_str(), "budget" | "depth")
-            || owners(route).any(|l| l.source.symbol == call.callee)
+            || owners(route).any(|l| l.source.symbol == call.target())
         {
             continue;
         }
-        let Some(&[index]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
+        let Some(&[index]) = by_name.get(call.target()).map(Vec::as_slice) else {
             continue;
         };
         let node = &nodes[index];
@@ -392,9 +424,14 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
                     start: node.start,
                     end: node.end,
                     callers: vec![],
+                    via: call
+                        .forwarded
+                        .as_ref()
+                        .map(|p| p.via.clone())
+                        .unwrap_or_default(),
                     state_only: matches!(
                         route.frontier_policy,
-                        Some(FrontierPolicy::PointerStores)
+                        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
                     ) && route.layouts.stores.contains_key(&index),
                 },
             )
@@ -510,7 +547,7 @@ fn value_calls(
             .entry(path.clone())
             .or_insert_with(|| value_sites(path, sources).unwrap_or_default());
         if sites.contains(&(call.line, call.callee.clone())) {
-            used.insert(call.callee.clone());
+            used.insert(call.target().to_owned());
         }
     }
     used
@@ -550,6 +587,8 @@ fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<
 pub(super) struct Layouts {
     files: BTreeSet<String>,
     stores: BTreeMap<usize, Vec<Span>>,
+    forwards: BTreeMap<usize, String>,
+    legacy: Vec<Deferred>,
     bodies: BTreeMap<usize, Result<Vec<Span>, &'static str>>,
 }
 
@@ -580,6 +619,13 @@ impl Layouts {
                     {
                         self.stores.insert(id, body);
                     }
+                    if lang == "c" && site.end - site.start < MAX_EXCERPT {
+                        if let Some(name) =
+                            site.syntax_node(&tree).and_then(|f| direct_forward(f, raw))
+                        {
+                            self.forwards.insert(id, name.to_owned());
+                        }
+                    }
                     Err("non_branching")
                 }
                 Some(body) if body.len() >= MAX_BOOK_ARTICLES => Err("exceeds_volume"),
@@ -591,13 +637,157 @@ impl Layouts {
     }
 }
 
+// A single direct call, with or without a returned value. Checking
+// the call index separately excludes nested calls in the arguments.
+fn direct_forward<'a>(function: tree_sitter::Node<'_>, raw: &'a str) -> Option<&'a str> {
+    let body = function.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut stmts = body.named_children(&mut cursor).filter(|s| !s.is_extra());
+    let stmt = stmts.next()?;
+    if stmts.next().is_some() || !matches!(stmt.kind(), "return_statement" | "expression_statement")
+    {
+        return None;
+    }
+    let expr = stmt.named_child(0)?;
+    if expr.kind() != "call_expression" {
+        return None;
+    }
+    let name = expr.child_by_field_name("function")?;
+    if name.kind() != "identifier" {
+        return None;
+    }
+    // A computed argument can hide a write, a conditional or a nested
+    // macro call. Treat only simple forwarding and literal policy flags
+    // as transparent; the symbol index must also have one direct call.
+    let args = expr.child_by_field_name("arguments")?;
+    if args.named_children(&mut args.walk()).any(|arg| {
+        !arg.is_extra()
+            && !matches!(
+                arg.kind(),
+                "identifier" | "number_literal" | "char_literal" | "true" | "false" | "null"
+            )
+    }) {
+        return None;
+    }
+    Some(&raw[name.byte_range()])
+}
+
+impl Layouts {
+    fn ensure(
+        &mut self,
+        path: &str,
+        by_name: &BTreeMap<&str, Vec<usize>>,
+        sources: &mut index::Sources<'_>,
+    ) -> Result<(), String> {
+        if self.files.insert(path.to_owned()) {
+            let raw = sources
+                .read(path)
+                .map_err(|why| format!("读取候选源码 {path} 失败，{why}"))?;
+            self.index_file(path, raw, by_name)?;
+        }
+        Ok(())
+    }
+
+    fn trace(
+        &mut self,
+        first: &str,
+        nodes: &[Node],
+        by_name: &BTreeMap<&str, Vec<usize>>,
+        sources: &mut index::Sources<'_>,
+    ) -> Result<Option<Forwarded>, String> {
+        let mut via = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut next = first;
+        while let Some(&[id]) = by_name.get(next).map(Vec::as_slice) {
+            let n = &nodes[id];
+            if !seen.insert(id)
+                || !inference::production(&n.path)
+                || graph_language(&n.path)? != "c"
+            {
+                break;
+            }
+            self.ensure(&n.path, by_name, sources)?;
+            if self.stores.contains_key(&id) || self.bodies.get(&id).is_some_and(Result::is_ok) {
+                return Ok((!via.is_empty()).then(|| Forwarded {
+                    via,
+                    target: n.name.clone(),
+                }));
+            }
+            // Reserve a window for the terminal definition's continuation.
+            if via.len() >= MAX_SUPPORTING_SOURCES - 1 {
+                break;
+            }
+            let [(_, callee)] = n.calls.as_slice() else {
+                break;
+            };
+            if self.forwards.get(&id) != Some(callee) {
+                break;
+            }
+            via.push(Source {
+                path: n.path.clone(),
+                symbol: n.name.clone(),
+                start: n.start,
+                end: n.end,
+                definition: Some(Definition {
+                    start: n.start,
+                    end: n.end,
+                }),
+            });
+            next = callee;
+        }
+        Ok(None)
+    }
+}
+
+fn follow_paths(
+    route: &mut Route,
+    nodes: &[Node],
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    sources: &mut index::Sources<'_>,
+) -> Result<(), String> {
+    let mut reserved: BTreeSet<_> = owners(route).map(|l| l.source.symbol.clone()).collect();
+    reserved.extend(
+        route
+            .deferred_calls
+            .iter()
+            .filter(|d| matches!(d.reason.as_str(), "budget" | "depth"))
+            .map(|d| d.target().to_owned()),
+    );
+    let current = route.deferred_calls.len();
+    route.deferred_calls.append(&mut route.layouts.legacy);
+    for i in 0..route.deferred_calls.len() {
+        let call = &route.deferred_calls[i];
+        if call.reason != "non_branching" || !owners(route).any(|l| l.owns(&call.caller, call.line))
+        {
+            continue;
+        }
+        let Some(path) = route.layouts.trace(&call.callee, nodes, by_name, sources)? else {
+            continue;
+        };
+        if !reserved.insert(path.target.clone()) {
+            continue;
+        }
+        let call = &mut route.deferred_calls[i];
+        call.forwarded = Some(path);
+        call.reason = "depth".into();
+    }
+    let recovered = route.deferred_calls.split_off(current);
+    route
+        .deferred_calls
+        .extend(recovered.into_iter().filter(|d| d.forwarded.is_some()));
+    Ok(())
+}
+
 fn classify(
     route: &mut Route,
     nodes: &[Node],
     by_name: &BTreeMap<&str, Vec<usize>>,
     sources: &mut index::Sources<'_>,
 ) -> Result<(), String> {
-    let include_stores = matches!(route.frontier_policy, Some(FrontierPolicy::PointerStores));
+    let include_stores = matches!(
+        route.frontier_policy,
+        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
+    );
     let current = route.deferred_calls.len();
     if include_stores {
         route.deferred_calls.append(&mut route.legacy_calls);
@@ -608,16 +798,11 @@ fn classify(
         {
             continue;
         }
-        let Some(&[id]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
+        let Some(&[id]) = by_name.get(call.target()).map(Vec::as_slice) else {
             continue;
         };
         let path = &nodes[id].path;
-        if route.layouts.files.insert(path.clone()) {
-            let raw = sources
-                .read(path)
-                .map_err(|why| format!("读取候选源码 {path} 失败，{why}"))?;
-            route.layouts.index_file(path, raw, by_name)?;
-        }
+        route.layouts.ensure(path, by_name, sources)?;
         match route.layouts.bodies.get(&id) {
             Some(Ok(_)) => {}
             Some(Err(_)) if include_stores && route.layouts.stores.contains_key(&id) => {
@@ -644,6 +829,11 @@ fn classify(
                     && !covered.contains(&d.callee)
                     && seen.insert((d.caller.clone(), d.callee.clone()))
             }));
+    }
+    if route.skipped_files == 0
+        && matches!(route.frontier_policy, Some(FrontierPolicy::ForwardingPaths))
+    {
+        follow_paths(route, nodes, by_name, sources)?;
     }
     Ok(())
 }
@@ -745,7 +935,7 @@ fn schedule_followup(
                 };
                 frontier.rejected.insert(j, reason);
                 for call in &mut route.deferred_calls {
-                    if call.callee == candidate.symbol
+                    if call.target() == candidate.symbol
                         && matches!(call.reason.as_str(), "budget" | "depth")
                     {
                         call.reason = reason.into();
@@ -755,8 +945,19 @@ fn schedule_followup(
             }
         };
         for call in &route.deferred_calls {
-            if call.callee == candidate.symbol {
+            if call.target() == candidate.symbol {
                 connections.insert([call.caller.clone(), call.callee.clone()]);
+                if let Some(path) = &call.forwarded {
+                    for (from, to) in path.via.iter().zip(
+                        path.via
+                            .iter()
+                            .skip(1)
+                            .map(|s| &s.symbol)
+                            .chain([&path.target]),
+                    ) {
+                        connections.insert([from.symbol.clone(), to.clone()]);
+                    }
+                }
             }
         }
         let (external, mut local): (Vec<_>, Vec<_>) =
@@ -787,7 +988,15 @@ fn schedule_followup(
             }
         }
         *chapter += 1;
+        let first = route.operation.len();
         append_definition(route, node, *chapter, local, body);
+        if !candidate.via.is_empty() {
+            let lesson = &mut route.operation[first];
+            lesson
+                .supporting_sources
+                .extend(candidate.via.iter().cloned());
+            route.forwarded.insert(lesson.key.clone(), candidate.via);
+        }
         admitted.push(j);
     }
     if start > 0 && !admitted.is_empty() {
@@ -862,6 +1071,7 @@ pub(super) fn expand(
                 line: *line,
                 callee: name.clone(),
                 reason: reason.into(),
+                forwarded: None,
             };
             let Some(&[j]) = by_name.get(name.as_str()).map(Vec::as_slice) else {
                 route.deferred_calls.push(defer("unresolved_or_ambiguous"));
@@ -947,9 +1157,12 @@ pub(super) fn expand(
         }
         stack.extend(children.into_iter().rev());
     }
-    route
-        .deferred_calls
-        .retain(|d| !route.operation.iter().any(|l| l.source.symbol == d.callee));
+    route.deferred_calls.retain(|d| {
+        !route
+            .operation
+            .iter()
+            .any(|l| l.source.symbol == d.target())
+    });
     route.pending_definitions = pending(route, nodes, by_name);
     route.frontier_stop = if route.pending_definitions.is_empty() {
         None
@@ -977,6 +1190,12 @@ pub(super) fn expand(
         }
     }
     if route.skipped_files == 0 {
+        for source in route.forwarded.values().flatten() {
+            let j = by_name[source.symbol.as_str()][0];
+            if !pinned.contains(&j) {
+                pinned.push(j);
+            }
+        }
         attach_forwarders(route, nodes, by_name, sources, &mut pinned);
     }
     for lesson in &mut route.operation {
@@ -1107,18 +1326,26 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
     let lessons = active(survey);
     let entry = &lessons.first()?.source.symbol;
     let dispatch = &lessons.get(1)?.source.symbol;
-    let volume = survey.route.as_ref()?.volume.as_ref();
+    let route = survey.route.as_ref()?;
+    let volume = route.volume.as_ref();
+    let direct = route
+        .forwarded
+        .get(&lessons[1].key)
+        .and_then(|v| v.first())
+        .map_or(dispatch, |s| &s.symbol);
     // A continuation can enter a void function. The result stage may
     // belong to a different definition later in the volume.
     let (title, promise) = if let Some(v) = volume {
         (
             format!("第 {} 卷 · 从 {entry} 追踪 {dispatch} 的分支", v.number),
-            format!("从 {entry} 的调用点找出传给 {dispatch} 的实参，对照不同输入解释分支选择，并在各篇源码中核对可观察的结果。"),
+            format!("从 {entry} 的调用点找出传给 {direct} 的实参，对照不同输入解释分支选择，并在各篇源码中核对可观察的结果。"),
         )
     } else {
         (
             format!("从 {entry} 到 {dispatch} 的分支与返回"),
-            format!("从 {entry} 的调用点出发，能对照不同输入，解释 {dispatch} 的分支条件和返回路径。"),
+            format!(
+                "从 {entry} 的调用点出发，能对照不同输入，解释 {dispatch} 的分支条件和返回路径。"
+            ),
         )
     };
     let mut rows = vec![
@@ -1174,8 +1401,8 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
         if lesson.key == lessons[0].key {
             let (title, question) = if volume.is_some() {
                 (
-                    format!("{entry} 如何调用 {dispatch}"),
-                    format!("{entry} 在何处调用 {dispatch}，传入哪些实参？"),
+                    format!("{entry} 如何调用 {direct}"),
+                    format!("{entry} 在何处调用 {direct}，传入哪些实参？"),
                 )
             } else {
                 (

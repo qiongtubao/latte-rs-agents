@@ -140,6 +140,7 @@ enum FrontierStop {
 enum FrontierPolicy {
     WholeDefinitions,
     PointerStores,
+    ForwardingPaths,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -156,6 +157,8 @@ pub(super) struct Route {
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forwarded: BTreeMap<String, Vec<Source>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier_policy: Option<FrontierPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +196,8 @@ pub(super) struct SourceScope {
     deferred_calls: Vec<operation::Deferred>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_definitions: Vec<operation::Pending>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forwarded: BTreeMap<String, Vec<Source>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier_policy: Option<FrontierPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +236,7 @@ impl SourceScope {
             planned_symbols: operation::symbols_in_plan(survey),
             deferred_calls: route.deferred_calls.clone(),
             pending_definitions: route.pending_definitions.clone(),
+            forwarded: route.forwarded.clone(),
             frontier_policy: route.frontier_policy,
             followup_start: route.followup_start,
             later_starts: route.later_starts.clone(),
@@ -245,6 +251,9 @@ impl SourceScope {
         );
         if let Some(v) = &self.volume {
             let _ = write!(summary, "第 {} 卷，接续 {}。", v.number, v.parent);
+        }
+        if !self.forwarded.is_empty() {
+            let _ = write!(summary, "其中 {} 篇沿转发路径定位实现，保留中间函数引文。", self.forwarded.len());
         }
         if self.frontier_policy.is_some() {
             for (reason, note) in [
@@ -926,9 +935,16 @@ pub(super) fn history(cwd: &Path, revision: &str, parent: Option<&str>) -> Resul
             return Err(format!("大纲 {id} 与当前固定源码版本不同，无法续卷"));
         }
         let scope = book.source_scope.as_ref()
-            .filter(|s| s.skipped_files == 0 && !s.pending_definitions.is_empty())
+            .filter(|s| s.skipped_files == 0)
             .ok_or_else(|| format!("大纲 {id} 缺少完整索引或没有待展开函数"))?;
-        if !scope.can_continue() {
+        // Explicit continuation can also revisit old books that had no
+        // remaining branch candidates before forwarding was supported.
+        let revisit = !matches!(scope.frontier_policy, Some(FrontierPolicy::ForwardingPaths))
+            && scope.deferred_calls.iter().any(|d| d.reason == "non_branching");
+        if !revisit && scope.pending_definitions.is_empty() {
+            return Err(format!("大纲 {id} 没有待展开函数"));
+        }
+        if !revisit && !scope.can_continue() {
             return Err(format!("大纲 {id} 仅余指针写入，缺少独立成卷所需的分支"));
         }
         next = scope.volume.as_ref().map(|v| v.parent.clone());
@@ -1110,7 +1126,7 @@ pub(super) fn discover(
         route.groups.clear();
     }
     if !route.operation.is_empty() || route.volume.is_some() {
-        route.frontier_policy = Some(FrontierPolicy::PointerStores);
+        route.frontier_policy = Some(FrontierPolicy::ForwardingPaths);
         let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections)?;
         if route.volume.is_some() && !route.operation.iter().any(|l| l.has_result()) {
             return Err("本轮未找到能完整容纳且覆盖返回路径的续卷，未生成新大纲".into());
@@ -3966,6 +3982,56 @@ int serve(int x) {{ return route(x, &recover); }}"#));
     }
 
     #[test]
+    fn forwarding_paths_cite_wrappers_without_inventing_direct_calls() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let code = r#"
+int choose(int x, int mode) { if (x && mode) return 7; return x; }
+int bridge(int x) { return choose(x, 1); }
+int relay(int x) { return bridge(x); }
+int alternate(int x) { return choose(x, 0); }
+void store(int *x) { *x = 3; }
+void pass(int *x) { store(x); }
+int not_reached(int x) { if (x) return 2; return 0; }
+int changes(int x) { return not_reached(++x); }
+int cycle_a(int x) { return cycle_b(x); }
+int cycle_b(int x) { return cycle_a(x); }
+int indirect(int x, int (*not_reached)(int)) { return not_reached(x); }
+int recover(int x) {
+    relay(x); alternate(x); pass(&x); changes(x); cycle_a(x);
+    return indirect(x, other);
+}
+int route(int x, int (*fallback)(int)) {
+    if (x < 0) return fallback(x);
+    return x;
+}
+int serve(int x) { return route(x, &recover); }"#;
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin wrappers", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        let plan = blueprint::compile(cwd, &survey).unwrap();
+        assert_eq!(scope.forwarded.len(), 2);
+        for (target, via) in [("choose", vec!["relay", "bridge"]), ("store", vec!["pass"])] {
+            let rows = plan.rows.iter().filter(|r| r["source"]["symbol"] == target).collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1);
+            let row = rows[0];
+            assert_eq!(row["after"], json!(["lesson-3"]));
+            assert_eq!(row["write_after"], row["after"]);
+            let chain = &scope.forwarded[row["key"].as_str().unwrap()];
+            assert_eq!(chain.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(), via);
+            assert_eq!(row["supporting_sources"], json!(chain));
+        }
+        for skipped in ["relay", "bridge", "alternate", "pass", "changes", "not_reached", "cycle_a", "cycle_b"] {
+            assert!(!scope.planned_symbols.contains(skipped), "{skipped}");
+        }
+        assert_eq!(raw, survey_pinned(cwd, "paths=lib.c").unwrap());
+    }
+
+    #[test]
     fn direct_parameter_stores_are_state_lessons_with_real_callers() {
         let dir = fixture();
         let cwd = dir.path();
@@ -4014,7 +4080,12 @@ int serve(int x) { return route(x, &recover); }"#;
         let cwd = dir.path();
         let mut code = String::from("int step50(int x) { if(x) return 1; return 0; }\n");
         for i in (0..50).rev() {
-            code.push_str(&format!("int step{i}(int x) {{ if(x) return step{}(x); return 0; }}\n", i+1));
+            if i == 20 {
+                code.push_str("int relay(int x) { return step21(x); }\n");
+                code.push_str("int step20(int x) { if(x) return relay(x); return 0; }\n");
+            } else {
+                code.push_str(&format!("int step{i}(int x) {{ if(x) return step{}(x); return 0; }}\n", i+1));
+            }
         }
         code.push_str(r#"int recover(int x) { return step0(x); }
 int route(int x, int (*fallback)(int)) {
@@ -4070,9 +4141,13 @@ int serve(int x) { return route(x, &recover); }"#);
         assert_eq!(second, survey_pinned(cwd, "--continue first").unwrap());
         let next = save(&second, "second");
         assert!(next.outline.title.contains("step21"));
+        let entry = outline_articles(&next.outline).next().unwrap();
+        assert!(entry.question.contains("relay"));
+        assert!(!entry.question.contains("step21"));
         assert!(!next.outline.title.contains("返回"));
         assert!(!next.outline.promise.contains("返回路径"));
         let scope = next.source_scope.unwrap();
+        assert_eq!(scope.forwarded["lesson-2"][0].symbol, "relay");
         assert_eq!(scope.volume.unwrap().links["lesson-2"], ["first/lesson-24"]);
         assert!(scope.planned_symbols.contains("step21"));
         assert!(!scope.planned_symbols.contains("step19"));
