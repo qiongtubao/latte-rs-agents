@@ -6124,39 +6124,7 @@ fn prediction_text<'a>(text: &'a str, label: &str) -> &'a str {
         .unwrap_or(text)
 }
 
-fn sections(d: &Draft, experiment: Option<&Experiment>) -> Vec<(&'static str, String)> {
-    vec![
-        ("先看一个具体问题", d.introduction.clone()),
-        (
-            "先认识这些词",
-            d.terms
-                .iter()
-                .map(|(term, meaning)| format!("{term}：{meaning}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        (
-            "用例子走一遍",
-            match experiment {
-                Some(record) => format!(
-                    "固定版本实测（仅核对输入与标准输出）\n输入：{}\n输出：{}\n解释：{}\n验证程序 SHA-256：{}",
-                    record.input, record.result, d.example_reason, record.probe_sha256
-                ),
-                None => format!(
-                    "教学推演（未运行）\n输入：{}\n推演：{}\n预期结果：{}",
-                    prediction_text(&d.example_input, "coverage.condition"),
-                    d.example_reason,
-                    prediction_text(&d.example_result, "coverage.observe")
-                ),
-            },
-        ),
-        ("实现为什么这样写", d.explanation.clone()),
-        (
-            "小结与自检",
-            format!("{}\n问题：{}\n答案：{}", d.recap, d.self_check, d.answer),
-        ),
-    ]
-}
+mod article_blocks;
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -6213,13 +6181,12 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         let _ = write!(md, "\n## 验证计划\n\n{condition}\n\n{target}\n");
         let _ = write!(html, "<h2>验证计划</h2><p>{condition}</p><p>{target}</p>");
     }
-    for (heading, body) in sections(d, m.experiment.as_ref()) {
-        let _ = write!(md, "\n## {heading}\n\n{}\n", escape(&body).replace('\n', "\n\n"));
-        let _ = write!(
-            html,
-            "<h2>{heading}</h2><p>{}</p>",
-            escape(&body).replace('\n', "</p><p>")
-        );
+    for (heading, paragraphs) in article_blocks::sections(d, m.experiment.as_ref()) {
+        let _ = write!(md, "\n## {heading}\n");
+        let _ = write!(html, "<h2>{heading}</h2>");
+        for paragraph in paragraphs {
+            article_blocks::render(paragraph, &mut md, &mut html);
+        }
         if heading == "实现为什么这样写" {
             let _ = write!(
                 md,
@@ -7024,7 +6991,9 @@ mod outline_repair_tests {
             "example_input":input, "example_result":result, "example_reason":"检查 coverage.observe 的值",
             "recap":"", "self_check":"", "answer":""
         })).unwrap();
-        let predicted = &sections(&draft, None)[2].1;
+        let example = |record| article_blocks::sections(&draft, record)[2].1.iter()
+            .map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+        let predicted = example(None);
         assert!(predicted.contains("输入：同一线程再次申请内存"));
         assert!(predicted.contains("预期结果：命中缓存后直接返回"));
         assert!(predicted.contains("检查 coverage.observe 的值"));
@@ -7032,7 +7001,7 @@ mod outline_repair_tests {
             "article":"book/ch/alloc", "revision":"abc", "probe_sha256":"a".repeat(64),
             "input":input, "result":result
         })).unwrap();
-        let measured = &sections(&draft, Some(&experiment))[2].1;
+        let measured = example(Some(&experiment));
         assert!(measured.contains(input) && measured.contains(result));
         assert_eq!(draft.example_input, input);
     }

@@ -451,12 +451,13 @@ pub fn register_doc_graph_tools(
     let write_handler: SharedToolHandler = Arc::new(move |input: serde_json::Value, _ctx| {
         let cwd = write_cwd.clone();
         Box::pin(async move {
+            let invalid = |msg: String| latte_rs_agent_tools::error::ToolError::validation(msg, vec![]);
             let title = input
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| tool_err("missing non-empty 'title' field".into()))?;
+                .ok_or_else(|| invalid("missing non-empty 'title' field".into()))?;
             let doc_type = input
                 .get("doc_type")
                 .and_then(|v| v.as_str())
@@ -487,16 +488,16 @@ pub fn register_doc_graph_tools(
                 .unwrap_or("")
                 .to_string();
             if body.trim().is_empty() {
-                return Err(tool_err("body 不能为空（正文是文档的核心）".into()));
+                return Err(invalid("body 不能为空（正文是文档的核心）".into()));
             }
             let now = unix_now();
-            let (path, rel) = document_destination(&cwd, &title, &doc_type).map_err(tool_err)?;
-            let edit = block_request(&input).map_err(tool_err)?;
+            let (path, rel) = document_destination(&cwd, &title, &doc_type).map_err(invalid)?;
+            let edit = block_request(&input).map_err(invalid)?;
             let full = if edit.is_none() {
                 let base = latte_doc_core::Revision::read(&path).map_err(|e| tool_err(e.to_string()))?;
                 let front = build_frontmatter(&title, &doc_type, &sources, &tags, now);
                 let content = format!("{front}{body}");
-                check_full_write(&path, &content).map_err(tool_err)?;
+                check_full_write(&path, &content).map_err(invalid)?;
                 Some((base, content))
             } else {
                 None
@@ -513,7 +514,11 @@ pub fn register_doc_graph_tools(
                     writer.compare_replace(base, content.as_bytes())
                 }
             }).await.map_err(|e| tool_err(e.to_string()))?
-                .map_err(|e| tool_err(format!("写文档失败: {e}")))?;
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData =>
+                        invalid(format!("文档修改被拒绝，请重新读取后修订：{e}")),
+                    _ => tool_err(format!("写文档失败: {e}")),
+                })?;
             if let Err(e) = mark_doc_dirty(&cwd, &rel) {
                 eprintln!("[doc_write] mark dirty {rel}: {e}");
             }
@@ -638,7 +643,10 @@ mod tests {
         let context = run_context(dir.path(), "Intro").await.unwrap();
         assert!(context.to_string().contains("new"), "{context}");
         for bad in [edit, create, json!({"title":"Intro", "block_id":"why", "body":"oops"})] {
-            assert!(tm.execute("doc_write", bad, None).await.is_err());
+            assert!(matches!(
+                tm.execute("doc_write", bad, None).await,
+                Err(latte_rs_agent_tools::error::ToolError::Validation { .. })
+            ));
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), original.replace("\nold\n", "\nnew\n"));
     }

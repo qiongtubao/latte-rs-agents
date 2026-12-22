@@ -1,0 +1,247 @@
+//! Map the structured draft to the same addresses in review, Markdown and HTML.
+//! Headings, measured values and copied source are never model edit targets.
+use super::*;
+
+pub(super) struct Paragraph {
+    pub id: Option<String>,
+    pub text: String,
+}
+
+impl Paragraph {
+    fn fixed(text: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            text: text.into(),
+        }
+    }
+
+    fn editable(target: &str, text: impl Into<String>) -> Self {
+        Self {
+            id: Some(block_id(target)),
+            text: text.into(),
+        }
+    }
+}
+
+// Term names can contain arbitrary punctuation and Unicode. Hash the literal
+// key, never its position, displayed meaning or a lossy normalized slug.
+fn block_id(target: &str) -> String {
+    match target.strip_prefix("terms.") {
+        Some(term) => format!("terms.{}", publication::sha256(term.as_bytes())),
+        None => target.to_owned(),
+    }
+}
+
+pub(super) fn sections(
+    d: &Draft,
+    experiment: Option<&Experiment>,
+) -> Vec<(&'static str, Vec<Paragraph>)> {
+    use Paragraph as P;
+    let example = match experiment {
+        Some(record) => vec![
+            P::fixed("固定版本实测（仅核对输入与标准输出）"),
+            P::fixed(format!("输入：{}", record.input)),
+            P::fixed(format!("输出：{}", record.result)),
+            P::editable("example_reason", format!("解释：{}", d.example_reason)),
+            P::fixed(format!("验证程序 SHA-256：{}", record.probe_sha256)),
+        ],
+        None => vec![
+            P::fixed("教学推演（未运行）"),
+            P::editable(
+                "example_input",
+                format!(
+                    "输入：{}",
+                    prediction_text(&d.example_input, "coverage.condition")
+                ),
+            ),
+            P::editable("example_reason", format!("推演：{}", d.example_reason)),
+            P::editable(
+                "example_result",
+                format!(
+                    "预期结果：{}",
+                    prediction_text(&d.example_result, "coverage.observe")
+                ),
+            ),
+        ],
+    };
+    vec![
+        (
+            "先看一个具体问题",
+            vec![P::editable("introduction", &d.introduction)],
+        ),
+        (
+            "先认识这些词",
+            d.terms
+                .iter()
+                .map(|(term, meaning)| {
+                    P::editable(&format!("terms.{term}"), format!("{term}：{meaning}"))
+                })
+                .collect(),
+        ),
+        ("用例子走一遍", example),
+        (
+            "实现为什么这样写",
+            vec![P::editable("explanation", &d.explanation)],
+        ),
+        (
+            "小结与自检",
+            vec![
+                P::editable("recap", &d.recap),
+                P::editable("self_check", format!("问题：{}", d.self_check)),
+                P::editable("answer", format!("答案：{}", d.answer)),
+            ],
+        ),
+    ]
+}
+
+pub(super) fn render(paragraph: Paragraph, md: &mut String, html: &mut String) {
+    let escaped = escape(&paragraph.text);
+    let body = escaped.replace('\n', "\n\n");
+    let content = escaped.replace('\n', "</p><p>");
+    if let Some(id) = paragraph.id {
+        let _ = write!(
+            md,
+            "\n<!-- latte:block {id} -->\n{body}\n<!-- latte:end -->\n"
+        );
+        let _ = write!(html, r#"<p id="{id}">{content}</p>"#);
+    } else {
+        let _ = write!(md, "\n{body}\n");
+        let _ = write!(html, "<p>{content}</p>");
+    }
+}
+
+// Compare the payload a reader sees. Adding a discarded coverage label
+// cannot count as progress on a rejected paragraph.
+fn editable(d: &Draft, m: &Material) -> BTreeMap<String, String> {
+    sections(d, m.experiment.as_ref())
+        .into_iter()
+        .flat_map(|(_, paragraphs)| paragraphs)
+        .filter_map(|p| Some((p.id?, p.text)))
+        .chain(
+            d.notes
+                .iter()
+                .map(|(line, text)| (format!("notes.{line}"), text.clone())),
+        )
+        .collect()
+}
+
+pub(super) fn check_patch(
+    before: &Draft,
+    after: &Draft,
+    m: &Material,
+    scope: &[String],
+    renamed: &BTreeSet<String>,
+) -> Result<(), String> {
+    let old = editable(before, m);
+    let new = editable(after, m);
+    let allowed: BTreeSet<_> = scope
+        .iter()
+        .map(|target| block_id(target))
+        .chain(
+            renamed
+                .iter()
+                .map(|term| block_id(&format!("terms.{term}"))),
+        )
+        .collect();
+    if let Some(id) = old.keys().chain(new.keys()).find(|id| {
+        old.get(*id) != new.get(*id)
+            && !allowed.contains(*id)
+            && !(id.starts_with("terms.") && allowed.contains("terms"))
+    }) {
+        return Err(format!("修订越界，已保留未授权段落 {id}"));
+    }
+    if old == new
+        && !(m.experiment.is_some()
+            && (before.example_input != after.example_input
+                || before.example_result != after.example_result))
+    {
+        return Err("修订未改变任何可见段落".into());
+    }
+    Ok(())
+}
+
+// Check the final assembled Markdown, including assets and source fences,
+// before either publication path stages any file.
+pub(super) fn verify(md: &str, m: &Material, d: &Draft) -> Result<(), String> {
+    let actual = latte_doc_core::blocks::bodies(md)?;
+    let mut count = 0;
+    for (_, paragraphs) in sections(d, m.experiment.as_ref()) {
+        for p in paragraphs {
+            let Some(id) = p.id else { continue };
+            count += 1;
+            let expected = escape(&p.text).replace('\n', "\n\n");
+            if actual.get(id.as_str()).copied() != Some(expected.as_str()) {
+                return Err(format!("发布段落与验收稿不符：{id}"));
+            }
+        }
+    }
+    if actual.len() != count {
+        return Err("发布页面含未验收的段落标记".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Material, Draft) {
+        let vars = article_repair::tests::fixture();
+        (
+            decode(&vars["material"]).unwrap(),
+            decode(&vars["article_draft"]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn one_edit_roundtrips_through_the_shared_patch_protocol() {
+        let (m, mut d) = fixture();
+        d.terms.insert("key.中文<&".into(), "definition".into());
+        let (md, html) = render_article(&m, &d);
+        verify(&md, &m, &d).unwrap();
+        let bodies = latte_doc_core::blocks::bodies(&md).unwrap();
+        assert_eq!(bodies.len(), 10);
+        for id in bodies.keys() {
+            assert!(html.contains(&format!("id=\"{id}\"")));
+        }
+        let term_id = block_id("terms.key.中文<&");
+        assert!(bodies.contains_key(term_id.as_str()));
+        d.recap = "new & short".into();
+        let patched =
+            latte_doc_core::blocks::patch(&md, "recap", bodies["recap"], "new &amp; short")
+                .unwrap();
+        assert_eq!(render_article(&m, &d).0, patched);
+        assert!(verify(&md, &m, &d).is_err());
+        assert!(
+            verify(
+                &patched.replace("latte:block recap", "latte:block answer"),
+                &m,
+                &d
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &format!("{patched}\n<!-- latte:block extra -->\ntext\n<!-- latte:end -->"),
+                &m,
+                &d
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn guard_refuses_invisible_progress_and_unrelated_mutations() {
+        let (m, before) = fixture();
+        let (_, mut after) = fixture();
+        let check =
+            |d: &Draft, key: &str| check_patch(&before, d, &m, &[key.into()], &BTreeSet::new());
+        after.example_input = format!("coverage.condition：{}", before.example_input);
+        assert!(check(&after, "example_input").is_err());
+        after.example_input = before.example_input.clone();
+        after.recap.push('。');
+        assert!(check(&after, "recap").is_ok());
+        after.notes.insert(42, "changed".into());
+        assert!(check(&after, "recap").is_err());
+    }
+}

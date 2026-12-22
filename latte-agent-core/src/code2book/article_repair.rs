@@ -773,6 +773,7 @@ impl Repair {
         let mut positions = HashMap::new();
         let edits_terms = self.scope.iter().any(|key| key.starts_with("terms."));
         let edits_notes = self.scope.iter().any(|key| note_line(key).is_some());
+        let mut renamed = BTreeSet::new();
         let mut suggestions = BTreeSet::new();
         for (index, Change { target, value }) in patch.changes.into_iter().enumerate() {
             if !pending.remove(&target) {
@@ -852,6 +853,7 @@ impl Repair {
                         });
                         continue;
                     }
+                    renamed.insert(rename.name.clone());
                     terms.remove(term);
                     terms.insert(
                         rename.name,
@@ -941,6 +943,8 @@ impl Repair {
             }).collect();
             Rejection { message, issues }
         })?;
+        let before: Draft = serde_json::from_value(self.before.clone()).map_err(|e| e.to_string())?;
+        article_blocks::check_patch(&before, &draft, &self.material, &self.scope, &renamed)?;
         Ok(text)
     }
 }

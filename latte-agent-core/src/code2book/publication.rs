@@ -453,6 +453,7 @@ fn commit(
         &mut html,
         true,
     )?;
+    article_blocks::verify(&md, m, draft)?;
     let indexes = index_pages(cwd, id, book, |path| {
         path == md_path || (book.format != Format::Md && path == html_path)
     });
@@ -674,6 +675,7 @@ impl Edition {
                 }
                 let (mut md, mut html) = render_article(&material, &draft);
                 edition.attach(cwd, &input, &book.revision, &mut md, &mut html, false)?;
+                article_blocks::verify(&md, &material, &draft)?;
                 let (md_path, html_path) = paths(id, &chapter.key, &article.key);
                 let mut rendered =
                     BTreeMap::from([("md", (md_path, md)), ("html", (html_path, html))]);
