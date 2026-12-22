@@ -1,6 +1,7 @@
 //! Conditional C parameter evidence, never a proof of runtime reachability.
 //! Recheck graph hints against the pinned tree, including their call lines.
 use super::*;
+pub(super) mod boolean;
 use tree_sitter::{Node, Tree};
 
 struct File {
@@ -22,9 +23,12 @@ fn children(n: Node<'_>) -> Option<Vec<Node<'_>>> {
 }
 
 fn parameters(function: Node<'_>) -> Option<Vec<Node<'_>>> {
-    let list = function
-        .child_by_field_name("declarator")?
-        .child_by_field_name("parameters")?;
+    // In C, a pointer return type wraps the function declarator.
+    let mut decl = function.child_by_field_name("declarator")?;
+    while decl.kind() == "pointer_declarator" {
+        decl = decl.child_by_field_name("declarator")?;
+    }
+    let list = decl.child_by_field_name("parameters")?;
     let params = children(list)?;
     params
         .iter()
@@ -254,6 +258,16 @@ fn untouched(raw: &str, body: Node<'_>, before: Node<'_>, name: &str) -> bool {
         .is_some_and(|s| !s.contains('#') && !crate::learn_cite::contains_word(s, name))
 }
 
+enum Probe {
+    Guard(Guard),
+    Boolean(boolean::Inputs),
+}
+
+fn probe(source: &Source, raw: &str) -> Option<Probe> {
+    guard(source, raw).map(Probe::Guard)
+        .or_else(|| boolean::inputs(source, raw).map(Probe::Boolean))
+}
+
 struct Guard {
     name: String,
     line: usize,
@@ -367,19 +381,32 @@ impl File {
             .iter()
             .filter(|s| s.kind == Kind::Call && s.start == line && hint["callee"] == s.name);
         let site = sites.next()?;
-        if sites.next().is_some()
-            || site.call_expression(&self.text)? != hint["callsite"].as_str()?
-        {
+        if sites.next().is_some() {
             return None;
         }
+        // The graph intentionally omits second-hop text outside the cited
+        // files. Resolve that locator from the pinned AST. A supplied
+        // expression must still match exactly, even on a later replay.
+        match hint.get("callsite") {
+            Some(expr) if expr.as_str()? == site.call_expression(&self.text)? => {}
+            None if hint["depth"] == 2 => {}
+            _ => return None,
+        }
+        let (owner, arg) = self.argument(site, index, arity)?;
+        if hint["caller"] != owner.name {
+            return None;
+        }
+        Some((owner.syntax_node(&self.tree)?, arg))
+    }
+
+    fn argument(
+        &self, site: &symbols::Site, index: usize, arity: usize,
+    ) -> Option<(&symbols::Site, Node<'_>)> {
         let owner = self
             .sites
             .iter()
             .filter(|s| s.contains_call(site))
             .min_by_key(|s| s.end - s.start)?;
-        if hint["caller"] != owner.name {
-            return None;
-        }
         let call = site.syntax_node(&self.tree)?;
         if call.child_by_field_name("function")?.kind() != "identifier" {
             return None;
@@ -388,7 +415,7 @@ impl File {
         if args.len() != arity {
             return None;
         }
-        Some((owner.syntax_node(&self.tree)?, *args.get(index)?))
+        Some((owner, *args.get(index)?))
     }
 
     fn forward(&self, hint: &Value, g: &Guard) -> Option<(String, usize, usize)> {
@@ -456,7 +483,7 @@ pub(super) async fn for_plan(
         };
         for article in articles {
             let source = &article.source;
-            if let Some(g) = guard(source, &raw) {
+            if let Some(g) = probe(source, &raw) {
                 guards.insert(&article.key, (&source.symbol, g));
             }
         }
@@ -533,10 +560,14 @@ fn collect_calls(mut entries: BTreeMap<String, Value>) -> BTreeMap<String, Vec<V
             .into_iter()
             .flatten()
             .take(10)
-            .filter(|h| (h["depth"] == 1 || h["depth"] == 2) && h["callsite"].is_string())
+            .filter(|h| h["depth"] == 2 || (h["depth"] == 1 && h["callsite"].is_string()))
             .map(|h| {
-                json!({"path":h["path"],"line":h["line"],"depth":h["depth"],
-                "caller":h["caller"],"callee":h["callee"],"callsite":h["callsite"]})
+                let mut locator = json!({"path":h["path"],"line":h["line"],"depth":h["depth"],
+                    "caller":h["caller"],"callee":h["callee"]});
+                if let Some(expr) = h.get("callsite") {
+                    locator["callsite"] = expr.clone();
+                }
+                locator
             })
             .collect();
         if !calls.is_empty() {
@@ -572,7 +603,10 @@ impl<'a> Paths<'a> {
         }
     }
     fn file(&mut self, hint: &Value) -> Option<&File> {
-        let path = hint["path"].as_str()?;
+        self.by_path(hint["path"].as_str()?)
+    }
+
+    fn by_path(&mut self, path: &str) -> Option<&File> {
         if self.files.len() >= 8 && !self.files.contains_key(path) {
             return None;
         }
@@ -591,10 +625,14 @@ impl<'a> Paths<'a> {
         if self.remaining < 100 || !hints.iter().any(|h| h["depth"] == 2) {
             return None;
         }
-        self.trace(&source.symbol, guard(source, raw)?, hints)
+        self.trace(&source.symbol, probe(source, raw)?, hints)
     }
 
-    fn trace(&mut self, symbol: &str, g: Guard, hints: &[Value]) -> Option<Value> {
+    fn trace(&mut self, symbol: &str, probe: Probe, hints: &[Value]) -> Option<Value> {
+        let g = match probe {
+            Probe::Guard(guard) => guard,
+            Probe::Boolean(inputs) => return boolean::trace(self, symbol, inputs, hints),
+        };
         let mut result = json!({"parameter":g.name, "position":g.index+1,
             "guard_line":g.line, "prior_returns":g.prior_returns, "paths":[]});
         let mut budget = self.remaining.checked_sub(result.to_string().len())?;

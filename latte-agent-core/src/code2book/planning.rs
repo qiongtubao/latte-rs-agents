@@ -1868,6 +1868,7 @@ pub(super) fn experiment_reference_error(
     }) {
         return Some(reason);
     }
+    let mut locations = Vec::new();
     for capture in EXPERIMENT_FILE.captures_iter(text) {
         let name = capture.get(1).or_else(|| capture.get(2))?.as_str().trim();
         let name = name.strip_prefix("./").unwrap_or(name);
@@ -1881,6 +1882,9 @@ pub(super) fn experiment_reference_error(
             return Some(format!("引用的 {name} 对应多个源码文件，请写明仓库相对路径"));
         }
         if let Some(range) = capture.get(3) {
+            if let Ok(line) = range.as_str().parse::<usize>() {
+                locations.push((range.start(), path, line));
+            }
             if let Some(error) = lines.check(
                 survey, &article.source, path, range.as_str(), &text[range.end()..],
             ) {
@@ -1910,7 +1914,7 @@ pub(super) fn experiment_reference_error(
             return Some(format!("引用的 {path} 不在本篇引文或已索引的直接调用关系中，请依据 {} 的片段修订或补充引文", article.source.path));
         }
     }
-    None
+    argument_paths::boolean::check(lines.cwd?, survey, &article.source, text, &locations)
 }
 
 fn call_sites<'a>(
