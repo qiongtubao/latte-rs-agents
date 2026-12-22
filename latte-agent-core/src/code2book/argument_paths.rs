@@ -2,6 +2,7 @@
 //! Recheck graph hints against the pinned tree, including their call lines.
 use super::*;
 pub(super) mod boolean;
+mod values;
 use tree_sitter::{Node, Tree};
 
 struct File {
@@ -260,12 +261,12 @@ fn untouched(raw: &str, body: Node<'_>, before: Node<'_>, name: &str) -> bool {
 
 enum Probe {
     Guard(Guard),
-    Boolean(boolean::Inputs),
+    Values(values::Inputs),
 }
 
 fn probe(source: &Source, raw: &str) -> Option<Probe> {
     guard(source, raw).map(Probe::Guard)
-        .or_else(|| boolean::inputs(source, raw).map(Probe::Boolean))
+        .or_else(|| values::inputs(source, raw).map(Probe::Values))
 }
 
 struct Guard {
@@ -631,7 +632,7 @@ impl<'a> Paths<'a> {
     fn trace(&mut self, symbol: &str, probe: Probe, hints: &[Value]) -> Option<Value> {
         let g = match probe {
             Probe::Guard(guard) => guard,
-            Probe::Boolean(inputs) => return boolean::trace(self, symbol, inputs, hints),
+            Probe::Values(inputs) => return values::trace(self, symbol, inputs, hints),
         };
         let mut result = json!({"parameter":g.name, "position":g.index+1,
             "guard_line":g.line, "prior_returns":g.prior_returns, "paths":[]});

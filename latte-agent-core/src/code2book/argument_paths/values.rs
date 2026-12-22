@@ -1,0 +1,285 @@
+//! Static origins of C value arguments. Preserve the expression and its
+//! position; do not evaluate a conversion, macro or callee.
+use super::*;
+
+fn parameter<'a>(param: Node<'_>, raw: &'a str) -> Option<(&'a str, bool)> {
+    let id = param.child_by_field_name("declarator")?;
+    if id.kind() != "identifier" {
+        return None;
+    }
+    let ty = param.child_by_field_name("type")?;
+    Some((
+        &raw[id.byte_range()],
+        matches!(&raw[ty.byte_range()], "bool" | "_Bool"),
+    ))
+}
+
+pub(super) fn position(
+    function: Node<'_>,
+    raw: &str,
+    name: &str,
+    boolean: bool,
+) -> Option<(usize, usize)> {
+    let params = parameters(function)?;
+    let index = params
+        .iter()
+        .position(|p| parameter(*p, raw) == Some((name, boolean)))?;
+    Some((index, params.len()))
+}
+
+// Accept earlier by-value forwarding, but not a possible reassignment,
+// shadow declaration, address escape or preprocessor branch.
+pub(super) fn forwarded(
+    function: Node<'_>,
+    arg: Node<'_>,
+    raw: &str,
+    boolean: bool,
+) -> Option<(usize, usize)> {
+    if arg.kind() != "identifier" {
+        return None;
+    }
+    let name = &raw[arg.byte_range()];
+    let pos = position(function, raw, name, boolean)?;
+    let body = function.child_by_field_name("body")?;
+    if raw[body.start_byte()..arg.start_byte()].contains('#') {
+        return None;
+    }
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if node.start_byte() >= arg.start_byte() {
+            continue;
+        }
+        if node.kind() == "identifier"
+            && &raw[node.byte_range()] == name
+            && node.parent()?.kind() != "argument_list"
+        {
+            return None;
+        }
+        pending.extend(children(node)?);
+    }
+    Some(pos)
+}
+
+pub(super) struct Inputs {
+    arity: usize,
+    fields: Vec<(usize, String, bool)>,
+}
+
+pub(super) fn inputs(source: &Source, raw: &str) -> Option<Inputs> {
+    if graph_language(&source.path).ok()? != "c" {
+        return None;
+    }
+    let sites = symbols::index("c", raw).ok()?;
+    let site = defining_site(&sites, source)?;
+    let tree = return_facts::parse_c(raw)?;
+    let owner = site.syntax_node(&tree)?;
+    let params = parameters(owner)?;
+    let mut fields: Vec<_> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, param)| {
+            let (name, boolean) = parameter(*param, raw)?;
+            Some((i, name.to_owned(), boolean))
+        })
+        .collect();
+    // Keep existing boolean paths first when the evidence budget is tight.
+    fields.sort_by_key(|(_, _, boolean)| !boolean);
+    (!fields.is_empty()).then_some(Inputs {
+        arity: params.len(),
+        fields,
+    })
+}
+
+// A local initializer is evidence only for an ordinary declaration in the
+// enclosing block with no intervening use, reassignment or address escape.
+fn initializer<'a>(arg: Node<'_>, raw: &'a str) -> Option<(usize, &'a str)> {
+    let name = &raw[arg.byte_range()];
+    let mut stmt = arg;
+    while stmt.parent()?.kind() != "compound_statement" {
+        stmt = stmt.parent()?;
+    }
+    let mut prior = stmt.prev_named_sibling();
+    while let Some(node) = prior {
+        prior = node.prev_named_sibling();
+        if node.kind() != "declaration" {
+            continue;
+        }
+        let Some(decl) = node.child_by_field_name("declarator") else {
+            continue;
+        };
+        if decl.kind() != "init_declarator" {
+            continue;
+        }
+        let id = decl.child_by_field_name("declarator")?;
+        if id.kind() != "identifier" || &raw[id.byte_range()] != name {
+            continue;
+        }
+        let between = &raw[node.end_byte()..arg.start_byte()];
+        if children(node)?.len() != 2
+            || between.contains('#')
+            || crate::learn_cite::contains_word(between, name)
+        {
+            return None;
+        }
+        let expr = decl.child_by_field_name("value")?;
+        let text = &raw[expr.byte_range()];
+        return (text.len() <= 100 && !text.contains(['\n', '#']))
+            .then_some((expr.start_position().row + 1, text));
+    }
+    None
+}
+
+fn origin(
+    file: &File,
+    from: &Value,
+    index: usize,
+    arity: usize,
+    boolean: bool,
+) -> Option<(String, Value)> {
+    let (function, arg) = file.call(from, index, arity)?;
+    let raw = &file.text;
+    let text = &raw[arg.byte_range()];
+    if text.len() > 100 || text.contains(['\n', '#']) {
+        return None;
+    }
+    let mut row =
+        json!({"from":[from["caller"],from["line"],index+1,text],"from_path":from["path"]});
+    if boolean {
+        row["from"][3] = json!(text.parse::<bool>().ok()?);
+    } else if arg.kind() == "identifier" {
+        if let Some((i, _)) = forwarded(function, arg, raw, false) {
+            row["parameter_position"] = json!(i + 1);
+        } else if let Some((line, expr)) = initializer(arg, raw) {
+            row["initializer"] = json!({"line":line,"expression":expr});
+        }
+    }
+    let key = format!("{}:{}", text, row["initializer"]["expression"]);
+    Some((key, row))
+}
+
+pub(super) fn trace(
+    paths: &mut Paths<'_>,
+    symbol: &str,
+    inputs: Inputs,
+    hints: &[Value],
+) -> Option<Value> {
+    let mut result: Option<Value> = None;
+    let Inputs { arity, fields } = inputs;
+    for (index, name, boolean) in fields {
+        for via in hints
+            .iter()
+            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
+        {
+            let Some((param, (i, n))) = paths.file(via).and_then(|f| {
+                let (func, arg) = f.call(via, index, arity)?;
+                Some((
+                    f.text[arg.byte_range()].to_owned(),
+                    forwarded(func, arg, &f.text, boolean)?,
+                ))
+            }) else {
+                continue;
+            };
+            let mut origins = BTreeMap::new();
+            for from in hints
+                .iter()
+                .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
+            {
+                let Some((key, mut row)) = paths
+                    .file(from)
+                    .and_then(|f| origin(f, from, i, n, boolean))
+                else {
+                    continue;
+                };
+                row["via"] = json!([via["caller"], via["line"], param]);
+                row["via_path"] = via["path"].clone();
+                origins.entry(key).or_insert(row);
+            }
+            if origins.len() < 2 {
+                continue;
+            }
+            let fact = json!({"parameter":name,"position":index+1,"paths":origins.into_values().collect::<Vec<_>>()});
+            let candidate = if let Some(first) = &result {
+                let mut both = first.clone();
+                both["additional_inputs"] = json!([fact]);
+                both
+            } else {
+                fact
+            };
+            if candidate.to_string().len() <= paths.remaining {
+                result = Some(candidate);
+                break;
+            }
+        }
+        if result
+            .as_ref()
+            .is_some_and(|r| r["additional_inputs"].is_array())
+        {
+            break;
+        }
+    }
+    let result = result?;
+    paths.remaining -= result.to_string().len();
+    Some(result)
+}
+
+#[test]
+fn value_origins_keep_positions_and_drop_stale_initializers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    git(cwd, &["init", "-q"]).unwrap();
+    let raw = "void sink(index_t slot, bool on) {}\nvoid relay(bool active, index_t id) { sink(id, active); }\nvoid large(int n) { index_t idx = convert(n); relay(false, idx); }\nvoid small(index_t bin) { relay(true, bin); }\nvoid changed(void) { int idx = 1; idx++; relay(false, idx); }\n";
+    std::fs::write(cwd.join("paths.c"), raw).unwrap();
+    git(cwd, &["add", "."]).unwrap();
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.org",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    )
+    .unwrap();
+    let rev = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+    std::fs::write(cwd.join("paths.c"), "changed").unwrap();
+    let mut paths = Paths::new(cwd, rev.trim());
+    let source = Source {
+        path: "paths.c".into(),
+        symbol: "sink".into(),
+        start: 1,
+        end: 1,
+        definition: None,
+    };
+    let mut hints = vec![
+        json!({"path":"paths.c","depth":1,"caller":"relay","callee":"sink","callsite":"sink(id, active)","line":2}),
+        json!({"path":"paths.c","depth":2,"caller":"large","callee":"relay","line":3}),
+        json!({"path":"paths.c","depth":2,"caller":"small","callee":"relay","line":4}),
+    ];
+    let fact = paths.for_source(&source, raw, &hints).unwrap();
+    assert_eq!(fact["parameter"], "on");
+    let other = &fact["additional_inputs"][0];
+    assert_eq!(other["parameter"], "slot");
+    assert_eq!(other["position"], 1);
+    let rows = other["paths"].as_array().unwrap();
+    let large = rows.iter().find(|r| r["from"][0] == "large").unwrap();
+    assert_eq!(large["from"], json!(["large", 3, 2, "idx"]));
+    assert_eq!(
+        large["initializer"],
+        json!({"line":3,"expression":"convert(n)"})
+    );
+    assert_eq!(
+        rows.iter().find(|r| r["from"][0] == "small").unwrap()["parameter_position"],
+        1
+    );
+    hints[1]["caller"] = json!("changed");
+    hints[1]["line"] = json!(5);
+    let updated = Paths::new(cwd, rev.trim())
+        .for_source(&source, raw, &hints)
+        .unwrap();
+    assert!(!updated.to_string().contains("initializer"));
+}

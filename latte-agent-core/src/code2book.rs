@@ -2710,6 +2710,7 @@ impl OutlineReview {
         // supporting citations and the exact experiment contract even when
         // the reviewer suggests an alternative operation.
         let mut snippets = BTreeMap::new();
+        let mut paths = argument_paths::Paths::new(cwd, &survey.revision);
         let mut call_bytes = MAX_REVIEW_TAIL_BYTES;
         let mut exit_bytes = MAX_REVIEW_TAIL_BYTES;
         for article in &selected {
@@ -2721,9 +2722,16 @@ impl OutlineReview {
             }
             // Older checkpoints have no callee context. Derive it from
             // the pinned source even when the primary body was truncated.
+            // A resumed edit may carry an older projection. Rebuild parameter
+            // origins from the pinned calls before the writer sees them.
+            entry.remove("argument_paths");
             entry.remove("local_call_context");
-            if (call_bytes > 0 || exit_bytes > 0) && article.coverage.is_some() {
+            let hints = entry.get("caller_hints").and_then(Value::as_array);
+            if (call_bytes > 0 || exit_bytes > 0 || hints.is_some()) && article.coverage.is_some() {
                 if let Ok(raw) = source_text(cwd, &survey.revision, &article.source.path) {
+                    if let Some(facts) = hints.and_then(|h| paths.for_source(&article.source, &raw, h)) {
+                        entry.insert("argument_paths".into(), facts);
+                    }
                     if let Some(calls) =
                         review_calls::outline_context(&raw, article, &mut call_bytes)
                     {

@@ -2,45 +2,6 @@
 //! chosen for a test is not a claim that the source always passes it.
 use super::*;
 
-fn position(function: Node<'_>, raw: &str, name: &str) -> Option<(usize, usize)> {
-    let params = parameters(function)?;
-    let index = params.iter().position(|p| {
-        p.child_by_field_name("declarator")
-            .is_some_and(|id| id.kind() == "identifier" && &raw[id.byte_range()] == name)
-            && p.child_by_field_name("type")
-                .is_some_and(|ty| matches!(&raw[ty.byte_range()], "bool" | "_Bool"))
-    })?;
-    Some((index, params.len()))
-}
-
-// Accept earlier by-value forwarding, but not a possible reassignment,
-// shadow declaration, address escape or preprocessor branch.
-fn forwarded(function: Node<'_>, arg: Node<'_>, raw: &str) -> Option<(usize, usize)> {
-    if arg.kind() != "identifier" {
-        return None;
-    }
-    let name = &raw[arg.byte_range()];
-    let pos = position(function, raw, name)?;
-    let body = function.child_by_field_name("body")?;
-    if raw[body.start_byte()..arg.start_byte()].contains('#') {
-        return None;
-    }
-    let mut pending = vec![body];
-    while let Some(node) = pending.pop() {
-        if node.start_byte() >= arg.start_byte() {
-            continue;
-        }
-        if node.kind() == "identifier"
-            && &raw[node.byte_range()] == name
-            && node.parent()?.kind() != "argument_list"
-        {
-            return None;
-        }
-        pending.extend(children(node)?);
-    }
-    Some(pos)
-}
-
 // The survey truncates edges. Search only pinned survey paths and verify
 // every candidate with the same argument decoder as the first hop.
 fn alternatives(
@@ -127,9 +88,9 @@ pub(in crate::code2book) fn check(
     locations: &[(usize, &str, usize)],
 ) -> Option<String> {
     static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*分别为\s*((?:true|false)(?:\s*[,，、]\s*(?:true|false))+)(?:[^a-zA-Z0-9_]|$)").unwrap()
+        regex::Regex::new(r"([a-zA-Z_][a-zA-Z0-9_]*)([\p{Han}\s:=：]{1,16})((?:true|false)(?:\s*[,，、]\s*(?:true|false))+)(?:[^a-zA-Z0-9_]|$)").unwrap()
     });
-    if locations.len() < 2 || !text.contains("分别为") {
+    if locations.len() < 2 || !CLAIM.is_match(text) {
         return None;
     }
     let mut paths = Paths::new(cwd, &survey.revision);
@@ -139,7 +100,15 @@ pub(in crate::code2book) fn check(
             .rfind(['。', '；', ';', '？'])
             .map_or(0, |p| p + text[p..].chars().next().unwrap().len_utf8());
         let prefix = &text[clause..start];
-        let values: Vec<_> = claim[2].split([',', '，', '、']).map(str::trim).collect();
+        // Bind a literal list to the adjacent parameter, not to one
+        // particular connective. Questions and negations assert no values.
+        if ["是否", "不", "未", "可能", "能否"]
+            .iter()
+            .any(|s| claim[2].contains(s))
+        {
+            continue;
+        }
+        let values: Vec<_> = claim[3].split([',', '，', '、']).map(str::trim).collect();
         let sites: Vec<_> = locations
             .iter()
             .filter(|(at, _, _)| (clause..start).contains(at))
@@ -149,7 +118,9 @@ pub(in crate::code2book) fn check(
         }
         let file = paths.by_path(&source.path)?;
         let function = defining_site(&file.sites, source)?.syntax_node(&file.tree)?;
-        let (index, arity) = position(function, &file.text, &claim[1])?;
+        let Some((index, arity)) = values::position(function, &file.text, &claim[1], true) else {
+            continue;
+        };
         let mut pending = Vec::new();
         for (&(_, path, line), value) in sites.into_iter().zip(values) {
             let file = paths.by_path(path)?;
@@ -171,7 +142,9 @@ pub(in crate::code2book) fn check(
                     &claim[1]
                 ));
             }
-            if let Some(pos) = forwarded(caller.syntax_node(&file.tree)?, arg, &file.text) {
+            if let Some(pos) =
+                values::forwarded(caller.syntax_node(&file.tree)?, arg, &file.text, true)
+            {
                 pending.push((path, line, caller.name.clone(), actual.to_owned(), pos));
             }
         }
@@ -185,7 +158,7 @@ pub(in crate::code2book) fn check(
             "测试输入",
         ]
         .iter()
-        .any(|marker| prefix.contains(marker))
+        .any(|marker| prefix.contains(marker) || claim[2].contains(marker))
         {
             continue;
         }
@@ -195,85 +168,6 @@ pub(in crate::code2book) fn check(
                     "{path}:{line} 的 {} 实参转发 {caller} 的形参 {name}，不是固定值。上游调用点 {origins}。请明确实验选取的输入或分别说明两条路径。",
                     &claim[1]
                 ));
-            }
-        }
-    }
-    None
-}
-
-// Expose both origins even when the prose contains no recognizable claim.
-// This is static argument evidence; neither path is guaranteed to execute.
-pub(super) struct Inputs {
-    arity: usize,
-    flags: Vec<(usize, String)>,
-}
-
-pub(super) fn inputs(source: &Source, raw: &str) -> Option<Inputs> {
-    if graph_language(&source.path).ok()? != "c" {
-        return None;
-    }
-    let sites = symbols::index("c", raw).ok()?;
-    let site = defining_site(&sites, source)?;
-    let header = site.definition_header(raw)?;
-    if !header.contains("bool") && !header.contains("_Bool") {
-        return None;
-    }
-    let tree = return_facts::parse_c(raw)?;
-    let owner = site.syntax_node(&tree)?;
-    let params = parameters(owner)?;
-    let arity = params.len();
-    let flags: Vec<_> = params
-        .iter()
-        .enumerate()
-        .filter_map(|(i, param)| {
-            let id = param.child_by_field_name("declarator")?;
-            let name = &raw[id.byte_range()];
-            position(owner, raw, name)?;
-            Some((i, name.to_owned()))
-        })
-        .collect();
-    (!flags.is_empty()).then_some(Inputs { arity, flags })
-}
-
-pub(super) fn trace(
-    paths: &mut Paths<'_>,
-    symbol: &str,
-    inputs: Inputs,
-    hints: &[Value],
-) -> Option<Value> {
-    let Inputs { arity, flags } = inputs;
-    for (index, name) in flags {
-        for via in hints
-            .iter()
-            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
-        {
-            let Some((param, (i, n))) = paths.file(via).and_then(|f| {
-                let (func, arg) = f.call(via, index, arity)?;
-                Some((
-                    f.text[arg.byte_range()].to_owned(),
-                    forwarded(func, arg, &f.text)?,
-                ))
-            }) else {
-                continue;
-            };
-            let mut origins = BTreeMap::new();
-            for from in hints
-                .iter()
-                .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
-            {
-                let Some(literal) = paths.file(from).and_then(|f| {
-                    let (_, arg) = f.call(from, i, n)?;
-                    f.text[arg.byte_range()].parse::<bool>().ok()
-                }) else {
-                    continue;
-                };
-                origins.insert(literal,json!({"from":[from["caller"],from["line"],i+1,literal],
-                    "from_path":from["path"],"via":[via["caller"],via["line"],param],"via_path":via["path"]}));
-            }
-            if origins.len() == 2 {
-                let fact = json!({"parameter":name,"position":index+1,"paths":origins.into_values().collect::<Vec<_>>()});
-                paths.remaining = paths.remaining.checked_sub(fact.to_string().len())?;
-                return Some(fact);
             }
         }
     }
@@ -354,6 +248,10 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
         error.contains("entry.c:1") && error.contains("entry.c:2") && error.contains("enabled"),
         "{error}"
     );
+    for wording in ["依次为", "参数分别为", "的实参取值是", " = "] {
+        assert_eq!(validate(&claim.replace("分别为", wording)), error);
+    }
+    assert!(validate(&claim.replace("分别为", "是否分别为")).is_empty());
     assert!(validate(&format!("本实验选取{claim}")).is_empty());
     assert!(
         validate(&format!("本实验选取{}", claim.replace("、false", "、true")))
