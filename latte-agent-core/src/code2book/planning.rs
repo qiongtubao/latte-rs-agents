@@ -139,12 +139,15 @@ enum FrontierStop {
 #[serde(rename_all = "snake_case")]
 enum FrontierPolicy {
     WholeDefinitions,
+    PointerStores,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
 pub(super) struct Route {
     #[serde(skip)]
     layouts: operation::Layouts,
+    #[serde(skip)]
+    legacy_calls: Vec<operation::Deferred>,
     #[serde(skip)]
     ancestors: Vec<operation::Lesson>,
     #[serde(default, skip_serializing_if="Vec::is_empty")]
@@ -212,7 +215,7 @@ struct Volume {
 
 impl SourceScope {
     pub(super) fn can_continue(&self) -> bool {
-        self.skipped_files == 0 && !self.pending_definitions.is_empty()
+        self.skipped_files == 0 && self.pending_definitions.iter().any(|d| !d.state_only)
     }
 
     pub(super) fn from_survey(survey: &Survey) -> Option<Self> {
@@ -258,6 +261,9 @@ impl SourceScope {
         }
         if !self.pending_definitions.is_empty() {
             let _ = write!(summary, "其中 {} 个函数已定位，尚未展开。", self.pending_definitions.len());
+            if self.pending_definitions.iter().all(|d| d.state_only) {
+                summary.push_str("仅余指针写入，缺少独立成卷所需的分支。");
+            }
             match self.frontier_stop {
                 Some(FrontierStop::EditionFull) => summary.push_str("本卷篇数已达上限。"),
                 Some(FrontierStop::ProbeLimit) => summary.push_str("本次候选函数检查已达上限。"),
@@ -919,8 +925,12 @@ pub(super) fn history(cwd: &Path, revision: &str, parent: Option<&str>) -> Resul
         if book.revision != revision {
             return Err(format!("大纲 {id} 与当前固定源码版本不同，无法续卷"));
         }
-        let scope = book.source_scope.as_ref().filter(|s| s.can_continue())
+        let scope = book.source_scope.as_ref()
+            .filter(|s| s.skipped_files == 0 && !s.pending_definitions.is_empty())
             .ok_or_else(|| format!("大纲 {id} 缺少完整索引或没有待展开函数"))?;
+        if !scope.can_continue() {
+            return Err(format!("大纲 {id} 仅余指针写入，缺少独立成卷所需的分支"));
+        }
         next = scope.volume.as_ref().map(|v| v.parent.clone());
         books.push((id, book));
     }
@@ -1100,7 +1110,7 @@ pub(super) fn discover(
         route.groups.clear();
     }
     if !route.operation.is_empty() || route.volume.is_some() {
-        route.frontier_policy = Some(FrontierPolicy::WholeDefinitions);
+        route.frontier_policy = Some(FrontierPolicy::PointerStores);
         let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections)?;
         if route.volume.is_some() && !route.operation.iter().any(|l| l.has_result()) {
             return Err("本轮未找到能完整容纳且覆盖返回路径的续卷，未生成新大纲".into());
@@ -3956,6 +3966,49 @@ int serve(int x) {{ return route(x, &recover); }}"#));
     }
 
     #[test]
+    fn direct_parameter_stores_are_state_lessons_with_real_callers() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let code = r#"
+struct box { int count; };
+void fill(int *out) { *out = 2; }
+void bump(struct box *b) { b->count++; }
+void set(int *out) { out[0] += 3; }
+void local(int *out) { int copy = *out; copy++; }
+void reset(int *out) { out = 0; }
+int read_only(struct box *b) { return b->count; }
+int recover(int x) {
+    struct box b;
+    fill(&x); bump(&b); set(&x); local(&x); reset(&x); fill(&x);
+    return read_only(&b);
+}
+int route(int x, int (*fallback)(int)) {
+    if (x < 0) return fallback(x);
+    return x;
+}
+int serve(int x) { return route(x, &recover); }"#;
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin stores", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        let plan = blueprint::compile(cwd, &survey).unwrap();
+        for name in ["fill", "bump", "set"] {
+            let rows = plan.rows.iter().filter(|row| row["source"]["symbol"] == name).collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!(rows[0]["stages"], json!(["state"]));
+            assert_eq!(rows[0]["after"], json!(["lesson-3"]));
+            assert_eq!(rows[0]["write_after"], rows[0]["after"]);
+        }
+        for name in ["local", "reset", "read_only"] {
+            assert!(scope.deferred_calls.iter().any(|d| d.callee == name && d.reason == "non_branching"));
+        }
+        assert!(!scope.can_continue());
+    }
+
+    #[test]
     fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
         let dir = fixture();
         let cwd = dir.path();
@@ -4016,6 +4069,9 @@ int serve(int x) { return route(x, &recover); }"#);
         let second = survey_pinned(cwd, "--continue first").unwrap();
         assert_eq!(second, survey_pinned(cwd, "--continue first").unwrap());
         let next = save(&second, "second");
+        assert!(next.outline.title.contains("step21"));
+        assert!(!next.outline.title.contains("返回"));
+        assert!(!next.outline.promise.contains("返回路径"));
         let scope = next.source_scope.unwrap();
         assert_eq!(scope.volume.unwrap().links["lesson-2"], ["first/lesson-24"]);
         assert!(scope.planned_symbols.contains("step21"));

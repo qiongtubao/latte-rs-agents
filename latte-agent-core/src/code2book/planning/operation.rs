@@ -300,6 +300,8 @@ pub(super) struct Pending {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) callers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) state_only: bool,
 }
 
 fn owners(route: &Route) -> impl Iterator<Item = &Lesson> {
@@ -331,6 +333,17 @@ pub(super) fn advance(
     for mut lesson in route.operation.drain(..).skip(skip) {
         lesson.key = format!("{id}/{}", lesson.key);
         route.ancestors.push(lesson);
+    }
+    // Older policies discarded non-branching targets. Revisit only
+    // replayed edges, never an edge supplied by the saved model output.
+    if !matches!(route.frontier_policy, Some(FrontierPolicy::PointerStores)) {
+        route.legacy_calls.extend(
+            route
+                .deferred_calls
+                .iter()
+                .filter(|d| d.reason == "non_branching")
+                .cloned(),
+        );
     }
     route.deferred_calls.retain(|d| {
         route
@@ -379,6 +392,10 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
                     start: node.start,
                     end: node.end,
                     callers: vec![],
+                    state_only: matches!(
+                        route.frontier_policy,
+                        Some(FrontierPolicy::PointerStores)
+                    ) && route.layouts.stores.contains_key(&index),
                 },
             )
         });
@@ -532,6 +549,7 @@ fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<
 #[derive(Default, Debug)]
 pub(super) struct Layouts {
     files: BTreeSet<String>,
+    stores: BTreeMap<usize, Vec<Span>>,
     bodies: BTreeMap<usize, Result<Vec<Span>, &'static str>>,
 }
 
@@ -553,7 +571,17 @@ impl Layouts {
             };
             let body = match layout(site, &tree, lang, raw, None, 2 * MAX_EXCERPT) {
                 None => Err("unsupported_body"),
-                Some(body) if !body.iter().any(|span| span.branch) => Err("non_branching"),
+                Some(body) if !body.iter().any(|span| span.branch) => {
+                    if lang == "c"
+                        && body.len() < MAX_BOOK_ARTICLES
+                        && site
+                            .syntax_node(&tree)
+                            .is_some_and(|f| argument_paths::stores_through_parameter(f, raw))
+                    {
+                        self.stores.insert(id, body);
+                    }
+                    Err("non_branching")
+                }
                 Some(body) if body.len() >= MAX_BOOK_ARTICLES => Err("exceeds_volume"),
                 Some(body) => Ok(body),
             };
@@ -569,8 +597,15 @@ fn classify(
     by_name: &BTreeMap<&str, Vec<usize>>,
     sources: &mut index::Sources<'_>,
 ) -> Result<(), String> {
+    let include_stores = matches!(route.frontier_policy, Some(FrontierPolicy::PointerStores));
+    let current = route.deferred_calls.len();
+    if include_stores {
+        route.deferred_calls.append(&mut route.legacy_calls);
+    }
     for call in &mut route.deferred_calls {
-        if !matches!(call.reason.as_str(), "budget" | "depth") {
+        if !matches!(call.reason.as_str(), "budget" | "depth")
+            && !(include_stores && call.reason == "non_branching")
+        {
             continue;
         }
         let Some(&[id]) = by_name.get(call.callee.as_str()).map(Vec::as_slice) else {
@@ -585,9 +620,30 @@ fn classify(
         }
         match route.layouts.bodies.get(&id) {
             Some(Ok(_)) => {}
+            Some(Err(_)) if include_stores && route.layouts.stores.contains_key(&id) => {
+                if call.reason == "non_branching" {
+                    call.reason = "depth".into();
+                }
+            }
             Some(Err(reason)) => call.reason = (*reason).into(),
             None => return Err(format!("无法重现 {} 的唯一源码定义", call.callee)),
         }
+    }
+    if route.deferred_calls.len() > current {
+        let recovered = route.deferred_calls.split_off(current);
+        let covered: BTreeSet<_> = owners(route).map(|l| l.source.symbol.clone()).collect();
+        let mut seen: BTreeSet<_> = route
+            .deferred_calls
+            .iter()
+            .map(|d| (d.caller.clone(), d.callee.clone()))
+            .collect();
+        route
+            .deferred_calls
+            .extend(recovered.into_iter().filter(|d| {
+                d.reason == "depth"
+                    && !covered.contains(&d.callee)
+                    && seen.insert((d.caller.clone(), d.callee.clone()))
+            }));
     }
     Ok(())
 }
@@ -619,6 +675,13 @@ fn schedule_followup(
         let local =
             owners(route).any(|l| target.callers.contains(&l.key) && l.source.path == target.path);
         (
+            // The first continuation chapter must establish a branch.
+            // Then give previously overlooked stores a bounded wave.
+            if start == 0 {
+                target.state_only
+            } else {
+                !target.state_only
+            },
             !used.contains(&target.symbol),
             !local,
             // Short adapters can already be cited at their call site.
@@ -628,6 +691,9 @@ fn schedule_followup(
     });
     for candidate in queue {
         let anchor = route.volume.is_some() && route.operation.is_empty();
+        if anchor && candidate.state_only {
+            continue;
+        }
         let remaining = MAX_BOOK_ARTICLES - route.operation.len() - usize::from(anchor);
         // Close a wave at a function boundary. A single large function
         // may span several experiment batches, but never two waves.
@@ -648,7 +714,9 @@ fn schedule_followup(
         {
             continue;
         }
-        let result = if route.frontier_policy.is_some() {
+        let result = if candidate.state_only {
+            route.layouts.stores.get(&j).cloned()
+        } else if route.frontier_policy.is_some() {
             route
                 .layouts
                 .bodies
@@ -661,11 +729,18 @@ fn schedule_followup(
                 .and_then(|raw| spans(node, raw, None, 2 * MAX_EXCERPT))
         };
         let body = match result {
-            Some(body) if body.iter().any(|s| s.branch) && body.len() <= remaining => body,
+            Some(body)
+                if (candidate.state_only || body.iter().any(|s| s.branch))
+                    && body.len() <= remaining =>
+            {
+                body
+            }
             other => {
                 let reason = match other {
                     None => "unsupported_body",
-                    Some(body) if !body.iter().any(|s| s.branch) => "non_branching",
+                    Some(body) if !candidate.state_only && !body.iter().any(|s| s.branch) => {
+                        "non_branching"
+                    }
                     _ => "budget",
                 };
                 frontier.rejected.insert(j, reason);
@@ -1033,12 +1108,19 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
     let entry = &lessons.first()?.source.symbol;
     let dispatch = &lessons.get(1)?.source.symbol;
     let volume = survey.route.as_ref()?.volume.as_ref();
-    let prefix = volume
-        .map(|v| format!("第 {} 卷 · ", v.number))
-        .unwrap_or_default();
-    let title = format!("{prefix}从 {entry} 到 {dispatch} 的分支与返回");
-    let promise =
-        format!("从 {entry} 的调用点出发，能对照不同输入，解释 {dispatch} 的分支条件和返回路径。");
+    // A continuation can enter a void function. The result stage may
+    // belong to a different definition later in the volume.
+    let (title, promise) = if let Some(v) = volume {
+        (
+            format!("第 {} 卷 · 从 {entry} 追踪 {dispatch} 的分支", v.number),
+            format!("从 {entry} 的调用点找出传给 {dispatch} 的实参，对照不同输入解释分支选择，并在各篇源码中核对可观察的结果。"),
+        )
+    } else {
+        (
+            format!("从 {entry} 到 {dispatch} 的分支与返回"),
+            format!("从 {entry} 的调用点出发，能对照不同输入，解释 {dispatch} 的分支条件和返回路径。"),
+        )
+    };
     let mut rows = vec![
         json!({"record":"plan","title":title,"promise":promise}),
         json!({"record":"part"}),

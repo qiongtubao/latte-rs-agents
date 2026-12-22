@@ -41,6 +41,54 @@ fn pointer_name(param: Node<'_>, raw: &str) -> Option<String> {
     (name.kind() == "identifier").then(|| raw[name.byte_range()].to_owned())
 }
 
+// A syntactic store through a named C pointer parameter. This says
+// nothing about aliases, whether the statement runs, or the final value.
+pub(super) fn stores_through_parameter(function: Node<'_>, raw: &str) -> bool {
+    let Some(params) = parameters(function) else {
+        return false;
+    };
+    let pointers: BTreeSet<_> = params
+        .into_iter()
+        .filter_map(|p| pointer_name(p, raw))
+        .collect();
+    let Some(body) = function.child_by_field_name("body") else {
+        return false;
+    };
+    let mut cursor = body.walk();
+    for stmt in body.named_children(&mut cursor) {
+        if stmt.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(expr) = stmt.named_child(0) else {
+            continue;
+        };
+        let target = match expr.kind() {
+            "assignment_expression" => expr.child_by_field_name("left"),
+            "update_expression" => expr.child_by_field_name("argument"),
+            _ => None,
+        };
+        let Some(target) = target else { continue };
+        let Some(base) = target.child_by_field_name("argument") else {
+            continue;
+        };
+        let through_pointer = match target.kind() {
+            "pointer_expression" => target.child(0).is_some_and(|op| op.kind() == "*"),
+            "field_expression" => target
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "->"),
+            "subscript_expression" => true,
+            _ => false,
+        };
+        if through_pointer
+            && base.kind() == "identifier"
+            && pointers.contains(&raw[base.byte_range()])
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Reject even a previous read. This deliberately excludes shadowing, writes,
 // alias escapes and macro arguments before a value is tested or forwarded.
 fn untouched(raw: &str, body: Node<'_>, before: Node<'_>, name: &str) -> bool {
