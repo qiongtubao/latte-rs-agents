@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) mod blueprint;
 pub(super) mod checkpoints;
+pub(super) mod entry;
 mod inference;
 pub(super) mod placement;
 
@@ -789,6 +790,7 @@ pub(super) fn discover(
     let named_short = |n: &Node| n.end.saturating_sub(n.start) < 24 && words.contains(n.name.as_str());
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
+    let mut callbacks = Vec::new();
     let mut sources = BTreeMap::new();
     let mut remaining = MAX_INDEX_BYTES;
     for path in paths.iter().take(MAX_CANDIDATES) {
@@ -802,7 +804,8 @@ pub(super) fn discover(
             continue;
         }
         remaining -= raw.len();
-        let sites = symbols::index(graph_language(path)?, &raw)?;
+        let language = graph_language(path)?;
+        let sites = symbols::index(language, &raw)?;
         route.scanned += 1;
         // AST preorder gives each call to the closest enclosing function.
         let mut stack: Vec<(usize, usize)> = vec![];
@@ -824,6 +827,10 @@ pub(super) fn discover(
                 Kind::Call => {
                     if let Some(&(i, _)) = stack.last() {
                         nodes[i].calls.push((site.start, site.name.clone()));
+                        if goal == DEFAULT_TOPIC && language == "c" {
+                            callbacks.extend(address_arguments(site, &raw)
+                                .map(|name| (i, name.to_owned())));
+                        }
                     }
                 }
                 _ => {}
@@ -896,6 +903,23 @@ pub(super) fn discover(
         // Source files already follow survey relevance order. Start from
         // production roots with a second hop, not the first helper in a file.
         // These are navigation seeds only, never mandatory experiment paths.
+        // A forwarding function may pass the slower implementation by
+        // address. Reserve evidence for all three definitions, but never
+        // turn the function pointer into an unconditional call edge.
+        let mut wrappers = BTreeSet::new();
+        for (i, callback) in callbacks {
+            let n = &nodes[i];
+            let ([callee], Some(target)) = (links[i].as_slice(), resolve(&callback)) else {
+                continue;
+            };
+            if n.calls.len() == 1 && resolve(&n.name) == Some(i)
+                && inference::production(&n.path) && n.path == nodes[target].path
+                && wrappers.insert(i)
+            {
+                queue.extend([i, *callee, target]);
+                if wrappers.len() == 4 { break; }
+            }
+        }
         let mut files_seen = BTreeSet::new();
         queue.extend(nodes.iter().enumerate().filter_map(|(i, n)| {
             (inference::production(&n.path) && resolve(&n.name) == Some(i)
@@ -2261,6 +2285,7 @@ pub(super) fn allocate_plan_calls(
         .collect();
     let inventory = EvidenceInventory::default();
     let mut edges = Vec::new();
+    let mut handoffs = Vec::new();
     if route.groups.is_empty() {
         // With no project profile, join an explicit reading dependency only
         // when the parent calls this article's primary function directly.
@@ -2280,6 +2305,12 @@ pub(super) fn allocate_plan_calls(
                 }
                 let sites = call_sites(&definitions, &caller.symbol, &callee.symbol);
                 if let [(_, line)] = sites.as_slice() {
+                    if survey.prior_outline.is_none() && survey.migration.is_none()
+                        && article.write_after.is_some()
+                        && !article.writing_dependencies().contains(key)
+                    {
+                        handoffs.push((owner, key.clone(), caller.clone(), callee.symbol.clone(), *line));
+                    }
                     if !cites_call(article, &caller.symbol, &sites)
                         && !cites_call(parent, &caller.symbol, &sites)
                     {
@@ -2514,6 +2545,20 @@ pub(super) fn allocate_plan_calls(
         }
         **article = candidate;
     }
+    // Reading order alone does not serialize writers. Only a pinned,
+    // unambiguous handoff visible in either article earns a dependency.
+    for (owner, key, caller, callee, line) in handoffs {
+        let Some(parent) = articles.iter().take(owner).find(|a| a.key == key) else { continue };
+        let sites = [(caller.path.as_str(), line)];
+        if (cites_call(parent, &caller.symbol, &sites)
+            || cites_call(articles[owner], &caller.symbol, &sites))
+            && verified_plan_call(cwd, survey, &caller.path, &caller.symbol, &callee, line).is_some()
+        {
+            if let Some(deps) = &mut articles[owner].write_after {
+                if !deps.contains(&key) { deps.push(key); }
+            }
+        }
+    }
 }
 
 // Survey call lists are bounded. Confirm uniqueness and the complete expression
@@ -2694,6 +2739,20 @@ pub(super) fn attach_named_calls(outline: &mut Outline, survey: &Survey) {
     }
 }
 
+fn address_arguments<'a>(call: &symbols::Site, raw: &'a str) -> impl Iterator<Item = &'a str> {
+    call.call_expression(raw)
+        .and_then(|expr| expr.strip_prefix(&call.name))
+        .and_then(|s| s.trim().strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|args| args.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || ch.is_whitespace() || matches!(ch, '_' | ',' | '&')
+        }))
+        .into_iter()
+        .flat_map(|args| args.split(','))
+        .filter_map(|arg| arg.trim().strip_prefix('&').map(str::trim))
+        .filter(|name| identifier(name))
+}
+
 // A function address passed to a call is evidence of a candidate
 // definition, never proof that the callback ran. Only accept simple C
 // argument lists and a single named, same-file, indexed definition.
@@ -2715,27 +2774,8 @@ pub(super) fn requested_callback(
         .iter()
         .filter(|c| owner.contains_call(c) && c.start >= s.start && c.end <= s.end)
     {
-        let Some(args) = call
-            .call_expression(&raw)
-            .and_then(|expr| expr.strip_prefix(&call.name))
-            .and_then(|v| v.trim().strip_prefix('('))
-            .and_then(|v| v.strip_suffix(')'))
-        else {
-            continue;
-        };
-        if !args.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || ch.is_whitespace() || matches!(ch, '_' | ',' | '&')
-        }) {
-            continue;
-        }
-        for arg in args.split(',') {
-            let Some(name) = arg.trim().strip_prefix('&').map(str::trim) else {
-                continue;
-            };
-            if identifier(name) && crate::learn_cite::contains_word(requirement, name) {
-                names.insert(name);
-            }
-        }
+        names.extend(address_arguments(call, &raw)
+            .filter(|name| crate::learn_cite::contains_word(requirement, name)));
     }
     if names.len() != 1 {
         return None;
@@ -3577,6 +3617,78 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn library_forwarder_and_callback_survive_the_definition_budget() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut code = (0..100).map(|i| format!("int leaf{i}(void) {{ return {i}; }}\n")).collect::<String>();
+        code.push_str("int slow(int n) { return n; }\nint dispatch(int n, int (*fallback)(int)) { return fallback(n); }\nint serve(int n) { return dispatch(n, &slow); }");
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add","lib.c"]).unwrap();
+        git(cwd, &["-c","user.name=Test","-c","user.email=test@example.com",
+                   "-c","core.hooksPath=/dev/null","commit","-qm","Pin library","--","lib.c"]).unwrap();
+        let s: Survey = decode(&survey_pinned(cwd, "paths=lib.c").unwrap()).unwrap();
+        let defs = indexed_definitions(&s);
+        assert!(defs.len() <= MAX_ROUTE_DEFINITIONS);
+        assert!(defs.contains_key("slow") && defs.contains_key("dispatch"));
+        assert_eq!(call_sites(&defs, "serve", "dispatch").len(), 1);
+        assert!(call_sites(&defs, "serve", "slow").is_empty());
+    }
+
+    #[test]
+    fn omitted_entry_is_recovered_from_pinned_source_without_losing_evidence() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let code = format!("fn run() {{\n{} step1();\n}}\nfn helper() {{}}", "\n".repeat(30));
+        std::fs::write(cwd.join("f0.rs"), code).unwrap();
+        git(cwd, &["-c","user.name=Test","-c","user.email=test@example.com",
+                   "-c","core.hooksPath=/dev/null","commit","-qm","Pin wrapper","--","f0.rs"]).unwrap();
+        let mut survey: Survey = decode(&survey_pinned(cwd, "paths=f0.rs,f1.rs").unwrap()).unwrap();
+        survey.files.get_mut("f0.rs").unwrap()["result"]["definitions"]
+            .as_array_mut().unwrap().retain(|d| d["symbol"] != "run");
+        std::fs::write(cwd.join("f0.rs"), "fn run() {}").unwrap();
+        let mut first = article("open", 0, &["entry"]);
+        first["source"] = json!({"path":"f0.rs","symbol":"helper","start":34,"end":34});
+        first["title"] = json!("run 的入口");
+        first["question"] = json!("run 调用了谁");
+        let mut outline: Outline = serde_json::from_value(json!({"title":"跟踪请求","promise":"跟踪调用",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[first,article("finish",1,&["result"])]}]}]})).unwrap();
+        let mut ambiguous: Outline = decode(&compact(&outline).unwrap()).unwrap();
+        let mut duplicate: Survey = decode(&compact(&survey).unwrap()).unwrap();
+        duplicate.files.get_mut("f0.rs").unwrap()["result"]["definitions"] =
+            json!([{"symbol":"run"},{"symbol":"run"}]);
+        assert!(entry::bind(cwd, &duplicate, &mut ambiguous).is_err());
+        entry::bind(cwd, &survey, &mut outline).unwrap();
+        entry::bind(cwd, &survey, &mut outline).unwrap();
+        let first = outline_articles(&outline).next().unwrap();
+        assert_eq!(first.source.symbol, "run");
+        assert!(excerpt(cwd, &survey.revision, &first.source).unwrap().iter().any(|l| l.contains("step1();")));
+        assert_eq!(first.supporting_sources.len(), 1);
+        assert_eq!(first.supporting_sources[0].symbol, "helper");
+    }
+
+    #[test]
+    fn generic_writers_depend_only_on_verified_reading_handoffs() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let survey: Survey = decode(&survey_pinned(cwd, "").unwrap()).unwrap();
+        let mut child = article("second", 1, &["branch"]);
+        child["after"] = json!(["first"]);
+        let mut independent = article("third", 3, &["result"]);
+        independent["after"] = json!(["first"]);
+        let mut outline: Outline = serde_json::from_value(json!({"title":"跟踪请求","promise":"跟踪调用",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[article("first",0,&["entry"]),child,independent]}]}]})).unwrap();
+        let mut stages = BTreeMap::new();
+        for _ in 0..2 {
+            allocate_plan_calls(cwd, &survey, &mut outline, &mut stages);
+        }
+        let pages = &outline.parts[0].chapters[0].articles;
+        assert_eq!(pages[1].writing_dependencies(), ["first"]);
+        assert!(pages[2].writing_dependencies().is_empty());
     }
 
     #[test]

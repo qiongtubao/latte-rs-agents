@@ -531,6 +531,7 @@ impl Draft {
             }
             citation_choices::normalize_plan_sources(cwd, &survey, article, &inventory, &mut checked);
         }
+        planning::entry::bind(cwd, &survey, &mut plan.outline)?;
         validate_outline_structure(
             cwd,
             &survey,
