@@ -405,8 +405,87 @@ pub(super) struct OrderedCall {
     pub target: String,
 }
 
+// Derive both lines together. Array element indices and call argument
+// positions are separate facts. Restrict zero-fill to scalar C integers.
+fn array_argument(m: &Material, line: usize) -> Option<String> {
+    if !m.source_path.ends_with(".c") {
+        return None;
+    }
+    let at = line.checked_sub(m.start_line)?;
+    let first = if m.code.get(at)?.contains('[') { at } else { at.checked_sub(1)? };
+    let decl = m.code.get(first)?.trim();
+    let call = m.code.get(first + 1)?.trim();
+    if !decl.contains('[') || !decl.contains('{') || !call.ends_with(");")
+        || decl.len() + call.len() > 320
+    {
+        return None;
+    }
+    let raw = format!("void f(void) {{\n{decl}\n{call}\n}}");
+    let tree = return_facts::parse_c(&raw)?;
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
+        return None;
+    }
+    let body = root.named_child(0)?.child_by_field_name("body")?;
+    let declaration = body.named_child(0)?;
+    let statement = body.named_child(1)?;
+    let text = |node: tree_sitter::Node<'_>| raw.get(node.byte_range());
+    let ty = text(declaration.child_by_field_name("type")?)?;
+    if body.named_child_count() != 2 || declaration.kind() != "declaration"
+        || text(declaration)? != decl || text(statement)? != call
+        || statement.kind() != "expression_statement" || declaration.named_child_count() != 2
+        || !matches!(ty, "int" | "unsigned" | "size_t" | "uintptr_t" | "intptr_t" |
+            "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t")
+    {
+        return None;
+    }
+    let init = declaration.child_by_field_name("declarator")?;
+    let array = init.child_by_field_name("declarator")?;
+    let values = init.child_by_field_name("value")?;
+    let name = array.child_by_field_name("declarator")?;
+    let size = text(array.child_by_field_name("size")?)?;
+    if array.kind() != "array_declarator" || name.kind() != "identifier"
+        || values.kind() != "initializer_list" || size.starts_with('0')
+    {
+        return None;
+    }
+    let length = size.parse::<usize>().ok()?;
+    let name = text(name)?;
+    let mut cursor = values.walk();
+    let items = values.named_children(&mut cursor)
+        .map(|n| matches!(n.kind(), "identifier" | "number_literal").then(|| text(n)).flatten())
+        .collect::<Option<Vec<_>>>()?;
+    if items.is_empty() || items.len() >= length || length > 64 {
+        return None;
+    }
+    let expr = statement.named_child(0)?;
+    let func = expr.child_by_field_name("function")?;
+    let args = expr.child_by_field_name("arguments")?;
+    if expr.kind() != "call_expression" || func.kind() != "identifier" {
+        return None;
+    }
+    let mut cursor = args.walk();
+    let args = args.named_children(&mut cursor)
+        .map(|n| matches!(n.kind(), "identifier" | "number_literal" | "cast_expression").then(|| text(n)).flatten())
+        .collect::<Option<Vec<_>>>()?;
+    if args.iter().filter(|&&arg| arg == name).count() != 1 {
+        return None;
+    }
+    let pos = args.iter().position(|&arg| arg == name)? + 1;
+    if at == first {
+        let explicit = items.iter().enumerate().map(|(i, v)| format!("{name}[{i}] 用 {v} 初始化"))
+            .collect::<Vec<_>>().join("，");
+        Some(format!("声明含 {length} 个 {ty} 元素的数组 {name}。{explicit}，其余 {} 个元素初始化为零。", length - items.len()))
+    } else {
+        Some(format!("调用 {}，实参按源码顺序为 {}。数组 {name} 的首元素地址作为第 {pos} 个实参传入。", text(func)?, args.join("、")))
+    }
+}
+
 pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
+    if let Some(note) = array_argument(m, line) {
+        return Some(note);
+    }
     let facts = if source.contains('=') || source.contains("uintptr_t") {
         address::derive(m)
     } else {
@@ -738,6 +817,26 @@ pub(super) async fn supplement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_elements_are_not_positional_arguments() {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code = vec!["uintptr_t packet[3] = {bytes};".into(),
+            "send(kind, ptr, (uintptr_t)ptr, packet);".into()];
+        assert!(call_note(&m, 42).unwrap().contains("其余 2 个元素初始化为零"));
+        let note = call_note(&m, 43).unwrap();
+        assert!(note.contains("第 4 个实参") && note.contains("kind、ptr、(uintptr_t)ptr、packet"));
+        assert!(article_contract::note_error(&m, 42, "第二个实参为零").is_some());
+        m.code[1] = "send(packet, packet);".into();
+        assert!(array_argument(&m, 42).is_none());
+        m.code[1] = "send(packet, tag);".into();
+        assert!(array_argument(&m, 43).unwrap().contains("第 1 个实参"));
+        for decl in ["int packet[n] = {a};", "int packet[4] = {[1]=2};",
+            "int packet[010] = {0};", "char *packet[3] = {s};", "int packet[1] = {a};"] {
+            m.code[0] = decl.into();
+            assert!(array_argument(&m, 42).is_none(), "{decl}");
+        }
+    }
 
     #[test]
     fn only_a_negated_bitwise_and_has_the_inverted_mask_table() {

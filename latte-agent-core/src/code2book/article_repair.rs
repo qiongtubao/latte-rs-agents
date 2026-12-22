@@ -414,11 +414,33 @@ pub(crate) struct ReviewBaseline {
     // Rebuilt from the ordered checkpoint receipts, only across exact patches.
     prior_targets: BTreeSet<String>,
     prior_rounds: usize,
+    // Last verified revision that left the active target list. Absence from
+    // one rejection is not approval. Only exact, unchanged values qualify.
+    inactive: BTreeMap<String, usize>,
     repair: Repair,
     material: String,
     feedback: String,
     supplement: Option<review_calls::Supplement>,
     sources: BTreeSet<Source>,
+}
+
+pub(crate) struct Recheck {
+    original: String,
+    remaining: Vec<String>,
+    pub(crate) disputed: BTreeMap<String, usize>,
+}
+
+impl Recheck {
+    // A second opinion about resurfacing fields cannot silently withdraw
+    // unrelated findings. Both candidate receipts still go through binding.
+    pub(crate) fn reconcile(self, candidate: String) -> String {
+        if self.remaining.is_empty() {
+            return candidate;
+        }
+        let retained = crate::workflow::parse_verdict_field(&candidate, "VERDICT", &["REJECT"]).is_ok()
+            && targets(&candidate).is_ok_and(|fields| self.remaining.iter().all(|k| fields.contains(k)));
+        if retained { candidate } else { self.original }
+    }
 }
 
 impl ReviewBaseline {
@@ -435,6 +457,7 @@ impl ReviewBaseline {
             sources.extend(extra.sources().cloned());
         }
         let mut prior_targets = BTreeSet::new();
+        let mut inactive = BTreeMap::new();
         let mut prior_rounds = 0;
         if let Some(old) = prior {
             // Only a verified immediate predecessor can prove an edit. A
@@ -449,9 +472,21 @@ impl ReviewBaseline {
             prior_targets.clone_from(&old.prior_targets);
             prior_targets.extend(old.repair.scope.iter().cloned());
             prior_rounds = old.prior_rounds + 1;
+            inactive.clone_from(&old.inactive);
+            for key in &old.repair.scope {
+                if field(&old.repair.before, key) != field(&repair.before, key) {
+                    inactive.insert(key.clone(), prior_rounds);
+                }
+            }
+            inactive.retain(|key, _| {
+                !field(&repair.before, key).is_null() && !repair.scope.contains(key)
+                    && !(key.starts_with("terms.") && repair.scope.iter().any(|k| k == "terms"))
+                    && !(key == "terms" && repair.scope.iter().any(|k| k.starts_with("terms.")))
+            });
         }
         Some(Self {
             prior_targets,
+            inactive,
             prior_rounds,
             sources,
             supplement,
@@ -459,6 +494,32 @@ impl ReviewBaseline {
             material: publication::sha256(vars.get("material")?.as_bytes()),
             feedback: response.chars().take(2400).collect(),
         })
+    }
+
+    pub(crate) fn reopened(&self, vars: &HashMap<String, String>, response: &str) -> Option<Recheck> {
+        if self.inactive.is_empty() {
+            return None;
+        }
+        let material = vars.get("material")?;
+        let draft = vars.get("article_draft")?;
+        let original = check_rejection(response, material, draft).ok()?;
+        let mut remaining = targets(&original).ok()?;
+        let current: Value = decode(draft).ok()?;
+        let mut disputed = BTreeMap::new();
+        remaining.retain(|key| {
+            if let Some(round) = self.inactive.get(key) {
+                if field(&current, key) == field(&self.repair.before, key) {
+                    disputed.insert(key.clone(), *round);
+                    return false;
+                }
+            }
+            true
+        });
+        if disputed.is_empty() {
+            return None;
+        }
+        self.focus(vars, "")?;
+        Some(Recheck { original, remaining, disputed })
     }
 
     // A lateral move is progress only when every prior edit was verified
@@ -1284,6 +1345,23 @@ TARGETS: ["terms"]"#;
         changed["recap"] = json!("根据条件确认返回分支，条件不满足时释放旧对象。");
         revised.insert("article_draft".into(), changed.to_string());
         assert!(next.focus(&revised, "").is_some());
+        let check = next.reopened(&revised, feedback).unwrap();
+        assert_eq!(check.disputed.len(), 2);
+        assert_eq!(check.disputed["answer"], 1);
+        assert_eq!(check.reconcile("VERDICT: PASS".into()), "VERDICT: PASS");
+        assert!(next.reopened(&revised, followup).is_none());
+        let mixed = "VERDICT: REJECT\nTARGETS: [\"answer\",\"recap\"]\n核对";
+        let check = next.reopened(&revised, mixed).unwrap();
+        assert_eq!(check.reconcile("VERDICT: PASS".into()), mixed);
+        assert_eq!(next.reopened(&revised, mixed).unwrap().reconcile(followup.into()), followup);
+        let mut other = revised.clone();
+        other.get_mut("material").unwrap().push(' ');
+        assert!(next.reopened(&other, feedback).is_none());
+        changed["answer"] = json!("未经授权的修订");
+        other = revised.clone();
+        other.insert("article_draft".into(), changed.to_string());
+        assert!(next.reopened(&other, feedback).is_none());
+        changed["answer"] = draft["answer"].clone();
         let again = ReviewBaseline::capture(root, &revised, feedback, Some(&next))
             .await
             .unwrap();
