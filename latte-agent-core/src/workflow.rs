@@ -17125,9 +17125,12 @@ async fn run_workflow_serial(
                             crate::code2book::gap_review(draft, survey, check).or_else(||
                                 crate::code2book::citation_review(&ctx.cwd, draft, survey, check))
                         })
-                        .or_else(|| prior_outline.zip(vars.get("outline_review"))
-                            .and_then(|(draft, review)| crate::code2book::outline_review_for(draft, review))
-                            .filter(|review| !review.approved() && !review.needs_evidence()))
+                        .or_else(|| prior_outline.and_then(|draft| crate::code2book::outline_repair_for(
+                            draft,
+                            vars.get("outline_review").map(String::as_str),
+                            vars.get("outline_check").map(String::as_str),
+                            vars.get("survey").map(String::as_str),
+                        )))
                 } else {
                     None
                 };

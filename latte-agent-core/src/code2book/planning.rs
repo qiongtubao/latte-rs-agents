@@ -1761,6 +1761,70 @@ pub(super) fn indexed_definitions(survey: &Survey) -> Definitions<'_> {
     definitions
 }
 
+// Treat only explicit file locators as citations. Dotted expressions in
+// prose are often field accesses. The survey is partial, so an unindexed
+// file (e.g. a macro header) is left to pinned evidence review.
+pub(super) fn experiment_reference_error(
+    survey: &Survey,
+    definitions: &Definitions<'_>,
+    article: &Article,
+    field: &str,
+    text: &str,
+) -> Option<String> {
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"《([^《》]+)》|([a-zA-Z0-9_./+-]+\.[a-zA-Z0-9_]+):[0-9]+").unwrap()
+    });
+    if !FILE.is_match(text) {
+        return None;
+    }
+    // Generated recipes are owned by the engine, not editable prose.
+    let contrast = field.starts_with("coverage.contrast.");
+    if (!contrast && checkpoints::pinned_experiments(survey).any(|key| key == article.key))
+        || survey.route.as_ref().is_some_and(|route| {
+            (field == "coverage.condition" && route.shared_setup(article))
+                || route.fixed_experiments(article)[usize::from(contrast)].is_some()
+        })
+    {
+        return None;
+    }
+    for capture in FILE.captures_iter(text) {
+        let name = capture.get(1).or_else(|| capture.get(2))?.as_str().trim();
+        let name = name.strip_prefix("./").unwrap_or(name);
+        let matches = |path: &str| path == name
+            || (!name.contains('/') && path.rsplit('/').next() == Some(name));
+        let mut paths = survey.files.keys().map(String::as_str).chain(
+            sources(article).map(|s| s.path.as_str())
+        ).filter(|p| matches(p)).collect::<BTreeSet<_>>();
+        let Some(path) = paths.pop_first() else { continue };
+        if !paths.is_empty() {
+            return Some(format!("引用的 {name} 对应多个源码文件，请写明仓库相对路径"));
+        }
+        if sources(article).any(|s| s.path == path) {
+            continue;
+        }
+        // A caller can establish the trigger. A callee must be reached
+        // inside the cited window, not elsewhere in the enclosing function.
+        let connected = sources(article).any(|source| {
+            let Some(&[(owner, def)]) = definitions.get(source.symbol.as_str()).map(Vec::as_slice)
+            else { return false };
+            if owner != source.path {
+                return false;
+            }
+            survey.files[path]["result"]["definitions"].as_array().into_iter().flatten().any(|d| {
+                d["calls"].as_array().into_iter().flatten().any(|call| call[1] == source.symbol)
+            }) || def["calls"].as_array().into_iter().flatten().any(|call| {
+                call[0].as_u64().is_some_and(|line| (source.start..=source.end).contains(&(line as usize)))
+                    && matches!(call[1].as_str().and_then(|name| definitions.get(name)).map(Vec::as_slice),
+                        Some([(target, _)]) if *target == path)
+            })
+        });
+        if !connected {
+            return Some(format!("引用的 {path} 不在本篇引文或已索引的直接调用关系中，请依据 {} 的片段修订或补充引文", article.source.path));
+        }
+    }
+    None
+}
+
 fn call_sites<'a>(
     definitions: &Definitions<'a>,
     name: &str,

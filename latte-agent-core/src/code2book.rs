@@ -2455,6 +2455,60 @@ pub(crate) fn outline_review_for(draft: &str, raw: &str) -> Option<OutlineReview
     Some(review)
 }
 
+// Resuming an older rejection may expose a field that was never challenged
+// by the reviewer. Derive those permissions from the pinned draft, never
+// from arbitrary text in the checkpoint or a writer's patch.
+pub(crate) fn outline_repair_for(
+    draft: &str,
+    raw: Option<&str>,
+    check: Option<&str>,
+    survey: Option<&str>,
+) -> Option<OutlineReview> {
+    let prior = raw.and_then(|r| outline_review_for(draft, r))
+        .filter(|r| !r.approved && !r.evidence_only);
+    let Some(survey) = survey.and_then(|s| decode::<Survey>(s).ok()) else { return prior };
+    let outline: Outline = decode(draft).ok()?;
+    let definitions = planning::indexed_definitions(&survey);
+    let mut findings = Vec::new();
+    for article in outline_articles(&outline) {
+        for (field, text) in article.review_fields().filter(|(f, _)| f.starts_with("coverage.")) {
+            if let Some(reason) = planning::experiment_reference_error(
+                &survey, &definitions, article, field, text,
+            ) {
+                findings.push((&article.key, field, reason));
+            }
+        }
+    }
+    let Some((key, field, reason)) = findings.first() else { return prior };
+    let mut review = if let Some(review) = prior {
+        review
+    } else {
+        let first = format!("VERDICT: REJECT\n文章 {key} 的 {field} {reason}");
+        if check?.lines().take(2).collect::<Vec<_>>().join("\n") != first {
+            return None;
+        }
+        OutlineReview {
+            replaces_invalid: false, issues: vec![], resolutions: vec![], ledger: None,
+            levels: None, base: outline_version(draft), approved: false, evidence_only: false,
+            articles: Some(vec![]), requests: vec![], withdraw: vec![],
+            reason: "按固定版本引文修订实验文件引用".into(),
+            gap_repair: None, citation_repair: None,
+        }
+    };
+    for (key, field, requirement) in findings {
+        if let Some(keys) = &mut review.articles {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        let target = format!("articles.{key}.{field}");
+        if !review.issues.iter().any(|issue| issue.target == target) {
+            review.issues.push(Issue { target, requirement, alternatives: vec![] });
+        }
+    }
+    Some(review)
+}
+
 pub(crate) fn display_outline_review(raw: &str) -> &str {
     raw.rsplit_once("\nBOOK_REVIEW ")
         .map_or(raw, |(display, _)| display.trim())
@@ -5196,11 +5250,7 @@ fn experiment_errors<'a>(
     survey: Option<&Survey>,
     mut report: impl FnMut(usize, &str, String),
 ) {
-    let fixed = survey.and_then(|s| {
-        s.route
-            .as_ref()
-            .map(|route| (route, planning::indexed_definitions(s)))
-    });
+    let indexed = survey.map(|s| (s, planning::indexed_definitions(s)));
     let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
     for (index, article) in articles {
         let mut report = |field: &str, reason: &str| {
@@ -5217,9 +5267,9 @@ fn experiment_errors<'a>(
         if let Some(reason) = stage_error(&c.stages, c.contrast.is_some()) {
             report("coverage.stages", &reason);
         }
-        let targets = fixed
+        let targets = indexed
             .as_ref()
-            .map(|(route, definitions)| route.fixed_targets(article, definitions))
+            .and_then(|(s, definitions)| s.route.as_ref().map(|route| route.fixed_targets(article, definitions)))
             .unwrap_or_default();
         let mut validate = |field: &str, condition: &'a str, observe: &'a str| {
             let mut valid = true;
@@ -5227,6 +5277,11 @@ fn experiment_errors<'a>(
                 let known = survey.and_then(|s| planning::operation::diagnostics(s, &article.key));
                 if let Some(error) = checked_experiment_text(value, known) {
                     report(&format!("{field}.{name}"), error);
+                    valid = false;
+                } else if let Some(error) = indexed.as_ref().and_then(|(s, definitions)| {
+                    planning::experiment_reference_error(s, definitions, article, &format!("{field}.{name}"), value)
+                }) {
+                    report(&format!("{field}.{name}"), &error);
                     valid = false;
                 }
             }
@@ -8829,6 +8884,53 @@ mod outline_repair_tests {
             "chapters":[{"key":"chapter","title":"章","goal":"目标","articles":[{"key":"arena-dalloc-entry",
                 "title":"分流","question":"何时分流？","source":{"path":"arena.h","symbol":"arena_dalloc","start":507,"end":530},"after":[],
                 "coverage":{"stages":["state"],"condition":"关闭缓存","observe":"确认 510 行判明无 tcache 后，514 行转入后端"}}]}]}]}).to_string()
+    }
+
+    #[test]
+    fn experiment_locators_require_local_or_direct_evidence() {
+        let mut outline: Outline = decode(&line_review_draft()).unwrap();
+        let survey: Survey = decode(&json!({
+            "revision":"fixture","format":"md","topic":"test","files":{
+                "arena.h":{"result":{"definitions":[{"symbol":"arena_dalloc","calls":[[510,"inside"],[531,"later"]]}]}},
+                "src/client.c":{"result":{"definitions":[{"symbol":"start","calls":[[1,"arena_dalloc"]]}]}},
+                "src/ok.c":{"result":{"definitions":[{"symbol":"inside"}]}},
+                "src/out.c":{"result":{"definitions":[{"symbol":"later"}]}},
+                "lib/ok.c":{"result":{"definitions":[{"symbol":"other"}]}}
+            }
+        }).to_string()).unwrap();
+        for (text, valid) in [
+            ("在《arena.h》检查", true),
+            ("对照 client.c:1 和 src/ok.c:2", true),
+            ("检查 out.c 字段和宏定义 macros.h:1", true),
+            ("对照《client.c》和《out.c》", false),
+            ("核对 out.c:3", false),
+            ("核对《ok.c》", false),
+        ] {
+            outline.parts[0].chapters[0].articles[0].coverage.as_mut().unwrap().condition = text.into();
+            let result = validate_experiments(&outline, true, Some(&survey));
+            assert_eq!(result.is_ok(), valid, "{text}: {result:?}");
+            if let Err(message) = result {
+                assert!(message.contains("coverage.condition"), "{message}");
+            }
+        }
+        let draft = json!(outline).to_string();
+        let data = json!(survey).to_string();
+        let check = verdict(validate_experiments(&outline, true, Some(&survey)));
+        let repair = outline_repair_for(&draft, None, Some(&check), Some(&data)).unwrap();
+        assert_eq!(repair.issues[0].target, "articles.arena-dalloc-entry.coverage.condition");
+        assert!(outline_repair_for(&draft, None, Some("VERDICT: PASS"), Some(&data)).is_none());
+        let mut old = repair;
+        old.issues[0].target = "articles.arena-dalloc-entry.question".into();
+        let raw = render_review(&old).unwrap();
+        let merged = outline_repair_for(&draft, Some(&raw), None, Some(&data)).unwrap();
+        assert_eq!(merged.issues.len(), 2);
+        assert!(merged.issues[0].target.ends_with(".question"));
+        let article = &mut outline.parts[0].chapters[0].articles[0];
+        article.supporting_sources.push(Source {
+            path:"src/out.c".into(), symbol:"later".into(), start:1, end:3, definition:None,
+        });
+        article.coverage.as_mut().unwrap().condition = "核对《out.c》".into();
+        validate_experiments(&outline, true, Some(&survey)).unwrap();
     }
 
     #[test]
