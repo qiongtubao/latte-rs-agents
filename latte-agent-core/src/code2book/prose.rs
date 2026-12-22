@@ -256,18 +256,29 @@ impl ProseBatch {
                     return Err("修订文章与当前任务不匹配".into());
                 }
             }
-            let text: BTreeMap<String, String> = serde_json::from_value(fields)
-                .map_err(|_| "请按本篇模板提交文字字段")?;
-            if text.len() != self.slots.len() {
-                return Err("只提交模板中的全部文字字段".into());
-            }
+            // The writer can use flat slots or the canonical article shape.
+            // Reconstruct the entire accepted input from authorized paths:
+            // mixed shapes, extra siblings and partial edits must all fail.
+            let nested = fields.get("coverage").is_some();
             let mut row = self.template["articles"][0].clone();
+            let mut accepted = if nested { row.clone() } else { json!({}) };
+            if nested {
+                accepted.as_object_mut().unwrap().remove("key");
+            }
             for (slot, path) in &self.slots {
-                let value = text
-                    .get(*slot)
+                let input = if nested { fields.pointer(path) } else { fields.get(*slot) };
+                let value = input.and_then(Value::as_str)
                     .filter(|v| !v.trim().is_empty())
                     .ok_or_else(|| format!("缺少修订文字 {slot}"))?;
+                if nested {
+                    *accepted.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(value);
+                } else {
+                    accepted[*slot] = json!(value);
+                }
                 *row.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(records::plain_inline(value));
+            }
+            if fields != accepted {
+                return Err("只提交模板中的全部文字字段".into());
             }
             return Ok(vec![row]);
         }

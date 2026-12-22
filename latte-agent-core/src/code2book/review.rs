@@ -1873,6 +1873,37 @@ mod tests {
     }
 
     #[test]
+    fn single_article_patch_accepts_exact_nested_or_flat_slots_only() {
+        let mut outline = draft();
+        outline["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
+            json!({"stages":["state"],"condition":"给定条件","observe":"观测结果"});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let decision = round.compile_decision(r#"{"decision":"revise","changes":[
+            {"slot":"condition","reason":"补全条件"},{"slot":"observe","reason":"说明结果"}]}"#).unwrap();
+        let review = parse_record(&round.bind(&decision, &text).unwrap()).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let batches = review.prose_batches(cwd.path(), &text, r#"{"revision":"pinned","topic":"测试","format":"md","files":{}}"#, None, &Default::default()).unwrap();
+        let batch = &batches[0];
+        let flat = json!({"condition":"输入非零","observe":"记录结果"});
+        let row = json!({"key":"page-0","coverage":flat});
+        let wrapped = json!({"articles":[row]});
+        assert_eq!(batch.rows(&flat.to_string()).unwrap(), [row.clone()]);
+        assert_eq!(batch.rows(&wrapped.to_string()).unwrap(), [row]);
+        for invalid in [
+            json!({"coverage":flat,"observe":"覆盖"}),
+            json!({"coverage":{"condition":"缺项"}}),
+            json!({"coverage":{"condition":"输入","observe":"结果","stages":["state"]}}),
+            json!({"coverage":flat,"title":"额外字段"}),
+            json!({"coverage":flat,"key":"page-1"}),
+            json!({"coverage":{"condition":true,"observe":"结果"}}),
+        ] {
+            assert!(batch.rows(&invalid.to_string()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn pinned_checkpoint_is_not_offered_for_prose_repair() {
         let mut outline = draft();
         outline["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
