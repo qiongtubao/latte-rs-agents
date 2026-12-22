@@ -81,10 +81,28 @@ impl Failure {
     }
 }
 
-pub(super) fn targets(feedback: &str) -> Result<Vec<String>, String> {
-    let mut lines = feedback
+fn target_lines(response: &str) -> impl Iterator<Item = (usize, &str)> {
+    crate::workflow::review_fields(response)
+        .filter_map(|(i, key, value)| (key == "TARGETS").then_some((i, value)))
+}
+
+pub(super) fn has_targets(response: &str) -> bool {
+    target_lines(response).next().is_some()
+}
+
+// Called only after targets() verified there is exactly one directive.
+fn replace_targets(response: &str, replacement: &str) -> String {
+    let index = target_lines(response).next().map(|(i, _)| i);
+    response
         .lines()
-        .filter_map(|s| s.trim().strip_prefix("TARGETS:"));
+        .enumerate()
+        .map(|(i, line)| if Some(i) == index { replacement } else { line })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn targets(feedback: &str) -> Result<Vec<String>, String> {
+    let mut lines = target_lines(feedback).map(|(_, value)| value);
     let raw = lines
         .next()
         .ok_or("拒绝时必须用 TARGETS: 后接 JSON 数组列出待修字段")?;
@@ -308,9 +326,7 @@ pub(super) fn check_rejection(
             return Err(reason.into());
         }
         let targets = format!("TARGETS: [\"explanation\"]\n{} 由源码生成并保持只读。在 explanation 中补充相关解释，须与原调用顺序一致。", json!(fields));
-        return Ok(response.lines().map(|line| {
-            if line.trim().starts_with("TARGETS:") { targets.as_str() } else { line }
-        }).collect::<Vec<_>>().join("\n"));
+        return Ok(replace_targets(response, &targets));
     }
     fields.retain(|key| !generated_target(key, &m, &before));
     if fields.is_empty() {
@@ -321,17 +337,7 @@ pub(super) fn check_rejection(
         return Ok(response.into());
     }
     check_targets(&fields, &m, &before)?;
-    let lines = response
-        .lines()
-        .map(|line| {
-            if line.trim().starts_with("TARGETS:") {
-                format!("TARGETS: {}", json!(fields))
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(lines.join("\n"))
+    Ok(replace_targets(response, &format!("TARGETS: {}", json!(fields))))
 }
 
 #[derive(Deserialize)]
@@ -1159,6 +1165,10 @@ pub(crate) mod tests {
         vars.insert("article_draft".into(), draft.to_string());
         let bound = check_rejection(feedback, &vars["material"], &vars["article_draft"]).unwrap();
         assert!(bound.contains("核对第43行"));
+        let example = "```text\nTARGETS: [\"answer\"]\n```";
+        let quoted = format!("{example}\n{}", feedback.replace("TARGETS:", "TARGETS :"));
+        let routed = check_rejection(&quoted, &vars["material"], &vars["article_draft"]).unwrap();
+        assert_eq!(routed, format!("{example}\n{bound}"));
         for raw in [feedback, &bound] {
             let repair = Repair::prepare(&vars, raw).unwrap().unwrap();
             assert_eq!(repair.scope, ["notes.42", "explanation"]);

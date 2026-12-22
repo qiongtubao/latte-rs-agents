@@ -2644,15 +2644,10 @@ enum LoopNav {
     Rework(usize),
 }
 
-/// Read a single plain `FIELD: VALUE` verdict outside Markdown code fences.
-pub fn parse_verdict_field<'a>(
-    output: &'a str,
-    field: &str,
-    allowed: &[impl AsRef<str>],
-) -> Result<&'a str, String> {
-    let mut verdict = None;
+/// Keep the original line index so rewrites only replace the parsed field.
+pub(crate) fn review_fields(output: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     let mut fence = None;
-    for line in crate::controller::unannotated_output(output).lines() {
+    crate::controller::unannotated_output(output).lines().enumerate().filter_map(move |(index, line)| {
         let line = line.trim();
         if let Some(marker @ ('`' | '~')) = line.chars().next() {
             let width = line.chars().take_while(|&ch| ch == marker).count();
@@ -2667,12 +2662,22 @@ pub fn parse_verdict_field<'a>(
             }
         }
         if fence.is_some() {
-            continue;
+            return None;
         }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        if key.trim() == field && verdict.replace(value.trim()).is_some() {
+        let (key, value) = line.split_once(':')?;
+        Some((index, key.trim(), value.trim()))
+    })
+}
+
+/// Read a single plain `FIELD: VALUE` verdict outside Markdown code fences.
+pub fn parse_verdict_field<'a>(
+    output: &'a str,
+    field: &str,
+    allowed: &[impl AsRef<str>],
+) -> Result<&'a str, String> {
+    let mut verdict = None;
+    for (_, key, value) in review_fields(output) {
+        if key == field && verdict.replace(value).is_some() {
             return Err(format!("裁决字段 {field} 重复"));
         }
     }

@@ -136,7 +136,7 @@ impl FramingReview {
                 }
                 Ok(checked)
             }
-            "PASS" if !response.lines().any(|s| s.trim().starts_with("TARGETS:")) => {
+            "PASS" if !article_repair::has_targets(response) => {
                 publication::review_pass(material, draft, &self.sources)
             }
             _ => Err("通过回执不能同时指定待修字段".into()),
@@ -184,6 +184,16 @@ mod tests {
                 .bind("VERDICT: PASS\nTARGETS: [\"recap\"]", &review.prompt, &vars)
                 .is_err()
         );
+        let quoted = "~~~~text\nTARGETS: [\"notes.42\"]\n~~~\nVERDICT: REJECT\n~~~~";
+        let example = format!("{pass}\n{quoted}\n\n---\n⚠️ [监察审查]\nTARGETS: []");
+        assert!(review.bind(&example, &review.prompt, &vars).is_ok());
+        let mixed = format!("{pass}\nTARGETS : [\"recap\"]");
+        assert!(review.bind(&mixed, &review.prompt, &vars).is_err());
+        let actual = format!("VERDICT: REJECT\n{quoted}\nTARGETS : [\"recap\"]");
+        assert!(!FramingReview::needs_full_review(&actual));
+        assert!(review.bind(&actual, &review.prompt, &vars).is_ok());
+        let duplicate = format!("{actual}\nTARGETS: [\"recap\"]");
+        assert!(review.bind(&duplicate, &review.prompt, &vars).is_err());
         let original = review.prompt.clone();
         let retry = review.correction("补充缺失的目标");
         assert!(!retry.contains("\"notes\":"));

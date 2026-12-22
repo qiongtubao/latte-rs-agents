@@ -73,10 +73,7 @@ pub(crate) fn bind_article_review(
     if verdict == "REJECT" {
         return article_repair::check_rejection(response, material, draft);
     }
-    if response
-        .lines()
-        .any(|line| line.trim().starts_with("TARGETS:"))
-    {
+    if article_repair::has_targets(response) {
         return Err("通过回执不能同时指定待修字段".into());
     }
     let sources = baseline.map(|b| b.reviewed_sources(vars, prompt)).transpose()?.unwrap_or_default();
