@@ -1,7 +1,7 @@
 //! Compile a single semantic decision into a version-bound workflow receipt.
 //! The wire type has no article, approval list, edit path or flow-control key.
 use super::*;
-use crate::workflow::review::Decision;
+use crate::workflow::review::{Decision, EvidenceId};
 
 const PROMPT: &str = "outline_item_prompt";
 
@@ -242,14 +242,21 @@ impl ReviewRound {
             Decision::Evidence { ids, reason } => {
                 if reason.trim().is_empty()
                     || ids.is_empty()
-                    || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
                 {
                     return Err("补证需要非重复的候选编号和理由".into());
                 }
                 let menu = self.candidates(key);
                 let mut requests = Vec::new();
+                let mut seen = BTreeSet::new();
                 for id in ids {
-                    let name = menu.get(&id).ok_or("补证编号不在当前候选中")?;
+                    // Both wire forms must resolve against this article's remaining menu.
+                    let name = match id {
+                        EvidenceId::Index(i) => menu.get(&i).copied(),
+                        EvidenceId::Symbol(symbol) => menu.values().copied().find(|&s| s == symbol),
+                    }.ok_or("补证编号或函数名不在当前候选中")?;
+                    if !seen.insert(name) {
+                        return Err("补证候选重复".into());
+                    }
                     requests.push(json!({"article":key,"symbol":name}));
                 }
                 json!({"status":"need_evidence","reason":reason,"requests":requests})

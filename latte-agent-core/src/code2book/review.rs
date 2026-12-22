@@ -1927,10 +1927,16 @@ mod tests {
         let ask = r#"{"decision":"evidence","ids":[1],"reason":"核实具体调用"}"#;
         let receipt: Value = decode(&round.compile_decision(ask).unwrap()).unwrap();
         assert_eq!(receipt["requests"], json!([{"article":"page-0","symbol":"callee"}]));
+        let named = ask.replace("[1]", r#"["callee"]"#);
+        assert_eq!(round.compile_decision(&named).unwrap(), round.compile_decision(ask).unwrap());
+        for invalid in [r#"["unrelated"]"#, r#"[1,"callee"]"#, r#"["1"]"#] {
+            assert!(round.compile_decision(&ask.replace("[1]", invalid)).is_err());
+        }
         assert!(round.compile_decision(&ask.replace("[1]", "[1,1]")).is_err());
         assert!(round.compile_decision(&ask.replace("[1]", "[2]")).is_err());
         round.requested.insert(serde_json::from_value(receipt["requests"][0].clone()).unwrap());
         assert!(round.compile_decision(ask).is_err());
+        assert!(round.compile_decision(&named).is_err());
     }
 
     #[test]

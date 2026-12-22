@@ -229,6 +229,16 @@ pub(super) fn compile(cwd: &Path, survey: &Survey) -> Option<blueprint::Blueprin
             rows.push(json!({"record":"chapter","key":chapter}));
             guide.push(json!({"record":chapter,"function":lesson.source.symbol}));
         }
+        // The entry is a single proven return expression. Do not turn
+        // comments before it into promises about downstream behavior.
+        if lesson.key == lessons[0].key {
+            rows.push(json!({"record":"article","key":lesson.key,"source":lesson.source,
+                "supporting_sources":lesson.supporting_sources,"stages":lesson.stages,
+                "after":lesson.after,"write_after":lesson.write_after,
+                "title":format!("{entry} 如何转交给 {dispatch}"),
+                "question":format!("{entry} 调用 {dispatch} 时传入哪些实参，又如何返回调用结果？")}));
+            continue;
+        }
         let evidence = lesson
             .supporting_sources
             .iter()

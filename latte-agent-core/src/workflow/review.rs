@@ -523,6 +523,13 @@ mod tests {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EvidenceId {
+    Index(usize),
+    Symbol(String),
+}
+
 /// A reviewer reports a semantic decision on its current unit. The engine
 /// owns item identity, scope, dependency state, and final acceptance.
 #[derive(Deserialize)]
@@ -544,7 +551,7 @@ pub(crate) enum Decision {
         #[serde(default)]
         checks: Vec<Resolution>,
     },
-    Evidence { ids: Vec<usize>, reason: String },
+    Evidence { ids: Vec<EvidenceId>, reason: String },
     Blocked { reason: String },
 }
 

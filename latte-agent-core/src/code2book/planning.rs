@@ -3664,7 +3664,9 @@ mod tests {
             let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
             json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
         }).collect::<Vec<_>>();
+        copy.retain(|row| row["record"] != "lesson-1");
         let first = decoder(&copy).unwrap();
+        assert!(first.to_string().contains("serve 调用 route"));
         assert!(records::Draft::start(cwd,&first.to_string(),&raw).unwrap().is_some());
         let mut extended = copy.clone();
         for row in &mut extended { row["title"] = row["record"].clone(); }

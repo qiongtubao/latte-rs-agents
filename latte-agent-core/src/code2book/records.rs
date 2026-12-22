@@ -79,6 +79,9 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
                 Some("chapter") => (row["key"].as_str().unwrap(), "goal"),
                 _ => (row["key"].as_str().unwrap(), "question"),
             };
+            if fixed && row["question"].is_string() && row["title"].is_string() {
+                continue;
+            }
             let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
             let mut title = graph_copy(&item.title, false);
             if fixed && title == id {
