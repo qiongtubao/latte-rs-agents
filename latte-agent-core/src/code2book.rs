@@ -5127,6 +5127,19 @@ fn experiment_text_error(text: &str) -> Option<&'static str> {
     }
 }
 
+// Only change the validation view. The experiment, review and rendered
+// output retain the submitted text, including whether it quoted a newline.
+fn checked_experiment_text(text: &str, known: Option<&BTreeSet<String>>) -> Option<&'static str> {
+    let Some(known) = known.filter(|items| !items.is_empty() && text.contains('<')) else {
+        return experiment_text_error(text);
+    };
+    let mut view = text.to_owned();
+    for literal in known {
+        view = view.replace(literal, "[]");
+    }
+    experiment_text_error(&view)
+}
+
 type ExperimentTargets = BTreeSet<(String, String)>;
 
 fn experiment_conflicts(prior: &ExperimentTargets, targets: &ExperimentTargets) -> bool {
@@ -5166,7 +5179,8 @@ fn experiment_errors<'a>(
         let mut validate = |field: &str, condition: &'a str, observe: &'a str| {
             let mut valid = true;
             for (name, value) in [("condition", condition), ("observe", observe)] {
-                if let Some(error) = experiment_text_error(value) {
+                let known = survey.and_then(|s| planning::operation::diagnostics(s, &article.key));
+                if let Some(error) = checked_experiment_text(value, known) {
                     report(&format!("{field}.{name}"), error);
                     valid = false;
                 }

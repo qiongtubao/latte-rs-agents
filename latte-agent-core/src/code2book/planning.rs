@@ -6,7 +6,7 @@ pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
 mod index;
-mod operation;
+pub(super) mod operation;
 pub(super) mod placement;
 
 const MAX_ROUTE_FILES: usize = 24;

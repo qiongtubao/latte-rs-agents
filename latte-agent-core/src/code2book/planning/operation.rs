@@ -9,6 +9,8 @@ pub(super) struct Lesson {
     // ownership of calls from the lesson explaining the target itself.
     #[serde(skip)]
     jumps: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    diagnostics: BTreeSet<String>,
     chapter: String,
     key: String,
     source: Source,
@@ -202,6 +204,7 @@ pub(super) fn plan(
             vec![]
         };
         lessons.push(Lesson {
+            diagnostics: BTreeSet::new(),
             jumps: span.jumps.clone(),
             supporting_sources: vec![],
             chapter: chapter.into(),
@@ -389,6 +392,7 @@ fn append_definition(
             vec![]
         };
         route.operation.push(Lesson {
+            diagnostics: BTreeSet::new(),
             jumps: span.jumps,
             chapter: format!("ch-{chapter}"),
             key: key.clone(),
@@ -693,7 +697,35 @@ pub(super) fn expand(
     if route.skipped_files == 0 {
         attach_forwarders(route, nodes, by_name, sources, &mut pinned);
     }
+    for lesson in &mut route.operation {
+        for source in std::iter::once(&lesson.source).chain(&lesson.supporting_sources) {
+            if let Some(raw) = sources.get(&source.path) {
+                for line in raw.lines().take(source.end).skip(source.start - 1) {
+                    lesson.diagnostics.extend(quoted_diagnostics(line));
+                }
+            }
+        }
+    }
     pinned
+}
+
+// Only the quoted display form of a newline-terminated diagnostic may be
+// matched later. Never infer a new prefix from the model's own prose.
+fn quoted_diagnostics(line: &str) -> impl Iterator<Item = String> + '_ {
+    static LOG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""(<[a-zA-Z][a-zA-Z0-9-]*>: [^"<>\r\n\\]{1,240})\\n""#).unwrap()
+    });
+    LOG.captures_iter(line).map(|c| format!("\"{}\"", &c[1]))
+}
+
+pub(in crate::code2book) fn diagnostics<'a>(
+    survey: &'a Survey,
+    key: &str,
+) -> Option<&'a BTreeSet<String>> {
+    active(survey)
+        .iter()
+        .find(|l| l.key == key)
+        .map(|l| &l.diagnostics)
 }
 
 // Tiny forwarding bodies often select a policy via a literal argument.
@@ -912,6 +944,21 @@ pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pinned_diagnostic_can_omit_its_escaped_line_ending() {
+        let known = quoted_diagnostics(r#"msg = "<worker>: job failed\n";"#).collect();
+        let text = r#"记录 "<worker>: job failed""#;
+        assert!(experiment_text_error(text).is_some());
+        assert!(checked_experiment_text(text, Some(&known)).is_none());
+        for bad in [
+            r#"记录 "<worker>: wrong""#,
+            r#"记录 "<other>: job failed""#,
+            r#"记录 "<worker>: job failed" <br>"#,
+        ] {
+            assert!(checked_experiment_text(bad, Some(&known)).is_some());
+        }
+    }
 
     #[test]
     fn jump_evidence_stops_at_the_matching_exit_in_the_same_function() {
