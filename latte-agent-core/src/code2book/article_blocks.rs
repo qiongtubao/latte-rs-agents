@@ -125,6 +125,57 @@ fn editable(d: &Draft, m: &Material) -> BTreeMap<String, String> {
         .collect()
 }
 
+// A paragraph inherits acceptance only from a successfully reviewed draft.
+// Keep the evidence shared by siblings separate from their individual text.
+// These records never authorize skipping a changed article's final review.
+pub(super) fn receipts(receipt: &Value, d: &Draft, m: &Material) -> Result<Value, String> {
+    let blocks = &receipt["_blocks"];
+    let evidence = &blocks["evidence"];
+    let local = publication::sha256(
+        compact(&(m, &blocks["review_sources"], &evidence["local"]))?.as_bytes(),
+    );
+    let example = publication::sha256(compact(&(&local, &d.notes))?.as_bytes());
+    let body = publication::sha256(
+        compact(&(
+            &example,
+            &d.example_input,
+            &d.example_reason,
+            &d.example_result,
+        ))?
+        .as_bytes(),
+    );
+    let framing = publication::sha256(
+        compact(&(&body, &evidence["full"], &d.explanation, &d.terms))?.as_bytes(),
+    );
+    let mut entries = BTreeMap::new();
+    for (id, body_text) in editable(d, m) {
+        let digest = match id.as_str() {
+            "introduction" | "recap" => &framing,
+            key if key.starts_with("notes.") => &local,
+            key if key.starts_with("example_") => &example,
+            _ => &body,
+        };
+        entries.insert(
+            id,
+            json!({
+                "status":"accepted",
+                "content_sha256":publication::sha256(body_text.as_bytes()),
+                "evidence_sha256":digest,
+            }),
+        );
+    }
+    Ok(json!({"version":1,"entries":entries}))
+}
+
+pub(super) fn check_receipts(receipt: &Value, d: &Draft, m: &Material) -> Result<(), String> {
+    if let Some(record) = receipt["_blocks"].get("paragraphs") {
+        if record != &receipts(receipt, d, m)? {
+            return Err("段落验收记录与材料或正文不一致，请重新审阅".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_patch(
     before: &Draft,
     after: &Draft,
@@ -228,6 +279,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn paragraph_receipts_follow_only_the_evidence_seen_by_each_group() {
+        let (m, mut d) = fixture();
+        let mut receipt = json!({"_blocks":{"evidence":{"local":"same", "full":"upstream-v1"}}});
+        let first = receipts(&receipt, &d, &m).unwrap();
+        receipt["_blocks"]["paragraphs"] = first.clone();
+        check_receipts(&receipt, &d, &m).unwrap();
+        receipt["_blocks"]["evidence"]["full"] = json!("upstream-v2");
+        assert!(check_receipts(&receipt, &d, &m).is_err());
+        let next = receipts(&receipt, &d, &m).unwrap();
+        let rows = &next["entries"];
+        for (id, row) in first["entries"].as_object().unwrap() {
+            assert_eq!(
+                row != &rows[id],
+                matches!(id.as_str(), "introduction" | "recap")
+            );
+        }
+        d.answer.push('。');
+        let changed = receipts(&receipt, &d, &m).unwrap();
+        for (id, row) in rows.as_object().unwrap() {
+            assert_eq!(row != &changed["entries"][id], id == "answer");
+        }
+        d.notes.insert(42, "变更注释".into());
+        let notes = receipts(&receipt, &d, &m).unwrap();
+        assert_eq!(notes["entries"]["notes.43"], rows["notes.43"]);
+        assert_ne!(notes["entries"]["example_reason"], rows["example_reason"]);
     }
 
     #[test]

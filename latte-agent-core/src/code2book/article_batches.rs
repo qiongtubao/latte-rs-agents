@@ -197,7 +197,7 @@ pub(crate) enum Output {
 
 // Both the example and local body see this projection. Only the opening
 // and recap receive upstream summaries.
-fn local_material(payload: &Value) -> Value {
+pub(super) fn local_material(payload: &Value) -> Value {
     let mut local = payload.clone();
     if let Some(fields) = local.as_object_mut() {
         fields.remove("_write_inputs");

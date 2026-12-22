@@ -5834,7 +5834,7 @@ pub(crate) fn verify_series_prefix(
     for topic in series.topics.iter().take(completed) {
         let (_, chapter, article) = article_ref(topic)?;
         let (material, _, inputs) = article_inputs(&root, topic, &book, workflow)?;
-        if publication::reusable_draft(&root, id, &book, chapter, article, &material, &inputs)?.is_none() {
+        if publication::reusable_draft(&root, id, &book, chapter, article, &material, &inputs, None)?.is_none() {
             return Err(format!("已完成的文章 {topic} 需要重新验收，请运行 /book-write --incremental {id}"));
         }
     }
@@ -6360,6 +6360,28 @@ fn article_inputs(
     book: &Book,
     workflow: &crate::workflow::WorkflowDef,
 ) -> Result<(Material, Value, String), String> {
+    let (material, payload, inputs, _) = prepare_article(cwd, topic, book, workflow)?;
+    Ok((material, payload, inputs))
+}
+
+// Only produced after validating the complete upstream closure.
+struct ArticlePolicy {
+    full: String,
+    local_digest: String,
+}
+
+impl ArticlePolicy {
+    fn evidence(&self) -> Value {
+        json!({"local": self.local_digest, "full": publication::sha256(self.full.as_bytes())})
+    }
+}
+
+fn prepare_article(
+    cwd: &Path,
+    topic: &str,
+    book: &Book,
+    workflow: &crate::workflow::WorkflowDef,
+) -> Result<(Material, Value, String, ArticlePolicy), String> {
     let (id, chapter, article) = article_ref(topic)?;
     let reference = format!("{id}/{chapter}/{article}");
     let upstream = publication::check_upstream(cwd, id, book, article)?;
@@ -6414,7 +6436,8 @@ fn article_inputs(
     if !material.comment_only_lines.is_empty() {
         facts.insert("comment_only_lines", json!(material.comment_only_lines));
     }
-    let mut policy = format!("{:?}", workflow.steps);
+    let steps = format!("{:?}", workflow.steps);
+    let mut policy = steps.clone();
     if !facts.is_empty() {
         policy.push_str(&compact(&facts)?);
     }
@@ -6427,7 +6450,10 @@ fn article_inputs(
         payload[key] = value;
     }
     payload["_write_inputs"] = json!(inputs);
-    Ok((material, payload, inputs))
+    let local_digest = publication::sha256(
+        compact(&(steps, article_batches::local_material(&payload)))?.as_bytes(),
+    );
+    Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))
 }
 
 #[derive(Debug, PartialEq)]
@@ -6730,7 +6756,7 @@ pub(crate) async fn execute(
             if !matches!(action, Action::CheckArticle) {
                 publication::recover(cwd, id, &book)?;
             }
-            let (material, mut payload, inputs) = article_inputs(cwd, topic, &book, workflow)?;
+            let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
             if matches!(action, Action::LoadArticle)
                 && workflow.name == ARTICLE_WORKFLOW
                 && matches!(
@@ -6738,7 +6764,7 @@ pub(crate) async fn execute(
                     Some(Action::PublishArticle)
                 )
                 && !topic.trim().starts_with("--force ")
-                && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs)?
+                && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs, &policy)?
             {
                 return Ok(format!(
                     "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path})",
@@ -6781,8 +6807,10 @@ pub(crate) async fn execute(
                 .find(|step| step.id == "write" && step.task_text().contains("{{article_batch}}"))
                 .map(|step| article_batches::signatures(&payload, &draft, step))
                 .transpose()?;
+            let signatures = blocks.get_or_insert_with(|| json!({}));
+            signatures["evidence"] = policy.evidence();
             if !reviewed.is_empty() {
-                blocks.get_or_insert_with(|| json!({}))["review_sources"] = json!(reviewed);
+                signatures["review_sources"] = json!(reviewed);
             }
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
             Ok(format!(

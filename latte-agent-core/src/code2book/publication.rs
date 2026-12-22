@@ -216,9 +216,30 @@ pub(super) fn write_inputs(
     policy: &str,
 ) -> Result<String, String> {
     let dependencies = dependencies(cwd, id, book, key)?;
+    input_digest(id, key, m, policy, &dependencies)
+}
+
+fn input_digest(id: &str, key: &str, m: &Material, policy: &str, dependencies: &Dependencies) -> Result<String, String> {
     Ok(sha256(
         compact(&(id, key, m, dependencies, sha256(policy.as_bytes())))?.as_bytes(),
     ))
+}
+
+// The policy assembled by prepare_article includes every fact presented to
+// this article, including the bounded upstream recaps and omitted keys.
+// Replay the original digest with ONLY the dependency file hashes switched
+// back. A changed recap, evidence set or workflow cannot pass this check.
+fn can_rebind(
+    receipt: &Value, id: &str, key: &str, material: &Material, policy: &str,
+    current: &Dependencies,
+) -> Result<bool, String> {
+    if !verified_blocks(receipt)? {
+        return Ok(false);
+    }
+    let previous: Dependencies = serde_json::from_value(receipt["_blocks"]["dependencies"].clone())
+        .map_err(|e| e.to_string())?;
+    Ok(previous != *current && previous.keys().eq(current.keys())
+        && receipt["_write_inputs"] == input_digest(id, key, material, policy, &previous)?)
 }
 
 pub(super) fn reusable_draft(
@@ -229,6 +250,8 @@ pub(super) fn reusable_draft(
     article: &str,
     m: &Material,
     inputs: &str,
+    // Prefix verification is read-only and cannot repair stale dependency seals.
+    policy: Option<&ArticlePolicy>,
 ) -> Result<Option<(Value, Draft)>, String> {
     let path = published_draft(id, chapter, article);
     let raw = match std::fs::read_to_string(cwd.join(&path)) {
@@ -236,11 +259,23 @@ pub(super) fn reusable_draft(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("读取验收稿 {path} 失败：{e}")),
     };
-    let receipt: Value = decode(&raw)?;
-    if receipt["_write_inputs"] != inputs || receipt.get("_review_seal").is_none() {
+    let mut receipt: Value = decode(&raw)?;
+    if receipt.get("_review_seal").is_none() {
         return Ok(None);
     }
-    check_seal(cwd, id, book, article, &receipt)?;
+    let rebind = if receipt["_write_inputs"] == inputs {
+        check_seal(cwd, id, book, article, &receipt)?;
+        None
+    } else {
+        let Some(policy) = policy else { return Ok(None) };
+        let current = dependencies(cwd, id, book, article)?;
+        if !can_rebind(&receipt, id, article, m, &policy.full, &current)?
+            || input_digest(id, article, m, &policy.full, &current)? != inputs
+        {
+            return Ok(None);
+        }
+        Some((current, policy))
+    };
     let draft = validate_draft(&raw, m)?;
     if receipt["_approval_sha256"] != approval(m, &draft)?
         || receipt["_verified_experiment"] != json!(m.experiment)
@@ -251,6 +286,14 @@ pub(super) fn reusable_draft(
     // Leave it available for offline export and verified block restoration.
     if article_contract::check_submission(&draft, m).is_err() {
         return Ok(None);
+    }
+    article_blocks::check_receipts(&receipt, &draft, m)?;
+    if let Some((deps, policy)) = rebind {
+        receipt["_blocks"]["evidence"] = policy.evidence();
+        receipt["_write_inputs"] = json!(inputs);
+        receipt["_blocks"]["dependencies"] = json!(deps);
+        receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, &draft, m)?;
+        receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
     }
     Ok(Some((receipt, draft)))
 }
@@ -263,8 +306,9 @@ pub(super) fn reuse(
     article: &str,
     m: &Material,
     inputs: &str,
+    policy: &ArticlePolicy,
 ) -> Result<bool, String> {
-    let Some((receipt, draft)) = reusable_draft(cwd, id, book, chapter, article, m, inputs)? else {
+    let Some((receipt, draft)) = reusable_draft(cwd, id, book, chapter, article, m, inputs, Some(policy))? else {
         return Ok(false);
     };
     let pending = Pending {
@@ -319,10 +363,9 @@ pub(super) fn publish(
     receipt["_write_inputs"] = json!(inputs);
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
     let deps = dependencies(cwd, id, book, article)?;
-    if let Some(mut signatures) = blocks {
-        signatures["dependencies"] = json!(deps);
-        receipt["_blocks"] = signatures;
-    }
+    receipt["_blocks"] = blocks.unwrap_or_else(|| json!({}));
+    receipt["_blocks"]["dependencies"] = json!(deps);
+    receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, draft, material)?;
     receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
     if let Some(record) = &material.experiment {
         receipt["_verified_experiment"] = json!(record);
@@ -544,6 +587,7 @@ fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, S
     {
         return Err(format!("{input} 的材料或正文与验收版本不符，请重新审阅"));
     }
+    article_blocks::check_receipts(&saved, &draft, material)?;
     Ok((draft, signature))
 }
 
@@ -982,7 +1026,7 @@ mod tests {
         child.write_after = Some(vec!["alloc".into()]);
         articles.push(child);
         let child_m = material(cwd, "book/sample/child", &book).unwrap();
-        let inputs = write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap();
+        let (_, _, inputs, _) = prepare_article(cwd, "book/sample/child", &book, &wf).unwrap();
         publish(
             cwd, "book", &book, "sample", "child", &child_m, &draft, &inputs, None, "absent",
         )
@@ -1037,6 +1081,7 @@ mod tests {
                 .unwrap()
                 .contains("child")
         );
+        let (_, _, current_inputs, policy) = prepare_article(cwd, "book/sample/child", &book, &wf).unwrap();
         assert!(
             !reuse(
                 cwd,
@@ -1045,7 +1090,8 @@ mod tests {
                 "sample",
                 "child",
                 &child_m,
-                &write_inputs(cwd, "book", &book, "child", &child_m, "policy").unwrap()
+                &current_inputs,
+                &policy
             )
             .unwrap()
         );
@@ -1134,6 +1180,30 @@ mod tests {
         }
         receipt.as_object_mut().unwrap().remove("_blocks");
         assert!(!verified_blocks(&receipt).unwrap());
+    }
+
+    #[test]
+    fn rebind_requires_the_original_approved_inputs_and_same_dependency_keys() {
+        let vars = article_repair::tests::fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let original = Dependencies::from([("upstream".into(), "old".into())]);
+        let current = Dependencies::from([("upstream".into(), "new".into())]);
+        let inputs = input_digest("book", "child", &m, "review-v1", &original).unwrap();
+        let mut receipt = json!({
+            "_blocks":{"dependencies":original},
+            "_approval_sha256":"approved",
+            "_write_inputs":inputs,
+        });
+        receipt["_review_seal"] = json!(seal(&receipt, &original).unwrap());
+        let eligible = |record: &Value, policy: &str, deps: &Dependencies| {
+            can_rebind(record, "book", "child", &m, policy, deps).unwrap()
+        };
+        assert!(eligible(&receipt, "review-v1", &current));
+        assert!(!eligible(&receipt, "review-v2", &current));
+        assert!(!eligible(&receipt, "review-v1", &Dependencies::new()));
+        assert!(!eligible(&receipt, "review-v1", &Dependencies::from([("other".into(), "new".into())])));
+        receipt["_blocks"]["dependencies"]["upstream"] = json!("edited");
+        assert!(!eligible(&receipt, "review-v1", &current));
     }
 
     #[test]
