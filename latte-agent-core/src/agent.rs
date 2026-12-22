@@ -153,6 +153,8 @@ struct DispatchTimeBudget {
     stop_on_timeout: bool,
     fallback_window: Option<tokio::sync::watch::Sender<FallbackWindow>>,
     progress_timeout: std::sync::OnceLock<String>,
+    // Only the deployment eligible at admission can use a single-model retry.
+    sole_candidate: Option<String>,
     content_idle: Duration,
     first_content: Duration,
     response_headers: Duration,
@@ -1064,6 +1066,19 @@ impl Agent {
             .filter(|mc| mc.model.id != skip_id && mc.is_available())
             .map(|mc| mc.model.id.clone())
             .next()
+    }
+
+    // Use the same persistent exclusions as request admission. A temporary
+    // cooldown is still a configured alternative, not a single-model policy.
+    pub(crate) fn workflow_candidates(&self) -> impl Iterator<Item = &ModelClient> {
+        let exclusions = RequestRejections::default();
+        self.model_chain.iter().filter(move |mc| exclusions.reason(mc).is_none())
+    }
+
+    fn sole_workflow_candidate(&self) -> Option<&ModelClient> {
+        let mut candidates = self.workflow_candidates();
+        let only = candidates.next()?;
+        (candidates.next().is_none() && only.is_available()).then_some(only)
     }
 
     /// Build the system message for this agent.
@@ -4793,8 +4808,17 @@ impl AgentRunner {
             .filter(|_| attempt < max_retries)
             .map(|d| auto_pause_backoff(attempt, d));
 
-        let billing = crate::billing::blocked_summary();
-        let credentials = crate::credentials::blocked_summary();
+        // A manual resume may only re-probe accounts in this paused chain.
+        // Keep the list captured before waiting, not the global registry.
+        let blocked = |check: fn(&latte_ai::models::Model) -> Option<String>| {
+            self.agent.model_chain.iter().map(|mc| &mc.model)
+                .filter(|model| check(model).is_some()).collect::<Vec<_>>()
+        };
+        let billing = blocked(crate::billing::blocked);
+        let credentials = blocked(crate::credentials::blocked);
+        let names = |models: &[&latte_ai::models::Model]| {
+            models.iter().map(|m| format!("{}（{}）", m.provider, m.id)).collect::<Vec<_>>().join("；")
+        };
         let all_billing = failures_are_all_billing(e);
         let all_permanent = failures_are_all_permanent_accounts(e);
         let all_rejected = matches!(
@@ -4811,12 +4835,12 @@ impl AgentRunner {
         let hint = if all_billing {
             format!(
                 "模型链上能用的账户都余额不足/配额耗尽：{}。重试无意义，已停下等你处理——充值（或在模型配置里换掉这些模型）后点 ▶ 继续，会重新检测",
-                billing.join("；")
+                names(&billing)
             )
         } else if all_permanent && !credentials.is_empty() {
             format!(
                 "模型链上的凭证/模型授权均被拒绝：{}。已摘除且不自动重试——修正 API key 或授权后点 ▶ 继续，会重新检测",
-                credentials.join("；")
+                names(&credentials)
             )
         } else if all_rejected {
             "模型都拒绝了这份请求本身（确定性 4xx：payload 字段 / 工具 schema / 模型 id 不被接受）——原样重发结果不会变，已停下等你处理。按上面的原始报错修正请求或模型配置后点 ▶ 继续，重试会重新走整条模型链"
@@ -4843,7 +4867,7 @@ impl AgentRunner {
         let hint = if !all_billing && !billing.is_empty() {
             format!(
                 "{hint}。另：{} 余额不足/配额耗尽，已摘除、不参与重试，充值后点 ▶ 继续会重新启用",
-                billing.join("；")
+                names(&billing)
             )
         } else {
             hint
@@ -4851,7 +4875,7 @@ impl AgentRunner {
         let hint = if !all_permanent && !credentials.is_empty() {
             format!(
                 "{hint}。另：{} 鉴权失败，已摘除、不参与自动重试，修正后点 ▶ 继续会重新检测",
-                credentials.join("；")
+                names(&credentials)
             )
         } else {
             hint
@@ -4895,14 +4919,14 @@ impl AgentRunner {
                 crate::credentials::clear_missing(&mc.model);
             }
             if !billing.is_empty() {
-                let n = crate::billing::clear_all();
+                let n = billing.iter().filter(|m| crate::billing::clear_for(m)).count();
                 tracing::info!(
                     accounts = n,
                     "manual resume: billing blocks cleared for re-probe"
                 );
             }
             if !credentials.is_empty() {
-                let n = crate::credentials::clear_all();
+                let n: usize = credentials.iter().map(|m| crate::credentials::clear_for(m)).sum();
                 tracing::info!(
                     accounts = n,
                     "manual resume: credential blocks cleared for re-probe"
@@ -5780,6 +5804,7 @@ impl AgentRunner {
             stop_on_timeout: false,
             fallback_window: None,
             progress_timeout: Default::default(),
+            sole_candidate: None,
             content_idle: workflow_content_idle(),
             first_content: workflow_first_content(),
             response_headers: workflow_response_headers(),
@@ -5795,6 +5820,11 @@ impl AgentRunner {
     pub(crate) fn configure_workflow_timeouts(&mut self, retry_safe: bool, allow_fallback: bool) {
         if let Some(budget) = &mut self.dispatch_deadline {
             budget.stop_on_timeout = true;
+            budget.sole_candidate = if retry_safe && allow_fallback {
+                self.agent.sole_workflow_candidate().map(|mc| crate::credentials::deployment_key(&mc.model))
+            } else {
+                None
+            };
             budget.guard_repetition = retry_safe
                 && std::env::var("LATTE_AGENT_WORKFLOW_REPETITION_GUARD").as_deref() != Ok("0");
             if !retry_safe {
@@ -5824,14 +5854,17 @@ impl AgentRunner {
         let Some(budget) = &self.dispatch_deadline else { return false };
         let request = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
         if !first_event_timed_out(error) || !budget.owns_retry_slot(request)
-            || self.agent.model_chain.len() != 1
+            || budget.progress_timeout.get().is_some()
         {
             return false;
         }
         let Some(snapshot) = latte_ai::stream_probe::StreamProbe::current_snapshot() else {
             return false;
         };
-        if snapshot.request != request as u64 || snapshot.model_id != self.agent.model_chain[0].model.id
+        let Some(only) = self.agent.sole_workflow_candidate() else { return false };
+        let deployment = crate::credentials::deployment_key(&only.model);
+        if budget.sole_candidate.as_ref() != Some(&deployment)
+            || snapshot.request != request as u64 || snapshot.model_id != only.model.id
             || !unanswered(&snapshot)
         {
             return false;
@@ -5845,10 +5878,8 @@ impl AgentRunner {
             return false;
         }
         budget.clock.wait_for_budget(budget.clock.active_elapsed() + backoff).await;
-        if window >= budget.remaining() {
-            return false;
-        }
-        true
+        window < budget.remaining() && self.agent.sole_workflow_candidate()
+            .is_some_and(|mc| crate::credentials::deployment_key(&mc.model) == deployment)
     }
 
     // Dropping the old receiver is safe only while its partial answer is
@@ -10300,6 +10331,42 @@ mod tests {
         assert_eq!(runner.agent.model_id, "m-new");
     }
 
+    #[tokio::test]
+    async fn manual_resume_reprobes_only_the_paused_chain() {
+        let own = Model { provider: "resume-scope".into(), id: "own".into(), ..test_model() };
+        let other = Model { id: "unrelated".into(), ..own.clone() };
+        let separate = Model { provider: "separate-billing".into(), ..other.clone() };
+        for model in [&own, &other] {
+            crate::credentials::mark(model, &AiError::Api { status: 403, message: "denied".into() });
+        }
+        crate::billing::mark(&separate, "insufficient balance");
+        let agent = Agent::new_with_chain(
+            "test".into(), test_role(), vec![own.clone()], GenerateParams::default(),
+        ).unwrap();
+        let gate = crate::pause_gate::AgentPauseGate::new("scope");
+        let runner = AgentRunner::new(agent).with_agent_pause_gate(gate.clone());
+        let err = AgentError::ModelsUnavailable {
+            tried: vec![own.id.clone()],
+            failures: vec![(own.id.clone(), crate::credentials::CREDENTIAL_FAILURE_PREFIX.into())],
+            next_retry_in: None,
+        };
+        let mut rejected = RequestRejections::default();
+        let (resumed, reason) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(runner.pause_model_chain(&err, 0, &mut rejected), async {
+                while !gate.is_paused() {
+                    tokio::task::yield_now().await;
+                }
+                let reason = gate.pause_reason().unwrap();
+                gate.resume();
+                reason
+            })
+        }).await.unwrap();
+        assert!(resumed && !reason.contains("unrelated") && !reason.contains("separate-billing"));
+        assert!(crate::credentials::blocked(&own).is_none());
+        assert_eq!(crate::credentials::clear_for(&other), 1);
+        assert!(crate::billing::clear_for(&separate));
+    }
+
     /// 模型全链不可用 + 挂了 session 暂停门 → 自动暂停（带原因），
     /// 用户「继续」（resume）后返回 true 让调用方重试。
     #[tokio::test]
@@ -11487,7 +11554,7 @@ retry_on_cooldown_secs = 75
 
         assert_eq!(s1.received_requests().await.unwrap().len(), 1);
         assert_eq!(s2.received_requests().await.unwrap().len(), 2);
-        crate::credentials::clear_all();
+        crate::credentials::clear_for(&agent.model_chain[0].model);
     }
 
     /// 全链都在冷却时 `failures` 不能是空的：暂停原因必须能点名「谁、还剩
@@ -11791,6 +11858,49 @@ retry_on_cooldown_secs = 75
         assert!(!budget.owns_retry_slot(3));
         budget.retry_in_slot();
         assert!(!budget.owns_retry_slot(4));
+    }
+
+    #[tokio::test]
+    async fn blocked_deployments_do_not_prevent_a_single_unanswered_retry() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for stream in [false, true] {
+            let server = MockServer::builder().start().await;
+            let denied = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+                .up_to_n_times(1).mount(&server).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "text/event-stream")
+                    .set_body_string(openai_sse_body(&["recovered"])))
+                .mount(&server).await;
+            let mut active = model_at(&server, "active");
+            active.timeout_secs = Some(1);
+            let blocked = model_at(&denied, "blocked");
+            crate::credentials::mark(&blocked, &AiError::Api { status: 403, message: "denied".into() });
+            let models = if stream { vec![blocked, active] } else { vec![active, blocked] };
+            let agent = Agent::new_with_chain(
+                "test".into(), test_role(), models, GenerateParams::default(),
+            ).unwrap();
+            let count = agent.workflow_candidates().count();
+            assert_eq!(count, 1);
+            let (clock, allowed) = crate::workflow::start_speaker_attempt(
+                &Default::default(), &Default::default(), count, true, None,
+            );
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            runner.set_dispatch_deadline(clock, Duration::from_secs(15));
+            runner.configure_workflow_timeouts(true, allowed);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
+            assert_eq!(result.unwrap(), "recovered");
+            assert!(denied.received_requests().await.unwrap().is_empty());
+            assert_eq!(crate::credentials::clear_for(&model_at(&denied, "blocked")), 1);
+            let sent = server.received_requests().await.unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].body, sent[1].body);
+        }
     }
 
     #[tokio::test]
@@ -12445,7 +12555,6 @@ retry_on_cooldown_secs = 75
             if status == 402 {
                 assert_eq!(result.unwrap(), "recovered");
                 assert_eq!(requests, 3);
-                // Parallel manual-resume tests can clear the global registry.
                 // Observe the actual removal event and requests for this turn.
                 assert!(std::iter::from_fn(|| notices.try_recv().ok())
                     .any(|notice| notice.models.iter().any(|id| id == "rejected-backup")));
@@ -12585,6 +12694,7 @@ retry_on_cooldown_secs = 75
             stop_on_timeout: false,
             fallback_window: None,
             progress_timeout: Default::default(),
+            sole_candidate: None,
             content_idle: workflow_content_idle(),
             first_content: workflow_first_content(),
             response_headers: workflow_response_headers(),

@@ -426,7 +426,12 @@ pub fn blocked_summary() -> Vec<String> {
         .collect()
 }
 
-/// 全部放行（用户手动继续：多半是刚充完值）。返回放行的账户数。
+/// A paused chain may re-probe its own billing account only.
+pub(crate) fn clear_for(model: &latte_ai::models::Model) -> bool {
+    registry().lock().remove(&account_key(model)).is_some()
+}
+
+/// 全部放行。返回放行的账户数。
 pub fn clear_all() -> usize {
     let mut reg = registry().lock();
     let n = reg.len();

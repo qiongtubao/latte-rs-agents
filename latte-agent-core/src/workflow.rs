@@ -15311,7 +15311,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         let cancel = inp.cancel_flag.clone();
         // A return-review redo shares the original dispatch budget.
         let (attempt_clock, allow_fallback) = start_speaker_attempt(
-            &dispatch_clock, &ask_wait, runner.agent().model_chain.len(), retry_enabled,
+            &dispatch_clock, &ask_wait, runner.agent().workflow_candidates().count(), retry_enabled,
             std::env::var("LATTE_AGENT_WORKFLOW_RETRY_UNANSWERED").ok().as_deref(),
         );
         runner.set_dispatch_deadline(attempt_clock.clone(), step_budget);

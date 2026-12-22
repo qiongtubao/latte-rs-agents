@@ -186,6 +186,14 @@ pub fn blocked_summary() -> Vec<String> {
     entries
 }
 
+/// Release only this account's 401 and this deployment's 403. Other
+/// deployments on the same account can have separate access restrictions.
+pub(crate) fn clear_for(model: &latte_ai::models::Model) -> usize {
+    let mut entries = registry().lock();
+    usize::from(entries.remove(&account_block_key(model)).is_some())
+        + usize::from(entries.remove(&model_block_key(model)).is_some())
+}
+
 /// Manual resume explicitly requests a fresh probe. A rotated key does not
 /// require this because its fingerprint already differs.
 pub fn clear_all() -> usize {
