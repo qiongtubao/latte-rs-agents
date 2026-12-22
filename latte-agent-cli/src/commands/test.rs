@@ -316,6 +316,7 @@ impl ModelErrorKindExt for ModelErrorKind {
             Self::RateLimited { .. } => "RateLimited",
             Self::Http { .. } => "Http",
             Self::Auth => "Auth",
+            Self::Forbidden => "Forbidden",
             Self::ModelNotFound => "ModelNotFound",
             Self::Stream { .. } => "Stream",
             Self::Serde { .. } => "Serde",
@@ -368,6 +369,19 @@ mod tests {
             msg.contains("check api_key"),
             "expected user_hint, got: {msg}"
         );
+    }
+
+    #[test]
+    fn model_permission_denial_is_not_a_bad_key_or_retryable() {
+        let e = AiError::Api { status: 403, message: "provider detail".into() };
+        let kind = ModelErrorKind::from(&e);
+        assert_eq!(kind, ModelErrorKind::Forbidden);
+        assert!(!kind.is_retryable());
+        assert!(format_ai_error(&e).contains("model access"));
+        assert!(!format_ai_error(&e).contains("check api_key"));
+        assert_eq!(ModelErrorKind::from(&AiError::Api {
+            status: 401, message: "forbidden".into(),
+        }), ModelErrorKind::Auth);
     }
 
     #[test]
@@ -487,6 +501,7 @@ mod tests {
                 message: "x".into(),
             },
             ModelErrorKind::Auth,
+            ModelErrorKind::Forbidden,
             ModelErrorKind::ModelNotFound,
             ModelErrorKind::Stream {
                 message: "x".into(),

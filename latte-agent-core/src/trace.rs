@@ -33,8 +33,10 @@ pub enum ModelErrorKind {
     RateLimited { retry_after_secs: f64 },
     /// 任意 HTTP 状态码（4xx/5xx 中除已分类的）。
     Http { status: u16, message: String },
-    /// 鉴权失败（401/403）。需要用户修 api_key。
+    /// 身份验证失败（401）。
     Auth,
+    /// HTTP 403 denies this operation, not necessarily the entire account.
+    Forbidden,
     /// 模型不存在（404）。需要用户修 model id。
     ModelNotFound,
     /// SSE / 流式连接异常。
@@ -59,6 +61,7 @@ impl ModelErrorKind {
             Self::RateLimited { .. } => "rate_limited",
             Self::Http { .. } => "http_error",
             Self::Auth => "auth",
+            Self::Forbidden => "forbidden",
             Self::ModelNotFound => "model_not_found",
             Self::Stream { .. } => "stream",
             Self::Serde { .. } => "serde",
@@ -74,7 +77,7 @@ impl ModelErrorKind {
         match self {
             // Auth / 404 / serde / config 这些永久错：重试同一个会
             // 100% 失败，应该立刻 fallback。
-            Self::Auth | Self::ModelNotFound | Self::Serde { .. } | Self::Config { .. } => false,
+            Self::Auth | Self::Forbidden | Self::ModelNotFound | Self::Serde { .. } | Self::Config { .. } => false,
             _ => true,
         }
     }
@@ -90,6 +93,7 @@ impl ModelErrorKind {
                 _ => "request rejected by vendor",
             },
             Self::Auth => "auth failed — check api_key",
+            Self::Forbidden => "HTTP 403 — check model access and plan permissions",
             Self::ModelNotFound => "model id not recognized by vendor",
             Self::Stream { .. } => "response stream interrupted",
             Self::Serde { .. } => "vendor returned unparseable response",
@@ -123,7 +127,8 @@ impl From<&AiError> for ModelErrorKind {
                 }
             }
             AiError::Api { status, message } => match *status {
-                401 | 403 => Self::Auth,
+                401 => Self::Auth,
+                403 => Self::Forbidden,
                 404 => Self::ModelNotFound,
                 429 => Self::RateLimited {
                     retry_after_secs: 0.0,
@@ -2187,6 +2192,7 @@ mod tests {
                 r#"{"kind":"connect_failed"}"#,
             ),
             (ModelErrorKind::Auth, r#"{"kind":"auth"}"#),
+            (ModelErrorKind::Forbidden, r#"{"kind":"forbidden"}"#),
             (
                 ModelErrorKind::ModelNotFound,
                 r#"{"kind":"model_not_found"}"#,

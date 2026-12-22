@@ -172,8 +172,16 @@ async fn test_via_aiclient(req: &TestModelRequest, started: Instant) -> TestMode
             mode: String::new(),
             latency_ms: latency,
             response: None,
-            error: Some(format!("{e}")),
-            status: None,
+            error: Some(match latte_agent_core::trace::ModelErrorKind::from(&e) {
+                latte_agent_core::trace::ModelErrorKind::Forbidden => {
+                    format!("HTTP 403，请检查模型权限和套餐范围。{e}")
+                }
+                _ => e.to_string(),
+            }),
+            status: match e {
+                latte_ai::error::AiError::Api { status, .. } => Some(status),
+                _ => None,
+            },
             available_models: None,
             max_tokens_sent: sent,
         },
@@ -766,6 +774,27 @@ mod tests {
 
     /// 「测试模型」必须用**配置里的**输出上限发请求，并把该值报回前端。
     ///
+    #[tokio::test]
+    async fn catalog_success_does_not_imply_generation_access() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"data":[{"id":"probe"}]})))
+            .mount(&server).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(403)
+            .set_body_json(serde_json::json!({"error":{"message":"plan restriction"}})))
+            .expect(1).mount(&server).await;
+        let req = |mode| TestModelRequest {
+            def: def_at(&server.uri(), "openai", 128),
+            mode, prompt: "hi".into(), images: vec![], probe_path: None,
+        };
+        assert!(run_test(req(TestMode::Connectivity)).await.ok);
+        let denied = run_test(req(TestMode::AiClient)).await;
+        assert!(!denied.ok);
+        assert_eq!(denied.status, Some(403));
+        assert!(denied.error.unwrap().contains("模型权限"));
+    }
+
     /// 回归：这个面板以前在 aiclient / http 两个模式里都写死
     /// `max_tokens: 1024`。后果是配置里那个值**从来没被测到过** —— 面板显示
     /// 「✓ 通过」，真实 chat 用配置值照样可能被厂商 4xx 拒。既然现在配置值

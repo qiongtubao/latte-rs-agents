@@ -414,7 +414,11 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
             crate::trace::TraceEvent::FallbackTriggered {
                 meta, from_model, to_model: Some(to), cause_kind, ..
             } => {
-                let cause = cause_kind.as_ref().map_or("unknown", |kind| kind.label());
+                let cause = match cause_kind.as_ref() {
+                    Some(crate::trace::ModelErrorKind::Forbidden) => "HTTP 403，请检查模型权限和套餐范围",
+                    Some(kind) => kind.label(),
+                    None => "unknown",
+                };
                 let _ = self.event_tx.send(ChatEvent::Status {
                     message: format!("{} 的模型从 {from_model} 切换到 {to}（{cause}）", meta.role),
                 });
