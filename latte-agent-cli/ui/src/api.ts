@@ -1171,6 +1171,10 @@ export interface ModelDef {
   cost_per_million_output?: number | null;
   tier?: string | null;
   timeout_secs?: number | null;
+  response_headers_timeout_secs?: number | null;
+  first_event_timeout_secs?: number | null;
+  idle_timeout_secs?: number | null;
+
 }
 
 /** `ModelWithSource` = `ModelDef` + 主键 + 来源标识 + 文件位置。

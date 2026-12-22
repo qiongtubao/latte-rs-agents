@@ -802,6 +802,12 @@ pub struct ModelDef {
     /// 配大配小都会误伤另一边，已拆开。
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub response_headers_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub first_event_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 fn model_enabled_by_default() -> bool { true }

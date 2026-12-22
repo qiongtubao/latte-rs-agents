@@ -155,10 +155,7 @@ struct DispatchTimeBudget {
     progress_timeout: std::sync::OnceLock<String>,
     // Only the deployment eligible at admission can use a single-model retry.
     sole_candidate: Option<String>,
-    content_idle: Duration,
-    first_content: Duration,
-    response_headers: Duration,
-    first_output: Duration,
+    progress: ProgressOverrides,
     guard_repetition: bool,
 }
 
@@ -249,7 +246,7 @@ impl DispatchTimeBudget {
         let mut available = chain[start..].iter().filter(|mc| mc.is_available());
         let next = available.next()?;
         let mut slot = FallbackWindow::new(
-            current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(), self.first_content,
+            current.request + 1, self.clock.active_elapsed(), self.limit, 1 + available.count(), self.progress.for_model(Some(next)).first_content,
         );
         slot.start = start;
         window.send_replace(slot);
@@ -732,7 +729,7 @@ impl Agent {
             let result = tokio::select! {
                 biased;
                 result = attempt.chat(&mc.client, messages, p, budget) => result,
-                message = response_progress_timeout(budget, &self.model_chain, meter, reserved, true) => Err(AiError::Stream(message)),
+                message = response_progress_timeout(budget, &self.model_chain, meter, reserved, true, Some(mc)) => Err(AiError::Stream(message)),
             };
             crate::model_breaker::record(&mc.model, result.as_ref().err());
             match result {
@@ -3333,13 +3330,67 @@ Do NOT include markdown formatting, backticks, or any explanation.";
     }
 }
 
-/// Earlier handoff for a silent HTTP request, independent of the model's
-/// first-event and idle limits. Never shorten the last available attempt.
-fn workflow_response_headers() -> Duration {
-    Duration::from_secs(
-        std::env::var("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS")
-            .ok().and_then(|value| value.parse().ok()).unwrap_or(90),
-    )
+// A configured model owns its progress windows. Explicit phase overrides
+// (including zero) still win. Never learn a shorter model deadline from
+// fast responses, and never carry a primary's windows into its backup.
+#[derive(Clone, Copy, Default)]
+struct ProgressOverrides {
+    response_headers: Option<Duration>,
+    first_output: Option<Duration>,
+    first_content: Option<Duration>,
+    content_idle: Option<Duration>,
+}
+
+#[derive(Clone, Copy)]
+struct ProgressLimits {
+    response_headers: Duration,
+    first_output: Duration,
+    first_content: Duration,
+    content_idle: Duration,
+    adaptive_headers: bool,
+    headers_require_backup: bool,
+}
+
+impl ProgressOverrides {
+    fn from_env() -> Self {
+        fn read(key: &str) -> Option<Duration> {
+            std::env::var(key).ok()?.parse().ok().map(Duration::from_secs)
+        }
+        Self {
+            response_headers: read("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS"),
+            first_output: read("LATTE_AGENT_WORKFLOW_FIRST_OUTPUT_SECS"),
+            first_content: read("LATTE_AGENT_WORKFLOW_FIRST_CONTENT_SECS"),
+            content_idle: read("LATTE_AGENT_WORKFLOW_CONTENT_IDLE_SECS"),
+        }
+    }
+
+    fn for_model(mut self, client: Option<&ModelClient>) -> ProgressLimits {
+        let Some(mc) = client else { return self.resolve(None) };
+        let model = &mc.model;
+        let headers = model.response_headers_timeout_secs.filter(|s| *s > 0);
+        let only_with_backup = headers.is_some() && self.response_headers.is_none();
+        self.response_headers = self.response_headers.or_else(|| headers.map(Duration::from_secs));
+        self.first_output = self.first_output.or_else(|| model.first_event_window().map(Duration::from_secs));
+        self.content_idle = self.content_idle.or_else(|| model.idle_window().map(Duration::from_secs));
+        let mut limits = self.resolve(model.timeout_secs);
+        limits.headers_require_backup = only_with_backup;
+        limits
+    }
+
+    fn resolve(self, seconds: Option<u64>) -> ProgressLimits {
+        let model = seconds.filter(|s| *s > 0).map(Duration::from_secs);
+        let limit = |setting: Option<Duration>, default| {
+            setting.or(model).unwrap_or(Duration::from_secs(default))
+        };
+        ProgressLimits {
+            response_headers: limit(self.response_headers, 90),
+            first_output: limit(self.first_output, 120),
+            first_content: limit(self.first_content, 180),
+            content_idle: limit(self.content_idle, 60),
+            headers_require_backup: false,
+            adaptive_headers: self.response_headers.is_none() && model.is_none(),
+        }
+    }
 }
 
 // Keep the configured ceiling on cold starts. Only a consistently faster
@@ -3374,7 +3425,6 @@ fn primary_header_limit(
     request: usize,
 ) -> Duration {
     if request != 1 || chain.len() < 2 || ceiling <= Duration::from_secs(30)
-        || std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some()
     {
         return ceiling;
     }
@@ -3407,14 +3457,16 @@ async fn response_progress_timeout(
     meter: RequestMeter<'_>,
     reserved: u64,
     buffered: bool,
+    client: Option<&ModelClient>,
 ) -> String {
     use std::future::pending;
     let Some(budget) = budget else { return pending().await };
+    let limits = budget.progress.for_model(client);
     let request = budget.requests_started.load(std::sync::atomic::Ordering::Relaxed);
     let start = budget.clock.active_elapsed();
     tokio::select! {
-        message = initial_event_timeout(budget, chain, meter, reserved, request, start) => message,
-        message = terminal_progress_timeout(budget, chain, request, start, buffered) => message,
+        message = initial_event_timeout(budget, limits, chain, meter, reserved, request, start) => message,
+        message = terminal_progress_timeout(budget, limits, chain, request, start, buffered) => message,
     }
 }
 
@@ -3422,13 +3474,14 @@ async fn response_progress_timeout(
 // owns the handoff and checks token headroom before dropping live work.
 async fn terminal_progress_timeout(
     budget: &DispatchTimeBudget,
+    limits: ProgressLimits,
     chain: &[ModelClient],
     request: usize,
     start: Duration,
     buffered: bool,
 ) -> String {
     use std::future::pending;
-    let Some(interval) = [budget.first_content, budget.content_idle].into_iter()
+    let Some(interval) = [limits.first_content, limits.content_idle].into_iter()
         .filter(|limit| !limit.is_zero()).min() else {
         return pending().await;
     };
@@ -3450,21 +3503,21 @@ async fn terminal_progress_timeout(
         let now = budget.clock.active_elapsed();
         let partial = snapshot.content_bytes > 0;
         if partial {
-            if budget.content_idle.is_zero() {
+            if limits.content_idle.is_zero() {
                 return pending().await;
             }
             let Some(last) = snapshot.last_content_ms else { return pending().await };
-            wake = start.saturating_add(Duration::from_millis(last)).saturating_add(budget.content_idle);
+            wake = start.saturating_add(Duration::from_millis(last)).saturating_add(limits.content_idle);
         } else {
             // Content can start just after this check. Wake early enough to
             // enforce the post-content deadline even with reasoning disabled.
             wake = now.saturating_add(interval);
-            if budget.first_content.is_zero() || snapshot.reasoning_bytes == 0 {
+            if limits.first_content.is_zero() || snapshot.reasoning_bytes == 0 {
                 continue;
             }
             let Some(first) = snapshot.first_progress_ms else { continue };
             wake = wake.min(start.saturating_add(Duration::from_millis(first))
-                .saturating_add(budget.first_content));
+                .saturating_add(limits.first_content));
         }
         if now < wake {
             continue;
@@ -3483,16 +3536,17 @@ async fn terminal_progress_timeout(
         }
         if partial {
             return format!("正文停滞超时（{}ms 未收到新正文、工具或结束事件，model/content_idle）",
-                budget.content_idle.as_millis());
+                limits.content_idle.as_millis());
         }
         return format!("持续推理超时（{}ms 未收到正文、工具或结束事件，model/first_content）",
-            budget.first_content.as_millis());
+            limits.first_content.as_millis());
     }
     pending().await
 }
 
 async fn initial_event_timeout(
     budget: &DispatchTimeBudget,
+    limits: ProgressLimits,
     chain: &[ModelClient],
     meter: RequestMeter<'_>,
     reserved: u64,
@@ -3501,15 +3555,20 @@ async fn initial_event_timeout(
 ) -> String {
     use std::future::pending;
     let remaining = budget.limit.saturating_sub(start);
-    let limit = primary_header_limit(budget.response_headers, chain, meter, request);
+    let limit = if limits.adaptive_headers {
+        primary_header_limit(limits.response_headers, chain, meter, request)
+    } else {
+        limits.response_headers
+    };
     let headers = !limit.is_zero() && limit < remaining
         && budget.owns_retry_slot(request)
-        && (chain.len() > 1 || limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining);
-    let output = !budget.first_output.is_zero() && budget.first_output < remaining;
+        && (chain.len() > 1 || (!limits.headers_require_backup
+            && limit.saturating_mul(2).saturating_add(UNANSWERED_BACKOFF) < remaining));
+    let output = budget.stop_on_timeout && !limits.first_output.is_zero() && limits.first_output < remaining;
     let mut wake = match (headers, output) {
-        (true, true) => limit.min(budget.first_output),
+        (true, true) => limit.min(limits.first_output),
         (true, false) => limit,
-        (false, true) => budget.first_output,
+        (false, true) => limits.first_output,
         (false, false) => return pending().await,
     };
     let snapshot = loop {
@@ -3534,7 +3593,7 @@ async fn initial_event_timeout(
             }
             // Headers might arrive immediately after this check. The next
             // output deadline cannot be earlier than one full window from now.
-            wake = elapsed.saturating_add(budget.first_output);
+            wake = elapsed.saturating_add(limits.first_output);
             if headers { wake = wake.min(limit); }
             continue;
         }
@@ -3546,13 +3605,13 @@ async fn initial_event_timeout(
         }
         // Anchor to the actual HTTP open, not to admission or the most
         // recent SSE heartbeat. An open without a status is valid for SSE.
-        wake = Duration::from_millis(at).saturating_add(budget.first_output);
+        wake = Duration::from_millis(at).saturating_add(limits.first_output);
         if elapsed >= wake {
             if chain.len() > 1 && !meter.can_repeat(reserved) {
                 return pending().await;
             }
             return format!("响应头后等待首个有效事件超时（{}ms 无正文、推理、工具或结束事件，model/first_output）",
-                budget.first_output.as_millis());
+                limits.first_output.as_millis());
         }
     };
     if !meter.can_repeat(reserved) {
@@ -3570,26 +3629,6 @@ async fn initial_event_timeout(
         return pending().await;
     }
     format!("等待响应头超时（{}ms 无响应，model/response_headers）", limit.as_millis())
-}
-
-/// Cap fallback slots and terminal reasoning-only waits for safe workflows.
-fn workflow_first_content() -> Duration {
-    Duration::from_secs(
-        std::env::var("LATTE_AGENT_WORKFLOW_FIRST_CONTENT_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(180),
-    )
-}
-
-/// Time since the last text delta in safe workflows. Zero disables it.
-fn workflow_content_idle() -> Duration {
-    Duration::from_secs(
-        std::env::var("LATTE_AGENT_WORKFLOW_CONTENT_IDLE_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(60),
-    )
 }
 
 /// 生成弹框/干预 choice_id 的时间戳后缀
@@ -5805,10 +5844,7 @@ impl AgentRunner {
             fallback_window: None,
             progress_timeout: Default::default(),
             sole_candidate: None,
-            content_idle: workflow_content_idle(),
-            first_content: workflow_first_content(),
-            response_headers: workflow_response_headers(),
-            first_output: Duration::ZERO,
+            progress: ProgressOverrides::from_env(),
             guard_repetition: false,
         });
     }
@@ -5828,20 +5864,16 @@ impl AgentRunner {
             budget.guard_repetition = retry_safe
                 && std::env::var("LATTE_AGENT_WORKFLOW_REPETITION_GUARD").as_deref() != Ok("0");
             if !retry_safe {
-                budget.first_content = Duration::ZERO;
-                budget.content_idle = Duration::ZERO;
+                budget.progress.first_content = Some(Duration::ZERO);
+                budget.progress.content_idle = Some(Duration::ZERO);
+                budget.progress.first_output = Some(Duration::ZERO);
             }
-            // Disabling a duplicate request does not disable stall detection.
-            budget.first_output = if retry_safe {
-                Duration::from_secs(std::env::var("LATTE_AGENT_WORKFLOW_FIRST_OUTPUT_SECS")
-                    .ok().and_then(|value| value.parse().ok()).unwrap_or(120))
-            } else {
-                Duration::ZERO
-            };
             budget.fallback_window = (retry_safe && allow_fallback).then(|| {
-                let available = self.agent.model_chain.iter().filter(|mc| mc.is_available()).count();
+                let mut active = self.agent.model_chain.iter().filter(|mc| mc.is_available()).peekable();
+                let first = active.peek().copied();
+                let available = active.count();
                 tokio::sync::watch::channel(FallbackWindow::new(
-                    1, budget.clock.active_elapsed(), budget.limit, available, budget.first_content,
+                    1, budget.clock.active_elapsed(), budget.limit, available, budget.progress.for_model(first).first_content,
                 )).0
             });
         }
@@ -5913,7 +5945,7 @@ impl AgentRunner {
         meta: &crate::trace::TraceMeta,
         buffered: bool,
         budget: &DispatchTimeBudget,
-        FallbackWindow { request, reserve_at, .. }: FallbackWindow,
+        FallbackWindow { request, reserve_at, start, .. }: FallbackWindow,
         can_repeat: &(impl Fn() -> bool + Sync),
     ) {
         use crate::trace::{FallbackReason, ModelErrorKind, TraceEvent};
@@ -5922,7 +5954,9 @@ impl AgentRunner {
         if reserve_at >= budget.limit {
             return std::future::pending().await;
         }
-        let idle = (buffered && !budget.content_idle.is_zero()).then_some(budget.content_idle);
+        let model = self.agent.model_chain[start..].iter().find(|mc| mc.is_available());
+        let content_idle = budget.progress.for_model(model).content_idle;
+        let idle = (buffered && !content_idle.is_zero()).then_some(content_idle);
         let (snapshot, event) = loop {
             let elapsed = budget.clock.active_elapsed();
             // The buffered client can advance the chain independently.
@@ -6852,6 +6886,7 @@ impl AgentRunner {
                     let mut guard = TextProgress::for_request(self.dispatch_deadline.as_ref());
                     let progress = response_progress_timeout(
                         self.dispatch_deadline.as_ref(), &self.agent.model_chain, meter, attempt.reserved_tokens(), false,
+                        self.agent.serving_model(),
                     );
                     tokio::pin!(progress);
                     let c = loop {
@@ -8983,6 +9018,9 @@ mod tests {
             cost_per_million_input: 0.0,
             cost_per_million_output: 0.0,
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 
@@ -10066,6 +10104,9 @@ mod tests {
             cost_per_million_input: 0.0,
             cost_per_million_output: 0.0,
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 
@@ -10200,6 +10241,9 @@ mod tests {
                         enabled: true,
                         retry_policy: Default::default(),
                         timeout_secs: None,
+                        response_headers_timeout_secs: None,
+                        first_event_timeout_secs: None,
+                        idle_timeout_secs: None,
                     }],
                     // 显式 tier 映射：candidates_for 只认显式配置（558929f 删掉了
                     // catalog 兜底），缺了它 resolve_chain 解析不出任何模型，
@@ -10269,6 +10313,9 @@ mod tests {
                 enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
+                response_headers_timeout_secs: None,
+                first_event_timeout_secs: None,
+                idle_timeout_secs: None,
             }
         }
         fn cfg(model_id: &str, role_chain: Vec<&str>) -> AgentConfig {
@@ -11967,13 +12014,57 @@ retry_on_cooldown_secs = 75
         }
     }
 
+    #[test]
+    fn progress_limits_follow_the_active_model_and_respect_phase_overrides() {
+        let config = ProgressOverrides::default();
+        for secs in [300, 12] {
+            let limits = config.resolve(Some(secs));
+            assert!(!limits.adaptive_headers);
+            assert_eq!([limits.response_headers, limits.first_output, limits.first_content, limits.content_idle],
+                [Duration::from_secs(secs); 4]);
+        }
+        let limits = ProgressOverrides {
+            first_output: Some(Duration::ZERO),
+            response_headers: Some(Duration::from_secs(40)),
+            ..config
+        }.resolve(Some(300));
+        assert_eq!(limits.response_headers, Duration::from_secs(40));
+        assert_eq!(limits.first_output, Duration::ZERO);
+        assert_eq!(limits.content_idle, Duration::from_secs(300));
+        for unset in [None, Some(0)] {
+            let limits = config.resolve(unset);
+            assert!(limits.adaptive_headers);
+            assert_eq!(limits.response_headers, Duration::from_secs(90));
+            assert_eq!(limits.first_output, Duration::from_secs(120));
+            assert_eq!(limits.first_content, Duration::from_secs(180));
+            assert_eq!(limits.content_idle, Duration::from_secs(60));
+        }
+    }
+
     #[tokio::test]
     async fn warm_workflow_hands_off_silent_primary_without_shortening_cold_attempts() {
+        exercise_warm_workflow(None, 45, 30, "backup").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real 95-second HTTP header delay, streaming and buffered"]
+    async fn warm_workflow_respects_model_timeout_after_fast_samples() {
+        exercise_warm_workflow(Some(300), 95, 95, "late").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real 180-second handoff with 300-second model window"]
+    async fn warm_workflow_switches_at_explicit_header_deadline() {
+        exercise_warm_workflow(Some(300), 190, 180, "backup").await;
+    }
+
+    async fn exercise_warm_workflow(timeout: Option<u64>, delay: u64, minimum: u64, expected: &str) {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
         if std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some() {
             return; // A user-configured ceiling intentionally disables learning.
         }
         let exercise = |stream: bool| async move {
+            let expect_backup = expected == "backup";
             let primary = MockServer::builder().start().await;
             let backup = MockServer::builder().start().await;
             let reply = |text: &'static str| ResponseTemplate::new(200)
@@ -11981,33 +12072,76 @@ retry_on_cooldown_secs = 75
                 .set_body_string(openai_sse_body(&[text]));
             Mock::given(method("POST")).respond_with(reply("ok"))
                 .up_to_n_times(5).expect(5).mount(&primary).await;
-            Mock::given(method("POST")).respond_with(reply("late").set_delay(Duration::from_secs(45)))
+            Mock::given(method("POST")).respond_with(reply("late").set_delay(Duration::from_secs(delay)))
                 .expect(1).mount(&primary).await;
             Mock::given(method("POST")).respond_with(reply("backup"))
-                .expect(1).mount(&backup).await;
+                .expect(u64::from(expect_backup)).mount(&backup).await;
             let shared = Arc::new(SharedTokenBudget::with_enforcement(100_000, false));
             for n in 0..=5 {
                 let mut first = model_at(&primary, "primary");
-                first.timeout_secs = Some(300);
+                first.timeout_secs = timeout;
+                first.response_headers_timeout_secs = timeout.map(|_| 180);
                 let agent = Agent::new_with_chain("test".into(), test_role(),
                     vec![first, model_at(&backup, "backup")], GenerateParams::default()).unwrap();
                 let mut runner = AgentRunner::new(agent)
                     .with_shared_token_budget(shared.clone())
                     .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
-                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(240));
+                runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(900));
                 runner.stop_on_workflow_timeout(true);
                 let probe = latte_ai::stream_probe::StreamProbe::default();
                 let start = Instant::now();
                 let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
                 if n == 5 {
-                    assert_eq!(result, "backup", "stream={stream}");
-                    assert!(start.elapsed() >= Duration::from_secs(30));
+                    assert_eq!(result, expected, "stream={stream}");
+                    assert!(start.elapsed() >= Duration::from_secs(minimum));
                 } else {
                     assert_eq!(result, "ok");
                 }
             }
         };
         tokio::join!(exercise(true), exercise(false));
+    }
+
+    #[tokio::test]
+    async fn phase_header_timeout_hands_off_only_with_a_backup() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        if std::env::var_os("LATTE_AGENT_WORKFLOW_RESPONSE_HEADERS_SECS").is_some() {
+            return;
+        }
+        let exercise = |stream, with_backup| async move {
+            let primary = MockServer::builder().start().await;
+            let backup = MockServer::builder().start().await;
+            let reply = |text: &'static str| ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/event-stream")
+                .set_body_string(openai_sse_body(&[text]));
+            Mock::given(method("POST")).respond_with(reply("late").set_delay(Duration::from_millis(1700)))
+                .expect(1).mount(&primary).await;
+            Mock::given(method("POST")).respond_with(reply("backup"))
+                .expect(if with_backup { 1u64 } else { 0u64 }).mount(&backup).await;
+            let mut first = model_at(&primary, "primary");
+            first.timeout_secs = Some(6);
+            first.response_headers_timeout_secs = Some(1);
+            first.first_event_timeout_secs = Some(5);
+            first.idle_timeout_secs = Some(4);
+            let mut models = vec![first];
+            if with_backup {
+                models.push(model_at(&backup, "backup"));
+            }
+            let agent = Agent::new_with_chain("test".into(), test_role(), models, GenerateParams::default()).unwrap();
+            let limits = ProgressOverrides::default().for_model(agent.model_chain.first());
+            assert_eq!(limits.response_headers.as_secs(), 1);
+            assert_eq!(limits.first_output.as_secs(), 5);
+            assert_eq!(limits.content_idle.as_secs(), 4);
+            assert_eq!(limits.first_content.as_secs(), 6);
+            let mut runner = AgentRunner::new(agent)
+                .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
+            runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(30));
+            runner.stop_on_workflow_timeout(true);
+            let probe = latte_ai::stream_probe::StreamProbe::default();
+            let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
+            assert_eq!(result, if with_backup { "backup" } else { "late" });
+        };
+        tokio::join!(exercise(true, true), exercise(false, true), exercise(true, false), exercise(false, false));
     }
 
     #[tokio::test]
@@ -12057,7 +12191,7 @@ retry_on_cooldown_secs = 75
                     .with_sink(sink.clone())
                     .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
                 runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(seconds));
-                runner.dispatch_deadline.as_mut().unwrap().response_headers = Duration::from_millis(header_ms);
+                runner.dispatch_deadline.as_mut().unwrap().progress.response_headers = Some(Duration::from_millis(header_ms));
                 runner.stop_on_workflow_timeout(safe);
                 let probe = latte_ai::stream_probe::StreamProbe::default();
                 let output = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap();
@@ -12094,7 +12228,7 @@ retry_on_cooldown_secs = 75
         let sink = Arc::new(MemorySink::new());
         let mut runner = AgentRunner::new(agent).with_sink(sink.clone());
         runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(15));
-        runner.dispatch_deadline.as_mut().unwrap().response_headers = Duration::from_millis(200);
+        runner.dispatch_deadline.as_mut().unwrap().progress.response_headers = Some(Duration::from_millis(200));
         runner.stop_on_workflow_timeout(true);
         let probe = latte_ai::stream_probe::StreamProbe::default();
         let error = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await.unwrap_err();
@@ -12157,13 +12291,13 @@ retry_on_cooldown_secs = 75
                 runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(8));
                 if case == TightBudget {
                     runner = runner.with_shared_token_budget(Arc::new(SharedTokenBudget::with_enforcement(7000, true)));
-                    runner.dispatch_deadline.as_mut().unwrap().first_content = Duration::from_millis(250);
+                    runner.dispatch_deadline.as_mut().unwrap().progress.first_content = Some(Duration::from_millis(250));
                 }
                 runner.configure_workflow_timeouts(case != Unsafe, case != Single && case != Unsafe);
                 let budget = runner.dispatch_deadline.as_mut().unwrap();
-                budget.response_headers = Duration::ZERO;
+                budget.progress.response_headers = Some(Duration::ZERO);
                 if case != Unsafe {
-                    budget.first_output = if case == Disabled { Duration::ZERO } else { Duration::from_millis(200) };
+                    budget.progress.first_output = Some(if case == Disabled { Duration::ZERO } else { Duration::from_millis(200) });
                 }
                 let probe = latte_ai::stream_probe::StreamProbe::default();
                 let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
@@ -12292,7 +12426,7 @@ retry_on_cooldown_secs = 75
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(stream)));
             // The uncapped primary would still be waiting at 650ms.
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
-            runner.dispatch_deadline.as_mut().unwrap().first_content = Duration::from_millis(400);
+            runner.dispatch_deadline.as_mut().unwrap().progress.first_content = Some(Duration::from_millis(400));
             runner.configure_workflow_timeouts(safe, has_backup && safe);
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = probe.scope(runner.run_turn(&[Message::user("hi")], None)).await;
@@ -12542,10 +12676,10 @@ retry_on_cooldown_secs = 75
             let mut runner = AgentRunner::new(agent)
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(false)));
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(5));
-            let limits = runner.dispatch_deadline.as_mut().unwrap();
-            limits.content_idle = Duration::from_millis(200);
+            let limits = &mut runner.dispatch_deadline.as_mut().unwrap().progress;
+            limits.content_idle = Some(Duration::from_millis(200));
             if no_headers {
-                limits.response_headers = Duration::from_millis(200);
+                limits.response_headers = Some(Duration::from_millis(200));
             }
             runner.stop_on_workflow_timeout(true);
             let probe = latte_ai::stream_probe::StreamProbe::default();
@@ -12640,11 +12774,11 @@ retry_on_cooldown_secs = 75
                 .with_sink(sink.clone())
                 .with_stream_mode(Arc::new(std::sync::atomic::AtomicBool::new(case == Visible)));
             runner.set_dispatch_deadline(crate::choice::AskWaitScope::default(), Duration::from_secs(3));
-            runner.dispatch_deadline.as_mut().unwrap().content_idle = if matches!(case, Disabled | IdleTimeout) {
+            runner.dispatch_deadline.as_mut().unwrap().progress.content_idle = Some(if matches!(case, Disabled | IdleTimeout) {
                 Duration::ZERO
             } else {
                 Duration::from_millis(250)
-            };
+            });
             runner.stop_on_workflow_timeout(case != Unsafe);
             let probe = latte_ai::stream_probe::StreamProbe::default();
             let result = tokio::time::timeout(Duration::from_secs(4),
@@ -12695,10 +12829,7 @@ retry_on_cooldown_secs = 75
             fallback_window: None,
             progress_timeout: Default::default(),
             sole_candidate: None,
-            content_idle: workflow_content_idle(),
-            first_content: workflow_first_content(),
-            response_headers: workflow_response_headers(),
-            first_output: Duration::ZERO,
+            progress: ProgressOverrides::from_env(),
             guard_repetition: false,
         };
         let err = agent.chat_with_budget(
@@ -14877,6 +15008,9 @@ retry_on_cooldown_secs = 75
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 同上：显式 tier 映射。
                 tiers: Some(std::collections::HashMap::from([
@@ -18038,6 +18172,9 @@ tools = ["read", "write"]
                 cost_per_million_input: 0.0,
                 cost_per_million_output: 0.0,
                 timeout_secs: None,
+                response_headers_timeout_secs: None,
+                first_event_timeout_secs: None,
+                idle_timeout_secs: None,
             };
             let tm = create_tool_manager();
             let handler: SharedToolHandler =

@@ -15260,7 +15260,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         // both the original active clock and its deadline.
         let policy = *timeouts.get_or_insert_with(|| {
             let window = configured_stream_window(
-                runner.agent().model_chain.iter().map(|mc| mc.model.timeout_secs),
+                runner.agent().model_chain.iter().flat_map(|mc| [
+                    mc.model.timeout_secs, mc.model.first_event_window(), mc.model.idle_window(),
+                ]),
             );
             StepTimeouts::resolve(
                 retry_enabled, window, inp.hard_timeout_secs,
@@ -24563,6 +24565,9 @@ valid = {{type="boolean"}}
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
                 // （558929f 删掉了 catalog 兜底），缺了它 resolve_chain 直接
@@ -26909,6 +26914,9 @@ task = "publish-test-feature"
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
                 // （558929f 删掉了 catalog 兜底），缺了它 resolve_chain 直接
@@ -32456,6 +32464,9 @@ mod loop_tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
                 // （558929f 删掉了 catalog 兜底），缺了它 resolve_chain 直接
@@ -34588,6 +34599,9 @@ mod learn_loop_engine_tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 显式 tier 映射：ResolverSnapshot::candidates_for 只认显式配置
                 // （558929f 删掉了 catalog 兜底），缺了它 resolve_chain 直接
@@ -41037,6 +41051,9 @@ mod gate_rework_skip_regression_tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(HashMap::from([(
                     "premium".to_string(),

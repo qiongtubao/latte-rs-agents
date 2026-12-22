@@ -3860,6 +3860,9 @@ mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 // 显式 tier 映射：candidates_for 只认显式配置，缺了它
                 // advisor 的模型链解析不出任何模型，审查请求永远发不出去

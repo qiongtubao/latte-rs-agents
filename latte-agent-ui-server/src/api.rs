@@ -3488,6 +3488,9 @@ mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 },
                 ModelDef {
                     name: "alpha".into(),
@@ -3510,6 +3513,9 @@ mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 },
                 ModelDef {
                     name: "beta".into(),
@@ -3532,6 +3538,9 @@ mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 },
             ];
             b.merged.write().models.models = new_models;
@@ -3592,6 +3601,9 @@ max_tokens = 1
                 enabled: true,
                 retry_policy: Default::default(),
                 timeout_secs: None,
+                response_headers_timeout_secs: None,
+                first_event_timeout_secs: None,
+                idle_timeout_secs: None,
             }];
             let out = enumerate_available_models(&b);
             assert_eq!(out.len(), 1);
@@ -4630,6 +4642,12 @@ pub struct ModelPatch {
     pub tier: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub response_headers_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub first_event_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 impl ModelPatch {
@@ -4677,6 +4695,15 @@ impl ModelPatch {
         }
         if let Some(v) = self.tier {
             def.tier = Some(v);
+        }
+        if let Some(v) = self.response_headers_timeout_secs {
+            def.response_headers_timeout_secs = (v > 0).then_some(v);
+        }
+        if let Some(v) = self.first_event_timeout_secs {
+            def.first_event_timeout_secs = (v > 0).then_some(v);
+        }
+        if let Some(v) = self.idle_timeout_secs {
+            def.idle_timeout_secs = (v > 0).then_some(v);
         }
         if let Some(v) = self.timeout_secs {
             def.timeout_secs = Some(v);
@@ -5082,6 +5109,9 @@ mod model_patch_tests {
             enabled: true,
             retry_policy: Default::default(),
             timeout_secs: Some(60),
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 
@@ -5132,7 +5162,10 @@ mod model_patch_tests {
             "max_tokens": 4096,
             "supports_vision": true,
             "tier": "standard",
-            "timeout_secs": 90
+            "timeout_secs": 90,
+            "response_headers_timeout_secs": 30,
+            "first_event_timeout_secs": 60,
+            "idle_timeout_secs": 120
         });
         let req: UpdateModelRequest = serde_json::from_value(json).expect("deserialize");
         assert_eq!(req.target, "project");
@@ -5146,6 +5179,13 @@ mod model_patch_tests {
         req.patch.apply_to(&mut def);
         assert_eq!(def.name, "gpt-4o");
         assert_eq!(def.timeout_secs, Some(90));
+        assert_eq!(def.response_headers_timeout_secs, Some(30));
+        assert_eq!(def.first_event_timeout_secs, Some(60));
+        assert_eq!(def.idle_timeout_secs, Some(120));
+        let clear: ModelPatch = serde_json::from_value(serde_json::json!({"idle_timeout_secs":0})).unwrap();
+        clear.apply_to(&mut def);
+        assert_eq!(def.idle_timeout_secs, None);
+        assert_eq!(def.response_headers_timeout_secs, Some(30));
     }
 
     #[test]
@@ -6760,6 +6800,9 @@ mod hot_reload_tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 },
             },
         )

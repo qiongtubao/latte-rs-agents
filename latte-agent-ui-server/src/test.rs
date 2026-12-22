@@ -349,6 +349,9 @@ fn build_latte_ai_model(def: &ModelDef) -> anyhow::Result<latte_ai::models::Mode
         cost_per_million_input: def.cost_per_million_input.unwrap_or(0.0),
         cost_per_million_output: def.cost_per_million_output.unwrap_or(0.0),
         timeout_secs: def.timeout_secs,
+        response_headers_timeout_secs: def.response_headers_timeout_secs,
+        first_event_timeout_secs: def.first_event_timeout_secs,
+        idle_timeout_secs: def.idle_timeout_secs,
     })
 }
 
@@ -755,6 +758,9 @@ mod tests {
             enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 

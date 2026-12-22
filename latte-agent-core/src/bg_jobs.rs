@@ -315,6 +315,9 @@ mod runner_tests {
             cost_per_million_input: 0.0,
             cost_per_million_output: 0.0,
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 

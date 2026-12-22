@@ -13325,6 +13325,9 @@ pub(crate) mod tests {
             enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         };
         let role_with = |id: &str, tools: Vec<String>| RoleTemplate {
             id: id.into(),
@@ -13500,6 +13503,9 @@ pub(crate) mod tests {
             enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         };
         let merged = AgentConfig {
             advisor: Default::default(),
@@ -14699,6 +14705,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub".to_string()),
@@ -14875,6 +14884,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub".to_string()),
@@ -16563,6 +16575,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-slow".to_string()),
@@ -16955,6 +16970,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-slow".to_string()),
@@ -17085,6 +17103,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-hang".to_string()),
@@ -17237,6 +17258,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -17454,6 +17478,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -18036,6 +18063,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -18196,6 +18226,9 @@ pub(crate) mod tests {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -18372,6 +18405,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -18584,6 +18620,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -18766,6 +18805,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: Some(1),
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-slow".to_string()),
@@ -18911,6 +18953,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -19060,6 +19105,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -19239,6 +19287,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -20071,6 +20122,9 @@ require = ["永远不可能出现的验收字符串"]
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -21878,6 +21932,9 @@ int other(int (*target)(void)) {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -22072,6 +22129,9 @@ int other(int (*target)(void)) {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),
@@ -22228,6 +22288,9 @@ int other(int (*target)(void)) {
                         enabled: true,
                         retry_policy: Default::default(),
                         timeout_secs: None,
+                        response_headers_timeout_secs: None,
+                        first_event_timeout_secs: None,
+                        idle_timeout_secs: None,
                     }],
                     tiers: Some(std::collections::HashMap::from([
                         ("premium".to_string(), "stub-standard".to_string()),
@@ -22454,6 +22517,9 @@ int other(int (*target)(void)) {
                     enabled: true,
                     retry_policy: Default::default(),
                     timeout_secs: None,
+                    response_headers_timeout_secs: None,
+                    first_event_timeout_secs: None,
+                    idle_timeout_secs: None,
                 }],
                 tiers: Some(std::collections::HashMap::from([
                     ("premium".to_string(), "stub-standard".to_string()),

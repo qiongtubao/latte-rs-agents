@@ -57,7 +57,10 @@ const FIELDS: ReadonlyArray<FieldSpec> = [
   // 容量
   { key: "context_window", label: "context_window（tokens）", kind: "number" },
   { key: "max_tokens", label: "max_tokens（tokens）", kind: "number" },
-  { key: "timeout_secs", label: "timeout_secs（流式：首 token / chunk 间隔）", kind: "number" },
+  { key: "timeout_secs", label: "默认超时（秒）", kind: "number" },
+  { key: "response_headers_timeout_secs", label: "等待响应头后切换备用模型（秒）", kind: "number", placeholder: "留空继承默认值" },
+  { key: "first_event_timeout_secs", label: "等待首个有效事件（秒）", kind: "number", placeholder: "留空继承默认值" },
+  { key: "idle_timeout_secs", label: "流式输出空闲（秒）", kind: "number", placeholder: "留空继承默认值" },
   // 能力开关
   { key: "supports_thinking", label: "supports_thinking", kind: "checkbox" },
   { key: "supports_vision", label: "supports_vision", kind: "checkbox" },
@@ -558,7 +561,8 @@ export function mountModelsPanel(opts: { container: UIBinding }): ModelsPanelCon
       } else if (f.kind === "number") {
         const num = document.createElement("input");
         num.type = "number";
-        num.step = "any";
+        num.step = f.key.endsWith("timeout_secs") ? "1" : "any";
+        if (f.key.endsWith("timeout_secs")) num.min = "0";
         if (f.placeholder) num.placeholder = f.placeholder;
         input = num;
       } else if (f.kind === "longtext") {
@@ -699,7 +703,11 @@ export function mountModelsPanel(opts: { container: UIBinding }): ModelsPanelCon
       }
       const isNew = currentKey === null;
       const targetKey = isNew ? `${def.provider}/${def.name}` : currentKey!;
-      const updated = await updateModel(targetKey, def, target);
+      // PATCH null preserves existing settings. Clear an edited phase with zero.
+      const existing = items[currentEntryIdx];
+      for (const field of ["response_headers_timeout_secs", "first_event_timeout_secs", "idle_timeout_secs"] as const) {
+        if (def[field] == null && existing?.[field] != null) def[field] = 0;
+      }
       await refresh();
       setStatus(`✅ 已保存 ${updated.key}（${updated.source}）`);
       // refresh 后按 (key, source, file_path) 身份重新选中刚保存的这条
@@ -794,5 +802,9 @@ function collectDef(inputs: Map<keyof ModelDef, FormInput>): ModelDef | null {
     cost_per_million_output: num("cost_per_million_output"),
     tier: text("tier") || null,
     timeout_secs: num("timeout_secs"),
+    response_headers_timeout_secs: num("response_headers_timeout_secs"),
+    first_event_timeout_secs: num("first_event_timeout_secs"),
+    idle_timeout_secs: num("idle_timeout_secs"),
+
   };
 }

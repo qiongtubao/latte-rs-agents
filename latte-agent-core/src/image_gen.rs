@@ -319,6 +319,9 @@ mod tests {
             enabled: true,
             retry_policy: Default::default(),
             timeout_secs: None,
+            response_headers_timeout_secs: None,
+            first_event_timeout_secs: None,
+            idle_timeout_secs: None,
         }
     }
 
