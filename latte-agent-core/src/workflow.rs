@@ -18615,7 +18615,7 @@ async fn run_workflow_serial(
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!("复核再次被标记的字段及上次修订轮次 {revisions}"),
                                 });
-                                prompt = format!("{full_prompt}\n再次被标记的字段及修订轮次 {revisions}。独立核查当前全文，保留所有有依据的问题。");
+                                prompt = check.prompt(&full_prompt);
                                 article_recheck = Some(check);
                                 attempt += 1;
                                 continue;

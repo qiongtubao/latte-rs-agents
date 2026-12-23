@@ -389,6 +389,8 @@ pub(super) fn check_rejection(
 ) -> Result<String, String> {
     let m: Material = decode(material)?;
     let before: Value = decode(draft)?;
+    let combined = article_findings::combine_glossary(response, &before);
+    let response = combined.as_deref().unwrap_or(response);
     let mut fields = writable_targets(response, &m, &before)?;
     if explanation_route(&fields, &m, &before) {
         if let Some(reason) = bit_transition::review_conflict(material, response) {
@@ -467,6 +469,10 @@ impl PatchBinding {
 
 pub(crate) struct Repair {
     sentence: Option<sentence::Edit>,
+    // Exact rejected paragraphs in isolation are not enough: a sibling
+    // change can resolve a contradiction. Compare the entire draft.
+    rejected_drafts: BTreeSet<String>,
+    glossary_upsert: bool,
     before: Value,
     revised_last_round: BTreeSet<String>,
     scope: Vec<String>,
@@ -508,15 +514,23 @@ pub(crate) struct Recheck {
 }
 
 impl Recheck {
-    // A second opinion about resurfacing fields cannot silently withdraw
-    // unrelated findings. Both candidate receipts still go through binding.
+    pub(crate) fn prompt(&self, full: &str) -> String {
+        let revisions = json!(self.disputed);
+        if !self.remaining.is_empty() && article_findings::addressable(&self.original) {
+            return format!("{full}\n本次仅独立核查再次被标记的字段及修订轮次 {revisions}。全文仅作依据，其他问题由引擎保留。仅对这些字段提交裁决。");
+        }
+        format!("{full}\n再次被标记的字段及修订轮次 {revisions}。独立核查当前全文，保留所有有依据的问题。")
+    }
+
     pub(crate) fn reconcile(self, candidate: String) -> String {
         if self.remaining.is_empty() {
             return candidate;
         }
-        if let Some(merged) = article_findings::preserve_remaining(&self.original, &candidate, &self.remaining) {
-            return merged;
+        if article_findings::addressable(&self.original) {
+            return article_findings::reconcile_dispute(&self.original, &candidate, &self.disputed)
+                .unwrap_or(self.original);
         }
+        // Legacy unaddressed feedback cannot safely be split.
         let retained = crate::workflow::parse_verdict_field(&candidate, "VERDICT", &["REJECT"]).is_ok()
             && targets(&candidate).is_ok_and(|fields| self.remaining.iter().all(|k| fields.contains(k)));
         if retained { candidate } else { self.original }
@@ -563,6 +577,14 @@ impl ReviewBaseline {
                     && !(key.starts_with("terms.") && repair.scope.iter().any(|k| k == "terms"))
                     && !(key == "terms" && repair.scope.iter().any(|k| k.starts_with("terms.")))
             });
+        }
+        // Only a verified chain on identical material and supplemental
+        // evidence can establish a cycle. Rebuild it on checkpoint replay.
+        if let Some(old) = prior {
+            if previous.and_then(|s| s.prompt()) == supplement.as_ref().and_then(|s| s.prompt()) {
+                repair.rejected_drafts.clone_from(&old.repair.rejected_drafts);
+                repair.rejected_drafts.insert(publication::sha256(compact(&old.repair.before).ok()?.as_bytes()));
+            }
         }
         let mut findings = prior.map(|old| old.findings.clone()).unwrap_or_default();
         findings.reject(&repair.before, response);
@@ -675,6 +697,16 @@ impl ReviewBaseline {
             (_, []) => None,
             _ => return None,
         };
+        // A sentence patch consumes one replacement, not the assembled
+        // paragraph. Replay it through the same validator and compare the
+        // complete result below before carrying any review history forward.
+        let replacement = match &repair.sentence {
+            Some(edit) => Some(edit.replacement(
+                repair.before["explanation"].as_str()?,
+                current["explanation"].as_str()?,
+            )?),
+            None => None,
+        };
         let changes = repair
             .scope
             .iter()
@@ -682,6 +714,7 @@ impl ReviewBaseline {
                 target: key.clone(),
                 value: match &rename {
                     Some((from, to)) if from == key => json!({"name":to,"meaning":new[*to]}),
+                    _ if key == "explanation" && replacement.is_some() => json!(replacement),
                     _ => field(&current, key).clone(),
                 },
             })
@@ -738,6 +771,7 @@ impl Repair {
     pub(crate) fn bind_review(mut self, review: Option<&ReviewBaseline>) -> Self {
         if let Some(previous) = review.filter(|r| r.repair.base == self.base) {
             self.revised_last_round.clone_from(&previous.repair.revised_last_round);
+            self.rejected_drafts.clone_from(&previous.repair.rejected_drafts);
         }
         self
     }
@@ -777,6 +811,9 @@ impl Repair {
         };
         Ok(Some(Self {
             sentence,
+            rejected_drafts: BTreeSet::new(),
+            glossary_upsert: scope.iter().any(|key| key == "terms")
+                && article_findings::addressable(feedback),
             before,
             revised_last_round: BTreeSet::new(),
             scope,
@@ -934,7 +971,12 @@ impl Repair {
                     for (name, entry) in terms {
                         let edit: TermRename = serde_json::from_value(entry)
                             .map_err(|e| format!("词条需要 name 和 meaning：{e}"))?;
-                        if name != edit.name || merged.get(&name).is_none() {
+                        // An addressed glossary finding authorizes additions.
+                        // Preserve all unmentioned terms and never infer a rename.
+                        if name != edit.name || name.trim().is_empty() || name.trim() != name {
+                            return Err(format!("词条 {name} 必须与提交的 name 完全一致").into());
+                        }
+                        if !self.glossary_upsert && merged.get(&name).is_none() {
                             return Err(format!("词条 {name} 必须与已有名称一致").into());
                         }
                         merged[&name] = Value::String(article_batches::paragraph(edit.meaning));
@@ -1072,6 +1114,11 @@ impl Repair {
             });
         }
         let text = compact(&next)?;
+        if !self.rejected_drafts.is_empty()
+            && self.rejected_drafts.contains(&publication::sha256(text.as_bytes()))
+        {
+            return Err("修订使全文回到了相同证据下已被拒绝的版本，请针对当前问题修订，避免重复提交旧稿".to_owned().into());
+        }
         let draft: Draft = decode(&text)?;
         article_contract::check_submission(&draft, &self.material).map_err(|failure| {
             let message = failure.reason();

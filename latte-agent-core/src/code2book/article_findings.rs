@@ -283,38 +283,61 @@ pub(crate) fn filter_after_recheck(
     receipt(&findings)
 }
 
-// Reopening one previously resolved field does not withdraw other findings.
-// Compare full records, not just field names. Identical repeats need one edit.
-pub(super) fn preserve_remaining(
-    original: &str,
-    candidate: &str,
-    remaining: &[String],
-) -> Option<String> {
-    let old = parse(original)?;
-    let Some(mut next) = parse(candidate) else {
-        // Field coverage alone cannot establish that an unstructured retry
-        // retained two distinct issues on a single unrelated field.
-        let mut seen = BTreeSet::new();
-        return old
-            .iter()
-            .any(|f| remaining.contains(&f.target) && !seen.insert(&f.target))
-            .then(|| original.to_owned());
-    };
-    let mut seen: BTreeSet<_> = next.iter().map(|f| (&f.target, &f.reason)).collect();
-    let mut missing = Vec::new();
-    for f in &old {
-        if remaining.contains(&f.target) && seen.insert((&f.target, &f.reason)) {
-            missing.push(Finding {
-                target: f.target.clone(),
-                reason: f.reason.clone(),
-            });
-        }
-    }
-    if missing.is_empty() {
+// A request to add a term already owns the dictionary. Avoid overlapping
+// patch targets without granting dictionary access to a leaf-only review.
+// Preserve each addressed reason, including the literal original key.
+pub(super) fn combine_glossary(raw: &str, draft: &Value) -> Option<String> {
+    let mut items = parse(raw)?;
+    if !items.iter().any(|f| f.target == "terms") {
         return None;
     }
-    next.extend(missing);
-    receipt(&next)
+    let mut changed = false;
+    for item in &mut items {
+        if let Some(key) = item.target.strip_prefix("terms.") {
+            if key.is_empty() || !draft["terms"][key].is_string() {
+                return None;
+            }
+            item.reason = format!("{}：{}", item.target, item.reason);
+            item.target = "terms".into();
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    receipt(&items)
+}
+
+pub(super) fn addressable(raw: &str) -> bool {
+    parse(raw).is_some()
+}
+
+// A mixed review already blocks publication. The second reviewer owns
+// only the disputed fields on this snapshot. Rewording another finding
+// cannot create a new writer task or erase the original evidence.
+pub(super) fn reconcile_dispute(
+    original: &str,
+    candidate: &str,
+    disputed: &BTreeMap<String, usize>,
+) -> Option<String> {
+    let mut kept = parse(original)?;
+    let verdict = crate::workflow::parse_verdict_field(candidate, "VERDICT", &["PASS", "REJECT"]).ok()?;
+    if verdict == "PASS" {
+        if article_repair::has_targets(candidate) {
+            return None;
+        }
+        kept.retain(|f| !disputed.contains_key(&f.target));
+    } else {
+        let mut confirmed = parse(candidate)?;
+        confirmed.retain(|f| disputed.contains_key(&f.target));
+        if confirmed.is_empty() {
+            return None;
+        }
+        // Missing disputed fields are not an explicit withdrawal.
+        kept.retain(|f| !confirmed.iter().any(|new| new.target == f.target));
+        kept.extend(confirmed);
+    }
+    receipt(&kept)
 }
 
 impl Finding {
@@ -419,16 +442,17 @@ mod tests {
         let rows = history["findings"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0]["id"], rows[1]["id"]);
-        let legacy = "VERDICT: REJECT\nTARGETS: [\"explanation\"]\n只提到其中一条";
-        assert_eq!(
-            preserve_remaining(&kept, legacy, &["explanation".into()]).as_deref(),
-            Some(kept.as_str())
-        );
-        let retry =
-            "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：缺少释放对象的生命周期";
-        let merged = preserve_remaining(&kept, retry, &["explanation".into()]).unwrap();
-        assert_eq!(review_context(&merged)["findings"][1]["id"], rows[0]["id"]);
-        assert!(preserve_remaining(&kept, &merged, &["explanation".into()]).is_none());
+        let mixed = kept.replace("[\"explanation\"]", "[\"explanation\",\"recap\"]") + "\nrecap：旧问题";
+        let disputed = BTreeMap::from([("recap".to_owned(), 1)]);
+        let retry = "VERDICT: REJECT\nTARGETS: [\"explanation\",\"recap\"]\nexplanation：换一种说法\nrecap：重新核实";
+        let merged = reconcile_dispute(&mixed, retry, &disputed).unwrap();
+        assert_eq!(parse(&merged).unwrap().len(), 3);
+        assert!(merged.contains("重新核实") && !merged.contains("换一种说法"));
+        assert_eq!(review_context(&merged)["findings"].as_array().unwrap()[..2], rows[..2]);
+        assert_eq!(reconcile_dispute(&mixed, "VERDICT: PASS", &disputed), Some(kept.clone()));
+        for invalid in [&kept[..], "VERDICT: PASS\nFIX: recap | 未解决", "VERDICT: REJECT\nTARGETS: [\"recap\"]\n未定位"] {
+            assert!(reconcile_dispute(&mixed, invalid, &disputed).is_none());
+        }
     }
 
     #[test]
@@ -478,6 +502,71 @@ FIX: recap | 边界不明。"#;
         assert!(publication::bind_article_review(pass, &prompt, &vars, None).is_err());
         let unknown = normalize("VERDICT: REJECT\nFIX: missing | 无此字段").unwrap();
         assert!(publication::bind_article_review(&unknown, &prompt, &vars, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn mixed_recheck_can_only_reopen_the_disputed_field() {
+        use article_repair::ReviewBaseline;
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let first = normalize("VERDICT: REJECT\nFIX: answer | 缺少返回条件").unwrap();
+        let a = ReviewBaseline::capture(dir.path(), &vars, &first, None).await.unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["answer"] = json!("输入非空时直接返回，否则继续处理。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let recap = normalize("VERDICT: REJECT\nFIX: recap | 未说明边界条件").unwrap();
+        let b = ReviewBaseline::capture(dir.path(), &vars, &recap, Some(&a)).await.unwrap();
+        draft["recap"] = json!("先根据输入判断是否直接返回。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let mixed = normalize("VERDICT: REJECT\nFIX: answer | 再核对条件\nFIX: recap | 未说明边界条件").unwrap();
+        let check = || b.reopened(&vars, &mixed).unwrap();
+        assert_eq!(check().disputed.len(), 1);
+        assert!(check().prompt("材料").contains("仅独立核查"));
+        assert_eq!(check().reconcile("VERDICT: PASS".into()), recap);
+        let retry = normalize("VERDICT: REJECT\nFIX: answer | 条件写反\nFIX: recap | 改写整段").unwrap();
+        let bound = check().reconcile(retry);
+        assert!(bound.contains("条件写反") && bound.contains("未说明边界条件"));
+        assert!(!bound.contains("改写整段"));
+        assert!(article_repair::Repair::prepare(&vars, &bound).unwrap().is_some());
+        assert_eq!(check().reconcile("VERDICT: REJECT\nFIX: answer".into()), mixed);
+    }
+
+    #[test]
+    fn addressed_glossary_additions_preserve_siblings_and_reject_implicit_renames() {
+        let vars = fixture();
+        let review = normalize("VERDICT: REJECT\nFIX: terms | 缺少地址释义").unwrap();
+        let repair = article_repair::Repair::prepare(&vars, &review).unwrap().unwrap();
+        let mut patch = json!({"base":repair.binding().base,"changes":[{"target":"terms","value":{
+            "地址（位置）":{"name":"地址（位置）","meaning":"变量在内存中的位置"},
+            "长度":{"name":"长度","meaning":"所占用的字节数"}
+        }}]});
+        let after: Value = decode(&repair.apply(&patch.to_string()).unwrap()).unwrap();
+        assert_eq!(after["terms"]["指针"], "变量地址");
+        assert_eq!(after["terms"]["长度"], "所占用的字节数");
+        assert_eq!(after["terms"].as_object().unwrap().len(), 3);
+        patch["changes"][0]["value"]["长度"]["name"] = json!("字节");
+        assert!(repair.apply(&patch.to_string()).is_err());
+    }
+
+    #[test]
+    fn mixed_glossary_findings_bind_once_without_losing_reasons_or_granting_new_scope() {
+        let vars = fixture();
+        let bind = |review: &str| article_repair::check_rejection(
+            review, &vars["material"], &vars["article_draft"]);
+        let raw = normalize("VERDICT: REJECT\nFIX: terms.指针 | 定义不准\nFIX: terms | 缺少地址\nFIX: recap | 回答不完整").unwrap();
+        let bound = bind(&raw).unwrap();
+        assert_eq!(article_repair::targets(&bound).unwrap(), ["terms", "recap"]);
+        assert_eq!(parse(&bound).unwrap().len(), 3);
+        assert!(bound.contains("terms.指针：定义不准") && bound.contains("缺少地址"));
+        assert_eq!(bind(&bound).unwrap(), bound);
+        assert!(bind(&raw.replace("terms.指针", "terms.不存在")).is_err());
+        let leaf = normalize("VERDICT: REJECT\nFIX: terms.指针 | 释义不准确").unwrap();
+        assert_eq!(bind(&leaf).unwrap(), leaf);
+        let repair = article_repair::Repair::prepare(&vars, &bound).unwrap().unwrap();
+        let patch = json!({"base":repair.binding().base,"changes":[
+            {"target":"terms","value":{"指针":"保存变量地址的值","地址":"变量在内存中的位置"}},
+            {"target":"recap","value":"先判断输入条件，再确定返回分支。"}]});
+        assert!(repair.apply(&patch.to_string()).is_ok());
     }
 
     #[test]

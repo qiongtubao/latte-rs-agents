@@ -85,6 +85,14 @@ impl Edit {
             "after":text[self.range.end..].chars().take(120).collect::<String>(), "reason":self.reason})
     }
 
+    // Checkpoints contain the assembled paragraph. Recover the exact
+    // replacement without searching for a potentially repeated substring.
+    pub fn replacement<'a>(&self, before: &str, current: &'a str) -> Option<&'a str> {
+        current
+            .strip_prefix(&before[..self.range.start])?
+            .strip_suffix(&before[self.range.end..])
+    }
+
     pub fn apply(&self, text: &str, replacement: &str) -> Result<String, String> {
         let replacement = replacement.trim();
         if replacement == text[self.range.clone()].trim()
@@ -106,6 +114,64 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn review_replays_only_the_anchored_sentence_and_blocks_exact_cycles() {
+        use article_repair::{Repair, ReviewBaseline};
+        let root = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["explanation"] = json!("先看输入。这里没有说明返回条件。最后核对结果。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let feedback = r#"VERDICT: REJECT
+TARGETS: ["explanation"]
+explanation：原文“这里没有说明返回条件”没有解释分支"#;
+        let first = ReviewBaseline::capture(root.path(), &vars, feedback, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, feedback).unwrap().unwrap();
+        let patch = |r: &Repair, value: &str| {
+            json!({"base":r.binding().base,
+            "changes":[{"target":"explanation","value":value}]})
+            .to_string()
+        };
+        let edited = repair
+            .apply(&patch(&repair, "输入非空时提前返回。"))
+            .unwrap();
+        vars.insert("article_draft".into(), edited.clone());
+        assert!(first.focus(&vars, "").unwrap().contains("awaiting_review"));
+        for changed in [
+            edited.replace("先看输入", "先看其他输入"),
+            edited.replace("最后核对结果", "最后读取结果"),
+            edited.replace("提前返回", "提前返回。再检查"),
+        ] {
+            vars.insert("article_draft".into(), changed);
+            assert!(first.focus(&vars, "").is_none());
+        }
+        vars.insert("article_draft".into(), edited);
+        let feedback = feedback.replace("这里没有说明返回条件", "输入非空时提前返回");
+        let next = ReviewBaseline::capture(root.path(), &vars, &feedback, Some(&first))
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, &feedback)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&next));
+        let old = patch(&repair, "这里没有说明返回条件。");
+        assert!(repair.apply(&old).unwrap_err().contains("已被拒绝"));
+        assert!(repair
+            .apply(&patch(&repair, "输入为零时继续执行释放操作。"))
+            .is_ok());
+        // Losing the verified predecessor also loses its rejection history.
+        let fresh = ReviewBaseline::capture(root.path(), &vars, &feedback, None)
+            .await
+            .unwrap();
+        let independent = Repair::prepare(&vars, &feedback)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&fresh));
+        assert!(independent.apply(&old).is_ok());
+    }
 
     #[test]
     fn quoted_finding_preserves_the_rest_of_the_draft() {
@@ -129,13 +195,11 @@ explanation：原文“这里是一段需要修订的原文”有误"#;
         assert!(Edit::locate(&m, &text.repeat(2), Some(feedback)).is_none());
         assert!(Edit::locate(&m, text, Some(&format!("{feedback}，“另一句”也有误"))).is_none());
         assert!(Edit::locate(&m, text, Some(&feedback.replace("原文”", "旧文”"))).is_none());
-        assert!(
-            Edit::locate(
-                &m,
-                "coverage.observe 记录缓存命中。coverage.observe 记录缓存命中。",
-                None
-            )
-            .is_none()
-        );
+        assert!(Edit::locate(
+            &m,
+            "coverage.observe 记录缓存命中。coverage.observe 记录缓存命中。",
+            None
+        )
+        .is_none());
     }
 }
