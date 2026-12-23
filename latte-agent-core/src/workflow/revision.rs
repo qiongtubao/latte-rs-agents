@@ -160,6 +160,10 @@ impl Candidate {
         })
     }
 
+    pub(super) fn article_scope(&self) -> Option<&BTreeSet<String>> {
+        self.can_retry_article().then_some(&self.allowed)
+    }
+
     // Keep correction transport identical to the writer's first submission.
     // The candidate owns array positions, including nested glossary paths.
     // Never advertise a partial scope unless the same merge can enforce it.
@@ -258,7 +262,20 @@ impl Candidate {
             }
             aligned[list] = Value::Array(selected);
         }
-        self.merge_allowed(base, &aligned).map(Some)
+        // Keep omitted fields in the rejected candidate. The assembled draft
+        // must still pass the ordinary validators before it can be returned.
+        let mut merged = base.clone();
+        let mut supplied = false;
+        for path in &self.allowed {
+            if let Some(value) = aligned.pointer(path) {
+                *merged.pointer_mut(path).ok_or("原结果中不存在修订字段")? = value.clone();
+                supplied = true;
+            }
+        }
+        if !supplied {
+            return Err("重交结果缺少本次要求修订的字段".into());
+        }
+        Ok(Some(merged))
     }
 
     fn merge_allowed(&self, base: &Value, raw: &Value) -> Result<Value, String> {

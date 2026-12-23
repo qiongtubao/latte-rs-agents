@@ -178,6 +178,13 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
             }
             for hit in CLAIM.captures_iter(sentence) {
                 let found = hit.get(0)?;
+                // An indirect question about timing gives no branch condition.
+                if found.as_str().starts_with('时')
+                    && (sentence[..found.start()].ends_with('何')
+                        || sentence[..found.start()].ends_with("什么"))
+                {
+                    continue;
+                }
                 let prefix = &sentence[..found.end()];
                 let clause = prefix.rsplit(['，', ',', '；', ';']).next()?;
                 if ["是否", "未必", "不一定", "并非", "不会", "假设", "可能"]
@@ -190,6 +197,9 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
                 let scoped = term.is_some_and(mentions) || mentions(prefix);
                 let subject = compact.replace(test, "");
                 let op = hit.get(1).or_else(|| hit.get(2))?;
+                if sentence[..op.start()].trim_end().ends_with("不走") {
+                    continue;
+                }
                 let direct = guards::direct_predicate(&sentence[..op.start()]);
                 let named_owner = facts["member_writes"].as_array()?.iter().any(|row| {
                     row["in"]
@@ -284,7 +294,19 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
                         )
                     })
                     .unwrap_or_default();
-                return Some(format!("对 {field} 的增减条件缺少可核对的分支依据。第 {} 行 {expr} 为真时走{}路径，为假时走{}路径{path}。请明确引用条件并保留各自的内部限制，或只说明该字段在计算中的用途。",pair["line"],if inc {"递增"}else{"递减"},if inc {"递减"}else{"递增"}));
+                let fragment = clause.trim().chars().take(80).collect::<String>();
+                let mut evidence = String::new();
+                if let Some(row) = write {
+                    let conditions = row["guards"].as_array().into_iter().flatten()
+                        .filter_map(|g| g["must_be_true"].as_str())
+                        .filter(|guard| *guard != expr)
+                        .collect::<Vec<_>>().join(" && ");
+                    if !conditions.is_empty() {
+                        let excerpt = conditions.chars().take(240).collect::<String>();
+                        evidence = format!("第 {site} 行写入的局部条件为 {excerpt}。");
+                    }
+                }
+                return Some(format!("对 {field} 的增减条件缺少可核对的分支依据。「{fragment}」{evidence}第 {} 行 {expr} 为真时走{}路径，为假时走{}路径{path}。请明确引用条件并保留各自的内部限制，或只说明该字段在计算中的用途。",pair["line"],if inc {"递增"}else{"递减"},if inc {"递减"}else{"递增"}));
             }
         }
     }

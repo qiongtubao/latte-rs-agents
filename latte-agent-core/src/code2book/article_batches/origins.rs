@@ -676,6 +676,13 @@ void reset(void) {
             assert!(check(bad).unwrap().contains("第 3 行"), "{bad}");
         }
         assert!(guard_conflict(&m, None, "关于 order：raise 每次连续空仓加 1").is_some());
+        let error = check("raise 在其条件满足时对 order 加一").unwrap();
+        assert!(error.contains("其条件满足") && error.contains("(safe)"), "{error}");
+        assert!(check("level > 0 时不走递减路径").is_none());
+        assert!(check("level > 0 时不走递减，但 level > 0 时 order 减一").is_some());
+        assert!(check("用于控制 order 何时减小").is_none());
+        assert!(check("说明 order 什么时候增大").is_none());
+        assert!(check("说明何时调整，level > 0 时 order 减一").is_some());
         assert!(check("raise 在 level > 0 时 order 减一").is_some());
         assert!(check("第 3 行 (level > 0)，为真时经调用，在第 1 行满足条件时把 order 加一").is_none());
         assert!(check("第 3 行 (level > 0)，为假时经调用，在第 1 行满足条件时把 order 加一").is_some());

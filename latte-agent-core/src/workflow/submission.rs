@@ -336,6 +336,7 @@ pub(crate) struct Session {
     article_error: Option<String>,
     malformed_delta: bool,
     combined_patch: bool,
+    article_progress: bool,
     candidate: super::revision::Candidate,
     journal: Option<PathBuf>,
     scope: Option<(String, String)>,
@@ -381,6 +382,7 @@ impl Session {
             article_error: None,
             malformed_delta: false,
             combined_patch: false,
+            article_progress: false,
             candidate: Default::default(),
             journal: None,
             scope: None,
@@ -594,7 +596,14 @@ impl Session {
         self.combined_patch = false;
         self.verdict_error = false;
         let before = self.candidate.revision;
+        let prior = self.candidate.article_scope()
+            .filter(|paths| paths.len() > 1 && self.step.output_key.as_deref() == Some("article_draft"))
+            .cloned();
         let result = self.evaluate(raw, native);
+        self.article_progress = result.is_err() && self.candidate.revision != before
+            && prior.zip(self.candidate.article_scope()).is_some_and(|(old, new)| {
+                new.len() < old.len() && new.is_subset(&old)
+            });
         self.malformed_delta = false;
         if self.correction_keys.is_some() || self.article_binding.is_some() {
             match &result {
@@ -651,6 +660,18 @@ impl Session {
         text = crate::controller::strip_think_blocks(&text);
         let mut value = None;
         let mut surrounding = None;
+        // A rejected draft owns the accepted siblings. Never let a lenient
+        // downstream decoder treat a malformed delta as a fresh draft.
+        let scoped_article = self.step.output_key.as_deref() == Some("article_draft")
+            && self.candidate.article_scope().is_some();
+        if scoped_article && !native && text.trim_start().starts_with('{') {
+            let body = text.trim_end();
+            if let Some(shorter) = body.strip_suffix('}') {
+                if shorter.trim_end().ends_with('}') && object(shorter).is_ok() {
+                    text.truncate(shorter.len());
+                }
+            }
+        }
         // A numbered batch has one known root (records or articles), so a
         // single workflow_update envelope cannot be a legitimate data field.
         // Leave arbitrary output schemas alone, including that literal key.
@@ -689,7 +710,7 @@ impl Session {
             value = Some(replaced);
         } else if self.experiment_batch.is_some() && !text.contains("$workflow_update") {
             value = Some(crate::code2book::records::batch_object(&text)?);
-        } else if self.validator.is_some() || self.experiment_batch.is_some() || self.article_binding.is_some() {
+        } else if scoped_article || self.validator.is_some() || self.experiment_batch.is_some() || self.article_binding.is_some() {
             value = Some(object(&text)?);
         } else if let Some(field) = self.payload_field() {
             // Keep the surrounding prose and control markers of legacy workflows.
@@ -889,7 +910,10 @@ impl Session {
         // Complementary submissions can reveal a no-op only after all
         // fields are present. Allow one pointer correction, never a new loop.
         let fix_noop = self.combined_patch && self.candidate.only_unchanged();
-        let limit = limit.saturating_add(u32::from((self.malformed_delta || fix_noop) && self.limit > 0));
+        // Share one extra turn across all recovery modes. A smaller set of
+        // errors cannot reset the counter or extend the dispatch deadline.
+        let recovery = self.malformed_delta || fix_noop || self.article_progress;
+        let limit = limit.saturating_add(u32::from(recovery && self.limit > 0));
         let used = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -921,6 +945,52 @@ mod tests {
         ))
         .unwrap();
         Session::new(Arc::new(step), PathBuf::new(), None, Default::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn article_partial_retry_only_extends_the_budget_for_verified_progress() {
+        let start = || {
+            let mut s = session("output_key='article_draft'");
+            s.extra = Some(Arc::new(|text| {
+                let v: Value = serde_json::from_str(text).unwrap();
+                let issues: Vec<_> = ["a", "b"].into_iter()
+                    .filter(|key| v["terms"][*key] != "ok")
+                    .map(|key| Issue {
+                        path: format!("/terms/{key}"),
+                        code: "article_field".into(),
+                        message: "修订释义".into(),
+                    }).collect();
+                if issues.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Rejection { message: "释义有误".into(), issues })
+                }
+            }));
+            let error = s.submit(r#"{"terms":{"a":"bad","b":"bad","c":"keep"}}"#, false).unwrap_err();
+            assert!(s.retry(&error).is_some());
+            s
+        };
+
+        let mut s = start();
+        let error = s.submit(r#"{"terms":{"b":"ok","c":"overwrite"}}"#, false).unwrap_err();
+        let note = s.retry(&error).unwrap();
+        let feedback = object(note.lines().last().unwrap()).unwrap();
+        assert_eq!(feedback["allowed_replace_paths"], json!(["/terms/a"]));
+        assert!(s.retry(&error).is_none());
+        let result = s.submit(r#"{"terms":{"a":"ok"}}"#, false).unwrap();
+        assert_eq!(object(&result).unwrap(), json!({"terms":{"a":"ok","b":"ok","c":"keep"}}));
+
+        let mut s = start();
+        assert!(s.submit(r#"{"terms":{"a":"ok"}} {"terms":{"b":"ok"}}"#, false).is_err());
+        assert_eq!(s.candidate.revision, 1);
+        let result = s.submit(r#"{"terms":{"a":"ok","b":"ok"}}}"#, false).unwrap();
+        assert_eq!(object(&result).unwrap()["terms"]["c"], "keep");
+
+        for input in [r#"{"terms":{"c":"overwrite"}}"#, r#"{"terms":{"b":"still bad"}}"#] {
+            let mut s = start();
+            let error = s.submit(input, false).unwrap_err();
+            assert!(s.retry(&error).is_none());
+        }
     }
 
     #[test]
