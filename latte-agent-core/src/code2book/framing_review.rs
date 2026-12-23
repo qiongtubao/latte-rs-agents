@@ -29,7 +29,9 @@ impl FramingReview {
         ))
         .ok()?;
         let review = builtin.steps.iter().find(|s| s.id == "review")?;
-        if step.id != review.id || step.task_text() != review.task_text() {
+        if step.id != review.id || step.task_text() != review.task_text()
+            || article_findings::structured::template(step, &workflow.name).is_none()
+        {
             return None;
         }
         let material = vars.get("material")?;
@@ -90,9 +92,9 @@ impl FramingReview {
         }))
         .ok()?;
         let numbered = article_repair::number_prompt_source(material, material)?;
-        let format = article_findings::evidence::FORMAT;
+        let format = article_findings::structured::GUIDE;
         let prompt = format!(
-            "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n输出 VERDICT: PASS 或 VERDICT: REJECT。{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
+            "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
         );
         Some(Self {
             prompt,

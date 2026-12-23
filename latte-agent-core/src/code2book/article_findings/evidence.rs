@@ -186,6 +186,19 @@ fn pinned_column<'a>(column: &'a str, material: &Value) -> Option<&'a str> {
     matched
 }
 
+// Reviewers see numbered source, while the snapshot stores plain lines.
+// A location is a constraint: never strip it and search elsewhere.
+fn numbered_source<'a>(anchor: &'a str, material: &Value) -> Option<&'a str> {
+    let (number, text) = anchor.split_once([':', '\t'])?;
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let offset = number.parse::<u64>().ok()?.checked_sub(material["start_line"].as_u64()?)?;
+    let actual = material["code"].as_array()?.get(usize::try_from(offset).ok()?)?.as_str()?;
+    let text = text.trim();
+    (text.chars().count() >= 4 && text == actual.trim()).then_some(text)
+}
+
 fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     let mut quotes = revisions::quotes(&f.reason);
     let cited = match kind(&f.reason) {
@@ -213,6 +226,9 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     let supported_by = |anchor: &str| {
         if Some(anchor) == cited || anchor.chars().count() < 4 {
             return false;
+        }
+        if let Some(text) = numbered_source(anchor, material) {
+            return Some(text) != cited;
         }
         let root = f.target.split('.').next().unwrap_or_default();
         let declared = &material["article_contract"]["evidence"][root];
@@ -480,6 +496,22 @@ mod tests {
     const FACT: &str = "FIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放";
     const STYLE: &str = "FIX: recap | [STYLE] 建议换一个词";
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
+
+    #[test]
+    fn numbered_citation_requires_the_entire_line_at_the_claimed_offset() {
+        let material = json!({"start_line":228, "code":["foo();", "\tfree(x);"]});
+        let draft = json!({"explanation":"根据当前分支"});
+        let accepts = |anchor: &str| supported(&Finding {
+            target: "explanation".into(),
+            reason: format!("[FACT]「根据当前分支」「{anchor}」未说明释放"),
+        }, &material, &draft);
+        assert!(accepts("229:\tfree(x);"));
+        assert!(accepts("229\tfree(x);"));
+        for bad in ["227:free(x);", "228:free(x);", "230:free(x);",
+                    "229:free(y);", "229:free", "229:free(x); foo();"] {
+            assert!(!accepts(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn prose_after_typed_fixes_is_never_an_instruction() {

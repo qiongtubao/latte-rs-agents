@@ -15223,6 +15223,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                         inp.corrections.clone(), inp.prior_attempts,
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
+                    session.configure_article_review(workflow_name);
                     session.article_binding = inp.article_binding.clone();
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
@@ -17299,7 +17300,8 @@ async fn run_workflow_serial(
                     {
                         use crate::code2book::article_findings::{evidence::FORMAT, LEGACY_FORMAT, LINE_FORMAT};
                         let mut review = step.clone();
-                        review.task = review.task.replace(LEGACY_FORMAT, FORMAT).replace(LINE_FORMAT, FORMAT);
+                        review.task = crate::code2book::article_findings::structured::template(step, &wf.name)
+                            .unwrap_or_else(|| step.task.replace(LEGACY_FORMAT, FORMAT).replace(LINE_FORMAT, FORMAT));
                         wf.render_task(&review, &step_vars)
                     } else {
                         wf.render_task(step, &step_vars)

@@ -4,6 +4,7 @@ use super::*;
 pub(crate) mod ledger;
 mod revisions;
 pub(crate) mod evidence;
+pub(crate) mod structured;
 pub(super) use revisions::{stale_targets, unsupported_reopens};
 use std::collections::HashMap;
 
@@ -76,7 +77,12 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     if header.split_once(':')?.0.trim() != "VERDICT" {
         return None;
     }
-    let mut items = findings(rest)?;
+    let mut canonical = canonical_receipt(findings(rest)?)?;
+    canonical.push_str(&raw[body.len()..]);
+    Some(canonical)
+}
+
+fn canonical_receipt(mut items: Vec<Finding>) -> Option<String> {
     for item in &mut items {
         if item.target.trim() != item.target
             || item.target.is_empty()
@@ -100,9 +106,7 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     }
     let mut seen = BTreeSet::new();
     items.retain(|f| seen.insert((f.target.clone(), f.reason.clone())));
-    let mut canonical = receipt(&items)?;
-    canonical.push_str(&raw[body.len()..]);
-    Some(canonical)
+    receipt(&items)
 }
 
 pub(super) fn addressed<'a>(fields: &[String], line: &'a str) -> Option<(&'a str, &'a str)> {

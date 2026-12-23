@@ -6793,7 +6793,12 @@ impl AgentRunner {
                     if p.tools.iter().any(|t| t.name == crate::workflow::submission::NAME) {
                         return Err(AgentError::Config("structured_output 是工作流保留的结果名称".into()));
                     }
-                    if !self.tool_free_recovery && self.max_tool_calls != Some(0)
+                    // A read-only review may return its typed verdict. The
+                    // workspace tool budget remains zero, including on retry.
+                    if output.result_only() {
+                        p.tools.clear();
+                    }
+                    if !self.tool_free_recovery && (self.max_tool_calls != Some(0) || output.result_only())
                         && !matches!(p.tool_choice, latte_ai::models::ToolChoice::None)
                     {
                         // One parameter set can be reused across fallback models.
