@@ -18548,6 +18548,14 @@ async fn run_workflow_serial(
                             prompt = full_prompt.clone();
                             continue;
                         }
+                        if rejected {
+                            if let Some(filtered) = crate::code2book::article_findings::filter_rejection(&step_vars, &response) {
+                                response = filtered;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: "审阅意见中有与源码证据冲突的条目，保留其余待修问题".into(),
+                                });
+                            }
+                        }
                         if rejected_article && !rejected {
                             return WfOutcome::step_failed(&step.id, "修正拒绝回执时不能改判通过，请保留拒绝意见并指定待修字段");
                         }
