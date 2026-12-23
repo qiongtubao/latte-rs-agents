@@ -188,6 +188,36 @@ fn site_conflict(pair: &Value, sentence: &str) -> Option<String> {
     None
 }
 
+// A named write site can be wrong even without a claim about timing.
+// Compare only the two distinct owners of a verified opposite-update pair.
+fn owner_conflict(facts: &Value, pair: &Value, sentence: &str) -> Option<String> {
+    static OWNER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:里|中)的(递增|递减|自增|自减)").unwrap()
+    });
+    let rows = facts["member_writes"].as_array()?;
+    let owner = |site: &str| {
+        let mut hits = rows.iter().filter(|row| row["start"] == pair[site]);
+        let name = hits.next()?["in"].as_str()?;
+        hits.next().is_none().then_some(name)
+    };
+    let (up, down) = (owner("up")?, owner("down")?);
+    if up == down { return None; }
+    for hit in OWNER.captures_iter(sentence) {
+        let prefix = &sentence[..hit.get(0)?.start()];
+        if ["并非", "不是", "不能", "误以为", "是否"].iter().any(|w| prefix.contains(w)) {
+            continue;
+        }
+        let (expected, other) = match &hit[2] {
+            "递增" | "自增" => (up, down),
+            _ => (down, up),
+        };
+        if &hit[1] == other {
+            return Some(format!("{} 的{}写入位于 {expected}。第 {} 行由 {up} 加一，第 {} 行由 {down} 减一。", pair["field"].as_str()?, &hit[2], pair["up"], pair["down"]));
+        }
+    }
+    None
+}
+
 pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<String> {
     let pairs = facts["branch_updates"].as_array()?;
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -212,7 +242,7 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
                 continue;
             }
             if term.is_some_and(mentions) || mentions(sentence) {
-                if let Some(reason) = site_conflict(pair, sentence) {
+                if let Some(reason) = site_conflict(pair, sentence).or_else(|| owner_conflict(facts, pair, sentence)) {
                     return Some(reason);
                 }
             }

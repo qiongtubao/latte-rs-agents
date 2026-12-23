@@ -2,6 +2,7 @@
 //! of source decisions, not a measured trace or a claim about runtime values.
 use super::*;
 use tree_sitter::Node;
+pub(super) mod callers;
 mod flow;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -9,6 +10,8 @@ pub(super) struct Guide {
     function: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_path: Option<String>,
     steps: Vec<Step>,
 }
 
@@ -231,6 +234,7 @@ fn analyze(name: &str, raw: &str, first: usize, primary: bool) -> Option<Guide> 
         return None;
     }
     Some(Guide {
+        caller_path: None,
         function: name.into(),
         branch_line: None,
         steps: b.steps,
@@ -301,6 +305,7 @@ fn branch_guide(pair: &Value, origins: &Value) -> Option<Guide> {
         });
     }
     Some(Guide {
+        caller_path: None,
         function: pair["field"].as_str()?.into(),
         branch_line: Some(line.try_into().ok()?),
         steps,
@@ -329,19 +334,24 @@ pub(super) fn prose_context(local: &Value) -> Option<Value> {
             return None;
         }
         let mut writers = BTreeSet::new();
+        let mut updates = BTreeMap::new();
         for step in &guide.steps {
             if !sites.insert(step.line as u64) {
                 return None;
             }
             let write = writes.iter().find(|row| row["start"] == step.line)?;
-            writers.insert(write["in"].as_str()?);
+            let name = write["in"].as_str()?;
+            writers.insert(name);
+            let op = if pair["up"] == step.line { "increment" } else { "decrement" };
+            updates.insert(op, name);
         }
         // Keep mutability visible alongside any initializer. The specific
-        // predicates, directions and call sites belong to the rendered guide.
+        // predicates and call sites belong to the rendered guide.
         view["calculation_steps"][index] = json!({
             "field": guide.function,
             "engine_rendered_section": guide.heading(),
             "possible_writers": writers,
+            "update_functions": updates,
             "boundary": "这些函数可能改写该字段，初始值不能证明本次读取值。"
         });
     }
@@ -402,8 +412,14 @@ pub(super) fn include_primary(m: &mut Material) {
 }
 
 impl Guide {
+    pub(super) fn caller(&self) -> Option<(&str, &str)> {
+        Some((&self.function, self.caller_path.as_deref()?))
+    }
+
     fn heading(&self) -> String {
-        if self.branch_line.is_some() {
+        if self.caller_path.is_some() {
+            format!("{} 中的提前返回", self.function)
+        } else if self.branch_line.is_some() {
             format!("{} 的增减条件", self.function)
         } else {
             format!("{} 的计算步骤", self.function)
@@ -418,6 +434,9 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
             m.source_path
         );
+        if let Some(path) = &guide.caller_path {
+            intro = format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，只列出本段内的提前返回。");
+        }
         if let Some(line) = guide.branch_line {
             intro = format!("{} 第 {line} 行的两个分支分别通向以下写入点。这里列出必要条件，实际执行还要看路径上其他判断。", m.source_path);
         }

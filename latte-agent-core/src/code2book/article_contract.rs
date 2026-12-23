@@ -462,6 +462,9 @@ pub(super) fn check_body_prose(
             if fixed.as_ref().and_then(|t| t.definition(term)).is_some_and(|s| s != meaning) {
                 issues.add(&format!("terms.{term}"), "右移位数的释义由源码生成，请保留原定义");
             }
+            if let Some(error) = identifier_facts::glossary_key(material, term) {
+                issues.add(&format!("terms.{term}"), error);
+            }
             if let Some(error) = identifier_facts::conflict(material, term)
                 .or_else(|| macro_evidence::conflict(material, &format!("terms.{term}"), meaning))
                 .or_else(|| article_batches::guard_conflict(material, Some(term), meaning))

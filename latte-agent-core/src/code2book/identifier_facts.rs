@@ -155,12 +155,45 @@ fn one_edit(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+// A dotted glossary key is a single literal name. Use only a unique
+// spelling from the verification plan, never infer a namespace from C fields.
+pub(super) fn glossary_key(m: &Material, key: &str) -> Option<String> {
+    let (prefix, rest) = key.split_once('.')?;
+    if prefix.len() < 4 || rest.len() < 4 || !key.split('.').all(identifier) {
+        return None;
+    }
+    let coverage = m.coverage.as_ref()?;
+    let mut names = BTreeSet::new();
+    for text in [&coverage.condition, &coverage.observe] {
+        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.')) {
+            let name = token.trim_end_matches('.');
+            if key == name {
+                return None;
+            }
+            if name.split_once('.').is_some_and(|(p, tail)| {
+                tail == rest && identifier(p) && prefix.len() == p.len() + 1
+                    && one_edit(prefix.as_bytes(), p.as_bytes())
+            }) {
+                names.insert(name);
+            }
+        }
+    }
+    if names.len() != 1 || m.code.iter().any(|line| line.contains(key)) {
+        return None;
+    }
+    Some(format!("术语键 {key} 与验证计划中的 {} 拼写不同，请核对名称。", names.first()?))
+}
+
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     let index = m.identifiers.get_or_init(|| Index::build(m));
     if index.names.is_empty() {
         return None;
     }
+    let callers: BTreeMap<_, _> = m.calculation_steps.iter().filter_map(|g| g.caller()).collect();
     for token in words(text).filter(|s| s.len() >= 6) {
+        if callers.contains_key(token) {
+            continue;
+        }
         if index.names.contains_key(token) || index.known.contains(token) || token == m.symbol {
             continue;
         }
@@ -179,10 +212,15 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
                     && &token[1..] == name.as_str();
                 doubled || index.plausible(token, name)
             });
+        let mut alternatives = callers.iter().filter(|(name, _)| index.plausible(token, name));
+        let caller = alternatives.next();
         let Some((name, line)) = candidates.next() else {
+            if let Some((name, path)) = caller.filter(|_| alternatives.next().is_none()) {
+                return Some(format!("调用点所在函数为 {name}（{path}），请核对 {token} 的拼写。"));
+            }
             continue;
         };
-        if candidates.next().is_some() {
+        if candidates.next().is_some() || caller.is_some() {
             continue;
         }
         return Some(format!(
@@ -204,6 +242,24 @@ mod tests {
             "    flush_buffer(buffer); }".into(),
         ];
         m
+    }
+
+    #[test]
+    fn caller_and_plan_key_have_separate_spelling_sources() {
+        let mut m = fixture();
+        m.calculation_steps = serde_json::from_value(json!([{
+            "function":"cache_fetch_small","caller_path":"api.h","steps":[]
+        }])).unwrap();
+        assert!(conflict(&m, "cahce_fetch_small").unwrap().contains("api.h"));
+        assert!(conflict(&m, "cache_fetch_small").is_none());
+        m.coverage = Some(serde_json::from_value(json!({
+            "condition":"确认 opt.cache 开启", "observe":"检查返回值", "stages":["state"]
+        })).unwrap());
+        assert!(glossary_key(&m, "topt.cache").unwrap().contains("opt.cache"));
+        assert!(glossary_key(&m, "opt.cache").is_none());
+        assert!(glossary_key(&m, "topt.other").is_none());
+        m.coverage.as_mut().unwrap().observe = "读取 topt.cache".into();
+        assert!(glossary_key(&m, "topt.cache").is_none());
     }
 
     #[test]

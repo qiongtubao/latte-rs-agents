@@ -685,6 +685,11 @@ void reset(void) {
         assert!(error.contains("其条件满足") && error.contains("(safe)"), "{error}");
         assert!(check("level > 0 时不走递减路径").is_none());
         assert!(check("level > 0 时不走递减，但 level > 0 时 order 减一").is_some());
+        assert!(check("raise 里的递减有下限").unwrap().contains("位于 tune"));
+        assert!(check("tune 中的递增").is_some());
+        assert!(check("tune 里的递减有下限").is_none());
+        assert!(check("并非 raise 里的递减").is_none());
+        assert!(guard_conflict(&m, None, "其他字段在 raise 里的递减").is_none());
         assert!(check("用于控制 order 何时减小").is_none());
         assert!(check("说明 order 什么时候增大").is_none());
         assert!(check("说明何时调整，level > 0 时 order 减一").is_some());
@@ -736,6 +741,7 @@ void reset(void) {
         assert!(writer.get("branch_updates").is_none());
         assert_eq!(writer["member_writes"], json!([other]));
         assert_eq!(writer["decrement_bounds"], payload["calculation_origins"]["decrement_bounds"]);
+        assert_eq!(view["calculation_steps"][0]["update_functions"], json!({"increment":"raise","decrement":"tune"}));
         assert_eq!(view["calculation_steps"][0]["possible_writers"], json!(["raise", "tune"]));
         assert_eq!(view["calculation_steps"][0]["engine_rendered_section"], "order 的增减条件");
         assert_eq!(view["code"], payload["code"]);
