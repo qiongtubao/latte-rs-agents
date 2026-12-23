@@ -208,7 +208,11 @@ impl EvidenceReview {
                 let single = receipt(std::slice::from_ref(&f)).expect("one finding");
                 if let Some(conflict) = article_repair::review_conflict(vars, &single) {
                     missing.push(json!([f.target, f.reason, conflict]));
-                } else {
+                } else if !self
+                    .retained
+                    .iter()
+                    .any(|old| old.target == f.target && old.reason == f.reason)
+                {
                     self.retained.push(f);
                 }
             }

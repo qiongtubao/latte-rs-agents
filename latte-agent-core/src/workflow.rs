@@ -14,6 +14,7 @@
 pub(crate) mod submission;
 mod draft_batches;
 mod article_batches;
+mod article_review;
 mod rework;
 mod recovery;
 mod progress;
@@ -17514,6 +17515,24 @@ async fn run_workflow_serial(
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
                 let mut disputed_fields = std::collections::BTreeMap::new();
                 let mut finding_evidence = crate::code2book::article_findings::evidence::EvidenceReview::for_template(&step.task, framing_review.is_some());
+                let mut dispute_index = 0;
+                let dispute_binding = (wf.name == crate::code2book::ARTICLE_WORKFLOW
+                    && step.output_key.as_deref() == Some("article_review"))
+                    .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
+                if let (Some(digest), Some(state)) = (&dispute_binding, batch_resume) {
+                    let saved = state.units.get(&UnitStream::Review);
+                    match article_review::replay(&mut finding_evidence, &step_vars, digest, saved) {
+                        Ok(Some(reason)) => {
+                            dispute_index = saved.len();
+                            prompt = article_review::recheck_prompt(&full_prompt, &reason);
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: format!("已恢复 {dispute_index} 轮审阅争议，保留核实过的待修意见"),
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(reason) => return WfOutcome::review_paused(reason),
+                    }
+                }
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
@@ -18559,13 +18578,21 @@ async fn run_workflow_serial(
                         match finding_evidence.assess(&step_vars, &response) {
                             Ok(Some(checked)) => response = checked,
                             Ok(None) => {}
-                            Err(reason) if attempt < step.max_retries => {
+                            Err(reason) => {
+                                // Flush before either retrying or pausing. The successor
+                                // checkpoint copies these units until review commits.
+                                if let Some(digest) = &dispute_binding {
+                                    save_progress!(ckpt.record_review_batch(dispute_index, digest.clone(), &response));
+                                    dispute_index += 1;
+                                }
+                                if attempt >= step.max_retries {
+                                    return WfOutcome::review_paused(reason);
+                                }
                                 attempt += 1;
                                 let _ = ctx.event_tx.send(ChatEvent::Status { message: reason.clone() });
-                                prompt = format!("{full_prompt}\n{reason}。已核实的其他意见由引擎保留。");
+                                prompt = article_review::recheck_prompt(&full_prompt, &reason);
                                 continue;
                             }
-                            Err(reason) => return WfOutcome::review_paused(reason),
                         }
                         let rejected = parse_verdict_field(&response, "VERDICT", &["REJECT"]).is_ok();
                         // An out-of-scope claim is not a malformed verdict.
