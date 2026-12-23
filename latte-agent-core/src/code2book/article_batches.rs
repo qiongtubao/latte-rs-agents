@@ -4,6 +4,9 @@ use super::*;
 use crate::workflow::revision::{Issue, Rejection};
 use std::sync::Arc;
 
+mod calculation;
+mod windows;
+
 const NOTE_BATCH: usize = 8;
 
 #[derive(Deserialize)]
@@ -123,6 +126,10 @@ fn bind_self_check(m: &Material, question: &mut String, answer: &mut String) {
     if question.contains(['？', '?']) || question.trim().is_empty() || answer.trim().is_empty() {
         return;
     }
+    if let Some(calc) = calculation::derive(m) {
+        (*question, *answer) = calc.exercise();
+        return;
+    }
     let Some(c) = m
         .coverage
         .as_ref()
@@ -183,6 +190,7 @@ pub(crate) struct Batch {
     signature: Option<Arc<str>>,
     note_evidence: Option<Arc<str>>,
     lines: Vec<usize>,
+    windows: Vec<std::ops::Range<usize>>,
     restored_notes: usize,
     notes: BTreeMap<usize, String>,
     example: Option<Example>,
@@ -371,11 +379,15 @@ impl Batch {
             m.callers = serde_json::from_value(callers.clone()).map_err(|e| e.to_string())?;
         }
         let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
-        let notes = lines
+        let mut notes = lines
             .iter()
             .filter_map(|&line| review_calls::call_note(&m, line).map(|note| (line, note)))
             .collect();
+        if let Some(calc) = calculation::derive(&m) {
+            calc.seed(&lines, &mut notes);
+        }
         let mut batch = Self {
+            windows: windows::plan(&m, &lines),
             material: Arc::new(m),
             local_material: compact(&local_material(&payload))?.into(),
             note_evidence: note_evidence(&payload).map(Arc::from),
@@ -477,8 +489,8 @@ impl Batch {
     fn pending(&self) -> Vec<usize> {
         // A generated note must not pull the first line of the next
         // source window into this one (e.g. half of an expression).
-        self.lines
-            .chunks(NOTE_BATCH)
+        self.windows.iter()
+            .map(|range| &self.lines[range.clone()])
             .find(|window| window.iter().any(|n| !self.notes.contains_key(n)))
             .into_iter()
             .flatten()
