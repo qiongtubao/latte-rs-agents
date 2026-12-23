@@ -677,6 +677,9 @@ void reset(void) {
         }
         assert!(guard_conflict(&m, None, "关于 order：raise 每次连续空仓加 1").is_some());
         assert!(check("raise 在 level > 0 时 order 减一").is_some());
+        assert!(check("第 3 行 (level > 0)，为真时经调用，在第 1 行满足条件时把 order 加一").is_none());
+        assert!(check("第 3 行 (level > 0)，为假时经调用，在第 1 行满足条件时把 order 加一").is_some());
+        assert!(check("第 3 行 (level > 0)，为真时经调用，在第 4 行满足条件时把 order 加一").is_some());
         for ok in ["raise 在 safe 时 order 加一", "每次补的货按 2 倍递减", "level > 0 时 order 加一", "!(level > 0) 时 order 减一", "初始为 1，最小为 1", "连续空仓时加 1 吗？", "容量不足时 count 增加"] {
             assert!(check(ok).is_none(), "{ok}");
         }

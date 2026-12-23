@@ -6646,7 +6646,7 @@ const ARTICLE_RULES: ArticleRules = ArticleRules {
     example: "example-v2",
     body: "body-v1",
     framing: "framing-v1",
-    review: "review-v4",
+    review: "review-v5",
 };
 
 impl ArticleRules {

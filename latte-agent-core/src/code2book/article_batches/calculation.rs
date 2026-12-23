@@ -279,6 +279,8 @@ fn runtime_name(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
         .then(|| source[name.byte_range()].to_owned())
 }
 
+mod consistency;
+pub(in crate::code2book) use consistency::Formula;
 mod proof;
 pub(in crate::code2book) use proof::calculation_evidence;
 
@@ -297,19 +299,12 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
         ))
         .unwrap()
     });
-    let calc = derive(m)?;
-    let [left, right] = calc.dynamic.as_ref()?;
+    let formula = Formula::derive_for(m)?;
+    let calc = &formula.calc;
     let error = match calc.op.as_str() {
         ">>" => "源码将左操作数右移指定的位数，不能把两个操作数直接相乘。",
         "<<" => "源码将左操作数左移指定的位数，不能把两个操作数直接相乘。",
         _ => return None,
-    };
-    let matches = |name: &str, operand: &str| {
-        name == operand
-            || m.calculation_origins.as_ref().is_some_and(|facts| {
-                let pair = &facts["field_access"];
-                pair["read"]["symbol"] == operand && pair["field"] == name
-            })
     };
     for clause in text.split_inclusive(['。', '；', '，', ',', '？', '?', '！', '\n']) {
         if clause.ends_with(['？', '?'])
@@ -336,7 +331,7 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
         for pair in PRODUCT.captures_iter(clause) {
             let a = pair.get(1)?.as_str();
             let b = pair.get(2).or_else(|| pair.get(3))?.as_str();
-            if (matches(a, left) && matches(b, right)) || (matches(a, right) && matches(b, left)) {
+            if formula.pair_matches(a, b) || formula.pair_matches(b, a) {
                 return Some(error);
             }
         }
@@ -404,7 +399,14 @@ pub(in crate::code2book) fn numeric_conflict(
         let default = named && DEFAULT.is_match(sentence);
         let assignment = VALUE.captures_iter(sentence).any(|hit| {
             let suffix = sentence[hit.get(0).unwrap().end()..].trim_start();
+            // A compound condition can end after the second predicate.
+            // Never scan into the next clause for an unrelated "时".
+            let conditional = suffix.starts_with(['或','且'])
+                && suffix.split(['，', ',', '：', ':']).next().is_some_and(|part|
+                    part.split_once('时').is_some_and(|(before,after)|
+                        before.chars().count() <= 32 && !after.starts_with(['间','长','刻'])));
             names.contains(&&hit[1])
+                && !conditional
                 && !suffix.starts_with(['时', '则'])
                 && !["假设", "假定", "如果", "若", "举例", "例如"]
                     .iter()
@@ -649,6 +651,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         for text in [
             "读取的是编译期常量表 table",
             "count=10",
+            "count 为 0 或更多，后续执行时再观察",
             "order[index] 为 1",
             "capacity 默认值为 20",
             "count 的默认配置下结果是 10",
@@ -660,6 +663,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             "编译期常量表 unrelated",
             "假设 count=10",
             "当 count 为 10 时",
+            "count 为 0 或补货不足时仍可能未命中",
             "如果 order[index] 等于 2，结果会怎样？",
             "例如 order[index] 为 1",
             "count = A >> B",

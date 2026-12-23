@@ -764,6 +764,16 @@ impl ReviewBaseline {
             return None;
         }
         let mut related = repair.related();
+        // A patch may introduce a new reference or rename a glossary key.
+        // Include its current neighbours without granting them write access.
+        if let Some(formula) = article_batches::Formula::derive_for(&repair.material) {
+            let keys = repair.scope.iter().map(|key| match &rename {
+                Some((from, to)) if from == key => format!("terms.{to}"),
+                _ => key.clone(),
+            }).collect::<Vec<_>>();
+            formula.related(&current, &keys, &mut related);
+            related.retain(|key| !keys.contains(key));
+        }
         let (changed, retained): (Vec<_>, Vec<_>) = repair.scope.iter()
             .partition(|key| field(&repair.before, key) != field(&current, key));
         related.extend(retained.into_iter().cloned());
@@ -894,6 +904,9 @@ impl Repair {
             } else if matches!(key.as_str(), "self_check" | "answer") {
                 related.extend(["self_check", "answer"].map(str::to_owned));
             }
+        }
+        if let Some(formula) = article_batches::Formula::derive_for(&self.material) {
+            formula.related(&self.before, &self.scope, &mut related);
         }
         related.retain(|key| !self.scope.contains(key));
         related

@@ -187,13 +187,25 @@ impl EvidenceReview {
         }
         let material: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
         let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
+        let formula = if response.contains("右移") {
+            decode::<Material>(&vars["material"])
+                .ok()
+                .and_then(|m| article_batches::Formula::derive_for(&m))
+        } else {
+            None
+        };
         let mut missing = Vec::new();
         let mut kept = Vec::new();
         for f in items {
             if matches!(kind(&f.reason), Kind::Style) {
                 continue;
             }
-            if supported(&f, &material, &draft) {
+            if let Some(reason) = formula
+                .as_ref()
+                .and_then(|calc| calc.review_conflict(&f.reason))
+            {
+                missing.push(json!([f.target, "审阅建议中的算术与源码运算冲突", reason]));
+            } else if supported(&f, &material, &draft) {
                 kept.push(f);
             } else {
                 missing.push(json!([f.target, f.reason]));

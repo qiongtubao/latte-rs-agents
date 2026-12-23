@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_evidence, numeric_conflict};
+pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula};
 
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
@@ -201,8 +201,11 @@ fn bind_self_check(m: &Material, question: &mut String, answer: &mut String) {
 }
 
 impl Body {
-    fn validate(&self, material: &Material) -> Result<(), Rejection> {
+    fn validate(&self, material: &Material, example: Option<&Example>) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
+        if let Some(formula) = Formula::derive_for(material) {
+            formula.check_body(material, self, example.map_or("", |e| &e.example_result), &mut issues);
+        }
         check_body(
             material,
             &self.terms,
@@ -616,7 +619,7 @@ impl Batch {
                         self_check: draft.self_check,
                         answer: draft.answer,
                     };
-                    match body.validate(&self.material) {
+                    match body.validate(&self.material, self.example.as_ref()) {
                         Ok(()) => self.body = Some(body),
                         Err(rejection)
                             if rejection.issues.len() == 1
@@ -795,7 +798,7 @@ impl Batch {
 
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
         self.bind_check(&mut body.self_check, &mut body.answer);
-        body.validate(&self.material)?;
+        body.validate(&self.material, self.example.as_ref())?;
         let mut next = self.clone();
         next.sentence = None;
         next.body = Some(body);

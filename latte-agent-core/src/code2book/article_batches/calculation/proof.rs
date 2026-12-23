@@ -38,7 +38,7 @@ pub(super) fn constant(node: tree_sitter::Node<'_>, source: &str) -> Option<u32>
     visit(node, source, 12)
 }
 
-fn evaluate(a: u32, op: &str, b: u32) -> Option<u32> {
+pub(super) fn evaluate(a: u32, op: &str, b: u32) -> Option<u32> {
     let value = match op {
         ">>" if b < 16 => a >> b,
         "<<" if b < 16 => a << b,

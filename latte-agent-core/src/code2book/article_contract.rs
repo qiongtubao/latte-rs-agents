@@ -571,6 +571,9 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    if let Some(formula) = article_batches::Formula::derive_for(m) {
+        formula.check(m, draft, &mut failures);
+    }
     // Prerequisites may be reordered or belong to this same chapter.
     if ["上一章", "前一章", "上章"].iter().any(|prefix| draft.introduction.trim_start().starts_with(prefix)) {
         failures.add("introduction", "先修关系无法证明章节相邻，请用先修篇标题或前文衔接");

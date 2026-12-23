@@ -243,7 +243,32 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
                         })
                     })
                 });
-                if !wrong_owner && (if cited { positive != negative } else { local }) {
+                // A comma can separate the caller test from the write.
+                // Require both an explicit polarity and this exact write site
+                // before carrying a condition across clause boundaries.
+                let linked = site.as_u64().is_some_and(|line| {
+                    if !compact.contains(&format!("第{line}行")) {
+                        return false;
+                    }
+                    let prior = prefix.split_whitespace().collect::<String>();
+                    let Some((_, tail)) =
+                        prior.rsplit_once(expr.split_whitespace().collect::<String>().as_str())
+                    else {
+                        return false;
+                    };
+                    let polarity = tail.trim_start_matches(['，', ',', '`']);
+                    let expected = if positive { "为真" } else { "为假" };
+                    polarity.starts_with(expected)
+                        && !polarity[expected.len()..].contains("为真")
+                        && !polarity[expected.len()..].contains("为假")
+                });
+                if !wrong_owner
+                    && (if cited {
+                        positive != negative
+                    } else {
+                        local || linked
+                    })
+                {
                     continue;
                 }
                 let path = pair["call_line"]
