@@ -345,6 +345,7 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
     article_batches::guard_conflict(m, None, note)
+        .or_else(|| article_batches::symbol_conflict(m, note))
         .or_else(|| note_text_error(m, line, note).map(str::to_owned))
 }
 

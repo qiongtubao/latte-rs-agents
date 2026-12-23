@@ -100,8 +100,88 @@ pub(in crate::code2book) fn guard_conflict(
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join("，");
-                return Some(format!("{} 第 {} 行的 {owner} 仅在分支内{} {field}。条件为 {conditions}。不能由该处推断每次都会更新。",m.source_path,row["start"],direction));
+                return Some(format!(
+                    "{} 第 {} 行的 {owner} 仅在分支内{} {field}。条件为 {conditions}。不能由该处推断每次都会更新。",
+                    m.source_path, row["start"], direction
+                ));
             }
+        }
+    }
+    None
+}
+
+// Only check explicit references to fields or pointers. The existence of
+// an identifier in a snippet is necessary here, not evidence of a store.
+fn cites_identifier(value: &Value, id: &str) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| cites_identifier(item, id)),
+        Value::Object(obj) => obj.iter().any(|(key, item)| {
+            if key == "code" {
+                item.as_str()
+                    .is_some_and(|s| crate::learn_cite::contains_word(s, id))
+            } else {
+                cites_identifier(item, id)
+            }
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn missing_write(m: &Material, text: &str) -> Option<String> {
+    let facts = m.calculation_origins.as_ref()?;
+    static WRITE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:更新|修改|设置|改写|清空|重置)\s*(?:了\s*)?",
+            r"(?P<label>字段|成员|指针)?\s*",
+            r"(?P<path>[a-zA-Z_][a-zA-Z_0-9]*(?:(?:->|\.)[a-zA-Z_][a-zA-Z_0-9]*)*)"
+        ))
+        .unwrap()
+    });
+    for sentence in text.split_inclusive(['。', '！', '？', '?', '；', ';', '\n']) {
+        if sentence.ends_with(['？', '?']) {
+            continue;
+        }
+        for hit in WRITE.captures_iter(sentence) {
+            let span = hit.get(0)?;
+            let before = sentence[..span.start()].rsplit(['，', ',']).next()?;
+            if [
+                "不", "未", "没有", "假设", "如果", "是否", "可能", "无法", "并非",
+            ]
+            .iter()
+            .any(|s| before.contains(s))
+            {
+                continue;
+            }
+            let path = &hit["path"];
+            let id = path.rsplit(['>', '.']).next()?;
+            let after = sentence[span.end()..].trim_start();
+            let label = after
+                .strip_prefix(['（', '('])
+                .and_then(|s| s.split_once(['）', ')']).map(|(note, _)| note));
+            if path == id
+                && hit.name("label").is_none()
+                && !["字段", "成员", "指针"]
+                    .iter()
+                    .any(|s| after.starts_with(s) || label.is_some_and(|n| n.contains(s)))
+            {
+                continue;
+            }
+            if !identifier(id)
+                || m.code
+                    .iter()
+                    .chain(
+                        m.supporting_evidence
+                            .iter()
+                            .flat_map(|item| item.code.iter()),
+                    )
+                    .any(|line| crate::learn_cite::contains_word(line, id))
+                || cites_identifier(facts, id)
+            {
+                continue;
+            }
+            return Some(format!(
+                "固定源码片段未出现标识符 {id}，无法核对对 {path} 的写入。请只描述材料可验证的操作。"
+            ));
         }
     }
     None
@@ -133,12 +213,16 @@ mod tests {
     fn checks_direction_and_else_polarity_and_does_not_transfer_subjects() {
         let m = fixture();
         let check = |s| guard_conflict(&m, None, s);
-        assert!(check("order 每次都会加一")
-            .unwrap()
-            .contains("2 if (active)"));
-        assert!(check("order 总是自减")
-            .unwrap()
-            .contains("2 unless (active)"));
+        assert!(
+            check("order 每次都会加一")
+                .unwrap()
+                .contains("2 if (active)")
+        );
+        assert!(
+            check("order 总是自减")
+                .unwrap()
+                .contains("2 unless (active)")
+        );
         assert!(
             check("根据 state->order[k] 计算结果；初始为 1，在每次回收时会被加一或减一。")
                 .is_some()
@@ -156,6 +240,29 @@ mod tests {
             "size 总是递增",
         ] {
             assert!(check(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn checks_explicit_store_names_against_source_not_metadata() {
+        let m = fixture();
+        for bad in [
+            "另一个函数更新 cursor（方向指针等内部状态）。",
+            "修改字段 cursor",
+            "重置 state->cursor",
+            "清空 start 指针",
+        ] {
+            assert!(missing_write(&m, bad).is_some(), "{bad}");
+        }
+        for good in [
+            "未更新 cursor 指针",
+            "是否更新 cursor 指针？",
+            "更新缓存状态",
+            "修改 state->order",
+            "设置字段 size",
+            "更新 cache",
+        ] {
+            assert!(missing_write(&m, good).is_none(), "{good}");
         }
     }
 
