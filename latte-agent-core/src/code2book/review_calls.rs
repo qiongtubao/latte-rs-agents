@@ -482,7 +482,7 @@ fn array_argument(m: &Material, line: usize) -> Option<String> {
 }
 
 pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
-    base_call_note(m, line).or_else(|| article_batches::calculation_note(m, line))
+    base_call_note(m, line).or_else(|| article_batches::derived_note(m, line))
 }
 
 pub(super) fn base_call_note(m: &Material, line: usize) -> Option<String> {

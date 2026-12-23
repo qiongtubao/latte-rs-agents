@@ -7,7 +7,15 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_note, numeric_conflict};
+pub(super) use calculation::numeric_conflict;
+
+// Use the same precedence as Batch::start when validating a repair.
+pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
+    calculation::calculation_note(m, line).or_else(|| {
+        let fact = m.local_facts.get(&line)?;
+        review_calls::base_call_note(m, line).is_none().then(|| fact.note())
+    })
+}
 mod windows;
 
 const NOTE_BATCH: usize = 8;
@@ -401,6 +409,11 @@ impl Batch {
         if let Some(calc) = calculation::derive(&m) {
             calc.seed(&lines, &mut notes);
         }
+        for &line in &lines {
+            if let Some(fact) = m.local_facts.get(&line) {
+                notes.entry(line).or_insert_with(|| fact.note());
+            }
+        }
         let mut batch = Self {
             windows: windows::plan(&m, &lines),
             material: Arc::new(m),
@@ -764,6 +777,46 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::workflow::WorkflowDef;
+
+    #[test]
+    fn local_declaration_survives_review_and_refreshes_only_the_old_line() {
+        let workflow: WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let step = &workflow.steps[0];
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        let source = "void alloc(void) {\n void *result;\n use();\n}";
+        m.start_line = 2;
+        m.code = vec![" void *result;".into(), " use();".into()];
+        let mut payload = json!(m);
+        payload["local_facts"] = json!(local_facts::collect(&m, source).unwrap());
+        let raw = payload.to_string();
+        let batch = Batch::start(&raw, step, None).unwrap();
+        assert_eq!(batch.pending(), [3]);
+        let fixed = batch.notes[&2].clone();
+        assert!(fixed.contains("局部指针变量 result"));
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.notes = BTreeMap::from([(2, fixed.clone()), (3, "调用 use 函数。".into())]);
+        let checked = article_repair::check_rejection(
+            r#"TARGETS: ["notes.2","notes.3"]"#, &raw, &compact(&draft).unwrap(),
+        ).unwrap();
+        assert_eq!(article_repair::targets(&checked).unwrap(), ["notes.3", "explanation"]);
+        draft.notes.insert(2, "声明返回值寄存器 result。".into());
+        assert!(article_contract::note_error(&batch.material, 2, &draft.notes[&2]).is_some());
+        let signatures = signatures(&payload, &draft, step).unwrap();
+        let restored = Batch::start(&raw, step, Some(Prior { signatures, draft })).unwrap();
+        assert_eq!(restored.reused(), (1, false));
+        assert_eq!(restored.notes[&2], fixed);
+        assert_eq!(restored.notes[&3], "调用 use 函数。");
+    }
 
     #[test]
     fn narrative_self_check_uses_one_reviewed_contrast_pair() {

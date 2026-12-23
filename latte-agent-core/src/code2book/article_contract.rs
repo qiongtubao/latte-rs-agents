@@ -147,7 +147,7 @@ impl<'a> ArticleContract<'a> {
         let mut reason = vec!["code"];
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_origins", "macro_candidates",
+            "argument_refs", "calculation_origins", "macro_candidates", "local_facts",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -398,7 +398,7 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
         }
     }
     if review_calls::call_note(m, line).is_some_and(|fixed| fixed != note) {
-        return Some("该行调用顺序由完整定义生成，请保留原文");
+        return Some("该行讲解由固定源码生成，请保留原文");
     }
     if structural_note(m, line).is_some() {
         let (current, following) = note

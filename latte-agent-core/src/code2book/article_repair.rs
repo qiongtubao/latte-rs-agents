@@ -134,7 +134,7 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
     fields.retain(|key| !note_line(key).is_some_and(|line| {
         (m.comment_only_lines.contains(&line)
             && draft["notes"].get(line.to_string()).is_none())
-            || article_batches::calculation_note(m, line)
+            || article_batches::derived_note(m, line)
                 .is_some_and(|note| draft["notes"][line.to_string()] == note)
     }));
     if fields.len() != count && !fields.iter().any(|key| key == "explanation") {

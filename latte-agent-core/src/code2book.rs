@@ -19,6 +19,7 @@ mod revision_evidence;
 mod prose;
 mod review_evidence;
 mod macro_evidence;
+mod local_facts;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
@@ -3621,6 +3622,8 @@ struct Material {
     calculation_origins: Option<Value>,
     #[serde(default, skip_serializing)]
     macro_candidates: Vec<macro_evidence::Candidate>,
+    #[serde(default, skip_serializing)]
+    local_facts: BTreeMap<usize, local_facts::Fact>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6096,6 +6099,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let mut m = article_material(cwd, book, chapter, article)?;
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
     m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
+    m.local_facts = local_facts::collect(&m, &raw).unwrap_or_default();
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
@@ -6118,6 +6122,7 @@ fn article_material(
         argument_paths: None,
         calculation_origins: None,
         macro_candidates: Vec::new(),
+        local_facts: BTreeMap::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6629,6 +6634,9 @@ fn prepare_article(
     let mut facts = call_facts::writer_context(&material);
     if let Some(address) = address::derive(&material) {
         facts.insert("address_calculation", json!(address));
+    }
+    if !material.local_facts.is_empty() {
+        facts.insert("local_facts", json!(material.local_facts));
     }
     if !material.macro_candidates.is_empty() {
         facts.insert("macro_candidates", json!(material.macro_candidates));
