@@ -456,7 +456,7 @@ impl File {
     }
 }
 
-pub(super) const GUIDE: &str = "argument_paths 是固定版本的静态线索。from 为外层调用者、行号、实参位置（从 1 起）和表达式，via 为转发函数、行号和形参。先核对同名目标和 prior_returns 提前返回条件。if_reached 只表示沿该链抵达 guard_line 时条件的值，不能证明实际执行，也不能用来新增引文。";
+pub(super) const GUIDE: &str = "argument_paths 是固定版本的静态线索。from 为外层调用者、行号、实参位置（从 1 起）和表达式，via 为转发函数、行号和形参。direct 为 true 时是直接调用，无转发层。先核对同名目标和 prior_returns 提前返回条件。if_reached 只表示沿该链抵达 guard_line 时条件的值，不能证明实际执行，也不能用来新增引文。";
 
 // Limit discovery to the two edges that Paths can verify. Run once per
 // accepted plan (including cold replay), never inside a submission check.
@@ -596,14 +596,20 @@ fn example(input: &Value, row: &Value, symbol: &str) -> Option<String> {
         Value::Bool(b) => b.to_string(),
         _ => return None,
     };
+    let direct = row["direct"] == true;
+    let (callee, parameter) = if direct {
+        (symbol, input["parameter"].as_str()?)
+    } else {
+        (via[0].as_str()?, via[2].as_str()?)
+    };
     let mut text = format!(
         "{}（{}:{}）向 {} 的第 {} 个参数 {} 传入 {}",
         from[0].as_str()?,
         row["from_path"].as_str()?,
         from[1].as_u64()?,
-        via[0].as_str()?,
+        callee,
         from[2].as_u64()?,
-        via[2].as_str()?,
+        parameter,
         value
     );
     let init = &row["initializer"];
@@ -611,6 +617,10 @@ fn example(input: &Value, row: &Value, symbol: &str) -> Option<String> {
         write!(text, "（第 {} 行初始化为 {expr}）", init["line"].as_u64()?).ok()?;
     } else if let Some(pos) = row["parameter_position"].as_u64() {
         write!(text, "（调用者的第 {pos} 个参数）").ok()?;
+    }
+    if direct {
+        text.push('。');
+        return Some(text);
     }
     write!(
         text,
@@ -694,7 +704,7 @@ impl<'a> Paths<'a> {
         raw: &str,
         hints: &[Value],
     ) -> Option<Value> {
-        if self.remaining < 100 || !hints.iter().any(|h| h["depth"] == 2) {
+        if self.remaining < 100 || !hints.iter().any(|h| h["depth"] == 1) {
             return None;
         }
         self.trace(&source.symbol, probe(source, raw)?, hints)

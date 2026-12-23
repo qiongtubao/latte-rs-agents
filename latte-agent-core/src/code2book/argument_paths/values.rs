@@ -63,6 +63,55 @@ pub(super) fn forwarded(
 pub(super) struct Inputs {
     arity: usize,
     fields: Vec<(usize, String, bool)>,
+    operands: BTreeSet<String>,
+}
+
+// Only request single-site evidence for parameters used as operands in
+// the cited range. This records the incoming argument, never its value
+// after intervening statements or implicit conversions.
+fn operands(owner: Node<'_>, source: &Source, raw: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(body) = owner.child_by_field_name("body") else {
+        return names;
+    };
+    let mut cursor = body.walk();
+    for decl in body.named_children(&mut cursor) {
+        if decl.kind() != "declaration"
+            || decl.has_error()
+            || decl.start_position().row + 1 < source.start
+            || decl.end_position().row + 1 > source.end
+        {
+            continue;
+        }
+        let Some(value) = decl
+            .child_by_field_name("declarator")
+            .and_then(|d| d.child_by_field_name("value"))
+            .and_then(ungroup)
+            .filter(|n| n.kind() == "binary_expression")
+        else {
+            continue;
+        };
+        for side in ["left", "right"] {
+            if let Some(id) = value
+                .child_by_field_name(side)
+                .and_then(ungroup)
+                .filter(|n| n.kind() == "identifier")
+            {
+                names.insert(raw[id.byte_range()].to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn ungroup(mut n: Node<'_>) -> Option<Node<'_>> {
+    while n.kind() == "parenthesized_expression" {
+        if n.named_child_count() != 1 {
+            return None;
+        }
+        n = n.named_child(0)?;
+    }
+    Some(n)
 }
 
 pub(super) fn inputs(source: &Source, raw: &str) -> Option<Inputs> {
@@ -83,8 +132,10 @@ pub(super) fn inputs(source: &Source, raw: &str) -> Option<Inputs> {
         })
         .collect();
     // Keep existing boolean paths first when the evidence budget is tight.
-    fields.sort_by_key(|(_, _, boolean)| !boolean);
+    let operands = operands(owner, source, raw);
+    fields.sort_by_key(|(_, name, boolean)| (!boolean, !operands.contains(name)));
     (!fields.is_empty()).then_some(Inputs {
+        operands,
         arity: params.len(),
         fields,
     })
@@ -157,6 +208,39 @@ fn origin(
     Some((key, row))
 }
 
+fn forwarded_origins(
+    paths: &mut Paths<'_>,
+    via: &Value,
+    index: usize,
+    arity: usize,
+    boolean: bool,
+    hints: &[Value],
+) -> Option<Vec<Value>> {
+    let (param, (i, n)) = paths.file(via).and_then(|f| {
+        let (func, arg) = f.call(via, index, arity)?;
+        Some((
+            f.text[arg.byte_range()].to_owned(),
+            forwarded(func, arg, &f.text, boolean)?,
+        ))
+    })?;
+    let mut origins = BTreeMap::new();
+    for from in hints
+        .iter()
+        .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
+    {
+        let Some((key, mut row)) = paths
+            .file(from)
+            .and_then(|f| origin(f, from, i, n, boolean))
+        else {
+            continue;
+        };
+        row["via"] = json!([via["caller"], via["line"], param]);
+        row["via_path"] = via["path"].clone();
+        origins.entry(key).or_insert(row);
+    }
+    Some(origins.into_values().collect::<Vec<_>>())
+}
+
 pub(super) fn trace(
     paths: &mut Paths<'_>,
     symbol: &str,
@@ -164,40 +248,17 @@ pub(super) fn trace(
     hints: &[Value],
 ) -> Option<Value> {
     let mut result: Option<Value> = None;
-    let Inputs { arity, fields } = inputs;
+    let Inputs {
+        arity,
+        fields,
+        operands,
+    } = inputs;
     for (index, name, boolean) in fields {
-        for via in hints
-            .iter()
-            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
-        {
-            let Some((param, (i, n))) = paths.file(via).and_then(|f| {
-                let (func, arg) = f.call(via, index, arity)?;
-                Some((
-                    f.text[arg.byte_range()].to_owned(),
-                    forwarded(func, arg, &f.text, boolean)?,
-                ))
-            }) else {
-                continue;
-            };
-            let mut origins = BTreeMap::new();
-            for from in hints
-                .iter()
-                .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
-            {
-                let Some((key, mut row)) = paths
-                    .file(from)
-                    .and_then(|f| origin(f, from, i, n, boolean))
-                else {
-                    continue;
-                };
-                row["via"] = json!([via["caller"], via["line"], param]);
-                row["via_path"] = via["path"].clone();
-                origins.entry(key).or_insert(row);
-            }
-            if origins.len() < 2 {
-                continue;
-            }
-            let fact = json!({"parameter":name,"position":index+1,"paths":origins.into_values().collect::<Vec<_>>()});
+        let calculation = !boolean && operands.contains(&name);
+        let mut fallback = Vec::new();
+        let budget = paths.remaining;
+        let fit = |rows: &[Value]| {
+            let fact = json!({"parameter":name,"position":index+1,"paths":rows});
             let candidate = if let Some(first) = &result {
                 let mut both = first.clone();
                 both["additional_inputs"] = json!([fact]);
@@ -205,10 +266,38 @@ pub(super) fn trace(
             } else {
                 fact
             };
-            if candidate.to_string().len() <= paths.remaining {
-                result = Some(candidate);
-                break;
+            (candidate.to_string().len() <= budget).then_some(candidate)
+        };
+        let mut selected = None;
+        for via in hints
+            .iter()
+            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
+        {
+            let origins =
+                forwarded_origins(paths, via, index, arity, boolean, hints).unwrap_or_default();
+            if origins.len() >= 2 {
+                selected = fit(&origins);
+                if selected.is_some() {
+                    break;
+                }
+            } else if calculation && fallback.len() < 3 {
+                // Preserve the more informative two-hop comparisons first.
+                // A sole origin still identifies the source of a calculation.
+                let row = origins.into_iter().next().or_else(|| {
+                    let (_, mut row) = origin(paths.file(via)?, via, index, arity, false)?;
+                    row["direct"] = json!(true);
+                    Some(row)
+                });
+                if let Some(row) = row.filter(|r| !fallback.contains(r)) {
+                    fallback.push(row);
+                }
             }
+        }
+        if selected.is_none() {
+            selected = (1..=fallback.len()).rev().find_map(|n| fit(&fallback[..n]));
+        }
+        if let Some(candidate) = selected {
+            result = Some(candidate);
         }
         if result
             .as_ref()
@@ -292,4 +381,57 @@ fn value_origins_keep_positions_and_drop_stale_initializers() {
         .for_source(&source, raw, &hints)
         .unwrap();
     assert!(!updated.to_string().contains("initializer"));
+}
+
+#[test]
+fn calculation_inputs_revalidate_direct_and_single_forwarded_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    git(cwd, &["init", "-q"]).unwrap();
+    let raw = "void sink(int tag, int delta) {\n unsigned count = 8 - (delta);\n}\n";
+    let calls = "void serve(int n) { sink(0, n - 2); }\nvoid relay(int n) { sink(1, n); }\nvoid entry(void) { int k = load(); relay(k); }\nvoid wrong(void) { sink(3); }\n";
+    std::fs::write(cwd.join("sink.h"), raw).unwrap();
+    std::fs::write(cwd.join("calls.c"), calls).unwrap();
+    git(cwd, &["add", "."]).unwrap();
+    let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+    std::fs::write(cwd.join("calls.c"), "stale").unwrap();
+    let mut paths = Paths::new(cwd, rev.trim());
+    let mut source = Source {
+        path: "sink.h".into(),
+        symbol: "sink".into(),
+        start: 1,
+        end: 3,
+        definition: None,
+    };
+    let direct = json!({"path":"calls.c","depth":1,"caller":"serve","callee":"sink","callsite":"sink(0, n - 2)","line":1});
+    let fact = paths
+        .for_source(&source, raw, std::slice::from_ref(&direct))
+        .unwrap();
+    assert_eq!(fact["parameter"], "delta");
+    assert_eq!(fact["paths"][0]["from"], json!(["serve", 1, 2, "n - 2"]));
+    assert_eq!(fact["paths"][0]["direct"], true);
+    let checkpoint = json!({"lesson":{"argument_paths":fact, "caller_hints":[direct]}}).to_string();
+    let saved = reviewed_calls(Some(&checkpoint));
+    let replay = Paths::new(cwd, rev.trim()).for_source(&source, raw, &saved["lesson"]);
+    assert_eq!(replay.as_ref(), Some(&fact));
+    let (mut md, mut html) = (String::new(), String::new());
+    render(&fact, "sink", &mut md, &mut html);
+    for page in [md, html] {
+        assert!(page.contains("向 sink 的第 2 个参数 delta 传入 n - 2"));
+        assert!(!page.contains("转发给"));
+    }
+    let hints = [
+        json!({"path":"calls.c","depth":1,"caller":"relay","callee":"sink","callsite":"sink(1, n)","line":2}),
+        json!({"path":"calls.c","depth":2,"caller":"entry","callee":"relay","line":3}),
+    ];
+    let fact = paths.for_source(&source, raw, &hints).unwrap();
+    let row = &fact["paths"][0];
+    assert_eq!(row["via"], json!(["relay", 2, "n"]));
+    assert_eq!(row["initializer"]["expression"], "load()");
+    let mut stale = direct.clone();
+    stale["callsite"] = json!("sink(0, n + 2)");
+    let wrong = json!({"path":"calls.c","depth":1,"caller":"wrong","callee":"sink","callsite":"sink(3)","line":4});
+    assert!(paths.for_source(&source, raw, &[wrong, stale]).is_none());
+    source.end = 1;
+    assert!(paths.for_source(&source, raw, &[direct]).is_none());
 }
