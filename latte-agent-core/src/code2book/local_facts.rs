@@ -6,6 +6,15 @@ use tree_sitter::Node;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Fact {
+    ResultType {
+        function: String,
+        ty: String,
+        body_line: usize,
+    },
+    Parameters {
+        names: Vec<String>,
+        opens_body: bool,
+    },
     Declaration {
         name: String,
         ty: String,
@@ -23,6 +32,21 @@ pub(super) enum Fact {
 impl Fact {
     pub(super) fn note(&self) -> String {
         match self {
+            Self::ResultType {
+                function,
+                ty,
+                body_line,
+            } => format!(
+                "函数 {function} 的返回类型是 {ty}。函数体从第 {body_line} 行的左花括号开始。"
+            ),
+            Self::Parameters { names, opens_body } => {
+                let end = if *opens_body {
+                    "。右圆括号结束形参列表，左花括号开始函数体。"
+                } else {
+                    "，形参列表在下一行继续。"
+                };
+                format!("本行声明形参 {}{end}", names.join("、"))
+            }
             Self::Declaration {
                 name,
                 ty,
@@ -124,6 +148,105 @@ fn use_site(stmt: Node<'_>, raw: &str, names: &BTreeSet<String>) -> Option<Fact>
     })
 }
 
+// Bind only an entire, simple multi-line C signature. The location of the
+// opening brace comes from the compound statement, not a textual search.
+fn signature(
+    m: &Material,
+    raw: &str,
+    function: Node<'_>,
+    body: Node<'_>,
+) -> Option<BTreeMap<usize, Fact>> {
+    let first = function.start_position().row + 1;
+    let last = body.start_position().row + 1;
+    if first < m.start_line
+        || last <= first + 1
+        || last - first > 12
+        || last - m.start_line >= m.code.len()
+        || function.named_child_count() != 3
+    {
+        return None;
+    }
+    let ty = function.child_by_field_name("type")?;
+    if !matches!(
+        ty.kind(),
+        "primitive_type" | "type_identifier" | "sized_type_specifier"
+    ) {
+        return None;
+    }
+    let mut decl = function.child_by_field_name("declarator")?;
+    if decl.kind() == "pointer_declarator" && decl.named_child_count() == 1 {
+        decl = decl.child_by_field_name("declarator")?;
+    }
+    if decl.kind() != "function_declarator"
+        || decl.start_position().row != first
+        || decl.named_child_count() != 2
+    {
+        return None;
+    }
+    let name = decl.child_by_field_name("declarator")?;
+    let params = decl.child_by_field_name("parameters")?;
+    if name.kind() != "identifier"
+        || &raw[name.byte_range()] != m.symbol
+        || params.end_position().row + 1 != last
+    {
+        return None;
+    }
+    let header = raw.get(function.start_byte()..=body.start_byte())?;
+    if header
+        .lines()
+        .zip(&m.code[first - m.start_line..])
+        .any(|(a, b)| a.trim() != b.trim() || a.len() > 180)
+    {
+        return None;
+    }
+    let result = header.lines().next()?.trim();
+    if !result
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | ' ' | '\t'))
+    {
+        return None;
+    }
+    let mut groups = BTreeMap::<usize, Vec<String>>::new();
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        if param.kind() != "parameter_declaration"
+            || param.start_position().row != param.end_position().row
+        {
+            return None;
+        }
+        let mut id = param.child_by_field_name("declarator")?;
+        while id.kind() == "pointer_declarator" {
+            id = id.child_by_field_name("declarator")?;
+        }
+        if id.kind() != "identifier" {
+            return None;
+        }
+        groups
+            .entry(param.start_position().row + 1)
+            .or_default()
+            .push(raw[id.byte_range()].into());
+    }
+    let mut facts = BTreeMap::new();
+    facts.insert(
+        first,
+        Fact::ResultType {
+            function: m.symbol.clone(),
+            ty: result.into(),
+            body_line: last,
+        },
+    );
+    for line in first + 1..=last {
+        facts.insert(
+            line,
+            Fact::Parameters {
+                names: groups.remove(&line)?,
+                opens_body: line == last,
+            },
+        );
+    }
+    Some(facts)
+}
+
 pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> {
     if graph_language(&m.source_path).ok()? != "c" || m.code.is_empty() {
         return None;
@@ -144,7 +267,7 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
     }
     let body = function.child_by_field_name("body")?;
     let mut names = BTreeSet::new();
-    let mut facts = BTreeMap::new();
+    let mut facts = signature(m, raw, function, body).unwrap_or_default();
     let mut cursor = body.walk();
     for stmt in body.named_children(&mut cursor) {
         let line = stmt.start_position().row + 1;
@@ -177,6 +300,24 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_line_header_binds_parameters_to_their_own_rows_only() {
+        let raw = "void *\nalloc(int count,\n    void *buffer, int size,\n    int *status) {\n return buffer;\n}";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = 1;
+        m.code = raw.lines().map(str::to_owned).collect();
+        let facts = collect(&m, raw).unwrap();
+        assert_eq!(facts.len(), 4);
+        assert!(facts[&1].note().contains("void *。函数体从第 4 行"));
+        assert!(facts[&3].note().contains("buffer、size"));
+        assert!(!facts[&3].note().contains("status"));
+        assert!(facts[&4].note().contains("左花括号开始函数体"));
+        m.code.pop();
+        m.code.pop();
+        m.code.pop();
+        assert!(collect(&m, raw).unwrap().is_empty());
+    }
 
     #[test]
     fn only_direct_complete_statements_in_the_pinned_scope_are_bound() {
