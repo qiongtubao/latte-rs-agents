@@ -17293,7 +17293,17 @@ async fn run_workflow_serial(
                     let numbered = if planning {
                         step_vars.get_mut("survey").and_then(crate::code2book::records::planner)
                     } else { None };
-                    let mut prompt = wf.render_task(step, &step_vars);
+                    let mut prompt = if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                        && step.output_key.as_deref() == Some("article_review")
+                        && step.task.contains(crate::code2book::article_findings::LEGACY_FORMAT)
+                    {
+                        let mut review = step.clone();
+                        review.task = review.task.replace(crate::code2book::article_findings::LEGACY_FORMAT,
+                            crate::code2book::article_findings::LINE_FORMAT);
+                        wf.render_task(&review, &step_vars)
+                    } else {
+                        wf.render_task(step, &step_vars)
+                    };
                     if numbered.is_some() {
                         prompt.push_str(crate::code2book::citation_choices::GUIDE);
                     }
@@ -17501,7 +17511,7 @@ async fn run_workflow_serial(
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
-                let mut rechecking_article_conflict = false;
+                let mut disputed_review: Option<String> = None;
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
@@ -18563,7 +18573,15 @@ async fn run_workflow_serial(
                             continue;
                         }
                         if rejected {
-                            let filtered = if (rechecking_article_conflict || rejected_article) && attempt >= step.max_retries {
+                            if let Some(kept) = disputed_review.as_deref().and_then(|original|
+                                crate::code2book::article_findings::recover_rejection(&step_vars, original, &response))
+                            {
+                                response = kept;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: "复核拒绝回执格式无效，保留首轮可独立验证的待修意见".into(),
+                                });
+                            }
+                            let filtered = if (disputed_review.is_some() || rejected_article) && attempt >= step.max_retries {
                                 crate::code2book::article_findings::filter_after_recheck(&step_vars, &response, true)
                             } else {
                                 crate::code2book::article_findings::filter_rejection(&step_vars, &response)
@@ -18584,7 +18602,7 @@ async fn run_workflow_serial(
                                     return WfOutcome::step_failed(&step.id, reason);
                                 }
                                 attempt += 1;
-                                rechecking_article_conflict = true;
+                                disputed_review = Some(response);
                                 prompt = format!("{full_prompt}\n{reason} 重新独立核查全文，保留其他有效问题。");
                                 continue;
                             }
@@ -18618,7 +18636,7 @@ async fn run_workflow_serial(
                                 attempt += 1;
                                 rejected_article = rejected;
                                 let prior = serde_json::json!(output_excerpt(&response, 1500));
-                                let detail = format!("\n上次回执：{prior}。格式无效：{error}。只修正格式，原裁决为 REJECT 时仍须拒绝，并列出 TARGETS 字段。");
+                                let detail = format!("\n上次回执：{prior}。格式无效：{error}。只修正格式，原裁决为 REJECT 时仍须拒绝，每个问题单独一行 FIX: 字段名 | 理由。");
                                 prompt = match framing_review.as_mut().filter(|r| r.prompt == prompt) {
                                     Some(review) => review.correction(&detail),
                                     None => format!("{full_prompt}{detail}"),

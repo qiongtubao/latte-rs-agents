@@ -140,7 +140,7 @@ fn target_lines(response: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 pub(super) fn has_targets(response: &str) -> bool {
-    target_lines(response).next().is_some()
+    target_lines(response).next().is_some() || article_findings::has_fixes(response)
 }
 
 // Called only after targets() verified there is exactly one directive.
@@ -155,12 +155,15 @@ fn replace_targets(response: &str, replacement: &str) -> String {
 }
 
 pub(super) fn targets(feedback: &str) -> Result<Vec<String>, String> {
+    if article_findings::has_fixes(feedback) {
+        return Err("审阅意见格式无效，每行必须为 FIX: 字段名 | 理由，不能混用其他格式".into());
+    }
     let mut lines = target_lines(feedback).map(|(_, value)| value);
     let raw = lines
         .next()
-        .ok_or("拒绝时必须用 TARGETS: 后接 JSON 数组列出待修字段")?;
+        .ok_or("拒绝时每个问题单独一行 FIX: 字段名 | 理由")?;
     let fields: Vec<String> =
-        serde_json::from_str(raw.trim()).map_err(|_| "TARGETS 必须是 JSON 字符串数组")?;
+        serde_json::from_str(raw.trim()).map_err(|_| "TARGETS 无法解析，请逐行使用 FIX: 字段名 | 理由")?;
     if lines.next().is_some()
         || fields.is_empty()
         || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()

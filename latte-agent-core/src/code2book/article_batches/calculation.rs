@@ -633,6 +633,13 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert_eq!(article_repair::targets(&after).unwrap(), ["recap"]);
         assert!(after.contains("缺少边界条件"));
         assert!(article_findings::filter_after_recheck(&vars, raw, true).is_none());
+        let broken = r#"VERDICT: REJECT
+TARGETS: [{"target":"answer","reason":"少一个引号。},{"target":"recap","reason":"另一个问题"}]"#;
+        let recover = |original, retry| article_findings::recover_rejection(&vars, original, retry);
+        assert_eq!(recover(&mixed, broken).as_deref(), Some(after.as_str()));
+        assert!(recover(raw, broken).is_none());
+        assert!(recover(&mixed, "VERDICT: PASS").is_none());
+        assert!(recover(&mixed, &after).is_none());
         let quoted = mixed.replace(
             "没有声明，不能确认第四个实参",
             "“adjust 第 157 0行”行号有误",

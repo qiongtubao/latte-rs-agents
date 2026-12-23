@@ -26,26 +26,54 @@ fn receipt(findings: &[Finding]) -> Option<String> {
     (!targets.is_empty()).then(|| format!("VERDICT: REJECT\nTARGETS: {}{lines}", json!(targets)))
 }
 
-// Never drop unparsed explanations. Leave malformed, mixed and legacy
-// verdicts to the existing binder and its bounded correction path.
-pub(crate) fn normalize(raw: &str) -> Option<String> {
-    crate::workflow::parse_verdict_field(raw, "VERDICT", &["REJECT"]).ok()?;
-    let body = crate::controller::unannotated_output(raw);
-    let (header, rest) = body.trim().split_once('\n')?;
-    let (name, _) = header.split_once(':')?;
+// Existing installations may still use the shipped JSON template. Upgrade
+// only its literal instruction before interpolation, never user material.
+pub(crate) const LEGACY_FORMAT: &str = r#"拒绝时另起一行给出 TARGETS: [{"target":"notes.519","reason":"原文、证据、影响和建议"}] 这样的单行 JSON 数组，每个问题一项，同一字段可有多项，"#;
+pub(crate) const LINE_FORMAT: &str = "拒绝时每个问题单独一行，格式为 FIX: 字段名 | 原文、证据、影响和建议。同一字段可有多行，";
+
+fn fix_value(line: &str) -> Option<&str> {
+    let (key, value) = line.trim().split_once([':', '：'])?;
+    (key.trim() == "FIX").then_some(value.trim())
+}
+
+pub(super) fn has_fixes(raw: &str) -> bool {
+    crate::controller::unannotated_output(raw).lines().any(|line| fix_value(line).is_some())
+}
+
+fn findings(rest: &str) -> Option<Vec<Finding>> {
+    if has_fixes(rest) {
+        // Every nonempty line must be accounted for. The prose after the
+        // first separator is opaque, including quotes, pipes and braces.
+        return rest.lines().map(str::trim).filter(|s| !s.is_empty()).map(|line| {
+            let (field, reason) = fix_value(line)?.split_once(['|', '｜'])?;
+            Some(Finding {
+                target: field.trim().to_owned(),
+                reason: reason.to_owned(),
+            })
+        }).collect();
+    }
     let (directive, value) = rest.trim_start().split_once(':')?;
-    if name.trim() != "VERDICT" || directive.trim() != "TARGETS" {
+    if directive.trim() != "TARGETS" {
         return None;
     }
-    // A provider can encode each object as a JSON string. Decode one
-    // homogeneous layer only, then apply exactly the same schema checks.
-    let mut items: Vec<Finding> = serde_json::from_str(value).ok().or_else(|| {
+    // Preserve legacy structured responses with at most one encoding layer.
+    serde_json::from_str::<Vec<Finding>>(value).ok().or_else(|| {
         serde_json::from_str::<Vec<String>>(value)
             .ok()?
             .iter()
             .map(|s| serde_json::from_str::<Finding>(s).ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
+            .collect()
+    })
+}
+
+pub(crate) fn normalize(raw: &str) -> Option<String> {
+    crate::workflow::parse_verdict_field(raw, "VERDICT", &["REJECT"]).ok()?;
+    let body = crate::controller::unannotated_output(raw);
+    let (header, rest) = body.trim().split_once('\n')?;
+    if header.split_once(':')?.0.trim() != "VERDICT" {
+        return None;
+    }
+    let mut items = findings(rest)?;
     for item in &mut items {
         if item.target.trim() != item.target
             || item.target.is_empty()
@@ -187,6 +215,22 @@ fn quoted_owner(material: &Material, draft: &Value, reason: &str) -> Option<Stri
         return None;
     }
     Some(owner)
+}
+
+// A broken second REJECT must not erase the first review's independently
+// addressable findings. Never synthesize approval, merge partial wire data,
+// or bypass the caller's normal scope, evidence and snapshot checks.
+pub(crate) fn recover_rejection(
+    vars: &HashMap<String, String>,
+    original: &str,
+    retry: &str,
+) -> Option<String> {
+    crate::workflow::parse_verdict_field(retry, "VERDICT", &["REJECT"]).ok()?;
+    if article_repair::targets(retry).is_ok() {
+        return None;
+    }
+    let kept = filter_after_recheck(vars, original, true)?;
+    article_repair::review_conflict(vars, &kept).is_none().then_some(kept)
 }
 
 pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Option<String> {
@@ -400,6 +444,40 @@ mod tests {
         assert!(review(json!([first.to_string(), "answer"])).is_none());
         assert!(review(json!([first, second.to_string()])).is_none());
         assert!(review(json!([serde_json::to_string(&second.to_string()).unwrap()])).is_none());
+    }
+
+    #[test]
+    fn line_findings_round_trip_without_json_escaping() {
+        let vars = fixture();
+        let raw = r#"VERDICT: REJECT
+FIX: explanation | 原文写 "flag"、a | b 和 {"x": 1，未解释条件。
+FIX：explanation ｜ 应说明释放顺序。
+FIX: recap | 边界不明。
+FIX: recap | 边界不明。"#;
+        let canonical = normalize(raw).unwrap();
+        assert_eq!(article_repair::targets(&canonical).unwrap(), ["explanation", "recap"]);
+        let items = parse(&canonical).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].reason, raw.lines().nth(1).unwrap().split_once(" | ").unwrap().1);
+        let prompt = format!("{}\n{}", vars["material"], vars["article_draft"]);
+        let bound = publication::bind_article_review(&canonical, &prompt, &vars, None).unwrap();
+        assert!(article_repair::Repair::prepare(&vars, &bound).unwrap().is_some());
+        assert!(include_str!("../../../config/workflows/code2book_write_article.toml").contains(LINE_FORMAT));
+    }
+
+    #[test]
+    fn incomplete_lines_and_mixed_verdicts_never_bind() {
+        let vars = fixture();
+        let prompt = format!("{}\n{}", vars["material"], vars["article_draft"]);
+        for suffix in ["FIX: recap | ", "漏掉字段", "FIX: | 缺字段", "TARGETS: [\"recap\"]", "VERDICT: PASS"] {
+            let raw = format!("VERDICT: REJECT\nFIX: recap | 有问题\n{suffix}");
+            assert!(normalize(&raw).is_none(), "{raw}");
+            assert!(publication::bind_article_review(&raw, &prompt, &vars, None).is_err());
+        }
+        let pass = "VERDICT: PASS\nFIX: recap | 有问题";
+        assert!(publication::bind_article_review(pass, &prompt, &vars, None).is_err());
+        let unknown = normalize("VERDICT: REJECT\nFIX: missing | 无此字段").unwrap();
+        assert!(publication::bind_article_review(&unknown, &prompt, &vars, None).is_err());
     }
 
     #[test]
