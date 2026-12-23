@@ -20,6 +20,10 @@ pub(super) enum Fact {
         ty: String,
         initializer: Option<String>,
     },
+    FlagWrite {
+        target: String,
+        value: String,
+    },
     Assignment {
         name: String,
         call: String,
@@ -63,6 +67,9 @@ impl Fact {
                     }
                     None => format!("声明类型为 {ty} 的{kind} {name}，本行未提供初始值。"),
                 }
+            }
+            Self::FlagWrite { target, value } => {
+                format!("将 {target} 设为 {value}。本行只写入这个标记。")
             }
             Self::Assignment { name, call } => {
                 format!("将调用表达式 {call} 的结果赋给局部变量 {name}。")
@@ -115,6 +122,25 @@ fn declaration(stmt: Node<'_>, raw: &str) -> Option<Fact> {
     })
 }
 
+fn simple_field(mut target: Node<'_>) -> bool {
+    if target.kind() == "subscript_expression" {
+        if !target
+            .child_by_field_name("index")
+            .is_some_and(|n| matches!(n.kind(), "identifier" | "number_literal"))
+        {
+            return false;
+        }
+        let Some(array) = target.child_by_field_name("argument") else {
+            return false;
+        };
+        target = array;
+    }
+    target.kind() == "field_expression"
+        && target
+            .child_by_field_name("argument")
+            .is_some_and(|base| base.kind() == "identifier")
+}
+
 fn use_site(stmt: Node<'_>, raw: &str, names: &BTreeSet<String>) -> Option<Fact> {
     let expr = stmt.named_child(0)?;
     if stmt.named_child_count() != 1 {
@@ -134,6 +160,15 @@ fn use_site(stmt: Node<'_>, raw: &str, names: &BTreeSet<String>) -> Option<Fact>
     }
     let left = expr.child_by_field_name("left")?;
     let right = expr.child_by_field_name("right")?;
+    // A boolean store alone says nothing about a preceding call's outcome.
+    // Avoid side effects in the lvalue (calls, updates, or compound indices).
+    let value = &raw[right.byte_range()];
+    if matches!(value, "true" | "false") && simple_field(left) {
+        return Some(Fact::FlagWrite {
+            target: raw[left.byte_range()].into(),
+            value: value.into(),
+        });
+    }
     let name = &raw[left.byte_range()];
     if left.kind() != "identifier"
         || !names.contains(name)
@@ -300,6 +335,18 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_stores_do_not_infer_the_outcome_of_a_preceding_call() {
+        let raw = "void alloc(void) {\n fill();\n state->done[i] = true;\n state->done[i++] = false;\n state.enabled = false;\n}";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = 1;
+        m.code = raw.lines().map(str::to_owned).collect();
+        let facts = collect(&m, raw).unwrap();
+        assert_eq!(facts.keys().copied().collect::<Vec<_>>(), [3, 5]);
+        assert!(facts[&3].note().contains("state->done[i] 设为 true"));
+        assert!(facts[&5].note().contains("state.enabled 设为 false"));
+    }
 
     #[test]
     fn multi_line_header_binds_parameters_to_their_own_rows_only() {

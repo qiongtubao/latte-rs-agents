@@ -195,7 +195,7 @@ impl Calculation {
                 self.right
             ),
             example_result: format!(
-                "{} = A {} B。观察方法是{}。具体数值取决于本次的 A 和 B，不能仅凭输入条件确定。",
+                "按源码推算，{} = A {} B。计划观察的内容是{}。本例没有实测记录，具体数值取决于本次的 A 和 B，不能仅凭输入条件确定。",
                 self.name,
                 self.op,
                 coverage.observe.trim_end_matches('。')
@@ -460,6 +460,8 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let calc = derive(&m).unwrap();
         let example = calc.example(m.coverage.as_ref().unwrap()).unwrap();
         assert!(example.example_result.contains("count = A >> B"));
+        assert!(example.example_result.contains("没有实测记录"));
+        assert!(measurement_claim(&example.example_result).is_none());
         assert!(example.example_reason.contains("cfg->order[index]"));
         for text in [
             "读取的是编译期常量表 table",

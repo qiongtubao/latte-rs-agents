@@ -178,7 +178,15 @@ impl<'a> ArticleContract<'a> {
         } else {
             if coverage.is_some() {
                 evidence.insert("example_input", vec!["coverage.condition"]);
-                evidence.insert("example_result", vec!["coverage.observe"]);
+                // A prediction combines a source expression with an observation
+                // plan. Only a measured result is bound solely to a recorded value.
+                let mut result = vec!["code", "coverage.observe"];
+                for key in ["calculation_origins", "address_calculation"] {
+                    if facts.contains_key(key) {
+                        result.push(key);
+                    }
+                }
+                evidence.insert("example_result", result);
             }
             if facts.contains_key("fixed_arguments") {
                 evidence
@@ -529,6 +537,7 @@ mod tests {
         let inferred = build(&m);
         assert_eq!(inferred["required_note_lines"], json!([42, 44]));
         assert_eq!(inferred["example_mode"], "prediction");
+        assert_eq!(inferred["evidence"]["example_result"], json!(["code", "coverage.observe"]));
         assert_eq!(
             inferred["evidence"]["example_input"],
             json!(["coverage.condition", "fixed_arguments"])
