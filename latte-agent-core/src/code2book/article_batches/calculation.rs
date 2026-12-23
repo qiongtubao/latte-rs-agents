@@ -204,12 +204,77 @@ impl Calculation {
     }
 }
 
+// Require the result and both actual operands in one claim. A short field
+// name is an alias only when the pinned getter was proved to read it.
+fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'static str> {
+    use std::sync::LazyLock;
+    if !text.contains("相乘") && !text.contains("乘以") && !text.contains("乘积") {
+        return None;
+    }
+    static PRODUCT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*",
+            r"(?:(?:与|和|跟)\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:相乘|的乘积)",
+            r"|乘以\s*([a-zA-Z_][a-zA-Z_0-9]*))"
+        ))
+        .unwrap()
+    });
+    let calc = derive(m)?;
+    let [left, right] = calc.dynamic.as_ref()?;
+    let error = match calc.op.as_str() {
+        ">>" => "源码将左操作数右移指定的位数，不能把两个操作数直接相乘。",
+        "<<" => "源码将左操作数左移指定的位数，不能把两个操作数直接相乘。",
+        _ => return None,
+    };
+    let matches = |name: &str, operand: &str| {
+        name == operand
+            || m.calculation_origins.as_ref().is_some_and(|facts| {
+                let pair = &facts["field_access"];
+                pair["read"]["symbol"] == operand && pair["field"] == name
+            })
+    };
+    for clause in text.split_inclusive(['。', '；', '，', ',', '？', '?', '！', '\n']) {
+        if clause.ends_with(['？', '?'])
+            || [
+                "不",
+                "并非",
+                "假设",
+                "如果",
+                "是否",
+                "错误",
+                "误以为",
+                "避免",
+            ]
+            .iter()
+            .any(|marker| clause.contains(marker))
+        {
+            continue;
+        }
+        if !crate::learn_cite::contains_word(clause, &calc.name)
+            && !term.is_some_and(|t| crate::learn_cite::contains_word(t, &calc.name))
+        {
+            continue;
+        }
+        for pair in PRODUCT.captures_iter(clause) {
+            let a = pair.get(1)?.as_str();
+            let b = pair.get(2).or_else(|| pair.get(3))?.as_str();
+            if (matches(a, left) && matches(b, right)) || (matches(a, right) && matches(b, left)) {
+                return Some(error);
+            }
+        }
+    }
+    None
+}
+
 pub(in crate::code2book) fn numeric_conflict(
     m: &Material,
     term: Option<&str>,
     text: &str,
 ) -> Option<&'static str> {
     use std::sync::LazyLock;
+    if let Some(reason) = shift_product(m, term, text) {
+        return Some(reason);
+    }
     static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?:^|[^A-Za-z_0-9])([A-Za-z_][A-Za-z_0-9]*)(?:\s*\[[^\]]{1,80}\])?",
@@ -443,6 +508,34 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert_eq!(restored.reused(), (batch.lines.len() - 1, false));
         assert!(restored.pending().is_empty());
         assert!(!restored.framing_only());
+    }
+
+    #[test]
+    fn shift_is_not_a_product_of_the_two_runtime_reads() {
+        let mut m = material();
+        let claim = "具体 count 数值还需从当次读取的 limit 与 order 相乘得出。";
+        assert!(numeric_conflict(&m, None, claim).is_none());
+        m.calculation_origins = Some(json!({
+            "field_access":{"read":{"symbol":"capacity"},"field":"limit"}
+        }));
+        assert!(numeric_conflict(&m, None, claim).unwrap().contains("右移"));
+        assert!(numeric_conflict(&m, Some("count"), "取 order 和 limit 的乘积").is_some());
+        for valid in [
+            "count 不是 limit 与 order 相乘的结果。",
+            "count 取 limit 与 order 相乘的结果吗？",
+            "另一个值由 limit 与 order 相乘得出。",
+            "count 取 limit 与 factor 的乘积。",
+            "count 由 limit 乘以 2 的负 order 次幂得出。",
+            "count 另举例，只计算 limit 和 reorder 的乘积。",
+        ] {
+            assert!(numeric_conflict(&m, None, valid).is_none(), "{valid}");
+        }
+        m.code[2] = " << cfg->order;".into();
+        assert!(numeric_conflict(&m, None, "count 是 capacity 乘以 order")
+            .unwrap()
+            .contains("左移"));
+        m.code[2] = " * cfg->order;".into();
+        assert!(numeric_conflict(&m, None, claim).is_none());
     }
 
     #[test]
