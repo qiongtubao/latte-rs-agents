@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Calculation {
     first: usize,
+    dynamic: Option<[String; 2]>,
     name: String,
     left: String,
     right: String,
@@ -82,6 +83,9 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         };
         found = Some(Calculation {
             first: m.start_line + start,
+            dynamic: runtime_name(left, &source)
+                .zip(runtime_name(right, &source))
+                .map(|(a, b)| [a, b]),
             name: name.to_owned(),
             left: operand(left)?,
             right: operand(right)?,
@@ -155,6 +159,121 @@ fn following_call(decl: tree_sitter::Node<'_>, source: &str, name: &str) -> Opti
     ])
 }
 
+// Do not treat literals or local variables as unknown external inputs.
+// Select the actual accessor or member, never its indexes or arguments.
+fn runtime_name(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
+    let name = match node.kind() {
+        "call_expression" => node.child_by_field_name("function")?,
+        "field_expression" => node.child_by_field_name("field")?,
+        "subscript_expression" => {
+            return runtime_name(node.child_by_field_name("argument")?, source);
+        }
+        _ => return None,
+    };
+    matches!(name.kind(), "identifier" | "field_identifier")
+        .then(|| source[name.byte_range()].to_owned())
+}
+
+// A coverage scenario identifies the inputs to observe. It does not supply
+// their values. Keep examples symbolic when both operands are runtime reads.
+impl Calculation {
+    pub(super) fn example(&self, coverage: &Coverage) -> Option<Example> {
+        self.dynamic.as_ref()?;
+        Some(Example {
+            example_input: if coverage.condition.chars().count() < 8 {
+                format!("本例的输入条件是{}。", coverage.condition)
+            } else {
+                coverage.condition.clone()
+            },
+            example_reason: format!(
+                "执行到第 {}–{} 行时，把 {} 的值记作 A，把 {} 的值记作 B。两行合起来只做一次初始化。",
+                self.first,
+                self.first + 1,
+                self.left,
+                self.right
+            ),
+            example_result: format!(
+                "{} = A {} B。观察方法是{}。具体数值取决于本次的 A 和 B，不能仅凭输入条件确定。",
+                self.name,
+                self.op,
+                coverage.observe.trim_end_matches('。')
+            ),
+        })
+    }
+}
+
+pub(in crate::code2book) fn numeric_conflict(
+    m: &Material,
+    term: Option<&str>,
+    text: &str,
+) -> Option<&'static str> {
+    use std::sync::LazyLock;
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[^A-Za-z_0-9])([A-Za-z_][A-Za-z_0-9]*)(?:\s*\[[^\]]{1,80}\])?",
+            r"\s*(?:默认值|的值|初始值)?\s*(?:=|为|是|等于|取值为)\s*[+-]?[0-9]+"
+        ))
+        .unwrap()
+    });
+    static DEFAULT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"默认[^。！？；\n]{0,60}(?:为|是|等于|=|取值)\s*[+-]?[0-9]").unwrap()
+    });
+    const CONSTANT: &str = "编译期常量";
+    if !text.contains(CONSTANT) && !VALUE.is_match(text) && !DEFAULT.is_match(text) {
+        return None;
+    }
+    let calc = derive(m)?;
+    let [a, b] = calc.dynamic.as_ref()?;
+    let names = [calc.name.as_str(), a.as_str(), b.as_str()];
+    for sentence in text.split(['。', '！', '？', '；', '\n']) {
+        let named = term.is_some_and(|t| names.contains(&t))
+            || names
+                .iter()
+                .any(|n| crate::learn_cite::contains_word(sentence, n));
+        for (pos, _) in sentence.match_indices(CONSTANT) {
+            let prefix = sentence[..pos].trim_end();
+            if ["不是", "并非", "不能确认是", "不一定是", "未必是"]
+                .iter()
+                .any(|s| prefix.ends_with(s))
+            {
+                continue;
+            }
+            // A lookup does not prove that the backing table was built at
+            // compile time. Match only a referenced operand identifier.
+            let after = sentence[pos + CONSTANT.len()..]
+                .trim_start_matches('表')
+                .trim_start();
+            let id = after
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()?;
+            if !id.is_empty()
+                && [calc.left.as_str(), calc.right.as_str()]
+                    .iter()
+                    .any(|expr| crate::learn_cite::contains_word(expr, id))
+            {
+                return Some(
+                    "当前引文只证明读取了操作数，不能据此断定其为编译期常量。请说明读取位置。",
+                );
+            }
+        }
+        let default = named && DEFAULT.is_match(sentence);
+        let assignment = VALUE.captures_iter(sentence).any(|hit| {
+            let suffix = sentence[hit.get(0).unwrap().end()..].trim_start();
+            names.contains(&&hit[1])
+                && !suffix.starts_with(['时', '则'])
+                && !["假设", "假定", "如果", "若", "举例", "例如"]
+                    .iter()
+                    .any(|word| sentence[..hit.get(1).unwrap().start()].contains(word))
+        });
+        if default || assignment {
+            return Some(
+                "运行时操作数缺少已验证的数值依据。保留源码公式，或明确标注假设值，不能推断默认值。",
+            );
+        }
+    }
+    None
+}
+
 impl Calculation {
     pub(super) fn seed(&self, lines: &[usize], notes: &mut BTreeMap<usize, String>) {
         let n = self.first;
@@ -209,8 +328,7 @@ impl Calculation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn one_operation_seeds_both_lines_and_a_separate_hypothetical_exercise() {
+    fn material() -> Material {
         let vars = article_repair::tests::fixture();
         let mut m: Material = decode(&vars["material"]).unwrap();
         m.question = "如何计算 count？".into();
@@ -224,6 +342,95 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect();
+        m
+    }
+
+    #[test]
+    fn seeded_example_is_not_restored_and_only_owns_its_matching_exercise() {
+        let workflow: crate::workflow::WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let m = material();
+        let mut batch = Batch::start(&json!(m).to_string(), &workflow.steps[0], None).unwrap();
+        let batch = Arc::make_mut(&mut batch);
+        for &n in &batch.lines {
+            batch.notes.entry(n).or_insert_with(|| "函数边界".into());
+        }
+        batch.seed_example();
+        assert_eq!(batch.reused(), (0, false));
+        let (question, answer) = batch.example_check().unwrap();
+        assert!(question.ends_with('？') && !question.contains("= 3"));
+        assert!(answer.contains("13 >> 2 = 3"));
+        batch.example.as_mut().unwrap().example_reason = "另一种推演".into();
+        assert!(batch.example_check().is_none());
+    }
+
+    #[test]
+    fn dynamic_calculations_do_not_imply_defaults() {
+        let mut m = material();
+        m.code[1] = " unsigned count = capacity(&table[index])".into();
+        m.code[2] = " >> cfg->order[index];".into();
+        let calc = derive(&m).unwrap();
+        let example = calc.example(m.coverage.as_ref().unwrap()).unwrap();
+        assert!(example.example_result.contains("count = A >> B"));
+        assert!(example.example_reason.contains("cfg->order[index]"));
+        for text in [
+            "读取的是编译期常量表 table",
+            "count=10",
+            "order[index] 为 1",
+            "capacity 默认值为 20",
+            "count 的默认配置下结果是 10",
+        ] {
+            assert!(numeric_conflict(&m, None, text).is_some(), "{text}");
+        }
+        for text in [
+            "不是编译期常量表 table",
+            "编译期常量表 unrelated",
+            "假设 count=10",
+            "当 count 为 10 时",
+            "如果 order[index] 等于 2，结果会怎样？",
+            "例如 order[index] 为 1",
+            "count = A >> B",
+            "discount=10",
+            "第 43 行的 count",
+            "读取 64 字节档的值",
+        ] {
+            assert!(numeric_conflict(&m, None, text).is_none(), "{text}");
+        }
+        assert!(numeric_conflict(&m, Some("capacity"), "默认配置下 64 字节档是 20").is_some());
+        assert!(numeric_conflict(&m, Some("other"), "默认配置下 64 字节档是 20").is_none());
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft.example_result = "补货时 count=10".into();
+        draft
+            .terms
+            .insert("capacity".into(), "默认配置下 64 字节档是 20".into());
+        draft.notes.insert(43, "计算得 count=10".into());
+        draft.recap = "所以 count=10".into();
+        let reason = article_contract::check_submission(&draft, &m)
+            .unwrap_err()
+            .reason();
+        for field in ["example_result", "terms.capacity", "notes.43", "recap"] {
+            assert!(reason.contains(field), "{reason}");
+        }
+        m.code[2] = " >> 2;".into();
+        assert!(
+            derive(&m)
+                .unwrap()
+                .example(m.coverage.as_ref().unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn one_operation_seeds_both_lines_and_a_separate_hypothetical_exercise() {
+        let mut m = material();
         let calc = derive(&m).unwrap();
         let mut notes = BTreeMap::new();
         calc.seed(&[43, 44], &mut notes);

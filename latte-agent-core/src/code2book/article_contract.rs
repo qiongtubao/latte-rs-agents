@@ -233,6 +233,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = article_batches::numeric_conflict(m, None, text) {
+        return Some(reason.into());
+    }
     if let Some(reason) = bit_transition::conflict(m, text) {
         return Some(reason.into());
     }
@@ -304,7 +307,9 @@ pub(super) fn check_body_prose(
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
             if let Some(error) =
-                repetition_error(meaning).or_else(|| bit_transition::conflict(material, meaning))
+                article_batches::numeric_conflict(material, Some(term), meaning)
+                    .or_else(|| repetition_error(meaning))
+                    .or_else(|| bit_transition::conflict(material, meaning))
             {
                 issues.add(&format!("terms.{term}"), error);
             }
@@ -358,7 +363,7 @@ pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'stat
             return Some("本行结束块注释，单独的右花括号属于下一行");
         }
     }
-    article_text_error(note).or_else(|| repetition_error(note)).or_else(|| {
+    article_batches::numeric_conflict(m, None, note).or_else(|| article_text_error(note)).or_else(|| repetition_error(note)).or_else(|| {
         (m.experiment.is_none() && measurement_claim(note).is_some())
             .then_some("缺少实测记录，请按源码解释")
     })
