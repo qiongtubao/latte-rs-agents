@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, symbol_conflict};
-pub(super) use calculation::numeric_conflict;
+pub(super) use calculation::{calculation_note, numeric_conflict};
 mod windows;
 
 const NOTE_BATCH: usize = 8;
@@ -385,7 +385,7 @@ impl Batch {
         let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
         let mut notes = lines
             .iter()
-            .filter_map(|&line| review_calls::call_note(&m, line).map(|note| (line, note)))
+            .filter_map(|&line| review_calls::base_call_note(&m, line).map(|note| (line, note)))
             .collect();
         if let Some(calc) = calculation::derive(&m) {
             calc.seed(&lines, &mut notes);
@@ -421,19 +421,32 @@ impl Batch {
         step: &crate::workflow::WorkflowStepDef,
         previous: Prior,
     ) -> Result<(), String> {
-        let draft = previous.draft;
+        let mut draft = previous.draft;
         let current = signatures(payload, &draft, step)?;
         if previous.signatures["notes"] != current["notes"]
             || !draft.notes.keys().copied().eq(self.lines.iter().copied())
-            || draft
-                .notes
-                .iter()
-                .any(|(&n, t)| self.note_error(n, t).is_some())
         {
             return Ok(());
         }
-        self.restored_notes = draft.notes.len();
+        // Older reviews could edit generated notes. Keep the authenticated
+        // siblings, refresh changed facts and invalidate dependent prose.
+        let mut refreshed = 0;
+        for (&line, note) in &mut draft.notes {
+            if let Some(current) = self.notes.get(&line) {
+                if current != note {
+                    note.clone_from(current);
+                    refreshed += 1;
+                }
+            }
+            if self.note_error(line, note).is_some() {
+                return Ok(());
+            }
+        }
+        self.restored_notes = draft.notes.len() - refreshed;
         self.notes = draft.notes;
+        if refreshed != 0 {
+            return Ok(());
+        }
         if previous.signatures["example"] == current["example"] {
             let example = Example {
                 example_input: draft.example_input,

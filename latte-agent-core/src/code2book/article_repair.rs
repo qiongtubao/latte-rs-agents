@@ -132,8 +132,10 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
     }
     let count = fields.len();
     fields.retain(|key| !note_line(key).is_some_and(|line| {
-        m.comment_only_lines.contains(&line)
-            && draft["notes"].get(line.to_string()).is_none()
+        (m.comment_only_lines.contains(&line)
+            && draft["notes"].get(line.to_string()).is_none())
+            || article_batches::calculation_note(m, line)
+                .is_some_and(|note| draft["notes"][line.to_string()] == note)
     }));
     if fields.len() != count && !fields.iter().any(|key| key == "explanation") {
         fields.push("explanation".into());
@@ -312,7 +314,9 @@ pub(crate) fn review_conflict(
         return None;
     }
     let draft: Value = decode(vars.get("article_draft")?).ok()?;
-    if explanation_route(&fields, &material, &draft) {
+    // Use the same routing as patch preparation for generated calculations.
+    let fields = writable_targets(response, &material, &draft).ok()?;
+    if fields.iter().any(|key| key == "explanation") || explanation_route(&fields, &material, &draft) {
         return None;
     }
     fields.iter().all(|key|generated_target(key,&material,&draft))

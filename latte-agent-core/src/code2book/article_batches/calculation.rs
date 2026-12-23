@@ -276,6 +276,28 @@ pub(in crate::code2book) fn numeric_conflict(
     None
 }
 
+// Rebuild the same bounded group for validation, review and patch replay.
+// Existing address/argument facts take precedence over a calculation.
+pub(in crate::code2book) fn calculation_note(m: &Material, line: usize) -> Option<String> {
+    let calc = derive(m)?;
+    let range = calc.first..calc.first + 4;
+    if !range.contains(&line) {
+        return None;
+    }
+    let lines: Vec<_> = article_contract::required_note_lines(m)
+        .filter(|n| range.contains(n))
+        .collect();
+    let mut notes: BTreeMap<_, _> = lines
+        .iter()
+        .filter_map(|&n| review_calls::base_call_note(m, n).map(|note| (n, note)))
+        .collect();
+    if notes.contains_key(&line) {
+        return None;
+    }
+    calc.seed(&lines, &mut notes);
+    notes.remove(&line)
+}
+
 impl Calculation {
     pub(super) fn seed(&self, lines: &[usize], notes: &mut BTreeMap<usize, String>) {
         let n = self.first;
@@ -372,6 +394,62 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert!(answer.contains("13 >> 2 = 3"));
         batch.example.as_mut().unwrap().example_reason = "另一种推演".into();
         assert!(batch.example_check().is_none());
+    }
+
+    #[test]
+    fn calculation_review_repairs_explanation_and_refreshes_only_stale_notes() {
+        let workflow: crate::workflow::WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let step = &workflow.steps[0];
+        let m = material();
+        let payload = json!(m);
+        let raw = payload.to_string();
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        let batch = Batch::start(&raw, step, None).unwrap();
+        for &line in &batch.lines {
+            draft.notes.insert(
+                line,
+                batch
+                    .notes
+                    .get(&line)
+                    .cloned()
+                    .unwrap_or_else(|| "这里是函数的边界".into()),
+            );
+        }
+        let text = compact(&draft).unwrap();
+        for (feedback, expected) in [
+            (r#"TARGETS: ["notes.43","notes.44"]"#, vec!["explanation"]),
+            (
+                r#"TARGETS: ["notes.42","notes.43"]"#,
+                vec!["notes.42", "explanation"],
+            ),
+            (
+                r#"TARGETS: ["notes.43","explanation"]"#,
+                vec!["explanation"],
+            ),
+        ] {
+            let checked = article_repair::check_rejection(feedback, &raw, &text).unwrap();
+            assert_eq!(article_repair::targets(&checked).unwrap(), expected);
+        }
+        let note = draft.notes[&43].clone();
+        draft
+            .notes
+            .insert(43, "旧稿在这里塞入了错误的计算顺序".into());
+        assert!(article_contract::note_error(&m, 43, &draft.notes[&43]).is_some());
+        let signatures = signatures(&payload, &draft, step).unwrap();
+        let restored = Batch::start(&raw, step, Some(Prior { signatures, draft })).unwrap();
+        assert_eq!(restored.notes[&43], note);
+        assert_eq!(restored.reused(), (batch.lines.len() - 1, false));
+        assert!(restored.pending().is_empty());
+        assert!(!restored.framing_only());
     }
 
     #[test]

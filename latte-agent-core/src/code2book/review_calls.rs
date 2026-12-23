@@ -482,6 +482,10 @@ fn array_argument(m: &Material, line: usize) -> Option<String> {
 }
 
 pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
+    base_call_note(m, line).or_else(|| article_batches::calculation_note(m, line))
+}
+
+pub(super) fn base_call_note(m: &Material, line: usize) -> Option<String> {
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
     if let Some(note) = array_argument(m, line) {
         return Some(note);
