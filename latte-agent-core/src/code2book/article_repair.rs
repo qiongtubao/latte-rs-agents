@@ -89,6 +89,10 @@ pub(crate) fn number_prompt_source(raw: &str, prompt: &str) -> Option<String> {
 pub(super) struct Failure(BTreeMap<String, String>);
 
 impl Failure {
+    pub(super) fn only_explanation(&self) -> bool {
+        self.0.len() == 1 && self.0.contains_key("explanation")
+    }
+
     pub(super) fn add(&mut self, field: &str, reason: impl Into<String>) {
         self.0.entry(field.into()).or_insert_with(|| reason.into());
     }
@@ -459,6 +463,7 @@ impl PatchBinding {
 }
 
 pub(crate) struct Repair {
+    sentence: Option<sentence::Edit>,
     before: Value,
     revised_last_round: BTreeSet<String>,
     scope: Vec<String>,
@@ -760,8 +765,15 @@ impl Repair {
         let before = json!(draft);
         let scope = writable_targets(feedback, &material, &before)?;
         check_targets(&scope, &material, &before)?;
-        let hash = publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes());
+        let sentence = scope.iter().any(|key| key == "explanation")
+            .then(|| sentence::Edit::locate(&material, &draft.explanation, Some(feedback))).flatten();
+        let hash = if sentence.is_some() {
+            publication::sha256(compact(&("sentence-v1", snapshot, raw, feedback))?.as_bytes())
+        } else {
+            publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes())
+        };
         Ok(Some(Self {
+            sentence,
             before,
             revised_last_round: BTreeSet::new(),
             scope,
@@ -815,7 +827,7 @@ impl Repair {
     pub(crate) fn prompt(&self, material: &str) -> String {
         let mut selected = BTreeMap::new();
         for key in &self.scope {
-            selected.insert(key, field(&self.before, key));
+            selected.insert(key.as_str(), field(&self.before, key));
         }
         let mut related: BTreeMap<_, _> = self
             .related()
@@ -825,6 +837,15 @@ impl Repair {
                 (key, value)
             })
             .collect();
+        let context;
+        let mode = if let Some(edit) = &self.sentence {
+            context = edit.context(self.before["explanation"].as_str().unwrap());
+            selected.insert("explanation", &context["sentence"]);
+            related.insert("sentence_context".into(), &context);
+            "explanation 的 value 只提交替换原句的一句中文，包含句末标点。前后文由引擎保留。"
+        } else {
+            ""
+        };
         let occupied;
         if self.scope.iter().any(|key| key.starts_with("terms.")) {
             occupied = json!(self.before["terms"].as_object()
@@ -832,7 +853,7 @@ impl Repair {
             related.insert("occupied_term_names".to_owned(), &occupied);
         }
         format!(
-            "只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
@@ -926,6 +947,23 @@ impl Repair {
                     Value::Object(terms)
                 }
                 (_, value) => value,
+            };
+            let value = match (&self.sentence, target.as_str(), value) {
+                (Some(edit), "explanation", Value::String(replacement)) => {
+                    let original = self.before["explanation"].as_str().unwrap();
+                    match edit.apply(original, &replacement) {
+                        Ok(text) => Value::String(text),
+                        Err(message) => {
+                            conflicts.push(Issue {
+                                path: format!("/changes/{index}/value"),
+                                code: "sentence".into(),
+                                message,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                (_, _, value) => value,
             };
             let slot = if let Some(line) = target.strip_prefix("notes.") {
                 &mut next["notes"][line]

@@ -247,7 +247,7 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
-fn prose_error(m: &Material, text: &str) -> Option<String> {
+pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = macro_evidence::conflict(m, "", text) {
         return Some(reason);
     }

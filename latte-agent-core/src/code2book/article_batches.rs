@@ -181,19 +181,40 @@ impl Body {
             &mut issues,
         );
         article_contract::check_body_prose(
-            material, &self.terms, &self.explanation, &self.self_check, &self.answer, &mut issues,
+            material,
+            &self.terms,
+            &self.explanation,
+            &self.self_check,
+            &self.answer,
+            &mut issues,
         );
-        issues.finish().map_err(article_repair::Failure::batch_rejection)
+        issues
+            .finish()
+            .map_err(article_repair::Failure::batch_rejection)
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Framing {
     #[serde(deserialize_with = "read_paragraph")]
     introduction: String,
     #[serde(deserialize_with = "read_paragraph")]
     recap: String,
+}
+
+#[derive(Clone)]
+struct SentenceRepair {
+    body: Body,
+    edit: sentence::Edit,
+    framing: Option<Framing>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    #[serde(deserialize_with = "read_paragraph")]
+    explanation: String,
 }
 
 // Only articles with writing dependencies need a separate transition pass.
@@ -218,6 +239,7 @@ pub(crate) struct Batch {
     example: Option<Example>,
     upstream: Option<Value>,
     body: Option<Body>,
+    sentence: Option<SentenceRepair>,
 }
 
 pub(crate) enum Output {
@@ -506,6 +528,7 @@ impl Batch {
             example: None,
             upstream: upstream(&payload).cloned(),
             body: None,
+            sentence: None,
         };
         if let Some(previous) = prior {
             batch.restore(&payload, step, previous)?;
@@ -531,6 +554,9 @@ impl Batch {
         // siblings, refresh changed facts and invalidate dependent prose.
         // A failed handwritten note only reopens its own line. Keep the
         // engine seeds and invalidate downstream blocks on any difference.
+        let keep_framing = previous.signatures["framing"] == current["framing"]
+            && article_contract::check_submission(&draft, &self.material)
+                .is_err_and(|failure| failure.only_explanation());
         for (line, note) in draft.notes {
             if self.notes.get(&line).is_some_and(|fixed| fixed != &note)
                 || self.note_error(line, &note).is_some()
@@ -559,8 +585,26 @@ impl Batch {
                         self_check: draft.self_check,
                         answer: draft.answer,
                     };
-                    if body.validate(&self.material).is_ok() {
-                        self.body = Some(body);
+                    match body.validate(&self.material) {
+                        Ok(()) => self.body = Some(body),
+                        Err(rejection)
+                            if rejection.issues.len() == 1
+                                && rejection.issues[0].path == "/explanation" =>
+                        {
+                            if let Some(edit) =
+                                sentence::Edit::locate(&self.material, &body.explanation, None)
+                            {
+                                self.sentence = Some(SentenceRepair {
+                                    body,
+                                    edit,
+                                    framing: keep_framing.then_some(Framing {
+                                        introduction: draft.introduction,
+                                        recap: draft.recap,
+                                    }),
+                                });
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -645,6 +689,13 @@ impl Batch {
     }
 
     pub(crate) fn instruction(&self) -> String {
+        if let Some(repair) = &self.sentence {
+            return format!(
+                "仅替换 sentence 中的原句，前后文由引擎保留。提交一句完整中文，包含句末标点。\n修订依据：{}\n本批 JSON 格式：{}",
+                repair.edit.context(&repair.body.explanation),
+                json!({"explanation":"修订后的一句话。"})
+            );
+        }
         if let Some(example) = &self.example {
             if let Some(body) = &self.body {
                 let m = &self.material;
@@ -715,6 +766,7 @@ impl Batch {
         self.bind_check(&mut body.self_check, &mut body.answer);
         body.validate(&self.material)?;
         let mut next = self.clone();
+        next.sentence = None;
         next.body = Some(body);
         Ok(Output::Next(Arc::new(next)))
     }
@@ -725,7 +777,31 @@ impl Batch {
 
     pub(crate) fn accept_checked(&self, raw: &str) -> Result<Output, Rejection> {
         if let Some(example) = &self.example {
-            let prose: Prose = if let Some(body) = &self.body {
+            let prose: Prose = if let Some(repair) = &self.sentence {
+                let replacement: Replacement = decode(raw)?;
+                let mut body = repair.body.clone();
+                body.explanation = repair
+                    .edit
+                    .apply(&body.explanation, &replacement.explanation)?;
+                let Some(frame) = &repair.framing else {
+                    return self.finish_body(body);
+                };
+                let draft = Draft {
+                    explanation: body.explanation,
+                    terms: body.terms,
+                    self_check: body.self_check,
+                    answer: body.answer,
+                    example_input: example.example_input.clone(),
+                    example_result: example.example_result.clone(),
+                    example_reason: example.example_reason.clone(),
+                    introduction: frame.introduction.clone(),
+                    recap: frame.recap.clone(),
+                    notes: self.notes.clone(),
+                };
+                article_contract::check_submission(&draft, &self.material)
+                    .map_err(article_repair::Failure::batch_rejection)?;
+                return compact(&draft).map(Output::Complete).map_err(Into::into);
+            } else if let Some(body) = &self.body {
                 let framing: Framing = decode(raw)?;
                 Prose {
                     example_input: false,
@@ -1269,6 +1345,52 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             let batch = restore(prior);
             assert_eq!(batch.reused(), reused);
             assert_eq!(batch.framing_only(), framing_only);
+        }
+    }
+
+    #[test]
+    fn revalidation_repairs_one_sentence_and_respects_framing_signature() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow.steps.iter().find(|s| s.id == "write").unwrap();
+        let vars = article_repair::tests::fixture();
+        let raw = &vars["material"];
+        let payload: Value = decode(raw).unwrap();
+        for stale in [false, true] {
+            let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+            draft.explanation = "先检查条件。 coverage.observe 记录缓存命中。最后看返回值。".into();
+            let mut expected = json!(draft);
+            let mut signatures = signatures(&payload, &draft, step).unwrap();
+            if stale {
+                signatures["framing"] = json!("old");
+            }
+            let batch = Batch::start(raw, step, Some(Prior { signatures, draft })).unwrap();
+            assert!(batch.sentence.is_some());
+            for bad in [
+                json!({"explanation":"。"}),
+                json!({"explanation":"先检查条件。"}),
+                json!({"explanation":"条件成立。提前返回。"}),
+                json!({"explanation":"条件成立时提前返回。","terms":{}}),
+                json!({"explanation":"coverage.observe 记录缓存命中次数。"}),
+            ] {
+                assert!(batch.accept(&bad.to_string()).is_err(), "{bad}");
+            }
+            match batch
+                .accept(r#"{"explanation":"条件成立时提前返回。"}"#)
+                .unwrap()
+            {
+                Output::Next(next) => {
+                    assert!(stale && next.framing_only() && next.sentence.is_none())
+                }
+                Output::Complete(raw) => {
+                    assert!(!stale);
+                    expected["explanation"] =
+                        json!("先检查条件。 条件成立时提前返回。最后看返回值。");
+                    assert_eq!(decode::<Value>(&raw).unwrap(), expected);
+                }
+            }
         }
     }
 

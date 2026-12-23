@@ -35,6 +35,7 @@ mod migration;
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
+mod sentence;
 pub(crate) mod article_findings;
 pub(crate) mod article_repair;
 use review_evidence::covered_request;

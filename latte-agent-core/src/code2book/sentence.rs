@@ -1,0 +1,141 @@
+//! An edit is anchored to the immutable draft. The model never supplies
+//! offsets, hashes or the unchanged parts of the explanation.
+use super::*;
+use std::ops::Range;
+
+#[derive(Clone, Debug)]
+pub(super) struct Edit {
+    range: Range<usize>,
+    pub reason: String,
+}
+
+fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut closing = Vec::new();
+    for (i, c) in text.char_indices() {
+        match c {
+            '“' => closing.push('”'),
+            '「' => closing.push('」'),
+            '（' => closing.push('）'),
+            '”' | '」' | '）' if closing.pop() != Some(c) => return None,
+            '。' | '？' | '！' if closing.is_empty() => {
+                let end = i + c.len_utf8();
+                result.push(start..end);
+                start = end;
+            }
+            _ => {}
+        }
+    }
+    if !closing.is_empty() || !text[start..].trim().is_empty() || result.len() > 64 {
+        return None;
+    }
+    Some(result)
+}
+
+impl Edit {
+    pub fn locate(m: &Material, text: &str, feedback: Option<&str>) -> Option<Self> {
+        let spans = ranges(text)?;
+        if spans.len() < 2 {
+            return None;
+        }
+        let (range, reason) = if let Some(reason) = article_contract::prose_error(m, text) {
+            let mut failed = spans
+                .into_iter()
+                .filter_map(|r| article_contract::prose_error(m, &text[r.clone()]).map(|e| (r, e)));
+            let (r, why) = failed.next()?;
+            if why != reason || failed.next().is_some() {
+                return None;
+            }
+            (r, reason)
+        } else {
+            // A single, addressed finding with a unique verbatim opening
+            // quotation. No fuzzy matching or choice between repeated text.
+            let reason = article_findings::explanation_reason(feedback?)?;
+            let (prefix, rest) = reason.split_once('“')?;
+            if !matches!(
+                prefix.trim(),
+                "" | "原文" | "原文说" | "原文写" | "原文：" | "原文称" | "正文"
+            ) {
+                return None;
+            }
+            let (quote, tail) = rest.split_once('”')?;
+            if quote.chars().count() < 8
+                || tail.contains('“')
+                || text.find(quote) != text.rfind(quote)
+            {
+                return None;
+            }
+            let r = spans
+                .into_iter()
+                .find(|r| text[r.clone()].contains(quote))?;
+            (r, reason)
+        };
+        let start = range.end - text[range.clone()].trim_start().len();
+        Some(Self {
+            range: start..range.end,
+            reason,
+        })
+    }
+
+    pub fn context(&self, text: &str) -> Value {
+        let before = &text[..self.range.start];
+        let start = before.char_indices().rev().nth(119).map_or(0, |(i, _)| i);
+        json!({"before": &before[start..], "sentence":&text[self.range.clone()],
+            "after":text[self.range.end..].chars().take(120).collect::<String>(), "reason":self.reason})
+    }
+
+    pub fn apply(&self, text: &str, replacement: &str) -> Result<String, String> {
+        let replacement = replacement.trim();
+        if replacement == text[self.range.clone()].trim()
+            || !replacement.chars().any(char::is_alphanumeric)
+            || !ranges(replacement).is_some_and(|r| r.len() == 1)
+            || text[..self.range.start].contains(replacement)
+            || text[self.range.end..].contains(replacement)
+        {
+            return Err(
+                "仅提交一条修改后的完整中文句子，包含句末标点，不能重复原句或其他句子".into(),
+            );
+        }
+        let mut result = text.to_owned();
+        result.replace_range(self.range.clone(), replacement);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_finding_preserves_the_rest_of_the_draft() {
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["explanation"] =
+            json!("先问“条件成立吗？”。  这里是一段需要修订的原文。最后再检查。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let feedback = r#"VERDICT: REJECT
+TARGETS: ["explanation"]
+explanation：原文“这里是一段需要修订的原文”有误"#;
+        let repair = article_repair::Repair::prepare(&vars, feedback)
+            .unwrap()
+            .unwrap();
+        let patch = json!({"base":repair.binding().base,"changes":[{"target":"explanation","value":"成立则直接返回。"}]});
+        let raw = repair.apply(&patch.to_string()).unwrap();
+        draft["explanation"] = json!("先问“条件成立吗？”。  成立则直接返回。最后再检查。");
+        assert_eq!(decode::<Value>(&raw).unwrap(), draft);
+        let m: Material = decode(&vars["material"]).unwrap();
+        let text = "这里是一段需要修订的原文。另一句。";
+        assert!(Edit::locate(&m, &text.repeat(2), Some(feedback)).is_none());
+        assert!(Edit::locate(&m, text, Some(&format!("{feedback}，“另一句”也有误"))).is_none());
+        assert!(Edit::locate(&m, text, Some(&feedback.replace("原文”", "旧文”"))).is_none());
+        assert!(
+            Edit::locate(
+                &m,
+                "coverage.observe 记录缓存命中。coverage.observe 记录缓存命中。",
+                None
+            )
+            .is_none()
+        );
+    }
+}

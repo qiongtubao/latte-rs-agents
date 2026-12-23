@@ -96,6 +96,12 @@ fn parse(raw: &str) -> Option<Vec<Finding>> {
     (seen.len() == fields.len()).then_some(items)
 }
 
+pub(super) fn explanation_reason(raw: &str) -> Option<String> {
+    let mut findings = parse(raw)?.into_iter().filter(|f| f.target == "explanation");
+    let reason = findings.next()?.reason;
+    findings.next().is_none().then_some(reason)
+}
+
 // Rebuild ownership from the pinned syntax and exact draft, never from a
 // reviewer-supplied path. A stale or handwritten annotation remains editable.
 fn derived_line(material: &Material, draft: &Value, target: &str) -> Option<usize> {
