@@ -461,6 +461,24 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
     }
 }
 
+// Normalize both comparisons to the assertion's operand order. Strict
+// bounds exclude equality, while <= and >= still overlap at equality.
+fn incompatible(assertion: &regex::Captures<'_>, claim: &regex::Captures<'_>) -> bool {
+    fn bound(op: &str) -> (bool, bool) {
+        let less = matches!(op, "<" | "<=" | "小于" | "小于等于");
+        let strict = matches!(op, "<" | ">" | "小于" | "大于");
+        (less, strict)
+    }
+    let (less, strict) = bound(&assertion[2]);
+    let (mut proposed_less, proposed_strict) = bound(&claim[2]);
+    if assertion[1] == claim[3] && assertion[3] == claim[1] {
+        proposed_less = !proposed_less;
+    } else if assertion[1] != claim[1] || assertion[3] != claim[3] {
+        return false;
+    }
+    less != proposed_less && (strict || proposed_strict)
+}
+
 // Limit this to adjacent steps on the same path. An assertion in another
 // arm or a helper with a different return value cannot refute this claim.
 pub(super) fn return_conflict(guides: &[Guide], text: &str) -> Option<String> {
@@ -487,7 +505,8 @@ pub(super) fn return_conflict(guides: &[Guide], text: &str) -> Option<String> {
             };
             if a.when != b.when
                 || !crate::learn_cite::contains_word(text, ret)
-                || guide.steps.iter().filter(|s| s.action == b.action).count() != 1
+                || guides.iter().flat_map(|g| &g.steps)
+                    .filter(|s| s.action == b.action).take(2).count() != 1
             {
                 continue;
             }
@@ -521,16 +540,7 @@ pub(super) fn return_conflict(guides: &[Guide], text: &str) -> Option<String> {
                         continue;
                     }
                     for claim in CLAIM.captures_iter(condition) {
-                        if claim[1] == assertion[1]
-                            && claim[3] == assertion[3]
-                            && matches!(
-                                (&assertion[2], &claim[2]),
-                                ("<", ">=" | "大于等于" | ">" | "大于")
-                                    | ("<=", ">" | "大于")
-                                    | (">", "<=" | "小于等于" | "<" | "小于")
-                                    | (">=", "<" | "小于")
-                            )
-                        {
+                        if incompatible(&assertion, &claim) {
                             return Some(format!("{} 第 {} 行{}，第 {} 行才返回 {}。请核对返回路径，不能把与断言相反的条件写成返回前提。", guide.function, a.line, a.action, b.line, ret));
                         }
                     }
@@ -562,13 +572,18 @@ mod tests {
     fn return_requires_the_adjacent_assertion_on_the_same_path() {
         let src = SOURCE.replace("unsigned v;", "if (n >= lo) { assert(n < hi); return cap; } unsigned v;");
         let mut guides = [guide(&src).unwrap()];
-        for bad in ["对 n 大于等于 hi 的档位，该函数直接返回 cap", "n >= hi 时返回 cap"] {
+        for bad in ["对 n 大于等于 hi 的档位，该函数直接返回 cap", "n >= hi 时返回 cap", "hi <= n 时返回 cap"] {
             assert!(return_conflict(&guides, bad).is_some());
         }
-        for ok in ["n >= lo 时返回 cap", "n < hi 时返回 cap", "n >= hi 时返回 hi",
+        for ok in ["n >= lo 时返回 cap", "n < hi 时返回 cap", "hi > n 时返回 cap", "n >= hi 时返回 hi",
             "n >= hi 时不会返回 cap", "n >= hi 时返回 cap 吗？", "bin >= hi 时返回 cap"] {
             assert!(return_conflict(&guides, ok).is_none(), "{ok}");
         }
+        let ambiguous = [guide(&src).unwrap(), guide(&src).unwrap()];
+        assert!(return_conflict(&ambiguous, "n >= hi 时返回 cap").is_none());
+        let inclusive = [guide(&src.replace("assert(n < hi)", "assert(n <= hi)")).unwrap()];
+        assert!(return_conflict(&inclusive, "hi <= n 时返回 cap").is_none());
+        assert!(return_conflict(&inclusive, "hi < n 时返回 cap").is_some());
         guides[0].steps[1].when.clear();
         assert!(return_conflict(&guides, "n >= hi 时返回 cap").is_none());
     }

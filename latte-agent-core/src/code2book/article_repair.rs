@@ -200,6 +200,9 @@ fn note_line(key: &str) -> Option<usize> {
 // review, but route its explanation to prose, including on checkpoint replay.
 // An existing legacy note remains editable (e.g. to remove it).
 fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<String>, String> {
+    if let Some(reason) = article_findings::evidence::repair_conflict(m, feedback) {
+        return Err(reason);
+    }
     let routed = article_findings::route_input(m, draft, feedback);
     let feedback = routed.as_deref().unwrap_or(feedback);
     let mut fields = targets(feedback)?;

@@ -213,6 +213,30 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
             && quotes.next().is_some_and(supported_by))
 }
 
+// A valid citation proves what the reviewer read, not what the writer
+// should change. Never treat the criticized quotation as the replacement.
+fn proposal_conflict(m: &Material, reason: &str) -> Option<String> {
+    let (_, advice) = reason.rsplit_once("建议")?;
+    // In "建议将 X 改为 Y", X is precisely what the reviewer rejects.
+    let proposal = ["改为", "改成", "替换为", "写成"]
+        .iter()
+        .filter_map(|marker| advice.rsplit_once(marker).map(|(_, tail)| tail))
+        .min_by_key(|s| s.len())
+        .or_else(|| {
+            let text = advice.trim_start_matches(['：', ':', ' ']);
+            (!["删除", "移除", "去掉"].iter().any(|verb| text.starts_with(verb))).then_some(text)
+        })?;
+    calculation_steps::return_conflict(&m.calculation_steps, proposal)
+}
+
+// Replayed repairs can reach the writer without a new reviewer turn.
+pub(in crate::code2book) fn repair_conflict(m: &Material, raw: &str) -> Option<String> {
+    if m.calculation_steps.is_empty() || !raw.contains("返回") {
+        return None;
+    }
+    parse(raw)?.iter().find_map(|f| proposal_conflict(m, &f.reason))
+}
+
 #[derive(Default)]
 pub(crate) struct EvidenceReview {
     retained: Vec<Finding>,
@@ -287,13 +311,12 @@ impl EvidenceReview {
         }
         let material: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
         let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
-        let formula = if response.contains("右移") {
-            decode::<Material>(&vars["material"])
-                .ok()
-                .and_then(|m| article_batches::Formula::derive_for(&m))
+        let source = if response.contains("右移") || (response.contains("建议") && response.contains("返回")) {
+            Some(decode::<Material>(&vars["material"])?)
         } else {
             None
         };
+        let formula = source.as_ref().and_then(article_batches::Formula::derive_for);
         let mut missing = Vec::new();
         let mut kept = Vec::new();
         for mut f in items {
@@ -301,7 +324,9 @@ impl EvidenceReview {
                 continue;
             }
             locate_prose(&mut f, &draft);
-            if let Some(reason) = formula
+            if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &f.reason)) {
+                missing.push(json!([f.target, "审阅建议与返回路径冲突", reason]));
+            } else if let Some(reason) = formula
                 .as_ref()
                 .and_then(|calc| calc.review_conflict(&f.reason))
             {
@@ -359,6 +384,35 @@ mod tests {
     const FACT: &str = "FIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放";
     const STYLE: &str = "FIX: recap | [STYLE] 建议换一个词";
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
+
+    #[test]
+    fn cited_source_does_not_authorize_an_inverted_return_bound() {
+        let mut vars = article_repair::tests::fixture();
+        let mut material: Value = decode(&vars["material"]).unwrap();
+        material["calculation_steps"] = json!([{"function":"size","steps":[
+            {"line":21,"when":["(i >= base)"],"action":"调用 `assert(i < limit)`"},
+            {"line":22,"when":["(i >= base)"],"action":"返回 `capacity`"}
+        ]}]);
+        vars.insert("material".into(), material.to_string());
+        let bad = format!("{FACT}。建议改为“仅 i >= limit 时返回 capacity”。");
+        let mut review = EvidenceReview::for_template(FORMAT, false);
+        let reason = review.assess(&vars, &fix(&bad)).unwrap_err();
+        assert!(reason.contains("assert(i < limit)"), "{reason}");
+        assert!(review.ready_repair(&vars).is_none());
+        assert!(article_repair::Repair::prepare(&vars, &fix(&bad)).is_err());
+        let mixed = fix(&format!("{bad}\n{GAP}"));
+        assert!(review.assess(&vars, &mixed).is_err());
+        assert_eq!(review.ready_repair(&vars).unwrap(), fix(GAP));
+        for advice in [
+            "原文“i >= limit 时返回 capacity”有误，建议改为 i < limit 时返回 capacity",
+            "建议将“i >= limit 时返回 capacity”改为“i < limit 时返回 capacity”",
+            "建议删除“i >= limit 时返回 capacity”",
+        ] {
+            let good = fix(&format!("{FACT}。{advice}"));
+            let mut live = EvidenceReview::for_template(FORMAT, false);
+            assert_eq!(live.assess(&vars, &good).unwrap(), Some(good));
+        }
+    }
 
     #[test]
     fn fact_uses_unique_prose_quote_then_checks_the_independent_anchor() {
