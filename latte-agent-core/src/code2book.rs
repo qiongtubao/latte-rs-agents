@@ -6661,7 +6661,7 @@ fn prepare_article(
         {
             facts.insert("continuation", gap);
         }
-        if let Some(origins) = article_batches::calculation_origins(&raw, &material) {
+        if let Some(origins) = article_batches::calculation_origins(cwd, &raw, &material) {
             material.calculation_origins = Some(origins.clone());
             facts.insert("calculation_origins", origins);
         }

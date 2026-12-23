@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) struct Calculation {
     first: usize,
-    pub(super) reads: (BTreeSet<String>, BTreeSet<String>),
+    pub(super) reads: origins::Reads,
     dynamic: Option<[String; 2]>,
     name: String,
     left: String,

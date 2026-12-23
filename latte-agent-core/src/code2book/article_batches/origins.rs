@@ -1,6 +1,7 @@
-//! A bounded, file-local index of candidate writes. Same spelling is not
+//! A bounded, pinned index of candidate writes. Same spelling is not
 //! proof of aliasing, execution order, or the effective runtime value.
 use super::*;
+mod access;
 use tree_sitter::Node;
 
 fn indexed_address<'a>(n: Node<'_>, src: &'a str) -> Option<&'a str> {
@@ -43,12 +44,24 @@ fn producer<'a, 'b>(stmt: Node<'b>, args: Node<'b>, src: &'a str) -> Option<(Nod
     passed.then(|| (decl, &src[func.byte_range()]))
 }
 
+// The end of a one-line citation is implicit. This leaves space for
+// source comments after both sides of a field access have been included.
+fn location(start: usize, end: usize, code: &str) -> Value {
+    let mut row = json!({"start":start,"code":code});
+    if end != start {
+        row["end"] = json!(end);
+    }
+    row
+}
+
 fn excerpt(src: &str, first: Node<'_>, last: Node<'_>) -> Option<Value> {
     let code = src.get(first.start_byte()..last.end_byte())?;
     (code.len() <= 400).then(|| {
-        json!({
-            "start":first.start_position().row + 1, "end":last.end_position().row + 1, "code":code
-        })
+        location(
+            first.start_position().row + 1,
+            last.end_position().row + 1,
+            code,
+        )
     })
 }
 
@@ -133,9 +146,18 @@ fn free_names<'a>(
     Some(names)
 }
 
-pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Option<Value> {
+pub(in crate::code2book) fn calculation_origins(
+    cwd: &Path,
+    raw: &str,
+    m: &Material,
+) -> Option<Value> {
     let calc = calculation::derive(m)?;
-    let (tables, fields) = calc.reads;
+    let Reads {
+        tables,
+        fields,
+        getters,
+    } = calc.reads;
+    let mut pairs = BTreeSet::new();
     if tables.is_empty() && fields.is_empty() {
         return None;
     }
@@ -219,6 +241,17 @@ pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Opti
                 }
                 if let Some((_, name)) = link {
                     if links.len() < 3 {
+                        if args.named_child_count() == 2 {
+                            if let Some(table) =
+                                args.named_child(0).and_then(|a| indexed_address(a, raw))
+                            {
+                                for (base, getter) in &getters {
+                                    if base == table {
+                                        pairs.insert((getter.as_str(), callee));
+                                    }
+                                }
+                            }
+                        }
                         links.push((callee, row));
                         producers.insert(name);
                     }
@@ -249,7 +282,7 @@ pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Opti
     let mut out = json!({
         "path":m.source_path, "tables":tables, "members":fields,
         "member_writes":writes, "address_calls":calls,
-        "scope":"同文件候选位置，非完整执行轨迹。传址不证明写入，同名字段不证明同一实例。区分循环范围、初值、配置和运行时更新，不能据初值断言本次读数。"
+        "scope":"候选读写不证明同一实例或执行路径，初值不能证明本次读数。"
     });
     if compact(&out).ok()?.len() > MAX_REVIEW_TAIL_BYTES {
         return None;
@@ -307,9 +340,21 @@ pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Opti
             }
         }
         let mut candidate = out.clone();
-        candidate["producers"][name] = json!({"definition":{"source":def.source,"code":body},"file_initializers":initializers});
+        candidate["producers"][name] = json!({"definition":location(def.source.start,def.source.end,&body),"file_initializers":initializers});
         if compact(&candidate).ok()?.len() <= MAX_REVIEW_TAIL_BYTES {
             out = candidate;
+        }
+    }
+    // Give direct field evidence priority over comments. Keep both sides
+    // or neither. An ambiguous pair is never resolved by source order.
+    if pairs.len() == 1 {
+        let (reader, writer) = pairs.into_iter().next()?;
+        if let Some(pair) = access::pair(cwd, m, reader, writer) {
+            let mut candidate = out.clone();
+            candidate["field_access"] = pair;
+            if compact(&candidate).ok()?.len() <= MAX_REVIEW_TAIL_BYTES {
+                out = candidate;
+            }
         }
     }
     // Attach whole documentation comments last so they cannot displace
@@ -321,8 +366,11 @@ pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Opti
             continue;
         }
         let mut candidate = out.clone();
-        candidate["producers"][name]["file_initializers"][index]["preceding_comment"] = json!({"start":comment.start_position().row+1,"end":comment.end_position().row+1,
-                   "code":&raw[comment.byte_range()]});
+        candidate["producers"][name]["file_initializers"][index]["preceding_comment"] = location(
+            comment.start_position().row + 1,
+            comment.end_position().row + 1,
+            &raw[comment.byte_range()],
+        );
         if compact(&candidate).ok()?.len() <= MAX_REVIEW_TAIL_BYTES {
             out = candidate;
         }
@@ -330,11 +378,14 @@ pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Opti
     Some(out)
 }
 
-pub(super) fn reads(
-    left: Node<'_>,
-    right: Node<'_>,
-    src: &str,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+pub(super) struct Reads {
+    tables: BTreeSet<String>,
+    fields: BTreeSet<String>,
+    getters: BTreeSet<(String, String)>,
+}
+
+pub(super) fn reads(left: Node<'_>, right: Node<'_>, src: &str) -> Reads {
+    let mut getters = BTreeSet::new();
     let mut tables = BTreeSet::new();
     let mut fields = BTreeSet::new();
     for n in [left, right] {
@@ -346,13 +397,26 @@ pub(super) fn reads(
             .filter(|_| n.kind() == "call_expression")
         {
             let mut cursor = args.walk();
+            if args.named_child_count() == 1 {
+                if let (Some(base), Some(getter)) = (
+                    args.named_child(0).and_then(|a| indexed_address(a, src)),
+                    n.child_by_field_name("function")
+                        .filter(|f| f.kind() == "identifier"),
+                ) {
+                    getters.insert((base.to_owned(), src[getter.byte_range()].to_owned()));
+                }
+            }
             tables.extend(
                 args.named_children(&mut cursor)
                     .filter_map(|a| indexed_address(a, src).map(str::to_owned)),
             );
         }
     }
-    (tables, fields)
+    Reads {
+        tables,
+        fields,
+        getters,
+    }
 }
 
 // A near spelling is not an alias. Require the exact callee in the
@@ -398,7 +462,9 @@ pub(in crate::code2book) fn symbol_conflict(m: &Material, text: &str) -> Option<
             }
             return Some(format!(
                 "材料中找不到 {token}。{} 第 {}–{} 行实际调用 {name}，请核对函数名。",
-                m.source_path, row["start"], row["end"]
+                m.source_path,
+                row["start"],
+                row.get("end").unwrap_or(&row["start"])
             ));
         }
     }
@@ -408,6 +474,10 @@ pub(in crate::code2book) fn symbol_conflict(m: &Material, text: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calculation_origins(raw: &str, m: &Material) -> Option<Value> {
+        super::calculation_origins(Path::new("."), raw, m)
+    }
 
     fn material() -> Material {
         let vars = article_repair::tests::fixture();
@@ -453,7 +523,7 @@ void reset(void) {
         assert_eq!(evidence["address_calls"][0]["start"], 5);
         assert_eq!(evidence["address_calls"][1]["start"], 9);
         let def = &evidence["producers"]["size_for"];
-        assert_eq!(def["definition"]["source"]["start"], 3);
+        assert_eq!(def["definition"]["start"], 3);
         assert_eq!(def["file_initializers"].as_array().unwrap().len(), 1);
         assert_eq!(def["file_initializers"][0]["start"], 1);
         assert!(compact(&evidence).unwrap().len() <= MAX_REVIEW_TAIL_BYTES);
@@ -535,5 +605,52 @@ void reset(void) {
             assert!(compact(&evidence).unwrap().len() <= MAX_REVIEW_TAIL_BYTES);
         }
         assert!(calculation_origins("void run(void) { x->orders[i]++; }", &m).is_none());
+    }
+    #[test]
+    fn pairs_only_unique_matching_field_accesses_at_the_pinned_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let mut m = material();
+        std::fs::write(cwd.join("a.c"), SOURCE).unwrap();
+        let getter = "static inline unsigned capacity(bin_t *b) {\n return b->limit;\n}";
+        let setter =
+            "void init(bin_t *out, unsigned n) {\n check(n);\n out->limit = (unsigned)n;\n}";
+        std::fs::write(cwd.join("read.h"), getter).unwrap();
+        let pin = |setter: &str| {
+            std::fs::write(cwd.join("write.c"), setter).unwrap();
+            git(cwd, &["add", "."]).unwrap();
+            String::from_utf8(git(cwd, &["write-tree"]).unwrap())
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        m.revision = pin(setter);
+        std::fs::write(cwd.join("write.c"), "invalid checkout").unwrap();
+        let facts = super::calculation_origins(cwd, SOURCE, &m).unwrap();
+        let pair = &facts["field_access"];
+        assert_eq!(pair["field"], "limit");
+        assert_eq!(pair["read"]["path"], "read.h");
+        assert_eq!(pair["read"]["start"], 2);
+        assert_eq!(pair["write"]["path"], "write.c");
+        assert_eq!(pair["write"]["start"], 3);
+        assert!(compact(&facts).unwrap().len() <= MAX_REVIEW_TAIL_BYTES);
+        for invalid in [
+            setter.replace("limit", "size"),
+            setter.replace("bin_t", "other_t"),
+            setter.replace("(unsigned)n", "n+1"),
+            format!("static {setter}"),
+        ] {
+            m.revision = pin(&invalid);
+            let remaining = super::calculation_origins(cwd, SOURCE, &m).unwrap();
+            assert!(remaining.get("field_access").is_none());
+            assert!(!remaining["address_calls"].as_array().unwrap().is_empty());
+        }
+        std::fs::write(cwd.join("ambiguous.h"), getter).unwrap();
+        m.revision = pin(setter);
+        assert!(super::calculation_origins(cwd, SOURCE, &m)
+            .unwrap()
+            .get("field_access")
+            .is_none());
     }
 }
