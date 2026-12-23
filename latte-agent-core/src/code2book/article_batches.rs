@@ -235,6 +235,28 @@ pub(super) fn local_material(payload: &Value) -> Value {
 // Include only cross-file evidence that is tied to a named call in
 // this question. Keep multi-window definitions together or omit them.
 fn note_evidence(payload: &Value) -> Option<String> {
+    let prior = call_and_macro_evidence(payload);
+    let Some(rows) = payload["field_evidence"].as_array() else { return prior };
+    // A producer is visible to the body writer, but changing a producer's
+    // documentation must not invalidate unrelated line notes.
+    let start = payload["start_line"].as_u64()?;
+    let end = start.checked_add(payload["code"].as_array()?.len() as u64)?;
+    let local: Vec<_> = rows.iter().filter(|row| {
+        row["read_path"] == payload["source_path"]
+            && row["read"]["start"].as_u64().is_some_and(|n| (start..end).contains(&n))
+    }).collect();
+    if local.is_empty() { return prior; }
+    let fields = compact(&json!({"field_evidence":local})).ok()?;
+    if fields.len() + prior.as_ref().map_or(0, |s| s.len() + 1) > MAX_REVIEW_TAIL_BYTES {
+        return prior;
+    }
+    Some(match prior {
+        Some(other) => format!("{other}\n{fields}"),
+        None => fields,
+    })
+}
+
+fn call_and_macro_evidence(payload: &Value) -> Option<String> {
     let calls = call_evidence(payload);
     let Some(macros) = payload.get("macro_candidates") else { return calls };
     let evidence = compact(&json!({"macro_candidates":macros})).ok()?;
@@ -777,6 +799,20 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::workflow::WorkflowDef;
+
+    #[test]
+    fn only_direct_field_evidence_affects_note_context() {
+        let mut payload: Value = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        payload["field_evidence"] = json!([
+            {"read_path":"a.c","read":{"start":42},"local":"current"},
+            {"read_path":"a.c","read":{"start":44},"local":"helper"},
+            {"read_path":"b.c","read":{"start":42},"local":"elsewhere"}
+        ]);
+        let note = note_evidence(&payload).unwrap();
+        assert!(note.contains("current") && !note.contains("helper") && !note.contains("elsewhere"));
+        payload["field_evidence"][0]["local"] = json!("x".repeat(MAX_REVIEW_TAIL_BYTES));
+        assert!(note_evidence(&payload).is_none());
+    }
 
     #[test]
     fn local_declaration_survives_review_and_refreshes_only_the_old_line() {

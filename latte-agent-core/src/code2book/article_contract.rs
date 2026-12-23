@@ -147,7 +147,7 @@ impl<'a> ArticleContract<'a> {
         let mut reason = vec!["code"];
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_origins", "macro_candidates", "local_facts",
+            "argument_refs", "calculation_origins", "macro_candidates", "local_facts", "field_evidence",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -172,6 +172,9 @@ impl<'a> ArticleContract<'a> {
             ("example_reason", reason),
             ("recap", vec!["question", "chapter_goal"]),
         ]);
+        if facts.contains_key("field_evidence") {
+            evidence.insert("terms", evidence["explanation"].clone());
+        }
         if m.experiment.is_some() {
             evidence.insert("example_input", vec!["experiment.input"]);
             evidence.insert("example_result", vec!["experiment.result"]);

@@ -20,6 +20,7 @@ mod prose;
 mod review_evidence;
 mod macro_evidence;
 mod local_facts;
+mod field_evidence;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
@@ -6665,25 +6666,32 @@ fn prepare_article(
         )));
     }
     let selected = outline_articles(&book.outline).find(|a| a.key == article);
-    if let Some(item) = selected.filter(|a| a.coverage.is_some()) {
+    if let Some(item) = selected.filter(|a| {
+        a.coverage.is_some() || field_evidence::may_read_table(&material)
+    }) {
         let raw = pinned_source_text(
             cwd,
             &book.revision,
             &item.source.path,
             MAX_TARGET_SOURCE_BYTES,
         )?;
-        if let Some(gap) =
-            review_calls::continuation(&raw, &item.source, &material.supporting_evidence)
-        {
-            facts.insert("continuation", gap);
+        if item.coverage.is_some() {
+            if let Some(gap) =
+                review_calls::continuation(&raw, &item.source, &material.supporting_evidence)
+            {
+                facts.insert("continuation", gap);
+            }
+            if let Some(origins) = article_batches::calculation_origins(cwd, &raw, &material) {
+                material.calculation_origins = Some(origins.clone());
+                facts.insert("calculation_origins", origins);
+            }
+            let mut budget = MAX_REVIEW_TAIL_BYTES;
+            if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {
+                facts.insert("local_call_context", calls);
+            }
         }
-        if let Some(origins) = article_batches::calculation_origins(cwd, &raw, &material) {
-            material.calculation_origins = Some(origins.clone());
-            facts.insert("calculation_origins", origins);
-        }
-        let mut budget = MAX_REVIEW_TAIL_BYTES;
-        if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {
-            facts.insert("local_call_context", calls);
+        if let Some(fields) = field_evidence::collect(cwd, &material, &raw) {
+            facts.insert("field_evidence", fields);
         }
     }
     let legacy = selected.and_then(legacy_check);
