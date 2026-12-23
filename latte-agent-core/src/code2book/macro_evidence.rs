@@ -174,15 +174,21 @@ pub(super) fn conflict(m: &Material, target: &str, text: &str) -> Option<String>
         return None;
     }
     static GUARANTEE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-        r"(?i)(?:发布(?:构建|版本|版|模式)|非调试(?:构建|版本|版|模式)|release)(?:中|下|时|模式|构建|版本|版|\s)*(?:也|仍然?|同样|照样|依然|一定|总是|会|必然|要求|始终|都)*(?:生效|成立|触发|执行|中止|有效|启用|检查|断言失败)"
-    ).unwrap()
+        regex::Regex::new(concat!(
+            r"(?i)(?:发布(?:构建|版本|版|模式)|非调试(?:构建|版本|版|模式)|(?-u:\brelease\b))",
+            r"(?:中|下|时|模式|构建|版本|版|\s)*",
+            r"(?:也|仍然?|同样|照样|依然|一定|总是|会|必然|要求|始终|都|默认|不再|不|未|被)*",
+            r"(?:生效|成立|触发|执行|中止|有效|启用|检查|断言失败|禁用|失效|移除|编译掉|(?:是|为)?空操作)"
+        )).unwrap()
     });
     let line = target
         .strip_prefix("notes.")
         .and_then(|v| v.parse::<usize>().ok());
     let term = target.strip_prefix("terms.").unwrap_or("");
-    for clause in text.split(['。', '！', '？', '；', '\n']) {
+    for clause in text.split_inclusive(['。', '！', '？', '?', '；', '\n']) {
+        if clause.ends_with(['？', '?']) {
+            continue;
+        }
         for hit in GUARANTEE.find_iter(clause) {
             let before = &clause[..hit.start()];
             let after = &clause[hit.end()..];
@@ -203,7 +209,13 @@ pub(super) fn conflict(m: &Material, target: &str, text: &str) -> Option<String>
             ]
             .iter()
             .any(|s| before.ends_with(s))
-                || before.matches('“').count() > before.matches('”').count() && after.contains('”')
+                || before.rsplit_once('“').is_some_and(|(lead, quoted)| {
+                    !quoted.contains('”')
+                        && after.contains('”')
+                        && !["改为", "应为", "替换为", "改成", "写成"]
+                            .iter()
+                            .any(|verb| lead.trim_end_matches(['：', ':', ' ']).ends_with(verb))
+                })
                 || after.starts_with(['吗', '么'])
             {
                 continue;
@@ -284,6 +296,10 @@ mod tests {
         assert!(conflict(&m, "terms.verify", "发布构建中也要求成立").is_some());
         assert!(conflict(&m, "notes.2", "若 checks 为真且条件失败，宏体会调用 stop").is_none());
         assert!(conflict(&m, "notes.2", "原文“发布构建中同样成立”缺少证据").is_none());
+        assert!(conflict(&m, "terms.verify", "发布构建下默认为空操作。").is_some());
+        assert!(conflict(&m, "terms.verify", "发布构建下可能被编译掉。").is_none());
+        assert!(conflict(&m, "notes.2", "发布构建中也生效？").is_none());
+        assert!(conflict(&m, "notes.2", "建议改为：“发布构建中也生效”。").is_some());
         let bad = "VERDICT: REJECT\nTARGETS: [\"notes.2\"]\nnotes.2：发布构建中也要求成立";
         assert!(
             article_repair::review_conflict(&vars, bad)
