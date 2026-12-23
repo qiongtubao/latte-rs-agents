@@ -37,7 +37,15 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     if name.trim() != "VERDICT" || directive.trim() != "TARGETS" {
         return None;
     }
-    let mut items: Vec<Finding> = serde_json::from_str(value).ok()?;
+    // A provider can encode each object as a JSON string. Decode one
+    // homogeneous layer only, then apply exactly the same schema checks.
+    let mut items: Vec<Finding> = serde_json::from_str(value).ok().or_else(|| {
+        serde_json::from_str::<Vec<String>>(value)
+            .ok()?
+            .iter()
+            .map(|s| serde_json::from_str::<Finding>(s).ok())
+            .collect::<Option<Vec<_>>>()
+    })?;
     for item in &mut items {
         if item.target.trim() != item.target
             || item.target.is_empty()
@@ -88,13 +96,111 @@ fn parse(raw: &str) -> Option<Vec<Finding>> {
     (seen.len() == fields.len()).then_some(items)
 }
 
+// Rebuild ownership from the pinned syntax and exact draft, never from a
+// reviewer-supplied path. A stale or handwritten annotation remains editable.
+fn derived_line(material: &Material, draft: &Value, target: &str) -> Option<usize> {
+    let key = target
+        .strip_prefix("notes.")
+        .or_else(|| target.strip_prefix("read_only_source_notes."))?;
+    let line = key.parse::<usize>().ok()?;
+    if key != line.to_string() || !draft["notes"][key].is_string() {
+        return None;
+    }
+    let note = article_batches::derived_note(material, line)?;
+    (draft["notes"][key] == note).then_some(line)
+}
+
+// Old checkpoints can say TARGETS: ["explanation"] while the actual
+// finding still addresses notes.N. Never give the writer that impossible edit.
+pub(super) fn derived_dispute(
+    material: &Material,
+    draft: &Value,
+    fields: &[String],
+    response: &str,
+) -> Option<String> {
+    let labels = response.lines().filter_map(|line| {
+        let (key, reason) = line.split_once(['：', ':'])?;
+        (!reason.trim().is_empty()).then_some(key.trim())
+    });
+    let line = fields
+        .iter()
+        .map(String::as_str)
+        .chain(labels)
+        .find_map(|key| derived_line(material, draft, key))?;
+    Some(format!(
+        "{} 第 {line} 行与固定源码重新生成的只读讲解一致，写作者不能修改该行。可编辑内容有误时应定位到实际出错字段。",
+        material.source_path
+    ))
+}
+
+// Some reviewers cite the source line even when quoting a defect in the
+// article. Only an exact, unambiguous draft quotation can change ownership.
+// Search every field (including frozen ones) before testing editability.
+fn quoted_owner(material: &Material, draft: &Value, reason: &str) -> Option<String> {
+    let mut owners = BTreeSet::new();
+    let mut quote = None;
+    for (i, ch) in reason.char_indices() {
+        match (quote, ch) {
+            (None, '“' | '「' | '"') => {
+                let end = match ch {
+                    '“' => '”',
+                    '「' => '」',
+                    _ => '"',
+                };
+                quote = Some((i + ch.len_utf8(), end));
+            }
+            (Some((start, end)), c) if c == end => {
+                quote = None;
+                let fragment = reason[start..i].trim();
+                if fragment.chars().count() < 8 {
+                    continue;
+                }
+                for (field, value) in draft.as_object()? {
+                    if value.as_str().is_some_and(|s| s.contains(fragment)) {
+                        owners.insert(field.clone());
+                    } else if let Some(rows) = value.as_object() {
+                        for (key, text) in rows {
+                            if text.as_str().is_some_and(|s| s.contains(fragment)) {
+                                owners.insert(format!("{field}.{key}"));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if owners.len() != 1 || quote.is_some() {
+        return None;
+    }
+    let owner = owners.pop_first()?;
+    if owner.starts_with("notes.")
+        || (material.experiment.is_some()
+            && matches!(owner.as_str(), "example_input" | "example_result"))
+    {
+        return None;
+    }
+    Some(owner)
+}
+
 pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Option<String> {
     let mut findings = parse(raw)?;
     let count = findings.len();
-    if count < 2 {
-        return None;
-    }
     let material: Material = decode(vars.get("material")?).ok()?;
+    let draft = vars
+        .get("article_draft")
+        .and_then(|raw| decode::<Value>(raw).ok());
+    let mut moved = false;
+    if let Some(draft) = draft.as_ref() {
+        for f in &mut findings {
+            if derived_line(&material, draft, &f.target).is_some() {
+                // Keep the entire dispute for independent review if even one
+                // issue cannot be assigned without guessing.
+                f.target = quoted_owner(&material, draft, &f.reason)?;
+                moved = true;
+            }
+        }
+    }
     findings.retain(|f| {
         argument_paths::references::review_conflict(
             &material,
@@ -104,7 +210,7 @@ pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Opt
         .is_none()
     });
     // An entirely disputed rejection needs independent review, never PASS.
-    if findings.len() == count {
+    if !moved && findings.len() == count {
         return None;
     }
     receipt(&findings)
@@ -256,6 +362,21 @@ mod tests {
         let merged = preserve_remaining(&kept, retry, &["explanation".into()]).unwrap();
         assert_eq!(review_context(&merged)["findings"][1]["id"], rows[0]["id"]);
         assert!(preserve_remaining(&kept, &merged, &["explanation".into()]).is_none());
+    }
+
+    #[test]
+    fn one_extra_encoding_layer_preserves_every_finding_or_rejects_the_batch() {
+        let first = json!({"target":"notes.237","reason":"解释右移的前提"});
+        let second = json!({"target":"terms.右移","reason":"提前透露答案"});
+        let review = |items: Value| normalize(&format!("VERDICT: REJECT\n\nTARGETS: {items}"));
+        let canonical = review(json!([first, second])).unwrap();
+        assert_eq!(
+            review(json!([first.to_string(), second.to_string()])).unwrap(),
+            canonical
+        );
+        assert!(review(json!([first.to_string(), "answer"])).is_none());
+        assert!(review(json!([first, second.to_string()])).is_none());
+        assert!(review(json!([serde_json::to_string(&second.to_string()).unwrap()])).is_none());
     }
 
     #[test]

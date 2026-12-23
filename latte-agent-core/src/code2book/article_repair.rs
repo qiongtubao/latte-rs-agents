@@ -130,12 +130,13 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
     if let Some(reason) = argument_paths::references::review_conflict(m, feedback, &fields) {
         return Err(reason);
     }
+    if let Some(reason) = article_findings::derived_dispute(m, draft, &fields, feedback) {
+        return Err(reason);
+    }
     let count = fields.len();
     fields.retain(|key| !note_line(key).is_some_and(|line| {
-        (m.comment_only_lines.contains(&line)
-            && draft["notes"].get(line.to_string()).is_none())
-            || article_batches::derived_note(m, line)
-                .is_some_and(|note| draft["notes"][line.to_string()] == note)
+        m.comment_only_lines.contains(&line)
+            && draft["notes"].get(line.to_string()).is_none()
     }));
     if fields.len() != count && !fields.iter().any(|key| key == "explanation") {
         fields.push("explanation".into());
@@ -310,11 +311,13 @@ pub(crate) fn review_conflict(
     if let Some(reason) = argument_paths::references::review_conflict(&material, response, &fields) {
         return Some(reason);
     }
+    let draft: Value = decode(vars.get("article_draft")?).ok()?;
+    if let Some(reason) = article_findings::derived_dispute(&material, &draft, &fields, response) {
+        return Some(reason);
+    }
     if !fields.iter().all(|key| note_line(key).is_some()) {
         return None;
     }
-    let draft: Value = decode(vars.get("article_draft")?).ok()?;
-    // Use the same routing as patch preparation for generated calculations.
     let fields = writable_targets(response, &material, &draft).ok()?;
     if fields.iter().any(|key| key == "explanation") || explanation_route(&fields, &material, &draft) {
         return None;

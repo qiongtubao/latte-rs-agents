@@ -841,10 +841,9 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert!(fixed.contains("局部指针变量 result"));
         let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
         draft.notes = BTreeMap::from([(2, fixed.clone()), (3, "调用 use 函数。".into())]);
-        let checked = article_repair::check_rejection(
+        assert!(article_repair::check_rejection(
             r#"TARGETS: ["notes.2","notes.3"]"#, &raw, &compact(&draft).unwrap(),
-        ).unwrap();
-        assert_eq!(article_repair::targets(&checked).unwrap(), ["notes.3", "explanation"]);
+        ).is_err());
         draft.notes.insert(2, "声明返回值寄存器 result。".into());
         assert!(article_contract::note_error(&batch.material, 2, &draft.notes[&2]).is_some());
         let signatures = signatures(&payload, &draft, step).unwrap();

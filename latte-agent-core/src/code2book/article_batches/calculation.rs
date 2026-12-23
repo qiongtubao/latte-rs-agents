@@ -425,19 +425,12 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             );
         }
         let text = compact(&draft).unwrap();
-        for (feedback, expected) in [
-            (r#"TARGETS: ["notes.43","notes.44"]"#, vec!["explanation"]),
-            (
-                r#"TARGETS: ["notes.42","notes.43"]"#,
-                vec!["notes.42", "explanation"],
-            ),
-            (
-                r#"TARGETS: ["notes.43","explanation"]"#,
-                vec!["explanation"],
-            ),
+        for feedback in [
+            r#"TARGETS: ["notes.43","notes.44"]"#,
+            r#"TARGETS: ["notes.42","notes.43"]"#,
+            r#"TARGETS: ["notes.43","explanation"]"#,
         ] {
-            let checked = article_repair::check_rejection(feedback, &raw, &text).unwrap();
-            assert_eq!(article_repair::targets(&checked).unwrap(), expected);
+            assert!(article_repair::check_rejection(feedback, &raw, &text).is_err());
         }
         let note = draft.notes[&43].clone();
         draft
@@ -502,12 +495,70 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             assert!(reason.contains(field), "{reason}");
         }
         m.code[2] = " >> 2;".into();
-        assert!(
-            derive(&m)
-                .unwrap()
-                .example(m.coverage.as_ref().unwrap())
-                .is_none()
+        assert!(derive(&m)
+            .unwrap()
+            .example(m.coverage.as_ref().unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn derived_arguments_never_become_prose_edits_on_review_or_resume() {
+        let mut m = material();
+        m.code.insert(3, " send(ctx, buf,".into());
+        m.code.insert(4, "      &info[index], count);".into());
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let note = calculation_note(&m, 46).unwrap();
+        assert!(note.contains("第 4 个实参"));
+        draft.notes.insert(46, note);
+        vars.insert("material".into(), compact(&m).unwrap());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let raw =
+            "VERDICT: REJECT\nTARGETS: [\"notes.46\"]\nnotes.46：没有声明，不能确认第四个实参";
+        for rejection in [
+            raw.to_owned(),
+            raw.replace("notes.46", "read_only_source_notes.46"),
+            raw.replacen("notes.46", "explanation", 1),
+        ] {
+            assert!(article_findings::filter_rejection(&vars, &rejection).is_none());
+            let conflict = article_repair::review_conflict(&vars, &rejection).unwrap();
+            assert!(conflict.contains("第 46 行"));
+            assert!(article_repair::check_rejection(
+                &rejection,
+                &vars["material"],
+                &vars["article_draft"]
+            )
+            .is_err());
+            assert!(article_repair::Repair::prepare(&vars, &rejection).is_err());
+        }
+        let mixed = format!(
+            "{}\nrecap：缺少边界条件",
+            raw.replace("\"]", "\",\"recap\"]")
         );
+        assert!(article_findings::filter_rejection(&vars, &mixed).is_none());
+        let quoted = mixed.replace(
+            "没有声明，不能确认第四个实参",
+            "“adjust 第 157 0行”行号有误",
+        );
+        draft.explanation = "更新发生在 adjust 第 157 0行。".into();
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let kept = article_findings::filter_rejection(&vars, &quoted).unwrap();
+        assert_eq!(
+            article_repair::targets(&kept).unwrap(),
+            ["explanation", "recap"]
+        );
+        assert!(kept.contains("缺少边界条件") && kept.contains("行号有误"));
+        assert!(!kept.contains("notes.46"));
+        assert!(article_repair::review_conflict(&vars, &kept).is_none());
+        let original = draft.recap.clone();
+        draft.recap = draft.explanation.clone();
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        assert!(article_findings::filter_rejection(&vars, &quoted).is_none());
+        draft.recap = original;
+        draft.notes.insert(46, "尚未核对的手写说明".into());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        assert!(article_findings::filter_rejection(&vars, &quoted).is_none());
+        assert!(article_repair::review_conflict(&vars, raw).is_none());
     }
 
     #[test]

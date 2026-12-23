@@ -18562,7 +18562,7 @@ async fn run_workflow_serial(
                             if let Some(filtered) = crate::code2book::article_findings::filter_rejection(&step_vars, &response) {
                                 response = filtered;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
-                                    message: "审阅意见中有与源码证据冲突的条目，保留其余待修问题".into(),
+                                    message: "已根据固定源码和原文核对审阅意见，更新待修字段".into(),
                                 });
                             }
                         }
