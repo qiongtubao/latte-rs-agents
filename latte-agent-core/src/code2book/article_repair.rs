@@ -230,6 +230,9 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
             if whole_terms {
                 return Err("terms 与单个术语不能同时修订，请只选择一种范围".into());
             }
+            if generated_target(key, material, draft) {
+                return Err(format!("{key} 的右移位数释义由源码生成，不能单独修改"));
+            }
             // The suffix is one literal dictionary key, even when it contains dots.
             if !term.is_empty() && draft["terms"][term].is_string() {
                 continue;
@@ -277,6 +280,11 @@ pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) 
 }
 
 fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
+    if let Some(term) = key.strip_prefix("terms.") {
+        return article_batches::ShiftTerm::derive_for(m).is_some_and(|fixed| {
+            fixed.definition(term).is_some_and(|s| draft["terms"][term] == s)
+        });
+    }
     note_line(key).is_some_and(|line| {
         article_contract::ArticleContract::fixed_note(m, line, &draft["notes"][line.to_string()])
     })
@@ -415,7 +423,7 @@ pub(super) fn check_rejection(
     }
     fields.retain(|key| !generated_target(key, &m, &before));
     if fields.is_empty() {
-        return Err("拒绝仅指向自动生成的调用顺序，无法提交给写作者".into());
+        return Err("拒绝仅指向源码生成的只读字段，无法提交给写作者".into());
     }
     if fields == targets(response)? {
         check_targets(&fields, &m, &before)?;
@@ -1160,6 +1168,15 @@ impl Repair {
                     .join("，"),
                 issues: conflicts,
             });
+        }
+        if next["terms"] != self.before["terms"] {
+            if let Some(fixed) = article_batches::ShiftTerm::derive_for(&self.material) {
+                for (key, old) in self.before["terms"].as_object().into_iter().flatten() {
+                    if fixed.definition(key).is_some_and(|s| old == s) && next["terms"][key] != *old {
+                        return Err(format!("请保留由源码生成的术语 {key} 及释义").into());
+                    }
+                }
+            }
         }
         let text = compact(&next)?;
         if !self.rejected_drafts.is_empty()

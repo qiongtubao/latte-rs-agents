@@ -339,13 +339,114 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
     None
 }
 
+// A paired update identifies a mutable shift count, never its trajectory.
+// Only own the standalone field, not a path, indexed expression or joint term.
+pub(in crate::code2book) struct ShiftTerm {
+    field: String,
+    meaning: String,
+}
+
+impl ShiftTerm {
+    pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
+        let pairs = m.calculation_origins.as_ref()?["branch_updates"].as_array()?;
+        let calc = derive(m)?;
+        let [left, field] = calc.dynamic?;
+        if calc.op != ">>" || left == field || field == calc.name
+            || !pairs.iter().any(|pair| pair["field"] == field)
+        {
+            return None;
+        }
+        let meaning = format!(
+            "计算 {} 时读取的右移位数。它决定把左操作数向右移多少位。源码中有增加和减少该位数的不同分支，本次取值取决于读取时的状态。",
+            calc.name
+        );
+        Some(Self { field, meaning })
+    }
+
+    pub(in crate::code2book) fn definition(&self, key: &str) -> Option<&str> {
+        let suffix = key.trim().strip_prefix(&self.field)?.trim();
+        if !suffix.is_empty() {
+            let label = suffix.strip_prefix('（').and_then(|s| s.strip_suffix('）'))
+                .or_else(|| suffix.strip_prefix('(')?.strip_suffix(')'))?;
+            if label.is_empty() || !label.chars().all(|c| ('一'..='鿿').contains(&c)) {
+                return None;
+            }
+        }
+        Some(&self.meaning)
+    }
+
+    pub(super) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {
+        if let Some(term) = Self::derive_for(m) {
+            for (key, value) in terms {
+                if let Some(meaning) = term.definition(key) {
+                    *value = meaning.to_owned();
+                }
+            }
+        }
+    }
+}
+
+// A branch pair proves possible updates, not a sequence of executions.
+// Require a repeated outcome and bind it to this computation. Leave worked
+// examples and explicit changes in the shift distance to the formula checks.
+fn repeated_shift_claim(sentence: &str, term: Option<&str>, field: &str, result: &str) -> bool {
+    use crate::learn_cite::contains_word;
+    use std::sync::LazyLock;
+    static TREND: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:逐次|逐轮|逐步|每次|每轮|连续|反复)(?:都|会|就|再|自动|地|而|将|[0-9一二三四五六七八九十]+次)*(?:减半|翻倍|加倍)").unwrap()
+    });
+    let named = |s: &str| contains_word(s, field) || contains_word(s, result);
+    if !named(sentence) && !term.is_some_and(named) {
+        return false;
+    }
+    for hit in TREND.find_iter(sentence) {
+        let prefix = &sentence[..hit.start()];
+        let scope = prefix.rsplit('但').next().unwrap_or(prefix);
+        if [
+            "并非",
+            "不是",
+            "不能",
+            "不会",
+            "未必",
+            "不一定",
+            "可能",
+            "是否",
+            "误以为",
+            "假设",
+            "如果",
+            "若",
+            "例如",
+            "举例",
+            "每增加",
+            "每减少",
+            "加一",
+            "减一",
+            "加 1",
+            "减 1",
+        ]
+        .iter()
+        .any(|marker| scope.contains(marker))
+        {
+            continue;
+        }
+        let clause = scope.rsplit(['，', ',']).next().unwrap_or_default();
+        if named(clause)
+            || ((term.is_some_and(named) || named(scope))
+                && !clause.bytes().any(|c| c.is_ascii_alphabetic() || c == b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // A minimum shift is not a minimum result. Scope the check to a named
 // dynamic result and a source-backed, mutable right operand. A post-write
 // bound alone never establishes the value read by the caller.
 fn shift_boundary(m: &Material, term: Option<&str>, text: &str) -> Option<&'static str> {
     use crate::learn_cite::contains_word;
     use std::sync::LazyLock;
-    if !["至少", "不低于", "编译时", "编译期"].iter().any(|s| text.contains(s)) {
+    if !["至少", "不低于", "编译时", "编译期", "减半", "翻倍", "加倍"].iter().any(|s| text.contains(s)) {
         return None;
     }
     let origins = m.calculation_origins.as_ref()?;
@@ -362,6 +463,9 @@ fn shift_boundary(m: &Material, term: Option<&str>, text: &str) -> Option<&'stat
     });
     for sentence in text.split_inclusive(['。', '！', '？', '?', '；', ';', '\n']) {
         if sentence.ends_with(['？', '?']) { continue; }
+        if repeated_shift_claim(sentence, term, field, &calc.name) {
+            return Some("右移位数在不同分支中既可能增加也可能减少，不能据此推断结果会连续减半或翻倍。请说明本次计算中该字段的用途，或明确给出假设的操作数变化。");
+        }
         for clause in sentence.split(['，', ',']) {
             if ["并非", "不是", "不能", "不一定", "误以为", "是否", "假设", "如果", "若"]
                 .iter().any(|s| clause.contains(s)) {
@@ -731,6 +835,65 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             .contains("左移"));
         m.code[2] = " * cfg->order;".into();
         assert!(numeric_conflict(&m, None, claim).is_none());
+    }
+
+    #[test]
+    fn shift_definition_is_stable_across_rewording_and_protected_during_repair() {
+        let mut m = material();
+        m.code[1] = " unsigned count = capacity(&table[index])".into();
+        m.code[2] = " >> cfg->order[index];".into();
+        m.calculation_origins = Some(json!({"branch_updates":[{"field":"order"}]}));
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let key = "order（指数）";
+        draft.terms.insert(key.into(), "随补货次数调整的指数".into());
+        draft.terms.insert("order[index]".into(), "单独说明索引".into());
+        ShiftTerm::bind(&m, &mut draft.terms);
+        assert!(draft.terms[key].contains("计算 count 时读取的右移位数"));
+        assert_eq!(draft.terms["order[index]"], "单独说明索引");
+        let first = draft.terms.clone();
+        draft.terms.insert(key.into(), "随连续成功而逐次减半".into());
+        ShiftTerm::bind(&m, &mut draft.terms);
+        assert_eq!(first, draft.terms);
+        let mut input = json!(m);
+        input["calculation_origins"] = json!(m.calculation_origins);
+        vars.insert("material".into(), compact(&input).unwrap());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let leaf = "VERDICT: REJECT\nTARGETS: [\"terms.order（指数）\"]";
+        assert!(article_repair::check_rejection(leaf, &vars["material"], &vars["article_draft"]).is_err());
+        let repair = article_repair::Repair::prepare(&vars, "VERDICT: REJECT\nTARGETS: [\"terms\"]").unwrap().unwrap();
+        let patch = json!({"base":repair.binding().base,"changes":[{"target":"terms","value":{"other":"替换"}}]});
+        assert!(repair.apply_checked(&patch.to_string()).unwrap_err().message.contains("保留"));
+    }
+
+    #[test]
+    fn opposing_updates_do_not_prove_a_sequence_of_results() {
+        let mut m = material();
+        m.code[1] = " unsigned count = capacity(&table[index])".into();
+        m.code[2] = " >> cfg->order[index];".into();
+        let bad = "每个货架的指数，让补货量随连续成功而逐次减半，用来控制缓存规模。";
+        assert!(numeric_conflict(&m, Some("order"), bad).is_none());
+        m.calculation_origins = Some(json!({"branch_updates":[{"field":"order"}]}));
+        assert!(numeric_conflict(&m, Some("order"), bad).is_some());
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft.terms.insert("order".into(), bad.into());
+        draft.explanation = format!("order 是{bad}");
+        let failure = article_contract::check_submission(&draft, &m).unwrap_err();
+        for field in ["terms.order", "explanation"] {
+            assert!(failure.rejection().contains(field), "{}", failure.rejection());
+        }
+        assert!(numeric_conflict(&m, None, "count 每轮都会翻倍。").is_some());
+        for ok in [
+            "如果容量不变且位数每次增加一位，结果逐次减半。",
+            "不能保证结果逐次减半。",
+            "结果会逐次减半吗？",
+            "other 每次翻倍。",
+            "位数越大，结果越小。",
+        ] {
+            assert!(numeric_conflict(&m, Some("order"), ok).is_none(), "{ok}");
+        }
+        assert!(numeric_conflict(&m, Some("other"), bad).is_none());
+        assert!(numeric_conflict(&m, None, "discount 每轮翻倍").is_none());
     }
 
     #[test]

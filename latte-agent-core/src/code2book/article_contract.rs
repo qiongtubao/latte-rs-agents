@@ -370,6 +370,9 @@ pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = macro_evidence::conflict(m, "", text) {
         return Some(reason);
     }
+    if let Some(reason) = calculation_steps::return_conflict(&m.calculation_steps, text) {
+        return Some(reason);
+    }
     if let Some(reason) = article_batches::guard_conflict(m, None, text) {
         return Some(reason);
     }
@@ -454,7 +457,11 @@ pub(super) fn check_body_prose(
     }
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
+        let fixed = article_batches::ShiftTerm::derive_for(material);
         for (term, meaning) in terms {
+            if fixed.as_ref().and_then(|t| t.definition(term)).is_some_and(|s| s != meaning) {
+                issues.add(&format!("terms.{term}"), "右移位数的释义由源码生成，请保留原定义");
+            }
             if let Some(error) = identifier_facts::conflict(material, term)
                 .or_else(|| macro_evidence::conflict(material, &format!("terms.{term}"), meaning))
                 .or_else(|| article_batches::guard_conflict(material, Some(term), meaning))

@@ -461,6 +461,86 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
     }
 }
 
+// Limit this to adjacent steps on the same path. An assertion in another
+// arm or a helper with a different return value cannot refute this claim.
+pub(super) fn return_conflict(guides: &[Guide], text: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    if guides.is_empty() || !text.contains("返回") {
+        return None;
+    }
+    static ASSERT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^调用 `assert\(\s*([a-zA-Z_]\w*)\s*(<|<=|>|>=)\s*([a-zA-Z_]\w*)\s*\)`$")
+            .unwrap()
+    });
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^a-zA-Z0-9_.>])([a-zA-Z_][a-zA-Z_0-9]*)\s*(>=|<=|<|>|大于等于|小于等于|大于|小于)\s*([a-zA-Z_][a-zA-Z_0-9]*)").unwrap()
+    });
+    for guide in guides {
+        for pair in guide.steps.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let Some(ret) = b
+                .action
+                .strip_prefix("返回 `")
+                .and_then(|s| s.strip_suffix('`'))
+            else {
+                continue;
+            };
+            if a.when != b.when
+                || !crate::learn_cite::contains_word(text, ret)
+                || guide.steps.iter().filter(|s| s.action == b.action).count() != 1
+            {
+                continue;
+            }
+            let Some(assertion) = ASSERT.captures(&a.action) else {
+                continue;
+            };
+            for sentence in text.split_inclusive(['。', '！', '？', '?', '；', ';', '\n']) {
+                if sentence.ends_with(['？', '?']) {
+                    continue;
+                }
+                let mut previous = "";
+                for clause in sentence.split(['，', ',']) {
+                    let prior = std::mem::replace(&mut previous, clause);
+                    let Some((before, after)) = clause.split_once("返回") else {
+                        continue;
+                    };
+                    if !after.trim_start().trim_start_matches('`').starts_with(ret)
+                        || !crate::learn_cite::contains_word(after, ret)
+                        || ["不", "并非", "错误", "误以为", "是否", "否则", "为假"]
+                            .iter()
+                            .any(|w| before.contains(w))
+                    {
+                        continue;
+                    }
+                    let condition = match before.trim() {
+                        "" | "直接" | "则" | "该函数" | "该函数直接" | "函数直接" => prior,
+                        _ => before,
+                    };
+                    if ["不", "并非", "错误", "误以为", "是否", "否则", "为假", "!("]
+                        .iter().any(|w| condition.contains(w)) {
+                        continue;
+                    }
+                    for claim in CLAIM.captures_iter(condition) {
+                        if claim[1] == assertion[1]
+                            && claim[3] == assertion[3]
+                            && matches!(
+                                (&assertion[2], &claim[2]),
+                                ("<", ">=" | "大于等于" | ">" | "大于")
+                                    | ("<=", ">" | "大于")
+                                    | (">", "<=" | "小于等于" | "<" | "小于")
+                                    | (">=", "<" | "小于")
+                            )
+                        {
+                            return Some(format!("{} 第 {} 行{}，第 {} 行才返回 {}。请核对返回路径，不能把与断言相反的条件写成返回前提。", guide.function, a.line, a.action, b.line, ret));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +556,21 @@ mod tests {
 
     fn guide(src: &str) -> Option<Guide> {
         derive("capacity", &json!({"start":50,"code":src}))
+    }
+
+    #[test]
+    fn return_requires_the_adjacent_assertion_on_the_same_path() {
+        let src = SOURCE.replace("unsigned v;", "if (n >= lo) { assert(n < hi); return cap; } unsigned v;");
+        let mut guides = [guide(&src).unwrap()];
+        for bad in ["对 n 大于等于 hi 的档位，该函数直接返回 cap", "n >= hi 时返回 cap"] {
+            assert!(return_conflict(&guides, bad).is_some());
+        }
+        for ok in ["n >= lo 时返回 cap", "n < hi 时返回 cap", "n >= hi 时返回 hi",
+            "n >= hi 时不会返回 cap", "n >= hi 时返回 cap 吗？", "bin >= hi 时返回 cap"] {
+            assert!(return_conflict(&guides, ok).is_none(), "{ok}");
+        }
+        guides[0].steps[1].when.clear();
+        assert!(return_conflict(&guides, "n >= hi 时返回 cap").is_none());
     }
 
     #[test]

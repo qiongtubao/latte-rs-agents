@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula};
+pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula, ShiftTerm};
 
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
@@ -619,12 +619,13 @@ impl Batch {
                 self.restored_example = true;
                 self.example = Some(example);
                 if previous.signatures["body"] == current["body"] {
-                    let body = Body {
+                    let mut body = Body {
                         terms: draft.terms,
                         explanation: draft.explanation,
                         self_check: draft.self_check,
                         answer: draft.answer,
                     };
+                    ShiftTerm::bind(&self.material, &mut body.terms);
                     match body.validate(&self.material, self.example.as_ref()) {
                         Ok(()) => self.body = Some(body),
                         Err(rejection)
@@ -808,6 +809,7 @@ impl Batch {
     }
 
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
+        ShiftTerm::bind(&self.material, &mut body.terms);
         self.bind_check(&mut body.self_check, &mut body.answer);
         body.validate(&self.material, self.example.as_ref())?;
         let mut next = self.clone();
@@ -890,6 +892,7 @@ impl Batch {
                 self_check: prose.self_check,
                 answer: prose.answer,
             };
+            ShiftTerm::bind(&self.material, &mut draft.terms);
             self.bind_check(&mut draft.self_check, &mut draft.answer);
             article_contract::check_submission(&draft, &self.material).map_err(article_repair::Failure::batch_rejection)?;
             return compact(&draft).map(Output::Complete).map_err(Into::into);
