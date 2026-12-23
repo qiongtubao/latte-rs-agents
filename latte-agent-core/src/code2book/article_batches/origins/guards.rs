@@ -20,6 +20,31 @@ fn update(code: &str) -> Option<(String, &'static str)> {
     Some((field.to_owned(), op))
 }
 
+// Keep legacy receipts readable during replay. New facts encode the
+// branch requirement separately from the verbatim source expression.
+fn branch(value: &Value) -> Option<(usize, bool, &str)> {
+    if let Some(old) = value.as_str() {
+        let (line, body) = old.split_once(' ')?;
+        let (kind, expr) = body.split_once(' ')?;
+        return match kind {
+            "if" | "unless" => Some((line.parse().ok()?, kind == "if", expr)),
+            _ => None,
+        };
+    }
+    let line = usize::try_from(value["line"].as_u64()?).ok()?;
+    if let Some(expr) = value["must_be_false"].as_str() {
+        return Some((line, false, expr));
+    }
+    Some((line, true, value["must_be_true"].as_str()?))
+}
+
+fn describe((line, required, expr): (usize, bool, &str)) -> String {
+    format!(
+        "第 {line} 行 {expr} 必须为{}",
+        if required { "真" } else { "假" }
+    )
+}
+
 pub(in crate::code2book) fn guard_conflict(
     m: &Material,
     term: Option<&str>,
@@ -69,11 +94,7 @@ pub(in crate::code2book) fn guard_conflict(
                     continue;
                 };
                 // A loop bound does not contradict "on every iteration".
-                if !guards
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|g| matches!(g.split_whitespace().nth(1), Some("if" | "unless")))
-                {
+                if !guards.iter().any(|g| branch(g).is_some()) {
                     continue;
                 }
                 let Some((field, direction)) = row["code"].as_str().and_then(update) else {
@@ -97,7 +118,8 @@ pub(in crate::code2book) fn guard_conflict(
                 }
                 let conditions = guards
                     .iter()
-                    .filter_map(Value::as_str)
+                    .filter_map(branch)
+                    .map(describe)
                     .collect::<Vec<_>>()
                     .join("，");
                 return Some(format!(
@@ -210,18 +232,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_guards_and_typed_guards_preserve_the_same_polarity() {
+        for (old, new) in [
+            (
+                "12 unless (value > 0)",
+                json!({"line":12,"must_be_false":"(value > 0)"}),
+            ),
+            ("15 if (ready)", json!({"line":15,"must_be_true":"(ready)"})),
+        ] {
+            assert_eq!(branch(&json!(old)), branch(&new));
+        }
+        assert!(branch(&json!({"line":9,"for":"i < n"})).is_none());
+    }
+
+    #[test]
     fn checks_direction_and_else_polarity_and_does_not_transfer_subjects() {
         let m = fixture();
         let check = |s| guard_conflict(&m, None, s);
         assert!(
             check("order 每次都会加一")
                 .unwrap()
-                .contains("2 if (active)")
+                .contains("第 2 行 (active) 必须为真")
         );
         assert!(
             check("order 总是自减")
                 .unwrap()
-                .contains("2 unless (active)")
+                .contains("第 2 行 (active) 必须为假")
         );
         assert!(
             check("根据 state->order[k] 计算结果；初始为 1，在每次回收时会被加一或减一。")

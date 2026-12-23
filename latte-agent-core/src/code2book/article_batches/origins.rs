@@ -87,12 +87,12 @@ fn guarded_write(src: &str, stmt: Node<'_>) -> Option<Value> {
                 let keyword = if parent.kind() == "if_statement"
                     && parent.child_by_field_name("alternative") == Some(child)
                 {
-                    "unless"
+                    "must_be_false"
                 } else {
                     match parent.kind() {
                         "for_statement" => "for",
                         "while_statement" => "while",
-                        _ => "if",
+                        _ => "must_be_true",
                     }
                 };
                 if let Some(condition) = parent.child_by_field_name("condition") {
@@ -102,12 +102,10 @@ fn guarded_write(src: &str, stmt: Node<'_>) -> Option<Value> {
                     {
                         return None;
                     }
-                    guards.push(format!(
-                        "{} {} {}",
-                        condition.start_position().row + 1,
-                        keyword,
-                        &src[condition.byte_range()]
-                    ));
+                    guards.push(json!({
+                        "line": condition.start_position().row + 1,
+                        (keyword): &src[condition.byte_range()]
+                    }));
                 }
             }
             "function_definition" => {
@@ -579,7 +577,11 @@ void reset(void) {
         assert_eq!(write["in"], "tune");
         assert_eq!(
             write["guards"],
-            json!(["1 unless (skip)", "1 if (active)", "1 if (slots > 1)"])
+            json!([
+                {"line":1, "must_be_false":"(skip)"},
+                {"line":1, "must_be_true":"(active)"},
+                {"line":1, "must_be_true":"(slots > 1)"}
+            ])
         );
     }
 
