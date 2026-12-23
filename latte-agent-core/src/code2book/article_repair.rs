@@ -449,6 +449,9 @@ impl Recheck {
         if self.remaining.is_empty() {
             return candidate;
         }
+        if let Some(merged) = article_findings::preserve_remaining(&self.original, &candidate, &self.remaining) {
+            return merged;
+        }
         let retained = crate::workflow::parse_verdict_field(&candidate, "VERDICT", &["REJECT"]).is_ok()
             && targets(&candidate).is_ok_and(|fields| self.remaining.iter().all(|k| fields.contains(k)));
         if retained { candidate } else { self.original }
@@ -627,7 +630,7 @@ impl ReviewBaseline {
         let (changed, retained): (Vec<_>, Vec<_>) = repair.scope.iter()
             .partition(|key| field(&repair.before, key) != field(&current, key));
         related.extend(retained.into_iter().cloned());
-        let mut context = json!({"changed":changed,"related":related,"previous_review":self.feedback});
+        let mut context = json!({"changed":changed,"related":related,"previous_review":article_findings::review_context(&self.feedback)});
         // The standard review template already contains the full current draft.
         if !prompt.contains(vars.get("article_draft")?) {
             let current_values: BTreeMap<_, _> = repair

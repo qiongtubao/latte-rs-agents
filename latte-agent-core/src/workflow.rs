@@ -18528,6 +18528,9 @@ async fn run_workflow_serial(
                     if wf.name == crate::code2book::ARTICLE_WORKFLOW
                         && step.output_key.as_deref() == Some("article_review")
                     {
+                        if let Some(canonical) = crate::code2book::article_findings::normalize(&response) {
+                            response = canonical;
+                        }
                         if let Some(check) = article_recheck.take() {
                             response = check.reconcile(response);
                         }

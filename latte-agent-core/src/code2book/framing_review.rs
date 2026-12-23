@@ -91,7 +91,7 @@ impl FramingReview {
         .ok()?;
         let numbered = article_repair::number_prompt_source(material, material)?;
         let prompt = format!(
-            "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n输出 VERDICT: PASS 或 VERDICT: REJECT。拒绝时另起一行用 TARGETS: 给出需改字段的 JSON 数组，每项独立一行，格式为“字段名：原文、证据和影响”。若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
+            "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n输出 VERDICT: PASS 或 VERDICT: REJECT。拒绝时另起一行用 TARGETS: [{{\"target\":\"recap\",\"reason\":\"原文、证据、影响和建议\"}}] 这样的单行 JSON 数组，每个问题一项，同一字段可有多项。若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
         );
         Some(Self {
             prompt,
