@@ -152,13 +152,8 @@ pub(super) fn derived_dispute(
     fields: &[String],
     response: &str,
 ) -> Option<String> {
-    if fields.iter().any(|k| k == "example_result") {
-        if let Some(proof) = article_batches::fixed_result(material, draft) {
-            return Some(format!("example_result 由引擎根据固定表达式生成，证据边界为 {proof}。若原文对条件或数值来源的说明有误，应定位到具体可编辑字段。"));
-        }
-    }
-    if fields.iter().any(|k| k == "example_input") && article_batches::fixed_input(material, draft) {
-        return Some("example_input 与固定的 coverage.condition 一致。请独立核查推演依据，保留有效问题并定位到可编辑的原文。".into());
+    if let Some(reason) = article_contract::ArticleContract::example_conflict(material, draft, fields) {
+        return Some(reason);
     }
     let labels = response.lines().filter_map(|line| {
         let (key, reason) = line.split_once(['：', ':'])?;
@@ -217,8 +212,7 @@ fn quoted_owner(material: &Material, draft: &Value, reason: &str) -> Option<Stri
     }
     let owner = owners.pop_first()?;
     if owner.starts_with("notes.")
-        || (material.experiment.is_some()
-            && matches!(owner.as_str(), "example_input" | "example_result"))
+        || article_contract::ArticleContract::example_conflict(material, draft, std::slice::from_ref(&owner)).is_some()
     {
         return None;
     }
@@ -252,14 +246,15 @@ pub(super) fn route_input(material: &Material, draft: &Value, raw: &str) -> Opti
 }
 
 fn retarget_input(material: &Material, draft: &Value, items: &mut [Finding]) -> bool {
-    if !items.iter().any(|f| f.target == "example_input")
-        || !article_batches::fixed_input(material, draft)
-    {
+    if !items.iter().any(|f| f.target == "example_input") {
         return false;
     }
+    let Some(target) = article_contract::ArticleContract::example_ownership(material, draft).input_route() else {
+        return false;
+    };
     for f in items {
         if f.target == "example_input" {
-            f.target = "example_reason".into();
+            f.target = target.into();
         }
     }
     true
@@ -285,7 +280,7 @@ pub(crate) fn filter_after_recheck(
         .get("article_draft")
         .and_then(|raw| decode::<Value>(raw).ok());
     let locked_result = findings.iter().any(|f| f.target == "example_result")
-        && draft.as_ref().is_some_and(|d| article_batches::fixed_result(&material, d).is_some());
+        && draft.as_ref().is_some_and(|d| article_contract::ArticleContract::example_ownership(&material, d).proof.is_some());
     let mut moved = false;
     if let Some(draft) = draft.as_ref() {
         moved = retarget_input(&material, draft, &mut findings);

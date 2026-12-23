@@ -316,6 +316,59 @@ mod tests {
         assert!(conflict(&m, wrong).is_none());
     }
     #[test]
+    fn address_assumptions_and_result_share_the_same_repair_boundary() {
+        use article_contract::{ArticleContract, Upstream};
+        let m = material();
+        let address = derive(&m).unwrap();
+        let facts = BTreeMap::from([("address_calculation", json!(address))]);
+        let mut snapshot = json!(m);
+        snapshot["article_contract"] = json!(ArticleContract::new(
+            "book/ch/take",
+            &m,
+            &facts,
+            Upstream::default(),
+            m.coverage.as_ref()
+        ));
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let (input, result, reason) = address.example(&m.coverage.as_ref().unwrap().condition);
+        draft["example_input"] = json!(input);
+        draft["example_result"] = json!(result);
+        draft["example_reason"] = json!(reason);
+        vars.insert("material".into(), snapshot.to_string());
+        vars.insert("article_draft".into(), draft.to_string());
+        let view: Value =
+            decode(&article_repair::separate_source_notes(&vars, &vars["article_draft"]).unwrap())
+                .unwrap();
+        let allowed = view["editable_targets"].as_array().unwrap();
+        assert!(!allowed.contains(&json!("example_input")));
+        assert!(!allowed.contains(&json!("example_result")));
+        let raw = article_findings::normalize(
+            "VERDICT: REJECT\nFIX: example_input | 说明假设的来源\nFIX: recap | 补充边界",
+        )
+        .unwrap();
+        let routed = article_findings::filter_rejection(&vars, &raw).unwrap();
+        assert_eq!(
+            article_repair::targets(&routed).unwrap(),
+            ["example_reason", "recap"]
+        );
+        assert_eq!(
+            article_repair::check_rejection(&raw, &vars["material"], &vars["article_draft"])
+                .unwrap(),
+            routed
+        );
+        let result =
+            article_findings::normalize("VERDICT: REJECT\nFIX: example_result | 改结果").unwrap();
+        assert!(article_repair::Repair::prepare(&vars, &result).is_err());
+        draft["example_input"] = json!("改用下标 2 推算。");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(article_findings::filter_rejection(&vars, &raw).is_none());
+        assert!(article_repair::Repair::prepare(&vars, &result)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn address_batch_does_not_delegate_example_or_boundary_arithmetic() {
         use article_batches::{Batch, Output};
         let m = material();

@@ -68,7 +68,7 @@ impl Calculation {
         Some(Conclusion::Exact { value })
     }
 
-    fn evidence(&self) -> Option<Value> {
+    pub(in crate::code2book::article_batches) fn evidence(&self) -> Option<Value> {
         let conclusion = self.conclusion()?;
         let boundary = match conclusion {
             Conclusion::Exact { .. } => "仅证明此处初始化的计算值，不证明执行过该路径。",
@@ -121,39 +121,6 @@ impl Calculation {
 
 pub(in crate::code2book) fn calculation_evidence(m: &Material) -> Option<Value> {
     derive(m)?.evidence()
-}
-
-// Never trust a model-supplied marker or freeze an author's own result.
-// Reconstruct ownership from the expression and exact generated text.
-pub(in crate::code2book) fn fixed_result(m: &Material, draft: &Value) -> Option<Value> {
-    let calc = derive(m)?;
-    let example = calc.example(m.coverage.as_ref()?)?;
-    if draft.get("example_result")?.as_str()? != example.example_result {
-        return None;
-    }
-    let mut proof = calc.evidence()?;
-    // Only the exact condition-only example is engine-owned. Fixed arguments,
-    // experiments, legacy contracts and author edits retain their own rules.
-    if let Some(contract) = &m.article_contract {
-        let evidence = &contract["evidence"];
-        if contract["version"] == 1
-            && contract["example_mode"] == "prediction"
-            && evidence["example_input"] == json!(["coverage.condition"])
-            && evidence["example_reason"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|k| k == "calculation_evidence"))
-            && draft["example_input"] == example.example_input
-            && draft["example_reason"].is_string()
-        {
-            proof["example_input"] =
-                json!({"source":"coverage.condition","explain_in":"example_reason"});
-        }
-    }
-    Some(proof)
-}
-
-pub(in crate::code2book) fn fixed_input(m: &Material, draft: &Value) -> bool {
-    fixed_result(m, draft).is_some_and(|proof| proof.get("example_input").is_some())
 }
 
 #[cfg(test)]
@@ -306,7 +273,7 @@ mod tests {
             .is_some());
         draft["example_result"] = json!("根据初始值推算 count=10。");
         vars.insert("article_draft".into(), draft.to_string());
-        assert!(fixed_result(&m, &draft).is_none());
+        assert!(article_contract::ArticleContract::example_ownership(&m, &draft).proof.is_none());
         assert!(article_repair::Repair::prepare(&vars, &only)
             .unwrap()
             .is_some());

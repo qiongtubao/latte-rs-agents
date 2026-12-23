@@ -280,7 +280,7 @@ fn runtime_name(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
 }
 
 mod proof;
-pub(in crate::code2book) use proof::{calculation_evidence, fixed_input, fixed_result};
+pub(in crate::code2book) use proof::calculation_evidence;
 
 // Require the result and both actual operands in one claim. A short field
 // name is an alias only when the pinned getter was proved to read it.

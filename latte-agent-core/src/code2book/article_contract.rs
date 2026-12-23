@@ -108,6 +108,121 @@ pub(super) struct ArticleContract<'a> {
     upstream: Upstream,
 }
 
+// Rebuild ownership from the pinned material and current draft. Do not
+// serialize permissions into receipts or accept them from the model.
+#[derive(Default)]
+pub(super) struct ExampleOwnership {
+    pub(super) input: Option<&'static str>,
+    pub(super) result: Option<&'static str>,
+    pub(super) proof: Option<Value>,
+}
+
+impl ExampleOwnership {
+    pub(super) fn input_route(&self) -> Option<&'static str> {
+        (self.input.is_some() && self.proof.is_some()).then_some("example_reason")
+    }
+
+    pub(super) fn source(&self, field: &str) -> Option<&'static str> {
+        match field {
+            "example_input" => self.input,
+            "example_result" => self.result,
+            _ => None,
+        }
+    }
+
+    pub(super) fn conflict(&self, fields: &[String]) -> Option<String> {
+        for field in fields {
+            if let Some(source) = self.source(field) {
+                let detail = self
+                    .proof
+                    .as_ref()
+                    .map(|p| format!("证据边界为 {p}。"))
+                    .unwrap_or_default();
+                return Some(format!("{field} 与 {source} 一致，不能直接改写。{detail}请独立核查依据，保留有效问题并定位到可编辑的原文。"));
+            }
+        }
+        None
+    }
+}
+
+impl ArticleContract<'_> {
+    pub(super) fn example_ownership(m: &Material, draft: &Value) -> ExampleOwnership {
+        if let Some(record) = &m.experiment {
+            return ExampleOwnership {
+                input: (draft["example_input"] == record.input).then_some("experiment.input"),
+                result: (draft["example_result"] == record.result).then_some("experiment.result"),
+                proof: None,
+            };
+        }
+        use article_batches::{ExampleBasis, GeneratedExample};
+        let Some(GeneratedExample { example, basis }) = article_batches::generated_example(m)
+        else {
+            return ExampleOwnership::default();
+        };
+        let matching_input = draft["example_input"] == example.example_input;
+        // An address result depends on the hypothetical index, base and stride.
+        // Never lock B + S when the writer has changed those assumptions.
+        if draft["example_result"] != example.example_result {
+            return ExampleOwnership::default();
+        }
+        let address = matches!(basis, ExampleBasis::Address(_));
+        let (source, input_key, mut proof) = match basis {
+            ExampleBasis::Address(facts) => {
+                ("address_calculation", "address_calculation", json!(facts))
+            }
+            ExampleBasis::Calculation(proof) => {
+                ("calculation_evidence", "coverage.condition", proof)
+            }
+        };
+        let owns_input = matching_input
+            && draft["example_reason"].is_string()
+            && m.article_contract.as_ref().is_some_and(|contract| {
+                let evidence = &contract["evidence"];
+                contract["version"] == 1
+                    && contract["example_mode"] == "prediction"
+                    && (evidence["example_input"] == json!(["coverage.condition"])
+                        || (address
+                            && evidence["example_input"]
+                                == json!(["coverage.condition", "address_calculation"])))
+                    && evidence["example_reason"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|k| k == source))
+            });
+        if address && !owns_input {
+            return ExampleOwnership::default();
+        }
+        let input = owns_input.then_some(input_key);
+        if let Some(key) = input {
+            proof["example_input"] = json!({"source":key,"explain_in":"example_reason"});
+        }
+        ExampleOwnership {
+            input,
+            result: Some(source),
+            proof: Some(proof),
+        }
+    }
+
+    pub(super) fn fixed_note(m: &Material, line: usize, value: &Value) -> bool {
+        value
+            .as_str()
+            .is_some_and(|text| review_calls::call_note(m, line).as_deref() == Some(text))
+    }
+
+    pub(super) fn example_conflict(
+        m: &Material,
+        draft: &Value,
+        fields: &[String],
+    ) -> Option<String> {
+        if !fields
+            .iter()
+            .any(|f| matches!(f.as_str(), "example_input" | "example_result"))
+        {
+            return None;
+        }
+        Self::example_ownership(m, draft).conflict(fields)
+    }
+}
+
 // Only skip verified comment-only lines. A range can start in a block
 // comment, so parsing a standalone excerpt would classify it incorrectly.
 pub(super) fn comment_only_lines(m: &Material, raw: &str) -> BTreeSet<usize> {
@@ -184,7 +299,11 @@ impl<'a> ArticleContract<'a> {
             evidence.insert("example_result", vec!["experiment.result"]);
         } else {
             if coverage.is_some() {
-                evidence.insert("example_input", vec!["coverage.condition"]);
+                let mut input = vec!["coverage.condition"];
+                if facts.contains_key("address_calculation") {
+                    input.push("address_calculation");
+                }
+                evidence.insert("example_input", input);
                 // A prediction combines a source expression with an observation
                 // plan. Only a measured result is bound solely to a recorded value.
                 let mut result = vec!["code", "coverage.observe"];
@@ -565,6 +684,46 @@ mod tests {
             measured["evidence"]["example_input"],
             json!(["experiment.input"])
         );
+    }
+
+    #[test]
+    fn measured_fields_are_read_only_only_while_matching_the_record() {
+        let mut m = material();
+        m.experiment = Some(
+            serde_json::from_value(json!({
+                "article":"book/ch/alloc","revision":"abc","probe_sha256":"a".repeat(64),
+                "input":"1","result":"64"
+            }))
+            .unwrap(),
+        );
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["notes"] = json!({});
+        draft["example_input"] = json!("1");
+        draft["example_result"] = json!("64");
+        vars.insert("material".into(), compact(&m).unwrap());
+        vars.insert("article_draft".into(), draft.to_string());
+        let raw = &vars["article_draft"];
+        let view: Value =
+            decode(&article_repair::separate_source_notes(&vars, raw).unwrap()).unwrap();
+        let allowed = view["editable_targets"].as_array().unwrap();
+        for field in ["example_input", "example_result"] {
+            assert!(!allowed.contains(&json!(field)));
+            let review = article_findings::normalize(&format!(
+                "VERDICT: REJECT\nFIX: {field} | 改成另一个值"
+            ))
+            .unwrap();
+            assert!(article_repair::review_conflict(&vars, &review).is_some());
+            assert!(article_findings::filter_rejection(&vars, &review).is_none());
+            assert!(article_repair::Repair::prepare(&vars, &review).is_err());
+        }
+        assert!(allowed.contains(&json!("example_reason")));
+        draft["example_result"] = json!("65");
+        let o = ArticleContract::example_ownership(&m, &draft);
+        assert!(o.input.is_some() && o.result.is_none());
+        m.experiment = None;
+        let ordinary = ArticleContract::example_ownership(&m, &draft);
+        assert!(ordinary.input.is_none() && ordinary.result.is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_evidence, fixed_input, fixed_result, numeric_conflict};
+pub(super) use calculation::{calculation_evidence, numeric_conflict};
 
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
@@ -46,11 +46,42 @@ struct Note {
 
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct Example {
-    example_input: String,
-    example_result: String,
+pub(super) struct Example {
+    pub(super) example_input: String,
+    pub(super) example_result: String,
     #[serde(deserialize_with = "read_paragraph")]
     example_reason: String,
+}
+
+pub(super) enum ExampleBasis {
+    Address(address::Address),
+    Calculation(Value),
+}
+
+pub(super) struct GeneratedExample {
+    pub(super) example: Example,
+    pub(super) basis: ExampleBasis,
+}
+
+// Use the same generator and precedence at write time and on replay.
+pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
+    let coverage = m.coverage.as_ref()?;
+    if let Some(address) = address::derive(m) {
+        let (example_input, example_result, example_reason) = address.example(&coverage.condition);
+        return Some(GeneratedExample {
+            example: Example {
+                example_input,
+                example_result,
+                example_reason,
+            },
+            basis: ExampleBasis::Address(address),
+        });
+    }
+    let calc = calculation::derive(m)?;
+    Some(GeneratedExample {
+        example: calc.example(coverage)?,
+        basis: ExampleBasis::Calculation(calc.evidence()?),
+    })
 }
 
 // Only normalize newly generated narrative fields. Experiment inputs,
@@ -910,14 +941,9 @@ impl Batch {
         if self.example.is_some() || !self.pending().is_empty() {
             return;
         }
-        let Some(coverage) = &self.material.coverage else { return };
-        let example = if let Some(address) = address::derive(&self.material) {
-            let (example_input, example_result, example_reason) = address.example(&coverage.condition);
-            Some(Example { example_input, example_result, example_reason })
-        } else {
-            calculation::derive(&self.material).and_then(|calc| calc.example(coverage))
-        };
-        self.example = example.filter(|e| self.validate_example(e).is_ok());
+        self.example = generated_example(&self.material)
+            .map(|generated| generated.example)
+            .filter(|e| self.validate_example(e).is_ok());
     }
 }
 

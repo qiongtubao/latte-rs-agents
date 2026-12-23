@@ -28,11 +28,11 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
     let fixed: BTreeMap<_, _> = draft.get("notes")?.as_object()?.iter()
         .filter_map(|(key, value)| {
             let line = key.parse::<usize>().ok().filter(|n| n.to_string() == *key)?;
-            (review_calls::call_note(&m, line)? == value.as_str()?).then(|| (key.clone(), true))
+            article_contract::ArticleContract::fixed_note(&m, line, value).then(|| (key.clone(), true))
         })
         .collect();
-    let fixed_result = article_batches::fixed_result(&m, &draft);
-    if fixed.is_empty() && fixed_result.is_none() {
+    let ownership = article_contract::ArticleContract::example_ownership(&m, &draft);
+    if fixed.is_empty() && ownership.input.is_none() && ownership.result.is_none() {
         return None;
     }
     let mut editable = Vec::new();
@@ -42,11 +42,25 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
                 .filter(|key| field != "notes" || !fixed.contains_key(*key))
                 .map(|key| format!("{field}.{key}")));
         }
-        if check_targets(std::slice::from_ref(field), &m, &draft).is_ok() {
+        let writable = match field.as_str() {
+            "example_input" | "example_result" => ownership.source(field).is_none(),
+            _ => check_targets(std::slice::from_ref(field), &m, &draft).is_ok(),
+        };
+        if writable {
             editable.push(field.clone());
         }
     }
-    if let Some(proof) = fixed_result {
+    if ownership.input.is_some() || ownership.result.is_some() {
+        let mut sources = BTreeMap::new();
+        if let Some(key) = ownership.input {
+            sources.insert("example_input", key);
+        }
+        if let Some(key) = ownership.result {
+            sources.insert("example_result", key);
+        }
+        draft["read_only_example_fields"] = json!(sources);
+    }
+    if let Some(proof) = ownership.proof {
         draft["read_only_calculation"] = proof;
     }
     draft["editable_targets"] = json!(editable);
@@ -207,13 +221,8 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
 }
 
 fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Result<(), String> {
-    if fields.iter().any(|key| key == "example_input") && article_batches::fixed_input(material, draft) {
-        return Err("示例输入来自固定观察条件，请在推演依据中说明读数来源。".into());
-    }
-    if fields.iter().any(|key| key == "example_result")
-        && article_batches::fixed_result(material, draft).is_some()
-    {
-        return Err("示例结果与固定源码推导一致，不能直接改写。请核对可编辑的推演依据。".into());
+    if let Some(reason) = article_contract::ArticleContract::example_conflict(material, draft, fields) {
+        return Err(reason);
     }
     let whole_terms = fields.iter().any(|key| key == "terms");
     for key in fields {
@@ -250,17 +259,6 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
                 | "answer"
                 | "terms"
         ) {
-            if material
-                .experiment
-                .as_ref()
-                .is_some_and(|e| match key.as_str() {
-                    "example_input" => draft[key] == e.input,
-                    "example_result" => draft[key] == e.result,
-                    _ => false,
-                })
-            {
-                return Err("实测输入输出为固定值，请修改推演或解释".into());
-            }
             continue;
         }
         return Err(format!("无法定位待修字段 {key}，源码讲解用 notes.绝对行号"));
@@ -280,7 +278,7 @@ pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) 
 
 fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
     note_line(key).is_some_and(|line| {
-        review_calls::call_note(m, line).is_some_and(|s| draft["notes"][line.to_string()] == s)
+        article_contract::ArticleContract::fixed_note(m, line, &draft["notes"][line.to_string()])
     })
 }
 
