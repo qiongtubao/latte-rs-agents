@@ -382,6 +382,58 @@ fn shift_boundary(m: &Material, term: Option<&str>, text: &str) -> Option<&'stat
     None
 }
 
+// An assignment in a named function is evidence of a write site, not a
+// measurement. Only exempt that exact occurrence, never the whole sentence.
+fn cites_member_write(m: &Material, sentence: &str, hit: &regex::Captures<'_>) -> bool {
+    let Some(rows) = m
+        .calculation_origins
+        .as_ref()
+        .and_then(|facts| facts["member_writes"].as_array())
+    else {
+        return false;
+    };
+    let start = hit.get(1).unwrap().start();
+    let end = hit.get(0).unwrap().end();
+    let prefix = sentence[..start]
+        .rsplit(['，', ',', ';'])
+        .next()
+        .unwrap_or_default();
+    if !["写入", "赋值", "初始化"]
+        .iter()
+        .any(|marker| prefix.contains(marker))
+        || prefix.contains("读取")
+        || prefix.trim_end().ends_with(['.', '>'])
+        || !sentence[end..]
+            .trim_start()
+            .chars()
+            .next()
+            .is_none_or(|ch| matches!(ch, '，' | ',' | ';' | '`' | '”' | '」' | '）' | ')'))
+    {
+        return false;
+    }
+    let assignment = sentence[start..end].split_whitespace().collect::<String>();
+    if !assignment.contains('=') {
+        return false;
+    }
+    let matches = rows.iter().filter(|row| {
+        let (Some(owner), Some(code)) = (row["in"].as_str(), row["code"].as_str()) else {
+            return false;
+        };
+        if !crate::learn_cite::contains_word(prefix, owner) {
+            return false;
+        }
+        let code = code.split_whitespace().collect::<String>();
+        let Some(lhs) = code
+            .strip_suffix(';')
+            .and_then(|s| s.strip_suffix(&assignment))
+        else {
+            return false;
+        };
+        lhs.ends_with("->") || lhs.ends_with('.')
+    });
+    matches.take(2).count() == 1
+}
+
 pub(in crate::code2book) fn numeric_conflict(
     m: &Material,
     term: Option<&str>,
@@ -449,6 +501,7 @@ pub(in crate::code2book) fn numeric_conflict(
                     part.split_once('时').is_some_and(|(before,after)|
                         before.chars().count() <= 32 && !after.starts_with(['间','长','刻'])));
             names.contains(&&hit[1])
+                && !cites_member_write(m, sentence, &hit)
                 && !conditional
                 && !suffix.starts_with(['时', '则'])
                 && !["假设", "假定", "如果", "若", "举例", "例如"]
@@ -702,6 +755,29 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         m.code[2] = " << cfg->order[index];".into();
         assert!(calculation_evidence(&m).unwrap().get("result_bound").is_none());
         assert!(numeric_conflict(&m, None, bad).is_none());
+    }
+
+    #[test]
+    fn pinned_assignment_is_not_a_runtime_reading() {
+        let mut m = material();
+        m.code[1] = " unsigned count = capacity(&table[index])".into();
+        m.code[2] = " >> cfg->order[index];".into();
+        let write = "B 的初始写入是 setup 在 i < size 时把 order[i] = 1";
+        assert!(numeric_conflict(&m, None, write).is_some());
+        m.calculation_origins = Some(json!({"member_writes":[
+            {"in":"setup","code":"cfg->order[i] = 1;","start":17}
+        ]}));
+        assert!(numeric_conflict(&m, None, write).is_none());
+        for bad in [
+            write.replace("setup", "reset"),
+            write.replace("[i]", "[index]"),
+            write.replace("= 1", "= 10"),
+            write.replace("= 1", "= 1 + 1"),
+            write.replace("初始写入", "本次读取"),
+            format!("{write}，所以 order[index] = 1"),
+        ] {
+            assert!(numeric_conflict(&m, None, &bad).is_some(), "{bad}");
+        }
     }
 
     #[test]

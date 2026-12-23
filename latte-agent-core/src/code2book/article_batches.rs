@@ -752,9 +752,9 @@ impl Batch {
                 );
             }
             let example_context = json!({
-                "输入": example.example_input,
-                "结果": example.example_result,
-                "解释": example.example_reason,
+                "example_input": example.example_input,
+                "example_result": example.example_result,
+                "example_reason": example.example_reason,
             });
             if let Some((question, answer)) = self.example_check() {
                 return format!(

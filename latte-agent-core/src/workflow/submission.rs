@@ -436,6 +436,9 @@ impl Session {
         }
         let mut note = json!({"status":"needs_correction","errors":output_excerpt(&error,2000),"draft":output_excerpt(&draft.text,8000)});
         self.describe_correction(&mut note, &error);
+        if let Some(message) = self.text_correction(&mut note) {
+            return Some(format!("\n{message}"));
+        }
         if self.article_binding.is_some() {
             return Some(format!("\n上次候选未通过校验，按 changes 格式修订。\n{note}"));
         }
@@ -651,6 +654,56 @@ impl Session {
         result
     }
 
+    // The target comes only from the last rejected candidate. Structural
+    // values, schema-defined outputs and ambiguous corrections stay typed.
+    fn article_text_path(&self) -> Option<&str> {
+        if self.step.output_key.as_deref() != Some("article_draft")
+            || self.validator.is_some()
+            || self.extra.is_none()
+        {
+            return None;
+        }
+        let paths = self.candidate.article_scope()?;
+        let path = paths.first()?;
+        (paths.len() == 1 && self.candidate.value.as_ref()?.pointer(path)?.is_string())
+            .then_some(path.as_str())
+    }
+
+    fn article_text_update(&self, text: &str, native: bool) -> Option<Value> {
+        let path = self.article_text_path()?;
+        let body = text.trim();
+        let value = if body.starts_with('"') {
+            serde_json::from_str::<String>(body).ok()?
+        } else if body.starts_with('{') {
+            // Accept only a single transport label. These legacy echoes
+            // cannot select a destination or carry revision metadata.
+            #[derive(Deserialize)]
+            enum Text {
+                #[serde(rename = "output", alias = "update_example")]
+                Output(String),
+                #[serde(rename = "解释")]
+                Explanation(String),
+            }
+            match serde_json::from_str::<Text>(body).ok()? {
+                Text::Output(value) => value,
+                Text::Explanation(value) if path == "/explanation" => value,
+                Text::Explanation(_) => return None,
+            }
+        } else if native && !body.starts_with(['{', '[', '`']) {
+            body.to_owned()
+        } else {
+            return None;
+        };
+        Some(json!({"revision": self.candidate.revision, "replace": {(path): value}}))
+    }
+
+    fn text_correction(&self, feedback: &mut Value) -> Option<String> {
+        self.article_text_path()?;
+        feedback.as_object_mut()?.remove("update_example");
+        feedback["replace_rule"] = json!("仅提交一个 JSON 字符串。目标字段由引擎绑定，其余内容保持不变。");
+        Some(format!("本次只修订一处文本，返回修订后的完整内容。\n{feedback}"))
+    }
+
     fn evaluate(&mut self, raw: &str, native: bool) -> Result<String, String> {
         let mut text = if native && self.validator.is_none() {
             self.decode(raw)?
@@ -699,10 +752,11 @@ impl Session {
             })
             .flatten()
             .filter(|o| o.as_object().is_some_and(|o| o.len() == 1));
+        let bound = self.article_text_update(&text, native);
         let patch = update.as_ref().and_then(|o| {
             o.get("$workflow_update")
                 .or_else(|| o.get("workflow_update").filter(|_| batch_update))
-        });
+        }).or(bound.as_ref());
         if let Some(patch) = patch {
             let replaced = self.candidate.replace(patch)?;
             surrounding = self.candidate.surrounding.clone();
@@ -926,6 +980,9 @@ impl Session {
             feedback["pending_correction"] = json!(self.article_error);
         }
         self.describe_correction(&mut feedback, error);
+        if let Some(message) = self.text_correction(&mut feedback) {
+            return Some(message);
+        }
         if self.article_binding.is_some() {
             return Some(format!("上次补丁未通过验收，仍按 changes 格式修订。\n{feedback}"));
         }
@@ -968,6 +1025,7 @@ mod tests {
             }));
             let error = s.submit(r#"{"terms":{"a":"bad","b":"bad","c":"keep"}}"#, false).unwrap_err();
             assert!(s.retry(&error).is_some());
+            assert!(s.article_text_path().is_none());
             s
         };
 
@@ -990,6 +1048,57 @@ mod tests {
             let mut s = start();
             let error = s.submit(input, false).unwrap_err();
             assert!(s.retry(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn one_text_correction_binds_the_candidate_and_revalidates_the_whole_draft() {
+        for (raw, native) in [
+            (r#""修正""#, false),
+            (r#"{"解释":"修正"}"#, false),
+            (r#"{"output":"修正"}"#, false),
+            (r#"{"update_example":"修正"}"#, false),
+            (r#"{"output":"修正"}"#, true),
+        ] {
+            let mut s = session("output_key='article_draft'");
+            s.extra = Some(Arc::new(|text| {
+                let v: Value = serde_json::from_str(text).unwrap();
+                if v == json!({"explanation":"修正","terms":{"x":"保留"}}) {
+                    return Ok(());
+                }
+                Err(Rejection {
+                    message: "修订讲解".into(),
+                    issues: vec![Issue {
+                        path: "/explanation".into(),
+                        code: "article_field".into(),
+                        message: "修订讲解".into(),
+                    }],
+                })
+            }));
+            assert!(s.article_text_update(raw, native).is_none());
+            let err = s
+                .submit(r#"{"terms":{"x":"保留"},"explanation":"旧"}"#, false)
+                .unwrap_err();
+            let note = s.retry(&err).unwrap();
+            let feedback = object(note.lines().last().unwrap()).unwrap();
+            assert!(feedback.get("update_example").is_none());
+            assert!(feedback["replace_rule"].as_str().unwrap().contains("JSON 字符串"));
+            assert!(!note.contains("$workflow_update"));
+            for bad in [
+                r#"{"解释":"修正","terms":{}}"#,
+                r#"{"解释":"修正","revision":0}"#,
+                r#"{"output":"修正","revision":0}"#,
+                r#"{"update_example":"修正","terms":{}}"#,
+                r#"{"解释":"错","解释":"修正"}"#,
+                r#"{"$workflow_update":{"revision":0,"replace":{"/explanation":"修正"}}}"#,
+            ] {
+                assert!(s.submit(bad, false).is_err(), "{bad}");
+                assert_eq!(s.candidate.revision, 1);
+            }
+            assert!(s.submit(r#""仍不合格""#, false).is_err());
+            assert_eq!(s.candidate.revision, 2);
+            let accepted = object(&s.submit(raw, native).unwrap()).unwrap();
+            assert_eq!(accepted, json!({"terms":{"x":"保留"},"explanation":"修正"}));
         }
     }
 
@@ -1122,7 +1231,8 @@ explanation：原文“这里需要解释返回的原因”缺少条件"#;
         let err = s.submit(&first.to_string(), false).unwrap_err();
         let retry = s.retry(&err).unwrap();
         assert!(retry.contains("explanation") && !retry.contains("$workflow_update"));
-        let corrected = json!({"changes":[{"target":"explanation","value":"条件成立时提前返回。"}]});
+        assert_eq!(s.article_text_path(), Some("/changes/1/value"));
+        let corrected = json!("条件成立时提前返回。");
         let accepted = s.submit(&corrected.to_string(), false).unwrap();
         let result = object(&repair.apply(&accepted).unwrap()).unwrap();
         assert_eq!(result["explanation"], "先看条件。条件成立时提前返回。");

@@ -176,6 +176,34 @@ impl Formula {
 
     // Check an explicit ratio against an exactly divisible unsigned input.
     // Do not infer the runtime value of either operand.
+    // A lower bound on B cannot supply an exact quotient. Only check
+    // statements using the engine's own example and its A/B convention.
+    fn symbolic_bound_conflict(&self, text: &str, aliases: bool) -> Option<String> {
+        if !aliases || self.calc.op != ">>" || self.operands.iter().any(|side| {
+            side.contains("A") || side.contains("B")
+        }) {
+            return None;
+        }
+        static EXACT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"A非负[、，,且]B(?:至少为?1|>=1|≥1)",
+                r"(?:且移位(?:有效|合法))?时[，,]?(?:则)?结果(?:为|是|等于|至少为)",
+                r"A的(?:一半|二分之一|1/2)"
+            )).unwrap()
+        });
+        for part in text.split_inclusive(['。', '！', '？', '?', '；', ';', '\n']) {
+            if part.ends_with(['？', '?']) || ["并非", "不能", "错误", "误以为", "是否"]
+                .iter().any(|word| part.contains(word)) {
+                continue;
+            }
+            if EXACT.is_match(&compact_expr(part)) {
+                let smaller = proof::evaluate(8, ">>", 2)?;
+                return Some(format!("B 至少为 1 只给出上界。例如 8 >> 2 = {smaller}，小于 8 的一半。请区分 B 等于 1 与 B 至少为 1。"));
+            }
+        }
+        None
+    }
+
     fn ratio_conflict(&self, text: &str) -> Option<String> {
         if self.calc.op != ">>" || !text.contains("右移") {
             return None;
@@ -240,7 +268,9 @@ impl Formula {
         aliases: bool,
         issues: &mut article_repair::Failure,
     ) {
-        if let Some(reason) = self.ratio_conflict(text) {
+        if let Some(reason) = self.ratio_conflict(text)
+            .or_else(|| self.symbolic_bound_conflict(text, aliases))
+        {
             issues.add(key, reason);
         } else if self.conflicts(text, key.strip_prefix("terms."), aliases) {
             issues.add(
@@ -377,6 +407,26 @@ mod tests {
             .insert("count（数量）".into(), "本次计算得到的数量。".into());
         d.notes.insert(44, "本行结束函数体，返回调用方。".into());
         (m, d)
+    }
+
+    #[test]
+    fn shift_upper_bound_is_not_an_equality_in_the_recap() {
+        let (m, mut d) = fixture();
+        let formula = Formula::derive_for(&m).unwrap();
+        let bad = "在 A 非负、B 至少为 1 且移位有效时结果为 A 的一半向下取整。";
+        d.recap = bad.into();
+        let mut issues = article_repair::Failure::default();
+        formula.check(&m, &d, &mut issues);
+        assert!(issues.rejection().contains(r#"TARGETS: ["recap"]"#));
+        assert!(issues.reason().contains("8 >> 2 = 2"));
+        assert!(formula.symbolic_bound_conflict(bad, false).is_none());
+        for ok in [
+            bad.replace("结果为", "结果至多为"),
+            bad.replace("至少为", "等于"),
+            bad.replace('。', "吗？"),
+        ] {
+            assert!(formula.symbolic_bound_conflict(&ok, true).is_none());
+        }
     }
 
     #[test]

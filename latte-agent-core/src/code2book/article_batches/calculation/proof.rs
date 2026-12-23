@@ -55,7 +55,7 @@ pub(super) fn evaluate(a: u32, op: &str, b: u32) -> Option<u32> {
     (value <= 32767).then_some(value)
 }
 
-const RIGHT_SHIFT_BOUND: &str = "当 A 非负、B 至少为 1 且移位有效时，结果至多为 A 的一半，向下取整。";
+const RIGHT_SHIFT_BOUND: &str = "当 A 非负、B 至少为 1 且移位有效时，结果至多为 A 的一半，向下取整。B 等于 1 时才可直接按除以 2 向下取整来计算。";
 
 impl Calculation {
     fn conclusion(&self) -> Option<Conclusion> {
