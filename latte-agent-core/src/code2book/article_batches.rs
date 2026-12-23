@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_evidence, fixed_result, numeric_conflict};
+pub(super) use calculation::{calculation_evidence, fixed_input, fixed_result, numeric_conflict};
 
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {

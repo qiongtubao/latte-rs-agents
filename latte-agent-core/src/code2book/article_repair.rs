@@ -186,6 +186,8 @@ fn note_line(key: &str) -> Option<usize> {
 // review, but route its explanation to prose, including on checkpoint replay.
 // An existing legacy note remains editable (e.g. to remove it).
 fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<String>, String> {
+    let routed = article_findings::route_input(m, draft, feedback);
+    let feedback = routed.as_deref().unwrap_or(feedback);
     let mut fields = targets(feedback)?;
     if let Some(reason) = argument_paths::references::review_conflict(m, feedback, &fields) {
         return Err(reason);
@@ -205,6 +207,9 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
 }
 
 fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Result<(), String> {
+    if fields.iter().any(|key| key == "example_input") && article_batches::fixed_input(material, draft) {
+        return Err("示例输入来自固定观察条件，请在推演依据中说明读数来源。".into());
+    }
     if fields.iter().any(|key| key == "example_result")
         && article_batches::fixed_result(material, draft).is_some()
     {
@@ -398,6 +403,8 @@ pub(super) fn check_rejection(
 ) -> Result<String, String> {
     let m: Material = decode(material)?;
     let before: Value = decode(draft)?;
+    let routed = article_findings::route_input(&m, &before, response);
+    let response = routed.as_deref().unwrap_or(response);
     let combined = article_findings::combine_glossary(response, &before);
     let response = combined.as_deref().unwrap_or(response);
     let mut fields = writable_targets(response, &m, &before)?;

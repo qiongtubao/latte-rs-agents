@@ -157,6 +157,9 @@ pub(super) fn derived_dispute(
             return Some(format!("example_result 由引擎根据固定表达式生成，证据边界为 {proof}。若原文对条件或数值来源的说明有误，应定位到具体可编辑字段。"));
         }
     }
+    if fields.iter().any(|k| k == "example_input") && article_batches::fixed_input(material, draft) {
+        return Some("example_input 与固定的 coverage.condition 一致。请独立核查推演依据，保留有效问题并定位到可编辑的原文。".into());
+    }
     let labels = response.lines().filter_map(|line| {
         let (key, reason) = line.split_once(['：', ':'])?;
         (!reason.trim().is_empty()).then_some(key.trim())
@@ -238,6 +241,30 @@ pub(crate) fn recover_rejection(
     article_repair::review_conflict(vars, &kept).is_none().then_some(kept)
 }
 
+// Keep each objection, including multiple objections to the same field.
+// Rebuild both the receipt and its addressed lines before ledger binding.
+pub(super) fn route_input(material: &Material, draft: &Value, raw: &str) -> Option<String> {
+    if !raw.contains("example_input") {
+        return None;
+    }
+    let mut items = parse(raw)?;
+    retarget_input(material, draft, &mut items).then(|| receipt(&items))?
+}
+
+fn retarget_input(material: &Material, draft: &Value, items: &mut [Finding]) -> bool {
+    if !items.iter().any(|f| f.target == "example_input")
+        || !article_batches::fixed_input(material, draft)
+    {
+        return false;
+    }
+    for f in items {
+        if f.target == "example_input" {
+            f.target = "example_reason".into();
+        }
+    }
+    true
+}
+
 pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Option<String> {
     filter_after_recheck(vars, raw, false)
 }
@@ -261,6 +288,7 @@ pub(crate) fn filter_after_recheck(
         && draft.as_ref().is_some_and(|d| article_batches::fixed_result(&material, d).is_some());
     let mut moved = false;
     if let Some(draft) = draft.as_ref() {
+        moved = retarget_input(&material, draft, &mut findings);
         for f in &mut findings {
             if derived_line(&material, draft, &f.target).is_some() {
                 if let Some(owner) = quoted_owner(&material, draft, &f.reason) {

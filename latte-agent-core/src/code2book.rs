@@ -3624,6 +3624,10 @@ struct Material {
     // historical material digest.
     #[serde(default, skip_serializing)]
     calculation_origins: Option<Value>,
+    // The writer snapshot contains the engine's field-to-evidence mapping.
+    // Never import it from an article draft or add it to old approval digests.
+    #[serde(default, skip_serializing)]
+    article_contract: Option<Value>,
     #[serde(default, skip_serializing)]
     macro_candidates: Vec<macro_evidence::Candidate>,
     #[serde(default, skip_serializing)]
@@ -6133,6 +6137,7 @@ fn article_material(
         callers: Vec::new(),
         argument_paths: None,
         calculation_origins: None,
+        article_contract: None,
         macro_candidates: Vec::new(),
         local_facts: BTreeMap::new(),
         field_evidence: None,

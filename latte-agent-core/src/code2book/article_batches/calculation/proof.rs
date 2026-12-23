@@ -131,7 +131,29 @@ pub(in crate::code2book) fn fixed_result(m: &Material, draft: &Value) -> Option<
     if draft.get("example_result")?.as_str()? != example.example_result {
         return None;
     }
-    calc.evidence()
+    let mut proof = calc.evidence()?;
+    // Only the exact condition-only example is engine-owned. Fixed arguments,
+    // experiments, legacy contracts and author edits retain their own rules.
+    if let Some(contract) = &m.article_contract {
+        let evidence = &contract["evidence"];
+        if contract["version"] == 1
+            && contract["example_mode"] == "prediction"
+            && evidence["example_input"] == json!(["coverage.condition"])
+            && evidence["example_reason"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|k| k == "calculation_evidence"))
+            && draft["example_input"] == example.example_input
+            && draft["example_reason"].is_string()
+        {
+            proof["example_input"] =
+                json!({"source":"coverage.condition","explain_in":"example_reason"});
+        }
+    }
+    Some(proof)
+}
+
+pub(in crate::code2book) fn fixed_input(m: &Material, draft: &Value) -> bool {
+    fixed_result(m, draft).is_some_and(|proof| proof.get("example_input").is_some())
 }
 
 #[cfg(test)]
@@ -291,5 +313,73 @@ mod tests {
         assert!(
             article_contract::prose_error(&m, draft["example_result"].as_str().unwrap()).is_some()
         );
+    }
+
+    #[test]
+    fn only_a_reconstructed_condition_routes_input_findings_to_the_reason() {
+        let m = material("get_size()", ">> cfg->shift");
+        let example = derive(&m)
+            .unwrap()
+            .example(m.coverage.as_ref().unwrap())
+            .unwrap();
+        let mut snapshot = json!(m);
+        snapshot["article_contract"] = json!({"version":1,"example_mode":"prediction",
+            "evidence":{"example_input":["coverage.condition"], "example_reason":["code","calculation_evidence"]}});
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["example_input"] = json!(example.example_input);
+        draft["example_result"] = json!(example.example_result);
+        vars.insert("material".into(), snapshot.to_string());
+        vars.insert("article_draft".into(), draft.to_string());
+        let shown = article_repair::separate_source_notes(&vars, &vars["article_draft"]).unwrap();
+        let view: Value = decode(&shown).unwrap();
+        let allowed = view["editable_targets"].as_array().unwrap();
+        assert!(!allowed.contains(&json!("example_input")));
+        assert!(allowed.contains(&json!("example_reason")));
+        let raw = article_findings::normalize("VERDICT: REJECT\nFIX: example_input | 需要交代两个读数的来源\nFIX: example_reason | 说明适用条件\nFIX: recap | 补充边界").unwrap();
+        let routed = article_findings::filter_rejection(&vars, &raw).unwrap();
+        assert_eq!(
+            article_repair::targets(&routed).unwrap(),
+            ["example_reason", "recap"]
+        );
+        assert!(routed.contains("example_reason：需要交代两个读数的来源"));
+        assert!(routed.contains("example_reason：说明适用条件"));
+        assert!(routed.contains("recap：补充边界"));
+        assert!(article_findings::filter_rejection(&vars, &routed).is_none());
+        assert_eq!(
+            article_repair::check_rejection(&raw, &vars["material"], &vars["article_draft"])
+                .unwrap(),
+            routed
+        );
+        assert_eq!(article_repair::remaining_targets(&raw, &vars), Some(2));
+        let only =
+            article_findings::normalize("VERDICT: REJECT\nFIX: example_input | 缺少推演").unwrap();
+        let kept = article_findings::filter_after_recheck(&vars, &only, true).unwrap();
+        assert_eq!(article_repair::targets(&kept).unwrap(), ["example_reason"]);
+        let repair = article_repair::Repair::prepare(&vars, &only)
+            .unwrap()
+            .unwrap();
+        let mut patch = json!({"changes":[
+            {"target":"example_input","value":"越权修改观察条件"},
+            {"target":"example_reason","value":"补充两个读数的来源及推演依据。"}
+        ]});
+        repair.binding().bind(&mut patch).unwrap();
+        assert_eq!(patch["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(patch["changes"][0]["target"], "example_reason");
+        patch["changes"][0]["target"] = json!("example_input");
+        assert!(repair.apply(&patch.to_string()).is_err());
+        for key in ["example_input", "example_result"] {
+            let mut custom = draft.clone();
+            custom[key] = json!("手工修改的内容");
+            vars.insert("article_draft".into(), custom.to_string());
+            assert!(article_findings::filter_rejection(&vars, &raw).is_none());
+        }
+        vars.insert("article_draft".into(), draft.to_string());
+        snapshot["article_contract"]["evidence"]["example_input"] =
+            json!(["coverage.condition", "fixed_arguments"]);
+        vars.insert("material".into(), snapshot.to_string());
+        assert!(article_findings::filter_rejection(&vars, &raw).is_none());
+        vars.insert("material".into(), json!(m).to_string());
+        assert!(article_findings::filter_rejection(&vars, &raw).is_none());
     }
 }
