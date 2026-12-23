@@ -230,6 +230,13 @@ pub(super) fn check_patch(
 // Check the final assembled Markdown, including assets and source fences,
 // before either publication path stages any file.
 pub(super) fn verify(md: &str, m: &Material, d: &Draft) -> Result<(), String> {
+    if !m.calculation_steps.is_empty() {
+        let mut expected = String::new();
+        calculation_steps::render(m, &mut expected, &mut String::new());
+        if !md.contains(&expected) {
+            return Err("发布页面缺少完整的源码计算步骤".into());
+        }
+    }
     // A valid paragraph must not point at a missing or edited call example.
     if let Some(paths) = &m.argument_paths {
         let mut expected = String::new();

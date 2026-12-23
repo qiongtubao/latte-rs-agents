@@ -145,6 +145,10 @@ impl<'a> ArticleContract<'a> {
             explanation.push("supporting_evidence");
         }
         let mut reason = vec!["code"];
+        if !m.calculation_steps.is_empty() {
+            explanation.push("calculation_steps");
+            reason.push("calculation_steps");
+        }
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
             "argument_refs", "calculation_origins", "macro_candidates", "local_facts", "field_evidence",

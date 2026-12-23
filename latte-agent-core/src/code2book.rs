@@ -22,6 +22,7 @@ mod macro_evidence;
 mod local_facts;
 mod field_evidence;
 mod identifier_facts;
+mod calculation_steps;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
@@ -3630,6 +3631,10 @@ struct Material {
     field_evidence: Option<Value>,
     #[serde(skip)]
     identifiers: std::sync::OnceLock<identifier_facts::Index>,
+    // Visible to review and bound to the approval digest. Legacy articles
+    // have no generated walkthrough and keep their original serialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calculation_steps: Vec<calculation_steps::Guide>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6131,6 +6136,7 @@ fn article_material(
         local_facts: BTreeMap::new(),
         field_evidence: None,
         identifiers: Default::default(),
+        calculation_steps: Vec::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6428,6 +6434,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
             article_blocks::render(paragraph, &mut md, &mut html);
         }
         if heading == "实现为什么这样写" {
+            calculation_steps::render(m, &mut md, &mut html);
             let _ = write!(
                 md,
                 "\n## 源码与中文注释\n\n`{source}`\n\n{note_guide}\n\n````{lang}\n{code}\n````\n"
@@ -6689,6 +6696,7 @@ fn prepare_article(
                 facts.insert("continuation", gap);
             }
             if let Some(origins) = article_batches::calculation_origins(cwd, &raw, &material) {
+                material.calculation_steps = calculation_steps::collect(&origins);
                 material.calculation_origins = Some(origins.clone());
                 facts.insert("calculation_origins", origins);
             }

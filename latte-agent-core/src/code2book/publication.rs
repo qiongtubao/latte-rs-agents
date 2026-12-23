@@ -361,6 +361,9 @@ pub(super) fn publish(
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
     let deps = dependencies(cwd, id, book, article)?;
     receipt["_blocks"] = blocks.unwrap_or_else(|| json!({}));
+    if !material.calculation_steps.is_empty() {
+        receipt["_blocks"]["calculation_steps"] = json!(material.calculation_steps);
+    }
     receipt["_blocks"]["dependencies"] = json!(deps);
     receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, draft, material)?;
     receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
@@ -569,6 +572,13 @@ pub(super) fn approval(material: &Material, draft: &Draft) -> Result<String, Str
 
 fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, String), String> {
     let saved: Value = decode(raw)?;
+    if let Some(steps) = saved["_blocks"].get("calculation_steps") {
+        if saved.get("_approval_sha256").is_none() || !verified_blocks(&saved)? {
+            return Err(format!("{input} 的计算步骤缺少有效验收记录"));
+        }
+        material.calculation_steps = serde_json::from_value(steps.clone())
+            .map_err(|e| format!("{input} 的计算步骤格式错误：{e}"))?;
+    }
     if let Some(record) = saved.get("_verified_experiment") {
         let record: Experiment =
             serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
@@ -833,6 +843,34 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_replay_preserves_reviewed_calculations_and_rejects_modified_steps() {
+        let vars = article_repair::tests::fixture();
+        let fresh = || decode::<Material>(&vars["material"]).unwrap();
+        let mut m = fresh();
+        let draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let mut saved = json!(draft);
+        saved["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        approved("book/ch/page", &mut fresh(), &saved.to_string()).unwrap();
+
+        m.calculation_steps = calculation_steps::collect(&json!({
+            "producers":{"grow":{"definition":{"start":10,
+                "code":"unsigned grow(unsigned n) { unsigned y = n << 1; return y; }"}}}
+        }));
+        assert_eq!(m.calculation_steps.len(), 1);
+        let deps = Dependencies::new();
+        saved["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        saved["_blocks"] = json!({"dependencies":deps,"calculation_steps":m.calculation_steps});
+        saved["_review_seal"] = json!(seal(&saved, &deps).unwrap());
+        let mut restored = fresh();
+        let (copy, _) = approved("book/ch/page", &mut restored, &saved.to_string()).unwrap();
+        assert_eq!(render_article(&restored, &copy), render_article(&m, &draft));
+        saved["_blocks"]["calculation_steps"][0]["steps"][0]["action"] = json!("另一种计算");
+        assert!(approved("book/ch/page", &mut fresh(), &saved.to_string()).is_err());
+        saved["_review_seal"] = json!(seal(&saved, &deps).unwrap());
+        assert!(approved("book/ch/page", &mut fresh(), &saved.to_string()).is_err());
+    }
 
     #[test]
     fn book_lock_excludes_another_process_but_not_another_book() {
