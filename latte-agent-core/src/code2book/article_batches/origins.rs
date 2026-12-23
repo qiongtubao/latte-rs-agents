@@ -3,6 +3,7 @@
 use super::*;
 mod access;
 mod bounds;
+mod branches;
 mod guards;
 pub(in crate::code2book) use guards::guard_conflict;
 use tree_sitter::Node;
@@ -168,6 +169,7 @@ pub(in crate::code2book) fn calculation_origins(
     }
     let tree = return_facts::parse_c(raw)?;
     let mut stack = vec![tree.root_node()];
+    let mut paths = branches::Paths::default();
     let mut writes = Vec::new();
     let mut limits = BTreeMap::<&str, bounds::Writes>::new();
     let mut links = Vec::new();
@@ -179,6 +181,7 @@ pub(in crate::code2book) fn calculation_origins(
         let base = stack.len();
         stack.extend(node.named_children(&mut cursor));
         stack[base..].reverse();
+        paths.visit(node, raw);
         if node.has_error() {
             continue;
         }
@@ -199,6 +202,7 @@ pub(in crate::code2book) fn calculation_origins(
                     .or_else(|| expr.child_by_field_name("argument"));
                 let Some(target) = lhs else { continue };
                 if let Some(field) = member(target, raw).filter(|s| fields.contains(*s)) {
+                    paths.write(field, node, expr, raw);
                     let row = (writes.len() < 5)
                         .then(|| guarded_write(raw, node))
                         .flatten();
@@ -309,9 +313,11 @@ pub(in crate::code2book) fn calculation_origins(
         return None;
     }
     if producers.is_empty() {
+        paths.attach(raw, &mut out);
         return Some(out);
     }
     let Ok(sites) = symbols::index("c", raw) else {
+        paths.attach(raw, &mut out);
         return Some(out);
     };
     let mut comments = BTreeMap::new();
@@ -378,6 +384,7 @@ pub(in crate::code2book) fn calculation_origins(
             }
         }
     }
+    paths.attach(raw, &mut out);
     // Attach whole documentation comments last so they cannot displace
     // either a definition or its initializers within the evidence budget.
     let mut comments = comments.into_iter().collect::<Vec<_>>();
@@ -649,6 +656,75 @@ void reset(void) {
             assert_eq!(init["code"], "unsigned limit = 12;");
             assert_eq!(init.get("preceding_comment").is_some(), keep);
         }
+    }
+
+    const PATHS: &str = "void raise(void) { if (safe) cfg->order[k]++; }\nvoid tune(void) {\n if (level > 0) { if (small) raise(); }\n else if (ready) cfg->order[k]--;\n}";
+
+    #[test]
+    fn caller_and_local_update_share_an_exact_branch_not_a_runtime_guarantee() {
+        let mut m = material();
+        m.calculation_origins = calculation_origins(PATHS, &m);
+        let facts = m.calculation_origins.as_ref().unwrap();
+        let pair = &facts["branch_updates"][0];
+        assert_eq!(pair["line"], 3);
+        assert_eq!(pair["call_line"], 3);
+        assert_eq!(pair["condition"], "(level > 0)");
+        assert_eq!(pair["increment_when_true"], true);
+        assert_eq!(facts["member_writes"][0]["guards"][0]["must_be_true"], "(safe)");
+        let check = |s| guard_conflict(&m, Some("config / order"), s);
+        for bad in ["连续空仓时加 1，补到水线以上后减小", "level > 0 时 order 减一", "!(level > 0) 时 order 加一"] {
+            assert!(check(bad).unwrap().contains("第 3 行"), "{bad}");
+        }
+        assert!(guard_conflict(&m, None, "关于 order：raise 每次连续空仓加 1").is_some());
+        assert!(check("raise 在 level > 0 时 order 减一").is_some());
+        for ok in ["raise 在 safe 时 order 加一", "每次补的货按 2 倍递减", "level > 0 时 order 加一", "!(level > 0) 时 order 减一", "初始为 1，最小为 1", "连续空仓时加 1 吗？", "容量不足时 count 增加"] {
+            assert!(check(ok).is_none(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn submission_gate_routes_an_unsupported_branch_to_the_glossary_leaf() {
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        m.calculation_origins = calculation_origins(PATHS, &material());
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.terms.insert("order".into(), "指数，连续空仓时加 1".into());
+        let failure = article_contract::check_submission(&draft, &m).unwrap_err();
+        assert!(failure.rejection().contains("terms.order"));
+        assert!(failure.reason().contains("(level > 0)"));
+        draft.terms.insert("order".into(), "指数，用于计算右移的位数".into());
+        assert!(article_contract::check_submission(&draft, &m).is_ok());
+    }
+
+    #[test]
+    fn the_two_paths_survive_guide_serialization_and_rendering() {
+        let mut m = material();
+        let facts = calculation_origins(PATHS, &m).unwrap();
+        let guides = calculation_steps::collect(&facts);
+        m.calculation_steps = decode(&compact(&guides).unwrap()).unwrap();
+        let (mut md, mut html) = (String::new(), String::new());
+        calculation_steps::render(&m, &mut md, &mut html);
+        assert!(md.contains("order 的增减条件") && md.contains("(level > 0) && (small) && (safe)"));
+        assert!(md.contains("!(level > 0) && (ready)"));
+        assert!(html.contains("level &gt; 0") && html.contains("加一") && html.contains("减一"));
+    }
+
+    #[test]
+    fn branch_paths_require_unambiguous_links_and_opposite_updates() {
+        for raw in [
+            format!("{PATHS}\nvoid also(void) {{ raise(); }}"),
+            PATHS.replace("raise();", "indirect();"),
+            PATHS.replace("else if", "if"),
+            PATHS.replace("k]--", "k]++"),
+            PATHS.replace("else if (ready)", "if (level > 0) {} else"),
+            PATHS.replace("order[k]--", "order[k]--; cfg->order[k]++"),
+        ] {
+            assert!(calculation_origins(&raw, &material()).unwrap()["branch_updates"].is_null(), "{raw}");
+        }
+        let raw = "void tune(void) { if (ready) --cfg->order[k]; else ++cfg->order[k]; }";
+        let facts = calculation_origins(raw, &material()).unwrap();
+        assert_eq!(facts["branch_updates"][0]["increment_when_true"], false);
+        assert!(facts["branch_updates"][0]["call_line"].is_null());
     }
 
     #[test]

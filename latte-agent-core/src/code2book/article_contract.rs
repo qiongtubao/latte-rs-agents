@@ -383,6 +383,12 @@ pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
         return Some(reason.into());
     }
     use std::sync::LazyLock;
+    static SPLIT_RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"第[ \t]*[0-9]+[ \t]*[-–—~至][ \t]*[0-9]+[ \t]+[0-9]+[ \t]*行").unwrap()
+    });
+    if let Some(hit) = SPLIT_RANGE.find(text) {
+        return Some(format!("源码范围“{}”的结束行包含两组数字，请按原文核对行号。", hit.as_str()));
+    }
     static RECORD: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"coverage\.(?:contrast\.)?observe\s*(?:记录|实测|测得)").unwrap()
     });
@@ -756,6 +762,15 @@ mod tests {
         let mut failures = article_repair::Failure::default();
         check_example_prose(&m, &repeated, &repeated, &repeated, &mut failures);
         assert!(failures.rejection().contains(r#"TARGETS: ["example_reason"]"#));
+    }
+
+    #[test]
+    fn ambiguous_end_line_is_rejected_without_guessing_a_replacement() {
+        let m = material();
+        assert!(prose_error(&m, "条件见第 191–204 0 行。").unwrap().contains("结束行"));
+        for ok in ["见第 191–204 行。", "第 191 至 204 行，共 14 行。", "区间 0-10 2 行"] {
+            assert!(prose_error(&m, ok).is_none());
+        }
     }
 
     #[test]

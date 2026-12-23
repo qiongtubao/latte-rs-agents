@@ -45,6 +45,15 @@ fn describe((line, required, expr): (usize, bool, &str)) -> String {
     )
 }
 
+// Only inherit an omitted subject for a direct predicate. A comparison
+// such as "每次补的货按 2 倍递减" describes a result, not a field update.
+pub(super) fn direct_predicate(before: &str) -> bool {
+    static DIRECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:时|后|每次|每当|总是|必定|必然|无条件|一定会|则|为真|为假)\s*(?:都|就|才)?(?:会|将)?(?:被|自动|执行|进行)?\s*$").unwrap()
+    });
+    DIRECT.is_match(before)
+}
+
 pub(in crate::code2book) fn guard_conflict(
     m: &Material,
     term: Option<&str>,
@@ -54,12 +63,15 @@ pub(in crate::code2book) fn guard_conflict(
     if let Some(error) = bounds::conflict(facts, term, text) {
         return Some(error);
     }
+    if let Some(error) = branches::conflict(facts, term, text) {
+        return Some(error);
+    }
     let writes = facts["member_writes"].as_array()?;
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?:每次|每当|总是|必定|必然|无条件|一定会)",
             r"[^，,。；;！？\n]{0,36}?",
-            r"(?:(加一|加1|增加|递增|自增|\+\+)|(减一|减1|减少|递减|自减|--)|加减|增减)"
+            r"(?:(加一|加1|增加|递增|自增|\+\+)|(减一|减1|减少|递减|自减|--)|(加减|增减))"
         ))
         .unwrap()
     });
@@ -112,7 +124,13 @@ pub(in crate::code2book) fn guard_conflict(
                 let local = &sentence[claim.start() - clause.len()..claim.end()];
                 // Do not carry a subject across a comma when a new identifier
                 // is present. A glossary key can supply an omitted subject.
-                let inherited = !local.bytes().any(|b| b.is_ascii_alphabetic() || b == b'_')
+                let op = hit
+                    .get(1)
+                    .or_else(|| hit.get(2))
+                    .or_else(|| hit.get(3))?
+                    .start();
+                let inherited = direct_predicate(&sentence[..op])
+                    && !local.bytes().any(|b| b.is_ascii_alphabetic() || b == b'_')
                     && (crate::learn_cite::contains_word(prefix, &field)
                         || term.is_some_and(|t| crate::learn_cite::contains_word(t, &field)));
                 let named = inherited || crate::learn_cite::contains_word(local, &field);
@@ -252,21 +270,18 @@ mod tests {
     fn checks_direction_and_else_polarity_and_does_not_transfer_subjects() {
         let m = fixture();
         let check = |s| guard_conflict(&m, None, s);
-        assert!(
-            check("order 每次都会加一")
-                .unwrap()
-                .contains("第 2 行 (active) 必须为真")
-        );
-        assert!(
-            check("order 总是自减")
-                .unwrap()
-                .contains("第 2 行 (active) 必须为假")
-        );
+        assert!(check("order 每次都会加一")
+            .unwrap()
+            .contains("第 2 行 (active) 必须为真"));
+        assert!(check("order 总是自减")
+            .unwrap()
+            .contains("第 2 行 (active) 必须为假"));
         assert!(
             check("根据 state->order[k] 计算结果；初始为 1，在每次回收时会被加一或减一。")
                 .is_some()
         );
         assert!(guard_conflict(&m, Some("order（指数）"), "每次操作时会被加减").is_some());
+        assert!(guard_conflict(&m, Some("order"), "值越大，每次补的货按 2 倍递减。").is_none());
         for text in [
             "order 并非每次都加一",
             "order 每次可能递增",

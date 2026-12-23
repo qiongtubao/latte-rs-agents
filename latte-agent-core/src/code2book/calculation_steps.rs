@@ -7,6 +7,8 @@ mod flow;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Guide {
     function: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_line: Option<usize>,
     steps: Vec<Step>,
 }
 
@@ -230,7 +232,78 @@ fn analyze(name: &str, raw: &str, first: usize, primary: bool) -> Option<Guide> 
     }
     Some(Guide {
         function: name.into(),
+        branch_line: None,
         steps: b.steps,
+    })
+}
+
+// Keep the two alternatives together. A local guard inside a helper does
+// not replace the condition that selected the call in the first place.
+fn branch_guide(pair: &Value, origins: &Value) -> Option<Guide> {
+    let line = pair["line"].as_u64()?;
+    let condition = pair["condition"].as_str()?;
+    let positive = pair["increment_when_true"].as_bool()?;
+    let writes = origins["member_writes"].as_array()?;
+    let mut steps = Vec::new();
+    for yes in [true, false] {
+        let up = positive == yes;
+        let site = pair[if up { "up" } else { "down" }].as_u64()?;
+        let mut matches = writes.iter().filter(|row| row["start"] == site);
+        let write = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut when = vec![if yes {
+            condition.to_owned()
+        } else {
+            format!("!{condition}")
+        }];
+        let mut action = String::new();
+        if let Some(call) = pair["call_line"].as_u64().filter(|_| pair["call_up"] == up) {
+            action = format!("经第 {call} 行调用，");
+            for guard in pair["via"].as_array().into_iter().flatten() {
+                when.push(guard.as_str()?.to_owned());
+            }
+        }
+        for g in write["guards"].as_array().into_iter().flatten() {
+            if let Some(expr) = g["must_be_true"].as_str() {
+                if g["line"] != line || expr != condition {
+                    when.push(expr.to_owned());
+                }
+            } else if let Some(expr) = g["must_be_false"].as_str() {
+                if g["line"] != line || expr != condition {
+                    when.push(format!("!{expr}"));
+                }
+            } else {
+                return None;
+            }
+        }
+        if when
+            .iter()
+            .any(|e| e.contains(['`', '\\']) || e.contains("/*") || e.contains("//"))
+        {
+            return None;
+        }
+        let op = if up { "加一" } else { "减一" };
+        action.push_str(&format!(
+            "在 `{}` 中对 `{}` {op}",
+            write["in"].as_str()?,
+            pair["field"].as_str()?
+        ));
+        steps.push(Step {
+            line: site.try_into().ok()?,
+            when: when
+                .into_iter()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect(),
+            action,
+            sources: BTreeMap::new(),
+        });
+    }
+    Some(Guide {
+        function: pair["field"].as_str()?.into(),
+        branch_line: Some(line.try_into().ok()?),
+        steps,
     })
 }
 
@@ -251,13 +324,25 @@ pub(super) fn collect(origins: &Value) -> Vec<Guide> {
             }
         }
     }
+    for pair in origins["branch_updates"].as_array().into_iter().flatten() {
+        if let Some(guide) = branch_guide(pair, origins) {
+            if let Ok(encoded) = compact(&guide) {
+                if encoded.len() + 1 <= remaining {
+                    remaining -= encoded.len() + 1;
+                    guides.push(guide);
+                }
+            }
+        }
+    }
     guides
 }
 
 pub(super) fn include_primary(m: &mut Material) {
     if graph_language(&m.source_path).ok() != Some("c")
         || m.code.len() > 64
-        || m.calculation_steps.iter().any(|g| g.function == m.symbol)
+        || m.calculation_steps
+            .iter()
+            .any(|g| g.branch_line.is_none() && g.function == m.symbol)
     {
         return;
     }
@@ -272,11 +357,18 @@ pub(super) fn include_primary(m: &mut Material) {
 
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
     for guide in &m.calculation_steps {
-        let heading = format!("{} 的计算步骤", guide.function);
+        let heading = if guide.branch_line.is_some() {
+            format!("{} 的增减条件", guide.function)
+        } else {
+            format!("{} 的计算步骤", guide.function)
+        };
         let mut intro = format!(
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
             m.source_path
         );
+        if let Some(line) = guide.branch_line {
+            intro = format!("{} 第 {line} 行的两个分支分别通向以下写入点。这里列出必要条件，实际执行还要看路径上其他判断。", m.source_path);
+        }
         if guide.steps.iter().any(|s| !s.sources.is_empty()) {
             intro.push_str("写入行按控制流列出候选来源，不代表每条路径都能执行。循环中同一行的旧值可来自上一轮。");
         }
