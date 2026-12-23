@@ -12,10 +12,20 @@ pub(super) use calculation::numeric_conflict;
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
     calculation::calculation_note(m, line).or_else(|| {
-        let fact = m.local_facts.get(&line)?;
-        review_calls::base_call_note(m, line).is_none().then(|| fact.note())
+        if review_calls::base_call_note(m, line).is_some() {
+            return None;
+        }
+        local_note(m, line)
     })
 }
+
+fn local_note(m: &Material, line: usize) -> Option<String> {
+    m.local_facts
+        .get(&line)
+        .map(|fact| fact.note())
+        .or_else(|| macro_evidence::guarded_note(m, line))
+}
+
 mod windows;
 
 const NOTE_BATCH: usize = 8;
@@ -432,8 +442,8 @@ impl Batch {
             calc.seed(&lines, &mut notes);
         }
         for &line in &lines {
-            if let Some(fact) = m.local_facts.get(&line) {
-                notes.entry(line).or_insert_with(|| fact.note());
+            if let Some(note) = local_note(&m, line) {
+                notes.entry(line).or_insert(note);
             }
         }
         let mut batch = Self {
@@ -812,6 +822,69 @@ mod tests {
         assert!(note.contains("current") && !note.contains("helper") && !note.contains("elsewhere"));
         payload["field_evidence"][0]["local"] = json!("x".repeat(MAX_REVIEW_TAIL_BYTES));
         assert!(note_evidence(&payload).is_none());
+    }
+
+    #[test]
+    fn guarded_macro_refreshes_only_the_unsupported_build_claim() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow
+            .steps
+            .iter()
+            .find(|step| step.id == "write")
+            .unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["code"] = json!([" verify(ptr != NULL);", " use(ptr);"]);
+        payload["macro_candidates"] = json!([{
+            "call_lines":[42],
+            "source":{"path":"guard.h","symbol":"verify","start":8,"end":10},
+            "code":["#define verify(x) do { \\", " if (rare(enabled && !(x))) { log(#x); stop(); } \\", "} while (0)"]
+        }]);
+        let raw = payload.to_string();
+        let batch = Batch::start(&raw, step, None).unwrap();
+        assert_eq!(batch.pending(), [43]);
+        let fixed = &batch.notes[&42];
+        for expected in [
+            "ptr != NULL",
+            "guard.h 第 8 行",
+            "rare(enabled && !(x))",
+            "log、stop",
+        ] {
+            assert!(fixed.contains(expected), "{fixed}");
+        }
+        let m = &batch.material;
+        assert!(article_contract::note_error(m, 42, fixed).is_none());
+        let old = "只在调试时检查，因此不会被编译进最终发布的代码。";
+        assert!(article_contract::note_error(m, 42, old).is_some());
+        assert!(macro_evidence::conflict(m, "terms.verify", old).is_some());
+        assert!(macro_evidence::conflict(m, "", "verify 不会被编译进最终发布的代码").is_some());
+        assert!(macro_evidence::conflict(m, "", "另一个函数不会被编译进最终发布的代码").is_none());
+        assert!(macro_evidence::conflict(m, "notes.42", "是否会被编译进最终发布的代码？").is_none());
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.notes = BTreeMap::from([(42, old.into()), (43, "调用 use 函数。".into())]);
+        assert!(article_contract::check_submission(&draft, m).is_err());
+        let signatures = signatures(&payload, &draft, step).unwrap();
+        let restored = Batch::start(&raw, step, Some(Prior { signatures, draft })).unwrap();
+        assert_eq!(restored.reused(), (1, false));
+        assert_eq!(restored.notes[&42], *fixed);
+        assert_eq!(restored.notes[&43], "调用 use 函数。");
+
+        let mut ambiguous = payload.clone();
+        ambiguous["macro_candidates"]
+            .as_array_mut()
+            .unwrap()
+            .push(payload["macro_candidates"][0].clone());
+        for other in [ambiguous, {
+            payload["macro_candidates"][0]["code"] =
+                json!(["#define verify(x) do { if (x) { f(); } else { g(); } } while (0)"]);
+            payload
+        }] {
+            let other: Material = decode(&other.to_string()).unwrap();
+            assert!(macro_evidence::guarded_note(&other, 42).is_none());
+        }
     }
 
     #[test]

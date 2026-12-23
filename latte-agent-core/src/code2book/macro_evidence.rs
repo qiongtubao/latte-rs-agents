@@ -167,6 +167,104 @@ fn definition(
     })
 }
 
+// The definition and invocation are separate evidence. Describe a single
+// guarded block as written, without assuming that this header was selected,
+// that a branch hint is transparent, or that a build removed the code.
+pub(super) fn guarded_note(m: &Material, line: usize) -> Option<String> {
+    let mut candidates = m
+        .macro_candidates
+        .iter()
+        .filter(|c| c.call_lines.contains(&line));
+    let item = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let name = &item.source.symbol;
+    let site = m.code.get(line.checked_sub(m.start_line)?)?.trim();
+    if site.len() > 180 || site.contains(['`', '#']) {
+        return None;
+    }
+    let invocation = format!("void f(void){{{site}}}");
+    let tree = return_facts::parse_c(&invocation)?;
+    let body = return_facts::definition(&tree, &invocation, "f")?.child_by_field_name("body")?;
+    let stmt = body.named_child(0)?;
+    let call = stmt.named_child(0)?;
+    if body.named_child_count() != 1
+        || stmt.kind() != "expression_statement"
+        || call.kind() != "call_expression"
+        || &invocation[call.child_by_field_name("function")?.byte_range()] != name
+    {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let argument = &invocation[args.named_child(0)?.byte_range()];
+    let raw = item.code.join("\n").replace("\\\n", "");
+    let (param, expansion) = raw
+        .strip_prefix("#define")?
+        .trim_start()
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .split_once(')')?;
+    let param = param.trim();
+    if !identifier(param) || expansion.contains("##") {
+        return None;
+    }
+    // C stringification in diagnostic arguments isn't a C expression.
+    // Mask it for parsing only, retaining the original byte offsets.
+    let original = format!("void f(void){{{expansion};}}");
+    let parsed = original.replace(&format!("#{param}"), &format!(" {param}"));
+    let tree = return_facts::parse_c(&parsed)?;
+    let body = return_facts::definition(&tree, &parsed, "f")?.child_by_field_name("body")?;
+    let once = body.named_child(0)?;
+    let block = once.child_by_field_name("body")?;
+    let branch = block.named_child(0)?;
+    if body.named_child_count() != 1
+        || once.kind() != "do_statement"
+        || &parsed[once
+            .child_by_field_name("condition")?
+            .named_child(0)?
+            .byte_range()]
+            != "0"
+        || block.kind() != "compound_statement"
+        || block.named_child_count() != 1
+        || branch.kind() != "if_statement"
+        || branch.child_by_field_name("alternative").is_some()
+    {
+        return None;
+    }
+    let cond = &original[branch.child_by_field_name("condition")?.byte_range()];
+    if cond.len() > 160
+        || cond.contains(['#', '`', '\n', '"'])
+        || !crate::learn_cite::contains_word(cond, param)
+    {
+        return None;
+    }
+    let actions = branch.child_by_field_name("consequence")?;
+    if actions.kind() != "compound_statement" || !(1..=4).contains(&actions.named_child_count()) {
+        return None;
+    }
+    let mut names = vec![];
+    let mut cursor = actions.walk();
+    for stmt in actions.named_children(&mut cursor) {
+        let call = stmt.named_child(0)?;
+        let func = call.child_by_field_name("function")?;
+        if stmt.kind() != "expression_statement"
+            || call.kind() != "call_expression"
+            || func.kind() != "identifier"
+        {
+            return None;
+        }
+        names.push(&original[func.byte_range()]);
+    }
+    Some(format!(
+        "本行调用 {name}，实参是 {argument}。若采用 {} 第 {} 行的候选宏定义，形参 {param} 对应该实参。条件 {cond} 为真时进入分支，其中写有对 {} 的调用。实际采用的定义和配置取决于构建环境。",
+        item.source.path, item.source.start, names.join("、")
+    ))
+}
+
 // A release guarantee needs build evidence. A conditional observation,
 // a question, or a quoted claim under review is not such a guarantee.
 pub(super) fn conflict(m: &Material, target: &str, text: &str) -> Option<String> {
@@ -175,10 +273,12 @@ pub(super) fn conflict(m: &Material, target: &str, text: &str) -> Option<String>
     }
     static GUARANTEE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)(?:发布(?:构建|版本|版|模式)|非调试(?:构建|版本|版|模式)|(?-u:\brelease\b))",
+            r"(?i)(?:",
+            r"(?:不会|不再|会|未|不|必然|一定)(?:被)?(?:编译|包含|保留|打包)(?:进|入|到|在)(?:最终)?(?:发布|非调试|release)(?:的)?(?:代码|版本|构建|版|二进制|产物)",
+            r"|(?:发布(?:构建|版本|版|模式)|非调试(?:构建|版本|版|模式)|(?-u:\brelease\b))",
             r"(?:中|下|时|模式|构建|版本|版|\s)*",
             r"(?:也|仍然?|同样|照样|依然|一定|总是|会|必然|要求|始终|都|默认|不再|不|未|被)*",
-            r"(?:生效|成立|触发|执行|中止|有效|启用|检查|断言失败|禁用|失效|移除|编译掉|(?:是|为)?空操作)"
+            r"(?:生效|成立|触发|执行|中止|有效|启用|检查|断言失败|禁用|失效|移除|编译掉|(?:是|为)?空操作))"
         )).unwrap()
     });
     let line = target
