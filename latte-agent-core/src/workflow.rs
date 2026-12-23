@@ -6345,6 +6345,13 @@ pub struct CheckpointState {
 }
 
 impl CheckpointState {
+    /// Reconstruct per-finding status without trusting a separate mutable cache.
+    /// This diagnostic view does not authorize publication.
+    pub fn article_findings(&self) -> Option<serde_json::Value> {
+        (self.workflow_name == crate::code2book::ARTICLE_WORKFLOW)
+            .then(|| crate::code2book::article_findings::ledger::replay(&self.completed))
+    }
+
     // Serial writing and outline steps depend on the material. Preserve task
     // scope and recovery decisions, never stale review or retry obligations.
     fn reset_material_progress(&mut self) {
@@ -33062,6 +33069,53 @@ max_iterations = 2
             assert!(quality.contains("质量第二处") && quality.contains("质量第一处"), "start={start}");
             assert!(!quality.contains("规格新问题"));
         }
+    }
+
+    #[test]
+    fn article_findings_replay_exact_checkpoints_and_ignore_stale_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let log = CheckpointLog::new(cwd, "wf-original", crate::code2book::ARTICLE_WORKFLOW,
+            "test", vec![], None);
+        let mut vars = crate::code2book::article_repair::tests::fixture();
+        let review = |vars: &HashMap<String, String>| {
+            let prompt = format!("{}\n{}", vars["material"], vars["article_draft"]);
+            crate::code2book::bind_article_review("VERDICT: PASS", &prompt, vars, None).unwrap()
+        };
+        let read = |id| load_checkpoint(cwd, id).unwrap().article_findings().unwrap();
+        let stale = review(&vars);
+        log.record_step("evidence", Some("material"), &vars["material"]).unwrap();
+        log.record_step("write", Some("article_draft"), &vars["article_draft"]).unwrap();
+        let reject = "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：缺少前提\nexplanation：缺少边界";
+        log.record_step("review", Some("article_review"), reject).unwrap();
+        let initial = read("wf-original");
+        assert_eq!(initial[0]["status"], "open");
+        assert_ne!(initial[0]["id"], initial[1]["id"]);
+        let mut draft: serde_json::Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+        draft["explanation"] = serde_json::json!("前提是输入有效，空输入提前返回。");
+        vars.insert("article_draft".into(), draft.to_string());
+        log.record_step("write", Some("article_draft"), &vars["article_draft"]).unwrap();
+        let copy = CheckpointLog::resume_for_test(cwd, "wf-copy", &load_checkpoint(cwd,"wf-original").unwrap());
+        let modified = read("wf-copy");
+        assert_eq!(modified, read("wf-original"));
+        assert_eq!(modified[1]["status"], "modified");
+        copy.record_step("review", Some("article_review"), &stale).unwrap();
+        assert_eq!(read("wf-copy"), modified);
+        copy.record_step("review", Some("article_review"),
+            "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：缺少边界").unwrap();
+        let partial = read("wf-copy");
+        assert_eq!(partial[0]["status"], "awaiting_review");
+        assert_eq!(partial[1]["status"], "open");
+        assert_eq!(partial[1]["id"], initial[1]["id"]);
+        draft["explanation"] = serde_json::json!("输入为空时立即返回，其他输入继续处理。");
+        vars.insert("article_draft".into(), draft.to_string());
+        copy.record_step("write", Some("article_draft"), &vars["article_draft"]).unwrap();
+        copy.record_step("review", Some("article_review"), &review(&vars)).unwrap();
+        let approved = read("wf-copy");
+        assert_eq!(approved[0]["status"], "resolved");
+        assert_eq!(approved[1]["status"], "resolved");
+        copy.record_step("evidence", Some("material"), "changed").unwrap();
+        assert_eq!(read("wf-copy"), serde_json::json!([]));
     }
 
     #[tokio::test]

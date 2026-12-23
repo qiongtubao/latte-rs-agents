@@ -410,7 +410,7 @@ pub(crate) struct Repair {
     material: Material,
 }
 
-fn field<'a>(draft: &'a Value, key: &str) -> &'a Value {
+pub(super) fn field<'a>(draft: &'a Value, key: &str) -> &'a Value {
     if let Some(line) = key.strip_prefix("notes.") {
         &draft["notes"][line]
     } else if let Some(term) = key.strip_prefix("terms.") {
@@ -432,6 +432,7 @@ pub(crate) struct ReviewBaseline {
     repair: Repair,
     material: String,
     feedback: String,
+    findings: article_findings::ledger::Ledger,
     supplement: Option<review_calls::Supplement>,
     sources: BTreeSet<Source>,
 }
@@ -499,6 +500,8 @@ impl ReviewBaseline {
                     && !(key == "terms" && repair.scope.iter().any(|k| k.starts_with("terms.")))
             });
         }
+        let mut findings = prior.map(|old| old.findings.clone()).unwrap_or_default();
+        findings.reject(&repair.before, response);
         Some(Self {
             prior_targets,
             inactive,
@@ -508,6 +511,7 @@ impl ReviewBaseline {
             repair,
             material: publication::sha256(vars.get("material")?.as_bytes()),
             feedback: response.chars().take(2400).collect(),
+            findings,
         })
     }
 
@@ -567,7 +571,7 @@ impl ReviewBaseline {
             .then(|| self.supplement.as_ref()?.prompt()).flatten()
     }
 
-    pub(super) fn framing_feedback(&self, vars: &HashMap<String, String>) -> Option<&str> {
+    pub(super) fn framing_feedback(&self, vars: &HashMap<String, String>) -> Option<Value> {
         if self.supplement.is_some() || !self.sources.is_empty()
             || self.repair.scope.iter().any(|k| !matches!(k.as_str(), "introduction" | "recap"))
         {
@@ -575,7 +579,8 @@ impl ReviewBaseline {
         }
         // Require an exact replay of the last rejected edit before narrowing.
         self.focus(vars, "")?;
-        Some(&self.feedback)
+        let current: Value = decode(vars.get("article_draft")?).ok()?;
+        Some(self.findings.context(&current, &self.feedback))
     }
 
     pub(crate) fn focus(&self, vars: &HashMap<String, String>, prompt: &str) -> Option<String> {
@@ -630,7 +635,7 @@ impl ReviewBaseline {
         let (changed, retained): (Vec<_>, Vec<_>) = repair.scope.iter()
             .partition(|key| field(&repair.before, key) != field(&current, key));
         related.extend(retained.into_iter().cloned());
-        let mut context = json!({"changed":changed,"related":related,"previous_review":article_findings::review_context(&self.feedback)});
+        let mut context = json!({"changed":changed,"related":related,"previous_review":self.findings.context(&current, &self.feedback)});
         // The standard review template already contains the full current draft.
         if !prompt.contains(vars.get("article_draft")?) {
             let current_values: BTreeMap<_, _> = repair

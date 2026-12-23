@@ -1,6 +1,7 @@
 //! Split only addressable findings. The workflow still binds the filtered
 //! rejection against its original prompt, draft and allowed repair scope.
 use super::*;
+pub(crate) mod ledger;
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
@@ -143,21 +144,10 @@ pub(super) fn preserve_remaining(
     receipt(&next)
 }
 
-// The caller already bound this history to the prior snapshot. Stable IDs
-// survive reordered records. Never infer resolution from a missing record.
-pub(super) fn review_context(raw: &str) -> Value {
-    let Some(items) = parse(raw) else {
-        return json!(raw);
-    };
-    let records: Vec<_> = items
-        .into_iter()
-        .map(|item| {
-            let digest =
-                publication::sha256(json!([item.target, item.reason]).to_string().as_bytes());
-            json!({"id":&digest[..16],"target":item.target,"reason":item.reason})
-        })
-        .collect();
-    json!({"findings":records})
+impl Finding {
+    fn id(&self) -> String {
+        publication::sha256(json!([self.target, self.reason]).to_string().as_bytes())[..16].to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +237,11 @@ mod tests {
             {"target":"explanation","value":"条件成立时提前返回，否则释放当前对象。"}
         ]});
         assert!(repair.apply(&patch.to_string()).is_ok());
+        let review_context = |raw: &str| {
+            let mut state = ledger::Ledger::default();
+            state.reject(&json!({}), raw);
+            state.context(&json!({}), raw)
+        };
         let history = review_context(&kept);
         let rows = history["findings"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
