@@ -2,6 +2,8 @@
 //! rejection against its original prompt, draft and allowed repair scope.
 use super::*;
 pub(crate) mod ledger;
+mod revisions;
+pub(super) use revisions::{stale_targets, unsupported_reopens};
 use std::collections::HashMap;
 
 #[derive(Deserialize)]

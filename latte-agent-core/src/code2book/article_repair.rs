@@ -525,11 +525,13 @@ pub(crate) struct Recheck {
     original: String,
     remaining: Vec<String>,
     pub(crate) disputed: BTreeMap<String, usize>,
+    pub(crate) unsupported: BTreeSet<String>,
 }
 
 impl Recheck {
     pub(crate) fn prompt(&self, full: &str) -> String {
         let revisions = json!(self.disputed);
+        let full = format!("{full}\n如需重新修改这些字段，每条意见请用「」逐字引用当前字段或固定源码中的新证据，至少八个字符，短字段可引全文。不要沿用已删除的原文。");
         if !self.remaining.is_empty() && article_findings::addressable(&self.original) {
             return format!("{full}\n本次仅独立核查再次被标记的字段及修订轮次 {revisions}。全文仅作依据，其他问题由引擎保留。仅对这些字段提交裁决。");
         }
@@ -615,17 +617,32 @@ impl ReviewBaseline {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn reopened(&self, vars: &HashMap<String, String>, response: &str) -> Option<Recheck> {
-        if self.inactive.is_empty() {
-            return None;
-        }
+        self.reopened_after(vars, response, &BTreeMap::new())
+    }
+
+    pub(crate) fn reopened_after(
+        &self, vars: &HashMap<String, String>, response: &str, pending: &BTreeMap<String, usize>,
+    ) -> Option<Recheck> {
         let material = vars.get("material")?;
         let draft = vars.get("article_draft")?;
         let original = check_rejection(response, material, draft).ok()?;
         let mut remaining = targets(&original).ok()?;
         let current: Value = decode(draft).ok()?;
+        let stale = article_findings::stale_targets(&self.repair.before, &current, &original);
         let mut disputed = BTreeMap::new();
         remaining.retain(|key| {
+            if stale.contains(key) {
+                disputed.insert(key.clone(), self.prior_rounds + 1);
+                return false;
+            }
+            // Deleting an obsolete quotation in a retry does not establish
+            // that the replacement finding refers to the current text.
+            if let Some(round) = pending.get(key) {
+                disputed.insert(key.clone(), *round);
+                return false;
+            }
             if let Some(round) = self.inactive.get(key) {
                 if field(&current, key) == field(&self.repair.before, key) {
                     disputed.insert(key.clone(), *round);
@@ -638,7 +655,11 @@ impl ReviewBaseline {
             return None;
         }
         self.focus(vars, "")?;
-        Some(Recheck { original, remaining, disputed })
+        let mut unsupported = article_findings::unsupported_reopens(
+            &self.findings, &self.repair.material, &current, &original, &disputed,
+        );
+        unsupported.extend(stale);
+        Some(Recheck { original, remaining, disputed, unsupported })
     }
 
     // A lateral move is progress only when every prior edit was verified

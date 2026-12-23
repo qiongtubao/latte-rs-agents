@@ -17513,6 +17513,7 @@ async fn run_workflow_serial(
                 let mut rejected_article = false;
                 let mut disputed_review: Option<String> = None;
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
+                let mut disputed_fields = std::collections::BTreeMap::new();
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
@@ -18607,19 +18608,29 @@ async fn run_workflow_serial(
                                 continue;
                             }
                         }
-                        // A matching recommendation is a soft conflict. Spend at most
-                        // one review retry, then honor the independently checked verdict.
-                        if rejected && attempt == 0 && step.max_retries > 0 {
-                            if let Some(check) = article_baseline.as_ref().and_then(|b| b.reopened(&step_vars, &response)) {
-                                let revisions = serde_json::json!(check.disputed);
-                                let _ = ctx.event_tx.send(ChatEvent::Status {
-                                    message: format!("复核再次被标记的字段及上次修订轮次 {revisions}"),
-                                });
-                                prompt = check.prompt(&full_prompt);
-                                article_recheck = Some(check);
-                                attempt += 1;
-                                continue;
+                        // Recheck on the verified snapshot before granting another edit.
+                        // A malformed retry or a format correction must not bypass this gate.
+                        if rejected {
+                            if let Some(check) = article_baseline.as_ref().and_then(|b| b.reopened_after(&step_vars, &response, &disputed_fields)) {
+                                if attempt < step.max_retries && disputed_fields.is_empty() {
+                                    disputed_fields.clone_from(&check.disputed);
+                                    let revisions = serde_json::json!(check.disputed);
+                                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                                        message: format!("复核再次被标记的字段及上次修订轮次 {revisions}"),
+                                    });
+                                    prompt = check.prompt(&full_prompt);
+                                    article_recheck = Some(check);
+                                    attempt += 1;
+                                    continue;
+                                }
+                                if !check.unsupported.is_empty() {
+                                    return WfOutcome::review_paused(format!(
+                                        "复核未能提供与当前正文或固定源码匹配的新证据，已保留原稿，待核查字段 {}", serde_json::json!(check.unsupported)
+                                    ));
+                                }
                             }
+                        }
+                        if rejected && attempt == 0 && step.max_retries > 0 {
                             if let Some(reason) = crate::code2book::article_repair::disputed_mapping(&step_vars, &response) {
                                 attempt += 1;
                                 prompt = format!("{full_prompt}\n{reason}");

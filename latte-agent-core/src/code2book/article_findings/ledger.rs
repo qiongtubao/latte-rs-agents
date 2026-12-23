@@ -32,6 +32,13 @@ fn fingerprint(draft: &Value, target: &str) -> String {
 }
 
 impl Ledger {
+    // Match only the same field on the verified predecessor chain. A new
+    // reason that merely quotes a shorter slice of old evidence is not new.
+    pub(super) fn cited(&self, field: &str, fragment: &str) -> bool {
+        self.entries.iter().any(|e| e.target == field && e.reason.contains(fragment))
+    }
+
+
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
             entry.status = if fingerprint(draft, &entry.target) == entry.rejected_value {
