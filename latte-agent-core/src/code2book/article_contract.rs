@@ -356,6 +356,42 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
     if !(m.start_line..m.start_line + m.code.len()).contains(&line) {
         return Some("不在主引文内，请移除该行讲解");
     }
+    let index = line - m.start_line;
+    let source = m.code[index].trim();
+    let note = note.trim_start();
+    let claim = ["本行是", "本行为", "这一行是", "本行"]
+        .into_iter()
+        .find_map(|prefix| note.strip_prefix(prefix))
+        .unwrap_or(note)
+        .trim_start();
+    if !source.is_empty() && claim.strip_prefix("空行").is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(['，', '。', '、', ',', '；', ' '])
+    }) {
+        return Some("本行有源码，不能标为空行，请按当前行重新解释");
+    }
+    // Check literal declarations only when the note attributes them to this line.
+    if let Some((prefix, rest)) = note.split_once("包含") {
+        let local = ["", "本行", "本行还"];
+        let literal = rest.trim_start().trim_start_matches('`');
+        if local.contains(&prefix.trim()) || prefix.ends_with("续行，") {
+            for other in [index.checked_sub(1), Some(index + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| m.code.get(i))
+            {
+                let decl = other.trim().trim_end_matches(") {").trim_end_matches(',');
+                if decl.split_whitespace().count() >= 2
+                    && decl.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '*'))
+                    && !source.contains(decl)
+                    && literal.strip_prefix(decl).is_some_and(|tail| {
+                        !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                {
+                    return Some("所述声明在相邻行，请按当前行重新解释");
+                }
+            }
+        }
+    }
     if review_calls::call_note(m, line).is_some_and(|fixed| fixed != note) {
         return Some("该行调用顺序由完整定义生成，请保留原文");
     }
@@ -558,6 +594,20 @@ mod tests {
             "source":{"path":"alloc.h","symbol":"fastpath","start":327,"end":328},
             "code":["    if (tcache_success) {", "        fastpath_success_finish(tsd);"]})).unwrap());
         assert!(prose_error(&m, "进入第328行 if(tcache_success) 真分支").unwrap().contains("第327行"));
+    }
+
+    #[test]
+    fn line_notes_reject_shifted_parameters_and_spurious_blank_lines() {
+        let mut m = material();
+        m.code = vec!["    int count,".into(), "    bool *success) {".into(), "".into()];
+        let line = m.start_line;
+        let note = "形参列表续行，包含 bool *success 及左花括号";
+        assert!(note_error(&m, line, note).is_some());
+        assert!(note_error(&m, line + 1, note).is_none());
+        assert!(note_error(&m, line, "下一行包含 bool *success").is_none());
+        assert!(note_error(&m, line + 1, "空行，无内容").is_some());
+        assert!(note_error(&m, line + 1, "本行不是空行").is_none());
+        assert!(note_error(&m, line + 2, "空行，无内容").is_none());
     }
 
     #[test]
