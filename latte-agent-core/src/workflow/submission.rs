@@ -426,7 +426,7 @@ impl Session {
         // or use restored text as a successful response.
         let error = self.evaluate(&draft.text, false).err()?;
         self.candidate.revision = draft.revision;
-        if self.correction_keys.is_some() {
+        if self.correction_keys.is_some() || self.article_binding.is_some() {
             self.article_error = Some(output_excerpt(&error, 2000));
         }
         if crate::step_journal::write_atomic(self.journal.as_ref()?, &bytes).is_ok() {
@@ -434,6 +434,9 @@ impl Session {
         }
         let mut note = json!({"status":"needs_correction","errors":output_excerpt(&error,2000),"draft":output_excerpt(&draft.text,8000)});
         self.describe_correction(&mut note, &error);
+        if self.article_binding.is_some() {
+            return Some(format!("\n上次候选未通过校验，按 changes 格式修订。\n{note}"));
+        }
         Some(format!("\n以下是上次未通过校验的候选数据，可能已截短。请重新提交完整结果或以正文 JSON 替换已有字段。不要重复已完成的操作。\n{note}"))
     }
 
@@ -593,7 +596,7 @@ impl Session {
         let before = self.candidate.revision;
         let result = self.evaluate(raw, native);
         self.malformed_delta = false;
-        if self.correction_keys.is_some() {
+        if self.correction_keys.is_some() || self.article_binding.is_some() {
             match &result {
                 Ok(_) => self.article_error = None,
                 Err(error) if self.candidate.revision != before => {
@@ -603,7 +606,9 @@ impl Session {
                 // or its diagnostics. Do not retry semantic or stale edits.
                 Err(_) if !native && self.article_error.is_some() && self.candidate.value.is_some()
                     && raw.len() <= MAX_DRAFT && raw.trim_start().starts_with('{')
-                    && object(raw).is_err() => self.malformed_delta = true,
+                    && object(raw).is_err()
+                    && (self.correction_keys.is_some() || self.candidate.article_changes().is_some()) =>
+                    self.malformed_delta = true,
                 _ => {}
             }
         }
@@ -684,7 +689,7 @@ impl Session {
             value = Some(replaced);
         } else if self.experiment_batch.is_some() && !text.contains("$workflow_update") {
             value = Some(crate::code2book::records::batch_object(&text)?);
-        } else if self.validator.is_some() || self.experiment_batch.is_some() {
+        } else if self.validator.is_some() || self.experiment_batch.is_some() || self.article_binding.is_some() {
             value = Some(object(&text)?);
         } else if let Some(field) = self.payload_field() {
             // Keep the surrounding prose and control markers of legacy workflows.
@@ -835,6 +840,16 @@ impl Session {
     }
 
     fn describe_correction(&self, feedback: &mut Value, error: &str) {
+        if self.article_binding.is_some() {
+            if let Some((example, issues)) = self.candidate.article_changes() {
+                feedback["issues"] = issues;
+                feedback["update_example"] = example;
+                feedback["replace_rule"] = json!("仅提交示例中的 target，每项一次，保留原字段类型。引擎按名称合并，其他修订保持不变。");
+            } else {
+                feedback["replace_rule"] = json!("沿用原 changes 格式，按待修字段完整提交。");
+            }
+            return;
+        }
         self.candidate.describe(feedback, error);
         if self.correction_keys.is_some() && self.candidate.value.is_some() {
             feedback["article_correction"] = json!("仅修正部分文章时，提交 articles 数组，按 key 合并到本次候选。完整重交将替换候选。");
@@ -887,6 +902,9 @@ impl Session {
             feedback["pending_correction"] = json!(self.article_error);
         }
         self.describe_correction(&mut feedback, error);
+        if self.article_binding.is_some() {
+            return Some(format!("上次补丁未通过验收，仍按 changes 格式修订。\n{feedback}"));
+        }
         Some(format!(
             "上次产出未通过验收。仅修正指出的问题，不要重复已完成的操作。可重新提交完整结果，或在有修订示例时按示例用正文 JSON 替换已有字段（JSON Pointer）。\n{feedback}"
         ))
@@ -961,6 +979,110 @@ mod tests {
     }
 
     #[test]
+    fn article_transport_failure_preserves_targets_and_recovers_only_once() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let vars = fixture();
+        let original = object(&vars["article_draft"]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let create = || {
+            let repair = Repair::prepare(&vars, r#"TARGETS: ["example_result","explanation","recap"]"#)
+                .unwrap().unwrap();
+            let mut s = session("output_key='article_draft'");
+            s.cwd = tmp.path().into();
+            s.article_binding = Some(repair.binding());
+            s.extra = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
+            s
+        };
+        let mut s = create();
+        s.bind("old", "writer", "prompt", Default::default());
+        let first = json!({"changes":[
+            {"target":"example_result","value":original["example_result"]},
+            {"target":"explanation","value":original["explanation"]},
+            {"target":"recap","value":"先判断输入，再处理返回结果。"}]});
+        let err = s.submit(&first.to_string(), false).unwrap_err();
+        let before = s.candidate.value.clone();
+        let retry = s.retry(&err).unwrap();
+        let feedback = object(retry.lines().last().unwrap()).unwrap();
+        let example = &feedback["update_example"]["changes"];
+        assert_eq!(example.as_array().unwrap().len(), 2);
+        assert_eq!(example[0]["target"], "example_result");
+        assert_eq!(example[1]["target"], "explanation");
+        assert!(!retry.contains("$workflow_update") && !retry.contains("/changes/"));
+        // Actual failure shape: replace closed before the second pointer.
+        let broken = r#"{"$workflow_update":{"revision":1,"replace":{"/changes/0/value":"甲"},"/changes/1/value":"乙"}}}"#;
+        let error = s.submit(broken, false).unwrap_err();
+        let retry = s.retry(&error).unwrap();
+        assert_eq!(object(retry.lines().last().unwrap()).unwrap()["update_example"], feedback["update_example"]);
+        assert!(s.retry(&error).is_none());
+        assert_eq!(s.candidate.value, before);
+        assert_eq!(s.candidate.revision, 1);
+        crate::step_journal::adopt(tmp.path(), "old", "new");
+        let mut resumed = create();
+        let note = resumed.bind("new", "writer", "prompt", Default::default()).unwrap();
+        assert_eq!(object(note.lines().last().unwrap()).unwrap()["update_example"], feedback["update_example"]);
+        let corrected = json!({"changes":[
+            {"target":"explanation","value":"输入非空时直接返回。"},
+            {"target":"example_result","value":"本次调用提前返回。"}]});
+        for session in [&mut s, &mut resumed] {
+            let accepted = object(&session.submit(&corrected.to_string(), false).unwrap()).unwrap();
+            assert_eq!(accepted["changes"][0], corrected["changes"][1]);
+            assert_eq!(accepted["changes"][1], corrected["changes"][0]);
+            assert_eq!(accepted["changes"][2], first["changes"][2]);
+        }
+    }
+
+    #[test]
+    fn sentence_retries_only_replace_the_failed_sentence_in_a_multi_field_patch() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let mut vars = fixture();
+        let mut draft = object(&vars["article_draft"]).unwrap();
+        draft["explanation"] = json!("先看条件。这里需要解释返回的原因。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let feedback = r#"VERDICT: REJECT
+TARGETS: ["recap","explanation"]
+recap：总结不清
+explanation：原文“这里需要解释返回的原因”缺少条件"#;
+        let repair = Arc::new(Repair::prepare(&vars, feedback).unwrap().unwrap());
+        let mut s = session("output_key='article_draft'");
+        s.article_binding = Some(repair.binding());
+        let check = repair.clone();
+        s.extra = Some(Arc::new(move |text| check.apply_checked(text).map(drop)));
+        let first = json!({"changes":[{"target":"recap","value":"先核对输入后再判断返回条件。"},
+            {"target":"explanation","value":"条件成立。提前返回。"}]});
+        let err = s.submit(&first.to_string(), false).unwrap_err();
+        let retry = s.retry(&err).unwrap();
+        assert!(retry.contains("explanation") && !retry.contains("$workflow_update"));
+        let corrected = json!({"changes":[{"target":"explanation","value":"条件成立时提前返回。"}]});
+        let accepted = s.submit(&corrected.to_string(), false).unwrap();
+        let result = object(&repair.apply(&accepted).unwrap()).unwrap();
+        assert_eq!(result["explanation"], "先看条件。条件成立时提前返回。");
+        assert_eq!(result["recap"], "先核对输入后再判断返回条件。");
+    }
+
+    #[test]
+    fn article_changes_group_literal_glossary_keys_without_replacing_siblings() {
+        let mut s = session("output_key='article_draft'");
+        s.candidate.stage(json!({"base":"v1","changes":[
+            {"target":"terms","value":{"a/b":"旧","~1":"旧","other":"保留"}}
+        ]}), None).unwrap();
+        s.candidate.reject(Rejection {
+            message: "修订释义".into(),
+            issues: ["a~1b", "~01"].into_iter().map(|key| Issue {
+                path: format!("/changes/0/value/{key}"),
+                code: "article_patch".into(),
+                message: "缺少说明".into(),
+            }).collect(),
+        });
+        let (mut correction, issues) = s.candidate.article_changes().unwrap();
+        assert_eq!(issues.as_array().unwrap().len(), 2);
+        assert_eq!(correction, json!({"changes":[{"target":"terms",
+            "value":{"a/b":"修订后的释义","~1":"修订后的释义"}}]}));
+        correction["changes"][0]["value"]["other"] = json!("越界");
+        let merged = s.candidate.article_retry(&correction).unwrap().unwrap();
+        assert_eq!(merged["changes"][0]["value"]["other"], "保留");
+    }
+
+    #[test]
     fn glossary_collision_can_be_corrected_without_resending_prose() {
         use crate::code2book::article_repair::{Repair, tests::fixture};
         let mut vars = fixture();
@@ -979,7 +1101,8 @@ mod tests {
             {"target":"recap","value":"本节核实输入与结果之间的对应关系。"},
             {"target":"terms.指针","value":{"name":"地址","meaning":"覆盖原定义"}}]});
         let err = s.submit(&first.to_string(), false).unwrap_err();
-        assert!(s.retry(&err).unwrap().contains("/changes/1/value"));
+        let retry = s.retry(&err).unwrap();
+        assert!(retry.contains("terms.指针") && !retry.contains("$workflow_update"));
         let correction = json!({"changes":[{"target":"terms.指针","value":null}]});
         let accepted = s.submit(&correction.to_string(), false).unwrap();
         let result = object(&repair.apply(&accepted).unwrap()).unwrap();
@@ -1011,7 +1134,8 @@ mod tests {
         next.as_object_mut().unwrap().remove("base");
         let err = s.submit(&next.to_string(), false).unwrap_err();
         assert!(err.contains("没有变化"), "{err}");
-        assert!(s.retry(&err).unwrap().contains("/changes/2/value"));
+        let retry = s.retry(&err).unwrap();
+        assert!(retry.contains("terms.指针") && !retry.contains("$workflow_update"));
         assert!(s.retry(&err).is_none());
         let final_edit = json!({"changes":[
             {"target":"terms.指针","value":"保存变量所在的地址"}]});

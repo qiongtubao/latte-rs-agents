@@ -153,6 +153,47 @@ impl Candidate {
         !self.issues.is_empty() && self.issues.iter().all(|i| i.code == "unchanged")
     }
 
+    fn can_retry_article(&self) -> bool {
+        !self.allowed.is_empty() && !self.issues.is_empty() && self.issues.iter().all(|i| {
+            matches!(i.code.as_str(),
+                "article_field" | "article_note" | "article_patch" | "unchanged" | "sentence")
+        })
+    }
+
+    // Keep correction transport identical to the writer's first submission.
+    // The candidate owns array positions, including nested glossary paths.
+    // Never advertise a partial scope unless the same merge can enforce it.
+    pub(super) fn article_changes(&self) -> Option<(Value, Value)> {
+        if !self.can_retry_article() {
+            return None;
+        }
+        let rows = self.value.as_ref()?.get("changes")?.as_array()?;
+        let mut edits = BTreeMap::new();
+        let mut issues = Vec::new();
+        for issue in &self.issues {
+            let (index, field) = issue.path.strip_prefix("/changes/")?.split_once('/')?;
+            let index = index.parse::<usize>().ok()?;
+            let target = rows.get(index)?.get("target")?.as_str()?;
+            issues.push(serde_json::json!({"target":target,"message":issue.message}));
+            if !self.allowed.contains(&issue.path) {
+                continue;
+            }
+            let edit = edits.entry(index).or_insert_with(|| {
+                serde_json::json!({"target":target,"value":{}})
+            });
+            if field == "value" {
+                edit["value"] = Value::from("按原字段类型填写修订值");
+            } else if target == "terms" {
+                let key = field.strip_prefix("value/")?.replace("~1", "/").replace("~0", "~");
+                edit["value"][key] = Value::from("修订后的释义");
+            } else {
+                return None;
+            }
+        }
+        let example = serde_json::json!({"changes":edits.into_values().collect::<Vec<_>>()});
+        Some((example, Value::Array(issues)))
+    }
+
     // A native article retry can be a plain object containing only the
     // rejected fields. Resolve row identities before interpreting the original
     // JSON pointers. A partial array never replaces the original array.
@@ -160,15 +201,7 @@ impl Candidate {
         let Some(base) = &self.value else {
             return Ok(None);
         };
-        if self.allowed.is_empty()
-            || self.issues.is_empty()
-            || !self.issues.iter().all(|i| {
-                matches!(
-                    i.code.as_str(),
-                    "article_field" | "article_note" | "article_patch" | "unchanged"
-                )
-            })
-        {
+        if !self.can_retry_article() {
             return Ok(None);
         }
         let mut aligned = raw.clone();
