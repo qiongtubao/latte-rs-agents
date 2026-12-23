@@ -153,6 +153,41 @@ impl<'a> Paths<'a> {
     }
 }
 
+// A cited call/write site fixes the necessary caller polarity even when
+// the description of the arithmetic appears in a different clause.
+fn site_conflict(pair: &Value, sentence: &str) -> Option<String> {
+    static SITE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"为(真|假)时[，,]?(?:经由?|走到?|进入|执行|调用|在|到)?第([0-9]+)行").unwrap()
+    });
+    let text = sentence.split_whitespace().collect::<String>().replace('`', "");
+    let expr = pair["condition"].as_str()?;
+    let condition = expr.split_whitespace().collect::<String>();
+    let inc = pair["increment_when_true"].as_bool()?;
+    for hit in SITE.captures_iter(&text) {
+        let prefix = &text[..hit.get(0)?.start()];
+        let Some(before) = prefix.strip_suffix(&condition) else { continue };
+        if before.ends_with('!') || before.ends_with("并非") {
+            continue;
+        }
+        let line = hit[2].parse::<u64>().ok()?;
+        let mut polarities = BTreeSet::new();
+        for (site, increasing) in [
+            ("up", Some(true)),
+            ("down", Some(false)),
+            ("call_line", pair["call_up"].as_bool()),
+        ] {
+            if pair[site].as_u64() == Some(line) {
+                polarities.insert(increasing? == inc);
+            }
+        }
+        if polarities.len() == 1 && !polarities.contains(&(&hit[1] == "真")) {
+            let expected = if polarities.contains(&true) { "真" } else { "假" };
+            return Some(format!("第 {line} 行所在路径要求第 {} 行 {expr} 为{expected}，还需满足路径内部条件。", pair["line"]));
+        }
+    }
+    None
+}
+
 pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<String> {
     let pairs = facts["branch_updates"].as_array()?;
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -175,6 +210,11 @@ pub(super) fn conflict(facts: &Value, term: Option<&str>, text: &str) -> Option<
         for sentence in text.split_inclusive(['。', '！', '？', '?', '\n']) {
             if sentence.ends_with(['？', '?']) {
                 continue;
+            }
+            if term.is_some_and(mentions) || mentions(sentence) {
+                if let Some(reason) = site_conflict(pair, sentence) {
+                    return Some(reason);
+                }
             }
             for hit in CLAIM.captures_iter(sentence) {
                 let found = hit.get(0)?;

@@ -12,7 +12,7 @@ pub(super) fn binding(
 ) -> Vec<u8> {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     for value in [
-        "article-dispute-v1",
+        "article-dispute-v2",
         topic,
         step,
         task,

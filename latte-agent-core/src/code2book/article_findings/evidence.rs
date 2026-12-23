@@ -33,6 +33,68 @@ fn contains(value: &Value, quote: &str) -> bool {
     }
 }
 
+// A FACT starts with the disputed text. Only prose fields share the
+// same edit contract. Other fields count towards ambiguity, but never
+// become writable through this fallback.
+fn locate_prose(f: &mut Finding, draft: &Value) {
+    const PROSE: [&str; 3] = ["introduction", "explanation", "recap"];
+    if !matches!(kind(&f.reason), Kind::Fact) || !PROSE.contains(&f.target.as_str()) {
+        return;
+    }
+    let Some(quote) = revisions::quotes(&f.reason).next() else {
+        return;
+    };
+    if quote.chars().count() < 8 || contains(&draft[&f.target], quote) {
+        return;
+    }
+    let Some(fields) = draft.as_object() else {
+        return;
+    };
+    let mut owners = fields.iter().filter(|(_, value)| contains(value, quote));
+    if let Some((key, value)) = owners.next() {
+        if PROSE.contains(&key.as_str()) && value.is_string() && owners.next().is_none() {
+            f.target.clone_from(key);
+        }
+    }
+}
+
+// In a three-column finding the evidence may include quoted JSON keys
+// or inline code before the explicit citation. Keep the impact column
+// out of evidence selection, even if it quotes a proposed replacement.
+fn evidence_column<'a>(reason: &'a str, original: &str) -> Option<&'a str> {
+    let tail = reason
+        .strip_prefix("[FACT]")?
+        .trim_start()
+        .strip_prefix('「')?
+        .strip_prefix(original)?
+        .strip_prefix('」')?
+        .trim_start()
+        .strip_prefix(['|', '｜'])?
+        .trim_start();
+    // A directly quoted anchor already has precise boundaries, including
+    // punctuation and operators inside the quotation.
+    if tail.starts_with('「') {
+        return None;
+    }
+    // With no closing separator, limit attributed evidence to one sentence.
+    let (evidence, _) = tail.split_once(['|', '｜', '。'])?;
+    Some(evidence)
+}
+
+fn column_citation(evidence: &str) -> Option<&str> {
+    if !evidence.contains(['「', '」']) {
+        let mut quotes = revisions::quotes(evidence);
+        let first = quotes.next()?;
+        return quotes.next().is_none().then_some(first);
+    }
+    let (before, rest) = evidence.split_once('「')?;
+    let (quote, after) = rest.split_once('」')?;
+    if before.contains('」') || quote.contains('「') || after.contains(['「', '」']) {
+        return None;
+    }
+    Some(quote.trim())
+}
+
 fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     let mut quotes = revisions::quotes(&f.reason);
     let cited = match kind(&f.reason) {
@@ -48,7 +110,11 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
         Kind::Gap => None,
         Kind::Style | Kind::Legacy => return false,
     };
-    let Some(anchor) = quotes.next() else {
+    let anchor = match cited.and_then(|original| evidence_column(&f.reason, original)) {
+        Some(column) => column_citation(column),
+        None => quotes.next(),
+    };
+    let Some(anchor) = anchor else {
         return false;
     };
     // GAP may locate the omission in the draft before citing a source.
@@ -130,7 +196,18 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
                     })
                 })))
     };
+    // Reviewers sometimes wrap a verbatim citation and its attribution
+    // together. Only inspect the designated evidence slot, never later
+    // suggestions. Multiple nested quotes have no unique anchor.
+    let nested_fact = || {
+        let mut inner = revisions::quotes(anchor);
+        cited.is_some()
+            && inner.next().is_some_and(|quote| {
+                quote.chars().count() >= 8 && inner.next().is_none() && supported_by(quote)
+            })
+    };
     supported_by(anchor)
+        || nested_fact()
         || (cited.is_none()
             && contains(article_repair::field(draft, &f.target), anchor)
             && quotes.next().is_some_and(supported_by))
@@ -196,10 +273,11 @@ impl EvidenceReview {
         };
         let mut missing = Vec::new();
         let mut kept = Vec::new();
-        for f in items {
+        for mut f in items {
             if matches!(kind(&f.reason), Kind::Style) {
                 continue;
             }
+            locate_prose(&mut f, &draft);
             if let Some(reason) = formula
                 .as_ref()
                 .and_then(|calc| calc.review_conflict(&f.reason))
@@ -254,6 +332,82 @@ mod tests {
     const FACT: &str = "FIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放";
     const STYLE: &str = "FIX: recap | [STYLE] 建议换一个词";
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
+
+    #[test]
+    fn fact_uses_unique_prose_quote_then_checks_the_independent_anchor() {
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["recap"] = json!("第 234 行断言不改变该计算，结果需另行核对。");
+        draft["explanation"] = json!("第 235 行的断言只保证传进来的 arena 非空，并不改变计算。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let line = "FIX: explanation | [FACT]「第 234 行断言不改变该计算」/正文「第 235 行的断言只保证传进来的 arena 非空」行号冲突";
+        let expected = fix(&line.replacen("explanation", "recap", 1));
+        let mut review = EvidenceReview::for_template(FORMAT, false);
+        assert_eq!(
+            review.assess(&vars, &fix(line)).unwrap(),
+            Some(expected.clone())
+        );
+        let wrapped = "FIX: recap | [FACT]「第 234 行断言不改变该计算」|「源码中第 234 行为空行；正文写“第 235 行的断言只保证传进来的 arena 非空”，两者行号冲突」请核对";
+        assert_eq!(
+            review.assess(&vars, &fix(wrapped)).unwrap(),
+            Some(fix(wrapped))
+        );
+        let columns = r#"FIX: recap | [FACT]「第 234 行断言不改变该计算」| 该行为空（"source":""），正文写「第 235 行的断言只保证传进来的 arena 非空」 | 请核对"#;
+        assert_eq!(
+            review.assess(&vars, &fix(columns)).unwrap(),
+            Some(fix(columns))
+        );
+        let attributed = columns.replace(" | 请核对", "。建议改为「第 235 行断言」");
+        assert_eq!(
+            review.assess(&vars, &fix(&attributed)).unwrap(),
+            Some(fix(&attributed))
+        );
+        for bad in [
+            attributed.replace("正文写", "。建议写"),
+            columns.replace("正文写", "「含糊引用」正文写"),
+            columns.replace("正文写", "| 建议写"),
+            columns.replace(r#"该行为空（"source":""），正文写"#, "缺失 | 建议写"),
+            wrapped.replace("235", "236"),
+            wrapped.replace("正文写", "“另一段引文”正文写"),
+            wrapped.replace("第 235 行的断言只保证传进来的 arena 非空", "第 235 行"),
+            wrapped.replace("234 行断言", "234 00 行断言"),
+        ] {
+            assert!(EvidenceReview::default().assess(&vars, &fix(&bad)).is_err());
+        }
+        let mut review = EvidenceReview::default();
+        assert!(
+            review
+                .assess(
+                    &vars,
+                    &fix(&format!(
+                        "{line}\nFIX: introduction | [GAP]「无此证据」缺失"
+                    ))
+                )
+                .is_err()
+        );
+        assert_eq!(
+            review.assess(&vars, "VERDICT: PASS").unwrap(),
+            Some(expected)
+        );
+
+        for bad in [
+            line.replace("235", "999"),
+            line.replace("第 234 行断言不改变该计算", "断言不改变"),
+            line.replace("[FACT]", "[GAP]"),
+            line.replace("explanation", "notes.42"),
+        ] {
+            assert!(
+                EvidenceReview::default().assess(&vars, &fix(&bad)).is_err(),
+                "{bad}"
+            );
+        }
+        draft["notes"]["42"] = draft["recap"].clone();
+        for recap in [draft["recap"].clone(), json!("另一段小结")] {
+            draft["recap"] = recap;
+            vars.insert("article_draft".into(), draft.to_string());
+            assert!(EvidenceReview::default().assess(&vars, &fix(line)).is_err());
+        }
+    }
 
     #[test]
     fn only_substantive_findings_authorize_repairs() {
