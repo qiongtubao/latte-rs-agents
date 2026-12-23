@@ -85,6 +85,16 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
         {
             return None;
         }
+        // Only schema keys are case insensitive. Everything after the
+        // first dot is a literal term or line identifier, never an alias.
+        let end = item.target.find('.').unwrap_or(item.target.len());
+        let root = &mut item.target[..end];
+        if matches!(root.to_ascii_lowercase().as_str(),
+            "introduction" | "explanation" | "example_input" | "example_result"
+            | "example_reason" | "recap" | "self_check" | "answer" | "terms" | "notes")
+        {
+            root.make_ascii_lowercase();
+        }
         item.reason = item.reason.trim().to_owned();
     }
     let mut seen = BTreeSet::new();
@@ -524,6 +534,19 @@ FIX: recap | 边界不明。"#;
         let bound = publication::bind_article_review(&canonical, &prompt, &vars, None).unwrap();
         assert!(article_repair::Repair::prepare(&vars, &bound).unwrap().is_some());
         assert!(include_str!("../../../config/workflows/code2book_write_article.toml").contains(LINE_FORMAT));
+    }
+
+    #[test]
+    fn review_keys_ignore_ascii_case_without_rewriting_identifiers_or_expanding_scope() {
+        let raw = normalize("VERDICT: REJECT\nFIX: Terms | 补充术语\nFIX: terms | 补充术语\nFIX: Example_Reason | 核对 Terms").unwrap();
+        assert_eq!(article_repair::targets(&raw).unwrap(), ["terms", "example_reason"]);
+        assert_eq!(raw.matches("补充术语").count(), 1);
+        assert!(raw.contains("example_reason：核对 Terms"));
+        let leaf = normalize("VERDICT: REJECT\nFIX: TERMS.Cache.ID | 核对名称\nFIX: Notes.42 | 核对行号").unwrap();
+        assert_eq!(article_repair::targets(&leaf).unwrap(), ["terms.Cache.ID", "notes.42"]);
+        let vars = article_repair::tests::fixture();
+        let bad = normalize("VERDICT: REJECT\nFIX: Term | 不能猜测字段").unwrap();
+        assert!(article_repair::Repair::prepare(&vars,&bad).is_err());
     }
 
     #[test]
