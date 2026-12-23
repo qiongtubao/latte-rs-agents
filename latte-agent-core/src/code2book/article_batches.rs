@@ -263,6 +263,7 @@ fn upstream(payload: &Value) -> Option<&Value> {
 pub(crate) struct Batch {
     material: Arc<Material>,
     local_material: Arc<str>,
+    prose_material: Option<Arc<str>>,
     signature: Option<Arc<str>>,
     note_evidence: Option<Arc<str>>,
     lines: Vec<usize>,
@@ -545,10 +546,15 @@ impl Batch {
                 notes.entry(line).or_insert(note);
             }
         }
+        let local = local_material(&payload);
+        let prose_material = calculation_steps::prose_context(&local)
+            .map(|view| compact(&view).map(Arc::from))
+            .transpose()?;
         let mut batch = Self {
             windows: windows::plan(&m, &lines),
             material: Arc::new(m),
-            local_material: compact(&local_material(&payload))?.into(),
+            local_material: compact(&local)?.into(),
+            prose_material,
             note_evidence: note_evidence(&payload).map(Arc::from),
             signature: payload
                 .get("enclosing_signature")
@@ -666,6 +672,11 @@ impl Batch {
     }
 
     pub(crate) fn local_context(&self) -> Option<&str> {
+        if self.example.is_some() && self.sentence.is_none() {
+            if let Some(view) = &self.prose_material {
+                return Some(view);
+            }
+        }
         Some(&self.local_material)
     }
 

@@ -712,6 +712,46 @@ void reset(void) {
     }
 
     #[test]
+    fn only_complete_rendered_branches_leave_the_prose_task() {
+        let facts = calculation_origins(PATHS, &material()).unwrap();
+        let mut payload = serde_json::to_value(material()).unwrap();
+        payload["calculation_steps"] = json!(calculation_steps::collect(&facts));
+        payload["calculation_origins"] = facts;
+        let origins = &mut payload["calculation_origins"];
+        let other = json!({"start":42,"code":"cfg->order[k] = 1;"});
+        origins["member_writes"].as_array_mut().unwrap().push(other.clone());
+        origins["decrement_bounds"] = json!([{"field":"order","line":4},{"field":"other","line":22}]);
+        let step = toml::from_str("id='write'\nrole='tech_writer'\ntask='{{material}}'").unwrap();
+        let mut batch = Batch::start(&payload.to_string(), &step, None).unwrap();
+        let state = Arc::make_mut(&mut batch);
+        state.example = None;
+        assert!(state.local_context().unwrap().contains("branch_updates"));
+        state.example = Some(Example {
+            example_input: "输入".into(),
+            example_result: "输出".into(),
+            example_reason: "原因".into(),
+        });
+        let view: Value = decode(state.local_context().unwrap()).unwrap();
+        let writer = &view["calculation_origins"];
+        assert!(writer.get("branch_updates").is_none());
+        assert_eq!(writer["member_writes"], json!([other]));
+        assert_eq!(writer["decrement_bounds"], payload["calculation_origins"]["decrement_bounds"]);
+        assert_eq!(view["calculation_steps"][0]["possible_writers"], json!(["raise", "tune"]));
+        assert_eq!(view["calculation_steps"][0]["engine_rendered_section"], "order 的增减条件");
+        assert_eq!(view["code"], payload["code"]);
+        assert!(guard_conflict(&state.material, Some("order"), "当 (level > 0) 为假时经第 3 行进入 raise。").is_some());
+
+        let mut stale = payload.clone();
+        stale["calculation_steps"][0]["steps"][1]["when"] = json!([]);
+        assert!(calculation_steps::prose_context(&stale).is_none());
+        let guide = payload["calculation_steps"][0].clone();
+        payload["calculation_steps"] = json!([guide, guide]);
+        assert!(calculation_steps::prose_context(&payload).is_none());
+        payload["calculation_steps"] = json!([]);
+        assert!(calculation_steps::prose_context(&payload).is_none());
+    }
+
+    #[test]
     fn the_two_paths_survive_guide_serialization_and_rendering() {
         let mut m = material();
         let facts = calculation_origins(PATHS, &m).unwrap();

@@ -339,13 +339,56 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
     None
 }
 
+// A minimum shift is not a minimum result. Scope the check to a named
+// dynamic result and a source-backed, mutable right operand. A post-write
+// bound alone never establishes the value read by the caller.
+fn shift_boundary(m: &Material, term: Option<&str>, text: &str) -> Option<&'static str> {
+    use crate::learn_cite::contains_word;
+    use std::sync::LazyLock;
+    if !["至少", "不低于", "编译时", "编译期"].iter().any(|s| text.contains(s)) {
+        return None;
+    }
+    let origins = m.calculation_origins.as_ref()?;
+    let calc = derive(m)?;
+    let [_, field] = calc.dynamic.as_ref()?;
+    if calc.op != ">>" || !origins["branch_updates"].as_array()?.iter().any(|p| p["field"] == *field) {
+        return None;
+    }
+    static HALF: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:至少[为是有]?|不低于)\s*(?:上限|原值|容量|最大容量|左操作数)的(?:一半|二分之一|1/2)").unwrap()
+    });
+    let bounded = origins["decrement_bounds"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| row["field"] == *field && row["min_after_decrement"].as_u64().is_some_and(|n| n >= 1))
+    });
+    for sentence in text.split_inclusive(['。', '！', '？', '?', '；', ';', '\n']) {
+        if sentence.ends_with(['？', '?']) { continue; }
+        for clause in sentence.split(['，', ',']) {
+            if ["并非", "不是", "不能", "不一定", "误以为", "是否", "假设", "如果", "若"]
+                .iter().any(|s| clause.contains(s)) {
+                continue;
+            }
+            if bounded && HALF.captures_iter(clause).any(|hit| &hit[1] == calc.name) {
+                return Some("右移位数的下界不能推出结果的下界。非负数在有效范围内右移至少一位，结果至多为原值的一半，向下取整。");
+            }
+            if (clause.contains("编译时初始化") || clause.contains("编译期初始化"))
+                && (contains_word(clause, field)
+                    || term.is_some_and(|t| contains_word(t, field))
+                    || (clause.contains("后者") && contains_word(sentence, field)))
+            {
+                return Some("源码中的函数写入不能证明该字段在编译时初始化。请区分初始化语句与运行时读取。");
+            }
+        }
+    }
+    None
+}
+
 pub(in crate::code2book) fn numeric_conflict(
     m: &Material,
     term: Option<&str>,
     text: &str,
 ) -> Option<&'static str> {
     use std::sync::LazyLock;
-    if let Some(reason) = shift_product(m, term, text) {
+    if let Some(reason) = shift_product(m, term, text).or_else(|| shift_boundary(m, term, text)) {
         return Some(reason);
     }
     static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -638,6 +681,30 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn shift_count_lower_bound_cannot_be_applied_to_the_result() {
+        let mut m = material();
+        m.code[1] = " unsigned count = capacity(&table[index])".into();
+        m.code[2] = " >> cfg->order[index];".into();
+        let bad = "不会减到零，所以 count 至少是上限的一半。";
+        assert!(numeric_conflict(&m, None, bad).is_none());
+        m.calculation_origins = Some(json!({
+            "branch_updates":[{"field":"order"}],
+            "decrement_bounds":[{"field":"order","min_after_decrement":1}]
+        }));
+        let evidence = calculation_evidence(&m).unwrap();
+        let bound = evidence["result_bound"].as_str().unwrap();
+        assert!(derive(&m).unwrap().example(m.coverage.as_ref().unwrap()).unwrap().example_result.contains(bound));
+        assert!(numeric_conflict(&m, None, bad).is_some());
+        assert!(numeric_conflict(&m, None, "读取 cfg->order，后者是编译时初始化的值").is_some());
+        for ok in ["count 至多是上限的一半", "count 至少是上限的一半吗？", "并非 count 至少是上限的一半", "discount 至少是上限的一半", "order 不是编译时初始化"] {
+            assert!(numeric_conflict(&m, None, ok).is_none(), "{ok}");
+        }
+        m.code[2] = " << cfg->order[index];".into();
+        assert!(calculation_evidence(&m).unwrap().get("result_bound").is_none());
+        assert!(numeric_conflict(&m, None, bad).is_none());
+    }
+
+    #[test]
     fn dynamic_calculations_do_not_imply_defaults() {
         let mut m = material();
         m.code[1] = " unsigned count = capacity(&table[index])".into();
@@ -645,7 +712,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let calc = derive(&m).unwrap();
         let example = calc.example(m.coverage.as_ref().unwrap()).unwrap();
         assert!(example.example_result.contains("count = A >> B"));
-        assert!(example.example_result.contains("没有实测记录"));
+        assert!(example.example_result.contains("至多为 A 的一半"));
         assert!(measurement_claim(&example.example_result).is_none());
         assert!(example.example_reason.contains("cfg->order[index]"));
         for text in [

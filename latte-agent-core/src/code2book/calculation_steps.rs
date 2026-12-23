@@ -307,6 +307,52 @@ fn branch_guide(pair: &Value, origins: &Value) -> Option<Guide> {
     })
 }
 
+// Only the prose writer gets this view. The reviewer, validator and replay
+// binding keep the full pinned material. A budget-truncated guide must never
+// hide a write: reconstruct both paths and require the exact published rows.
+pub(super) fn prose_context(local: &Value) -> Option<Value> {
+    let origins = &local["calculation_origins"];
+    let pairs = origins["branch_updates"].as_array()?;
+    let guides = local["calculation_steps"].as_array()?;
+    if pairs.is_empty() {
+        return None;
+    }
+    let writes = origins["member_writes"].as_array()?;
+    let mut sites = BTreeSet::new();
+    let mut view = local.clone();
+    for pair in pairs {
+        let guide = branch_guide(pair, origins)?;
+        let expected = serde_json::to_value(&guide).ok()?;
+        let mut matches = guides.iter().enumerate().filter(|(_, row)| **row == expected);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut writers = BTreeSet::new();
+        for step in &guide.steps {
+            if !sites.insert(step.line as u64) {
+                return None;
+            }
+            let write = writes.iter().find(|row| row["start"] == step.line)?;
+            writers.insert(write["in"].as_str()?);
+        }
+        // Keep mutability visible alongside any initializer. The specific
+        // predicates, directions and call sites belong to the rendered guide.
+        view["calculation_steps"][index] = json!({
+            "field": guide.function,
+            "engine_rendered_section": guide.heading(),
+            "possible_writers": writers,
+            "boundary": "这些函数可能改写该字段，初始值不能证明本次读取值。"
+        });
+    }
+    let facts = view["calculation_origins"].as_object_mut()?;
+    facts.remove("branch_updates");
+    facts.get_mut("member_writes")?.as_array_mut()?.retain(|row| {
+        !row["start"].as_u64().is_some_and(|n| sites.contains(&n))
+    });
+    Some(view)
+}
+
 pub(super) fn collect(origins: &Value) -> Vec<Guide> {
     let mut guides = Vec::new();
     let mut remaining = 4094;
@@ -355,13 +401,19 @@ pub(super) fn include_primary(m: &mut Material) {
     }
 }
 
+impl Guide {
+    fn heading(&self) -> String {
+        if self.branch_line.is_some() {
+            format!("{} 的增减条件", self.function)
+        } else {
+            format!("{} 的计算步骤", self.function)
+        }
+    }
+}
+
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
     for guide in &m.calculation_steps {
-        let heading = if guide.branch_line.is_some() {
-            format!("{} 的增减条件", guide.function)
-        } else {
-            format!("{} 的计算步骤", guide.function)
-        };
+        let heading = guide.heading();
         let mut intro = format!(
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
             m.source_path

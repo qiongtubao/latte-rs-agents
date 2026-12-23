@@ -55,6 +55,8 @@ pub(super) fn evaluate(a: u32, op: &str, b: u32) -> Option<u32> {
     (value <= 32767).then_some(value)
 }
 
+const RIGHT_SHIFT_BOUND: &str = "当 A 非负、B 至少为 1 且移位有效时，结果至多为 A 的一半，向下取整。";
+
 impl Calculation {
     fn conclusion(&self) -> Option<Conclusion> {
         if self.dynamic.is_some() {
@@ -75,11 +77,17 @@ impl Calculation {
             Conclusion::Range { .. } => "移位有效时的保守范围，具体结果依赖右操作数。",
             Conclusion::Symbolic => "源码证明计算关系。初始化值、配置默认值和观察计划不能单独证明本次读取值。可列出有依据的条件推演，不要求唯一数值。",
         };
-        Some(json!({
+        let mut evidence = json!({
             "lines":[self.first, self.last], "target":self.name,
             "left":self.left, "operator":self.op, "right":self.right,
             "conclusion":conclusion, "boundary":boundary
-        }))
+        });
+        // The evidence participates in the article input digest. Only
+        // symbolic right shifts need a new example and renewed approval.
+        if matches!(conclusion, Conclusion::Symbolic) && self.op == ">>" {
+            evidence["result_bound"] = json!(RIGHT_SHIFT_BOUND);
+        }
+        Some(evidence)
     }
 
     pub(in crate::code2book::article_batches) fn example(
@@ -92,8 +100,9 @@ impl Calculation {
             Conclusion::Range { min, max } => format!(
                 "按源码推算，移位位数有效时，{} 的初始化结果在 {min} 到 {max} 之间。具体值取决于本次读取的移位位数。", self.name),
             Conclusion::Symbolic => format!(
-                "按源码推算，{} = A {} B，其中 A 是本次读取的 {}，B 是本次读取的 {}。本例没有实测记录，代入同一次计算的两个读数才能核对实际结果。",
-                self.name, self.op, self.left, self.right),
+                "按源码推算，{} = A {} B，其中 A 是本次读取的 {}，B 是本次读取的 {}。{}代入同一次计算的两个读数才能核对实际结果。",
+                self.name, self.op, self.left, self.right,
+                if self.op == ">>" { RIGHT_SHIFT_BOUND } else { "本例没有实测记录，" }),
         };
         Some(Example {
             example_input: if coverage.condition.chars().count() < 8 {
