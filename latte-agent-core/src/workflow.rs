@@ -18575,7 +18575,21 @@ async fn run_workflow_serial(
                         if let Some(check) = article_recheck.take() {
                             response = check.reconcile(response);
                         }
-                        match finding_evidence.assess(&step_vars, &response) {
+                        let assessment = finding_evidence.assess(&step_vars, &response);
+                        // Only a full review can split independent findings. Scoped
+                        // rechecks still need their own full-review escalation.
+                        let assessment = assessment.or_else(|reason| {
+                            if framing_review.is_none() && disputed_fields.is_empty() {
+                                if let Some(repair) = finding_evidence.ready_repair(&step_vars) {
+                                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                                        message: "先修订已核实的问题，争议意见不授予修改权限，修订后重新核查全文".into(),
+                                    });
+                                    return Ok(Some(repair));
+                                }
+                            }
+                            Err(reason)
+                        });
+                        match assessment {
                             Ok(Some(checked)) => response = checked,
                             Ok(None) => {}
                             Err(reason) => {

@@ -93,6 +93,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(reason.contains("缺少条件"));
+        let ready = restored.ready_repair(&vars).unwrap();
+        assert_eq!(live.ready_repair(&vars).unwrap(), ready);
+        assert!(ready.contains("未说明释放") && !ready.contains("recap"));
         let pass = "VERDICT: PASS";
         let result = restored.assess(&vars, pass).unwrap().unwrap();
         assert_eq!(live.assess(&vars, pass).unwrap().unwrap(), result);

@@ -167,7 +167,18 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
         let mut candidates = index
             .names
             .iter()
-            .filter(|(name, _)| index.plausible(token, name));
+            .filter(|(name, _)| {
+                // A doubled first letter changes the two-byte prefix. Allow
+                // this exception only for the pinned entry symbol, never
+                // arbitrary neighboring APIs or an extra qualifier.
+                let doubled = name.as_str() == m.symbol
+                    && name.len() >= 8
+                    && name.contains('_')
+                    && name.as_bytes()[0].is_ascii_alphabetic()
+                    && token.as_bytes()[0] == name.as_bytes()[0]
+                    && &token[1..] == name.as_str();
+                doubled || index.plausible(token, name)
+            });
         let Some((name, line)) = candidates.next() else {
             continue;
         };
@@ -224,6 +235,19 @@ mod tests {
         let mut m = fixture();
         m.code.insert(1, "    flash_buffer(buffer);".into());
         assert!(conflict(&m, "调用 flosh_buffer").is_none());
+    }
+
+    #[test]
+    fn only_a_doubled_initial_on_the_entry_symbol_crosses_the_prefix_boundary() {
+        let mut m = fixture();
+        m.symbol = "flush_buffer".into();
+        m.code = vec!["void flush_buffer(void) { drain_queue(); }".into()];
+        assert!(conflict(&m, "fflush_buffer 是本节入口。").is_some());
+        assert!(conflict(&m, "xflush_buffer ddrain_queue flush_buffer").is_none());
+        let mut m = fixture();
+        m.symbol = "flush_buffer".into();
+        m.code = vec!["void flush_buffer(void) { fflush_buffer(); }".into()];
+        assert!(conflict(&m, "fflush_buffer").is_none());
     }
 
     #[test]

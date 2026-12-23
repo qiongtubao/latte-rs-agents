@@ -231,6 +231,29 @@ impl EvidenceReview {
         }
     }
 
+    // A dispute can authorize a repair, never publication. Recheck the
+    // combined scope against this exact snapshot before handing it to the
+    // ordinary rejection pipeline (ownership, reopen checks and ledger).
+    pub(crate) fn ready_repair(&self, vars: &HashMap<String, String>) -> Option<String> {
+        if !self.rechecking {
+            return None;
+        }
+        let raw = receipt(&self.retained)?;
+        let material = vars.get("material")?;
+        let draft = vars.get("article_draft")?;
+        let sources: Value = decode(material).ok()?;
+        let current: Value = decode(draft).ok()?;
+        if !self.retained.iter().all(|f| supported(f, &sources, &current)) {
+            return None;
+        }
+        let checked = article_repair::check_rejection(&raw, material, draft).ok()?;
+        if checked != raw || article_repair::review_conflict(vars, &raw).is_some() {
+            return None;
+        }
+        article_repair::Repair::prepare(vars, &raw).ok()??;
+        Some(raw)
+    }
+
     // Older templates use untyped findings. Keep their original checks.
     // Once a typed dispute starts, losing the tags cannot bypass the check.
     pub(crate) fn assess(
@@ -297,6 +320,10 @@ impl EvidenceReview {
             for f in kept {
                 let single = receipt(std::slice::from_ref(&f)).expect("one finding");
                 if let Some(conflict) = article_repair::review_conflict(vars, &single) {
+                    missing.push(json!([f.target, f.reason, conflict]));
+                } else if let Err(conflict) = article_repair::check_rejection(
+                    &single, &vars["material"], &vars["article_draft"],
+                ) {
                     missing.push(json!([f.target, f.reason, conflict]));
                 } else if !self
                     .retained
@@ -443,6 +470,29 @@ mod tests {
         assert!(state.assess(&vars, &fix(STYLE)).is_err());
         assert!(state.assess(&vars, &fix("FIX: recap | 改词")).is_err());
         assert_eq!(state.assess(&vars, "VERDICT: PASS").unwrap(), None);
+    }
+
+    #[test]
+    fn mixed_findings_allow_only_verified_edits_on_the_current_snapshot() {
+        let mut vars = article_repair::tests::fixture();
+        let disputed = "FIX: recap | [GAP]「未提供的来源」缺少条件";
+        let same = "FIX: explanation | [FACT]「根据当前分支」「伪造证据」另一处问题";
+        let mut state = EvidenceReview::for_template(FORMAT, false);
+        assert!(state.assess(&vars, &fix(disputed)).is_err());
+        assert!(state.ready_repair(&vars).is_none());
+        let unknown = "FIX: missing_field | [GAP]「free(x);」缺少释放说明";
+        let mixed = fix(&format!("{FACT}\n{disputed}\n{same}\n{unknown}\n{FACT}"));
+        assert!(state.assess(&vars, &mixed).is_err());
+        let verified = state.ready_repair(&vars).unwrap();
+        assert_eq!(verified, fix(FACT));
+        let repair = article_repair::Repair::prepare(&vars, &verified).unwrap().unwrap();
+        let outside = json!({"base":repair.binding().base,
+            "changes":[{"target":"recap","value":"越权修改"}]});
+        assert!(repair.apply_checked(&outside.to_string()).is_err());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["explanation"] = json!("已经修订的正文");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(state.ready_repair(&vars).is_none());
     }
 
     #[test]
