@@ -19,32 +19,53 @@ fn decimal(s: &str) -> Option<u32> {
     s.parse().ok().filter(|n| *n <= 32767)
 }
 
+// Fold only complete subtrees. Each intermediate result must be safe
+// independently, even when the final expression would fit in an int.
+pub(super) fn constant(node: tree_sitter::Node<'_>, source: &str) -> Option<u32> {
+    fn visit(node: tree_sitter::Node<'_>, source: &str, depth: u8) -> Option<u32> {
+        let node = ungroup(node)?;
+        match node.kind() {
+            "number_literal" => decimal(&source[node.byte_range()]),
+            "binary_expression" if depth > 0 && node.named_child_count() == 2 => {
+                let op = node.child_by_field_name("operator")?;
+                let a = visit(node.child_by_field_name("left")?, source, depth - 1)?;
+                let b = visit(node.child_by_field_name("right")?, source, depth - 1)?;
+                evaluate(a, &source[op.byte_range()], b)
+            }
+            _ => None,
+        }
+    }
+    visit(node, source, 12)
+}
+
+fn evaluate(a: u32, op: &str, b: u32) -> Option<u32> {
+    let value = match op {
+        ">>" if b < 16 => a >> b,
+        "<<" if b < 16 => a << b,
+        "+" => a + b,
+        "-" => a.checked_sub(b)?,
+        "*" => a * b,
+        "/" => a.checked_div(b)?,
+        "%" => a.checked_rem(b)?,
+        "&" => a & b,
+        "|" => a | b,
+        "^" => a ^ b,
+        _ => return None,
+    };
+    (value <= 32767).then_some(value)
+}
+
 impl Calculation {
     fn conclusion(&self) -> Option<Conclusion> {
         if self.dynamic.is_some() {
             return Some(Conclusion::Symbolic);
         }
-        let a = decimal(&self.left)?;
+        let a = self.constants[0]?;
         if self.op == ">>" && self.right_read && a > 0 {
-            // For a defined shift of a positive literal, promotion to an
-            // unsigned type cannot make the result larger than the input.
             return Some(Conclusion::Range { min: 0, max: a });
         }
-        let b = decimal(&self.right)?;
-        let value = match self.op.as_str() {
-            ">>" if b < 16 => a >> b,
-            "<<" if b < 16 => a << b,
-            "+" => a + b,
-            "-" => a.checked_sub(b)?,
-            "*" => a * b,
-            "/" => a.checked_div(b)?,
-            "%" => a.checked_rem(b)?,
-            "&" => a & b,
-            "|" => a | b,
-            "^" => a ^ b,
-            _ => return None,
-        };
-        (value <= 32767).then_some(Conclusion::Exact { value })
+        let value = evaluate(a, &self.op, self.constants[1]?)?;
+        Some(Conclusion::Exact { value })
     }
 
     fn evidence(&self) -> Option<Value> {
@@ -55,7 +76,7 @@ impl Calculation {
             Conclusion::Symbolic => "源码证明计算关系。初始化值、配置默认值和观察计划不能单独证明本次读取值。可列出有依据的条件推演，不要求唯一数值。",
         };
         Some(json!({
-            "lines":[self.first, self.first + 1], "target":self.name,
+            "lines":[self.first, self.last], "target":self.name,
             "left":self.left, "operator":self.op, "right":self.right,
             "conclusion":conclusion, "boundary":boundary
         }))
@@ -81,8 +102,17 @@ impl Calculation {
                 coverage.condition.clone()
             },
             example_reason: format!(
-                "执行到第 {}–{} 行时，将左操作数 {} 与右操作数 {} 按 {} 运算，两行合起来只做一次初始化。计划观察的内容是{}。",
-                self.first, self.first + 1, self.left, self.right, self.op, coverage.observe.trim_end_matches('。')
+                "执行到{}时，将左操作数 {} 与右操作数 {} 按 {} 运算，{}计划观察的内容是{}。",
+                self.location(),
+                self.left,
+                self.right,
+                self.op,
+                if self.last == self.first + 1 {
+                    "两行合起来只做一次初始化。"
+                } else {
+                    "用结果初始化变量。"
+                },
+                coverage.observe.trim_end_matches('。')
             ),
             example_result: result,
         })
@@ -124,6 +154,60 @@ mod tests {
         m
     }
 
+    fn source(code: &str) -> Material {
+        let mut m = material("1", "+ 1");
+        m.code = code.lines().map(str::to_owned).collect();
+        m
+    }
+
+    #[test]
+    fn one_line_initializers_keep_parameter_evidence_and_following_call_distinct() {
+        let m = source("FAST_INLINE void\nalloc(unsigned rem) {\n size_t cached = load();\n unsigned count = cached - rem;\n send(ctx, buf,\n      &info[index], count);\n}");
+        let proof = calculation_evidence(&m).unwrap();
+        assert_eq!(proof["lines"], json!([45, 45]));
+        assert_eq!(proof["conclusion"]["kind"], "symbolic");
+        let calc = derive(&m).unwrap();
+        let mut notes = BTreeMap::new();
+        calc.seed(&[45, 46, 47], &mut notes);
+        assert!(!notes[&45].contains("下一行"));
+        assert!(notes[&46].contains("ctx、buf"));
+        assert!(notes[&47].contains("第 4 个实参"));
+        assert!(!calc
+            .example(m.coverage.as_ref().unwrap())
+            .unwrap()
+            .example_reason
+            .contains("两行"));
+        let header = source(
+            "static inline void alloc(unsigned n) {\n unsigned count = get_size(bin, info) - n;\n}",
+        );
+        assert_eq!(
+            calculation_evidence(&header).unwrap()["conclusion"]["kind"],
+            "symbolic"
+        );
+    }
+
+    #[test]
+    fn source_ranges_follow_the_declaration_and_constants_check_every_step() {
+        let m = source("void alloc(void) {\n unsigned count = (\n (8 + 5)\n >> (1 + 1));\n}");
+        let proof = calculation_evidence(&m).unwrap();
+        assert_eq!(proof["lines"], json!([43, 45]));
+        assert_eq!(proof["conclusion"], json!({"kind":"exact","value":3}));
+        let mut notes = BTreeMap::new();
+        derive(&m).unwrap().seed(&[43, 44, 45], &mut notes);
+        assert!(notes.is_empty());
+        assert_eq!(
+            calculation_evidence(&material("13 >>", "2")).unwrap()["conclusion"],
+            proof["conclusion"]
+        );
+        for code in [
+            "FAST_INLINE void alloc(void) {\n unsigned count = 1 + ;\n}",
+            "void alloc(void) {\n unsigned count = 1 + 2; use(count);\n}",
+            "void alloc(void) {\n unsigned count = FOO - BAR;\n}",
+        ] {
+            assert!(calculation_evidence(&source(code)).is_none(), "{code}");
+        }
+    }
+
     #[test]
     fn conclusions_are_limited_to_portable_defined_operations() {
         let proof = |a, b| calculation_evidence(&material(a, b)).map(|v| v["conclusion"].clone());
@@ -134,6 +218,8 @@ mod tests {
             Some(json!({"kind":"range","min":0,"max":13}))
         );
         for (a, b) in [
+            ("(32767 + 1)", ">> 1"),
+            ("8", "/ (4 - 4)"),
             ("13", "/ 0"),
             ("13", ">> 16"),
             ("010", "+ 1"),

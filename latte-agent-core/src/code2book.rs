@@ -6230,6 +6230,14 @@ fn measurement_claim(text: &str) -> Option<&str> {
     });
     CLAIM.find_iter(text).find_map(|hit| {
         let prefix = &text[..hit.start()];
+        // A prerequisite for confirmation is not an observation. Require
+        // both sides of this occurrence so later claims are still checked.
+        if hit.as_str() == "实测"
+            && prefix.trim_end().ends_with(['需', '须', '要'])
+            && text[hit.end()..].trim_start().starts_with("才能")
+        {
+            return None;
+        }
         if let Some(negation) = DISCLAIMER.find(prefix) {
             let before = prefix[..negation.start()].trim_end();
             if !["不是", "并非", "不能说", "不"].iter()
@@ -7317,6 +7325,8 @@ mod outline_repair_tests {
             "本篇没有可引用的实测记录，不声称实际运行结果。",
             "未经实测，未亲测，没有实测。",
             "预期输出，不代表实际运行结果。",
+            "两个操作数都需要实测才能确认。",
+            "还需实测才能判断结果。",
         ] {
             assert_eq!(measurement_claim(text), None, "{text}");
         }
@@ -7324,6 +7334,7 @@ mod outline_repair_tests {
             "实测结果为60", "未实测输入12，但亲测输入100", "不是实测，但实测成功",
             "没有实验记录，运行验证通过", "并非没有实测", "不是未实测", "实际运行结果为60",
             "若有实测记录可核验，当前实测输出为60",
+            "需要实测才能确认，实测结果为60", "需要实测结果为60",
         ] {
             assert!(measurement_claim(text).is_some(), "{text}");
         }

@@ -1,9 +1,12 @@
-//! A two-line initialization is one operation. Use only a complete pinned
-//! C declaration, never infer what the operand expressions evaluate to.
+//! Identify a single initialization from the pinned C syntax tree. Its
+//! source layout controls annotations, never the meaning of the expression.
 use super::*;
 
 pub(super) struct Calculation {
     first: usize,
+    last: usize,
+    split_operands: bool,
+    constants: [Option<u32>; 2],
     pub(super) reads: origins::Reads,
     right_read: bool,
     dynamic: Option<[String; 2]>,
@@ -15,6 +18,44 @@ pub(super) struct Calculation {
     call: Option<[String; 2]>,
 }
 
+// A storage annotation can be parsed as a type with the real return
+// type in an ERROR node. Mask only that one token and require an otherwise
+// clean reparse at exactly the original declarator and body offsets.
+fn calculation_tree(source: &str, symbol: &str) -> Option<tree_sitter::Tree> {
+    let tree = return_facts::parse_c(source)?;
+    let root = tree.root_node();
+    if !root.has_error() {
+        return Some(tree);
+    }
+    let f = root.named_child(0)?;
+    let marker = f.child_by_field_name("type")?;
+    let token = &source[marker.byte_range()];
+    let decl = f.child_by_field_name("declarator")?;
+    let body = f.child_by_field_name("body")?;
+    if root.named_child_count() != 1
+        || f.kind() != "function_definition"
+        || marker.kind() != "type_identifier"
+        || !token.bytes().any(|b| b.is_ascii_uppercase())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        || decl.has_error()
+        || body.has_error()
+    {
+        return None;
+    }
+    let mut masked = source.to_owned();
+    masked.replace_range(marker.byte_range(), &" ".repeat(token.len()));
+    let parsed = return_facts::parse_c(&masked)?;
+    let clean = return_facts::definition(&parsed, &masked, symbol)?;
+    if clean.child_by_field_name("declarator")?.byte_range() != decl.byte_range()
+        || clean.child_by_field_name("body")?.byte_range() != body.byte_range()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
 pub(super) fn derive(m: &Material) -> Option<Calculation> {
     if graph_language(&m.source_path).ok()? != "c"
         || m.experiment.is_some()
@@ -23,8 +64,25 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         return None;
     }
     let source = m.code.join("\n");
-    let tree = return_facts::parse_c(&source)?;
-    let body = return_facts::definition(&tree, &source, &m.symbol)?.child_by_field_name("body")?;
+    let tree = calculation_tree(&source, &m.symbol)?;
+    let function = return_facts::definition(&tree, &source, &m.symbol)?;
+    let body = function.child_by_field_name("body")?;
+    let mut variables = BTreeSet::new();
+    let mut declarator = function.child_by_field_name("declarator")?;
+    while declarator.kind() == "pointer_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    if let Some(params) = declarator.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            if let Some(id) = param
+                .child_by_field_name("declarator")
+                .filter(|n| n.kind() == "identifier")
+            {
+                variables.insert(&source[id.byte_range()]);
+            }
+        }
+    }
     let mut cursor = body.walk();
     let mut found = None;
     for decl in body
@@ -37,31 +95,42 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         if init.kind() != "init_declarator" || decl.named_child_count() != 2 {
             continue;
         }
-        let ty = decl.child_by_field_name("type")?;
-        if !matches!(&source[ty.byte_range()], "unsigned" | "unsigned int") {
+        let id = init.child_by_field_name("declarator")?;
+        if id.kind() != "identifier" {
             continue;
         }
-        let id = init.child_by_field_name("declarator")?;
-        let expr = init.child_by_field_name("value")?;
         let name = &source[id.byte_range()];
-        if id.kind() != "identifier"
-            || expr.kind() != "binary_expression"
-            || !crate::learn_cite::contains_word(&m.question, name)
+        let ty = decl.child_by_field_name("type")?;
+        if !crate::learn_cite::contains_word(&m.question, name)
+            || !matches!(&source[ty.byte_range()], "unsigned" | "unsigned int")
         {
+            variables.insert(name);
+            continue;
+        }
+        let expr = ungroup(init.child_by_field_name("value")?)?;
+        if expr.kind() != "binary_expression" {
+            variables.insert(name);
             continue;
         }
         let left = expr.child_by_field_name("left")?;
         let right = expr.child_by_field_name("right")?;
         let operator = expr.child_by_field_name("operator")?;
         let start = decl.start_position().row;
-        if left.end_position().row != start
-            || operator.start_position().row != start + 1
-            || decl.end_position().row != start + 1
+        let end = decl.end_position().row;
+        // Never take ownership of an adjacent statement on the same line.
+        let prefix = m.code.get(start)?.get(..decl.start_position().column)?;
+        let suffix = m.code.get(end)?.get(decl.end_position().column..)?;
+        if end - start > 7
             || expr.named_child_count() != 2
             || found.is_some()
+            || !prefix.trim().is_empty()
+            || !suffix.trim().is_empty()
         {
             return None;
         }
+        let split_operands = end == start + 1
+            && left.end_position().row == start
+            && right.start_position().row == end;
         let op = &source[operator.byte_range()];
         // These are hypothetical small unsigned operands, not a claim that
         // this program can actually produce them.
@@ -80,16 +149,38 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         };
         let operand = |n: tree_sitter::Node<'_>| {
             let raw = &source[n.byte_range()];
-            (raw.len() <= 120 && !raw.contains(['\n', '\r', '`']) && !raw.contains("/*"))
-                .then(|| raw.to_owned())
+            if raw.len() > 120
+                || raw.contains(['\r', '`', '\\'])
+                || raw.contains("/*")
+                || raw.contains("//")
+            {
+                return None;
+            }
+            Some(raw.lines().map(str::trim).collect::<Vec<_>>().join(" "))
         };
+        let read = |n| {
+            let node = ungroup(n)?;
+            let raw = &source[node.byte_range()];
+            if node.kind() == "identifier" && variables.contains(raw) {
+                Some(raw.to_owned())
+            } else {
+                runtime_name(node, &source)
+            }
+        };
+        let right_name = read(right);
+        let last = m.start_line.checked_add(end)?;
+        last.checked_add(2)?;
         found = Some(Calculation {
-            first: m.start_line + start,
-            reads: origins::reads(left, right, &source),
-            right_read: runtime_name(right, &source).is_some(),
-            dynamic: runtime_name(left, &source)
-                .zip(runtime_name(right, &source))
-                .map(|(a, b)| [a, b]),
+            first: m.start_line.checked_add(start)?,
+            last,
+            split_operands,
+            constants: [
+                proof::constant(left, &source),
+                proof::constant(right, &source),
+            ],
+            reads: origins::reads(ungroup(left)?, ungroup(right)?, &source),
+            right_read: right_name.is_some(),
+            dynamic: read(left).zip(right_name).map(|(a, b)| [a, b]),
             name: name.to_owned(),
             left: operand(left)?,
             right: operand(right)?,
@@ -99,6 +190,16 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         });
     }
     found
+}
+
+fn ungroup(mut node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    while node.kind() == "parenthesized_expression" {
+        if node.named_child_count() != 1 {
+            return None;
+        }
+        node = node.named_child(0)?;
+    }
+    Some(node)
 }
 
 // Describe the next use only when every argument belongs to exactly one
@@ -322,7 +423,7 @@ pub(in crate::code2book) fn numeric_conflict(
 // Existing address/argument facts take precedence over a calculation.
 pub(in crate::code2book) fn calculation_note(m: &Material, line: usize) -> Option<String> {
     let calc = derive(m)?;
-    let range = calc.first..calc.first + 4;
+    let range = calc.first..=calc.last.checked_add(2)?;
     if !range.contains(&line) {
         return None;
     }
@@ -343,43 +444,62 @@ pub(in crate::code2book) fn calculation_note(m: &Material, line: usize) -> Optio
 impl Calculation {
     pub(super) fn seed(&self, lines: &[usize], notes: &mut BTreeMap<usize, String>) {
         let n = self.first;
-        if [n, n + 1]
-            .iter()
-            .any(|k| !lines.contains(k) || notes.contains_key(k))
-        {
+        if (n..=self.last).any(|k| !lines.contains(&k) || notes.contains_key(&k)) {
             return;
         }
-        notes.insert(
-            n,
-            format!(
-                "声明无符号整数 {}，{} 是初始化表达式的左操作数，运算延续到下一行。",
-                self.name, self.left
-            ),
-        );
-        notes.insert(
-            n + 1,
-            format!(
-                "接上行，用 {} 作为 {} 的右操作数，将整个表达式的结果用于初始化 {}。",
-                self.right, self.op, self.name
-            ),
-        );
+        if n == self.last {
+            notes.insert(
+                n,
+                format!(
+                    "用 {} 和 {} 做 {} 运算，将结果用于初始化无符号整数 {}。",
+                    self.left, self.right, self.op, self.name
+                ),
+            );
+        } else if self.split_operands {
+            notes.insert(
+                n,
+                format!(
+                    "声明无符号整数 {}，{} 是初始化表达式的左操作数，运算延续到下一行。",
+                    self.name, self.left
+                ),
+            );
+            notes.insert(
+                n + 1,
+                format!(
+                    "接上行，用 {} 作为 {} 的右操作数，将整个表达式的结果用于初始化 {}。",
+                    self.right, self.op, self.name
+                ),
+            );
+        } else {
+            // Wrapped arguments do not have a one-to-one mapping to lines.
+            // Keep the expression evidence, but let the normal note pass
+            // explain each source line instead of guessing its ownership.
+            return;
+        }
         if let Some(call) = &self.call {
-            if [n + 2, n + 3]
+            if [self.last + 1, self.last + 2]
                 .iter()
                 .all(|k| lines.contains(k) && !notes.contains_key(k))
             {
-                notes.insert(n + 2, call[0].clone());
-                notes.insert(n + 3, call[1].clone());
+                notes.insert(self.last + 1, call[0].clone());
+                notes.insert(self.last + 2, call[1].clone());
             }
+        }
+    }
+
+    fn location(&self) -> String {
+        if self.first == self.last {
+            format!("第 {} 行", self.first)
+        } else {
+            format!("第 {}–{} 行", self.first, self.last)
         }
     }
 
     pub(super) fn exercise(&self) -> (String, String) {
         (
             format!(
-                "只练习第 {}–{} 行初始化 {} 时用到的 {} 运算。假设左右操作数是无符号整数 13 和 2，结果是多少？",
-                self.first,
-                self.first + 1,
+                "只练习{}初始化 {} 时用到的 {} 运算。假设左右操作数是无符号整数 13 和 2，结果是多少？",
+                self.location(),
                 self.name,
                 self.op
             ),
