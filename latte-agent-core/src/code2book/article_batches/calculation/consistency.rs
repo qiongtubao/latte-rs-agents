@@ -51,6 +51,10 @@ impl Formula {
         Some(Self { calc, operands })
     }
 
+    pub(super) fn indexed_right(&self) -> impl Iterator<Item = &str> {
+        self.operands[1].iter().filter(|s| s.ends_with(']')).map(String::as_str)
+    }
+
     fn mentions(&self, text: &str) -> bool {
         contains_word(text, &self.calc.name)
             || self

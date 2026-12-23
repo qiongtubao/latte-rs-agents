@@ -340,19 +340,20 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
 }
 
 // A paired update identifies a mutable shift count, never its trajectory.
-// Only own the standalone field, not a path, indexed expression or joint term.
+// Bind an indexed spelling only when the complete operand matches the pinned read.
 pub(in crate::code2book) struct ShiftTerm {
-    field: String,
+    names: Vec<String>,
     meaning: String,
 }
 
 impl ShiftTerm {
     pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
         let pairs = m.calculation_origins.as_ref()?["branch_updates"].as_array()?;
-        let calc = derive(m)?;
-        let [left, field] = calc.dynamic?;
-        if calc.op != ">>" || left == field || field == calc.name
-            || !pairs.iter().any(|pair| pair["field"] == field)
+        let formula = Formula::derive_for(m)?;
+        let calc = &formula.calc;
+        let [left, field] = calc.dynamic.as_ref()?;
+        if calc.op != ">>" || left == field || *field == calc.name
+            || !pairs.iter().any(|pair| pair["field"] == *field)
         {
             return None;
         }
@@ -360,11 +361,14 @@ impl ShiftTerm {
             "计算 {} 时读取的右移位数。它决定把左操作数向右移多少位。源码中有增加和减少该位数的不同分支，本次取值取决于读取时的状态。",
             calc.name
         );
-        Some(Self { field, meaning })
+        let mut names: Vec<_> = formula.indexed_right().map(str::to_owned).collect();
+        names.push(field.clone());
+        Some(Self { names, meaning })
     }
 
     pub(in crate::code2book) fn definition(&self, key: &str) -> Option<&str> {
-        let suffix = key.trim().strip_prefix(&self.field)?.trim();
+        let key = key.trim();
+        let suffix = self.names.iter().find_map(|name| key.strip_prefix(name))?.trim();
         if !suffix.is_empty() {
             let label = suffix.strip_prefix('（').and_then(|s| s.strip_suffix('）'))
                 .or_else(|| suffix.strip_prefix('(')?.strip_suffix(')'))?;
@@ -847,10 +851,16 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
         let key = "order（指数）";
         draft.terms.insert(key.into(), "随补货次数调整的指数".into());
-        draft.terms.insert("order[index]".into(), "单独说明索引".into());
+        draft.terms.insert("order[index]".into(), "逆移".into());
+        draft.terms.insert("order[other]".into(), "单独说明索引".into());
         ShiftTerm::bind(&m, &mut draft.terms);
         assert!(draft.terms[key].contains("计算 count 时读取的右移位数"));
-        assert_eq!(draft.terms["order[index]"], "单独说明索引");
+        assert_eq!(draft.terms["order[index]"], draft.terms[key]);
+        assert_eq!(draft.terms["order[other]"], "单独说明索引");
+        let term = ShiftTerm::derive_for(&m).unwrap();
+        assert_eq!(term.definition("cfg->order[index]（位数）"), term.definition(key));
+        assert!(term.definition("other->order[index]").is_none());
+        assert!(term.definition("order[index] 的来源").is_none());
         let first = draft.terms.clone();
         draft.terms.insert(key.into(), "随连续成功而逐次减半".into());
         ShiftTerm::bind(&m, &mut draft.terms);
