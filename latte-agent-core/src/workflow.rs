@@ -17295,11 +17295,10 @@ async fn run_workflow_serial(
                     } else { None };
                     let mut prompt = if wf.name == crate::code2book::ARTICLE_WORKFLOW
                         && step.output_key.as_deref() == Some("article_review")
-                        && step.task.contains(crate::code2book::article_findings::LEGACY_FORMAT)
                     {
+                        use crate::code2book::article_findings::{evidence::FORMAT, LEGACY_FORMAT, LINE_FORMAT};
                         let mut review = step.clone();
-                        review.task = review.task.replace(crate::code2book::article_findings::LEGACY_FORMAT,
-                            crate::code2book::article_findings::LINE_FORMAT);
+                        review.task = review.task.replace(LEGACY_FORMAT, FORMAT).replace(LINE_FORMAT, FORMAT);
                         wf.render_task(&review, &step_vars)
                     } else {
                         wf.render_task(step, &step_vars)
@@ -17514,6 +17513,7 @@ async fn run_workflow_serial(
                 let mut disputed_review: Option<String> = None;
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
                 let mut disputed_fields = std::collections::BTreeMap::new();
+                let mut finding_evidence = crate::code2book::article_findings::evidence::EvidenceReview::for_template(&step.task, framing_review.is_some());
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
@@ -18555,6 +18555,17 @@ async fn run_workflow_serial(
                         }
                         if let Some(check) = article_recheck.take() {
                             response = check.reconcile(response);
+                        }
+                        match finding_evidence.assess(&step_vars, &response) {
+                            Ok(Some(checked)) => response = checked,
+                            Ok(None) => {}
+                            Err(reason) if attempt < step.max_retries => {
+                                attempt += 1;
+                                let _ = ctx.event_tx.send(ChatEvent::Status { message: reason.clone() });
+                                prompt = format!("{full_prompt}\n{reason}。已核实的其他意见由引擎保留。");
+                                continue;
+                            }
+                            Err(reason) => return WfOutcome::review_paused(reason),
                         }
                         let rejected = parse_verdict_field(&response, "VERDICT", &["REJECT"]).is_ok();
                         // An out-of-scope claim is not a malformed verdict.
