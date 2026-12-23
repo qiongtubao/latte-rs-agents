@@ -6740,6 +6740,11 @@ fn prepare_article(
             facts.insert("field_evidence", fields);
         }
     }
+    // Scope cache invalidation to calculations for which the engine can
+    // actually derive an evidence boundary from this pinned expression.
+    if let Some(proof) = article_batches::calculation_evidence(&material) {
+        facts.insert("calculation_evidence", proof);
+    }
     let legacy = selected.and_then(legacy_check);
     let contract = article_contract::ArticleContract::new(
         &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),

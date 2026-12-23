@@ -151,7 +151,7 @@ impl<'a> ArticleContract<'a> {
         }
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_origins", "macro_candidates", "local_facts", "field_evidence",
+            "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "field_evidence",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -188,7 +188,7 @@ impl<'a> ArticleContract<'a> {
                 // A prediction combines a source expression with an observation
                 // plan. Only a measured result is bound solely to a recorded value.
                 let mut result = vec!["code", "coverage.observe"];
-                for key in ["calculation_origins", "address_calculation"] {
+                for key in ["calculation_origins", "calculation_evidence", "address_calculation"] {
                     if facts.contains_key(key) {
                         result.push(key);
                     }

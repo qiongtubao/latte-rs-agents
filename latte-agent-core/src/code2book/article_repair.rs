@@ -31,7 +31,8 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
             (review_calls::call_note(&m, line)? == value.as_str()?).then(|| (key.clone(), true))
         })
         .collect();
-    if fixed.is_empty() {
+    let fixed_result = article_batches::fixed_result(&m, &draft);
+    if fixed.is_empty() && fixed_result.is_none() {
         return None;
     }
     let mut editable = Vec::new();
@@ -44,6 +45,9 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
         if check_targets(std::slice::from_ref(field), &m, &draft).is_ok() {
             editable.push(field.clone());
         }
+    }
+    if let Some(proof) = fixed_result {
+        draft["read_only_calculation"] = proof;
     }
     draft["editable_targets"] = json!(editable);
     draft["read_only_source_notes"] = json!(fixed);
@@ -201,6 +205,11 @@ fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<S
 }
 
 fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Result<(), String> {
+    if fields.iter().any(|key| key == "example_result")
+        && article_batches::fixed_result(material, draft).is_some()
+    {
+        return Err("示例结果与固定源码推导一致，不能直接改写。请核对可编辑的推演依据。".into());
+    }
     let whole_terms = fields.iter().any(|key| key == "terms");
     for key in fields {
         if let Some(term) = key.strip_prefix("terms.") {

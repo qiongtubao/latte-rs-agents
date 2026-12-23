@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Calculation {
     first: usize,
     pub(super) reads: origins::Reads,
+    right_read: bool,
     dynamic: Option<[String; 2]>,
     name: String,
     left: String,
@@ -85,6 +86,7 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         found = Some(Calculation {
             first: m.start_line + start,
             reads: origins::reads(left, right, &source),
+            right_read: runtime_name(right, &source).is_some(),
             dynamic: runtime_name(left, &source)
                 .zip(runtime_name(right, &source))
                 .map(|(a, b)| [a, b]),
@@ -176,33 +178,8 @@ fn runtime_name(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
         .then(|| source[name.byte_range()].to_owned())
 }
 
-// A coverage scenario identifies the inputs to observe. It does not supply
-// their values. Keep examples symbolic when both operands are runtime reads.
-impl Calculation {
-    pub(super) fn example(&self, coverage: &Coverage) -> Option<Example> {
-        self.dynamic.as_ref()?;
-        Some(Example {
-            example_input: if coverage.condition.chars().count() < 8 {
-                format!("本例的输入条件是{}。", coverage.condition)
-            } else {
-                coverage.condition.clone()
-            },
-            example_reason: format!(
-                "执行到第 {}–{} 行时，把 {} 的值记作 A，把 {} 的值记作 B。两行合起来只做一次初始化。",
-                self.first,
-                self.first + 1,
-                self.left,
-                self.right
-            ),
-            example_result: format!(
-                "按源码推算，{} = A {} B。计划观察的内容是{}。本例没有实测记录，具体数值取决于本次的 A 和 B，不能仅凭输入条件确定。",
-                self.name,
-                self.op,
-                coverage.observe.trim_end_matches('。')
-            ),
-        })
-    }
-}
+mod proof;
+pub(in crate::code2book) use proof::{calculation_evidence, fixed_result};
 
 // Require the result and both actual operands in one claim. A short field
 // name is an alias only when the pinned getter was proved to read it.

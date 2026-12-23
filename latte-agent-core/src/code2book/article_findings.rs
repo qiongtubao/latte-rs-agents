@@ -152,6 +152,11 @@ pub(super) fn derived_dispute(
     fields: &[String],
     response: &str,
 ) -> Option<String> {
+    if fields.iter().any(|k| k == "example_result") {
+        if let Some(proof) = article_batches::fixed_result(material, draft) {
+            return Some(format!("example_result 由引擎根据固定表达式生成，证据边界为 {proof}。若原文对条件或数值来源的说明有误，应定位到具体可编辑字段。"));
+        }
+    }
     let labels = response.lines().filter_map(|line| {
         let (key, reason) = line.split_once(['：', ':'])?;
         (!reason.trim().is_empty()).then_some(key.trim())
@@ -252,6 +257,8 @@ pub(crate) fn filter_after_recheck(
     let draft = vars
         .get("article_draft")
         .and_then(|raw| decode::<Value>(raw).ok());
+    let locked_result = findings.iter().any(|f| f.target == "example_result")
+        && draft.as_ref().is_some_and(|d| article_batches::fixed_result(&material, d).is_some());
     let mut moved = false;
     if let Some(draft) = draft.as_ref() {
         for f in &mut findings {
@@ -266,6 +273,11 @@ pub(crate) fn filter_after_recheck(
         }
     }
     findings.retain(|f| {
+        // Preserve independent actionable findings. If the result was the
+        // only objection, an empty receipt forces a separate review, never PASS.
+        if locked_result && f.target == "example_result" {
+            return false;
+        }
         if rechecked && draft.as_ref().is_some_and(|d| derived_line(&material, d, &f.target).is_some()) {
             return false;
         }
