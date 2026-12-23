@@ -2,6 +2,7 @@
 //! of source decisions, not a measured trace or a claim about runtime values.
 use super::*;
 use tree_sitter::Node;
+mod flow;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Guide {
@@ -15,6 +16,8 @@ struct Step {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     when: Vec<String>,
     action: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sources: BTreeMap<String, BTreeSet<usize>>,
 }
 
 struct Builder<'a> {
@@ -23,22 +26,34 @@ struct Builder<'a> {
     guards: Vec<String>,
     steps: Vec<Step>,
     shifted: bool,
+    locations: BTreeMap<usize, usize>,
+    loops: usize,
 }
 
 // Keep the expressions verbatim. Omit the entire guide on an unsupported
 // statement instead of presenting the remaining operations as complete.
 impl Builder<'_> {
-    fn text(&self, n: Node<'_>) -> Option<&str> {
-        let s = &self.raw[n.byte_range()];
-        (s.len() <= 160 && !s.contains(['\n', '\r', '`']) && !s.contains("/*")).then_some(s)
+    fn text(&self, n: Node<'_>) -> Option<String> {
+        self.fragment(&self.raw[n.byte_range()])
+    }
+
+    fn fragment(&self, s: &str) -> Option<String> {
+        (s.len() <= 160 && !s.contains(['\r', '`', '\\']) && !s.contains("/*") && !s.contains("//"))
+            .then(|| s.lines().map(str::trim).collect::<Vec<_>>().join(" "))
     }
 
     fn emit(&mut self, n: Node<'_>, action: String) -> Option<()> {
+        self.locations.insert(n.start_byte(), self.steps.len());
+        self.emit_at(n.start_position().row, action)
+    }
+
+    fn emit_at(&mut self, row: usize, action: String) -> Option<()> {
         if self.steps.len() >= 24 {
             return None;
         }
         self.steps.push(Step {
-            line: self.first + n.start_position().row,
+            sources: BTreeMap::new(),
+            line: self.first.checked_add(row)?,
             when: self.guards.clone(),
             action,
         });
@@ -53,7 +68,7 @@ impl Builder<'_> {
             .child_by_field_name("operator")
             .filter(|_| right.kind() == "binary_expression")
             .and_then(|op| self.text(op))
-            .and_then(|op| match op {
+            .and_then(|op| match op.as_str() {
                 "<<" => Some("左移"),
                 ">>" => Some("右移"),
                 _ => None,
@@ -73,7 +88,7 @@ impl Builder<'_> {
     }
 
     fn walk(&mut self, n: Node<'_>) -> Option<()> {
-        if self.guards.len() > 4 {
+        if self.guards.len() + self.loops > 4 {
             return None;
         }
         match n.kind() {
@@ -85,8 +100,33 @@ impl Builder<'_> {
                 }
                 Some(())
             }
+            "for_statement" | "while_statement" => {
+                n.child_by_field_name("condition")?;
+                let body = n.child_by_field_name("body")?;
+                let header = self.fragment(self.raw[n.start_byte()..body.start_byte()].trim())?;
+                self.emit(
+                    n,
+                    format!("进入循环 `{header}`，首次检查条件不成立时跳过循环体"),
+                )?;
+                self.loops += 1;
+                self.walk(body)?;
+                self.loops -= 1;
+                let update =
+                    if n.kind() == "for_statement" && n.child_by_field_name("update").is_some() {
+                        "先执行更新表达式，再"
+                    } else {
+                        ""
+                    };
+                self.emit_at(
+                    body.end_position().row,
+                    format!(
+                        "本轮结束，{update}回到第 {} 行检查循环条件",
+                        self.first.checked_add(n.start_position().row)?
+                    ),
+                )
+            }
             "if_statement" => {
-                let cond = self.text(n.child_by_field_name("condition")?)?.to_owned();
+                let cond = self.text(n.child_by_field_name("condition")?)?;
                 self.guards.push(cond.clone());
                 self.walk(n.child_by_field_name("consequence")?)?;
                 self.guards.pop();
@@ -112,17 +152,28 @@ impl Builder<'_> {
             "expression_statement" if n.named_child_count() == 1 => {
                 let expr = n.named_child(0)?;
                 match expr.kind() {
-                    "assignment_expression"
-                        if self.text(expr.child_by_field_name("operator")?)? == "=" =>
-                    {
-                        self.assign(
+                    "assignment_expression" => {
+                        let lhs = expr.child_by_field_name("left")?;
+                        let rhs = expr.child_by_field_name("right")?;
+                        let op = self.text(expr.child_by_field_name("operator")?)?;
+                        if op == "=" {
+                            return self.assign(n, lhs, rhs);
+                        }
+                        if lhs.kind() != "identifier" {
+                            return None;
+                        }
+                        self.shifted |= matches!(op.as_str(), ">>=" | "<<=");
+                        self.emit(
                             n,
-                            expr.child_by_field_name("left")?,
-                            expr.child_by_field_name("right")?,
+                            format!(
+                                "执行 `{}`，用运算结果更新 `{}`",
+                                self.text(expr)?,
+                                self.text(lhs)?
+                            ),
                         )
                     }
                     "update_expression" => {
-                        let op = match self.text(expr.child_by_field_name("operator")?)? {
+                        let op = match self.text(expr.child_by_field_name("operator")?)?.as_str() {
                             "++" => "加一",
                             "--" => "减一",
                             _ => return None,
@@ -150,6 +201,13 @@ impl Builder<'_> {
 fn derive(name: &str, def: &Value) -> Option<Guide> {
     let raw = def["code"].as_str()?;
     let first = usize::try_from(def["start"].as_u64()?).ok()?;
+    analyze(name, raw, first, false)
+}
+
+fn analyze(name: &str, raw: &str, first: usize, primary: bool) -> Option<Guide> {
+    if first == 0 || raw.len() > 64 * 1024 {
+        return None;
+    }
     let tree = return_facts::parse_c(raw)?;
     let func = return_facts::definition(&tree, raw, name)?;
     let body = func.child_by_field_name("body")?;
@@ -159,9 +217,15 @@ fn derive(name: &str, def: &Value) -> Option<Guide> {
         guards: vec![],
         steps: vec![],
         shifted: false,
+        locations: BTreeMap::new(),
+        loops: 0,
     };
     b.walk(body)?;
-    if !b.shifted || !b.steps.iter().any(|s| s.action.starts_with("返回 ")) {
+    flow::annotate(body, &mut b);
+    let linked = b.steps.iter().any(|s| !s.sources.is_empty());
+    if !(linked || (!primary && b.shifted))
+        || !b.steps.iter().any(|s| s.action.starts_with("返回 "))
+    {
         return None;
     }
     Some(Guide {
@@ -190,13 +254,32 @@ pub(super) fn collect(origins: &Value) -> Vec<Guide> {
     guides
 }
 
+pub(super) fn include_primary(m: &mut Material) {
+    if graph_language(&m.source_path).ok() != Some("c")
+        || m.code.len() > 64
+        || m.calculation_steps.iter().any(|g| g.function == m.symbol)
+    {
+        return;
+    }
+    let Some(guide) = analyze(&m.symbol, &m.code.join("\n"), m.start_line, true) else {
+        return;
+    };
+    m.calculation_steps.insert(0, guide);
+    if compact(&m.calculation_steps).map_or(true, |s| s.len() > 4096) {
+        m.calculation_steps.remove(0);
+    }
+}
+
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
     for guide in &m.calculation_steps {
         let heading = format!("{} 的计算步骤", guide.function);
-        let intro = format!(
+        let mut intro = format!(
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
             m.source_path
         );
+        if guide.steps.iter().any(|s| !s.sources.is_empty()) {
+            intro.push_str("写入行按控制流列出候选来源，不代表每条路径都能执行。循环中同一行的旧值可来自上一轮。");
+        }
         let _ = write!(md, "\n### {heading}\n\n{intro}\n\n");
         let _ = write!(
             html,
@@ -210,7 +293,15 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             } else {
                 format!("当 `{}` 时，", step.when.join(" && "))
             };
-            let row = format!("第 {} 行，{guard}{}。", step.line, step.action);
+            let mut row = format!("第 {} 行，{guard}{}。", step.line, step.action);
+            for (name, sites) in &step.sources {
+                let lines = sites
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let _ = write!(row, "本步读取的 `{name}` 可能来自第 {lines} 行的写入。");
+            }
             let _ = writeln!(md, "{}. {row}", idx + 1);
             let _ = write!(html, "<li>");
             for (i, s) in row.split('`').enumerate() {
@@ -263,7 +354,7 @@ mod tests {
 
     #[test]
     fn unsupported_syntax_or_budget_never_leaves_a_partial_guide() {
-        for sub in ["while (v < 2) ++v;", "goto end;", "++ ;", "v += 1;"] {
+        for sub in ["while (v < 2) break;", "goto end;", "++ ;", "v.x += 1;"] {
             assert!(guide(&SOURCE.replace("++v;", sub)).is_none());
         }
         assert!(guide(&SOURCE.replace("++v;", &"++v;".repeat(26))).is_none());
@@ -279,6 +370,8 @@ mod tests {
         m.calculation_steps.push(guide(SOURCE).unwrap());
         assert_ne!(baseline, publication::approval(&m, &d).unwrap());
         let (md, html) = render_article(&m, &d);
+        assert!(md.contains("第 52、53 行的写入") && html.contains("第 52、53 行的写入"));
+        assert!(article_blocks::verify(&md.replace("52、53", "52"), &m, &d).is_err());
         assert!(md.contains("第 54 行") && html.contains("scale &lt; 0"));
         article_blocks::verify(&md, &m, &d).unwrap();
         assert!(article_blocks::verify(&md.replace("加一", "减一"), &m, &d).is_err());

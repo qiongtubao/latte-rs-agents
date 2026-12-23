@@ -6738,6 +6738,7 @@ fn prepare_article(
                 material.calculation_origins = Some(origins.clone());
                 facts.insert("calculation_origins", origins);
             }
+            calculation_steps::include_primary(&mut material);
             let mut budget = MAX_REVIEW_TAIL_BYTES;
             if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {
                 facts.insert("local_call_context", calls);
