@@ -184,6 +184,18 @@ fn quoted_owner(material: &Material, draft: &Value, reason: &str) -> Option<Stri
 }
 
 pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Option<String> {
+    filter_after_recheck(vars, raw, false)
+}
+
+// After a dispute or format retry, a fixed line must not prevent
+// separately addressed writer defects from being repaired. Never turn a
+// dispute into PASS or guess an editable owner. The assembled draft still
+// has to pass the next review.
+pub(crate) fn filter_after_recheck(
+    vars: &HashMap<String, String>,
+    raw: &str,
+    rechecked: bool,
+) -> Option<String> {
     let mut findings = parse(raw)?;
     let count = findings.len();
     let material: Material = decode(vars.get("material")?).ok()?;
@@ -194,14 +206,19 @@ pub(crate) fn filter_rejection(vars: &HashMap<String, String>, raw: &str) -> Opt
     if let Some(draft) = draft.as_ref() {
         for f in &mut findings {
             if derived_line(&material, draft, &f.target).is_some() {
-                // Keep the entire dispute for independent review if even one
-                // issue cannot be assigned without guessing.
-                f.target = quoted_owner(&material, draft, &f.reason)?;
-                moved = true;
+                if let Some(owner) = quoted_owner(&material, draft, &f.reason) {
+                    f.target = owner;
+                    moved = true;
+                } else if !rechecked {
+                    return None;
+                }
             }
         }
     }
     findings.retain(|f| {
+        if rechecked && draft.as_ref().is_some_and(|d| derived_line(&material, d, &f.target).is_some()) {
+            return false;
+        }
         argument_paths::references::review_conflict(
             &material,
             &f.reason,

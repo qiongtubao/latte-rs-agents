@@ -16,6 +16,55 @@ fn numbered_material(raw: &str) -> Option<Value> {
     Some(payload)
 }
 
+// A reviewer must see the same line inventory as the published draft.
+// Mark ownership separately. Moving fixed lines out of notes can make
+// a fully generated excerpt appear to have no annotations at all.
+fn review_view(raw: &str, material: &str) -> Option<String> {
+    let m: Material = decode(material).ok()?;
+    let mut draft: Value = decode(raw).ok()?;
+    if draft.get("read_only_source_notes").is_some() || draft.get("editable_targets").is_some() {
+        return None;
+    }
+    let fixed: BTreeMap<_, _> = draft.get("notes")?.as_object()?.iter()
+        .filter_map(|(key, value)| {
+            let line = key.parse::<usize>().ok().filter(|n| n.to_string() == *key)?;
+            (review_calls::call_note(&m, line)? == value.as_str()?).then(|| (key.clone(), true))
+        })
+        .collect();
+    if fixed.is_empty() {
+        return None;
+    }
+    let mut editable = Vec::new();
+    for (field, value) in draft.as_object()? {
+        if field == "notes" || field == "terms" {
+            editable.extend(value.as_object()?.keys()
+                .filter(|key| field != "notes" || !fixed.contains_key(*key))
+                .map(|key| format!("{field}.{key}")));
+        }
+        if check_targets(std::slice::from_ref(field), &m, &draft).is_ok() {
+            editable.push(field.clone());
+        }
+    }
+    draft["editable_targets"] = json!(editable);
+    draft["read_only_source_notes"] = json!(fixed);
+    compact(&draft).ok()
+}
+
+pub(crate) fn separate_source_notes(vars: &HashMap<String, String>, prompt: &str) -> Option<String> {
+    let raw = vars.get("article_draft")?;
+    if !prompt.contains(raw) {
+        return None;
+    }
+    let view = review_view(raw, vars.get("material")?)?;
+    Some(prompt.replace(raw, &view))
+}
+
+pub(super) fn presents_draft(vars: &HashMap<String, String>, prompt: &str) -> bool {
+    let Some(raw) = vars.get("article_draft") else { return false };
+    prompt.contains(raw) || vars.get("material").and_then(|m| review_view(raw, m))
+        .is_some_and(|view| prompt.contains(&view))
+}
+
 pub(super) fn presents_numbered_material(raw: &str, prompt: &str) -> bool {
     numbered_material(raw)
         .and_then(|view| compact(&view).ok())
@@ -644,7 +693,7 @@ impl ReviewBaseline {
         related.extend(retained.into_iter().cloned());
         let mut context = json!({"changed":changed,"related":related,"previous_review":self.findings.context(&current, &self.feedback)});
         // The standard review template already contains the full current draft.
-        if !prompt.contains(vars.get("article_draft")?) {
+        if !presents_draft(vars, prompt) {
             let current_values: BTreeMap<_, _> = repair
                 .scope
                 .iter()

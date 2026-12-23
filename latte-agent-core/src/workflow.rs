@@ -17319,6 +17319,9 @@ async fn run_workflow_serial(
                 {
                     if step.output_key.as_deref() == Some("article_review") {
                         clean_prompt = format!("正文已通过结构校验，terms 是术语到释义的对象。核对术语含义、缺漏和使用时机，勿因 JSON 排版或转义要求返工。先修关系不能证明章节相邻。若阻断原因是缺少被调函数的实现，请在理由中写出引文里的准确函数名，方便引擎补证。\n{clean_prompt}");
+                        if let Some(view) = crate::code2book::article_repair::separate_source_notes(&step_vars, &clean_prompt) {
+                            clean_prompt = format!("{view}\n审阅范围由草稿中的 editable_targets 给出。read_only_source_notes 标记的行供核对，不是待修字段。");
+                        }
                         if let Some(focus) = article_baseline.as_ref().and_then(|base| base.focus(&step_vars, &clean_prompt)) {
                             clean_prompt = format!("{focus}\n{clean_prompt}");
                         }
@@ -17498,6 +17501,7 @@ async fn run_workflow_serial(
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
+                let mut rechecking_article_conflict = false;
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
@@ -18559,7 +18563,12 @@ async fn run_workflow_serial(
                             continue;
                         }
                         if rejected {
-                            if let Some(filtered) = crate::code2book::article_findings::filter_rejection(&step_vars, &response) {
+                            let filtered = if (rechecking_article_conflict || rejected_article) && attempt >= step.max_retries {
+                                crate::code2book::article_findings::filter_after_recheck(&step_vars, &response, true)
+                            } else {
+                                crate::code2book::article_findings::filter_rejection(&step_vars, &response)
+                            };
+                            if let Some(filtered) = filtered {
                                 response = filtered;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: "已根据固定源码和原文核对审阅意见，更新待修字段".into(),
@@ -18575,6 +18584,7 @@ async fn run_workflow_serial(
                                     return WfOutcome::step_failed(&step.id, reason);
                                 }
                                 attempt += 1;
+                                rechecking_article_conflict = true;
                                 prompt = format!("{full_prompt}\n{reason} 重新独立核查全文，保留其他有效问题。");
                                 continue;
                             }

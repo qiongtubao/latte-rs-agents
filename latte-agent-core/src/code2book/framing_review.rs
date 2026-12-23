@@ -45,7 +45,7 @@ impl FramingReview {
         .await
         .ok()?
         .ok()??;
-        let local = ArticlePolicy::local_digest(&format!("{:?}", workflow.steps), &payload).ok()?;
+        let local = ARTICLE_RULES.local_digest(&format!("{:?}", workflow.steps), &payload).ok()?;
         let mut review = Self::from_receipt(&prior, &local, material, raw)?;
         if let Some(baseline) = baseline {
             let feedback = baseline.framing_feedback(vars)?;

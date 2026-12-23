@@ -536,6 +536,10 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             raw.replace("\"]", "\",\"recap\"]")
         );
         assert!(article_findings::filter_rejection(&vars, &mixed).is_none());
+        let after = article_findings::filter_after_recheck(&vars, &mixed, true).unwrap();
+        assert_eq!(article_repair::targets(&after).unwrap(), ["recap"]);
+        assert!(after.contains("缺少边界条件"));
+        assert!(article_findings::filter_after_recheck(&vars, raw, true).is_none());
         let quoted = mixed.replace(
             "没有声明，不能确认第四个实参",
             "“adjust 第 157 0行”行号有误",

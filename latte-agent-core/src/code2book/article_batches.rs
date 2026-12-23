@@ -318,6 +318,15 @@ pub(super) fn signatures(
     draft: &Draft,
     step: &crate::workflow::WorkflowStepDef,
 ) -> Result<Value, String> {
+    signatures_for(ARTICLE_RULES, payload, draft, step)
+}
+
+fn signatures_for(
+    rules: ArticleRules,
+    payload: &Value,
+    draft: &Draft,
+    step: &crate::workflow::WorkflowStepDef,
+) -> Result<Value, String> {
     let mut policy = publication::sha256(format!("{step:?}").as_bytes());
     if let Some(signature) = payload.get("enclosing_signature") {
         policy.push_str(&compact(signature)?);
@@ -327,7 +336,7 @@ pub(super) fn signatures(
     }
     let notes = publication::sha256(
         compact(&(
-            "notes-v1",
+            rules.notes,
             &policy,
             &payload["article_contract"]["article"],
             &payload["revision"],
@@ -342,7 +351,7 @@ pub(super) fn signatures(
     );
     let example = publication::sha256(
         compact(&(
-            "example-v2",
+            rules.example,
             &notes,
             local_material(payload),
             &draft.example_input,
@@ -355,7 +364,7 @@ pub(super) fn signatures(
     // articles. Legacy signatures without a body can still supply notes.
     let body = publication::sha256(
         compact(&(
-            "body-v1",
+            rules.body,
             &example,
             &draft.terms,
             &draft.explanation,
@@ -364,7 +373,41 @@ pub(super) fn signatures(
         ))?
         .as_bytes(),
     );
-    Ok(json!({"notes":notes,"example":example,"body":body}))
+    let framing = publication::sha256(
+        compact(&(
+            rules.framing,
+            &body,
+            upstream(payload),
+            &draft.introduction,
+            &draft.recap,
+        ))?
+        .as_bytes(),
+    );
+    Ok(json!({"notes":notes,"example":example,"body":body,"framing":framing}))
+}
+
+// Import text, never an old verdict. A review-only change need not
+// involve the writer. Dynamic review evidence requires normal restoration.
+pub(super) fn review_seed(
+    receipt: &Value,
+    payload: &Value,
+    step: &crate::workflow::WorkflowStepDef,
+) -> Option<String> {
+    let blocks = &receipt["_blocks"];
+    let saved = blocks.get("framing")?.as_str()?;
+    if blocks.get("review_sources").is_some() {
+        return None;
+    }
+    let m: Material = serde_json::from_value(payload.clone()).ok()?;
+    let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
+    if signatures(payload, &draft, step).ok()?["framing"] != saved
+        || receipt["_approval_sha256"] != publication::approval(&m, &draft).ok()?
+    {
+        return None;
+    }
+    article_contract::check_submission(&draft, &m).ok()?;
+    article_blocks::check_receipts(receipt, &draft, &m).ok()?;
+    compact(&draft).ok()
 }
 
 pub(crate) struct Prior {
@@ -477,7 +520,7 @@ impl Batch {
         step: &crate::workflow::WorkflowStepDef,
         previous: Prior,
     ) -> Result<(), String> {
-        let mut draft = previous.draft;
+        let draft = previous.draft;
         let current = signatures(payload, &draft, step)?;
         if previous.signatures["notes"] != current["notes"]
             || !draft.notes.keys().copied().eq(self.lines.iter().copied())
@@ -486,21 +529,18 @@ impl Batch {
         }
         // Older reviews could edit generated notes. Keep the authenticated
         // siblings, refresh changed facts and invalidate dependent prose.
-        let mut refreshed = 0;
-        for (&line, note) in &mut draft.notes {
-            if let Some(current) = self.notes.get(&line) {
-                if current != note {
-                    note.clone_from(current);
-                    refreshed += 1;
-                }
+        // A failed handwritten note only reopens its own line. Keep the
+        // engine seeds and invalidate downstream blocks on any difference.
+        for (line, note) in draft.notes {
+            if self.notes.get(&line).is_some_and(|fixed| fixed != &note)
+                || self.note_error(line, &note).is_some()
+            {
+                continue;
             }
-            if self.note_error(line, note).is_some() {
-                return Ok(());
-            }
+            self.notes.insert(line, note);
+            self.restored_notes += 1;
         }
-        self.restored_notes = draft.notes.len() - refreshed;
-        self.notes = draft.notes;
-        if refreshed != 0 {
+        if self.restored_notes != self.lines.len() {
             return Ok(());
         }
         if previous.signatures["example"] == current["example"] {
@@ -1149,6 +1189,185 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         }
         raw["supporting_evidence"] = json!([]);
         assert!(start(&raw).pending().contains(&42));
+    }
+
+    #[test]
+    fn rule_versions_reopen_only_the_affected_stages() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow
+            .steps
+            .iter()
+            .find(|step| step.id == "write")
+            .unwrap();
+        let vars = article_repair::tests::fixture();
+        let raw = &vars["material"];
+        let payload: Value = decode(raw).unwrap();
+        let steps = format!("{:?}", workflow.steps);
+        let full = ARTICLE_RULES.full_policy(&steps, &payload).unwrap();
+        let local = ARTICLE_RULES.local_digest(&steps, &payload).unwrap();
+        let restore = |rules: ArticleRules| {
+            let draft: Draft = decode(&vars["article_draft"]).unwrap();
+            let signatures = signatures_for(rules, &payload, &draft, step).unwrap();
+            Batch::start(raw, step, Some(Prior { draft, signatures })).unwrap()
+        };
+        assert!(restore(ARTICLE_RULES).framing_only());
+        for (prior, reused, framing_only, unchanged_local) in [
+            (
+                ArticleRules {
+                    notes: "old",
+                    ..ARTICLE_RULES
+                },
+                (0, false),
+                false,
+                false,
+            ),
+            (
+                ArticleRules {
+                    example: "old",
+                    ..ARTICLE_RULES
+                },
+                (2, false),
+                false,
+                false,
+            ),
+            (
+                ArticleRules {
+                    body: "old",
+                    ..ARTICLE_RULES
+                },
+                (2, true),
+                false,
+                false,
+            ),
+            (
+                ArticleRules {
+                    framing: "old",
+                    ..ARTICLE_RULES
+                },
+                (2, true),
+                true,
+                true,
+            ),
+            (
+                ArticleRules {
+                    review: "old",
+                    ..ARTICLE_RULES
+                },
+                (2, true),
+                true,
+                false,
+            ),
+        ] {
+            assert_ne!(prior.full_policy(&steps, &payload).unwrap(), full);
+            assert_eq!(
+                prior.local_digest(&steps, &payload).unwrap() == local,
+                unchanged_local
+            );
+            let batch = restore(prior);
+            assert_eq!(batch.reused(), reused);
+            assert_eq!(batch.framing_only(), framing_only);
+        }
+    }
+
+    #[test]
+    fn unchanged_text_can_go_directly_to_review_but_never_carries_a_verdict() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow
+            .steps
+            .iter()
+            .find(|step| step.id == "write")
+            .unwrap();
+        let vars = article_repair::tests::fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["article_contract"] = json!({"upstream":{"recaps":{"one":"先前结论"}}});
+        let mut prior = json!(draft);
+        let old = ArticleRules {
+            review: "old",
+            ..ARTICLE_RULES
+        };
+        prior["_blocks"] = signatures_for(old, &payload, &draft, step).unwrap();
+        prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
+        prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
+        let seed = review_seed(&prior, &payload, step).unwrap();
+        assert_eq!(decode::<Value>(&seed).unwrap(), json!(draft));
+        let mut changed = payload.clone();
+        changed["article_contract"]["upstream"]["recaps"]["one"] = json!("另一结论");
+        assert!(review_seed(&prior, &changed, step).is_none());
+        let mut changed = prior.clone();
+        changed["recap"] = json!("替换后的总结");
+        assert!(review_seed(&changed, &payload, step).is_none());
+        let mut changed = prior.clone();
+        changed["_blocks"]["review_sources"] = json!([]);
+        assert!(review_seed(&changed, &payload, step).is_none());
+        prior["_blocks"]["framing"] = json!("previous");
+        assert!(review_seed(&prior, &payload, step).is_none());
+    }
+
+    #[test]
+    fn all_generated_notes_remain_visible_to_the_reviewer() {
+        let mut vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        let source = "void alloc(void) {\n void *result;\n void *other;\n}";
+        payload["code"] = json!([" void *result;", " void *other;"]);
+        payload["start_line"] = json!(2);
+        let m: Material = decode(&payload.to_string()).unwrap();
+        payload["local_facts"] = json!(local_facts::collect(&m, source).unwrap());
+        let material = payload.to_string();
+        let m: Material = decode(&material).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["notes"] = json!({"2":derived_note(&m,2).unwrap(),"3":derived_note(&m,3).unwrap()});
+        vars.insert("material".into(), material);
+        vars.insert("article_draft".into(), draft.to_string());
+        let view = article_repair::separate_source_notes(&vars, &vars["article_draft"]).unwrap();
+        let shown: Value = decode(&view).unwrap();
+        assert_eq!(shown["notes"], draft["notes"]);
+        assert_eq!(shown["read_only_source_notes"], json!({"2":true,"3":true}));
+        let targets = shown["editable_targets"].as_array().unwrap();
+        assert!(targets.contains(&json!("terms.指针")));
+        assert!(targets.contains(&json!("explanation")));
+        assert!(!targets.iter().any(|key| key.as_str().unwrap().starts_with("notes")));
+        let prompt = format!("{}\n{}", vars["material"], view);
+        let bind = |p: &str| publication::bind_article_review("VERDICT: PASS", p, &vars, None);
+        assert!(bind(&prompt).is_ok());
+        assert!(bind(&prompt.replace("true", "false")).is_err());
+    }
+
+    #[test]
+    fn revalidation_only_requests_invalid_handwritten_notes() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow
+            .steps
+            .iter()
+            .find(|step| step.id == "write")
+            .unwrap();
+        let vars = article_repair::tests::fixture();
+        let raw = &vars["material"];
+        let payload: Value = decode(raw).unwrap();
+        for invalid in [42, 43] {
+            let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+            draft.notes.insert(invalid, "本行是空行".into());
+            let signatures = signatures(&payload, &draft, step).unwrap();
+            let batch = Batch::start(raw, step, Some(Prior { draft, signatures })).unwrap();
+            assert_eq!(batch.pending(), [invalid]);
+            assert_eq!(batch.reused(), (1, false));
+            let reply = json!({"notes":[{"line":invalid,"text":"根据当前分支判断是否提前返回"}]});
+            let Output::Next(next) = batch.accept(&reply.to_string()).unwrap() else {
+                panic!()
+            };
+            assert!(next.pending().is_empty());
+            assert!(!next.framing_only() && next.example.is_none());
+        }
     }
 
     #[test]

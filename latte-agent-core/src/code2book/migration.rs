@@ -251,9 +251,12 @@ pub(crate) fn migration_seed(
         return None;
     }
     let mut current: Value = decode(loaded).ok()?;
-    if current.as_object_mut()?.remove("_article_base")? != "absent"
-        || !current["experiment"].is_null()
-    {
+    if current.as_object_mut()?.remove("_article_base")? != "absent" {
+        let receipt = article_batches::prior_receipt(cwd, topic, loaded).ok()??;
+        let step = wf.steps.iter().find(|step| step.id == "write")?;
+        return article_batches::review_seed(&receipt, &current, step).map(Seed::Draft);
+    }
+    if !current["experiment"].is_null() {
         return None;
     }
     let (id, chapter, key) = article_ref(topic).ok()?;

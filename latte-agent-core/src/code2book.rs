@@ -6614,6 +6614,41 @@ fn article_inputs(
     Ok((material, payload, inputs))
 }
 
+// Change the earliest affected semantic version, not the receipt schema.
+// Writing dependencies: notes -> example -> body -> framing. Review changes
+// require a new verdict but leave validated writer blocks usable. Keep the
+// existing block tags so pre-manifest drafts can still supply candidates.
+#[derive(Clone, Copy, Serialize)]
+struct ArticleRules {
+    notes: &'static str,
+    example: &'static str,
+    body: &'static str,
+    framing: &'static str,
+    review: &'static str,
+}
+
+const ARTICLE_RULES: ArticleRules = ArticleRules {
+    notes: "notes-v1",
+    example: "example-v2",
+    body: "body-v1",
+    framing: "framing-v1",
+    review: "review-v2",
+};
+
+impl ArticleRules {
+    fn full_policy(self, steps: &str, facts: &impl Serialize) -> Result<String, String> {
+        compact(&(self, steps, facts))
+    }
+
+    fn local_digest(self, steps: &str, payload: &Value) -> Result<String, String> {
+        // A framing-only change can still use the independently checked body.
+        let local = (self.notes, self.example, self.body, self.review);
+        Ok(publication::sha256(
+            compact(&(local, steps, article_batches::local_material(payload)))?.as_bytes(),
+        ))
+    }
+}
+
 // Only produced after validating the complete upstream closure.
 struct ArticlePolicy {
     full: String,
@@ -6621,14 +6656,8 @@ struct ArticlePolicy {
 }
 
 impl ArticlePolicy {
-    fn local_digest(steps: &str, payload: &Value) -> Result<String, String> {
-        Ok(publication::sha256(
-            compact(&(steps, article_batches::local_material(payload)))?.as_bytes(),
-        ))
-    }
-
     fn evidence(&self) -> Value {
-        json!({"local": self.local_digest, "full": publication::sha256(self.full.as_bytes())})
+        json!({"rules": ARTICLE_RULES, "local": self.local_digest, "full": publication::sha256(self.full.as_bytes())})
     }
 }
 
@@ -6719,10 +6748,7 @@ fn prepare_article(
         facts.insert("comment_only_lines", json!(material.comment_only_lines));
     }
     let steps = format!("{:?}", workflow.steps);
-    let mut policy = steps.clone();
-    if !facts.is_empty() {
-        policy.push_str(&compact(&facts)?);
-    }
+    let policy = ARTICLE_RULES.full_policy(&steps, &facts)?;
     let inputs = publication::write_inputs(cwd, id, book, article, &material, &policy)?;
     let mut payload = json!(material);
     if let Some(coverage) = legacy {
@@ -6732,7 +6758,7 @@ fn prepare_article(
         payload[key] = value;
     }
     payload["_write_inputs"] = json!(inputs);
-    let local_digest = ArticlePolicy::local_digest(&steps, &payload)?;
+    let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
     Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))
 }
 
