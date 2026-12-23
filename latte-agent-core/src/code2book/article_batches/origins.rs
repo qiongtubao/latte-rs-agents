@@ -2,6 +2,8 @@
 //! proof of aliasing, execution order, or the effective runtime value.
 use super::*;
 mod access;
+mod guards;
+pub(in crate::code2book) use guards::guard_conflict;
 use tree_sitter::Node;
 
 fn indexed_address<'a>(n: Node<'_>, src: &'a str) -> Option<&'a str> {
@@ -87,7 +89,11 @@ fn guarded_write(src: &str, stmt: Node<'_>) -> Option<Value> {
                 {
                     "unless"
                 } else {
-                    "if"
+                    match parent.kind() {
+                        "for_statement" => "for",
+                        "while_statement" => "while",
+                        _ => "if",
+                    }
                 };
                 if let Some(condition) = parent.child_by_field_name("condition") {
                     if condition.has_error()

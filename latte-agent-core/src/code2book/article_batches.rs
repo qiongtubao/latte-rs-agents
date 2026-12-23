@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 mod calculation;
 mod origins;
-pub(super) use origins::{calculation_origins, symbol_conflict};
+pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
 pub(super) use calculation::{calculation_note, numeric_conflict};
 mod windows;
 
@@ -501,7 +501,6 @@ impl Batch {
 
     fn note_error(&self, line: usize, text: &str) -> Option<String> {
         article_contract::note_error(&self.material, line, text)
-            .map(str::to_owned)
             .or_else(|| argument_paths::references::check(&self.material, "notes", text).err())
             .or_else(|| argument_paths::boolean::conflict(&self.material, text))
     }

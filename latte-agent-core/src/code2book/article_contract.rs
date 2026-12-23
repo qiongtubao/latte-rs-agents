@@ -233,6 +233,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = article_batches::guard_conflict(m, None, text) {
+        return Some(reason);
+    }
     if let Some(reason) = article_batches::symbol_conflict(m, text) {
         return Some(reason);
     }
@@ -309,7 +312,8 @@ pub(super) fn check_body_prose(
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
-            if let Some(error) = article_batches::symbol_conflict(material, meaning) {
+            if let Some(error) = article_batches::guard_conflict(material, Some(term), meaning)
+                .or_else(|| article_batches::symbol_conflict(material, meaning)) {
                 issues.add(&format!("terms.{term}"), error);
             }
             if let Some(error) =
@@ -339,7 +343,12 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
     Some("本行结束块注释，下一行的右花括号才结束代码块。")
 }
 
-pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<&'static str> {
+pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
+    article_batches::guard_conflict(m, None, note)
+        .or_else(|| note_text_error(m, line, note).map(str::to_owned))
+}
+
+fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str> {
     if let Some(reason) = bit_transition::conflict(m, note) {
         return Some(reason);
     }
