@@ -845,6 +845,22 @@ impl Repair {
                         .map_err(|e| format!("词条需要 name 和 meaning：{e}"))?;
                     Value::String(article_batches::paragraph(edit.meaning))
                 }
+                // A map of explicit, same-name edits is a set of leaf
+                // updates. Plain string maps still replace the whole glossary.
+                ("terms", Value::Object(terms))
+                    if !terms.is_empty() && terms.values().all(Value::is_object) =>
+                {
+                    let mut merged = self.before["terms"].clone();
+                    for (name, entry) in terms {
+                        let edit: TermRename = serde_json::from_value(entry)
+                            .map_err(|e| format!("词条需要 name 和 meaning：{e}"))?;
+                        if name != edit.name || merged.get(&name).is_none() {
+                            return Err(format!("词条 {name} 必须与已有名称一致").into());
+                        }
+                        merged[&name] = Value::String(article_batches::paragraph(edit.meaning));
+                    }
+                    merged
+                }
                 ("terms", Value::Object(mut terms)) => {
                     for meaning in terms.values_mut() {
                         if let Value::String(text) = meaning {
@@ -1290,6 +1306,32 @@ TARGETS: ["terms"]"#;
         updated["terms"]["地址"] = json!("未经授权");
         vars.insert("article_draft".into(), updated.to_string());
         assert!(base.focus(&vars, "").is_none());
+    }
+
+    #[test]
+    fn named_glossary_update_keeps_sibling_terms_and_note_changes() {
+        let mut vars = fixture();
+        let mut before: Value = decode(&vars["article_draft"]).unwrap();
+        before["terms"]["count"] = json!("原来的数量");
+        vars.insert("article_draft".into(), before.to_string());
+        let feedback = r#"TARGETS: ["notes.42","terms"]"#;
+        let repair = Repair::prepare(&vars, feedback).unwrap().unwrap();
+        let mut patch = json!({"base":repair.base,"changes":[
+            {"target":"notes.42","value":"检查当前参数是否为空"},
+            {"target":"terms","value":{"count":{"name":"count","meaning":"准备分配的数量"}}}
+        ]});
+        let after: Value = decode(&repair.apply(&patch.to_string()).unwrap()).unwrap();
+        before["notes"]["42"] = json!("检查当前参数是否为空");
+        before["terms"]["count"] = json!("准备分配的数量");
+        assert_eq!(after, before);
+        for bad in [
+            json!({"count":{"name":"other","meaning":"新定义"}}),
+            json!({"new":{"name":"new","meaning":"新定义"}}),
+            json!({"count":{"name":"count","meaning":"新定义","extra":true}}),
+        ] {
+            patch["changes"][1]["value"] = bad;
+            assert!(repair.apply(&patch.to_string()).is_err());
+        }
     }
 
     #[test]
