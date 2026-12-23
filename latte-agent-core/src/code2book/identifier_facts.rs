@@ -1,0 +1,297 @@
+//! Conservative spelling checks against the article's source. Similarity
+//! can request a correction, but never substitutes for an exact reference.
+use super::*;
+
+#[derive(Debug, Default)]
+pub(super) struct Index {
+    names: BTreeMap<String, usize>,
+    known: BTreeSet<String>,
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| identifier(s))
+}
+
+impl Index {
+    fn build(m: &Material) -> Self {
+        let mut index = Self::default();
+        if graph_language(&m.source_path).ok() != Some("c") {
+            return index;
+        }
+        let raw = m.code.join("\n");
+        let Some(tree) = return_facts::parse_c(&raw) else {
+            return index;
+        };
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if matches!(
+                node.kind(),
+                "identifier" | "field_identifier" | "type_identifier"
+            ) {
+                let name = &raw[node.byte_range()];
+                if identifier(name) {
+                    let line = m.start_line.saturating_add(node.start_position().row);
+                    index
+                        .names
+                        .entry(name.to_owned())
+                        .and_modify(|n| *n = (*n).min(line))
+                        .or_insert(line);
+                }
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        // Supporting snippets can disambiguate a real neighbor. They never
+        // supply a fuzzy replacement for a name in the main excerpt.
+        for snippet in &m.supporting_evidence {
+            index.known.insert(snippet.source.symbol.clone());
+            index.known.extend(
+                snippet
+                    .code
+                    .iter()
+                    .flat_map(|s| words(s))
+                    .map(str::to_owned),
+            );
+        }
+        for facts in [&m.calculation_origins, &m.field_evidence]
+            .into_iter()
+            .flatten()
+        {
+            index.include_code(facts);
+        }
+        if !m.macro_candidates.is_empty() {
+            index.include_code(&json!(m.macro_candidates));
+        }
+        index
+    }
+
+    fn include_code(&mut self, value: &Value) {
+        match value {
+            Value::Object(obj) => {
+                for (k, v) in obj {
+                    if k == "code" {
+                        for s in v
+                            .as_str()
+                            .into_iter()
+                            .chain(v.as_array().into_iter().flatten().filter_map(Value::as_str))
+                        {
+                            self.known.extend(words(s).map(str::to_owned));
+                        }
+                    } else {
+                        self.include_code(v);
+                    }
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    self.include_code(row);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn plausible(&self, token: &str, name: &str) -> bool {
+        if token.len().abs_diff(name.len()) > 1 || token == name {
+            return false;
+        }
+        if token.contains('_') && name.contains('_') {
+            // Leading qualifiers, type suffixes, and numbered variants can
+            // distinguish unrelated APIs. Never guess across those boundaries.
+            if token.len() < 8
+                || name.len() < 8
+                || token.as_bytes()[..2] != name.as_bytes()[..2]
+                || token.split('_').count() != name.split('_').count()
+                || token
+                    .split('_')
+                    .zip(name.split('_'))
+                    .any(|(a, b)| a != b && a.len().min(b.len()) < 3)
+                || token.bytes().any(|c| c.is_ascii_digit())
+                || name.bytes().any(|c| c.is_ascii_digit())
+                || token.strip_suffix('s') == Some(name)
+                || name.strip_suffix('s') == Some(token)
+            {
+                return false;
+            }
+            return one_edit(token.as_bytes(), name.as_bytes());
+        }
+        // A bare English word is weak evidence. Only flag a stray suffix on
+        // a spelling corroborated by a C type or a family of related names.
+        if name.len() < 5 || !name.bytes().all(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+        let Some(extra) = token.strip_prefix(name) else {
+            return false;
+        };
+        if extra.len() != 1 || !extra.as_bytes()[0].is_ascii_alphabetic() || extra == "s" {
+            return false;
+        }
+        let prefix = format!("{name}_");
+        self.names.contains_key(&format!("{name}_t"))
+            || self
+                .names
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .take(2)
+                .count()
+                == 2
+    }
+}
+
+// One substitution, insertion, deletion or adjacent transposition. Inputs
+// are short ASCII identifiers; no edit matrix or ranking is required.
+fn one_edit(a: &[u8], b: &[u8]) -> bool {
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[common..], &b[common..]);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => a == &b[1..],
+        std::cmp::Ordering::Greater => &a[1..] == b,
+        std::cmp::Ordering::Equal => {
+            !a.is_empty()
+                && (a[1..] == b[1..]
+                    || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]))
+        }
+    }
+}
+
+pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    if index.names.is_empty() {
+        return None;
+    }
+    for token in words(text).filter(|s| s.len() >= 6) {
+        if index.names.contains_key(token) || index.known.contains(token) || token == m.symbol {
+            continue;
+        }
+        let mut candidates = index
+            .names
+            .iter()
+            .filter(|(name, _)| index.plausible(token, name));
+        let Some((name, line)) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_some() {
+            continue;
+        }
+        return Some(format!(
+            "固定材料中找不到标识符 {token}，{} 第 {line} 行出现 {name}。请核对拼写或改用文字描述。",
+            m.source_path
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Material {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code = vec![
+            "void alloc(buffer_t *buffer) {".into(),
+            "    flush_buffer(buffer); }".into(),
+        ];
+        m
+    }
+
+    #[test]
+    fn only_a_unique_source_name_can_challenge_a_spelling() {
+        let m = fixture();
+        for typo in [
+            "bufferl",
+            "flush_bufffer",
+            "fluhs_buffer",
+            "flush_bufer",
+            "flush_buXfer",
+        ] {
+            let error = conflict(&m, typo).unwrap();
+            assert!(error.contains(typo) && error.contains("a.c 第 4"));
+        }
+        for ok in [
+            "buffer",
+            "buffers",
+            "buffer2",
+            "flush_buffers",
+            "buffer_t",
+            "flush_buffer",
+            "A、B 是示例变量",
+            "a longer example",
+            "flush_buffer_fast",
+        ] {
+            assert!(conflict(&m, ok).is_none(), "{ok}");
+        }
+        let mut m = fixture();
+        m.code.insert(1, "    flash_buffer(buffer);".into());
+        assert!(conflict(&m, "调用 flosh_buffer").is_none());
+    }
+
+    #[test]
+    fn qualified_siblings_and_type_suffixes_are_not_corrections() {
+        let mut m = fixture();
+        m.code
+            .insert(1, "    cache_bin_t *bin = tcache_bin_info[i];".into());
+        assert!(conflict(&m, "cache_bin_info（缓存箱信息）").is_none());
+        assert!(conflict(&m, "cache_bin_s 是结构体名称。").is_none());
+        assert!(conflict(&m, "tcache_bin_inof").is_some());
+    }
+
+    #[test]
+    fn ignore_comment_and_string_candidates_and_accept_exact_supplemental_names() {
+        let mut m = fixture();
+        m.code.insert(
+            1,
+            "    /* header_t header; */ log(\"write_output\");".into(),
+        );
+        m.field_evidence = Some(json!([{"header":{"field":{"code":"int bufferl;"}}}]));
+        m.calculation_origins = Some(json!({"definition":{"code":"void fluhs_buffer(void);"}}));
+        assert!(conflict(&m, "headerl write_ouptut bufferl fluhs_buffer").is_none());
+        assert!(conflict(&m, "flush_bufer").is_some());
+        // The lazy syntax index must not affect evidence digests.
+        assert!(json!(m).get("identifiers").is_none());
+    }
+
+    #[test]
+    fn old_glossary_and_new_notes_are_checked_at_field_scope() {
+        let m = fixture();
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft
+            .terms
+            .insert("缓冲区".into(), "bufferl 中保存数据。".into());
+        draft
+            .terms
+            .insert("fluhs_buffer".into(), "写入缓冲内容。".into());
+        draft.notes.insert(43, "调用 flush_bufer。".into());
+        draft.explanation = "使用 bufferl 缓冲数据。".into();
+        let feedback = article_contract::check_submission(&draft, &m)
+            .unwrap_err()
+            .rejection();
+        let targets = article_repair::targets(&feedback).unwrap();
+        for key in [
+            "terms.缓冲区",
+            "terms.fluhs_buffer",
+            "notes.43",
+            "explanation",
+        ] {
+            assert!(targets.iter().any(|k| k == key), "{feedback}");
+        }
+        assert!(!targets.contains(&"terms.指针".to_string()));
+        let keys = vec!["explanation".to_string()];
+        assert!(
+            argument_paths::references::review_conflict(
+                &m,
+                "explanation：原文 bufferl 应为 buffer",
+                &keys
+            )
+            .is_none()
+        );
+        assert!(
+            argument_paths::references::review_conflict(
+                &m,
+                "explanation：改为：使用 bufferl 缓冲数据。",
+                &keys
+            )
+            .is_some()
+        );
+    }
+}

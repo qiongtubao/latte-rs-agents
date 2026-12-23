@@ -426,6 +426,9 @@ pub(super) fn reads(left: Node<'_>, right: Node<'_>, src: &str) -> Reads {
 // A near spelling is not an alias. Require the exact callee in the
 // evidence, without rewriting the candidate or accepting a fuzzy match.
 pub(in crate::code2book) fn symbol_conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = identifier_facts::conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = guards::missing_write(m, text) {
         return Some(reason);
     }

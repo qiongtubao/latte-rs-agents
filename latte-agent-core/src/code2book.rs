@@ -21,6 +21,7 @@ mod review_evidence;
 mod macro_evidence;
 mod local_facts;
 mod field_evidence;
+mod identifier_facts;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
@@ -3625,6 +3626,10 @@ struct Material {
     macro_candidates: Vec<macro_evidence::Candidate>,
     #[serde(default, skip_serializing)]
     local_facts: BTreeMap<usize, local_facts::Fact>,
+    #[serde(default, skip_serializing)]
+    field_evidence: Option<Value>,
+    #[serde(skip)]
+    identifiers: std::sync::OnceLock<identifier_facts::Index>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6124,6 +6129,8 @@ fn article_material(
         calculation_origins: None,
         macro_candidates: Vec::new(),
         local_facts: BTreeMap::new(),
+        field_evidence: None,
+        identifiers: Default::default(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6691,6 +6698,7 @@ fn prepare_article(
             }
         }
         if let Some(fields) = field_evidence::collect(cwd, &material, &raw) {
+            material.field_evidence = Some(fields.clone());
             facts.insert("field_evidence", fields);
         }
     }

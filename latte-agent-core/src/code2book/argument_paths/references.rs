@@ -99,6 +99,11 @@ pub(in crate::code2book) fn review_conflict(
             .strip_prefix("改为：")
             .or_else(|| line.strip_prefix("改为:"))
             .unwrap_or(line);
+        if claim != line {
+            if let Some(reason) = identifier_facts::conflict(m, claim) {
+                return Some(reason);
+            }
+        }
         if let Some(reason) = boolean::conflict(m, claim) {
             return Some(format!("审阅意见与固定源码冲突：{reason}"));
         }

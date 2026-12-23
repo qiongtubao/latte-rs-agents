@@ -326,7 +326,8 @@ pub(super) fn check_body_prose(
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
-            if let Some(error) = macro_evidence::conflict(material, &format!("terms.{term}"), meaning)
+            if let Some(error) = identifier_facts::conflict(material, term)
+                .or_else(|| macro_evidence::conflict(material, &format!("terms.{term}"), meaning))
                 .or_else(|| article_batches::guard_conflict(material, Some(term), meaning))
                 .or_else(|| article_batches::symbol_conflict(material, meaning)) {
                 issues.add(&format!("terms.{term}"), error);
