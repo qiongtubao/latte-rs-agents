@@ -2,6 +2,7 @@
 //! proof of aliasing, execution order, or the effective runtime value.
 use super::*;
 mod access;
+mod bounds;
 mod guards;
 pub(in crate::code2book) use guards::guard_conflict;
 use tree_sitter::Node;
@@ -168,6 +169,7 @@ pub(in crate::code2book) fn calculation_origins(
     let tree = return_facts::parse_c(raw)?;
     let mut stack = vec![tree.root_node()];
     let mut writes = Vec::new();
+    let mut limits = BTreeMap::<&str, bounds::Writes>::new();
     let mut links = Vec::new();
     let mut alternatives = Vec::new();
     let mut producers = BTreeSet::new();
@@ -191,15 +193,20 @@ pub(in crate::code2book) fn calculation_origins(
             continue;
         };
         match expr.kind() {
-            "assignment_expression" | "update_expression" if writes.len() < 5 => {
+            "assignment_expression" | "update_expression" => {
                 let lhs = expr
                     .child_by_field_name("left")
                     .or_else(|| expr.child_by_field_name("argument"));
-                if lhs
-                    .and_then(|n| member(n, raw))
-                    .is_some_and(|s| fields.contains(s))
-                {
-                    writes.extend(guarded_write(raw, node));
+                let Some(target) = lhs else { continue };
+                if let Some(field) = member(target, raw).filter(|s| fields.contains(*s)) {
+                    let row = (writes.len() < 5)
+                        .then(|| guarded_write(raw, node))
+                        .flatten();
+                    limits
+                        .entry(field)
+                        .or_default()
+                        .record(node, expr, target, raw, row.is_some());
+                    writes.extend(row);
                 }
             }
             "call_expression" => {
@@ -288,6 +295,16 @@ pub(in crate::code2book) fn calculation_origins(
         "member_writes":writes, "address_calls":calls,
         "scope":"候选读写不证明同一实例或执行路径，初值不能证明本次读数。"
     });
+    let bounds: Vec<_> = limits
+        .iter()
+        .filter_map(|(name, w)| w.evidence(name))
+        .collect();
+    if !bounds.is_empty() {
+        out["decrement_bounds"] = json!(bounds);
+        if compact(&out).ok()?.len() > MAX_REVIEW_TAIL_BYTES {
+            out.as_object_mut()?.remove("decrement_bounds");
+        }
+    }
     if compact(&out).ok()?.len() > MAX_REVIEW_TAIL_BYTES {
         return None;
     }
@@ -504,6 +521,67 @@ mod tests {
             .map(str::to_owned)
             .collect();
         m
+    }
+
+    #[test]
+    fn guarded_decrement_bounds_apply_to_each_claim_with_its_source_line() {
+        let mut m = material();
+        let raw = "void adjust(void) {\n cfg->order[i] = 3;\n if (cfg->order[k] > 1) {\n cfg->order[k]--;\n }\n}";
+        m.calculation_origins = calculation_origins(raw, &m);
+        let term = "order（指数）";
+        let bad = "启动时被置为 3，失败和低水位时会修为 0 或更大的值。";
+        let error = guard_conflict(&m, Some(term), bad).unwrap();
+        assert!(
+            error.contains("第 4 行") && error.contains("至少为 1"),
+            "{error}"
+        );
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft.terms.insert(term.into(), bad.into());
+        draft.explanation = "order 会减到 0。".into();
+        draft.notes.insert(42, "order 将会降至零".into());
+        draft.recap = "order 递减后为 0".into();
+        let errors = article_contract::check_submission(&draft, &m)
+            .unwrap_err()
+            .reason();
+        for field in ["terms.order", "notes.42", "explanation", "recap"] {
+            assert!(errors.contains(field), "{errors}");
+        }
+        for good in [
+            "不会减到 0",
+            "最低可以减到 1",
+            "假设降到 0",
+            "是否会降到 0？",
+            "size 会被置为 0",
+            "order 减少时，count 降至 0",
+            "order 会降至 0.9",
+            "补货量会降到 0",
+            "order 使结果变成 0",
+            "order 的计数器被置为 0",
+        ] {
+            assert!(guard_conflict(&m, Some(term), good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn decrement_requires_exact_target_direct_branch_and_no_competing_write() {
+        let m = material();
+        let evidence = |body: &str| {
+            let raw = format!("void update(void) {{ cfg->order[i] = 4; {body} }}");
+            calculation_origins(&raw, &m).unwrap()["decrement_bounds"].clone()
+        };
+        let bound = evidence("if (3 <= cfg->order[k]) --cfg->order[k];");
+        assert_eq!(bound[0]["min_after_decrement"], 2);
+        for body in [
+                "if (cfg->order[i] > 1) cfg->order[k]--;",
+                "if (cfg->order[k] > 1) {} else cfg->order[k]--;",
+                "if (cfg->order[k] > 1) { mutate(); cfg->order[k]--; }",
+                "if (cfg->order[k++] > 1) cfg->order[k++]--;",
+                "if (cfg->order[k] > 1) cfg->order[k]--; cfg->order[i] = 0;",
+                "if (cfg->order[k] > 1) cfg->order[k]--; cfg->order[k]--;",
+                "if (cfg->order[k] > 1) cfg->order[k]--; cfg->order[k]++; cfg->order[k]++; cfg->order[k]++; cfg->order[k] = 0;",
+            ] {
+                assert!(evidence(body).is_null(), "{body}");
+            }
     }
 
     const SOURCE: &str = r#"unsigned limit = 12;

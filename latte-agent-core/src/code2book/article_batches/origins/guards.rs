@@ -51,6 +51,9 @@ pub(in crate::code2book) fn guard_conflict(
     text: &str,
 ) -> Option<String> {
     let facts = m.calculation_origins.as_ref()?;
+    if let Some(error) = bounds::conflict(facts, term, text) {
+        return Some(error);
+    }
     let writes = facts["member_writes"].as_array()?;
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
