@@ -5,6 +5,8 @@ use crate::workflow::revision::{Issue, Rejection};
 use std::sync::Arc;
 
 mod calculation;
+mod origins;
+pub(super) use origins::{calculation_origins, symbol_conflict};
 pub(super) use calculation::numeric_conflict;
 mod windows;
 

@@ -3614,6 +3614,10 @@ struct Material {
     // Reconstructed from pinned calls, never supplied by a draft.
     #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
+    // Rebuilt from pinned syntax and included in the write policy, not the
+    // historical material digest.
+    #[serde(default, skip_serializing)]
+    calculation_origins: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6108,6 +6112,7 @@ fn article_material(
     Ok(Material {
         callers: Vec::new(),
         argument_paths: None,
+        calculation_origins: None,
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6655,6 +6660,10 @@ fn prepare_article(
             review_calls::continuation(&raw, &item.source, &material.supporting_evidence)
         {
             facts.insert("continuation", gap);
+        }
+        if let Some(origins) = article_batches::calculation_origins(&raw, &material) {
+            material.calculation_origins = Some(origins.clone());
+            facts.insert("calculation_origins", origins);
         }
         let mut budget = MAX_REVIEW_TAIL_BYTES;
         if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {

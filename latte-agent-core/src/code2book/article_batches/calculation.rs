@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Calculation {
     first: usize,
+    pub(super) reads: (BTreeSet<String>, BTreeSet<String>),
     dynamic: Option<[String; 2]>,
     name: String,
     left: String,
@@ -83,6 +84,7 @@ pub(super) fn derive(m: &Material) -> Option<Calculation> {
         };
         found = Some(Calculation {
             first: m.start_line + start,
+            reads: origins::reads(left, right, &source),
             dynamic: runtime_name(left, &source)
                 .zip(runtime_name(right, &source))
                 .map(|(a, b)| [a, b]),

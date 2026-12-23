@@ -147,7 +147,7 @@ impl<'a> ArticleContract<'a> {
         let mut reason = vec!["code"];
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs",
+            "argument_refs", "calculation_origins",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -233,6 +233,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = article_batches::symbol_conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = article_batches::numeric_conflict(m, None, text) {
         return Some(reason.into());
     }
@@ -306,6 +309,9 @@ pub(super) fn check_body_prose(
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
+            if let Some(error) = article_batches::symbol_conflict(material, meaning) {
+                issues.add(&format!("terms.{term}"), error);
+            }
             if let Some(error) =
                 article_batches::numeric_conflict(material, Some(term), meaning)
                     .or_else(|| repetition_error(meaning))

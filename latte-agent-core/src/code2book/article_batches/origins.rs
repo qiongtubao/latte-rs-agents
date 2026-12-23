@@ -1,0 +1,539 @@
+//! A bounded, file-local index of candidate writes. Same spelling is not
+//! proof of aliasing, execution order, or the effective runtime value.
+use super::*;
+use tree_sitter::Node;
+
+fn indexed_address<'a>(n: Node<'_>, src: &'a str) -> Option<&'a str> {
+    if n.kind() != "pointer_expression" || !src[n.byte_range()].starts_with('&') {
+        return None;
+    }
+    let item = n.child_by_field_name("argument")?;
+    let base = item.child_by_field_name("argument")?;
+    (item.kind() == "subscript_expression" && base.kind() == "identifier")
+        .then(|| &src[base.byte_range()])
+}
+
+fn member<'a>(mut n: Node<'_>, src: &'a str) -> Option<&'a str> {
+    if n.kind() == "subscript_expression" {
+        n = n.child_by_field_name("argument")?;
+    }
+    let field = n.child_by_field_name("field")?;
+    (n.kind() == "field_expression").then(|| &src[field.byte_range()])
+}
+
+// Only cross a local def-use edge when the call immediately follows a
+// single declaration and passes its result as a separate argument.
+fn producer<'a, 'b>(stmt: Node<'b>, args: Node<'b>, src: &'a str) -> Option<(Node<'b>, &'a str)> {
+    let decl = stmt.prev_named_sibling()?;
+    if decl.kind() != "declaration" || decl.has_error() || decl.named_child_count() != 2 {
+        return None;
+    }
+    let init = decl.child_by_field_name("declarator")?;
+    let id = init.child_by_field_name("declarator")?;
+    let value = init.child_by_field_name("value")?;
+    let func = value.child_by_field_name("function")?;
+    if id.kind() != "identifier" || value.kind() != "call_expression" || func.kind() != "identifier"
+    {
+        return None;
+    }
+    let mut cursor = args.walk();
+    let passed = args
+        .named_children(&mut cursor)
+        .any(|arg| arg.kind() == "identifier" && src[arg.byte_range()] == src[id.byte_range()]);
+    passed.then(|| (decl, &src[func.byte_range()]))
+}
+
+fn excerpt(src: &str, first: Node<'_>, last: Node<'_>) -> Option<Value> {
+    let code = src.get(first.start_byte()..last.end_byte())?;
+    (code.len() <= 400).then(|| {
+        json!({
+            "start":first.start_position().row + 1, "end":last.end_position().row + 1, "code":code
+        })
+    })
+}
+
+fn function_name<'a>(node: Node<'_>, src: &'a str) -> Option<&'a str> {
+    let mut id = node.child_by_field_name("declarator")?;
+    while id.kind() != "identifier" {
+        id = id.child_by_field_name("declarator")?;
+    }
+    Some(&src[id.byte_range()])
+}
+
+// Keep enclosing branch polarity. A bare ++/-- can otherwise look like
+// an unconditional update. Do not truncate a guard to fit the budget.
+fn guarded_write(src: &str, stmt: Node<'_>) -> Option<Value> {
+    let mut row = excerpt(src, stmt, stmt)?;
+    let mut child = stmt;
+    let mut guards = Vec::new();
+    while let Some(parent) = child.parent() {
+        match parent.kind() {
+            "if_statement" | "while_statement" | "for_statement" => {
+                let keyword = if parent.kind() == "if_statement"
+                    && parent.child_by_field_name("alternative") == Some(child)
+                {
+                    "unless"
+                } else {
+                    "if"
+                };
+                if let Some(condition) = parent.child_by_field_name("condition") {
+                    if condition.has_error()
+                        || condition.byte_range().len() > 180
+                        || guards.len() >= 5
+                    {
+                        return None;
+                    }
+                    guards.push(format!(
+                        "{} {} {}",
+                        condition.start_position().row + 1,
+                        keyword,
+                        &src[condition.byte_range()]
+                    ));
+                }
+            }
+            "function_definition" => {
+                row["in"] = json!(function_name(parent, src)?);
+                break;
+            }
+            _ => {}
+        }
+        child = parent;
+    }
+    if !guards.is_empty() {
+        guards.reverse();
+        row["guards"] = json!(guards);
+    }
+    Some(row)
+}
+
+// A name in a comment or string is not a read. Conservatively discard
+// names shadowed anywhere in the function, including parameters.
+fn free_names<'a>(
+    tree: &tree_sitter::Tree,
+    src: &'a str,
+    symbol: &str,
+) -> Option<BTreeSet<&'a str>> {
+    let mut stack = vec![return_facts::definition(tree, src, symbol)?];
+    let mut names = BTreeSet::new();
+    let mut locals = BTreeSet::new();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" {
+            let name = &src[node.byte_range()];
+            let parent = node.parent()?;
+            if parent.child_by_field_name("declarator") == Some(node) {
+                locals.insert(name);
+            } else {
+                names.insert(name);
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    names.retain(|name| !locals.contains(name));
+    Some(names)
+}
+
+pub(in crate::code2book) fn calculation_origins(raw: &str, m: &Material) -> Option<Value> {
+    let calc = calculation::derive(m)?;
+    let (tables, fields) = calc.reads;
+    if tables.is_empty() && fields.is_empty() {
+        return None;
+    }
+    let tree = return_facts::parse_c(raw)?;
+    let mut stack = vec![tree.root_node()];
+    let mut writes = Vec::new();
+    let mut links = Vec::new();
+    let mut alternatives = Vec::new();
+    let mut producers = BTreeSet::new();
+    let mut globals = Vec::new();
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let base = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[base..].reverse();
+        if node.has_error() {
+            continue;
+        }
+        if node.kind() == "declaration" && node.parent()?.kind() == "translation_unit" {
+            globals.push(node);
+            continue;
+        }
+        if node.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(expr) = node.named_child(0) else {
+            continue;
+        };
+        match expr.kind() {
+            "assignment_expression" | "update_expression" if writes.len() < 5 => {
+                let lhs = expr
+                    .child_by_field_name("left")
+                    .or_else(|| expr.child_by_field_name("argument"));
+                if lhs
+                    .and_then(|n| member(n, raw))
+                    .is_some_and(|s| fields.contains(s))
+                {
+                    writes.extend(guarded_write(raw, node));
+                }
+            }
+            "call_expression" => {
+                let Some(args) = expr.child_by_field_name("arguments") else {
+                    continue;
+                };
+                let mut cursor = args.walk();
+                if !args
+                    .named_children(&mut cursor)
+                    .any(|arg| indexed_address(arg, raw).is_some_and(|s| tables.contains(s)))
+                {
+                    continue;
+                }
+                let link = producer(node, args, raw);
+                let Some(func) = expr
+                    .child_by_field_name("function")
+                    .filter(|n| n.kind() == "identifier")
+                else {
+                    continue;
+                };
+                let callee = &raw[func.byte_range()];
+                let start = link.map_or(node, |(decl, _)| decl);
+                // Include a short enclosing loop's bounds where available.
+                let bounds = node
+                    .parent()
+                    .filter(|n| n.kind() == "compound_statement")
+                    .and_then(|block| block.parent())
+                    .filter(|n| n.kind() == "for_statement" && !n.has_error())
+                    .and_then(|n| excerpt(raw, n, n));
+                let Some(mut row) = bounds.or_else(|| excerpt(raw, start, node)) else {
+                    continue;
+                };
+                row["callee"] = json!(callee);
+                let mut ancestor = node;
+                while let Some(parent) = ancestor.parent() {
+                    if parent.kind() == "function_definition" {
+                        if let Some(id) = function_name(parent, raw) {
+                            row["in"] = json!(id);
+                        }
+                        break;
+                    }
+                    ancestor = parent;
+                }
+                if let Some((_, name)) = link {
+                    if links.len() < 3 {
+                        links.push((callee, row));
+                        producers.insert(name);
+                    }
+                } else if args
+                    .named_children(&mut cursor)
+                    .any(|arg| arg.kind() == "number_literal")
+                {
+                    alternatives.push((callee, row));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Ordinary readers also take an address. Select producers first, then
+    // literal alternatives using the same API, independent of source order.
+    let mut calls: Vec<_> = links.iter().map(|(_, row)| row.clone()).collect();
+    for (callee, row) in alternatives {
+        if calls.len() >= 5 {
+            break;
+        }
+        if links.iter().any(|(name, _)| *name == callee) {
+            calls.push(row);
+        }
+    }
+    if calls.is_empty() && writes.is_empty() {
+        return None;
+    }
+    let mut out = json!({
+        "path":m.source_path, "tables":tables, "members":fields,
+        "member_writes":writes, "address_calls":calls,
+        "scope":"同文件候选位置，非完整执行轨迹。传址不证明写入，同名字段不证明同一实例。区分循环范围、初值、配置和运行时更新，不能据初值断言本次读数。"
+    });
+    if compact(&out).ok()?.len() > MAX_REVIEW_TAIL_BYTES {
+        return None;
+    }
+    if producers.is_empty() {
+        return Some(out);
+    }
+    let Ok(sites) = symbols::index("c", raw) else {
+        return Some(out);
+    };
+    let mut comments = BTreeMap::new();
+    for name in producers {
+        let Some(def) = call_facts::unique_definition(raw, &sites, &m.source_path, name) else {
+            continue;
+        };
+        let body = def.code.join("\n");
+        let Some(parsed) = return_facts::parse_c(&body) else {
+            continue;
+        };
+        let Some(names) = free_names(&parsed, &body, name) else {
+            continue;
+        };
+        let mut initializers = Vec::new();
+        for decl in &globals {
+            let Some(init) = decl.child_by_field_name("declarator") else {
+                continue;
+            };
+            let Some(id) = init.child_by_field_name("declarator") else {
+                continue;
+            };
+            if id.kind() == "identifier"
+                && init
+                    .child_by_field_name("value")
+                    .is_some_and(|v| v.kind() == "number_literal")
+                && names.contains(&raw[id.byte_range()])
+            {
+                let Some(row) = excerpt(raw, *decl, *decl) else {
+                    continue;
+                };
+                if let Some(comment) = decl.prev_named_sibling().filter(|n| {
+                    n.kind() == "comment"
+                        && n.end_position().row + 1 == decl.start_position().row
+                        && n.byte_range().len() <= 600
+                        && raw[n.end_byte()..decl.start_byte()].trim().is_empty()
+                        && n.prev_named_sibling().map_or(true, |prev| {
+                            prev.end_position().row < n.start_position().row
+                        })
+                }) {
+                    comments.insert((name, initializers.len()), comment);
+                }
+                initializers.push(row);
+                if initializers.len() == 6 {
+                    break;
+                }
+            }
+        }
+        let mut candidate = out.clone();
+        candidate["producers"][name] = json!({"definition":{"source":def.source,"code":body},"file_initializers":initializers});
+        if compact(&candidate).ok()?.len() <= MAX_REVIEW_TAIL_BYTES {
+            out = candidate;
+        }
+    }
+    // Attach whole documentation comments last so they cannot displace
+    // either a definition or its initializers within the evidence budget.
+    let mut comments = comments.into_iter().collect::<Vec<_>>();
+    comments.sort_by_key(|(_, n)| std::cmp::Reverse(n.byte_range().len()));
+    for ((name, index), comment) in comments {
+        if out["producers"].get(name).is_none() {
+            continue;
+        }
+        let mut candidate = out.clone();
+        candidate["producers"][name]["file_initializers"][index]["preceding_comment"] = json!({"start":comment.start_position().row+1,"end":comment.end_position().row+1,
+                   "code":&raw[comment.byte_range()]});
+        if compact(&candidate).ok()?.len() <= MAX_REVIEW_TAIL_BYTES {
+            out = candidate;
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn reads(
+    left: Node<'_>,
+    right: Node<'_>,
+    src: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut tables = BTreeSet::new();
+    let mut fields = BTreeSet::new();
+    for n in [left, right] {
+        if let Some(field) = member(n, src) {
+            fields.insert(field.to_owned());
+        }
+        if let Some(args) = n
+            .child_by_field_name("arguments")
+            .filter(|_| n.kind() == "call_expression")
+        {
+            let mut cursor = args.walk();
+            tables.extend(
+                args.named_children(&mut cursor)
+                    .filter_map(|a| indexed_address(a, src).map(str::to_owned)),
+            );
+        }
+    }
+    (tables, fields)
+}
+
+// A near spelling is not an alias. Require the exact callee in the
+// evidence, without rewriting the candidate or accepting a fuzzy match.
+pub(in crate::code2book) fn symbol_conflict(m: &Material, text: &str) -> Option<String> {
+    let facts = m.calculation_origins.as_ref()?;
+    let calls = facts["address_calls"].as_array()?;
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if token.len() < 10 || !token.contains('_') || !identifier(token) {
+            continue;
+        }
+        for row in calls {
+            let Some(name) = row["callee"].as_str() else {
+                continue;
+            };
+            if name.len().abs_diff(token.len()) != 1 {
+                continue;
+            }
+            let (long, short) = if name.len() > token.len() {
+                (name, token)
+            } else {
+                (token, name)
+            };
+            let common = short
+                .bytes()
+                .zip(long.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if long.as_bytes()[common + 1..] != short.as_bytes()[common..] {
+                continue;
+            }
+            if m.code
+                .iter()
+                .chain(
+                    m.supporting_evidence
+                        .iter()
+                        .flat_map(|item| item.code.iter()),
+                )
+                .any(|line| crate::learn_cite::contains_word(line, token))
+                || crate::learn_cite::contains_word(&facts.to_string(), token)
+            {
+                continue;
+            }
+            return Some(format!(
+                "材料中找不到 {token}。{} 第 {}–{} 行实际调用 {name}，请核对函数名。",
+                m.source_path, row["start"], row["end"]
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material() -> Material {
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        m.question = "如何计算 count？".into();
+        m.coverage = Some(
+            serde_json::from_value(json!({
+                "condition":"当队列中没有剩余对象时","observe":"读取结果","stages":["state"]
+            }))
+            .unwrap(),
+        );
+        m.code = "void alloc(void) {\n unsigned count = capacity(&bins[k])\n >> cfg->order[k];\n}"
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        m
+    }
+
+    const SOURCE: &str = r#"unsigned limit = 12;
+unsigned unrelated = 42;
+unsigned size_for(int i) { return limit + i; }
+void reset(void) {
+    for (int i=0; i<n; i++) {
+        unsigned amount = size_for(i);
+        init(&bins[i], amount);
+    }
+    init(&bins[n], 0);
+    cfg->order[k] = 1;
+    cfg->order[k]++;
+    --cfg->order[k];
+    other->orders[k] = 4;
+    // cfg->order[k] = 99;
+    read(&bins[k]);
+    init(&other_bins[k], amount);
+}"#;
+
+    #[test]
+    fn keeps_alternate_paths_and_scopes_file_initializers_to_the_producer() {
+        let m = material();
+        let evidence = calculation_origins(SOURCE, &m).unwrap();
+        assert_eq!(evidence["member_writes"].as_array().unwrap().len(), 3);
+        assert_eq!(evidence["member_writes"][0]["start"], 10);
+        assert_eq!(evidence["address_calls"][0]["start"], 5);
+        assert_eq!(evidence["address_calls"][1]["start"], 9);
+        let def = &evidence["producers"]["size_for"];
+        assert_eq!(def["definition"]["source"]["start"], 3);
+        assert_eq!(def["file_initializers"].as_array().unwrap().len(), 1);
+        assert_eq!(def["file_initializers"][0]["start"], 1);
+        assert!(compact(&evidence).unwrap().len() <= MAX_REVIEW_TAIL_BYTES);
+    }
+
+    #[test]
+    fn unrelated_readers_cannot_displace_a_producer_or_supply_global_values() {
+        let src = SOURCE
+            .replace(
+                "void reset(void) {",
+                &format!("void reset(void) {{\n{}", "read(&bins[k]);\n".repeat(12)),
+            )
+            .replace(
+                "return limit + i;",
+                "int unrelated = 4; /* limit */ return unrelated + i;",
+            );
+        let evidence = calculation_origins(&src, &material()).unwrap();
+        assert_eq!(evidence["address_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            evidence["producers"]["size_for"]["file_initializers"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn only_adjacent_standalone_comments_fit_after_the_definition() {
+        for (prefix, keep) in [
+            ("/* Number of objects per slab. */\n".to_owned(), true),
+            ("/* Unrelated */\n\n".to_owned(), false),
+            ("int x; /* unrelated */\n".to_owned(), false),
+            (format!("/*{}*/\n", "x".repeat(610)), false),
+        ] {
+            let facts = calculation_origins(&format!("{prefix}{SOURCE}"), &material()).unwrap();
+            let init = &facts["producers"]["size_for"]["file_initializers"][0];
+            assert_eq!(init["code"], "unsigned limit = 12;");
+            assert_eq!(init.get("preceding_comment").is_some(), keep);
+        }
+    }
+
+    #[test]
+    fn updates_keep_the_function_and_both_sides_of_nested_guards() {
+        let facts=calculation_origins("void tune(void) { if (skip) return; else if (active) { if (slots > 1) cfg->order[i]--; } }",&material()).unwrap();
+        let write = &facts["member_writes"][0];
+        assert_eq!(write["in"], "tune");
+        assert_eq!(
+            write["guards"],
+            json!(["1 unless (skip)", "1 if (active)", "1 if (slots > 1)"])
+        );
+    }
+
+    #[test]
+    fn verify_exact_callee_without_rewriting_or_rejecting_known_neighbors() {
+        let mut m = material();
+        let raw = SOURCE.replace("init(", "initialize_bin(");
+        m.calculation_origins = calculation_origins(&raw, &m);
+        assert!(symbol_conflict(&m, "调用 initialize_bin").is_none());
+        assert!(symbol_conflict(&m, "调用 xinitialize_bin")
+            .unwrap()
+            .contains("5–8"));
+        assert!(symbol_conflict(&m, "调用 initialize_bn").is_some());
+        m.code.push("xinitialize_bin();".into());
+        assert!(symbol_conflict(&m, "调用 xinitialize_bin").is_none());
+    }
+
+    #[test]
+    fn skips_ambiguous_definitions_and_disconnected_arguments() {
+        let m = material();
+        for src in [
+            format!("{SOURCE}\nunsigned size_for(int i) {{return 0;}}"),
+            SOURCE.replace("bins[i], amount", "bins[i], another"),
+            SOURCE.replace("init(&bins[i]", "amount++; init(&bins[i]"),
+            SOURCE.replace(
+                "return limit",
+                &format!("/*{}*/ return limit", "x".repeat(5000)),
+            ),
+        ] {
+            let evidence = calculation_origins(&src, &m).unwrap();
+            assert!(evidence.get("producers").is_none());
+            assert!(compact(&evidence).unwrap().len() <= MAX_REVIEW_TAIL_BYTES);
+        }
+        assert!(calculation_origins("void run(void) { x->orders[i]++; }", &m).is_none());
+    }
+}
