@@ -227,6 +227,17 @@ pub(super) fn local_material(payload: &Value) -> Value {
 // Include only cross-file evidence that is tied to a named call in
 // this question. Keep multi-window definitions together or omit them.
 fn note_evidence(payload: &Value) -> Option<String> {
+    let calls = call_evidence(payload);
+    let Some(macros) = payload.get("macro_candidates") else { return calls };
+    let evidence = compact(&json!({"macro_candidates":macros})).ok()?;
+    match calls {
+        Some(other) if evidence.len() + other.len() + 1 <= MAX_REVIEW_TAIL_BYTES =>
+            Some(format!("{evidence}\n{other}")),
+        _ => Some(evidence),
+    }
+}
+
+fn call_evidence(payload: &Value) -> Option<String> {
     let question = payload["question"].as_str()?;
     let file = payload["source_path"].as_str()?;
     let snippets = payload["supporting_evidence"].as_array()?;

@@ -90,7 +90,11 @@ pub(in crate::code2book) fn review_conflict(
     // Only check a complete assertion or an explicit replacement. A
     // reviewer can quote an incorrect sentence to explain a valid finding.
     for line in plain.lines().map(str::trim) {
-        let line = article_findings::addressed(targets, line).map_or(line, |(_, detail)| detail);
+        let (target, line) = article_findings::addressed(targets, line)
+            .unwrap_or_else(|| (if targets.len() == 1 { &targets[0] } else { "" }, line));
+        if let Some(reason) = macro_evidence::conflict(m, target, line) {
+            return Some(reason);
+        }
         let claim = line
             .strip_prefix("改为：")
             .or_else(|| line.strip_prefix("改为:"))

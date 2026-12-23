@@ -147,7 +147,7 @@ impl<'a> ArticleContract<'a> {
         let mut reason = vec!["code"];
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_origins",
+            "argument_refs", "calculation_origins", "macro_candidates",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -233,6 +233,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = macro_evidence::conflict(m, "", text) {
+        return Some(reason);
+    }
     if let Some(reason) = article_batches::guard_conflict(m, None, text) {
         return Some(reason);
     }
@@ -312,7 +315,8 @@ pub(super) fn check_body_prose(
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
         for (term, meaning) in terms {
-            if let Some(error) = article_batches::guard_conflict(material, Some(term), meaning)
+            if let Some(error) = macro_evidence::conflict(material, &format!("terms.{term}"), meaning)
+                .or_else(|| article_batches::guard_conflict(material, Some(term), meaning))
                 .or_else(|| article_batches::symbol_conflict(material, meaning)) {
                 issues.add(&format!("terms.{term}"), error);
             }
@@ -344,7 +348,8 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
-    article_batches::guard_conflict(m, None, note)
+    macro_evidence::conflict(m, &format!("notes.{line}"), note)
+        .or_else(|| article_batches::guard_conflict(m, None, note))
         .or_else(|| article_batches::symbol_conflict(m, note))
         .or_else(|| note_text_error(m, line, note).map(str::to_owned))
 }

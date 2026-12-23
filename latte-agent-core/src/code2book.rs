@@ -18,6 +18,7 @@ mod review;
 mod revision_evidence;
 mod prose;
 mod review_evidence;
+mod macro_evidence;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
 mod call_facts;
@@ -3618,6 +3619,8 @@ struct Material {
     // historical material digest.
     #[serde(default, skip_serializing)]
     calculation_origins: Option<Value>,
+    #[serde(default, skip_serializing)]
+    macro_candidates: Vec<macro_evidence::Candidate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6092,6 +6095,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         .ok_or("找不到文章")?;
     let mut m = article_material(cwd, book, chapter, article)?;
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
+    m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
@@ -6113,6 +6117,7 @@ fn article_material(
         callers: Vec::new(),
         argument_paths: None,
         calculation_origins: None,
+        macro_candidates: Vec::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6624,6 +6629,9 @@ fn prepare_article(
     let mut facts = call_facts::writer_context(&material);
     if let Some(address) = address::derive(&material) {
         facts.insert("address_calculation", json!(address));
+    }
+    if !material.macro_candidates.is_empty() {
+        facts.insert("macro_candidates", json!(material.macro_candidates));
     }
     if let Some(context) = review_calls::definition_context(cwd, &material) {
         facts.insert("definition_context", context);
