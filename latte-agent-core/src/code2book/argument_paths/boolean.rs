@@ -35,7 +35,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
         let Some(actual) = row["from"][3].as_bool() else { continue };
         if matches.next().is_none() && actual != (&hit[6] == "true") {
             return Some(format!(
-                "{}:{} 调用 {} 时传入 {}={actual}，与正文中的 {} 不符",
+                "{}:{} 调用 {} 时传入 {}={actual}，与声明中的 {} 不符",
                 &hit[1], &hit[2], row["via"][0].as_str()?, &hit[5], &hit[6]
             ));
         }

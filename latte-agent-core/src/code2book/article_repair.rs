@@ -127,6 +127,9 @@ fn note_line(key: &str) -> Option<usize> {
 // An existing legacy note remains editable (e.g. to remove it).
 fn writable_targets(feedback: &str, m: &Material, draft: &Value) -> Result<Vec<String>, String> {
     let mut fields = targets(feedback)?;
+    if let Some(reason) = argument_paths::references::review_conflict(m, feedback, &fields) {
+        return Err(reason);
+    }
     let count = fields.len();
     fields.retain(|key| !note_line(key).is_some_and(|line| {
         m.comment_only_lines.contains(&line)
@@ -295,22 +298,25 @@ fn explanation_route(fields: &[String], material: &Material, draft: &Value) -> b
 pub(crate) fn review_conflict(
     vars: &HashMap<String, String>,
     response: &str,
-) -> Option<&'static str> {
+) -> Option<String> {
     let raw = vars.get("material")?;
     if let Some(reason) = bit_transition::review_conflict(raw, response) {
-        return Some(reason);
+        return Some(reason.into());
     }
     let fields = targets(response).ok()?;
+    let material: Material = decode(raw).ok()?;
+    if let Some(reason) = argument_paths::references::review_conflict(&material, response, &fields) {
+        return Some(reason);
+    }
     if !fields.iter().all(|key| note_line(key).is_some()) {
         return None;
     }
-    let material: Material = decode(raw).ok()?;
     let draft: Value = decode(vars.get("article_draft")?).ok()?;
     if explanation_route(&fields, &material, &draft) {
         return None;
     }
     fields.iter().all(|key|generated_target(key,&material,&draft))
-        .then_some("上次仅指定了由固定函数定义生成的调用顺序。只对可修改的文字提出修订，若源码证据确有冲突请明确指出。")
+        .then(|| "上次仅指定了由固定函数定义生成的调用顺序。只对可修改的文字提出修订，若源码证据确有冲突请明确指出。".into())
 }
 
 pub(super) fn check_rejection(

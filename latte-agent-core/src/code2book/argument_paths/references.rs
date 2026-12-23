@@ -64,6 +64,43 @@ pub(in crate::code2book) fn check<'a>(
     Ok(resolve(m, text, false)?.into())
 }
 
+// The same gate protects live verdicts, repair replay and progress accounting.
+// Never turn an unsupported rejection into an approval.
+pub(in crate::code2book) fn review_conflict(
+    m: &Material,
+    feedback: &str,
+    targets: &[String],
+) -> Option<String> {
+    if targets.iter().any(|key| {
+        matches!(
+            key.split(['.', '[']).next(),
+            Some("argument_paths" | "argument_refs")
+        )
+    }) {
+        return Some("参数证据由固定源码生成，只能修订引用它的正文。".into());
+    }
+    let plain = if feedback.contains(PREFIX) {
+        match resolve(m, feedback, false) {
+            Ok(text) => std::borrow::Cow::Owned(text),
+            Err(reason) => return Some(reason),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(feedback)
+    };
+    // Only check a complete assertion or an explicit replacement. A
+    // reviewer can quote an incorrect sentence to explain a valid finding.
+    for line in plain.lines().map(str::trim) {
+        let claim = line
+            .strip_prefix("改为：")
+            .or_else(|| line.strip_prefix("改为:"))
+            .unwrap_or(line);
+        if let Some(reason) = boolean::conflict(m, claim) {
+            return Some(format!("审阅意见与固定源码冲突：{reason}"));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +191,52 @@ mod tests {
         );
         let (md, _) = render_article(&m, &d);
         assert!(article_blocks::verify(&md, &m, &d).is_err());
+    }
+
+    #[test]
+    fn conflicting_review_cannot_create_or_resume_a_repair() {
+        let (m, draft) = fixture();
+        let mut vars = article_repair::tests::fixture();
+        let mut payload = json!(m);
+        payload["argument_paths"] = m.argument_paths.clone().unwrap();
+        vars.insert("material".into(), payload.to_string());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let refs = catalog(&m);
+        let key = refs.iter().find(|(_, n)| **n == 1).unwrap().0;
+        let review =
+            |reason: &str| format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\n{reason}");
+        for bad in [
+            review("src/a.c:4 传入 flag=true。"),
+            review(&format!("改为：src/a.c:4 传入 flag=true{key}。")),
+            review("请依据【实参#missing】修改说明。"),
+            "VERDICT: REJECT\nTARGETS: [\"argument_paths.paths[0]\",\"explanation\"]".into(),
+        ] {
+            assert!(article_repair::review_conflict(&vars, &bad).is_some());
+            assert!(
+                article_repair::check_rejection(&bad, &vars["material"], &vars["article_draft"])
+                    .is_err()
+            );
+            assert!(article_repair::Repair::prepare(&vars, &bad).is_err());
+            assert!(article_repair::remaining_targets(&bad, &vars).is_none());
+        }
+        for good in [
+            review(&format!("改为：src/a.c:4 传入 flag=false{key}。")),
+            review("原文“src/a.c:4 传入 flag=true”写反了。"),
+            review("src/a.c:4 传入 flag=true？"),
+            review("请说明为什么走这个分支。"),
+        ] {
+            assert!(article_repair::review_conflict(&vars, &good).is_none());
+            assert_eq!(
+                article_repair::check_rejection(&good, &vars["material"], &vars["article_draft"])
+                    .unwrap(),
+                good
+            );
+            assert!(
+                article_repair::Repair::prepare(&vars, &good)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(article_repair::remaining_targets(&good, &vars), Some(1));
+        }
     }
 }
