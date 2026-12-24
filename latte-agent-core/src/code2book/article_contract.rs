@@ -294,6 +294,8 @@ impl<'a> ArticleContract<'a> {
         ]);
         if facts.contains_key("field_evidence") {
             evidence.insert("terms", evidence["explanation"].clone());
+        } else if facts.contains_key("local_call_context") {
+            evidence.insert("terms", vec!["local_call_context"]);
         }
         if facts.contains_key("primary_request") {
             for field in ["introduction", "explanation", "recap", "example_reason"] {

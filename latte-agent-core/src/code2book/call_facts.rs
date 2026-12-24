@@ -1,6 +1,7 @@
 //! Pinned C call sites, wrapper definitions and literal arguments.
 //! Dynamic values and hypothetical self-checks are left to semantic review.
 use super::*;
+pub(super) mod effects;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Caller {

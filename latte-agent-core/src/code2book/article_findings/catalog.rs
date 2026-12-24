@@ -8,6 +8,7 @@ struct Entry {
     root: &'static str,
     label: String,
     digest: String,
+    call_line: Option<u64>,
 }
 
 fn entries(m: &Value) -> Vec<Entry> {
@@ -36,6 +37,14 @@ fn entries(m: &Value) -> Vec<Entry> {
             root,
             label,
             digest: publication::sha256(input.to_string().as_bytes()),
+            call_line: if root == "local_call_context"
+                && value["call_path"] == m["source_path"]
+                && value["standalone"] == true
+            {
+                value["call_line"].as_u64()
+            } else {
+                None
+            },
         });
     };
     if let Some(start) = m["start_line"].as_u64() {
@@ -63,7 +72,11 @@ fn entries(m: &Value) -> Vec<Entry> {
         }
     }
     if m["primary_request"].is_object() {
-        add("primary_request", "primary_request".into(), &m["primary_request"]);
+        add(
+            "primary_request",
+            "primary_request".into(),
+            &m["primary_request"],
+        );
     }
     let origin = "calculation_origins";
     let facts = &m[origin];
@@ -104,7 +117,12 @@ fn entries(m: &Value) -> Vec<Entry> {
             );
         }
     }
-    for key in ["field_evidence", "calculation_steps", "supporting_evidence"] {
+    for key in [
+        "local_call_context",
+        "field_evidence",
+        "calculation_steps",
+        "supporting_evidence",
+    ] {
         for (i, item) in m[key].as_array().into_iter().flatten().take(8).enumerate() {
             if item.is_object() {
                 add(key, format!("{key}[{i}]"), item);
@@ -142,8 +160,12 @@ pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
         }
         let mut matches = catalog.iter().filter(|e| e.id() == id);
         let entry = matches.next()?;
+        let at_call = entry
+            .call_line
+            .is_some_and(|line| target == format!("notes.{line}"));
         if matches.next().is_some()
-            || (!matches!(entry.root, "code" | "supporting_evidence")
+            || (!at_call
+                && !matches!(entry.root, "code" | "supporting_evidence")
                 && !allowed.is_some_and(|keys| keys.iter().any(|key| key == entry.root)))
         {
             return None;
@@ -170,6 +192,19 @@ pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_evidence_only_authorizes_the_corresponding_note() {
+        let m = json!({"revision":"pinned","source_path":"a.c",
+            "local_call_context":[{"call_path":"a.c","call_line":37,"standalone":true,
+                "via":"flush","definition":{"code":["void flush(void) {}"]}}]});
+        let ids = view(&m);
+        let id = ids.as_object().unwrap().keys().next().unwrap();
+        let anchor = bind(&m, "notes.37", id).unwrap();
+        assert!(verify(&m, "notes.37", &anchor));
+        assert!(bind(&m, "notes.38", id).is_none());
+        assert!(bind(&m, "example_result", id).is_none());
+    }
 
     #[test]
     fn references_bind_every_member_and_replay_only_in_scope() {

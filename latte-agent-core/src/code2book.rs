@@ -6752,8 +6752,13 @@ fn prepare_article(
             calculation_steps::include_primary(&mut material);
             calculation_steps::callers::include(cwd, book, item, &mut material);
             let mut budget = MAX_REVIEW_TAIL_BYTES;
-            if let Some(calls) = review_calls::outline_context(&raw, item, &mut budget) {
-                facts.insert("local_call_context", calls);
+            let mut calls = match review_calls::outline_context(&raw, item, &mut budget) {
+                Some(Value::Array(entries)) => entries,
+                _ => Vec::new(),
+            };
+            call_facts::effects::extend(cwd, &raw, &item.source, &material, &mut calls);
+            if !calls.is_empty() {
+                facts.insert("local_call_context", Value::Array(calls));
             }
         }
         calculation_steps::context::include(&raw, &item.source, &mut material);

@@ -302,7 +302,18 @@ pub(super) fn local_material(payload: &Value) -> Value {
 // Include only cross-file evidence that is tied to a named call in
 // this question. Keep multi-window definitions together or omit them.
 fn note_evidence(payload: &Value) -> Option<String> {
-    let prior = call_and_macro_evidence(payload);
+    let mut prior = call_and_macro_evidence(payload);
+    for entry in payload["local_call_context"].as_array().into_iter().flatten()
+        .filter(|item| item["standalone"] == true)
+    {
+        let extra = compact(entry).ok()?;
+        if extra.len() + prior.as_ref().map_or(0, |s| s.len() + 1) <= MAX_REVIEW_TAIL_BYTES {
+            prior = Some(match prior {
+                Some(other) => format!("{other}\n{extra}"),
+                None => extra,
+            });
+        }
+    }
     let Some(rows) = payload["field_evidence"].as_array() else { return prior };
     // A producer is visible to the body writer, but changing a producer's
     // documentation must not invalidate unrelated line notes.
