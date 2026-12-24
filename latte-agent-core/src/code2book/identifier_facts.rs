@@ -1,9 +1,11 @@
 //! Conservative spelling checks against the article's source. Similarity
 //! can request a correction, but never substitutes for an exact reference.
 use super::*;
+mod result_flow;
 
 #[derive(Debug, Default)]
 pub(super) struct Index {
+    flow: Option<result_flow::Flow>,
     names: BTreeMap<String, usize>,
     known: BTreeSet<String>,
 }
@@ -53,6 +55,7 @@ impl Index {
         let Some(tree) = return_facts::parse_c(&raw) else {
             return index;
         };
+        index.flow = result_flow::Flow::derive(m, &tree, &raw);
         index
             .known
             .extend(tokens(&raw).filter(|s| !s.is_ascii()).map(str::to_owned));
@@ -217,7 +220,15 @@ pub(super) fn glossary_key(m: &Material, key: &str) -> Option<String> {
     Some(format!("术语键 {key} 与验证计划中的 {} 拼写不同，请核对名称。", names.first()?))
 }
 
+pub(super) fn result_conflict(m: &Material, text: &str) -> Option<String> {
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    index.flow.as_ref()?.conflict(m, text)
+}
+
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = result_conflict(m, text) {
+        return Some(reason);
+    }
     let index = m.identifiers.get_or_init(|| Index::build(m));
     if index.names.is_empty() {
         return None;

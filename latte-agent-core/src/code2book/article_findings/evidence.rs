@@ -336,12 +336,14 @@ fn proposal_conflict(m: &Material, reason: &str) -> Option<String> {
             let text = advice.trim_start_matches(['：', ':', ' ']);
             (!["删除", "移除", "去掉"].iter().any(|verb| text.starts_with(verb))).then_some(text)
         })?;
-    calculation_steps::return_conflict(&m.calculation_steps, proposal)
+    let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
+    identifier_facts::result_conflict(m, replacement)
+        .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, proposal))
 }
 
 // Replayed repairs can reach the writer without a new reviewer turn.
 pub(in crate::code2book) fn repair_conflict(m: &Material, raw: &str) -> Option<String> {
-    if m.calculation_steps.is_empty() || !raw.contains("返回") {
+    if !raw.contains("建议") {
         return None;
     }
     parse(raw)?.iter().find_map(|f| proposal_conflict(m, &f.reason))
@@ -423,7 +425,7 @@ impl EvidenceReview {
         }
         let material: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
         let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
-        let source = if response.contains("右移") || (response.contains("建议") && response.contains("返回")) {
+        let source = if response.contains("右移") || response.contains("建议") {
             Some(decode::<Material>(&vars["material"])?)
         } else {
             None
