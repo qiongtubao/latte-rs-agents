@@ -36,6 +36,70 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     ))
 }
 
+// Parse only direct claims. A skipped branch, a question or a quotation
+// does not assert that the call ran under the stated condition.
+pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
+    use std::sync::LazyLock;
+    let guide = m.calculation_steps.first()?;
+    let paths = &guide.definition.as_ref()?.paths;
+    if guide.function != m.symbol || paths.is_empty() || !text.contains("行") {
+        return None;
+    }
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[，,：:；;])(?:如果|若|当)?第([0-9]+)行",
+            r"(?:的?条件)?(不成立|未成立|成立)(?:时|后)?",
+            r"(?:[，,]?(?:则|就|才)?(?:会)?(?:执行|到达|走到|进入)第([0-9]+)行)?"
+        ))
+        .unwrap()
+    });
+    let unique = |line| !article_contract::locations::overlaps_other_file(m, line);
+    for sentence in text.split(['。', '\n', '！']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) {
+            continue;
+        }
+        let plain = sentence.replace([' ', '\t'], "");
+        for claim in CLAIM.captures_iter(&plain) {
+            let rest = &plain[claim.get(0)?.end()..];
+            if !rest.is_empty() && !rest.starts_with(['，', ',', '：', ':', '；', ';']) {
+                continue;
+            }
+            let Ok(guard) = claim[1].parse::<usize>() else {
+                continue;
+            };
+            if !unique(guard) {
+                continue;
+            }
+            let action = if paths.contains_key(&guard) {
+                guard
+            } else {
+                let Some(line) = claim.get(3).and_then(|v| v.as_str().parse::<usize>().ok()) else {
+                    continue;
+                };
+                let Some(required) = paths.get(&line).and_then(|call| call.requires.get(&guard))
+                else {
+                    continue;
+                };
+                if !unique(line) || *required == (&claim[2] == "成立") {
+                    continue;
+                }
+                line
+            };
+            let kind = if paths.get(&action)?.returns {
+                "返回语句"
+            } else {
+                "调用语句"
+            };
+            let note = path_note(m, action)?;
+            return Some(format!(
+                "{} 第 {action} 行是{kind}，判断条件见前面的分支。{note}",
+                guide.function
+            ));
+        }
+    }
+    None
+}
+
 pub(super) fn collect(raw: &str, body: Node<'_>, source: &Source) -> Option<BTreeMap<usize, Call>> {
     let mut scan = Scan {
         raw,
@@ -244,5 +308,63 @@ mod tests {
         ] {
             assert!(path_note(&material(&other), 8).is_none());
         }
+    }
+    #[test]
+    fn path_claims_use_the_same_evidence_for_prose_and_review() {
+        let mut m = material(
+            "int choose(int n) {
+ if (!n) return 0;
+ if (bad) {
+  return fallback(n);
+ }
+ clean(n);
+ return 1;
+}",
+        );
+        let advice = |replacement: &str| {
+            let raw = format!("VERDICT: REJECT\nFIX: explanation | [FACT]「原文描述执行路径」「clean(n);」建议将若第 4 行成立改为“{replacement}”");
+            let raw = article_findings::normalize(&raw).unwrap();
+            article_findings::evidence::repair_conflict(&m, &Value::Null, &raw)
+        };
+        let bad = "检查输入：若第 4 行成立，就转交处理。";
+        for claim in [
+            bad,
+            "第 3 行成立时，执行第 6 行。",
+            "第 2 行未成立，第 3 行成立时执行第 6 行。",
+            "若第2行成立，就走到第4行。",
+            "第3行条件未成立时到达第4行。",
+        ] {
+            assert!(
+                article_contract::prose_error(&m, claim).is_some(),
+                "{claim}"
+            );
+            assert!(advice(claim).is_some(), "{claim}");
+        }
+        let good = "若第 3 行成立，就执行第 4 行。";
+        for claim in [
+            good,
+            "第3行未成立时，执行第6行。",
+            "第3行成立时跳过第6行。",
+            "第4行成立吗？",
+            "不能写成“第4行成立”。",
+            "第5行成立。",
+        ] {
+            assert!(
+                article_contract::prose_error(&m, claim).is_none(),
+                "{claim}"
+            );
+        }
+        assert!(advice(good).is_none());
+        let draft = format!("先检查输入。{bad}最后清理。");
+        let edit = sentence::Edit::locate(&m, &draft, None).unwrap();
+        assert_eq!(
+            edit.apply(&draft, good).unwrap(),
+            format!("先检查输入。{good}最后清理。")
+        );
+        m.callee_locals = article_contract::locations::collect(&[json!({"definition":{
+            "source":{"path":"other.c","symbol":"load","start":4,"end":6},
+            "code":["int load(void) {"," int n = read();"," return n; }"]
+        }})]);
+        assert!(path_conflict(&m, bad).is_none());
     }
 }

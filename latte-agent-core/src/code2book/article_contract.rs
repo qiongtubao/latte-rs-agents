@@ -395,6 +395,9 @@ pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = macro_evidence::conflict(m, "", text) {
         return Some(reason);
     }
+    if let Some(reason) = calculation_steps::context::path_conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = calculation_steps::return_conflict(&m.calculation_steps, text) {
         return Some(reason);
     }

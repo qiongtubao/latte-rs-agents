@@ -83,6 +83,16 @@ pub(in crate::code2book) fn collect(calls: &[Value]) -> Vec<Locals> {
     }
 }
 
+pub(in crate::code2book) fn overlaps_other_file(m: &Material, line: usize) -> bool {
+    m.callee_locals
+        .iter()
+        .any(|s| s.path != m.source_path && (s.start..=s.end).contains(&line))
+        || m.supporting_evidence.iter().any(|e| {
+            e.source.path != m.source_path
+                && (e.source.start..=e.source.end).contains(&line)
+        })
+}
+
 // A direct call quoted verbatim can be checked even when it occurs before
 // the displayed excerpt. Require both rows in the same pinned window.
 fn adjacent_call(m: &Material, text: &str) -> Option<String> {
@@ -104,14 +114,7 @@ fn adjacent_call(m: &Material, text: &str) -> Option<String> {
                 continue;
             };
             let call = &c[2];
-            if m.callee_locals
-                .iter()
-                .any(|s| s.path != m.source_path && (s.start..=s.end).contains(&line))
-                || m.supporting_evidence.iter().any(|e| {
-                    e.source.path != m.source_path
-                        && (e.source.start..=e.source.end).contains(&line)
-                })
-            {
+            if overlaps_other_file(m, line) {
                 continue;
             }
             let windows = std::iter::once((m.start_line, &m.code)).chain(
@@ -153,7 +156,9 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     if !text.contains("行") {
         return None;
     }
-    if let Some(reason) = adjacent_call(m, text) {
+    if let Some(reason) = calculation_steps::context::path_conflict(m, text)
+        .or_else(|| adjacent_call(m, text))
+    {
         return Some(reason);
     }
     if m.callee_locals.is_empty() {
