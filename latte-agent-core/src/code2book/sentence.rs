@@ -34,6 +34,24 @@ fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
 }
 
 impl Edit {
+    pub fn example_scope(m: &Material, input: &str, result: &str, text: &str) -> Option<Self> {
+        let spans = ranges(text)?;
+        if spans.len() < 2 {
+            return None;
+        }
+        let mut conflicts = spans.into_iter().filter_map(|range| {
+            let reason =
+                calculation_steps::context::scope_conflict(m, input, result, &text[range.clone()])?;
+            let start = range.end - text[range.clone()].trim_start().len();
+            Some(Self {
+                range: start..range.end,
+                reason,
+            })
+        });
+        let edit = conflicts.next()?;
+        conflicts.next().is_none().then_some(edit)
+    }
+
     pub fn locate(m: &Material, text: &str, feedback: Option<&str>) -> Option<Self> {
         let spans = ranges(text)?;
         if spans.len() < 2 {

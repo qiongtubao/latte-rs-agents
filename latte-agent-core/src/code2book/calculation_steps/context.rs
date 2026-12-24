@@ -2,7 +2,7 @@
 //! unique enclosing definition in the same pinned file, never from a slice.
 use super::*;
 mod decision;
-pub(in crate::code2book) use decision::{prediction, return_note};
+pub(in crate::code2book) use decision::{prediction, return_note, scope_conflict};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Scope {

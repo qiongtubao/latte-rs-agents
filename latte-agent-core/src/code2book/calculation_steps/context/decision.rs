@@ -146,6 +146,33 @@ fn selected(m: &Material) -> Option<&Decision> {
     Some(d)
 }
 
+impl Decision {
+    // When the predicate inverts the flag, a bare "为真" after the
+    // comparison has two possible antecedents with opposite outcomes.
+    fn ambiguous_comparison(&self, plain: &str) -> bool {
+        if self.return_when {
+            return false;
+        }
+        static GUARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)(?:==false|!=true)[)）]?(?:判断)?[：:，,]为(?:真|假|true|false)").unwrap()
+        });
+        GUARD.captures_iter(plain).any(|c| c[1] == self.flag)
+    }
+
+    fn result(&self) -> String {
+        let Self {
+            flag,
+            guard_line,
+            return_when,
+            return_line,
+            returned,
+            ..
+        } = self;
+        let other = !return_when;
+        format!("若执行到第 {guard_line} 行，按此时的 {flag} 分两种情况。值为 {return_when} 时，第 {return_line} 行返回 {returned}；值为 {other} 时，跳过这条返回语句，继续执行。")
+    }
+}
+
 pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, Value)> {
     let d = selected(m)?;
     let Decision {
@@ -153,14 +180,65 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
         call_line,
         flag,
         guard_line,
-        return_when,
         return_line,
-        returned,
+        ..
     } = d;
-    let other = !return_when;
-    let result = format!("若执行到第 {guard_line} 行，按此时的 {flag} 分两种情况。值为 {return_when} 时，第 {return_line} 行返回 {returned}；值为 {other} 时，跳过这条返回语句，继续执行。");
     let reason = format!("第 {call_line} 行调用 {callee}，传入的是 {flag} 的地址。调用返回后，第 {guard_line} 行检查 {flag}。要区分两条路径，需记录此时的值，再核对是否执行第 {return_line} 行的返回语句。这里推演两种结果，并未实测该标志的值。");
-    Some((result, reason, json!(d)))
+    Some((d.result(), reason, json!(d)))
+}
+
+// Scope claims concern the whole example, not a local walkthrough of
+// one branch. Bind them only to the exact pair emitted by this engine.
+pub(in crate::code2book) fn scope_conflict(
+    m: &Material,
+    input: &str,
+    result: &str,
+    text: &str,
+) -> Option<String> {
+    let d = selected(m)?;
+    if input != m.coverage.as_ref()?.condition || result != d.result() {
+        return None;
+    }
+    static EXCLUSIVE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:本例|本示例|本次示例|这个例子|该示例|主例子|主示例)(?:只|仅|仅仅)(?:推演|覆盖|考虑|讨论|包含|展示|演示|分析|走)(?:了)?(.+)$").unwrap()
+    });
+    for sentence in text.split(['。', '！', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」']) {
+            continue;
+        }
+        let plain = sentence.replace([' ', '\t', '`'], "");
+        if d.ambiguous_comparison(&plain) {
+            return Some(format!(
+                "第 {} 行的条件与 {} 的真假相反。请指明是条件成立还是标志为真。{} 为 false 时才执行第 {} 行的返回语句。",
+                d.guard_line, d.flag, d.flag, d.return_line
+            ));
+        }
+        let Some(c) = EXCLUSIVE.captures(&plain) else {
+            continue;
+        };
+        let claim = c[1].split(['，', ',']).next().unwrap_or_default();
+        // Keep lists ("flag 为 true 或 false") and other identifiers out
+        // of a single-branch assertion, even when the flag is not repeated.
+        let token = |value: &str| {
+            plain
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| word == value)
+        };
+        let one_value = token("true") != token("false");
+        let assigned = claim.match_indices(&d.flag).any(|(i, _)| {
+            !claim[..i].ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                && ["为", "==", "="].iter().any(|op| {
+                    claim[i + d.flag.len()..]
+                        .strip_prefix(op)
+                        .is_some_and(|s| s.starts_with("true") || s.starts_with("false"))
+                })
+        });
+        if (one_value && assigned) || matches!(claim, "一种情况" | "一条路径" | "一个分支")
+        {
+            return Some(format!("主示例同时推演了 {} 为 true 和 false 的路径。第 {} 行的条件在该标志为 {} 时成立，第 {} 行返回 {}。若只讲其中一条路径，请限定为该分支，保留主示例的两种结果。",d.flag,d.guard_line,d.return_when,d.return_line,d.returned));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -186,6 +264,60 @@ mod tests {
         };
         include(raw, &source, &mut m);
         m
+    }
+
+    #[test]
+    fn only_a_bound_example_owns_the_two_paths_and_the_repair_is_local() {
+        let m = material(RAW);
+        let e = json!(article_batches::generated_example(&m).unwrap().example);
+        let input = e["example_input"].as_str().unwrap();
+        let result = e["example_result"].as_str().unwrap();
+        let bad = "本例只推演成功（ready 为 true）时进入后续分支的状态。";
+        for text in [
+            bad,
+            "主示例仅覆盖 ready == false 的情况。",
+            "本例只包含一条路径。",
+            "第 5 行用 ready == false 判断：为假说明已经处理过，为真说明成功。",
+            "检查 ready != true，为 true 时返回。",
+        ] {
+            assert!(scope_conflict(&m, input, result, text).is_some(), "{text}");
+        }
+        for text in [
+            "这里仅分析 ready 为 true 的分支。",
+            "检查 ready == false：条件成立时返回，否则继续。",
+            "检查 ready == false，标志为 true 时继续。",
+            "检查 other_ready == false，为真时返回。",
+            "检查 ready == false 这个表达式，为真时返回。",
+            "本例只推演 ready 为 true 的情况吗？",
+            "本例只推演 other_ready 为 true 的情况。",
+            "本例只推演 ready 为 true 和 ready 为 false 两条路径。",
+            "本例不会只推演 ready 为 true 的情况。",
+            "本例只推演 ready 为 true 或 false 的情况。",
+        ] {
+            assert!(scope_conflict(&m, input, result, text).is_none(), "{text}");
+        }
+        assert!(scope_conflict(&m, "假设某个特定值", result, bad).is_none());
+        assert!(scope_conflict(&m, input, "另一个示例的结果", bad).is_none());
+        let text = format!("先读调用。{bad}最后核对返回值。");
+        let edit = sentence::Edit::example_scope(&m, input, result, &text).unwrap();
+        let fixed = edit
+            .apply(&text, "这里仅分析 ready 为 true 的分支。")
+            .unwrap();
+        assert_eq!(
+            fixed,
+            "先读调用。这里仅分析 ready 为 true 的分支。最后核对返回值。"
+        );
+        assert!(sentence::Edit::example_scope(&m, input, result, &text.repeat(2)).is_none());
+        let feedback = |advice: &str| {
+            format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「先读调用」「load(&ready)」影响：错误。建议：{advice}")
+        };
+        assert!(article_findings::evidence::repair_conflict(&m, &e, &feedback(bad)).is_some());
+        assert!(article_findings::evidence::repair_conflict(
+            &m,
+            &e,
+            &feedback(&format!("把「{bad}」改为「{fixed}」"))
+        )
+        .is_none());
     }
 
     #[test]

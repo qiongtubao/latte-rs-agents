@@ -6325,6 +6325,9 @@ fn check_example(
         check_paragraph("example_result", result, material, failures);
     }
     check_paragraph("example_reason", reason, material, failures);
+    if let Some(error) = calculation_steps::context::scope_conflict(material, input, result, reason) {
+        failures.add("example_reason", error);
+    }
     if let Err(reason) = call_facts::check_input(material, input) {
         failures.add("example_input", reason);
     }
@@ -6367,6 +6370,11 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
     check_paragraph("introduction", &d.introduction, material, &mut failures);
     check_paragraph("recap", &d.recap, material, &mut failures);
+    for (field, text) in [("introduction", &d.introduction), ("explanation", &d.explanation), ("recap", &d.recap), ("answer", &d.answer)] {
+        if let Some(error) = calculation_steps::context::scope_conflict(material, &d.example_input, &d.example_result, text) {
+            failures.add(field, error);
+        }
+    }
     check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
     for (line, note) in &d.notes {
         if let Some(reason) = article_contract::locations::conflict(material, note) {

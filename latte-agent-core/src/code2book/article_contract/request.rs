@@ -161,7 +161,7 @@ mod tests {
         let finding = |advice: &str| {
             format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「根据当前分支」「free(x);」影响：请求量不一致。建议：{advice}")
         };
-        let check = |s: &str| article_findings::evidence::repair_conflict(&m, &finding(s));
+        let check = |s: &str| article_findings::evidence::repair_conflict(&m, &serde_json::Value::Null, &finding(s));
         assert!(check("改为：请求 63 字节").unwrap().contains("64 字节"));
         assert!(check("把「请求 63 字节」改为「请求 64 字节」").is_none());
     }

@@ -213,6 +213,15 @@ fn bind_self_check(m: &Material, question: &mut String, answer: &mut String) {
 impl Body {
     fn validate(&self, material: &Material, example: Option<&Example>) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
+        if let Some(e) = example {
+            for (field, text) in [("explanation", &self.explanation), ("answer", &self.answer)] {
+                if let Some(reason) = calculation_steps::context::scope_conflict(
+                    material, &e.example_input, &e.example_result, text,
+                ) {
+                    issues.add(field, reason);
+                }
+            }
+        }
         if let Some(formula) = Formula::derive_for(material) {
             formula.check_body(material, self, example.map_or("", |e| &e.example_result), &mut issues);
         }
@@ -663,7 +672,9 @@ impl Batch {
                                 && rejection.issues[0].path == "/explanation" =>
                         {
                             if let Some(edit) =
-                                sentence::Edit::locate(&self.material, &body.explanation, None)
+                                self.scope_edit(&body.explanation).or_else(|| {
+                                    sentence::Edit::locate(&self.material, &body.explanation, None)
+                                })
                             {
                                 self.sentence = Some(SentenceRepair {
                                     body,
@@ -838,13 +849,27 @@ impl Batch {
         }
     }
 
+    fn scope_edit(&self, text: &str) -> Option<sentence::Edit> {
+        let e = self.example.as_ref()?;
+        sentence::Edit::example_scope(&self.material, &e.example_input, &e.example_result, text)
+    }
+
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
         if self.sentence.is_none() {
             identifier_facts::bind_parameters(&self.material, &mut body.terms);
         }
         ShiftTerm::bind(&self.material, &mut body.terms);
         self.bind_check(&mut body.self_check, &mut body.answer);
-        body.validate(&self.material, self.example.as_ref())?;
+        if let Err(rejection) = body.validate(&self.material, self.example.as_ref()) {
+            if self.sentence.is_none() && rejection.issues.len() == 1 && rejection.issues[0].path == "/explanation" {
+                if let Some(edit) = self.scope_edit(&body.explanation) {
+                    let mut next = self.clone();
+                    next.sentence = Some(SentenceRepair { body, edit, framing: None });
+                    return Ok(Output::Next(Arc::new(next)));
+                }
+            }
+            return Err(rejection);
+        }
         let mut next = self.clone();
         next.sentence = None;
         next.body = Some(body);
@@ -930,7 +955,25 @@ impl Batch {
             }
             ShiftTerm::bind(&self.material, &mut draft.terms);
             self.bind_check(&mut draft.self_check, &mut draft.answer);
-            article_contract::check_submission(&draft, &self.material).map_err(article_repair::Failure::batch_rejection)?;
+            if let Err(failure) = article_contract::check_submission(&draft, &self.material) {
+                if failure.only_explanation() {
+                    if let Some(edit) = self.scope_edit(&draft.explanation) {
+                        let mut next = self.clone();
+                        next.sentence = Some(SentenceRepair {
+                            body: Body {
+                                terms: draft.terms,
+                                explanation: draft.explanation,
+                                self_check: draft.self_check,
+                                answer: draft.answer,
+                            },
+                            edit,
+                            framing: Some(Framing { introduction: draft.introduction, recap: draft.recap }),
+                        });
+                        return Ok(Output::Next(Arc::new(next)));
+                    }
+                }
+                return Err(failure.batch_rejection());
+            }
             return compact(&draft).map(Output::Complete).map_err(Into::into);
         }
         let mut next = self.clone();

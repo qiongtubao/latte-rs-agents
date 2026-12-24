@@ -379,7 +379,7 @@ mod tests {
         )
         };
         let guarded = finding("改为：成功则第 45 行返回该指针");
-        assert!(article_findings::evidence::repair_conflict(&m, &guarded).is_some());
+        assert!(article_findings::evidence::repair_conflict(&m, &serde_json::Value::Null, &guarded).is_some());
         let bad = finding("改为：本函数返回 *ok");
         let good = finding("把「本函数返回 *ok」改为「本函数返回 object」");
         let mut gate = article_findings::evidence::EvidenceReview::for_template(
@@ -391,8 +391,8 @@ mod tests {
             .unwrap_err()
             .contains("返回路径冲突"));
         assert!(gate.ready_repair(&vars).is_none());
-        assert!(article_findings::evidence::repair_conflict(&m, &bad).is_some());
-        assert!(article_findings::evidence::repair_conflict(&m, &good).is_none());
+        assert!(article_findings::evidence::repair_conflict(&m, &serde_json::Value::Null, &bad).is_some());
+        assert!(article_findings::evidence::repair_conflict(&m, &serde_json::Value::Null, &good).is_none());
         assert_eq!(gate.assess(&vars, &good).unwrap(), Some(good));
     }
 
