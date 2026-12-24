@@ -5,6 +5,7 @@ mod result_flow;
 
 #[derive(Debug, Default)]
 pub(super) struct Index {
+    exit: Option<result_flow::Exit>,
     flow: Option<result_flow::Flow>,
     parameters: BTreeMap<String, String>,
     names: BTreeMap<String, usize>,
@@ -56,8 +57,11 @@ impl Index {
         let Some(tree) = return_facts::parse_c(&raw) else {
             return index;
         };
-        index.flow = result_flow::Flow::derive(m, &tree, &raw);
         if let Some(function) = return_facts::definition(&tree, &raw, &m.symbol) {
+            if let Some((exit, preceding)) = result_flow::Exit::derive(m, function, &raw) {
+                index.flow = result_flow::Flow::derive(m, function, &raw, &exit, &preceding);
+                index.exit = Some(exit);
+            }
             index.parameters = simple_parameters(function, &raw).unwrap_or_default();
         }
         index
@@ -290,7 +294,9 @@ pub(super) fn result_conflict(m: &Material, text: &str) -> Option<String> {
         return Some(reason);
     }
     let index = m.identifiers.get_or_init(|| Index::build(m));
-    index.flow.as_ref()?.conflict(m, text)
+    index.exit.as_ref()
+        .and_then(|exit| exit.conflict(m, text))
+        .or_else(|| index.flow.as_ref()?.conflict(m, text))
 }
 
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {

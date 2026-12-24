@@ -3,6 +3,104 @@
 use super::*;
 use tree_sitter::Node;
 
+// A straight-line tail says how the return statement is reached after
+// preceding operations complete. It says nothing about the value on failure.
+#[derive(Debug)]
+pub(super) struct Exit {
+    result: String,
+    line: usize,
+    pointer: bool,
+}
+
+impl Exit {
+    pub(super) fn derive<'a>(
+        m: &Material,
+        function: Node<'a>,
+        raw: &str,
+    ) -> Option<(Self, Vec<Node<'a>>)> {
+        let mut preceding = argument_paths::children(function.child_by_field_name("body")?)?;
+        let exit = preceding.pop()?;
+        if exit.kind() != "return_statement"
+            || preceding
+                .iter()
+                .any(|n| !matches!(n.kind(), "declaration" | "expression_statement"))
+        {
+            return None;
+        }
+        let values = argument_paths::children(exit)?;
+        let [value] = values.as_slice() else {
+            return None;
+        };
+        let result = &raw[value.byte_range()];
+        if value.kind() != "identifier" || !identifier(result) {
+            return None;
+        }
+        Some((
+            Self {
+                result: result.into(),
+                line: m.start_line.checked_add(exit.start_position().row)?,
+                pointer: function.child_by_field_name("declarator")?.kind() == "pointer_declarator",
+            },
+            preceding,
+        ))
+    }
+
+    pub(super) fn conflict(&self, m: &Material, text: &str) -> Option<String> {
+        if !text.contains("返回") || !(text.contains("成功") || text.contains("失败")) {
+            return None;
+        }
+        // Bind a claim to the exact statement. A description of a successful
+        // value alone ("成功时返回有效指针") is not a claim about control flow.
+        static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?:^|[，,])(?P<subject>本函数|[a-zA-Z_][a-zA-Z_0-9]*)?",
+                r"(?:只有|仅在|若|如果)?(?:调用|重试|分配)?(?:成功|失败)(?:时|后)?[，,]?",
+                r"(?P<guard>才会|才|则|就|会)?在?(?:第(?P<line>[0-9]+)行)?",
+                r"(?:才会|才|直接)?返回(?P<result>[a-zA-Z_][a-zA-Z_0-9]*|该指针|此指针)",
+            ))
+            .unwrap()
+        });
+        for sentence in text.split(['。', '；', ';', '\n']) {
+            if sentence.contains(['？', '?']) {
+                continue;
+            }
+            let plain = sentence.replace(['`', ' ', '\t'], "");
+            for c in CLAIM.captures_iter(&plain) {
+                let rest = &plain[c.get(0)?.end()..];
+                if !rest.is_empty() && !rest.starts_with(['，', ',']) {
+                    continue;
+                }
+                let subject = c.name("subject").map(|s| s.as_str());
+                if subject.is_some_and(|s| s != "本函数" && s != m.symbol) {
+                    continue;
+                }
+                let exclusive = c
+                    .name("guard")
+                    .is_some_and(|s| s.as_str().starts_with('才'));
+                // Paired descriptions can be explaining the two possible
+                // values returned by the same statement.
+                if !exclusive && plain.contains("成功") && plain.contains("失败") {
+                    continue;
+                }
+                let bound = match c.name("line") {
+                    Some(line) => line.as_str().parse::<usize>().ok() == Some(self.line),
+                    None => subject.is_some() && exclusive,
+                };
+                if bound
+                    && (c["result"] == self.result
+                        || (self.pointer && matches!(&c["result"], "该指针" | "此指针")))
+                {
+                    return Some(format!(
+                        "{} 第 {} 行的 `return {};` 没有成功或失败条件。前面的操作完成后直接返回 {}，请将返回语句与返回值的含义分开说明。",
+                        m.source_path, self.line, self.result, self.result
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Flow {
     result: String,
@@ -21,8 +119,13 @@ fn pointer_name<'a>(node: Node<'_>, raw: &'a str) -> Option<&'a str> {
 }
 
 impl Flow {
-    pub(super) fn derive(m: &Material, tree: &tree_sitter::Tree, raw: &str) -> Option<Self> {
-        let function = return_facts::definition(tree, raw, &m.symbol)?;
+    pub(super) fn derive(
+        m: &Material,
+        function: Node<'_>,
+        raw: &str,
+        exit: &Exit,
+        preceding: &[Node<'_>],
+    ) -> Option<Self> {
         let decl = function.child_by_field_name("declarator")?;
         if decl.kind() != "pointer_declarator" {
             return None;
@@ -48,31 +151,15 @@ impl Flow {
             return None;
         }
         let body = function.child_by_field_name("body")?;
-        let mut cursor = body.walk();
-        let statements: Vec<_> = body
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() != "comment")
-            .collect();
-        let [before @ .., assign, exit] = statements.as_slice() else {
-            return None;
-        };
-        // Do not infer a single exit across branches, preprocessing or loops.
-        if before
-            .iter()
-            .any(|n| !matches!(n.kind(), "declaration" | "expression_statement"))
-            || exit.kind() != "return_statement"
-            || assign.kind() != "expression_statement"
-        {
+        let (assign, before) = preceding.split_last()?;
+        if assign.kind() != "expression_statement" {
             return None;
         }
-        let value = exit.named_child(0)?;
-        let result = &raw[value.byte_range()];
+        let result = exit.result.as_str();
         let expr = assign.named_child(0)?;
         let call = expr.child_by_field_name("right")?;
         let callee = call.child_by_field_name("function")?;
-        if value.kind() != "identifier"
-            || !identifier(result)
-            || expr.kind() != "assignment_expression"
+        if expr.kind() != "assignment_expression"
             || &raw[expr.child_by_field_name("operator")?.byte_range()] != "="
             || &raw[expr.child_by_field_name("left")?.byte_range()] != result
             || call.kind() != "call_expression"
@@ -115,7 +202,7 @@ impl Flow {
             callee: callee.into(),
             argument,
             assignment: m.start_line.checked_add(assign.start_position().row)?,
-            exit: m.start_line.checked_add(exit.start_position().row)?,
+            exit: exit.line,
         })
     }
 
@@ -197,6 +284,56 @@ mod tests {
     }
 
     #[test]
+    fn return_statement_is_distinct_from_a_successful_value() {
+        let m = material(RAW);
+        for bad in [
+            "第 44 行调用 fetch(slot, ok) 重试，成功则第 45 行返回该指针。",
+            "若重试失败，在第 45 行返回 `object`，结束调用。",
+            "本函数只有成功时才返回 object。",
+            "alloc 成功才会返回 object",
+        ] {
+            let reason = article_contract::prose_error(&m, bad).unwrap_or_else(|| panic!("{bad}"));
+            assert!(
+                reason.contains("第 45 行") && reason.contains("return object;"),
+                "{reason}"
+            );
+        }
+        for good in [
+            "成功时返回有效指针，失败时返回 NULL。",
+            "成功则第 45 行返回该指针，失败则返回 NULL。",
+            "成功则第 46 行返回该指针。",
+            "成功则第 45 行返回该指针吗？",
+            "成功则第 45 行返回该指针所指的内容。",
+            "并非成功则第 45 行返回该指针。",
+            "调用方成功才返回 object。",
+            "fetch 成功则第 45 行返回 object。",
+            "「成功则第 45 行返回该指针」有误。",
+            "第 45 行直接返回 object，成功时它是有效指针。",
+        ] {
+            assert!(result_conflict(&m, good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn exit_evidence_requires_a_complete_straight_line_definition() {
+        let src = "int alloc(int value) { return value; }";
+        let claim = "本函数只有成功才返回 value";
+        assert!(result_conflict(&material(src), claim).is_some());
+        assert!(result_conflict(&material(src), "成功则第 42 行返回该指针").is_none());
+        for other in [
+            "if (value) return value;",
+            "if (!value) return 0; return value;",
+            "return value + 1;",
+            "return (value;",
+        ] {
+            assert!(
+                result_conflict(&material(&src.replace("return value;", other)), claim).is_none(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
     fn caller_result_is_not_its_boolean_pointer_argument() {
         let m = material(RAW);
         for bad in [
@@ -241,6 +378,8 @@ mod tests {
             "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「根据当前分支」「return object;」影响：object 是布尔值这一说法有误。建议：{suggestion}"
         )
         };
+        let guarded = finding("改为：成功则第 45 行返回该指针");
+        assert!(article_findings::evidence::repair_conflict(&m, &guarded).is_some());
         let bad = finding("改为：本函数返回 *ok");
         let good = finding("把「本函数返回 *ok」改为「本函数返回 object」");
         let mut gate = article_findings::evidence::EvidenceReview::for_template(
