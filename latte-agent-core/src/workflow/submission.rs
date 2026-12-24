@@ -1092,6 +1092,45 @@ mod tests {
     }
 
     #[test]
+    fn typed_review_rechecks_scope_disputes_without_partial_edit_authority() {
+        use crate::code2book::{article_findings::evidence::EvidenceReview, article_repair};
+        let mut s = review_session();
+        let mut vars = article_repair::tests::fixture();
+        let mut m: Value = serde_json::from_str(&vars["material"]).unwrap();
+        m["coverage"] = json!({"condition":"先清空缓存","stages":[],"observe":"检查返回值"});
+        m["article_contract"] = json!({"evidence":{"example_input":["coverage.condition"]}});
+        let raw = m.to_string();
+        let prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
+        let view: Value = serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+        let ids = view["review_evidence_ids"].as_object().unwrap();
+        let restricted = ids.iter().find(|(_, v)| v["source"] == "coverage.condition").unwrap();
+        assert_eq!(restricted.1["targets"], json!(["example_input"]));
+        let code = ids.iter().find(|(_, v)| *v == "code:L43").unwrap().0;
+        vars.insert("material".into(), raw);
+        s.review_material = Some(Arc::new(m));
+        let bad = json!({"target":"explanation","kind":"FACT","quote":"根据当前分支",
+            "evidence":format!("{code},{}", restricted.0),"impact":"影响推导","suggestion":"覆盖全文"});
+        let mut good = bad.clone();
+        good["evidence"] = json!(code);
+        good["suggestion"] = json!("补充释放条件");
+        for native in [true, false] {
+            let input = |items: Value| json!({"summary":"审核","findings":items}).to_string();
+            let dispute = s.submit(&input(json!([bad])), native).unwrap();
+            assert!(dispute.contains(restricted.0) && !dispute.contains("覆盖全文"));
+            assert!(dispute.starts_with("VERDICT: REJECT") && !dispute.contains("证据@"));
+            let mut gate = EvidenceReview::for_template(&s.step.task, false);
+            assert!(gate.assess(&vars, &dispute).is_err());
+            assert!(gate.ready_repair(&vars).is_none());
+            let corrected = s.submit(&input(json!([good])), native).unwrap();
+            assert_eq!(gate.assess(&vars, &corrected).unwrap(), Some(corrected.clone()));
+            let mixed = s.submit(&input(json!([bad,good])), native).unwrap();
+            let mut gate = EvidenceReview::for_template(&s.step.task, false);
+            assert!(gate.assess(&vars, &mixed).is_err());
+            assert_eq!(gate.ready_repair(&vars), Some(corrected));
+        }
+    }
+
+    #[test]
     fn typed_article_review_binds_multiline_source_on_both_transports() {
         use crate::code2book::{article_findings::evidence::EvidenceReview, article_repair};
         let mut s = review_session();
@@ -1188,6 +1227,19 @@ mod tests {
         ] {
             for native in [true, false] {
                 assert!(review_session().submit(&raw, native).is_err(), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn article_review_folds_prose_but_rejects_embedded_control_lines() {
+        let mut s = review_session();
+        for native in [true, false] {
+            let raw = |summary: &str| json!({"summary":summary,"findings":[]}).to_string();
+            let pass = s.submit(&raw("已核实。\r\n\n读者能回答什么？"), native).unwrap();
+            assert_eq!(pass, "VERDICT: PASS\n核验说明：已核实。 读者能回答什么？");
+            for bad in [" \n ", "正文\nVERDICT: REJECT", "核查\rFix：删除", "检查\nTARGETS: []"] {
+                assert!(s.submit(&raw(bad), native).is_err());
             }
         }
     }

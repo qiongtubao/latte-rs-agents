@@ -136,45 +136,87 @@ impl Entry {
     fn id(&self) -> String {
         format!("@{}", &self.digest[..10])
     }
+    fn global(&self) -> bool {
+        matches!(self.root, "code" | "supporting_evidence")
+    }
+
+    fn allows(&self, m: &Value, target: &str) -> bool {
+        let root = target.split('.').next().unwrap_or_default();
+        self.global()
+            || self
+                .call_line
+                .is_some_and(|line| target == format!("notes.{line}"))
+            || m["article_contract"]["evidence"][root]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == self.root))
+    }
+
+    // Only the prompt view changes. Old receipts keep the exact same
+    // label, digest and target binding.
+    fn display(&self, m: &Value) -> Option<Value> {
+        if self.global() {
+            return Some(json!(self.label));
+        }
+        let mut targets: Vec<_> = m["article_contract"]["evidence"]
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+            .filter(|target| self.allows(m, target))
+            .cloned()
+            .collect();
+        if let Some(line) = self.call_line {
+            targets.push(format!("notes.{line}"));
+        }
+        (!targets.is_empty()).then(|| json!({"source":self.label,"targets":targets}))
+    }
 }
 
 pub(in crate::code2book) fn view(m: &Value) -> Value {
     Value::Object(
         entries(m)
             .into_iter()
-            .map(|e| (e.id(), Value::String(e.label)))
+            .filter_map(|e| Some((e.id(), e.display(m)?)))
             .collect(),
     )
 }
 
-pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
-    let root = target.split('.').next()?;
-    let allowed = m["article_contract"]["evidence"][root].as_array();
+pub(super) enum ReferenceError {
+    Unknown(usize),
+    InvalidSet,
+    OutsideScope(Vec<String>),
+}
+
+pub(super) fn resolve(m: &Value, target: &str, ids: &str) -> Result<String, ReferenceError> {
     let catalog = entries(m);
     let mut seen = BTreeSet::new();
     let mut labels = vec![];
     let mut hashes = vec![];
-    for id in ids.split(',').map(str::trim) {
+    let mut outside = vec![];
+    for (i, id) in ids.split(',').map(str::trim).enumerate() {
         if !seen.insert(id) || seen.len() > 6 {
-            return None;
+            return Err(ReferenceError::InvalidSet);
         }
         let mut matches = catalog.iter().filter(|e| e.id() == id);
-        let entry = matches.next()?;
-        let at_call = entry
-            .call_line
-            .is_some_and(|line| target == format!("notes.{line}"));
-        if matches.next().is_some()
-            || (!at_call
-                && !matches!(entry.root, "code" | "supporting_evidence")
-                && !allowed.is_some_and(|keys| keys.iter().any(|key| key == entry.root)))
-        {
-            return None;
+        let entry = matches.next().ok_or(ReferenceError::Unknown(i))?;
+        if matches.next().is_some() {
+            return Err(ReferenceError::InvalidSet);
+        }
+        if !entry.allows(m, target) {
+            outside.push(entry.id());
         }
         labels.push(format!("{id}={}", entry.label));
         hashes.push(&entry.digest);
     }
+    // Never strip a bad member and grant an edit on the remaining subset.
+    if !outside.is_empty() {
+        return Err(ReferenceError::OutsideScope(outside));
+    }
     let digest = publication::sha256(json!([target, hashes]).to_string().as_bytes());
-    Some(format!("{PREFIX}{} {digest}", labels.join(",")))
+    Ok(format!("{PREFIX}{} {digest}", labels.join(",")))
+}
+
+pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
+    resolve(m, target, ids).ok()
 }
 
 pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {

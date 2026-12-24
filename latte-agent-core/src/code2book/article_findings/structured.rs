@@ -38,7 +38,7 @@ pub(crate) fn parameters() -> Value {
                     "target":{"type":"string","description":"一个字段名，例如 explanation、notes.42 或 terms.术语"},
                     "kind":{"type":"string","enum":["FACT","GAP"]},
                     "quote":{"type":"string","description":"FACT 的原文，GAP 为空字符串"},
-                    "evidence":{"type":"string","description":"review_evidence_ids 的 @编号，多个用英文逗号分隔，或材料原文"},
+                    "evidence":{"type":"string","description":"review_evidence_ids 的 @编号，带 targets 的编号限所列字段，多个用英文逗号分隔，或材料原文"},
                     "impact":{"type":"string"},
                     "suggestion":{"type":"string"}
                 }
@@ -122,19 +122,34 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
         return Err(format!("findings[{i}].target 只能指定一个字段"));
     }
     let bound = if f.evidence.trim_start().starts_with('@') {
-        Some(
-            material
-                .and_then(|m| catalog::bind(m, target, &f.evidence))
-                .ok_or_else(|| {
-                    // Name only the failing position, never echo unchecked model text.
-                    let bad = material.and_then(|m| f.evidence.split(',').take(6)
-                        .position(|id| catalog::bind(m, target, id).is_none()));
-                    match bad {
-                        Some(n) => format!("findings[{i}].evidence 第 {} 个引用无效或超出字段范围，请按目标字段重新选择证据", n + 1),
-                        None => format!("findings[{i}].evidence 引用无效、重复或超过 6 个"),
-                    }
-                })?,
-        )
+        use catalog::ReferenceError;
+        let m = material.ok_or_else(|| format!("findings[{i}].evidence 缺少审阅材料"))?;
+        match catalog::resolve(m, target, &f.evidence) {
+            Ok(anchor) => Some(anchor),
+            Err(ReferenceError::Unknown(n)) => {
+                return Err(format!("findings[{i}].evidence 第 {} 个引用无效", n + 1))
+            }
+            Err(ReferenceError::InvalidSet) => {
+                return Err(format!("findings[{i}].evidence 引用无效、重复或超过 6 个"))
+            }
+            Err(ReferenceError::OutsideScope(ids)) => {
+                // A well-formed dispute belongs to the durable review gate.
+                // Keep no editable target, untrusted prose or partial binding.
+                reason(&f, i, &f.evidence)?;
+                let root = target.split('.').next().unwrap_or_default();
+                let field = if m["article_contract"]["evidence"].get(root).is_some()
+                    || matches!(root, "notes" | "terms")
+                {
+                    root
+                } else {
+                    "目标字段"
+                };
+                return Ok(Finding {
+                    target: "findings".into(),
+                    reason: format!("[GAP] 第 {} 条意见的 {} 超出 {field} 范围，整条意见待复核，请按证据目录重新核查。", i + 1, ids.join(",")),
+                });
+            }
+        }
     } else if f.evidence.contains('\n') {
         material.and_then(|m| source_span::bind(m, target, &f.evidence))
     } else {
@@ -147,6 +162,31 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
     })
 }
 
+// Summary is prose, not a second control channel. Normalize paragraph
+// breaks only after excluding embedded workflow directives.
+fn summary(raw: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for part in raw
+        .split(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((key, _)) = part.split_once([':', '：']) {
+            if matches!(
+                key.trim().to_ascii_uppercase().as_str(),
+                "VERDICT" | "TARGETS" | "FIX" | "BOOK_REVIEW_SHA256"
+            ) {
+                return Err("summary 不能包含裁决或修改指令".into());
+            }
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err("summary 不能为空".into());
+    }
+    Ok(parts.join(" "))
+}
+
 pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
     if !raw.trim_start().starts_with('{') {
         return Err("审阅结果必须是 JSON 对象".into());
@@ -157,7 +197,7 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
     if review.findings.is_empty() {
         return Ok(format!(
             "VERDICT: PASS\n核验说明：{}",
-            line("summary", &review.summary)?
+            summary(&review.summary)?
         ));
     }
     let mut items = Vec::new();
