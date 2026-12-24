@@ -4,6 +4,7 @@ use super::*;
 pub(crate) mod ledger;
 mod revisions;
 pub(crate) mod evidence;
+mod source_span;
 pub(crate) mod structured;
 pub(super) use revisions::{stale_targets, unsupported_reopens};
 use std::collections::HashMap;

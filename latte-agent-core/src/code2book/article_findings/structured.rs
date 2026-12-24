@@ -79,9 +79,12 @@ fn line<'a>(name: &str, value: &'a str) -> Result<&'a str, String> {
     Ok(value.trim())
 }
 
-fn reason(f: &Item, i: usize) -> Result<String, String> {
+fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
     let field = |key: &str| format!("findings[{i}].{key}");
-    let evidence = line(&field("evidence"), &f.evidence)?;
+    if f.evidence.trim_start().starts_with(source_span::PREFIX) {
+        return Err(format!("{} 需要原文，不能直接提交引文标识", field("evidence")));
+    }
+    let evidence = line(&field("evidence"), evidence)?;
     if evidence.contains(['「', '」']) || f.quote.contains(['「', '」']) {
         return Err(format!(
             "{} 的引文含有边界符，请改用不含边界符的原文片段",
@@ -100,7 +103,7 @@ fn reason(f: &Item, i: usize) -> Result<String, String> {
     ))
 }
 
-pub(crate) fn decode_review(raw: &str) -> Result<String, String> {
+pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
@@ -122,7 +125,12 @@ pub(crate) fn decode_review(raw: &str) -> Result<String, String> {
         // A bad scalar must not erase a sibling before the workflow can
         // journal it. Keep only the validated address, never the malformed
         // text. Without a quote this placeholder cannot authorize an edit.
-        let reason = match reason(&f, i) {
+        let bound = if f.evidence.contains('\n') {
+            material.and_then(|m| source_span::bind(m, target, &f.evidence))
+        } else {
+            None
+        };
+        let reason = match reason(&f, i, bound.as_deref().unwrap_or(&f.evidence)) {
             Ok(text) => {
                 usable = true;
                 text

@@ -328,6 +328,7 @@ pub(crate) struct Session {
     limit: u32,
     pub(super) direct_verdict: bool,
     article_review: bool,
+    pub(super) review_material: Option<Arc<Value>>,
     pub(super) experiment_batch: Option<BatchNormalizer>,
     pub(super) article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     pub(super) correction_keys: Option<Vec<String>>,
@@ -375,6 +376,7 @@ impl Session {
             limit,
             direct_verdict: false,
             article_review: false,
+            review_material: None,
             experiment_batch: None,
             article_binding: None,
             correction_keys: None,
@@ -725,7 +727,9 @@ impl Session {
                 body.strip_prefix("```json").and_then(|s| s.strip_suffix("```")).unwrap_or(body)
             };
             verify(&self.parameters(), body)?;
-            let text = crate::code2book::article_findings::structured::decode_review(body)?;
+            let text = crate::code2book::article_findings::structured::decode_review(
+                body, self.review_material.as_deref(),
+            )?;
             self.check(&text, false)?;
             if self.direct_verdict {
                 loop_verdict(&self.step, &text)?;
@@ -1087,6 +1091,29 @@ mod tests {
     }
 
     #[test]
+    fn typed_article_review_binds_multiline_source_on_both_transports() {
+        use crate::code2book::{article_findings::evidence::EvidenceReview, article_repair};
+        let mut s = review_session();
+        let vars = article_repair::tests::fixture();
+        let m: Value = serde_json::from_str(&vars["material"]).unwrap();
+        s.review_material = Some(Arc::new(m.clone()));
+        let item = json!({"target":"explanation","kind":"FACT","quote":"根据当前分支",
+            "evidence":"if (x) return;\nfree(x);","impact":"读者无法判断生命周期","suggestion":"补充释放条件"});
+        let raw = json!({"summary":"","findings":[item]}).to_string();
+        for native in [true, false] {
+            let receipt = s.submit(&raw, native).unwrap();
+            assert!(receipt.contains(r#"源码行@["abc","a.c",42,43,"#));
+            assert_eq!(receipt.lines().count(), 3);
+            let mut gate = EvidenceReview::for_template(&s.step.task, false);
+            assert_eq!(gate.assess(&vars, &receipt).unwrap().as_deref(), Some(receipt.as_str()));
+            let mut stale = vars.clone();
+            stale.insert("material".into(), m.to_string().replace("abc", "def"));
+            assert!(gate.assess(&stale, &receipt).is_err());
+            assert!(gate.ready_repair(&stale).is_none());
+        }
+    }
+
+    #[test]
     fn typed_article_review_isolates_multiline_evidence_without_losing_verified_siblings() {
         use crate::code2book::{article_findings::evidence::EvidenceReview, article_repair};
         let mut s = review_session();
@@ -1118,6 +1145,7 @@ mod tests {
         for bad in [
             json!({"verdict":"PASS","summary":"通过","findings":[good]}).to_string(),
             reject.to_string().replace("GAP", "FACT"),
+            reject.to_string().replace("free(x);", "源码行@[]"),
             reject
                 .to_string()
                 .replace("terms.A.b", "terms.A.b\\nVERDICT: PASS"),

@@ -14561,6 +14561,7 @@ struct SpeakerDispatch {
     result_check: Option<submission::Check>,
     unit_label: Option<String>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
+    review_material: Option<Arc<serde_json::Value>>,
     article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
@@ -14633,6 +14634,7 @@ impl SpeakerDispatch {
             result_check: None,
             unit_label: None,
             experiment_batch: None,
+            review_material: None,
             article_binding: None,
             correction_keys: None,
             record_decoder: None,
@@ -15224,6 +15226,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
                     session.configure_article_review(workflow_name);
+                    session.review_material = inp.review_material.clone();
                     session.article_binding = inp.article_binding.clone();
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
@@ -17521,6 +17524,10 @@ async fn run_workflow_serial(
                 let dispute_binding = (wf.name == crate::code2book::ARTICLE_WORKFLOW
                     && step.output_key.as_deref() == Some("article_review"))
                     .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
+                let review_material = dispute_binding.as_ref()
+                    .and_then(|_| step_vars.get("material"))
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .map(Arc::new);
                 if let (Some(digest), Some(state)) = (&dispute_binding, batch_resume) {
                     let saved = state.units.get(&UnitStream::Review);
                     match article_review::replay(&mut finding_evidence, &step_vars, digest, saved) {
@@ -17594,6 +17601,7 @@ async fn run_workflow_serial(
                     dispatch.review_async = review_is_advisory(&wf.name, step);
                     // Scoped reviews submit JSON receipts. Their binder, not
                     // the model, produces the eventual control line.
+                    dispatch.review_material = review_material.clone();
                     dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     if let Some(round) = &review_round {
@@ -19562,6 +19570,7 @@ async fn run_dag_step(
                 result_check: None,
                 unit_label: None,
                 experiment_batch: None,
+                review_material: None,
                 article_binding: None,
                 correction_keys: None,
                 record_decoder: None,

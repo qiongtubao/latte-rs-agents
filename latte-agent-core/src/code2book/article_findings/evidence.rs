@@ -221,6 +221,9 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     let Some(anchor) = anchor else {
         return false;
     };
+    if anchor.starts_with(source_span::PREFIX) {
+        return source_span::verify(material, &f.target, anchor);
+    }
     // GAP may locate the omission in the draft before citing a source.
     // Only skip a verified target quote, never an arbitrary failed citation.
     let supported_by = |anchor: &str| {
