@@ -6724,7 +6724,7 @@ fn prepare_article(
     }
     let selected = outline_articles(&book.outline).find(|a| a.key == article);
     if let Some(item) = selected.filter(|a| {
-        a.coverage.is_some() || field_evidence::may_read_table(&material)
+        a.coverage.is_some() || calculation_steps::context::needed(&a.source) || field_evidence::may_read_table(&material)
     }) {
         let raw = pinned_source_text(
             cwd,
@@ -6750,6 +6750,7 @@ fn prepare_article(
                 facts.insert("local_call_context", calls);
             }
         }
+        calculation_steps::context::include(&raw, &item.source, &mut material);
         if let Some(fields) = field_evidence::collect(cwd, &material, &raw) {
             material.field_evidence = Some(fields.clone());
             facts.insert("field_evidence", fields);

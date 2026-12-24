@@ -3,11 +3,14 @@
 use super::*;
 use tree_sitter::Node;
 pub(super) mod callers;
+pub(super) mod context;
 mod flow;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Guide {
     function: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition: Option<context::Scope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +239,7 @@ fn analyze(name: &str, raw: &str, first: usize, primary: bool) -> Option<Guide> 
         return None;
     }
     Some(Guide {
+        definition: None,
         caller_path: None,
         binding: None,
         function: name.into(),
@@ -308,6 +312,7 @@ fn branch_guide(pair: &Value, origins: &Value) -> Option<Guide> {
         });
     }
     Some(Guide {
+        definition: None,
         caller_path: None,
         binding: None,
         function: pair["field"].as_str()?.into(),
@@ -421,7 +426,9 @@ impl Guide {
     }
 
     fn heading(&self) -> String {
-        if self.caller_path.is_some() {
+        if self.definition.is_some() {
+            format!("{} 的分支与跳转", self.function)
+        } else if self.caller_path.is_some() {
             format!("{} 中的提前返回", self.function)
         } else if self.branch_line.is_some() {
             format!("{} 的增减条件", self.function)
@@ -438,6 +445,10 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
             m.source_path
         );
+        if let Some(scope) = &guide.definition {
+            let (first, last) = (scope.start, scope.end);
+            intro = format!("{} 第 {first} 至 {last} 行是完整函数。以下按源码顺序列出控制语句。条件只表示语句所在的分支，先前的返回或跳转也会影响实际执行。", m.source_path);
+        }
         if let Some(path) = &guide.caller_path {
             intro = if guide.binding.is_some() {
                 format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，最后一步列出调用结果和实参的对应关系。")
@@ -518,6 +529,9 @@ pub(super) fn return_conflict(guides: &[Guide], text: &str) -> Option<String> {
     use std::sync::LazyLock;
     if guides.is_empty() || !text.contains("返回") {
         return None;
+    }
+    if let Some(reason) = context::conflict(guides, text) {
+        return Some(reason);
     }
     static ASSERT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^调用 `assert\(\s*([a-zA-Z_]\w*)\s*(<|<=|>|>=)\s*([a-zA-Z_]\w*)\s*\)`$")

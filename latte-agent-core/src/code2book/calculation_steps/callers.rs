@@ -333,6 +333,7 @@ fn trace(raw: &str, source: &Source, target: &str, sig: Option<&Signature>) -> O
         sources: BTreeMap::new(),
     });
     Some(Guide {
+        definition: None,
         function: source.symbol.clone(),
         caller_path: Some(source.path.clone()),
         binding: sig.and_then(|sig| bind(raw, call, stmt, sig)),
