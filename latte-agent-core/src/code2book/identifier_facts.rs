@@ -8,9 +8,39 @@ pub(super) struct Index {
     known: BTreeSet<String>,
 }
 
+// Keep Greek and Cyrillic letters inside a token. Splitting on every non-ASCII
+// character can hide a spelling error or flag a fragment of a real name.
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[a-zA-Z0-9_\p{Greek}\p{Cyrillic}]+").unwrap()
+    });
+    TOKEN.find_iter(text).map(|m| m.as_str())
+}
+
+// Only diagnose a single foreign letter between stable ASCII fragments.
+// A missing qualifier is possible, but neither a wildcard nor a unique
+// suggestion grants permission to replace a name in the draft.
+fn mixed_candidate(token: &str, name: &str) -> bool {
+    let Some((at, letter)) = token.char_indices().find(|(_, c)| !c.is_ascii()) else {
+        return false;
+    };
+    let left = &token[..at];
+    let right = &token[at + letter.len_utf8()..];
+    if !right.is_ascii() || left.len() + right.len() < 5 {
+        return false;
+    }
+    let Some(gap) = name.strip_prefix(left).and_then(|s| s.strip_suffix(right)) else {
+        return false;
+    };
+    gap.len() == 1
+        || (!left.is_empty()
+            && !right.is_empty()
+            && left.len().max(right.len()) >= 5
+            && gap.contains('_'))
+}
+
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|s| identifier(s))
+    tokens(text).filter(|s| identifier(s) || !s.is_ascii())
 }
 
 impl Index {
@@ -23,6 +53,9 @@ impl Index {
         let Some(tree) = return_facts::parse_c(&raw) else {
             return index;
         };
+        index
+            .known
+            .extend(tokens(&raw).filter(|s| !s.is_ascii()).map(str::to_owned));
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             if matches!(
@@ -197,6 +230,28 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
         if index.names.contains_key(token) || index.known.contains(token) || token == m.symbol {
             continue;
         }
+        // The byte-oriented edit distance below only accepts ASCII.
+        if !token.is_ascii() {
+            let mut matches = index
+                .names
+                .iter()
+                .filter(|(name, _)| mixed_candidate(token, name));
+            if let Some((name, line)) = matches.next() {
+                if matches.next().is_none()
+                    && !callers.keys().any(|other| mixed_candidate(token, other))
+                    && !index
+                        .known
+                        .iter()
+                        .any(|other| other != name && mixed_candidate(token, other))
+                {
+                    return Some(format!(
+                        "标识符 {token} 混用了不同字母，{} 第 {line} 行出现 {name}。请核对拼写。",
+                        m.source_path
+                    ));
+                }
+            }
+            continue;
+        }
         let mut candidates = index
             .names
             .iter()
@@ -329,6 +384,39 @@ mod tests {
         assert!(conflict(&m, "flush_bufer").is_some());
         // The lazy syntax index must not affect evidence digests.
         assert!(json!(m).get("identifiers").is_none());
+    }
+
+    #[test]
+    fn mixed_script_source_names_require_unique_evidence_at_field_scope() {
+        let mut m = fixture();
+        m.code = vec!["void allocate(bool *cache_success) {}".into()];
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        for wrong in [
+            "c\u{441}uccess",
+            "cache_su\u{441}cess",
+            "cach\u{435}_success",
+        ] {
+            draft.explanation = format!("参数{wrong}是输出参数。");
+            let feedback = article_contract::check_submission(&draft, &m)
+                .unwrap_err()
+                .rejection();
+            assert!(
+                feedback.contains("cache_success") && feedback.contains(wrong),
+                "{feedback}"
+            );
+            assert!(article_repair::targets(&feedback)
+                .unwrap()
+                .iter()
+                .any(|k| k == "explanation"));
+        }
+        assert!(conflict(&m, "参数cache_success与 α 值，пример текста。").is_none());
+        let mut m = fixture();
+        m.code = vec!["void f(bool *cache_success, bool *call_success) {}".into()];
+        assert!(conflict(&m, "c\u{441}uccess").is_none());
+        let mut m = fixture();
+        m.code = vec!["void f(bool *cache_success) {}".into()];
+        m.field_evidence = Some(json!({"code":"bool *c\u{441}uccess;"}));
+        assert!(conflict(&m, "c\u{441}uccess").is_none());
     }
 
     #[test]
