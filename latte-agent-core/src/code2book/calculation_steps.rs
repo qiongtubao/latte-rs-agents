@@ -12,6 +12,8 @@ pub(super) struct Guide {
     branch_line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     caller_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<callers::Binding>,
     steps: Vec<Step>,
 }
 
@@ -235,6 +237,7 @@ fn analyze(name: &str, raw: &str, first: usize, primary: bool) -> Option<Guide> 
     }
     Some(Guide {
         caller_path: None,
+        binding: None,
         function: name.into(),
         branch_line: None,
         steps: b.steps,
@@ -306,6 +309,7 @@ fn branch_guide(pair: &Value, origins: &Value) -> Option<Guide> {
     }
     Some(Guide {
         caller_path: None,
+        binding: None,
         function: pair["field"].as_str()?.into(),
         branch_line: Some(line.try_into().ok()?),
         steps,
@@ -435,7 +439,11 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             m.source_path
         );
         if let Some(path) = &guide.caller_path {
-            intro = format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，只列出本段内的提前返回。");
+            intro = if guide.binding.is_some() {
+                format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，最后一步列出调用结果和实参的对应关系。")
+            } else {
+                format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，只列出本段内的提前返回。")
+            };
         }
         if let Some(line) = guide.branch_line {
             intro = format!("{} 第 {line} 行的两个分支分别通向以下写入点。这里列出必要条件，实际执行还要看路径上其他判断。", m.source_path);
@@ -456,7 +464,13 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             } else {
                 format!("当 `{}` 时，", step.when.join(" && "))
             };
-            let mut row = format!("第 {} 行，{guard}{}。", step.line, step.action);
+            let detail = guide
+                .binding
+                .as_ref()
+                .filter(|_| idx + 1 == guide.steps.len())
+                .map(callers::Binding::describe)
+                .unwrap_or_default();
+            let mut row = format!("第 {} 行，{guard}{}{detail}。", step.line, step.action);
             for (name, sites) in &step.sources {
                 let lines = sites
                     .iter()

@@ -286,6 +286,9 @@ pub(super) fn glossary_key(m: &Material, key: &str) -> Option<String> {
 }
 
 pub(super) fn result_conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = calculation_steps::callers::conflict(m, text) {
+        return Some(reason);
+    }
     let index = m.identifiers.get_or_init(|| Index::build(m));
     index.flow.as_ref()?.conflict(m, text)
 }

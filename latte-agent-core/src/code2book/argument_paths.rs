@@ -12,7 +12,7 @@ struct File {
     sites: std::sync::Arc<Vec<symbols::Site>>,
 }
 
-fn children(n: Node<'_>) -> Option<Vec<Node<'_>>> {
+pub(super) fn children(n: Node<'_>) -> Option<Vec<Node<'_>>> {
     if n.has_error() {
         return None;
     }
@@ -24,7 +24,7 @@ fn children(n: Node<'_>) -> Option<Vec<Node<'_>>> {
     )
 }
 
-fn parameters(function: Node<'_>) -> Option<Vec<Node<'_>>> {
+pub(super) fn parameters(function: Node<'_>) -> Option<Vec<Node<'_>>> {
     // In C, a pointer return type wraps the function declarator.
     let mut decl = function.child_by_field_name("declarator")?;
     while decl.kind() == "pointer_declarator" {
@@ -38,7 +38,7 @@ fn parameters(function: Node<'_>) -> Option<Vec<Node<'_>>> {
         .then_some(params)
 }
 
-fn pointer_name(param: Node<'_>, raw: &str) -> Option<String> {
+pub(super) fn pointer_name(param: Node<'_>, raw: &str) -> Option<String> {
     let pointer = param.child_by_field_name("declarator")?;
     if pointer.kind() != "pointer_declarator" {
         return None;
