@@ -3,6 +3,7 @@
 use super::*;
 pub(crate) mod ledger;
 mod revisions;
+mod linked;
 pub(crate) mod evidence;
 mod source_span;
 pub(super) mod catalog;

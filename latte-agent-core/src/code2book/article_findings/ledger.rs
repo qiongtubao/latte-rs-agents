@@ -19,6 +19,8 @@ struct Entry {
     status: Status,
     #[serde(skip)]
     rejected_value: String,
+    #[serde(skip)]
+    sentence: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -39,9 +41,17 @@ impl Ledger {
     }
 
 
+    pub(in crate::code2book) fn retained(&self, draft: &Value) -> BTreeSet<&str> {
+        self.entries.iter().filter_map(|entry| {
+            let text = article_repair::field(draft, &entry.target);
+            linked::retained(text, entry.sentence.as_deref()?).then_some(entry.target.as_str())
+        }).collect()
+    }
+
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
-            entry.status = if fingerprint(draft, &entry.target) == entry.rejected_value {
+            entry.status = if fingerprint(draft, &entry.target) == entry.rejected_value
+                || entry.sentence.as_deref().is_some_and(|s| linked::retained(article_repair::field(draft, &entry.target), s)) {
                 Status::Open
             } else if reviewing {
                 Status::AwaitingReview
@@ -61,6 +71,7 @@ impl Ledger {
             let entry = Entry {
                 id,
                 rejected_value: fingerprint(draft, &finding.target),
+                sentence: linked::sentence(draft, &finding),
                 target: finding.target,
                 reason: finding.reason,
                 status: Status::Open,

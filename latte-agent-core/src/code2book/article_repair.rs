@@ -497,6 +497,7 @@ impl PatchBinding {
 }
 
 pub(crate) struct Repair {
+    objections: article_findings::ledger::Ledger,
     sentence: Option<sentence::Edit>,
     // Exact rejected paragraphs in isolation are not enough: a sibling
     // change can resolve a contradiction. Compare the entire draft.
@@ -694,6 +695,13 @@ impl ReviewBaseline {
     pub(super) fn reviewed_sources(
         &self, vars: &HashMap<String, String>, prompt: &str,
     ) -> Result<BTreeSet<Source>, String> {
+        if vars.get("material").is_some_and(|m| publication::sha256(m.as_bytes()) == self.material) {
+            let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
+            let open = self.findings.retained(&draft);
+            if !open.is_empty() {
+                return Err(format!("以下字段仍有被拒绝的原句，不能批准：{}", json!(open)));
+            }
+        }
         let Some(focus) = self.focus(vars, prompt) else { return Ok(BTreeSet::new()) };
         if !self.sources.is_empty() && !prompt.contains(&focus) {
             return Err("复审缺少本轮补证，不能批准".into());
@@ -869,7 +877,10 @@ impl Repair {
         } else {
             publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes())
         };
+        let mut objections = article_findings::ledger::Ledger::default();
+        objections.reject(&before, feedback);
         Ok(Some(Self {
+            objections,
             sentence,
             rejected_drafts: BTreeSet::new(),
             glossary_upsert: scope.iter().any(|key| key == "terms")
@@ -1164,6 +1175,17 @@ impl Repair {
             unchanged.retain(|issue| !self.revised_last_round.iter().any(|key| {
                 positions.get(key).is_some_and(|index| issue.path == format!("/changes/{index}/value"))
             }));
+        }
+        for target in self.objections.retained(&next) {
+            if let Some(index) = positions.get(target) {
+                let path = format!("/changes/{index}/value");
+                if !unchanged.iter().any(|issue| issue.path == path) {
+                    conflicts.push(Issue {
+                        path, code: "unresolved_finding".into(),
+                        message: format!("{target} 仍保留被拒绝的原句，请修正该句并保留其他已核实的内容"),
+                    });
+                }
+            }
         }
         conflicts.extend(unchanged);
         if !conflicts.is_empty() {

@@ -178,15 +178,17 @@ pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
 }
 
 pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {
-    let Some((refs, _)) = anchor.strip_prefix(PREFIX).and_then(|s| s.split_once(' ')) else {
-        return false;
-    };
+    verified_ids(m, target, anchor).is_some()
+}
+
+pub(super) fn verified_ids(m: &Value, target: &str, anchor: &str) -> Option<String> {
+    let (refs, _) = anchor.strip_prefix(PREFIX)?.split_once(' ')?;
     let ids = refs
         .split(',')
         .map(|s| s.split('=').next().unwrap_or_default())
         .collect::<Vec<_>>()
         .join(",");
-    bind(m, target, &ids).as_deref() == Some(anchor)
+    (bind(m, target, &ids).as_deref() == Some(anchor)).then_some(ids)
 }
 
 #[cfg(test)]

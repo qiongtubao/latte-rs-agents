@@ -470,7 +470,9 @@ impl EvidenceReview {
             {
                 missing.push(json!([f.target, "审阅建议中的算术与源码运算冲突", reason]));
             } else if supported(&f, &material, &draft) {
+                let links = linked::expand(&f, &material, &draft);
                 kept.push(f);
+                kept.extend(links.into_iter().filter(|item| supported(item, &material, &draft)));
             } else {
                 missing.push(json!([f.target, f.reason]));
             }
