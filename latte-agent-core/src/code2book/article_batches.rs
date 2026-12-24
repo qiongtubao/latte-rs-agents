@@ -402,6 +402,9 @@ fn signatures_for(
     if let Some(extra) = note_evidence(payload) {
         policy.push_str(&extra);
     }
+    if let Some(locals) = payload.get("callee_locals") {
+        policy.push_str(&compact(locals)?);
+    }
     if let Some(joins) = payload["calculation_steps"][0]["definition"].get("join_notes") {
         policy.push_str(&compact(joins)?);
     }

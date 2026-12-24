@@ -355,6 +355,7 @@ fn proposal_conflict(m: &Material, target: &str, reason: &str) -> Option<String>
         })?;
     let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
     article_contract::request::conflict(m, target, replacement)
+        .or_else(|| article_contract::locations::conflict(m, replacement))
         .or_else(|| {
             identifier_facts::result_conflict(m, replacement)
                 .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, proposal))
@@ -524,6 +525,19 @@ mod tests {
     const FACT: &str = "FIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放";
     const STYLE: &str = "FIX: recap | [STYLE] 建议换一个词";
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
+
+    #[test]
+    fn line_claims_check_only_the_reviewer_replacement() {
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        m.callee_locals = article_contract::locations::collect(&[json!({"definition":{
+            "source":{"path":"other.c","symbol":"load","start":100,"end":103},
+            "code":["int load(void) {"," int first = data();"," int count = size();"," return count; }"]
+        }})]);
+        let check = |advice| proposal_conflict(&m, "explanation", advice);
+        assert!(check("建议将第 101 行读 count 改为第 102 行读 count。").is_none());
+        assert!(check("建议改为第 101 行读 count。").is_some());
+    }
 
     #[test]
     fn numbered_citation_requires_the_entire_line_at_the_claimed_offset() {

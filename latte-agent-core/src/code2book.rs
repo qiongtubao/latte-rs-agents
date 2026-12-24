@@ -3640,6 +3640,8 @@ struct Material {
     // have no generated walkthrough and keep their original serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     calculation_steps: Vec<calculation_steps::Guide>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    callee_locals: Vec<article_contract::locations::Locals>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6143,6 +6145,7 @@ fn article_material(
         field_evidence: None,
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
+        callee_locals: Vec::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6278,6 +6281,11 @@ fn check_paragraph(
     if let Some(reason) = argument_paths::boolean::conflict(material, text) {
         failures.add(field, reason);
     }
+    if field != "self_check" {
+        if let Some(reason) = article_contract::locations::conflict(material, text) {
+            failures.add(field, reason);
+        }
+    }
     if let Some(reason) = article_contract::request::conflict(material, field, text) {
         failures.add(field, reason);
     }
@@ -6344,6 +6352,9 @@ fn check_body(
             {
                 failures.add("terms", reason);
             }
+            if let Some(reason) = article_contract::locations::conflict(material, meaning) {
+                failures.add(&format!("terms.{term}"), reason);
+            }
             if let Some(reason) = argument_paths::boolean::conflict(material, meaning) {
                 failures.add(&format!("terms.{term}"), reason);
             }
@@ -6358,6 +6369,9 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     check_paragraph("recap", &d.recap, material, &mut failures);
     check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
     for (line, note) in &d.notes {
+        if let Some(reason) = article_contract::locations::conflict(material, note) {
+            failures.add(&format!("notes.{line}"), reason);
+        }
         if let Err(reason) = argument_paths::references::check(material, "notes", note) {
             failures.add(&format!("notes.{line}"), reason);
         }
@@ -6758,6 +6772,7 @@ fn prepare_article(
             };
             call_facts::effects::extend(cwd, &raw, &item.source, &material, &mut calls);
             if !calls.is_empty() {
+                material.callee_locals = article_contract::locations::collect(&calls);
                 facts.insert("local_call_context", Value::Array(calls));
             }
         }

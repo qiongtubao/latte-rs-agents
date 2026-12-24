@@ -1,6 +1,7 @@
 //! Derive the writer and reviewer's obligations from the same pinned inputs.
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
+pub(super) mod locations;
 pub(super) mod request;
 
 // A result chapter can compare planned observations without waiting for
@@ -511,6 +512,7 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
     macro_evidence::conflict(m, &format!("notes.{line}"), note)
+        .or_else(|| locations::conflict(m, note))
         .or_else(|| article_batches::guard_conflict(m, None, note))
         .or_else(|| article_batches::symbol_conflict(m, note))
         .or_else(|| note_text_error(m, line, note).map(str::to_owned))

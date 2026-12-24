@@ -507,7 +507,8 @@ pub(crate) struct Repair {
     revised_last_round: BTreeSet<String>,
     scope: Vec<String>,
     base: String,
-    material: Material,
+    // Keep nested workflow futures small even as pinned evidence grows.
+    material: Box<Material>,
 }
 
 pub(super) fn field<'a>(draft: &'a Value, key: &str) -> &'a Value {
@@ -889,7 +890,7 @@ impl Repair {
             revised_last_round: BTreeSet::new(),
             scope,
             base: hash[..24].to_owned(),
-            material,
+            material: Box::new(material),
         }))
     }
 

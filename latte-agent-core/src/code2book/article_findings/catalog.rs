@@ -278,6 +278,8 @@ mod tests {
                 Some(&m),
             )
         };
+        let error = review("根据当前分支", &format!("{},@unknown", keys[0])).unwrap_err();
+        assert!(error.contains("第 2 个引用") && !error.contains("@unknown"));
         let response = review("根据当前分支", &keys.join(",")).unwrap();
         let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
         assert_eq!(gate.assess(&vars, &response).unwrap(), Some(response));

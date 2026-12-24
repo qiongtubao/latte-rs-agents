@@ -362,6 +362,9 @@ pub(super) fn publish(
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
     let deps = dependencies(cwd, id, book, article)?;
     receipt["_blocks"] = blocks.unwrap_or_else(|| json!({}));
+    if !material.callee_locals.is_empty() {
+        receipt["_blocks"]["callee_locals"] = json!(material.callee_locals);
+    }
     if !material.calculation_steps.is_empty() {
         receipt["_blocks"]["calculation_steps"] = json!(material.calculation_steps);
     }
@@ -573,6 +576,13 @@ pub(super) fn approval(material: &Material, draft: &Draft) -> Result<String, Str
 
 fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, String), String> {
     let saved: Value = decode(raw)?;
+    if let Some(locals) = saved["_blocks"].get("callee_locals") {
+        if saved.get("_approval_sha256").is_none() || !verified_blocks(&saved)? {
+            return Err(format!("{input} 的调用位置缺少有效验收记录"));
+        }
+        material.callee_locals = serde_json::from_value(locals.clone())
+            .map_err(|e| format!("{input} 的调用位置格式错误：{e}"))?;
+    }
     if let Some(steps) = saved["_blocks"].get("calculation_steps") {
         if saved.get("_approval_sha256").is_none() || !verified_blocks(&saved)? {
             return Err(format!("{input} 的计算步骤缺少有效验收记录"));
@@ -844,6 +854,29 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_replay_restores_only_reviewed_callee_positions() {
+        let vars = article_repair::tests::fixture();
+        let fresh = || decode::<Material>(&vars["material"]).unwrap();
+        let mut m = fresh();
+        m.callee_locals = article_contract::locations::collect(&[json!({"definition":{
+            "source":{"path":"other.c","symbol":"load","start":100,"end":103},
+            "code":["int load(void) {"," int first = data();"," int count = size();"," return count; }"]
+        }})]);
+        let draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let deps = Dependencies::new();
+        let mut saved = json!(draft);
+        saved["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        saved["_blocks"] = json!({"dependencies":deps,"callee_locals":m.callee_locals});
+        saved["_review_seal"] = json!(seal(&saved, &deps).unwrap());
+        let mut restored = fresh();
+        approved("book/ch/page", &mut restored, &saved.to_string()).unwrap();
+        assert!(article_contract::locations::conflict(&restored, "第 101 行读取 count。").is_some());
+        saved["_blocks"]["callee_locals"][0]["declarations"]["count"] = json!(101);
+        saved["_review_seal"] = json!(seal(&saved, &deps).unwrap());
+        assert!(approved("book/ch/page", &mut fresh(), &saved.to_string()).is_err());
+    }
 
     #[test]
     fn offline_replay_preserves_reviewed_calculations_and_rejects_modified_steps() {

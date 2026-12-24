@@ -125,7 +125,15 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
         Some(
             material
                 .and_then(|m| catalog::bind(m, target, &f.evidence))
-                .ok_or_else(|| format!("findings[{i}].evidence 引用无效或超出字段范围"))?,
+                .ok_or_else(|| {
+                    // Name only the failing position, never echo unchecked model text.
+                    let bad = material.and_then(|m| f.evidence.split(',').take(6)
+                        .position(|id| catalog::bind(m, target, id).is_none()));
+                    match bad {
+                        Some(n) => format!("findings[{i}].evidence 第 {} 个引用无效或超出字段范围，请按目标字段重新选择证据", n + 1),
+                        None => format!("findings[{i}].evidence 引用无效、重复或超过 6 个"),
+                    }
+                })?,
         )
     } else if f.evidence.contains('\n') {
         material.and_then(|m| source_span::bind(m, target, &f.evidence))
