@@ -8,6 +8,10 @@ use std::collections::HashMap;
 // validation, checkpoint replay, review stamps and publication.
 fn numbered_material(raw: &str) -> Option<Value> {
     let mut payload: Value = serde_json::from_str(raw).ok()?;
+    let catalog = article_findings::catalog::view(&payload);
+    if catalog.as_object().is_some_and(|entries| !entries.is_empty()) {
+        payload["review_evidence_ids"] = catalog;
+    }
     let start = payload["start_line"].as_u64()?;
     for (offset, line) in payload["code"].as_array_mut()?.iter_mut().enumerate() {
         let number = start.checked_add(offset as u64)?;

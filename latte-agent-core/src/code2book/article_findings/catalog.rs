@@ -1,0 +1,219 @@
+//! Review-only handles. Never persist an ordinal or resolve against the
+//! working tree. Receipts carry the full binding for checkpoint replay.
+use super::*;
+
+pub(super) const PREFIX: &str = "证据@";
+
+struct Entry {
+    root: &'static str,
+    label: String,
+    digest: String,
+}
+
+fn entries(m: &Value) -> Vec<Entry> {
+    let Some(rev) = m["revision"].as_str().filter(|s| !s.is_empty()) else {
+        return vec![];
+    };
+    let mut list = Vec::new();
+    let mut add = |root: &'static str, label: String, value: &Value| {
+        if list.len() >= 64
+            || value.is_null()
+            || label.len() > 120
+            || label.contains(['「', '」', '\n', '\r', '|', ','])
+        {
+            return;
+        }
+        let input = json!([
+            rev,
+            m["source_path"],
+            m["symbol"],
+            m["start_line"],
+            m["calculation_origins"]["path"],
+            label,
+            value
+        ]);
+        list.push(Entry {
+            root,
+            label,
+            digest: publication::sha256(input.to_string().as_bytes()),
+        });
+    };
+    if let Some(start) = m["start_line"].as_u64() {
+        for (i, row) in m["code"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(24)
+            .enumerate()
+        {
+            if row.as_str().is_some_and(|s| s.trim().chars().count() >= 4) {
+                if let Some(n) = start.checked_add(i as u64) {
+                    add("code", format!("code:L{n}"), row);
+                }
+            }
+        }
+    }
+    let origin = "calculation_origins";
+    let facts = &m[origin];
+    for key in ["field_access", "producers"] {
+        if let Some(items) = facts[key].as_object() {
+            for (name, item) in items.iter().take(8) {
+                if (item.is_object() || item.is_array()) && identifier(name) {
+                    add(origin, format!("{origin}.{key}.{name}"), item);
+                }
+            }
+        }
+    }
+    for key in [
+        "member_writes",
+        "decrement_bounds",
+        "address_calls",
+        "branch_updates",
+    ] {
+        for (i, item) in facts[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(8)
+            .enumerate()
+        {
+            if item.is_object() {
+                add(origin, format!("{origin}.{key}[{i}]"), item);
+            }
+        }
+    }
+    for key in ["boundary", "result_bound", "left", "right"] {
+        let item = &m["calculation_evidence"][key];
+        if item.is_string() {
+            add(
+                "calculation_evidence",
+                format!("calculation_evidence.{key}"),
+                item,
+            );
+        }
+    }
+    for key in ["field_evidence", "calculation_steps", "supporting_evidence"] {
+        for (i, item) in m[key].as_array().into_iter().flatten().take(8).enumerate() {
+            if item.is_object() {
+                add(key, format!("{key}[{i}]"), item);
+            }
+        }
+    }
+    list
+}
+
+impl Entry {
+    fn id(&self) -> String {
+        format!("@{}", &self.digest[..10])
+    }
+}
+
+pub(in crate::code2book) fn view(m: &Value) -> Value {
+    Value::Object(
+        entries(m)
+            .into_iter()
+            .map(|e| (e.id(), Value::String(e.label)))
+            .collect(),
+    )
+}
+
+pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
+    let root = target.split('.').next()?;
+    let allowed = m["article_contract"]["evidence"][root].as_array();
+    let catalog = entries(m);
+    let mut seen = BTreeSet::new();
+    let mut labels = vec![];
+    let mut hashes = vec![];
+    for id in ids.split(',').map(str::trim) {
+        if !seen.insert(id) || seen.len() > 6 {
+            return None;
+        }
+        let mut matches = catalog.iter().filter(|e| e.id() == id);
+        let entry = matches.next()?;
+        if matches.next().is_some()
+            || (!matches!(entry.root, "code" | "supporting_evidence")
+                && !allowed.is_some_and(|keys| keys.iter().any(|key| key == entry.root)))
+        {
+            return None;
+        }
+        labels.push(format!("{id}={}", entry.label));
+        hashes.push(&entry.digest);
+    }
+    let digest = publication::sha256(json!([target, hashes]).to_string().as_bytes());
+    Some(format!("{PREFIX}{} {digest}", labels.join(",")))
+}
+
+pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {
+    let Some((refs, _)) = anchor.strip_prefix(PREFIX).and_then(|s| s.split_once(' ')) else {
+        return false;
+    };
+    let ids = refs
+        .split(',')
+        .map(|s| s.split('=').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(",");
+    bind(m, target, &ids).as_deref() == Some(anchor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_bind_every_member_and_replay_only_in_scope() {
+        let mut m = json!({"revision":"rev1","start_line":7,"code":["use(x);"],
+            "article_contract":{"evidence":{"terms":["calculation_origins"]}},
+            "calculation_origins":{"member_writes":[{"code":"x--;","guards":[{"line":8}]}],
+                "decrement_bounds":[{"min_after_decrement":1}]}});
+        let ids = view(&m);
+        let keys: Vec<_> = ids.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 3);
+        let joined = keys.join(",");
+        let anchor = bind(&m, "terms.x", &joined).unwrap();
+        assert!(verify(&m, "terms.x", &anchor));
+        assert!(!verify(&m, "terms.y", &anchor));
+        assert!(bind(&m, "recap", &joined).is_none());
+        for other in [
+            format!("{joined},@invalid"),
+            format!("{joined},{}", keys[0]),
+            anchor.clone(),
+        ] {
+            assert!(bind(&m, "terms.x", &other).is_none());
+        }
+        m["revision"] = json!("rev2");
+        assert!(!verify(&m, "terms.x", &anchor));
+        m["revision"] = json!("rev1");
+        m["calculation_origins"]["member_writes"][0]["guards"][0]["line"] = json!(9);
+        assert!(!verify(&m, "terms.x", &anchor));
+    }
+
+    #[test]
+    fn typed_review_resolves_prompt_handles_and_rechecks_original_quote() {
+        let mut vars = article_repair::tests::fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        m["revision"] = json!("rev1");
+        let raw = m.to_string();
+        vars.insert("material".into(), raw.clone());
+        let prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
+        let ids = view(&m);
+        let keys: Vec<_> = ids.as_object().unwrap().keys().take(2).cloned().collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|id| prompt.contains(id)));
+        let review = |quote: &str, ids: &str| {
+            structured::decode_review(
+                &json!({"summary":"核验",
+            "findings":[{"kind":"FACT","target":"explanation","quote":quote,"evidence":ids,
+                "impact":"读者无法判断生命周期","suggestion":"补充释放条件"}]})
+                .to_string(),
+                Some(&m),
+            )
+        };
+        let response = review("根据当前分支", &keys.join(",")).unwrap();
+        let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
+        assert_eq!(gate.assess(&vars, &response).unwrap(), Some(response));
+        assert!(gate
+            .assess(&vars, &review("不存在的原文", &keys.join(",")).unwrap())
+            .is_err());
+        assert!(review("根据当前分支", "@unknown").is_err());
+    }
+}

@@ -227,6 +227,9 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     let Some(anchor) = anchor else {
         return false;
     };
+    if anchor.starts_with(catalog::PREFIX) {
+        return catalog::verify(material, &f.target, anchor);
+    }
     if anchor.starts_with(source_span::PREFIX) {
         return source_span::verify(material, &f.target, anchor);
     }

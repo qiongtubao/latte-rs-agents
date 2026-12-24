@@ -2,7 +2,7 @@
 //! approval hashes and publication. Neither tool nor text can supply a seal.
 use super::*;
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。findings 只列阻断发布的实质问题，无问题时提交空数组。每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 逐字摘自材料，不加引号。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。findings 只列阻断发布的实质问题，无问题时提交空数组。每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -38,7 +38,7 @@ pub(crate) fn parameters() -> Value {
                     "target":{"type":"string","description":"一个字段名，例如 explanation、notes.42 或 terms.术语"},
                     "kind":{"type":"string","enum":["FACT","GAP"]},
                     "quote":{"type":"string","description":"FACT 的原文，GAP 为空字符串"},
-                    "evidence":{"type":"string","description":"材料中的原文"},
+                    "evidence":{"type":"string","description":"review_evidence_ids 的 @编号，多个用英文逗号分隔，或材料原文"},
                     "impact":{"type":"string"},
                     "suggestion":{"type":"string"}
                 }
@@ -77,7 +77,9 @@ fn line<'a>(name: &str, value: &'a str) -> Result<&'a str, String> {
 
 fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
     let field = |key: &str| format!("findings[{i}].{key}");
-    if f.evidence.trim_start().starts_with(source_span::PREFIX) {
+    if f.evidence.trim_start().starts_with(source_span::PREFIX)
+        || f.evidence.trim_start().starts_with(catalog::PREFIX)
+    {
         return Err(format!(
             "{} 需要原文，不能直接提交引文标识",
             field("evidence")
@@ -119,7 +121,13 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
     {
         return Err(format!("findings[{i}].target 只能指定一个字段"));
     }
-    let bound = if f.evidence.contains('\n') {
+    let bound = if f.evidence.trim_start().starts_with('@') {
+        Some(
+            material
+                .and_then(|m| catalog::bind(m, target, &f.evidence))
+                .ok_or_else(|| format!("findings[{i}].evidence 引用无效或超出字段范围"))?,
+        )
+    } else if f.evidence.contains('\n') {
         material.and_then(|m| source_span::bind(m, target, &f.evidence))
     } else {
         None
