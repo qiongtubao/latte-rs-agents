@@ -558,11 +558,11 @@ pub(in crate::code2book) fn numeric_conflict(
         ))
         .unwrap()
     });
-    static DEFAULT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"默认[^。！？；\n]{0,60}(?:为|是|等于|=|取值)\s*[+-]?[0-9]").unwrap()
+    static NUMERIC_PREDICATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:为|是|等于|=|取值)\s*[+-]?[0-9]").unwrap()
     });
     const CONSTANT: &str = "编译期常量";
-    if !text.contains(CONSTANT) && !VALUE.is_match(text) && !DEFAULT.is_match(text) {
+    if !text.contains(CONSTANT) && !VALUE.is_match(text) && !text.contains("默认") {
         return None;
     }
     let calc = derive(m)?;
@@ -599,7 +599,15 @@ pub(in crate::code2book) fn numeric_conflict(
                 );
             }
         }
-        let default = named && DEFAULT.is_match(sentence);
+        // A lower or upper bound is not an exact default. Inspect each
+        // predicate independently so a bound cannot mask another assignment.
+        let default = named && sentence.contains("默认") && NUMERIC_PREDICATE.find_iter(sentence).any(|hit| {
+            let Some((_, prefix)) = sentence[..hit.start()].rsplit_once("默认") else {
+                return false;
+            };
+            prefix.chars().take(61).count() <= 60
+                && !["至少", "至多", "最少", "最多"].iter().any(|limit| prefix.trim_end().ends_with(limit))
+        });
         let assignment = VALUE.captures_iter(sentence).any(|hit| {
             let suffix = sentence[hit.get(0).unwrap().end()..].trim_start();
             // A compound condition can end after the second predicate.
@@ -971,6 +979,8 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             "order[index] 为 1",
             "capacity 默认值为 20",
             "count 的默认配置下结果是 10",
+            "默认配置下，order 至少为 1，结果是 10",
+            "默认配置下结果是 10，order 至少为 1",
         ] {
             assert!(numeric_conflict(&m, None, text).is_some(), "{text}");
         }
@@ -985,6 +995,8 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             "count = A >> B",
             "discount=10",
             "第 43 行的 count",
+            "为避免把默认值当成必然，材料给出两条边界：其一，B 的有依据下界是 B 至少为 1——order[i] 在初始化时写入。",
+            "不能从默认值推导 count 的实际读数，只知道它至多为 10",
             "读取 64 字节档的值",
         ] {
             assert!(numeric_conflict(&m, None, text).is_none(), "{text}");
