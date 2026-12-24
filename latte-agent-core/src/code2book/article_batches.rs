@@ -23,6 +23,9 @@ fn local_note(m: &Material, line: usize) -> Option<String> {
     if let Some(note) = calculation_steps::context::decision_note(m, line) {
         return Some(note);
     }
+    if let Some(note) = calculation_steps::context::path_note(m, line) {
+        return Some(note);
+    }
     m.local_facts
         .get(&line)
         .map(|fact| fact.note())
@@ -429,6 +432,9 @@ fn signatures_for(
     }
     if let Some(decisions) = payload["calculation_steps"][0]["definition"].get("decisions") {
         policy.push_str(&compact(decisions)?);
+    }
+    if let Some(paths) = payload["calculation_steps"][0]["definition"].get("paths") {
+        policy.push_str(&compact(paths)?);
     }
     let notes = publication::sha256(
         compact(&(

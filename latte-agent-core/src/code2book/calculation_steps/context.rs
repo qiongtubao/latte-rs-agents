@@ -2,7 +2,9 @@
 //! unique enclosing definition in the same pinned file, never from a slice.
 use super::*;
 mod decision;
+mod paths;
 pub(in crate::code2book) use decision::{decision_note, exercise, prediction, scope_conflict};
+pub(in crate::code2book) use paths::path_note;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Scope {
@@ -13,6 +15,8 @@ pub(super) struct Scope {
     join_notes: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     decisions: Vec<decision::Decision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    paths: BTreeMap<usize, paths::Call>,
 }
 
 // Reject only an explicit claim about the statement itself. A final return
@@ -83,6 +87,12 @@ pub(in crate::code2book) fn include(raw: &str, source: &Source, m: &mut Material
     m.calculation_steps.insert(0, guide);
     // Keep existing notes and the control trace ahead of optional examples.
     let fits = |m: &Material| compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096);
+    if fits(m) {
+        return;
+    }
+    if let Some(scope) = &mut m.calculation_steps[0].definition {
+        scope.paths.clear();
+    }
     if fits(m) {
         return;
     }
@@ -299,6 +309,7 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
             returns,
             join_notes,
             decisions,
+            paths: paths::collect(raw, body, source).unwrap_or_default(),
         }),
         branch_line: None,
         caller_path: None,
