@@ -307,6 +307,9 @@ impl<'a> ArticleContract<'a> {
                 // A prediction combines a source expression with an observation
                 // plan. Only a measured result is bound solely to a recorded value.
                 let mut result = vec!["code", "coverage.observe"];
+                if !m.calculation_steps.is_empty() {
+                    result.extend(["calculation_steps", "coverage.condition"]);
+                }
                 for key in ["calculation_origins", "calculation_evidence", "address_calculation"] {
                     if facts.contains_key(key) {
                         result.push(key);
@@ -692,6 +695,12 @@ mod tests {
             inferred["evidence"]["example_reason"],
             json!(["code", "coverage.contrast", "fixed_arguments"])
         );
+        m.calculation_steps = serde_json::from_value(json!([{
+            "function":"alloc","definition":{"start":40,"end":45,"returns":[44]},
+            "steps":[{"line":44,"when":["(x)"],"action":"执行 `return value;`"}]
+        }])).unwrap();
+        assert_eq!(build(&m)["evidence"]["example_result"],
+            json!(["code","coverage.observe","calculation_steps","coverage.condition"]));
         m.experiment = Some(serde_json::from_value(json!({"article":"book/ch/alloc","revision":"abc","probe_sha256":"a".repeat(64),"input":"1","result":"64"})).unwrap());
         let measured = build(&m);
         assert_eq!(measured["example_mode"], "experiment");

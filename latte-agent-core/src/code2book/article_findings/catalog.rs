@@ -53,6 +53,15 @@ fn entries(m: &Value) -> Vec<Entry> {
             }
         }
     }
+    for (field, key) in [
+        ("condition", "coverage.condition"),
+        ("observe", "coverage.observe"),
+    ] {
+        let value = &m["coverage"][field];
+        if value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+            add(key, key.into(), value);
+        }
+    }
     let origin = "calculation_origins";
     let facts = &m[origin];
     for key in ["field_access", "producers"] {
@@ -185,6 +194,27 @@ mod tests {
         m["revision"] = json!("rev1");
         m["calculation_origins"]["member_writes"][0]["guards"][0]["line"] = json!(9);
         assert!(!verify(&m, "terms.x", &anchor));
+    }
+
+    #[test]
+    fn prediction_can_pair_a_branch_with_its_observation_but_not_replace_measurements() {
+        let mut m = json!({"revision":"r","coverage":{"observe":"观察失败路径"},
+            "calculation_steps":[{"function":"load","steps":[{"line":18}]}],
+            "supporting_evidence":[{"code":["return x;"]}],
+            "article_contract":{"evidence":{"example_result":["coverage.observe","calculation_steps"]}}});
+        let ids = view(&m);
+        let joined = ids
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(ids.as_object().unwrap().len(), 3);
+        let anchor = bind(&m, "example_result", &joined).unwrap();
+        assert!(verify(&m, "example_result", &anchor));
+        m["article_contract"]["evidence"]["example_result"] = json!(["experiment.result"]);
+        assert!(!verify(&m, "example_result", &anchor));
     }
 
     #[test]
