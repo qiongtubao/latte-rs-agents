@@ -49,27 +49,23 @@ pub(crate) fn parameters() -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Review {
+struct Review<'a> {
     summary: String,
-    findings: Vec<Item>,
+    // Keep object boundaries and duplicate keys intact. Deserializing
+    // through Value first would silently turn duplicate keys into last-wins.
+    #[serde(borrow)]
+    findings: Vec<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
     target: String,
-    kind: IssueKind,
+    kind: String,
     quote: String,
     evidence: String,
     impact: String,
     suggestion: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum IssueKind {
-    Fact,
-    Gap,
 }
 
 fn line<'a>(name: &str, value: &'a str) -> Result<&'a str, String> {
@@ -82,7 +78,21 @@ fn line<'a>(name: &str, value: &'a str) -> Result<&'a str, String> {
 fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
     let field = |key: &str| format!("findings[{i}].{key}");
     if f.evidence.trim_start().starts_with(source_span::PREFIX) {
-        return Err(format!("{} 需要原文，不能直接提交引文标识", field("evidence")));
+        return Err(format!(
+            "{} 需要原文，不能直接提交引文标识",
+            field("evidence")
+        ));
+    }
+    let anchor = match f.kind.as_str() {
+        "FACT" => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
+        "GAP" if f.quote.is_empty() => "[GAP]".into(),
+        "GAP" => return Err(format!("{} 在 GAP 中必须为空字符串", field("quote"))),
+        _ => return Err(format!("{} 只能是 FACT 或 GAP", field("kind"))),
+    };
+    let impact = line(&field("impact"), &f.impact)?;
+    let suggestion = line(&field("suggestion"), &f.suggestion)?;
+    if evidence.contains(['\n', '\r']) {
+        return Ok("[GAP] 跨行引文尚未核验，请重新核对该字段并提供单行依据".into());
     }
     let evidence = line(&field("evidence"), evidence)?;
     if evidence.contains(['「', '」']) || f.quote.contains(['「', '」']) {
@@ -91,19 +101,40 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
             field("evidence")
         ));
     }
-    let anchor = match f.kind {
-        IssueKind::Fact => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
-        IssueKind::Gap if f.quote.is_empty() => "[GAP]".into(),
-        IssueKind::Gap => return Err(format!("{} 在 GAP 中必须为空字符串", field("quote"))),
-    };
-    let impact = line(&field("impact"), &f.impact)?;
-    let suggestion = line(&field("suggestion"), &f.suggestion)?;
     Ok(format!(
         "{anchor}「{evidence}」影响：{impact}。建议：{suggestion}"
     ))
 }
 
+fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding, String> {
+    // Serde also accepts positional arrays for structs. The tool contract
+    // requires an object, even on the tool-free fallback.
+    if !raw.starts_with('{') {
+        return Err(format!("findings[{i}] 必须是对象"));
+    }
+    let f: Item = serde_json::from_str(raw).map_err(|e| format!("findings[{i}]：{e}"))?;
+    let target = line(&format!("findings[{i}].target"), &f.target)?;
+    if target.contains([':', '：', '|', '｜'])
+        || matches!(target, "VERDICT" | "TARGETS" | "FIX" | "BOOK_REVIEW_SHA256")
+    {
+        return Err(format!("findings[{i}].target 只能指定一个字段"));
+    }
+    let bound = if f.evidence.contains('\n') {
+        material.and_then(|m| source_span::bind(m, target, &f.evidence))
+    } else {
+        None
+    };
+    let reason = reason(&f, i, bound.as_deref().unwrap_or(&f.evidence))?;
+    Ok(Finding {
+        target: target.to_owned(),
+        reason,
+    })
+}
+
 pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
+    if !raw.trim_start().starts_with('{') {
+        return Err("审阅结果必须是 JSON 对象".into());
+    }
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
@@ -114,42 +145,31 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
         ));
     }
     let mut items = Vec::new();
+    let mut invalid = Vec::new();
     let mut first_error = None;
-    let mut usable = false;
-    for (i, f) in review.findings.into_iter().enumerate() {
-        let field = |key: &str| format!("findings[{i}].{key}");
-        let target = line(&field("target"), &f.target)?;
-        if target.contains([':', '：', '|', '｜']) {
-            return Err(format!("{} 只能指定一个字段", field("target")));
-        }
-        // A bad scalar must not erase a sibling before the workflow can
-        // journal it. Keep only the validated address, never the malformed
-        // text. Without a quote this placeholder cannot authorize an edit.
-        let bound = if f.evidence.contains('\n') {
-            material.and_then(|m| source_span::bind(m, target, &f.evidence))
-        } else {
-            None
-        };
-        let reason = match reason(&f, i, bound.as_deref().unwrap_or(&f.evidence)) {
-            Ok(text) => {
-                usable = true;
-                text
-            }
-            Err(_) if f.evidence.contains(['\n', '\r']) => {
-                "[GAP] 跨行引文尚未核验，请重新核对该字段并提供单行依据".into()
-            }
+    for (i, entry) in review.findings.into_iter().enumerate() {
+        match decode_item(entry.get(), i, material) {
+            Ok(item) => items.push(item),
             Err(error) => {
                 first_error.get_or_insert(error);
-                "[GAP] 审阅意见格式有误，请重新核对该字段的原文和依据".into()
+                invalid.push(i);
             }
-        };
-        items.push(Finding {
-            target: target.to_owned(),
-            reason,
-        });
+        }
     }
-    if let Some(error) = first_error.filter(|_| !usable) {
-        return Err(error);
+    if items.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "缺少可解析的审阅意见".into()));
+    }
+    // A non-addressable, quote-free dispute goes through the same journal
+    // and replay gate as unsupported evidence. Never echo bad payloads or
+    // let filtering turn a nonempty array into approval.
+    if !invalid.is_empty() {
+        items.push(Finding {
+            target: "findings".into(),
+            reason: format!(
+                "[GAP] 审阅意见格式有误，需独立复核。数组下标：{}",
+                json!(invalid)
+            ),
+        });
     }
     canonical_receipt(items).ok_or_else(|| "审阅意见无法映射到字段".into())
 }
