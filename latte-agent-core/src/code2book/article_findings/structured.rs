@@ -79,6 +79,27 @@ fn line<'a>(name: &str, value: &'a str) -> Result<&'a str, String> {
     Ok(value.trim())
 }
 
+fn reason(f: &Item, i: usize) -> Result<String, String> {
+    let field = |key: &str| format!("findings[{i}].{key}");
+    let evidence = line(&field("evidence"), &f.evidence)?;
+    if evidence.contains(['「', '」']) || f.quote.contains(['「', '」']) {
+        return Err(format!(
+            "{} 的引文含有边界符，请改用不含边界符的原文片段",
+            field("evidence")
+        ));
+    }
+    let anchor = match f.kind {
+        IssueKind::Fact => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
+        IssueKind::Gap if f.quote.is_empty() => "[GAP]".into(),
+        IssueKind::Gap => return Err(format!("{} 在 GAP 中必须为空字符串", field("quote"))),
+    };
+    let impact = line(&field("impact"), &f.impact)?;
+    let suggestion = line(&field("suggestion"), &f.suggestion)?;
+    Ok(format!(
+        "{anchor}「{evidence}」影响：{impact}。建议：{suggestion}"
+    ))
+}
+
 pub(crate) fn decode_review(raw: &str) -> Result<String, String> {
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
     // There is no independent model-supplied verdict. Only an explicit
@@ -90,41 +111,37 @@ pub(crate) fn decode_review(raw: &str) -> Result<String, String> {
         ));
     }
     let mut items = Vec::new();
+    let mut first_error = None;
+    let mut usable = false;
     for (i, f) in review.findings.into_iter().enumerate() {
         let field = |key: &str| format!("findings[{i}].{key}");
         let target = line(&field("target"), &f.target)?;
         if target.contains([':', '：', '|', '｜']) {
             return Err(format!("{} 只能指定一个字段", field("target")));
         }
-        // Source excerpts can span lines, but the receipt is line-oriented.
-        // Never truncate a citation or let its continuation become a directive.
-        // A quote-free GAP forces independent verification while sibling
-        // findings can still be checked against the draft and material.
-        if f.evidence.contains(['\n', '\r']) {
-            items.push(Finding {
-                target: target.to_owned(),
-                reason: "[GAP] 跨行引文尚未核验，请重新核对该字段并提供单行依据".into(),
-            });
-            continue;
-        }
-        let evidence = line(&field("evidence"), &f.evidence)?;
-        if evidence.contains(['「', '」']) || f.quote.contains(['「', '」']) {
-            return Err(format!(
-                "{} 的引文含有边界符，请改用不含边界符的原文片段",
-                field("evidence")
-            ));
-        }
-        let anchor = match f.kind {
-            IssueKind::Fact => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
-            IssueKind::Gap if f.quote.is_empty() => "[GAP]".into(),
-            IssueKind::Gap => return Err(format!("{} 在 GAP 中必须为空字符串", field("quote"))),
+        // A bad scalar must not erase a sibling before the workflow can
+        // journal it. Keep only the validated address, never the malformed
+        // text. Without a quote this placeholder cannot authorize an edit.
+        let reason = match reason(&f, i) {
+            Ok(text) => {
+                usable = true;
+                text
+            }
+            Err(_) if f.evidence.contains(['\n', '\r']) => {
+                "[GAP] 跨行引文尚未核验，请重新核对该字段并提供单行依据".into()
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+                "[GAP] 审阅意见格式有误，请重新核对该字段的原文和依据".into()
+            }
         };
-        let impact = line(&field("impact"), &f.impact)?;
-        let suggestion = line(&field("suggestion"), &f.suggestion)?;
         items.push(Finding {
             target: target.to_owned(),
-            reason: format!("{anchor}「{evidence}」影响：{impact}。建议：{suggestion}"),
+            reason,
         });
+    }
+    if let Some(error) = first_error.filter(|_| !usable) {
+        return Err(error);
     }
     canonical_receipt(items).ok_or_else(|| "审阅意见无法映射到字段".into())
 }

@@ -18568,39 +18568,29 @@ async fn run_workflow_serial(
                             Err(error) => return WfOutcome::review_paused(error),
                         }
                     }
-                    if wf.name == crate::code2book::ARTICLE_WORKFLOW
-                        && step.output_key.as_deref() == Some("article_review")
-                    {
+                    if let Some(digest) = dispute_binding.as_deref() {
                         if let Some(canonical) = crate::code2book::article_findings::normalize(&response) {
                             response = canonical;
                         }
                         if let Some(check) = article_recheck.take() {
                             response = check.reconcile(response);
                         }
-                        let assessment = finding_evidence.assess(&step_vars, &response);
-                        // Only a full review can split independent findings. Scoped
-                        // rechecks still need their own full-review escalation.
-                        let assessment = assessment.or_else(|reason| {
-                            if framing_review.is_none() && disputed_fields.is_empty() {
-                                if let Some(repair) = finding_evidence.ready_repair(&step_vars) {
-                                    let _ = ctx.event_tx.send(ChatEvent::Status {
-                                        message: "先修订已核实的问题，争议意见不授予修改权限，修订后重新核查全文".into(),
-                                    });
-                                    return Ok(Some(repair));
-                                }
+                        use article_review::Assessment;
+                        match article_review::assess(
+                            &mut finding_evidence, &step_vars, &response,
+                            framing_review.is_none() && disputed_fields.is_empty(),
+                            ckpt, digest, &mut dispute_index,
+                        ) {
+                            Err(error) => return WfOutcome::CheckpointError(error),
+                            Ok(Assessment::Checked(Some(checked))) => response = checked,
+                            Ok(Assessment::Checked(None)) => {}
+                            Ok(Assessment::Repair(repair)) => {
+                                response = repair;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: "先修订已核实的问题，争议意见不授予修改权限，修订后重新核查全文".into(),
+                                });
                             }
-                            Err(reason)
-                        });
-                        match assessment {
-                            Ok(Some(checked)) => response = checked,
-                            Ok(None) => {}
-                            Err(reason) => {
-                                // Flush before either retrying or pausing. The successor
-                                // checkpoint copies these units until review commits.
-                                if let Some(digest) = &dispute_binding {
-                                    save_progress!(ckpt.record_review_batch(dispute_index, digest.clone(), &response));
-                                    dispute_index += 1;
-                                }
+                            Ok(Assessment::Recheck(reason)) => {
                                 if attempt >= step.max_retries {
                                     return WfOutcome::review_paused(reason);
                                 }
