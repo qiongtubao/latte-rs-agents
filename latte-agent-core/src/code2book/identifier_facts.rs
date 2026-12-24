@@ -6,6 +6,7 @@ mod result_flow;
 #[derive(Debug, Default)]
 pub(super) struct Index {
     flow: Option<result_flow::Flow>,
+    parameters: BTreeMap<String, String>,
     names: BTreeMap<String, usize>,
     known: BTreeSet<String>,
 }
@@ -56,6 +57,9 @@ impl Index {
             return index;
         };
         index.flow = result_flow::Flow::derive(m, &tree, &raw);
+        if let Some(function) = return_facts::definition(&tree, &raw, &m.symbol) {
+            index.parameters = simple_parameters(function, &raw).unwrap_or_default();
+        }
         index
             .known
             .extend(tokens(&raw).filter(|s| !s.is_ascii()).map(str::to_owned));
@@ -191,9 +195,70 @@ fn one_edit(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+// A bare "type parameter" glossary key can be checked against a complete
+// signature. Do not guess about pointer depth, qualifiers, or aliases.
+fn simple_parameters(function: tree_sitter::Node<'_>, raw: &str) -> Option<BTreeMap<String, String>> {
+    let mut decl = function.child_by_field_name("declarator")?;
+    while decl.kind() == "pointer_declarator" {
+        decl = decl.child_by_field_name("declarator")?;
+    }
+    let params = decl.child_by_field_name("parameters")?;
+    let mut map = BTreeMap::new();
+    let mut cursor = params.walk();
+    for p in params.named_children(&mut cursor) {
+        if p.kind() != "parameter_declaration" || p.named_child_count() != 2 {
+            continue;
+        }
+        let ty = p.child_by_field_name("type")?;
+        let name = p.child_by_field_name("declarator")?;
+        if ty.kind() == "type_identifier" && name.kind() == "identifier"
+            && map.insert(raw[name.byte_range()].to_owned(), raw[ty.byte_range()].to_owned()).is_some()
+        {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn parameter_key(m: &Material, key: &str) -> Option<String> {
+    let (ty, name) = key.split_once(' ')?;
+    if !identifier(ty) || !identifier(name) || ty.len() < 5 {
+        return None;
+    }
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    let actual = index.parameters.get(name)?;
+    if index.names.contains_key(ty) || index.known.contains(ty) || !identifier(actual)
+        || !one_edit(ty.as_bytes(), actual.as_bytes())
+    {
+        return None;
+    }
+    Some(format!("{actual} {name}"))
+}
+
+// Only normalize a newly generated glossary. Never overwrite another entry
+// or silently rename a field in a scoped repair.
+pub(super) fn bind_parameters(m: &Material, terms: &mut BTreeMap<String, String>) {
+    let mut corrections = BTreeMap::new();
+    for key in terms.keys() {
+        if let Some(actual) = parameter_key(m, key) {
+            if !terms.contains_key(&actual) {
+                corrections.entry(actual).and_modify(|old| *old = None).or_insert(Some(key.clone()));
+            }
+        }
+    }
+    for (actual, old) in corrections {
+        if let Some(meaning) = old.and_then(|key| terms.remove(&key)) {
+            terms.insert(actual, meaning);
+        }
+    }
+}
+
 // A dotted glossary key is a single literal name. Use only a unique
 // spelling from the verification plan, never infer a namespace from C fields.
 pub(super) fn glossary_key(m: &Material, key: &str) -> Option<String> {
+    if let Some(actual) = parameter_key(m, key) {
+        return Some(format!("术语键 {key} 与函数 {} 的形参声明 {actual} 不一致，请改名或删除重复项。", m.symbol));
+    }
     let (prefix, rest) = key.split_once('.')?;
     if prefix.len() < 4 || rest.len() < 4 || !key.split('.').all(identifier) {
         return None;
@@ -308,6 +373,28 @@ mod tests {
             "    flush_buffer(buffer); }".into(),
         ];
         m
+    }
+
+    #[test]
+    fn glossary_binds_only_unambiguous_simple_parameter_declarations() {
+        let mut m = fixture();
+        m.code = vec!["void *alloc(index_t slot, index_t *other, size_t count) { return 0; }".into()];
+        let mut terms = BTreeMap::from([("imdex_t slot".to_owned(), "编号".to_owned())]);
+        assert!(glossary_key(&m, "imdex_t slot").unwrap().contains("index_t slot"));
+        bind_parameters(&m, &mut terms);
+        assert_eq!(terms["index_t slot"], "编号");
+        for key in ["index_t slot", "imdex_t other", "imdex_t / slot", "imdex_t unknown", "size_t slot"] {
+            assert!(glossary_key(&m, key).is_none(), "{key}");
+        }
+        terms.insert("imdex_t slot".into(), "另一条".into());
+        let before = terms.clone();
+        bind_parameters(&m, &mut terms);
+        assert_eq!(terms, before);
+        terms.remove("index_t slot");
+        terms.insert("indexx_t slot".into(), "第三条".into());
+        let before = terms.clone();
+        bind_parameters(&m, &mut terms);
+        assert_eq!(terms, before);
     }
 
     #[test]

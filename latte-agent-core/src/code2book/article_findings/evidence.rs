@@ -189,7 +189,13 @@ fn pinned_column<'a>(column: &'a str, material: &Value) -> Option<&'a str> {
 // Reviewers see numbered source, while the snapshot stores plain lines.
 // A location is a constraint: never strip it and search elsewhere.
 fn numbered_source<'a>(anchor: &'a str, material: &Value) -> Option<&'a str> {
-    let (number, text) = anchor.split_once([':', '\t'])?;
+    let qualified = material["source_path"].as_str()
+        .and_then(|path| anchor.strip_prefix(path))
+        .and_then(|tail| tail.strip_prefix(':'));
+    let (number, text) = match qualified {
+        Some(tail) => tail.split_once([':', ' ', '\t'])?,
+        None => anchor.split_once([':', '\t'])?,
+    };
     if !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -223,6 +229,14 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     };
     if anchor.starts_with(source_span::PREFIX) {
         return source_span::verify(material, &f.target, anchor);
+    }
+    // A qualified file location cannot fall through to a nested quote
+    // or a matching string elsewhere in the draft when the location fails.
+    if anchor.split_once(':').is_some_and(|(path, rest)| {
+        (path.contains('/') || path.contains('.') || material["source_path"].as_str() == Some(path))
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+    }) {
+        return numbered_source(anchor, material).is_some_and(|text| Some(text) != cited);
     }
     // GAP may locate the omission in the draft before citing a source.
     // Only skip a verified target quote, never an arbitrary failed citation.
@@ -504,7 +518,7 @@ mod tests {
 
     #[test]
     fn numbered_citation_requires_the_entire_line_at_the_claimed_offset() {
-        let material = json!({"start_line":228, "code":["foo();", "\tfree(x);"]});
+        let material = json!({"source_path":"src/a.c", "start_line":228, "code":["foo();", "\tfree(x);"]});
         let draft = json!({"explanation":"根据当前分支"});
         let accepts = |anchor: &str| supported(&Finding {
             target: "explanation".into(),
@@ -512,7 +526,10 @@ mod tests {
         }, &material, &draft);
         assert!(accepts("229:\tfree(x);"));
         assert!(accepts("229\tfree(x);"));
-        for bad in ["227:free(x);", "228:free(x);", "230:free(x);",
+        assert!(accepts("src/a.c:229 \tfree(x);"));
+        assert!(accepts("src/a.c:229: free(x);"));
+        for bad in ["wrong.c:229 `free(x);`", "src/a.c:228 `free(x);`", "other/a.c:229 free(x);", "src/a.c:228 free(x);", "src/a.c:229 free(y);",
+                    "227:free(x);", "228:free(x);", "230:free(x);",
                     "229:free(y);", "229:free", "229:free(x); foo();"] {
             assert!(!accepts(bad), "{bad}");
         }

@@ -17464,7 +17464,7 @@ async fn run_workflow_serial(
                             "\n\n上次大纲修订未完成，诊断信息仅供排错：{}。仍按本轮待修范围和原草稿提交完整修订补丁，不要扩大范围。",
                             serde_json::json!(output_excerpt(&failure.reason, 1500)),
                         ));
-                    } else {
+                    } else if !article_review::uses_bound_feedback(&wf.name, step) {
                         clean_prompt =
                             format!("{clean_prompt}\n\n{}", resume_failure_feedback(&failure));
                     }
@@ -17521,8 +17521,7 @@ async fn run_workflow_serial(
                 let mut disputed_fields = std::collections::BTreeMap::new();
                 let mut finding_evidence = crate::code2book::article_findings::evidence::EvidenceReview::for_template(&step.task, framing_review.is_some());
                 let mut dispute_index = 0;
-                let dispute_binding = (wf.name == crate::code2book::ARTICLE_WORKFLOW
-                    && step.output_key.as_deref() == Some("article_review"))
+                let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
                     .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
                 let review_material = dispute_binding.as_ref()
                     .and_then(|_| step_vars.get("material"))
@@ -19471,7 +19470,7 @@ async fn run_dag_step(
         let targeted_resume = inp.resume_failure.as_ref().is_some_and(|failure| {
             resume_failure_targets(failure, &step.id, &speaker, speaker_index == 0)
         });
-        let base_prompt = if targeted_resume {
+        let base_prompt = if targeted_resume && !article_review::uses_bound_feedback(&inp.wf.name, step) {
             format!(
                 "{base_prompt}\n\n{}",
                 resume_failure_feedback(inp.resume_failure.as_ref().expect("resume failure"))

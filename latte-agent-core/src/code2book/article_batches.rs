@@ -809,6 +809,9 @@ impl Batch {
     }
 
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
+        if self.sentence.is_none() {
+            identifier_facts::bind_parameters(&self.material, &mut body.terms);
+        }
         ShiftTerm::bind(&self.material, &mut body.terms);
         self.bind_check(&mut body.self_check, &mut body.answer);
         body.validate(&self.material, self.example.as_ref())?;
@@ -892,6 +895,9 @@ impl Batch {
                 self_check: prose.self_check,
                 answer: prose.answer,
             };
+            if self.sentence.is_none() {
+                identifier_facts::bind_parameters(&self.material, &mut draft.terms);
+            }
             ShiftTerm::bind(&self.material, &mut draft.terms);
             self.bind_check(&mut draft.self_check, &mut draft.answer);
             article_contract::check_submission(&draft, &self.material).map_err(article_repair::Failure::batch_rejection)?;

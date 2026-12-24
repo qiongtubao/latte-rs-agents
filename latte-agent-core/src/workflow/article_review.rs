@@ -4,6 +4,13 @@
 use super::*;
 use crate::code2book::article_findings::evidence::{EvidenceReview, FORMAT};
 
+// A review failure can quote a field from a draft repaired during resume.
+// Only replay evidence bound to the current snapshot, not free-form step errors.
+pub(super) fn uses_bound_feedback(workflow: &str, step: &WorkflowStepDef) -> bool {
+    workflow == crate::code2book::ARTICLE_WORKFLOW
+        && step.output_key.as_deref() == Some("article_review")
+}
+
 pub(super) fn binding(
     topic: &str,
     step: &str,
@@ -97,6 +104,18 @@ mod tests {
 
     fn mixed() -> String {
         normalize("VERDICT: REJECT\nFIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放\nFIX: recap | [GAP]「材料里没有的文字」缺少条件").unwrap()
+    }
+
+    #[test]
+    fn only_article_review_replaces_generic_retry_text_with_bound_feedback() {
+        let wf: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        for step in &wf.steps {
+            assert_eq!(uses_bound_feedback(&wf.name, step), step.id == "review");
+            assert!(!uses_bound_feedback("custom", step));
+        }
     }
 
     #[test]
