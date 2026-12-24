@@ -6278,6 +6278,9 @@ fn check_paragraph(
     if let Some(reason) = argument_paths::boolean::conflict(material, text) {
         failures.add(field, reason);
     }
+    if let Some(reason) = article_contract::request::conflict(material, field, text) {
+        failures.add(field, reason);
+    }
     if material.experiment.is_none() && field != "self_check" {
         if let Some(mark) = measurement_claim(text) {
             failures.add(field, format!(
@@ -6690,6 +6693,9 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(request) = article_contract::request::derive(&material) {
+        facts.insert("primary_request", json!(request));
+    }
     if let Some(address) = address::derive(&material) {
         facts.insert("address_calculation", json!(address));
     }

@@ -1,6 +1,7 @@
 //! Derive the writer and reviewer's obligations from the same pinned inputs.
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
+pub(super) mod request;
 
 // A result chapter can compare planned observations without waiting for
 // draft articles. This is pinned outline data, never a runtime trace.
@@ -293,6 +294,11 @@ impl<'a> ArticleContract<'a> {
         ]);
         if facts.contains_key("field_evidence") {
             evidence.insert("terms", evidence["explanation"].clone());
+        }
+        if facts.contains_key("primary_request") {
+            for field in ["introduction", "explanation", "recap", "example_reason"] {
+                evidence.entry(field).or_default().push("primary_request");
+            }
         }
         if m.experiment.is_some() {
             evidence.insert("example_input", vec!["experiment.input"]);

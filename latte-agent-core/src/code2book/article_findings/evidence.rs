@@ -342,7 +342,7 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
 
 // A valid citation proves what the reviewer read, not what the writer
 // should change. Never treat the criticized quotation as the replacement.
-fn proposal_conflict(m: &Material, reason: &str) -> Option<String> {
+fn proposal_conflict(m: &Material, target: &str, reason: &str) -> Option<String> {
     let (_, advice) = reason.rsplit_once("建议")?;
     // In "建议将 X 改为 Y", X is precisely what the reviewer rejects.
     let proposal = ["改为", "改成", "替换为", "写成"]
@@ -354,8 +354,12 @@ fn proposal_conflict(m: &Material, reason: &str) -> Option<String> {
             (!["删除", "移除", "去掉"].iter().any(|verb| text.starts_with(verb))).then_some(text)
         })?;
     let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
-    identifier_facts::result_conflict(m, replacement)
-        .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, proposal))
+    article_contract::request::conflict(m, target, replacement)
+        .or_else(|| {
+            identifier_facts::result_conflict(m, replacement)
+                .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, proposal))
+                .map(|reason| format!("审阅建议与返回路径冲突：{reason}"))
+        })
 }
 
 // Replayed repairs can reach the writer without a new reviewer turn.
@@ -363,7 +367,7 @@ pub(in crate::code2book) fn repair_conflict(m: &Material, raw: &str) -> Option<S
     if !raw.contains("建议") {
         return None;
     }
-    parse(raw)?.iter().find_map(|f| proposal_conflict(m, &f.reason))
+    parse(raw)?.iter().find_map(|f| proposal_conflict(m, &f.target, &f.reason))
 }
 
 #[derive(Default)]
@@ -458,8 +462,8 @@ impl EvidenceReview {
                 continue;
             }
             locate_prose(&mut f, &draft);
-            if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &f.reason)) {
-                missing.push(json!([f.target, "审阅建议与返回路径冲突", reason]));
+            if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &f.target, &f.reason)) {
+                missing.push(json!([f.target, reason]));
             } else if let Some(reason) = formula
                 .as_ref()
                 .and_then(|calc| calc.review_conflict(&f.reason))

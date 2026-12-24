@@ -62,6 +62,9 @@ fn entries(m: &Value) -> Vec<Entry> {
             add(key, key.into(), value);
         }
     }
+    if m["primary_request"].is_object() {
+        add("primary_request", "primary_request".into(), &m["primary_request"]);
+    }
     let origin = "calculation_origins";
     let facts = &m[origin];
     for key in ["field_access", "producers"] {
