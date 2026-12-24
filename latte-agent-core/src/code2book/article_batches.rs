@@ -20,6 +20,9 @@ pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
 }
 
 fn local_note(m: &Material, line: usize) -> Option<String> {
+    if let Some(note) = calculation_steps::context::return_note(m, line) {
+        return Some(note);
+    }
     m.local_facts
         .get(&line)
         .map(|fact| fact.note())
@@ -56,6 +59,7 @@ pub(super) struct Example {
 pub(super) enum ExampleBasis {
     Address(address::Address),
     Calculation(Value),
+    Decision(Value),
 }
 
 pub(super) struct GeneratedExample {
@@ -75,6 +79,12 @@ pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
                 example_reason,
             },
             basis: ExampleBasis::Address(address),
+        });
+    }
+    if let Some((example_result, example_reason, proof)) = calculation_steps::context::prediction(m) {
+        return Some(GeneratedExample {
+            example: Example { example_input: coverage.condition.clone(), example_result, example_reason },
+            basis: ExampleBasis::Decision(proof),
         });
     }
     let calc = calculation::derive(m)?;
@@ -407,6 +417,9 @@ fn signatures_for(
     }
     if let Some(joins) = payload["calculation_steps"][0]["definition"].get("join_notes") {
         policy.push_str(&compact(joins)?);
+    }
+    if let Some(decisions) = payload["calculation_steps"][0]["definition"].get("decisions") {
+        policy.push_str(&compact(decisions)?);
     }
     let notes = publication::sha256(
         compact(&(

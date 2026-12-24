@@ -172,6 +172,10 @@ impl ArticleContract<'_> {
             ExampleBasis::Address(facts) => {
                 ("address_calculation", "address_calculation", json!(facts))
             }
+            ExampleBasis::Decision(proof) => {
+                if !matching_input { return ExampleOwnership::default(); }
+                ("calculation_steps", "coverage.condition", proof)
+            }
             ExampleBasis::Calculation(proof) => {
                 ("calculation_evidence", "coverage.condition", proof)
             }
