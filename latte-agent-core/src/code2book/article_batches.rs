@@ -20,7 +20,7 @@ pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
 }
 
 fn local_note(m: &Material, line: usize) -> Option<String> {
-    if let Some(note) = calculation_steps::context::return_note(m, line) {
+    if let Some(note) = calculation_steps::context::decision_note(m, line) {
         return Some(note);
     }
     m.local_facts
@@ -758,6 +758,11 @@ impl Batch {
             let (input, result, _) = facts.example(&coverage.condition);
             return (example.example_input == input && example.example_result == result)
                 .then(|| facts.boundary());
+        }
+        if let Some(check) = calculation_steps::context::exercise(
+            &self.material, &example.example_input, &example.example_result,
+        ) {
+            return Some(check);
         }
         let calc = calculation::derive(&self.material)?;
         let generated = calc.example(coverage)?;

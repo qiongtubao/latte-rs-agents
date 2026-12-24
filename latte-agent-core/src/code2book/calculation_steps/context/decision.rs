@@ -2,13 +2,72 @@
 //! Passing an address alone never proves that the callee writes it.
 use super::*;
 
+// The old receipt stored only the flag value that caused the return.
+// Keep it round-trippable; it cannot tell us which operator was written.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Predicate {
+    ReturnWhen(bool),
+    Equals(bool),
+    NotEquals(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Return,
+    FallThrough,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Case {
+    flag_value: bool,
+    condition: bool,
+    action: Action,
+}
+
+impl Predicate {
+    fn evaluate(self, flag_value: bool) -> Case {
+        let condition = match self {
+            Self::Equals(rhs) | Self::ReturnWhen(rhs) => flag_value == rhs,
+            Self::NotEquals(rhs) => flag_value != rhs,
+        };
+        Case {
+            flag_value,
+            condition,
+            action: if condition {
+                Action::Return
+            } else {
+                Action::FallThrough
+            },
+        }
+    }
+
+    fn expression(self, flag: &str) -> Option<String> {
+        match self {
+            Self::Equals(rhs) => Some(format!("{flag} == {rhs}")),
+            Self::NotEquals(rhs) => Some(format!("{flag} != {rhs}")),
+            Self::ReturnWhen(_) => None,
+        }
+    }
+
+    fn cases(self) -> [Case; 2] {
+        [self.evaluate(false), self.evaluate(true)]
+    }
+
+    fn return_when(self) -> bool {
+        self.evaluate(true).action == Action::Return
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Decision {
     callee: String,
     call_line: usize,
     flag: String,
     guard_line: usize,
-    return_when: bool,
+    #[serde(flatten)]
+    predicate: Predicate,
     return_line: usize,
     returned: String,
 }
@@ -32,9 +91,10 @@ pub(super) fn extract(raw: &str, guard: Node<'_>, source: &Source) -> Option<Dec
     let flag = named(raw, condition.child_by_field_name("left")?)?;
     let literal = &raw[condition.child_by_field_name("right")?.byte_range()];
     let op = &raw[condition.child_by_field_name("operator")?.byte_range()];
-    let return_when = match (op, literal) {
-        ("==", "true") | ("!=", "false") => true,
-        ("==", "false") | ("!=", "true") => false,
+    let rhs = literal.parse::<bool>().ok()?;
+    let predicate = match op {
+        "==" => Predicate::Equals(rhs),
+        "!=" => Predicate::NotEquals(rhs),
         _ => return None,
     };
     let mut exit = guard.child_by_field_name("consequence")?;
@@ -100,7 +160,7 @@ pub(super) fn extract(raw: &str, guard: Node<'_>, source: &Source) -> Option<Dec
         call_line,
         flag,
         guard_line: guard.start_position().row + 1,
-        return_when,
+        predicate,
         return_line: exit.start_position().row + 1,
         returned: raw[value.byte_range()].to_owned(),
     })
@@ -123,15 +183,27 @@ impl Decision {
     }
 }
 
-pub(in crate::code2book) fn return_note(m: &Material, line: usize) -> Option<String> {
+pub(in crate::code2book) fn decision_note(m: &Material, line: usize) -> Option<String> {
     let d = selected(m)?;
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
+    if d.guard_line == line {
+        let expression = d.predicate.expression(&d.flag)?;
+        let compact: String = source.split_whitespace().collect();
+        let header = format!("if({})", expression.replace(' ', ""));
+        if compact != header && compact != format!("{header}{{") {
+            return None;
+        }
+        return Some(format!("这里判断 {expression}。{}", d.outcomes()));
+    }
     if d.return_line != line || source.trim() != format!("return {};", d.returned) {
         return None;
     }
     Some(format!(
         "第 {} 行检查的 {} 为 {} 时，当前函数在这里直接返回 {}，后面的语句不再执行。",
-        d.guard_line, d.flag, d.return_when, d.returned
+        d.guard_line,
+        d.flag,
+        d.predicate.return_when(),
+        d.returned
     ))
 }
 
@@ -147,27 +219,78 @@ fn selected(m: &Material) -> Option<&Decision> {
 }
 
 impl Decision {
+    // Parse only explicitly attributed claims. The action and truth value
+    // are evaluated by the same predicate used for generated notes.
+    fn contradicts_case(&self, plain: &str) -> bool {
+        static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)为(true|false|真|假)时[，,]?(?:该)?(?:(?:条件|判断)(不?成立)|(跳过|执行)第([0-9]+)行|第([0-9]+)行(?:直接)?返回)").unwrap()
+        });
+        CLAIM.captures_iter(plain).any(|c| {
+            if c[1] != self.flag {
+                return false;
+            }
+            let row = self.predicate.evaluate(matches!(&c[2], "true" | "真"));
+            if let Some(state) = c.get(3) {
+                return row.condition != (state.as_str() == "成立");
+            }
+            let line = c
+                .get(5)
+                .or_else(|| c.get(6))
+                .and_then(|n| n.as_str().parse::<usize>().ok());
+            let action = if c.get(4).is_some_and(|s| s.as_str() == "跳过") {
+                Action::FallThrough
+            } else {
+                Action::Return
+            };
+            line == Some(self.return_line) && action != row.action
+        })
+    }
+
     // When the predicate inverts the flag, a bare "为真" after the
     // comparison has two possible antecedents with opposite outcomes.
     fn ambiguous_comparison(&self, plain: &str) -> bool {
-        if self.return_when {
+        if self.predicate.return_when() {
             return false;
         }
         static GUARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)(?:==false|!=true)[)）]?(?:判断)?[：:，,]为(?:真|假|true|false)").unwrap()
+            regex::Regex::new(r"(?:([a-zA-Z_][a-zA-Z_0-9]*)|第([0-9]+)行(?:用|判断)?)(?:==false|!=true)[)）]?(?:判断|显式比较)?[：:，,](?:为(?:真|假|true|false)|(?:true|false)(?:就|则|时))").unwrap()
         });
-        GUARD.captures_iter(plain).any(|c| c[1] == self.flag)
+        GUARD.captures_iter(plain).any(|c| {
+            c.get(1).is_some_and(|id| id.as_str() == self.flag)
+                || c.get(2).and_then(|n| n.as_str().parse::<usize>().ok()) == Some(self.guard_line)
+        })
+    }
+
+    fn outcomes(&self) -> String {
+        self.predicate
+            .cases()
+            .map(|case| {
+                let value = case.flag_value;
+                let flag = &self.flag;
+                let line = self.return_line;
+                match case.action {
+                    Action::Return => format!(
+                        "{flag} 为 {value} 时，条件成立，第 {line} 行返回 {}。",
+                        self.returned
+                    ),
+                    Action::FallThrough => {
+                        format!("{flag} 为 {value} 时，条件不成立，跳过第 {line} 行。")
+                    }
+                }
+            })
+            .join("")
     }
 
     fn result(&self) -> String {
         let Self {
             flag,
             guard_line,
-            return_when,
+            predicate,
             return_line,
             returned,
             ..
         } = self;
+        let return_when = predicate.return_when();
         let other = !return_when;
         format!("若执行到第 {guard_line} 行，按此时的 {flag} 分两种情况。值为 {return_when} 时，第 {return_line} 行返回 {returned}；值为 {other} 时，跳过这条返回语句，继续执行。")
     }
@@ -184,7 +307,35 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
         ..
     } = d;
     let reason = format!("第 {call_line} 行调用 {callee}，传入的是 {flag} 的地址。调用返回后，第 {guard_line} 行检查 {flag}。要区分两条路径，需记录此时的值，再核对是否执行第 {return_line} 行的返回语句。这里推演两种结果，并未实测该标志的值。");
-    Some((d.result(), reason, json!(d)))
+    let mut proof = json!(d);
+    proof["cases"] = json!(d.predicate.cases());
+    Some((d.result(), reason, proof))
+}
+
+pub(in crate::code2book) fn exercise(
+    m: &Material,
+    input: &str,
+    result: &str,
+) -> Option<(String, String)> {
+    let d = selected(m)?;
+    let expression = d.predicate.expression(&d.flag)?;
+    if input != m.coverage.as_ref()?.condition || result != d.result() {
+        return None;
+    }
+    let skipped = d
+        .predicate
+        .cases()
+        .into_iter()
+        .find(|row| row.action == Action::FallThrough)?;
+    let question = format!(
+        "假设已执行第 {} 行的判断，却跳过了第 {} 行的返回语句。此时 {} 的值是什么？",
+        d.guard_line, d.return_line, d.flag
+    );
+    let answer = format!(
+        "跳过返回语句，说明条件 {expression} 的结果是 {}。由此反推，{} 的值是 {}。",
+        skipped.condition, d.flag, skipped.flag_value
+    );
+    Some((question, answer))
 }
 
 // Scope claims concern the whole example, not a local walkthrough of
@@ -207,6 +358,13 @@ pub(in crate::code2book) fn scope_conflict(
             continue;
         }
         let plain = sentence.replace([' ', '\t', '`'], "");
+        if d.contradicts_case(&plain) {
+            return Some(format!(
+                "标志值与第 {} 行的条件或返回路径不符。{}",
+                d.guard_line,
+                d.outcomes()
+            ));
+        }
         if d.ambiguous_comparison(&plain) {
             return Some(format!(
                 "第 {} 行的条件与 {} 的真假相反。请指明是条件成立还是标志为真。{} 为 false 时才执行第 {} 行的返回语句。",
@@ -235,7 +393,7 @@ pub(in crate::code2book) fn scope_conflict(
         });
         if (one_value && assigned) || matches!(claim, "一种情况" | "一条路径" | "一个分支")
         {
-            return Some(format!("主示例同时推演了 {} 为 true 和 false 的路径。第 {} 行的条件在该标志为 {} 时成立，第 {} 行返回 {}。若只讲其中一条路径，请限定为该分支，保留主示例的两种结果。",d.flag,d.guard_line,d.return_when,d.return_line,d.returned));
+            return Some(format!("主示例同时推演了 {} 为 true 和 false 的路径。第 {} 行的条件在该标志为 {} 时成立，第 {} 行返回 {}。若只讲其中一条路径，请限定为该分支，保留主示例的两种结果。",d.flag,d.guard_line,d.predicate.return_when(),d.return_line,d.returned));
         }
     }
     None
@@ -267,6 +425,63 @@ mod tests {
     }
 
     #[test]
+    fn comparison_cases_and_exercises_follow_both_operands() {
+        for (expr, returns) in [
+            ("== false", false),
+            ("!= true", false),
+            ("== true", true),
+            ("!= false", true),
+        ] {
+            let m = material(&RAW.replace("== false", expr));
+            let (result, _, proof) = prediction(&m).unwrap();
+            let input = &m.coverage.as_ref().unwrap().condition;
+            let (question, answer) = exercise(&m, input, &result).unwrap();
+            let mut draft = json!({"example_input": input,"example_result":result,"self_check":question,"answer":answer});
+            let locked = |v: &Value| {
+                article_contract::ArticleContract::example_conflict(&m, v, &["answer".into()])
+            };
+            assert!(locked(&draft).is_some());
+            draft["answer"] = json!("手工修改的答案");
+            assert!(locked(&draft).is_none());
+            assert!(scope_conflict(&m, input, &result, &answer).is_none());
+            assert!(question.contains("跳过了第 6 行"));
+            assert!(answer.contains(expr));
+            assert!(answer.ends_with(&format!("ready 的值是 {}。", !returns)));
+            let note = decision_note(&m, 5).unwrap();
+            assert!(exercise(&m, "输入已变", &result).is_none());
+            assert!(exercise(&m, input, "另一个结果").is_none());
+            for (i, flag) in [false, true].into_iter().enumerate() {
+                let row = &proof["cases"][i];
+                assert_eq!(row["flag_value"], flag);
+                assert_eq!(row["condition"], flag == returns);
+                assert_eq!(
+                    row["action"],
+                    if flag == returns {
+                        "return"
+                    } else {
+                        "fall_through"
+                    }
+                );
+                let condition = if flag == returns {
+                    "成立"
+                } else {
+                    "不成立"
+                };
+                assert!(note.contains(&format!("ready 为 {flag} 时，条件{condition}")));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_guards_keep_their_receipt_without_guessing_an_operator() {
+        let raw = r#"{"callee":"load","call_line":4,"flag":"ready","guard_line":5,"return_when":false,"return_line":6,"returned":"0"}"#;
+        let old: Decision = decode(raw).unwrap();
+        assert_eq!(compact(&old).unwrap(), raw);
+        assert!(old.predicate.expression("ready").is_none());
+        assert_eq!(old.predicate.evaluate(false).action, Action::Return);
+    }
+
+    #[test]
     fn only_a_bound_example_owns_the_two_paths_and_the_repair_is_local() {
         let m = material(RAW);
         let e = json!(article_batches::generated_example(&m).unwrap().example);
@@ -279,11 +494,19 @@ mod tests {
             "本例只包含一条路径。",
             "第 5 行用 ready == false 判断：为假说明已经处理过，为真说明成功。",
             "检查 ready != true，为 true 时返回。",
+            "第 5 行用 == false 显式比较：false 就 return 0。",
+            "ready 为 true 时，条件成立。",
+            "ready 为 false 时，跳过第 6 行。",
+            "ready 为 true 时，第 6 行直接返回 0。",
         ] {
             assert!(scope_conflict(&m, input, result, text).is_some(), "{text}");
         }
         for text in [
             "这里仅分析 ready 为 true 的分支。",
+            "第 15 行用 == false 显式比较：false 就 return 0。",
+            "ready 为 false 时，条件成立。",
+            "ready 为 true 时，跳过第 6 行。",
+            "ready 为 true 时，第 8 行返回 value。",
             "检查 ready == false：条件成立时返回，否则继续。",
             "检查 ready == false，标志为 true 时继续。",
             "检查 other_ready == false，为真时返回。",
@@ -329,7 +552,9 @@ mod tests {
         assert!(note.contains("ready 为 false") && note.contains("直接返回 0"));
         assert!(article_contract::note_error(&replay, 6, &note).is_none());
         assert!(article_contract::note_error(&replay, 6, "继续使用返回对象。").is_some());
-        assert!(return_note(&replay, 5).is_none());
+        let guard = decision_note(&replay, 5).unwrap();
+        assert!(guard.contains("ready == false") && guard.contains("ready 为 true 时，条件不成立"));
+        assert!(article_contract::note_error(&replay, 5, &guard).is_none());
         let generated = article_batches::generated_example(&replay).unwrap();
         let draft = json!(generated.example);
         let text = draft["example_result"].as_str().unwrap();

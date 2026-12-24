@@ -219,6 +219,15 @@ impl ArticleContract<'_> {
         draft: &Value,
         fields: &[String],
     ) -> Option<String> {
+        if fields.iter().any(|f| matches!(f.as_str(), "self_check" | "answer")) {
+            if let Some((question, answer)) = calculation_steps::context::exercise(
+                m, draft["example_input"].as_str()?, draft["example_result"].as_str()?,
+            ) {
+                if draft["self_check"] == question && draft["answer"] == answer {
+                    return Some("自测与答案由固定源码的布尔条件共同生成，请核对条件与动作，解释性修订请定位到正文。".into());
+                }
+            }
+        }
         if !fields
             .iter()
             .any(|f| matches!(f.as_str(), "example_input" | "example_result"))
