@@ -8,6 +8,17 @@ pub(super) struct Call {
     requires: Outcomes,
     callee: String,
     returns: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
+}
+
+impl Call {
+    pub(super) fn omit_details(&mut self) {
+        self.end = None;
+        self.arguments = None;
+    }
 }
 
 pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<String> {
@@ -30,8 +41,12 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     } else {
         ""
     };
+    let site = call
+        .end
+        .map_or_else(|| "本行".to_owned(), |end| format!("第 {line} 至 {end} 行"));
+    let args = call.arguments.as_deref().unwrap_or_default();
     Some(format!(
-        "执行到本行之前，{history}。本行调用 {}{exit}。",
+        "执行到本行之前，{history}。{site}调用 {}{args}{exit}。",
         call.callee
     ))
 }
@@ -177,13 +192,16 @@ impl Scan<'_> {
                     && n.end_position().row < self.source.end
                     && facts.values().any(|taken| !taken)
                 {
-                    if let Some(callee) = self.direct_call(n) {
+                    if let Some((callee, arguments)) = self.direct_call(n) {
+                        let end = n.end_position().row + 1;
                         self.calls.insert(
                             line,
                             Call {
                                 requires: facts.clone(),
                                 callee,
                                 returns,
+                                end: (end > line).then_some(end),
+                                arguments,
                             },
                         );
                     }
@@ -198,7 +216,7 @@ impl Scan<'_> {
         Ok(Some(facts))
     }
 
-    fn direct_call(&self, n: Node<'_>) -> Option<String> {
+    fn direct_call(&self, n: Node<'_>) -> Option<(String, Option<String>)> {
         if !self.raw[..n.start_byte()]
             .rsplit('\n')
             .next()?
@@ -223,7 +241,31 @@ impl Scan<'_> {
         {
             return None;
         }
-        fragment(self.raw, name)
+        let args = if n.end_position().row > n.start_position().row {
+            self.simple_arguments(*call)
+        } else {
+            None
+        };
+        Some((fragment(self.raw, name)?, args))
+    }
+
+    // Only copy complete, short argument lists. Ignore comments between
+    // arguments, but never split nested expressions at textual commas.
+    fn simple_arguments(&self, call: Node<'_>) -> Option<String> {
+        let list = call.child_by_field_name("arguments")?;
+        let mut args = Vec::new();
+        for arg in argument_paths::children(list)? {
+            let text = fragment(self.raw, arg)?;
+            if !text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_(), &*".contains(c))
+            {
+                return None;
+            }
+            args.push(text);
+        }
+        let text = format!("({})", args.join(", "));
+        (text.len() <= 120).then_some(text)
     }
 }
 
@@ -265,7 +307,7 @@ mod tests {
 }",
         );
         let fallback = review_calls::call_note(&m, 6).unwrap();
-        assert_eq!(fallback,"执行到本行之前，第 2 行的条件成立，第 3 行的条件未成立，第 4 行的条件成立。本行调用 fallback，并将调用结果直接返回。");
+        assert_eq!(fallback,"执行到本行之前，第 2 行的条件成立，第 3 行的条件未成立，第 4 行的条件成立。第 6 至 7 行调用 fallback(n)，并将调用结果直接返回。");
         let clean = review_calls::call_note(&m, 9).unwrap();
         assert!(clean.contains("第 4 行的条件未成立。本行调用 clean。"));
         for (line, note) in [(6, fallback), (9, clean)] {
@@ -279,6 +321,33 @@ mod tests {
         }
         assert!(path_note(&m, 7).is_none());
         assert!(path_note(&m, 11).is_none());
+    }
+
+    #[test]
+    fn multiline_arguments_preserve_nested_calls_and_skip_comments() {
+        let raw = "int choose(int n) {
+ if (!n) return 0;
+ clean(pair(n, n), n,
+  /* enabled */ true);
+ return n;
+}";
+        let mut m = material(raw);
+        let note = path_note(&m, 3).unwrap();
+        assert!(
+            note.contains("第 3 至 4 行调用 clean(pair(n, n), n, true)"),
+            "{note}"
+        );
+        assert_eq!(article_contract::note_error(&m, 3, &note), None);
+        let call = m.calculation_steps[0]
+            .definition
+            .as_mut()
+            .unwrap()
+            .paths
+            .get_mut(&3)
+            .unwrap();
+        call.omit_details();
+        let old: Material = decode(&compact(&m).unwrap()).unwrap();
+        assert!(path_note(&old, 3).unwrap().ends_with("本行调用 clean。"));
     }
 
     #[test]

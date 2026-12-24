@@ -91,6 +91,15 @@ pub(in crate::code2book) fn include(raw: &str, source: &Source, m: &mut Material
         return;
     }
     if let Some(scope) = &mut m.calculation_steps[0].definition {
+        // Preserve the branch proof before spending space on call details.
+        for call in scope.paths.values_mut() {
+            call.omit_details();
+        }
+    }
+    if fits(m) {
+        return;
+    }
+    if let Some(scope) = &mut m.calculation_steps[0].definition {
         scope.paths.clear();
     }
     if fits(m) {
