@@ -487,7 +487,9 @@ pub(super) fn call_note(m: &Material, line: usize) -> Option<String> {
 
 pub(super) fn base_call_note(m: &Material, line: usize) -> Option<String> {
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
-    if let Some(note) = array_argument(m, line) {
+    if let Some(note) = calculation_steps::context::join_note(m, line)
+        .or_else(|| array_argument(m, line))
+    {
         return Some(note);
     }
     let facts = if source.contains('=') || source.contains("uintptr_t") {

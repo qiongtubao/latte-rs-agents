@@ -7,6 +7,8 @@ pub(super) struct Scope {
     pub(super) start: usize,
     pub(super) end: usize,
     returns: Vec<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    join_notes: BTreeMap<usize, String>,
 }
 
 // Reject only an explicit claim about the statement itself. A final return
@@ -70,7 +72,13 @@ pub(in crate::code2book) fn include(raw: &str, source: &Source, m: &mut Material
     };
     m.calculation_steps.insert(0, guide);
     if compact(&m.calculation_steps).map_or(true, |s| s.len() > 4096) {
-        m.calculation_steps.remove(0);
+        // Preserve the original trace when optional annotations exceed the budget.
+        if let Some(scope) = &mut m.calculation_steps[0].definition {
+            scope.join_notes.clear();
+        }
+        if compact(&m.calculation_steps).map_or(true, |s| s.len() > 4096) {
+            m.calculation_steps.remove(0);
+        }
     }
 }
 
@@ -81,6 +89,81 @@ fn fragment(raw: &str, n: Node<'_>) -> Option<String> {
         return None;
     }
     Some(text.lines().map(str::trim).collect::<Vec<_>>().join(" "))
+}
+
+pub(in crate::code2book) fn join_note(m: &Material, line: usize) -> Option<String> {
+    let guide = m.calculation_steps.first()?;
+    if guide.function != m.symbol {
+        return None;
+    }
+    guide.definition.as_ref()?.join_notes.get(&line).cloned()
+}
+
+// A lexical join, not a proof of runtime reachability. Only follow siblings
+// in the same compound statement. Calls may still fail or never return.
+fn join(raw: &str, node: Node<'_>) -> Option<String> {
+    if node.parent()?.kind() != "compound_statement"
+        || node.child_by_field_name("alternative").is_some()
+    {
+        return None;
+    }
+    let body = node.child_by_field_name("consequence")?;
+    let row = node.start_position().row;
+    if body.kind() != "compound_statement"
+        || body.start_position().row != row
+        || !raw[..node.start_byte()]
+            .rsplit('\n')
+            .next()?
+            .trim()
+            .is_empty()
+    {
+        return None;
+    }
+    let children = argument_paths::children(body)?;
+    if !children.iter().all(|n| {
+        matches!(
+            n.kind(),
+            "expression_statement" | "declaration" | "return_statement"
+        )
+    }) {
+        return None;
+    }
+    let start = children.first()?.start_position().row + 1;
+    let end = children.last()?.end_position().row + 1;
+    if start <= row + 1 || end >= body.end_position().row + 1 {
+        return None;
+    }
+    let condition = fragment(raw, node.child_by_field_name("condition")?)?;
+    let mut prev = node.prev_named_sibling()?;
+    while matches!(
+        prev.kind(),
+        "expression_statement" | "declaration" | "comment"
+    ) {
+        prev = prev.prev_named_sibling()?;
+    }
+    if prev.kind() != "if_statement" || prev.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let earlier = prev.child_by_field_name("consequence")?;
+    if earlier.kind() != "compound_statement"
+        || !argument_paths::children(earlier)?
+            .iter()
+            .all(|n| match n.kind() {
+                "expression_statement" | "declaration" => true,
+                "if_statement" => n.child_by_field_name("alternative").is_none(),
+                _ => false,
+            })
+    {
+        return None;
+    }
+    let prior = prev.start_position().row + 1;
+    let stop = earlier.end_position().row + 1;
+    let range = if start == end {
+        format!("第 {start} 行")
+    } else {
+        format!("第 {start} 至 {end} 行")
+    };
+    Some(format!("第 {prior} 行的分支在第 {stop} 行结束。无论跳过该分支，还是进入后正常走出，只要后续顺序语句正常完成，都会到达本行。这里判断 {condition}，条件成立才进入{range}的分支体。"))
 }
 
 fn trace(raw: &str, source: &Source) -> Option<Guide> {
@@ -99,9 +182,15 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
     }
     let mut steps = Vec::new();
     let mut returns = Vec::new();
+    let mut join_notes = BTreeMap::new();
     let mut pending = vec![body];
     while let Some(node) = pending.pop() {
         let line = node.start_position().row + 1;
+        if node.kind() == "if_statement" && (source.start..=source.end).contains(&line) {
+            if let Some(note) = join(raw, node) {
+                join_notes.insert(line, note);
+            }
+        }
         let mut when = Vec::new();
         let action = match node.kind() {
             "compound_statement" | "else_clause" => None,
@@ -188,6 +277,7 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
             start: span.start,
             end: span.end,
             returns,
+            join_notes,
         }),
         branch_line: None,
         caller_path: None,
@@ -209,6 +299,43 @@ mod tests {
             definition: Some(Definition { start: 1, end: 8 }),
         }
     }
+    #[test]
+    fn sibling_guard_note_survives_replay_and_rejects_exclusive_path_claims() {
+        let raw = "int choose(int n) {\n if (!n) {\n  if (slow()) return 0;\n }\n check(n);\n if (flag(n)) {\n  n++;\n }\n return n;\n}";
+        let mut src = source();
+        src.start = 6;
+        src.end = 8;
+        src.definition.as_mut().unwrap().end = 10;
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = src.start;
+        m.code = raw.lines().skip(5).take(3).map(str::to_owned).collect();
+        m.symbol = src.symbol.clone();
+        include(raw, &src, &mut m);
+        let note = review_calls::base_call_note(&m, 6).unwrap();
+        assert!(note.contains("第 2 行") && note.contains("跳过") && note.contains("第 7 行"));
+        assert!(note.contains("flag(n)"));
+        assert_eq!(article_text_error(&note), None);
+        let replay: Material = decode(&compact(&m).unwrap()).unwrap();
+        assert!(article_contract::ArticleContract::fixed_note(
+            &replay,
+            6,
+            &json!(note)
+        ));
+        assert_eq!(article_contract::note_error(&replay, 6, &note), None);
+        assert!(
+            article_contract::note_error(&replay, 6, "只有进入前一个分支才会到这里。").is_some()
+        );
+        for other in [
+            raw.replace("if (slow()) return 0;", "return 0;"),
+            raw.replace("check(n);", "return 1;"),
+            raw.replace("check(n);", "else check(n);"),
+            raw.replace("n++;", "here: n++;"),
+        ] {
+            let guide = trace(&other, &src).unwrap();
+            assert!(guide.definition.unwrap().join_notes.is_empty());
+        }
+    }
+
     #[test]
     fn bounded_guide_preserves_lexical_guards_and_final_return() {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
