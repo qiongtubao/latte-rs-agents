@@ -74,6 +74,7 @@ impl Snapshot {
 
 const PENDING: &str = "_pending_review_scope";
 const READ_ONLY: &str = "_review_read_only_targets";
+const CONFLICT: &str = "[GAP] 阻断意见与非阻断声明矛盾，需核实是否存在实质缺陷 ";
 const MARK: &str = "[GAP] 越界证据待复核 ";
 const SUFFIX: &str = "\nSCOPE_RESOLUTIONS: ";
 
@@ -98,7 +99,7 @@ pub(super) struct Resolution {
     reason: String,
 }
 
-pub(super) fn dispute(item: &Item, target: &str, ids: Vec<String>) -> String {
+fn dispute_id(item: &Item, target: &str) -> String {
     let key = json!([
         target,
         item.kind,
@@ -107,7 +108,19 @@ pub(super) fn dispute(item: &Item, target: &str, ids: Vec<String>) -> String {
         item.impact,
         item.suggestion
     ]);
-    let id = &publication::sha256(key.to_string().as_bytes())[..16];
+    publication::sha256(key.to_string().as_bytes())[..16].to_owned()
+}
+
+pub(super) fn conflicting_disposition(item: &Item, target: &str) -> Finding {
+    let id = dispute_id(item, target);
+    Finding {
+        target: SCOPE_DISPUTE.into(),
+        reason: format!("{CONFLICT}{}", json!({"id":id,"target":target})),
+    }
+}
+
+pub(super) fn dispute(item: &Item, target: &str, ids: Vec<String>) -> String {
+    let id = dispute_id(item, target);
     format!("{MARK}{}", json!({"id":id,"target":target,"outside":ids}))
 }
 
@@ -133,7 +146,12 @@ fn disputed(f: &Finding) -> Option<(String, String)> {
     if f.target != SCOPE_DISPUTE {
         return None;
     }
-    let data: Value = serde_json::from_str(f.reason.strip_prefix(MARK)?).ok()?;
+    let data: Value = serde_json::from_str(
+        f.reason
+            .strip_prefix(MARK)
+            .or_else(|| f.reason.strip_prefix(CONFLICT))?,
+    )
+    .ok()?;
     Some((
         data["id"].as_str()?.to_owned(),
         data["target"].as_str()?.to_owned(),
@@ -318,7 +336,10 @@ fn validate(
 pub(crate) fn parameters(material: Option<&Value>) -> Value {
     let mut schema = super::parameters();
     if let Some(pending) = material.and_then(|m| m[PENDING].as_object()) {
-        schema["required"] = json!(["summary", "findings", "resolutions"]);
+        schema["required"]
+            .as_array_mut()
+            .expect("review schema required keys")
+            .push(json!("resolutions"));
         schema["properties"]["resolutions"] = json!({"type":"array","items":{
             "type":"object","additionalProperties":false,"required":["id","finding","reason"],
             "properties":{"id":{"type":"string","enum":pending.keys().collect::<Vec<_>>()},

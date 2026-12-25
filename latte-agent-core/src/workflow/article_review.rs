@@ -379,7 +379,12 @@ mod tests {
             Assessment::Recheck(_)
         ));
         let m = live.scope.material(Some(Arc::new(json!({})))).unwrap();
-        assert_eq!(scope::parameters(Some(&m))["required"][2], "resolutions");
+        let schema = scope::parameters(Some(&m));
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), 4);
+        for key in ["summary", "findings", "advisories", "resolutions"] {
+            assert!(required.contains(&json!(key)));
+        }
         let answer = |rows: serde_json::Value| {
             decode_review(
                 &json!({"summary":"核对条件","findings":[],"resolutions":rows}).to_string(),

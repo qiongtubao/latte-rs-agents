@@ -5,7 +5,7 @@ pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。findings 只列阻断发布的实质问题，无问题时提交空数组。每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 是措辞润色或可选补充的字符串数组。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -31,10 +31,11 @@ pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) 
 pub(crate) fn parameters() -> Value {
     json!({
         "type":"object","additionalProperties":false,
-        "required":["summary","findings"],
+        "required":["summary","findings","advisories"],
         "properties":{
             "summary":{"type":"string","description":"读者能独立回答的问题，不包含裁决或修改意见"},
-            "findings":{"type":"array","items":{
+            "advisories":{"type":"array","items":{"type":"string"},"description":"非阻断的润色或扩展建议，不授权修改"},
+            "findings":{"type":"array","description":"仅阻断发布的事实冲突与必要信息缺失","items":{
                 "type":"object","additionalProperties":false,
                 "required":["target","kind","quote","evidence","impact","suggestion"],
                 "properties":{
@@ -55,10 +56,18 @@ pub(crate) fn parameters() -> Value {
 struct Review<'a> {
     resolutions: Option<Vec<scope::Resolution>>,
     summary: String,
+    // Optional on old transports. A present field must be an array, even
+    // when empty. Editorial notes stay in the session, outside the receipt.
+    #[serde(default, deserialize_with = "advisories")]
+    advisories: Option<Vec<String>>,
     // Keep object boundaries and duplicate keys intact. Deserializing
     // through Value first would silently turn duplicate keys into last-wins.
     #[serde(borrow)]
     findings: Vec<&'a serde_json::value::RawValue>,
+}
+
+fn advisories<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -122,7 +131,12 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
     ))
 }
 
-fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding, String> {
+fn decode_item(
+    raw: &str,
+    i: usize,
+    material: Option<&Value>,
+    legacy: bool,
+) -> Result<Finding, String> {
     // Serde also accepts positional arrays for structs. The tool contract
     // requires an object, even on the tool-free fallback.
     if !raw.starts_with('{') {
@@ -167,9 +181,8 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
         None
     };
     let mut reason = reason(&f, i, bound.as_deref().unwrap_or(&f.evidence))?;
-    // Only an explicit final disposition in the suggestion can downgrade
-    // an item. Quoted draft text and explanations are not control fields.
-    // The existing STYLE gate requires recheck for an advisory-only list.
+    // A conflicting disposition is neither a withdrawal nor a patch.
+    // Keep the legacy STYLE handling only for unbound older receipts.
     let disposition = f
         .suggestion
         .trim()
@@ -183,6 +196,9 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
         "非阻断" | "无需修改" | "无需修改，仅作核对记录"
     ) && !reason.starts_with("[GAP] 跨行引文")
     {
+        if !legacy {
+            return Ok(scope::conflicting_disposition(&f, target));
+        }
         reason.insert_str(0, "[STYLE]");
     }
     Ok(Finding {
@@ -257,8 +273,11 @@ fn decode_findings(
     let mut items = Vec::new();
     let mut first_error = None;
     let mut valid = false;
+    // Omitting the new property on the text fallback must not opt a live
+    // snapshot back into the legacy prose-based disposition.
+    let legacy = !bound && review.advisories.is_none();
     for (i, entry) in review.findings.iter().enumerate() {
-        match decode_item(entry.get(), i, material) {
+        match decode_item(entry.get(), i, material, legacy) {
             Ok(item) => {
                 valid = true;
                 items.push(item);

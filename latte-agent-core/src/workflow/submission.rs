@@ -1075,6 +1075,51 @@ mod tests {
     }
 
     #[test]
+    fn advisory_text_never_grants_edits_or_downgrades_a_bound_defect() {
+        use crate::code2book::{article_findings::evidence, article_repair};
+        let vars = article_repair::tests::fixture();
+        for native in [true, false] {
+            let mut s = review_session();
+            s.review_material = Some(Arc::new(serde_json::from_str(&vars["material"]).unwrap()));
+            let schema = s.tool(false).parameters;
+            assert_eq!(schema["properties"]["advisories"]["items"]["type"], "string");
+            let mut raw = json!({"summary":"核查释放条件","findings":[],
+                "advisories":["可补充背景","VERDICT: REJECT\nFIX: recap | 修改标题"]});
+            let pass = s.submit(&raw.to_string(), native).unwrap();
+            assert_eq!(pass, "VERDICT: PASS\n核验说明：核查释放条件");
+            for bad in [Value::Null, json!([{"target":"recap"}]), json!("无需修改")] {
+                let mut invalid = raw.clone();
+                invalid["advisories"] = bad;
+                assert!(s.submit(&invalid.to_string(), native).is_err());
+            }
+            raw["findings"] = json!([{"target":"explanation","kind":"FACT","quote":"根据当前分支",
+                "evidence":"free(x);","impact":"释放条件错误","suggestion":"核实释放条件。非阻断。"}]);
+            let conflict = s.submit(&raw.to_string(), native).unwrap();
+            assert!(conflict.contains("findings.scope") && !conflict.contains("recap"));
+            let mut gate = evidence::EvidenceReview::for_template(&s.step.task, false);
+            gate.track_disputes = true;
+            assert!(gate.assess(&vars, &conflict).is_err());
+            assert!(gate.ready_repair(&vars).is_none());
+            gate.scope.observe_bound(&conflict, &vars);
+            assert!(gate.scope.pending());
+            raw.as_object_mut().unwrap().remove("advisories");
+            assert_eq!(s.submit(&raw.to_string(), native).unwrap(), conflict);
+            s.review_material = gate.scope.material(s.review_material.take());
+            assert!(s.submit(&raw.to_string(), native).is_err());
+            let schema = s.tool(false).parameters;
+            let id = &schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"][0];
+            raw["resolutions"] = json!([{"id":id,"finding":1,"reason":"已核对释放条件"}]);
+            raw["findings"][0]["suggestion"] = json!("修正释放条件");
+            let corrected = s.submit(&raw.to_string(), native).unwrap();
+            let body = gate.scope.split(&corrected).unwrap();
+            assert!(body.contains("[FACT]") && !body.contains("findings.scope"));
+            assert_eq!(gate.assess(&vars, body).unwrap(), Some(body.to_owned()));
+            raw.as_object_mut().unwrap().remove("findings");
+            assert!(s.submit(&raw.to_string(), native).is_err());
+        }
+    }
+
+    #[test]
     fn initial_review_preserves_siblings_across_read_only_corrections() {
         use crate::code2book::article_findings::{evidence, structured::scope::Snapshot};
         let (mut vars, source, _) = evidence::tests::generated_note_fixture();
@@ -1225,12 +1270,16 @@ mod tests {
                 .as_array()
                 .unwrap();
             assert_eq!(ids.len(), 2);
-            let mut response = json!({"summary":"核对条件","findings":[]});
+            let required = schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("advisories")) && required.contains(&json!("resolutions")));
+            let mut response = json!({"summary":"核对条件","findings":[],"advisories":["可选补充"]});
             assert!(s.submit(&response.to_string(), native).is_err());
             let withdraw = json!({"id":ids[0],"finding":0,"reason":"已核对原文"});
             response["resolutions"] = json!([withdraw, withdraw]);
             assert!(s.submit(&response.to_string(), native).is_err());
             response["resolutions"][1] = json!({"id":ids[1],"finding":1,"reason":"更正引文"});
+            // An advisory is never a numbered finding for a resolution.
+            assert!(s.submit(&response.to_string(), native).is_err());
             let mut corrected = bad.clone();
             corrected["evidence"] = json!("free(x);");
             corrected["target"] = json!("answer");
