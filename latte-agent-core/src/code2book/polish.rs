@@ -68,6 +68,11 @@ fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Resu
         .split_once(['：', ':'])
         .filter(|(_, body)| !body.trim().is_empty())
         .map_or("", |(key, _)| key.trim());
+    // Some transports echo the schema's literal field label before the key.
+    let key = key
+        .strip_prefix("字段名 ")
+        .unwrap_or(key)
+        .trim_start_matches(' ');
     let target = match key {
         "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer" => {
             Some(key.to_owned())
@@ -258,6 +263,27 @@ mod tests {
         assert!(publication::require_review(&format!("{bound}x"), m, d).is_err());
         let old = publication::review_pass(m, d, &BTreeSet::new()).unwrap();
         assert_eq!(bind(old.clone(), "VERDICT: PASS").unwrap(), old);
+    }
+
+    #[test]
+    fn explicit_field_label_still_requires_one_literal_key() {
+        let d = draft();
+        let target = |s: &str| entry(REF, "base", &d, s.into()).unwrap().target;
+        assert_eq!(
+            target("字段名 example_reason：补充断言条件").as_deref(),
+            Some("example_reason")
+        );
+        assert_eq!(target("字段名 notes.42: 缩短").as_deref(), Some("notes.42"));
+        for text in [
+            "字段名：example_reason",
+            "字段名 notes.42 和 answer：修改",
+            "字段名 notes.042：缩短",
+            "字段名 notes：修改",
+            "建议字段名 answer：修改",
+            "字段名 example_reason：",
+        ] {
+            assert_eq!(target(text), None);
+        }
     }
 
     #[test]
