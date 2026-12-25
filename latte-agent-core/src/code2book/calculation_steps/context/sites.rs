@@ -220,9 +220,18 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = role_conflict(&scope.sites, text) {
         return Some(reason);
     }
-    if !text.contains("行") || !text.contains('(') {
+    if !text.contains("行") {
         return None;
     }
+    // A verified output address already requires a unique callee in the
+    // enclosing function. Only use that evidence for bare result claims.
+    static RESULT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[，,：:；;]) *第 *([0-9]+) *行 *`?([a-zA-Z_][a-zA-Z_0-9]*)`? *",
+            r"返回(?:空|NULL|非空|true|false|[0-9])(?:$|[，,；; ])"
+        ))
+        .unwrap()
+    });
     static QUOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?:^|[，,：:；;]) *第 *([0-9]+) *行 *(?:调用 *)?\x60?",
@@ -235,6 +244,28 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     for sentence in text.split(['。', '\n']) {
         if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) {
             continue;
+        }
+        for c in RESULT.captures_iter(sentence) {
+            let Ok(line) = c[1].parse::<usize>() else {
+                continue;
+            };
+            if !(scope.start..=scope.end).contains(&line) || overlaps(line) {
+                continue;
+            }
+            if let Some((&start, site)) = scope.sites.iter().find(|(_, site)| {
+                site.address.is_some()
+                    && site
+                        .call
+                        .split_once('(')
+                        .is_some_and(|(name, _)| name == &c[2])
+            }) {
+                if !(start..=site.end).contains(&line) && !overlaps(start) {
+                    return Some(format!(
+                        "{} 的 {} 中，{} 从第 {start} 行开始，请核对第 {line} 行的引用。",
+                        m.source_path, m.symbol, site.call
+                    ));
+                }
+            }
         }
         for c in QUOTE.captures_iter(sentence) {
             let Ok(line) = c[1].parse::<usize>() else {
@@ -305,6 +336,15 @@ mod tests {
             .replace("int value;", "void *value; bool ready;")
             .replace("load(n, &n)", "load(n, &ready)");
         let m = material(&raw);
+        let wrong_line = "检查结果：第 4 行 load 返回空，读取失败。";
+        assert!(article_contract::prose_error(&m, wrong_line)
+            .unwrap()
+            .contains("第 3 行"));
+        assert!(conflict(&m, "第 3 行 load 返回空。").is_none());
+        assert!(conflict(&m, "第 4 行判断 load 返回空。").is_none());
+        assert!(conflict(&m, "第 4 行 load 返回空吗？").is_none());
+        let repeated = material(&raw.replace("return value;", "return load(n, &ready);"));
+        assert!(conflict(&repeated, wrong_line).is_none());
         let bad = "前置步骤：load 返回的 ready 为 false 说明没有取到数据。";
         for text in [bad, "load 的返回值是 ready。", "load 返回 ready。"] {
             let why = article_contract::prose_error(&m, text).unwrap_or_else(|| panic!("{text}"));
