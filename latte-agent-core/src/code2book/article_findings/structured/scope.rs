@@ -3,12 +3,14 @@
 use super::*;
 
 const PENDING: &str = "_pending_review_scope";
+const READ_ONLY: &str = "_review_read_only_targets";
 const MARK: &str = "[GAP] 越界证据待复核 ";
 const SUFFIX: &str = "\nSCOPE_RESOLUTIONS: ";
 
 #[derive(Default)]
 pub(crate) struct Ledger {
     open: BTreeMap<String, String>,
+    read_only: BTreeSet<String>,
     challenged: BTreeMap<String, String>,
 }
 
@@ -121,12 +123,42 @@ impl Ledger {
         }
     }
 
+    // Recompute ownership on both live review and replay. A line number alone
+    // cannot distinguish an engine annotation from a handwritten note.
+    pub(crate) fn observe_bound(&mut self, response: &str, vars: &HashMap<String, String>) {
+        self.observe(response);
+        self.read_only.clear();
+        if self.open.is_empty() {
+            return;
+        }
+        let Some(m) = vars
+            .get("material")
+            .and_then(|v| decode::<Material>(v).ok())
+        else {
+            return;
+        };
+        let Some(draft) = vars
+            .get("article_draft")
+            .and_then(|v| decode::<Value>(v).ok())
+        else {
+            return;
+        };
+        self.read_only.extend(
+            self.open
+                .values()
+                .filter(|target| derived_line(&m, &draft, target).is_some())
+                .cloned(),
+        );
+    }
+
     pub(crate) fn material(
         &self,
         mut m: Option<std::sync::Arc<Value>>,
     ) -> Option<std::sync::Arc<Value>> {
         if !self.open.is_empty() {
-            std::sync::Arc::make_mut(m.as_mut()?)[PENDING] = json!(self.open);
+            let value = std::sync::Arc::make_mut(m.as_mut()?);
+            value[PENDING] = json!(self.open);
+            value[READ_ONLY] = json!(self.read_only);
         }
         m
     }
@@ -242,6 +274,16 @@ pub(super) fn attach(
     let pending = serde_json::from_value(map.clone()).map_err(|_| "待复核清单无效")?;
     let rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
     validate(&pending, &rows, &body)?;
+    // Reject invalid operations in the submission channel, while the
+    // reviewer can still correct them without spending a workflow retry.
+    if let Some(fields) = material.and_then(|m| m[READ_ONLY].as_array()) {
+        for item in parse(&body).unwrap_or_default() {
+            let target = disputed(&item).map_or(item.target, |(_, field)| field);
+            if fields.iter().any(|f| f.as_str() == Some(target.as_str())) {
+                return Err(format!("{target} 是源码生成的只读讲解，无法原地修订。请移除此项，撤销填 0 并说明理由，可编辑字段的问题须另列。"));
+            }
+        }
+    }
     Ok(format!("{body}{SUFFIX}{}", json!(rows)))
 }
 

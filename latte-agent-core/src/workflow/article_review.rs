@@ -70,7 +70,7 @@ pub(super) fn assess(
         }
         Ok(result) => Ok(Assessment::Checked(result)),
         Err(reason) => {
-            review.scope.observe(response);
+            review.scope.observe_bound(response, vars);
             log.record_review_batch(*index, digest.to_vec(), response)?;
             *index += 1;
             // Preserve verified siblings but resolve out-of-scope citations
@@ -114,7 +114,7 @@ pub(super) fn replay(
                 .err()
                 .ok_or("审阅断点未能还原待复核意见，已暂停")?
         };
-        review.scope.observe(&item.response);
+        review.scope.observe_bound(&item.response, vars);
         last = Some(review.scope.prompt(reason, vars));
     }
     Ok(last)

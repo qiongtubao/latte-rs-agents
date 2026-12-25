@@ -918,6 +918,21 @@ mod tests {
         let repair = state.ready_repair(&vars).unwrap();
         assert!(repair.contains("recap") && !repair.contains("notes.2"));
         assert_eq!(state.assess(&vars, "VERDICT: PASS").unwrap(), Some(repair));
+
+        let mut gate = EvidenceReview::for_template(FORMAT, false);
+        gate.track_disputes = true;
+        assert!(gate.assess(&vars, &cited).is_err());
+        gate.scope.observe_bound(&cited, &vars);
+        let bound = gate.scope.material(Some(std::sync::Arc::new(payload))).unwrap();
+        let id = bound["_pending_review_scope"].as_object().unwrap().keys().next().unwrap();
+        let mut raw = json!({"summary":"核查","findings":[{"kind":"GAP","target":"notes.2",
+            "quote":"","evidence":"void *result;","impact":"缺少条件","suggestion":"补充条件"}],
+            "resolutions":[{"id":id,"finding":1,"reason":"再次核查生成行"}]});
+        assert!(structured::decode_bound_review(&raw.to_string(), &bound).unwrap_err().contains("只读"));
+        raw["resolutions"][0]["finding"] = json!(0);
+        assert!(structured::decode_bound_review(&raw.to_string(), &bound).unwrap_err().contains("只读"));
+        raw["findings"] = json!([]);
+        assert!(structured::decode_bound_review(&raw.to_string(), &bound).is_ok());
     }
 
     #[test]
