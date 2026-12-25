@@ -1,4 +1,4 @@
-//! Reuse reviewed local prose only when the framing is the sole open group.
+//! Limit review to validated framing edits or a selected single-field polish.
 //! A missed proof falls back to the original full review.
 use super::*;
 use crate::workflow::{WorkflowDef, WorkflowStepDef};
@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 pub(crate) struct FramingReview {
     pub(crate) prompt: String,
+    target: Option<String>,
     snapshot: String,
     sources: BTreeSet<Source>,
 }
@@ -29,8 +30,11 @@ impl FramingReview {
         ))
         .ok()?;
         let review = builtin.steps.iter().find(|s| s.id == "review")?;
-        if step.id != review.id || step.task_text() != review.task_text()
-            || article_findings::structured::template(step, &workflow.name).is_none()
+        // Compare the task actually dispatched. Older installations use
+        // TARGETS instead of FIX, normalized by the same typed transport.
+        if step.id != review.id
+            || article_findings::structured::template(step, &workflow.name)?
+                != article_findings::structured::template(review, &builtin.name)?
         {
             return None;
         }
@@ -41,14 +45,29 @@ impl FramingReview {
             return None;
         }
         let (root, reference, input) = (cwd.to_owned(), topic.to_owned(), material.clone());
-        let prior = tokio::task::spawn_blocking(move || {
-            article_batches::prior_receipt(&root, &reference, &input)
+        let (prior, target) = tokio::task::spawn_blocking(move || {
+            let prior = article_batches::prior_receipt(&root, &reference, &input).ok()??;
+            let target = if polish::selection(&reference).is_some() {
+                let draft: Draft = serde_json::from_value(prior.clone()).ok()?;
+                let base = decode::<Value>(&input).ok()?;
+                let root =
+                    crate::task_worktree::TaskWorktree::resolve_repo_root(&root).unwrap_or(root);
+                Some(
+                    polish::selected(&root, &reference, base["_article_base"].as_str()?, &draft)
+                        .ok()?
+                        .0,
+                )
+            } else {
+                None
+            };
+            Some((prior, target))
         })
         .await
-        .ok()?
         .ok()??;
-        let local = ARTICLE_RULES.local_digest(&format!("{:?}", workflow.steps), &payload).ok()?;
-        let mut review = Self::from_receipt(&prior, &local, material, raw)?;
+        let local = ARTICLE_RULES
+            .local_digest(&format!("{:?}", workflow.steps), &payload)
+            .ok()?;
+        let mut review = Self::from_receipt(&prior, &local, material, raw, target)?;
         if let Some(baseline) = baseline {
             let feedback = baseline.framing_feedback(vars)?;
             let _ = write!(
@@ -60,7 +79,13 @@ impl FramingReview {
         Some(review)
     }
 
-    fn from_receipt(prior: &Value, local: &str, material: &str, raw: &str) -> Option<Self> {
+    fn from_receipt(
+        prior: &Value,
+        local: &str,
+        material: &str,
+        raw: &str,
+        target: Option<String>,
+    ) -> Option<Self> {
         let blocks = &prior["_blocks"];
         if blocks["evidence"]["local"] != local || !blocks["paragraphs"]["entries"].is_object() {
             return None;
@@ -73,6 +98,26 @@ impl FramingReview {
         article_blocks::check_receipts(prior, &before, &m).ok()?;
         let current = validate_draft(raw, &m).ok()?;
         article_contract::check_submission(&current, &m).ok()?;
+        if let Some(field) = target {
+            let payload: Value = decode(material).ok()?;
+            if !payload["_write_inputs"].is_string()
+                || payload["_write_inputs"] != prior["_write_inputs"]
+                || blocks.get("review_sources").is_some()
+                || json!(current) != decode::<Value>(raw).ok()?
+            {
+                return None;
+            }
+            let view = article_blocks::polish_view(prior, &before, &current, &m, &field)?;
+            let numbered = article_repair::number_prompt_source(material, material)?;
+            let format = article_findings::structured::GUIDE;
+            let prompt = format!("核查 target 从 before 到 after 的变化是否符合固定源码，并逐项确认 affected 中依赖它的已验收段落仍然成立。read_only 仅作参照。改动引入的错误定位到 target，独立的其他字段问题转全文核查。\n{format}\n{numbered}\n本次改动与依赖：{view}");
+            return Some(Self {
+                prompt,
+                target: Some(field),
+                snapshot: identity(material, raw).ok()?,
+                sources: BTreeSet::new(),
+            });
+        }
         let mut frozen = json!(before);
         frozen["introduction"] = json!(current.introduction);
         frozen["recap"] = json!(current.recap);
@@ -97,18 +142,31 @@ impl FramingReview {
             "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
         );
         Some(Self {
+            target: None,
             prompt,
             snapshot: identity(material, raw).ok()?,
             sources,
         })
     }
 
-    pub(crate) fn needs_full_review(response: &str) -> bool {
-        article_repair::targets(response).is_ok_and(|fields| {
-            fields
-                .iter()
-                .any(|k| !matches!(k.as_str(), "introduction" | "recap"))
-        })
+    pub(crate) fn status(&self) -> String {
+        match &self.target {
+            Some(target) => format!("局部复审 {target} 的变更及受影响段落，沿用未变段落的验收记录"),
+            None => "本篇局部证据与验收稿一致，仅复审开场和小结".into(),
+        }
+    }
+
+    fn accepts(&self, field: &str) -> bool {
+        self.target
+            .as_deref()
+            .map_or(matches!(field, "introduction" | "recap"), |key| {
+                key == field
+            })
+    }
+
+    pub(crate) fn needs_full_review(&self, response: &str) -> bool {
+        article_repair::targets(response)
+            .is_ok_and(|fields| fields.iter().any(|k| !self.accepts(k)))
     }
 
     // A malformed receipt changes neither the scope nor the snapshot.
@@ -133,15 +191,16 @@ impl FramingReview {
                 let checked = article_repair::check_rejection(response, material, draft)?;
                 if article_repair::targets(&checked)?
                     .iter()
-                    .any(|k| !matches!(k.as_str(), "introduction" | "recap"))
+                    .any(|k| !self.accepts(k))
                 {
                     return Err("局部复审涉及其他段落，需要全文核查".into());
                 }
                 Ok(checked)
             }
-            "PASS" if !article_repair::has_targets(response) => {
-                polish::bind(publication::review_pass(material, draft, &self.sources)?, response)
-            }
+            "PASS" if !article_repair::has_targets(response) => polish::bind(
+                publication::review_pass(material, draft, &self.sources)?,
+                response,
+            ),
             _ => Err("通过回执不能同时指定待修字段".into()),
         }
     }
@@ -150,6 +209,96 @@ impl FramingReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equivalent_legacy_transports_preserve_the_same_review_obligations() {
+        let builtin: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let review = builtin
+            .steps
+            .iter()
+            .find(|step| step.id == "review")
+            .unwrap();
+        let normalized = |step: &WorkflowStepDef| {
+            article_findings::structured::template(step, &builtin.name).unwrap()
+        };
+        let mut legacy = review.clone();
+        legacy.task = legacy.task.replace(
+            article_findings::LINE_FORMAT,
+            article_findings::LEGACY_FORMAT,
+        );
+        assert_ne!(review.task_text(), legacy.task_text());
+        assert_eq!(normalized(&legacy), normalized(review));
+        legacy.task.push_str("额外核对引用来源");
+        assert_ne!(normalized(&legacy), normalized(review));
+    }
+
+    #[test]
+    fn polish_binds_only_one_field_and_rechecks_downstream_evidence() {
+        let mut vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["_write_inputs"] = json!("same-inputs");
+        let material = compact(&payload).unwrap();
+        vars.insert("material".into(), material.clone());
+        let m: Material = decode(&material).unwrap();
+        let before: Draft = decode(&vars["article_draft"]).unwrap();
+        let mut prior = json!(before);
+        prior["_approval_sha256"] = json!(publication::approval(&m, &before).unwrap());
+        prior["_write_inputs"] = json!("same-inputs");
+        prior["_blocks"] = json!({"evidence":{"local":"same","full":"same-full"}});
+        prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &before, &m).unwrap();
+        let mut draft = json!(before);
+        draft["notes"]["42"] = json!("条件满足时直接返回");
+        let build = |record: &Value, text: &Value, key: &str| {
+            FramingReview::from_receipt(
+                record,
+                "same",
+                &material,
+                &compact(text).unwrap(),
+                Some(key.into()),
+            )
+        };
+        let review = build(&prior, &draft, "notes.42").unwrap();
+        let view: Value = decode(review.prompt.split_once("本次改动与依赖：").unwrap().1).unwrap();
+        assert_eq!(view["after"], draft["notes"]["42"]);
+        assert_eq!(view["before"], prior["notes"]["42"]);
+        for key in ["explanation", "example_reason", "recap", "terms.指针"] {
+            assert!(view["affected"][key].is_string(), "{key}");
+        }
+        assert!(view["affected"]["notes.43"].is_null());
+        assert!(view["read_only"]["notes.43"].is_string());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let pass = review.bind("VERDICT: PASS", &review.prompt, &vars).unwrap();
+        assert!(publication::require_review(&pass, &material, &vars["article_draft"]).is_ok());
+        let unrelated = "VERDICT: REJECT\nTARGETS: [\"recap\"]";
+        assert!(review.needs_full_review(unrelated));
+        assert!(review.bind(unrelated, &review.prompt, &vars).is_err());
+        assert!(!review.needs_full_review("VERDICT: REJECT\nTARGETS: [\"notes.42\"]"));
+        assert!(build(&prior, &draft, "notes.43").is_none());
+        let mut stale = prior.clone();
+        stale["_write_inputs"] = json!("stale");
+        assert!(build(&stale, &draft, "notes.42").is_none());
+        draft["recap"] = json!("额外修改小结");
+        assert!(build(&prior, &draft, "notes.42").is_none());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        assert!(review.bind("VERDICT: PASS", &review.prompt, &vars).is_err());
+        let mut example = json!(before);
+        example["example_reason"] = json!("条件成立时立即返回");
+        let example_review = build(&prior, &example, "example_reason").unwrap();
+        let view: Value = decode(
+            example_review
+                .prompt
+                .split_once("本次改动与依赖：")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(view["affected"]["explanation"].is_string());
+        assert!(view["read_only"]["example_input"].is_string());
+        assert!(!view.to_string().contains("notes."));
+    }
 
     #[test]
     fn delta_requires_all_frozen_fields_and_binds_the_complete_snapshot() {
@@ -167,7 +316,7 @@ mod tests {
         let raw = compact(&current).unwrap();
         vars.insert("article_draft".into(), raw.clone());
         let build = |record: &Value, local: &str, text: &str| {
-            FramingReview::from_receipt(record, local, &material, text)
+            FramingReview::from_receipt(record, local, &material, text, None)
         };
         let mut review = build(&prior, "same", &raw).unwrap();
         assert!(!review.prompt.contains("\"notes\":"));
@@ -182,18 +331,16 @@ mod tests {
             1
         );
         assert!(review.bind(pass, "truncated", &vars).is_err());
-        assert!(
-            review
-                .bind("VERDICT: PASS\nTARGETS: [\"recap\"]", &review.prompt, &vars)
-                .is_err()
-        );
+        assert!(review
+            .bind("VERDICT: PASS\nTARGETS: [\"recap\"]", &review.prompt, &vars)
+            .is_err());
         let quoted = "~~~~text\nTARGETS: [\"notes.42\"]\n~~~\nVERDICT: REJECT\n~~~~";
         let example = format!("{pass}\n{quoted}\n\n---\n⚠️ [监察审查]\nTARGETS: []");
         assert!(review.bind(&example, &review.prompt, &vars).is_ok());
         let mixed = format!("{pass}\nTARGETS : [\"recap\"]");
         assert!(review.bind(&mixed, &review.prompt, &vars).is_err());
         let actual = format!("VERDICT: REJECT\n{quoted}\nTARGETS : [\"recap\"]");
-        assert!(!FramingReview::needs_full_review(&actual));
+        assert!(!review.needs_full_review(&actual));
         assert!(review.bind(&actual, &review.prompt, &vars).is_ok());
         let duplicate = format!("{actual}\nTARGETS: [\"recap\"]");
         assert!(review.bind(&duplicate, &review.prompt, &vars).is_err());
@@ -202,10 +349,10 @@ mod tests {
         assert!(!retry.contains("\"notes\":"));
         assert!(review.bind(pass, &original, &vars).is_err());
         let reject = "VERDICT: REJECT\nTARGETS: [\"notes.42\"]";
-        assert!(FramingReview::needs_full_review(reject));
+        assert!(review.needs_full_review(reject));
         assert!(review.bind(reject, &review.prompt, &vars).is_err());
         let reject = "VERDICT: REJECT\nTARGETS: [\"recap\"]";
-        assert!(!FramingReview::needs_full_review(reject));
+        assert!(!review.needs_full_review(reject));
         assert_eq!(review.bind(reject, &review.prompt, &vars).unwrap(), reject);
         assert!(build(&prior, "changed", &raw).is_none());
         current["notes"]["42"] = json!("这里有另一条未经审阅的注释");

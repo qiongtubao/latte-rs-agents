@@ -17521,7 +17521,7 @@ async fn run_workflow_serial(
                 } else { None };
                 let mut prompt = if let Some(review) = &framing_review {
                     let _ = ctx.event_tx.send(ChatEvent::Status {
-                        message: "本篇局部证据与验收稿一致，仅复审开场和小结".into(),
+                        message: review.status(),
                     });
                     review.prompt.clone()
                 } else {
@@ -18633,8 +18633,8 @@ async fn run_workflow_serial(
                         // An out-of-scope claim is not a malformed verdict.
                         // Require a fresh decision on the full evidence before
                         // permitting any edit to a previously accepted field.
-                        if rejected && attempt == 0 && framing_review.is_some()
-                            && crate::code2book::FramingReview::needs_full_review(&response)
+                        if rejected && attempt == 0
+                            && framing_review.as_ref().is_some_and(|review| review.needs_full_review(&response))
                         {
                             if step.max_retries == 0 {
                                 return WfOutcome::step_failed(&step.id, "局部复审发现范围外问题，需要全文复核");

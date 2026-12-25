@@ -192,6 +192,65 @@ pub(super) fn check_receipts(receipt: &Value, d: &Draft, m: &Material) -> Result
     Ok(())
 }
 
+// Reuse the publication dependency graph. A changed evidence digest means
+// the paragraph must be checked for consistency, not that it may be edited.
+pub(super) fn polish_view(
+    prior: &Value,
+    before: &Draft,
+    current: &Draft,
+    m: &Material,
+    target: &str,
+) -> Option<Value> {
+    polish::check_change(before, current, target).ok()?;
+    let old = prior["_blocks"]["paragraphs"]["entries"].as_object()?;
+    let updated = receipts(prior, current, m).ok()?;
+    let new = updated["entries"].as_object()?;
+    let changed = block_id(target);
+    if !old.keys().eq(new.keys())
+        || !old.contains_key(&changed)
+        || old[&changed]["content_sha256"] == new[&changed]["content_sha256"]
+    {
+        return None;
+    }
+    let mut affected = BTreeMap::new();
+    let mut context = BTreeMap::new();
+    let line = target
+        .strip_prefix("notes.")
+        .and_then(|v| v.parse::<usize>().ok());
+    let mut labels = BTreeMap::new();
+    for term in current.terms.keys() {
+        let field = format!("terms.{term}");
+        labels.insert(block_id(&field), field);
+    }
+    for (id, text) in editable(current, m) {
+        if id == changed {
+            continue;
+        }
+        if old[&id]["content_sha256"] != new[&id]["content_sha256"] {
+            return None;
+        }
+        let label = labels.remove(&id).unwrap_or_else(|| id.clone());
+        if old[&id]["evidence_sha256"] != new[&id]["evidence_sha256"] {
+            affected.insert(label, text);
+        } else if !id.starts_with("notes.")
+            || line.is_some_and(|n| {
+                id[6..]
+                    .parse::<usize>()
+                    .is_ok_and(|other| other.abs_diff(n) == 1)
+            })
+        {
+            context.insert(label, text);
+        }
+    }
+    Some(json!({
+        "target":target,
+        "before":article_repair::field(&json!(before), target),
+        "after":article_repair::field(&json!(current), target),
+        "affected":affected,
+        "read_only":context,
+    }))
+}
+
 pub(super) fn check_patch(
     before: &Draft,
     after: &Draft,

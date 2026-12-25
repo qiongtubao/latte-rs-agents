@@ -7200,7 +7200,7 @@ pub(crate) async fn execute(
                 signatures["review_sources"] = json!(reviewed);
             }
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
-            let advice = polish::save(cwd, &reference, &draft, get("article_review")?)
+            let advice = polish::save(cwd, &reference, &draft, vars)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){advice}",

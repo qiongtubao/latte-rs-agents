@@ -103,19 +103,29 @@ pub(super) fn save(
     cwd: &Path,
     reference: &str,
     draft: &Draft,
-    receipt: &str,
+    vars: &HashMap<String, String>,
 ) -> Result<String, String> {
     let (book, chapter, article) = article_ref(reference)?;
     let path = path(reference)?;
-    let suggestions = notes(receipt);
+    let suggestions = notes(vars.get("article_review").ok_or("缺少审阅记录")?);
     if suggestions.is_empty() && !cwd.join(&path).exists() {
         return Ok(String::new());
     }
     let base = publication::article_base(cwd, book, chapter, article)?;
-    let entries = suggestions
+    let mut entries = suggestions
         .into_iter()
         .map(|s| entry(reference, &base, draft, s))
         .collect::<Result<Vec<_>, _>>()?;
+    // A literal field label can still name an engine-owned block. Give the
+    // user a manual note, not a command that the patch writer cannot run.
+    for entry in &mut entries {
+        if let Some(key) = &entry.target {
+            let scope = format!("TARGETS: {}", json!([key]));
+            if article_repair::remaining_targets(&scope, vars) != Some(1) {
+                entry.target = None;
+            }
+        }
+    }
     atomic_write(
         cwd,
         &path,
@@ -124,10 +134,15 @@ pub(super) fn save(
     if entries.is_empty() {
         return Ok(String::new());
     }
-    Ok(format!(
-        "\n{} 条可选建议已保存至 {path}，按编号润色可用 /book-write --polish <id> {reference}",
+    let count = entries.iter().filter(|e| e.target.is_some()).count();
+    let mut message = format!(
+        "\n{} 条可选建议已保存至 {path}，其中 {count} 条可按编号润色",
         entries.len()
-    ))
+    );
+    if count > 0 {
+        write!(message, "，命令为 /book-write --polish <id> {reference}").unwrap();
+    }
+    Ok(message)
 }
 
 pub(super) fn selected(
@@ -147,6 +162,9 @@ pub(super) fn selected(
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["id"] == id))
         .ok_or("建议编号无效或已更新")?;
+    if row["target"].is_null() {
+        return Err("建议涉及只读内容或未指定单个字段，需人工核对".into());
+    }
     let item = entry(
         reference,
         base,
@@ -254,7 +272,9 @@ mod tests {
             &["notes.42：可简化".into(), "可精简全文".into()],
         )
         .unwrap();
-        save(cwd, REF, &draft, &pass).unwrap();
+        let mut vars = article_repair::tests::fixture();
+        vars.insert("article_review".into(), pass);
+        save(cwd, REF, &draft, &vars).unwrap();
         let name = path(REF).unwrap();
         let mut saved: Value = decode(&std::fs::read_to_string(cwd.join(&name)).unwrap()).unwrap();
         let base = publication::article_base(cwd, "book", "ch", "lesson").unwrap();
@@ -269,12 +289,31 @@ mod tests {
         saved["entries"][0]["target"] = json!("explanation");
         atomic_write(cwd, &name, &compact(&saved).unwrap()).unwrap();
         assert!(selected(cwd, &topic, &base, &draft).is_err());
-        save(cwd, REF, &draft, "VERDICT: PASS").unwrap();
+        vars.insert("article_review".into(), "VERDICT: PASS".into());
+        save(cwd, REF, &draft, &vars).unwrap();
         assert!(selected(cwd, &topic, &base, &draft).is_err());
         assert_eq!(
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
         );
+    }
+
+    #[test]
+    fn generated_note_advice_is_visible_but_not_actionable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut vars, _, _) = article_findings::evidence::tests::generated_note_fixture();
+        let draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let pass = attach("VERDICT: PASS".into(), &["notes.2：补充解释".into()]).unwrap();
+        vars.insert("article_review".into(), pass);
+        let status = save(dir.path(), REF, &draft, &vars).unwrap();
+        assert!(!status.contains("--polish"));
+        let saved: Value =
+            decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        let row = &saved["entries"][0];
+        assert_eq!(row["suggestion"], "notes.2：补充解释");
+        assert!(row["target"].is_null());
+        let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+        assert!(selected(dir.path(), &topic, "absent", &draft).is_err());
     }
 
     #[test]
