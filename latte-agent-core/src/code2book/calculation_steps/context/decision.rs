@@ -1,6 +1,8 @@
 //! A call followed by a boolean guard proves a conditional outcome.
 //! Passing an address alone never proves that the callee writes it.
 use super::*;
+mod returns;
+pub(in crate::code2book) use returns::include_returns;
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -79,6 +81,8 @@ struct Assignment {
     result: String,
     end: usize,
     position: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    null_exit: Vec<returns::Hop>,
 }
 
 // Keep the assignment and address argument distinct. Neither implies a write.
@@ -105,12 +109,16 @@ fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Optio
         result,
         end,
         position: args.len(),
+        null_exit: Vec::new(),
     })
 }
 
 pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
     let d = selected(m)?;
     let binding = d.assignment.as_ref()?;
+    if let Some(reason) = returns::conflict(d, &binding.null_exit, text) {
+        return Some(reason);
+    }
     static POINTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[^a-zA-Z_0-9&.*>])([a-zA-Z_][a-zA-Z_0-9]*)\x60? *(?:指向的变量|是(?:一个)?(?:布尔|bool)?指针|为指针类型)").unwrap()
     });
@@ -257,8 +265,11 @@ pub(in crate::code2book) fn decision_note(m: &Material, line: usize) -> Option<S
     if let Some(binding) = &d.assignment {
         if d.call_line == line {
             return Some(format!(
-                "第 {line} 至 {} 行调用 {}，调用返回后把返回值赋给 {}。",
-                binding.end, d.callee, binding.result
+                "第 {line} 至 {} 行调用 {}，调用返回后把返回值赋给 {}。{}",
+                binding.end,
+                d.callee,
+                binding.result,
+                returns::note(&binding.null_exit).unwrap_or_default()
             ));
         }
         if binding.end == line {
@@ -543,6 +554,75 @@ mod tests {
             "不能说“ready 是指针”。",
         ] {
             assert!(address_conflict(&m, ok).is_none(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn pinned_chain_survives_replay_and_checks_only_unqualified_results() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        for (path,raw) in [
+            ("load.c","void *load(int n, bool *ok) {\n void *p;\n p = fetch(ok,n);\n return p;\n}"),
+            ("api.h","void *fetch(bool *ok, int n) {\n return inner(n,ok);\n}"),
+            ("inner.c","void *inner(int n, bool *ok) {\n if(n) return data();\n *ok = false;\n return NULL;\n}")
+        ] {std::fs::write(cwd.join(path),raw).unwrap();}
+        git(cwd, &["add", "."]).unwrap();
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Book",
+                "-c",
+                "user.email=book@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "pin",
+            ],
+        )
+        .unwrap();
+        let raw = RAW
+            .replace("load(&ready);", "load(1,\n  &ready);")
+            .replace(" }\n return value;", " } return value;")
+            .replace("int value;", "void *value;")
+            .replace("int choose", "void *choose");
+        let mut m = material(&raw);
+        m.revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .into();
+        std::fs::write(
+            cwd.join("inner.c"),
+            "void *inner(int n,bool *ok){return data();}",
+        )
+        .unwrap();
+        include_returns(cwd, &mut m);
+        let m: Material = decode(&compact(&m).unwrap()).unwrap();
+        let note = decision_note(&m, 4).unwrap();
+        assert!(note.contains("load → fetch → inner"), "{note}");
+        assert!(note.contains("返回 NULL"));
+        assert_eq!(article_contract::note_error(&m, 4, &note), None);
+        for bad in [
+            "load 总是返回非空指针。",
+            "若失败，沿途 inner 会把 ok 置为 false 并返回 NULL。",
+            "尚未执行到第 6 行前 ready 还未被写入结果。",
+            "load 不会返回 NULL。",
+            "load 本身返回一块可用内存。",
+        ] {
+            assert!(article_contract::prose_error(&m, bad).is_some(), "{bad}");
+            assert!(article_contract::locations::conflict(&m, bad).is_some());
+        }
+        for ok in [
+            "成功时，load 返回非空指针。",
+            "inner 会把 *ok 置为 false。",
+            "第 4 行前 ready 尚未赋值。",
+            "other 总是返回非空指针。",
+            "load 不会返回 NULL 吗？",
+            "load 可能返回 NULL。",
+        ] {
+            assert!(article_contract::prose_error(&m, ok).is_none(), "{ok}");
         }
     }
 

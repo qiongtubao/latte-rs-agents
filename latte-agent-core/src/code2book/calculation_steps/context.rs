@@ -4,7 +4,9 @@ use super::*;
 mod decision;
 mod paths;
 mod sites;
-pub(in crate::code2book) use decision::{decision_note, exercise, prediction, scope_conflict};
+pub(in crate::code2book) use decision::{
+    decision_note, exercise, include_returns, prediction, scope_conflict,
+};
 pub(in crate::code2book) use paths::path_note;
 
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {

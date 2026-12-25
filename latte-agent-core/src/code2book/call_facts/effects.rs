@@ -2,7 +2,7 @@
 //! It does not prove a mutation. Keep the definition and its checks together.
 use super::*;
 
-fn resolve(
+pub(in crate::code2book) fn resolve(
     cwd: &Path,
     m: &Material,
     name: &str,

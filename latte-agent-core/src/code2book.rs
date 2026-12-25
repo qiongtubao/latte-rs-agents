@@ -6785,6 +6785,7 @@ fn prepare_article(
             }
         }
         calculation_steps::context::include(&raw, &item.source, &mut material);
+        calculation_steps::context::include_returns(cwd, &mut material);
         if let Some(fields) = field_evidence::collect(cwd, &material, &raw) {
             material.field_evidence = Some(fields.clone());
             facts.insert("field_evidence", fields);
