@@ -5,7 +5,14 @@ use super::*;
 #[derive(Debug, Default)]
 pub(super) struct ByLine {
     single: BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>,
-    multiline: Vec<(std::ops::RangeInclusive<usize>, String)>,
+    multiline: Vec<MultilineCall>,
+}
+
+#[derive(Debug)]
+struct MultilineCall {
+    span: std::ops::RangeInclusive<usize>,
+    name: String,
+    arguments: Vec<Option<bool>>,
 }
 
 impl ByLine {
@@ -22,8 +29,17 @@ impl ByLine {
         let line = start.saturating_add(name.start_position().row);
         if node.start_position().row != node.end_position().row {
             let end = start.saturating_add(node.end_position().row);
-            self.multiline
-                .push((line..=end, raw[name.byte_range()].to_owned()));
+            let mut cursor = args.walk();
+            let arguments = args
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .map(|child| raw[child.byte_range()].parse::<bool>().ok())
+                .collect();
+            self.multiline.push(MultilineCall {
+                span: line..=end,
+                name: raw[name.byte_range()].to_owned(),
+                arguments,
+            });
             return;
         }
         let key = raw[args.byte_range()]
@@ -38,6 +54,52 @@ impl ByLine {
     }
 }
 
+// Only check assertions about literal arguments. A variable may evaluate
+// to true at runtime; its value cannot be inferred from its position.
+fn literal_position(call: &MultilineCall, note: &str) -> Option<String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"第([1-9][0-9]*|[一二三四五六七八九十])个实参(?:是|为|传入)(?:注释(?:标明|标注)的)?(true|false)(?:[，。；,;.]|$)").unwrap()
+    });
+    if !note.contains("实参") || !words(note).any(|word| word == call.name) {
+        return None;
+    }
+    let text: String = note.split_whitespace().collect();
+    for claim in CLAIM.captures_iter(&text) {
+        let before = &text[..claim.get(0)?.start()];
+        if ["如果", "假设", "若", "当", "并非", "不是", "误写", "错误"]
+            .iter()
+            .any(|key| before.contains(key))
+        {
+            continue;
+        }
+        let pos = claim[1].parse::<usize>().ok().or_else(|| {
+            "一二三四五六七八九十"
+                .chars()
+                .position(|ch| claim[1].starts_with(ch))
+                .map(|i| i + 1)
+        })?;
+        let value = claim[2].parse::<bool>().ok()?;
+        let mut positions = call
+            .arguments
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| **arg == Some(value));
+        let Some((index, _)) = positions.next() else {
+            continue;
+        };
+        if positions.next().is_none() && pos != index + 1 {
+            return Some(format!(
+                "{} 第 {} 至 {} 行调用的字面量 {value} 是第 {} 个实参，非第 {pos} 个。",
+                call.name,
+                call.span.start(),
+                call.span.end(),
+                index + 1
+            ));
+        }
+    }
+    None
+}
+
 // A continuation may name its enclosing call without repeating arguments.
 // Require a unique syntax span and a long exact compound suffix. Never infer
 // a replacement for another known API, a qualified member or a numbered variant.
@@ -46,11 +108,17 @@ fn multiline_conflict(m: &Material, index: &Index, line: usize, note: &str) -> O
         .calls
         .multiline
         .iter()
-        .filter(|(span, _)| span.contains(&line));
-    let (span, actual) = spans.next()?;
+        .filter(|call| call.span.contains(&line));
+    let call = spans.next()?;
+    if spans.next().is_some() {
+        return None;
+    }
+    if let Some(reason) = literal_position(call, note) {
+        return Some(reason);
+    }
+    let (span, actual) = (&call.span, &call.name);
     let (prefix, tail) = actual.split_once('_')?;
-    if spans.next().is_some()
-        || prefix.len() < 4
+    if prefix.len() < 4
         || tail.len() < 8
         || !tail.contains('_')
         || !actual.bytes().all(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -95,7 +163,7 @@ pub(in crate::code2book) fn note_call_conflict(
     line: usize,
     note: &str,
 ) -> Option<String> {
-    if !note.contains('(') && !note.contains('_') {
+    if !note.contains('(') && !note.contains('_') && !note.contains("实参") {
         return None;
     }
     let index = m.identifiers.get_or_init(|| Index::build(m));
@@ -158,6 +226,26 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn literal_positions_ignore_comments_and_nested_commas() {
+        let m = material(&["flush(p, pair(a, b), x, size,", "    /* enabled */ true);"]);
+        let bad = "flush 的实参分成两行，其中第二个实参是注释标明的 true，表示启用。";
+        for text in [bad, "flush 的第 2 个实参为 true。"] {
+            let error = article_contract::note_error(&m, 43, text).unwrap();
+            assert!(error.contains("第 5 个实参"), "{error}");
+        }
+        for text in [
+            bad.replace("第二", "第五"),
+            "假设 flush 的第二个实参为 true。".into(),
+            "other 的第二个实参为 true。".into(),
+            "flush 的第二个实参为 true 时退出。".into(),
+        ] {
+            assert!(note_call_conflict(&m, 43, &text).is_none());
+        }
+        let repeated = material(&["flush(true, p,", "    true);"]);
+        assert!(note_call_conflict(&repeated, 43, bad).is_none());
     }
 
     #[test]
