@@ -8,6 +8,118 @@ pub(super) struct Site {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assigned_to: Option<String>,
     end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<Address>,
+}
+
+// Bind only the visible declaration of each local. A bare address proves
+// neither that the callee writes through it nor which value it writes.
+#[derive(Debug, Serialize, Deserialize)]
+struct Address {
+    flag: String,
+    position: usize,
+}
+
+fn local<'a>(raw: &str, mut stmt: Node<'a>, name: &str) -> Option<Node<'a>> {
+    loop {
+        let block = stmt.parent()?;
+        if block.kind() != "compound_statement" {
+            return None;
+        }
+        let mut prev = stmt.prev_named_sibling();
+        while let Some(node) = prev {
+            prev = node.prev_named_sibling();
+            if node.kind() != "declaration"
+                || !crate::learn_cite::contains_word(&raw[node.byte_range()], name)
+            {
+                continue;
+            }
+            // A complex declaration mentioning this name is ambiguous.
+            let decl = node.child_by_field_name("declarator")?;
+            if !matches!(decl.kind(), "identifier" | "pointer_declarator") {
+                return None;
+            }
+            return Some(node);
+        }
+        let parent = block.parent()?;
+        if parent.kind() != "if_statement" {
+            return None;
+        }
+        stmt = parent;
+    }
+}
+
+fn address(raw: &str, call: Node<'_>, result: &str) -> Option<Address> {
+    let stmt = call.parent()?.parent()?;
+    if stmt.kind() != "expression_statement"
+        || argument_paths::pointer_name(local(raw, stmt, result)?, raw).as_deref() != Some(result)
+    {
+        return None;
+    }
+    let args = argument_paths::children(call.child_by_field_name("arguments")?)?;
+    let mut found = None;
+    for (i, arg) in args.into_iter().enumerate() {
+        if arg.kind() != "pointer_expression"
+            || &raw[arg.child_by_field_name("operator")?.byte_range()] != "&"
+        {
+            continue;
+        }
+        let id = arg.child_by_field_name("argument")?;
+        if id.kind() != "identifier" {
+            continue;
+        }
+        let flag = &raw[id.byte_range()];
+        let Some(decl) = local(raw, stmt, flag) else {
+            continue;
+        };
+        let name = decl.child_by_field_name("declarator")?;
+        if name.kind() != "identifier"
+            || &raw[name.byte_range()] != flag
+            || !matches!(
+                &raw[decl.child_by_field_name("type")?.byte_range()],
+                "bool" | "_Bool"
+            )
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(Address {
+            flag: flag.into(),
+            position: i + 1,
+        });
+    }
+    found
+}
+
+fn role_conflict(sites: &BTreeMap<usize, Site>, text: &str) -> Option<String> {
+    if !text.contains("返回") || !sites.values().any(|s| s.address.is_some()) {
+        return None;
+    }
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[，,：:]) *(?:第 *[0-9]+ *行 *)?([a-zA-Z_][a-zA-Z_0-9]*) *(?:的)?(?:直接)?返回(?:的|值是|值为|的是)? *",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)(?:$|[，,]| *为| *是| *等于)"
+        )).unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) {
+            continue;
+        }
+        let plain = sentence.replace('`', "");
+        for c in CLAIM.captures_iter(&plain) {
+            for (line, site) in sites {
+                let (Some(a), Some(result)) = (&site.address, &site.assigned_to) else {
+                    continue;
+                };
+                if site.call.split_once('(')?.0 == &c[1] && a.flag == c[2] {
+                    return Some(format!("第 {line} 行 {} 的返回值赋给指针变量 {result}。第 {} 个实参 &{} 传入布尔变量的地址，请区分返回值和参数。",&c[1],a.position,a.flag));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn normalize(text: &str) -> String {
@@ -17,6 +129,7 @@ fn normalize(text: &str) -> String {
 pub(super) fn index(raw: &str, body: Node<'_>) -> BTreeMap<usize, Site> {
     let mut pending = vec![body];
     let mut sites = BTreeMap::new();
+    let mut counts = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut repeated = std::collections::BTreeSet::new();
     let mut crowded = std::collections::BTreeSet::new();
@@ -32,6 +145,7 @@ pub(super) fn index(raw: &str, body: Node<'_>) -> BTreeMap<usize, Site> {
         if name.kind() != "identifier" {
             continue;
         }
+        *counts.entry(&raw[name.byte_range()]).or_insert(0usize) += 1;
         let call = &raw[node.byte_range()];
         if call.len() > 200
             || !call
@@ -72,6 +186,9 @@ pub(super) fn index(raw: &str, body: Node<'_>) -> BTreeMap<usize, Site> {
                 line,
                 Site {
                     call,
+                    address: assigned_to
+                        .as_deref()
+                        .and_then(|result| address(raw, node, result)),
                     assigned_to,
                     end: node.end_position().row + 1,
                 },
@@ -82,16 +199,28 @@ pub(super) fn index(raw: &str, body: Node<'_>) -> BTreeMap<usize, Site> {
         }
     }
     sites.retain(|line, site| !crowded.contains(line) && !repeated.contains(&site.call));
+    for site in sites.values_mut() {
+        if site
+            .call
+            .split_once('(')
+            .is_none_or(|(name, _)| counts.get(name) != Some(&1))
+        {
+            site.address = None;
+        }
+    }
     sites
 }
 
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
-    if !text.contains("行") || !text.contains('(') {
-        return None;
-    }
     let guide = m.calculation_steps.first()?;
     let scope = guide.definition.as_ref()?;
     if guide.function != m.symbol || scope.sites.is_empty() {
+        return None;
+    }
+    if let Some(reason) = role_conflict(&scope.sites, text) {
+        return Some(reason);
+    }
+    if !text.contains("行") || !text.contains('(') {
         return None;
     }
     static QUOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -170,6 +299,46 @@ mod tests {
         include(raw, &src, &mut m);
         decode(&compact(&m).unwrap()).unwrap()
     }
+    #[test]
+    fn caller_result_and_flag_are_distinct_before_the_excerpt() {
+        let raw = RAW
+            .replace("int value;", "void *value; bool ready;")
+            .replace("load(n, &n)", "load(n, &ready)");
+        let m = material(&raw);
+        let bad = "前置步骤：load 返回的 ready 为 false 说明没有取到数据。";
+        for text in [bad, "load 的返回值是 ready。", "load 返回 ready。"] {
+            let why = article_contract::prose_error(&m, text).unwrap_or_else(|| panic!("{text}"));
+            assert!(why.contains("第 2 个实参") && why.contains("value"));
+            assert!(article_contract::locations::conflict(&m, text).is_some());
+        }
+        let good = "load 的返回值是 value。";
+        for text in [
+            good,
+            "load 返回后 ready 为 false。",
+            "load 返回的 ready 为 false 吗？",
+            "不要说 load 返回 ready。",
+            "other 返回 ready。",
+            "load 返回的 ready_count 为零。",
+        ] {
+            assert!(conflict(&m, text).is_none(), "{text}");
+        }
+        let draft = format!("读取参数。{bad}检查结果。");
+        let edit = sentence::Edit::locate(&m, &draft, None).unwrap();
+        assert_eq!(
+            edit.apply(&draft, good).unwrap(),
+            format!("读取参数。{good}检查结果。")
+        );
+        for other in [
+            raw.replace("bool ready;", "bool *ready;"),
+            raw.replace("void *value;", "int value;"),
+            raw.replace("return value;", "return load(1, &ready);"),
+            raw.replace("value = load", "if(n){ int ready; value = load")
+                .replace("&ready);", "&ready); }"),
+        ] {
+            assert!(conflict(&material(&other), bad).is_none(), "{other}");
+        }
+    }
+
     #[test]
     fn assignment_before_excerpt_is_checked_after_replay() {
         let mut m = material(RAW);
