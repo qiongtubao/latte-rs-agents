@@ -1208,10 +1208,12 @@ mod tests {
         let raw = m.to_string();
         let prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
         let view: Value = serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
-        let ids = view["review_evidence_ids"].as_object().unwrap();
-        let restricted = ids.iter().find(|(_, v)| v["source"] == "coverage.condition").unwrap();
-        assert_eq!(restricted.1["targets"], json!(["example_input"]));
-        let code = ids.iter().find(|(_, v)| *v == "code:L43").unwrap().0;
+        let ids = &view["review_evidence_ids"];
+        let restricted = ids["by_target"]["example_input"].as_object().unwrap()
+            .iter().find(|(_, v)| *v == "coverage.condition").unwrap();
+        assert!(ids["by_target"]["explanation"].is_null());
+        let code = ids["common"].as_object().unwrap()
+            .iter().find(|(_, v)| *v == "code:L43").unwrap().0;
         vars.insert("material".into(), raw);
         s.review_material = Some(Arc::new(m));
         let bad = json!({"target":"explanation","kind":"FACT","quote":"根据当前分支",
@@ -1250,11 +1252,11 @@ mod tests {
             )
             .unwrap();
             let view: Value = serde_json::from_str(ids.split_once('\n').unwrap().1).unwrap();
-            let id = view["review_evidence_ids"]
+            let id = view["review_evidence_ids"]["by_target"]["example_input"]
                 .as_object()
                 .unwrap()
                 .iter()
-                .find(|(_, v)| v["source"] == "coverage.condition")
+                .find(|(_, v)| *v == "coverage.condition")
                 .unwrap()
                 .0;
             s.review_material = Some(Arc::new(m));

@@ -42,7 +42,7 @@ pub(crate) fn parameters() -> Value {
                     "target":{"type":"string","description":"一个字段名，例如 explanation、notes.42 或 terms.术语"},
                     "kind":{"type":"string","enum":["FACT","GAP"]},
                     "quote":{"type":"string","description":"FACT 的原文，GAP 为空字符串"},
-                    "evidence":{"type":"string","description":"review_evidence_ids 的 @编号，带 targets 的编号限所列字段，多个用英文逗号分隔，或材料原文"},
+                    "evidence":{"type":"string","description":"review_evidence_ids.common 或 by_target 中目标字段的 @编号（terms 子项共享 terms），多个用英文逗号分隔，或材料原文"},
                     "impact":{"type":"string"},
                     "suggestion":{"type":"string"}
                 }

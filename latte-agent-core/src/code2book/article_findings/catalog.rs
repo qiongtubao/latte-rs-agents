@@ -193,57 +193,72 @@ impl Entry {
                 .as_array()
                 .is_some_and(|keys| keys.iter().any(|key| key == self.root))
     }
-
-    // Only the prompt view changes. Old receipts keep the exact same
-    // label, digest and target binding.
-    fn display(&self, m: &Value, scope: Option<&[&str]>) -> Option<Value> {
-        if self.global() {
-            return Some(json!(self.label));
-        }
-        if let Some(fields) = scope {
-            let targets: Vec<_> = fields
-                .iter()
-                .copied()
-                .filter(|key| self.allows(m, key))
-                .collect();
-            return (!targets.is_empty()).then(|| json!({"source":self.label,"targets":targets}));
-        }
-        let mut targets: Vec<_> = m["article_contract"]["evidence"]
-            .as_object()
-            .into_iter()
-            .flat_map(|fields| fields.keys())
-            .filter(|target| self.allows(m, target))
-            .cloned()
-            .collect();
-        for line in self.call_lines.clone().into_iter().flatten() {
-            targets.push(format!("notes.{line}"));
-        }
-        (!targets.is_empty()).then(|| json!({"source":self.label,"targets":targets}))
-    }
 }
 
-pub(super) fn scoped_options(m: &Value, target: &str) -> Value {
+// Use the same target lookup for the initial review and dispute resolution.
+// Global handles are listed once, never duplicated inside a field's options.
+fn options(list: &[Entry], m: &Value, target: &str) -> Value {
     Value::Object(
-        entries(m)
-            .into_iter()
+        list.iter()
             .filter(|e| !e.global() && e.allows(m, target))
             .map(|e| (e.id(), json!(e.label)))
             .collect(),
     )
 }
 
-#[cfg(test)]
-pub(in crate::code2book) fn view(m: &Value) -> Value {
-    review_view(m, None)
+pub(super) fn scoped_options(m: &Value, target: &str) -> Value {
+    options(&entries(m), m, target)
 }
 
 pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Value {
-    Value::Object(
-        entries(m)
+    let list = entries(m);
+    let common: BTreeMap<_, _> = list
+        .iter()
+        .filter(|e| e.global())
+        .map(|e| (e.id(), &e.label))
+        .collect();
+    let targets: BTreeSet<String> = match scope {
+        Some(fields) => fields.iter().map(|key| (*key).to_owned()).collect(),
+        None => m["article_contract"]["evidence"]
+            .as_object()
             .into_iter()
-            .filter_map(|e| Some((e.id(), e.display(m, scope)?)))
+            .flat_map(|fields| fields.keys().cloned())
+            .chain(
+                list.iter()
+                    .flat_map(|e| e.call_lines.clone().into_iter().flatten())
+                    .map(|line| format!("notes.{line}")),
+            )
             .collect(),
-    )
+    };
+    let mut by_target = BTreeMap::new();
+    for target in targets {
+        let ids = options(&list, m, &target);
+        if ids.as_object().is_some_and(|ids| !ids.is_empty()) {
+            by_target.insert(target, ids);
+        }
+    }
+    let mut result = json!({});
+    if !common.is_empty() {
+        result["common"] = json!(common);
+    }
+    if !by_target.is_empty() {
+        result["by_target"] = json!(by_target);
+    }
+    result
+}
+
+#[cfg(test)]
+pub(in crate::code2book) fn view(m: &Value) -> Value {
+    let groups = review_view(m, None);
+    let mut all = groups["common"].as_object().cloned().unwrap_or_default();
+    for ids in groups["by_target"]
+        .as_object()
+        .into_iter()
+        .flat_map(|v| v.values())
+    {
+        all.extend(ids.as_object().unwrap().clone());
+    }
+    Value::Object(all)
 }
 
 pub(super) enum ReferenceError {
@@ -325,17 +340,15 @@ mod tests {
             assert_eq!(rendered["code"][0]["source"], m["code"][0]);
             assert_eq!(rendered["local_call_context"], m["local_call_context"]);
             let ids = &rendered["review_evidence_ids"];
-            for (id, desc) in full.as_object().unwrap() {
-                let allowed: Vec<_> = targets
-                    .iter()
-                    .filter(|key| bind(&m, key, id).is_some())
-                    .collect();
-                if allowed.is_empty() {
+            for id in full.as_object().unwrap().keys() {
+                for target in targets {
+                    assert_eq!(
+                        !ids["common"][id].is_null() || !ids["by_target"][target][id].is_null(),
+                        bind(&m, target, id).is_some()
+                    );
+                }
+                if !targets.iter().any(|key| bind(&m, key, id).is_some()) {
                     assert!(!prompt.contains(id));
-                } else if desc.is_string() {
-                    assert_eq!(&ids[id], desc);
-                } else {
-                    assert_eq!(ids[id]["targets"], json!(allowed));
                 }
             }
         }
@@ -344,7 +357,17 @@ mod tests {
             &raw,
             &full_prompt
         ));
-        assert!(full_prompt.contains(&full.to_string()));
+        let payload: Value = decode(full_prompt.split_once('\n').unwrap().1).unwrap();
+        let ids = &payload["review_evidence_ids"];
+        assert_eq!(ids["common"].as_object().unwrap().len(), 2);
+        let fields = ids["by_target"].as_object().unwrap();
+        assert_eq!(fields.len(), 4);
+        for key in ["notes.37", "terms", "introduction", "explanation"] {
+            assert_eq!(fields[key], scoped_options(&m, key));
+            assert_eq!(fields[key].as_object().unwrap().len(), 1);
+        }
+        assert!(!fields.contains_key("notes.38"));
+        assert_eq!(fields["terms"], scoped_options(&m, "terms.flush"));
     }
 
     #[test]
@@ -402,7 +425,12 @@ mod tests {
             .find(|e| e.root == "local_call_context")
             .unwrap()
             .id();
-        assert_eq!(view(&m)[&id]["targets"], json!(["notes.37", "notes.38"]));
+        let full = review_view(&m, None);
+        let fields = full["by_target"].as_object().unwrap();
+        assert_eq!(fields.len(), 2);
+        for key in ["notes.37", "notes.38"] {
+            assert_eq!(fields[key][&id], "local_call_context[0]");
+        }
         let anchor = bind(&m, "notes.38", &id).unwrap();
         assert!(verify(&m, "notes.38", &anchor));
         assert!(bind(&m, "notes.39", &id).is_none());
