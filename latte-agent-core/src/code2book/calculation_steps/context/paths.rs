@@ -51,6 +51,57 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     ))
 }
 
+// Bind an explicit argument claim to one exact pinned call span. Do not
+// reinterpret descriptions of callee behaviour as literal argument names.
+pub(super) fn argument_conflict(m: &Material, text: &str) -> Option<String> {
+    let guide = m.calculation_steps.first()?;
+    let paths = &guide.definition.as_ref()?.paths;
+    if guide.function != m.symbol || paths.is_empty() || !text.contains("行") {
+        return None;
+    }
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:转交|调用) *([a-zA-Z_][a-zA-Z_0-9]*) *[（(]第 *([0-9]+) *(?:至|到|–|-) *([0-9]+) *行[）)]",
+            r" *[，,]? *(?:并带|并传入|传入的实参是|实参为) *([a-zA-Z_][a-zA-Z_0-9]*)",
+            r"(?: *(?:和|与|、) *([a-zA-Z_][a-zA-Z_0-9]*))? *(?:$|[，,])"
+        )).unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) {
+            continue;
+        }
+        for c in CLAIM.captures_iter(sentence) {
+            let (Ok(start), Ok(end)) = (c[2].parse::<usize>(), c[3].parse::<usize>()) else {
+                continue;
+            };
+            let Some(call) = paths.get(&start) else {
+                continue;
+            };
+            if call.callee != c[1]
+                || call.end != Some(end)
+                || article_contract::locations::overlaps_other_file(m, start)
+                || article_contract::locations::overlaps_other_file(m, end)
+            {
+                continue;
+            }
+            let Some(args) = &call.arguments else {
+                continue;
+            };
+            let ids = args.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+            for id in [c.get(4), c.get(5)].into_iter().flatten() {
+                if !ids.clone().any(|name| name == id.as_str()) {
+                    return Some(format!(
+                        "第 {start} 至 {end} 行的调用为 {}{args}，实参中没有 {}。",
+                        call.callee,
+                        id.as_str()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 // Parse only direct claims. A skipped branch, a question or a quotation
 // does not assert that the call ran under the stated condition.
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
@@ -332,6 +383,19 @@ mod tests {
  return n;
 }";
         let mut m = material(raw);
+        let bad = "转交 clean（第 3 至 4 行）并带 missing 和 n。";
+        assert!(article_contract::prose_error(&m, bad)
+            .unwrap()
+            .contains("missing"));
+        assert!(article_contract::locations::conflict(&m, bad).is_some());
+        for ok in [
+            "调用 clean（第 3 至 4 行）并传入 n 和 true。",
+            "转交 clean（第 3 至 4 行）处理 missing。",
+            "调用 other（第 3 至 4 行）并带 missing。",
+            "调用 clean（第 2 至 4 行）并带 missing。",
+        ] {
+            assert!(argument_conflict(&m, ok).is_none(), "{ok}");
+        }
         let note = path_note(&m, 3).unwrap();
         assert!(
             note.contains("第 3 至 4 行调用 clean(pair(n, n), n, true)"),

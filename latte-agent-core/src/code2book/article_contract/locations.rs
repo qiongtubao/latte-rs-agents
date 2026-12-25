@@ -153,12 +153,13 @@ fn adjacent_call(m: &Material, text: &str) -> Option<String> {
 }
 
 pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = calculation_steps::context::path_conflict(m, text) {
+        return Some(reason);
+    }
     if !text.contains("行") {
         return None;
     }
-    if let Some(reason) = calculation_steps::context::path_conflict(m, text)
-        .or_else(|| adjacent_call(m, text))
-    {
+    if let Some(reason) = adjacent_call(m, text) {
         return Some(reason);
     }
     if m.callee_locals.is_empty() {

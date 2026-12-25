@@ -4,7 +4,13 @@ use super::*;
 mod decision;
 mod paths;
 pub(in crate::code2book) use decision::{decision_note, exercise, prediction, scope_conflict};
-pub(in crate::code2book) use paths::{path_conflict, path_note};
+pub(in crate::code2book) use paths::path_note;
+
+pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
+    decision::address_conflict(m, text)
+        .or_else(|| paths::argument_conflict(m, text))
+        .or_else(|| paths::path_conflict(m, text))
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Scope {

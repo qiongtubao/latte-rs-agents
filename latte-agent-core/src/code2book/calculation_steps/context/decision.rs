@@ -70,6 +70,73 @@ pub(super) struct Decision {
     predicate: Predicate,
     return_line: usize,
     returned: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment: Option<Assignment>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Assignment {
+    result: String,
+    end: usize,
+    position: usize,
+}
+
+// Keep the assignment and address argument distinct. Neither implies a write.
+fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Option<Assignment> {
+    let end = stmt.end_position().row + 1;
+    let expr = stmt.named_child(0)?;
+    let result = named(raw, expr.child_by_field_name("left")?)?;
+    let arg = args.last()?;
+    if expr.kind() != "assignment_expression"
+        || stmt.start_position().row + 1 >= end
+        || arg.kind() != "pointer_expression"
+        || arg.start_position().row + 1 != end
+        || raw[arg.byte_range()].split_whitespace().collect::<String>() != format!("&{flag}")
+        || !raw[..stmt.start_byte()]
+            .rsplit('\n')
+            .next()?
+            .trim()
+            .is_empty()
+        || !raw[stmt.end_byte()..].split('\n').next()?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(Assignment {
+        result,
+        end,
+        position: args.len(),
+    })
+}
+
+pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
+    let d = selected(m)?;
+    let binding = d.assignment.as_ref()?;
+    static POINTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^a-zA-Z_0-9&.*>])([a-zA-Z_][a-zA-Z_0-9]*)\x60? *(?:指向的变量|是(?:一个)?(?:布尔|bool)?指针|为指针类型)").unwrap()
+    });
+    static EXTRA_ADDRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:传入|传递|实参)(?:的是|为|了|是)? *\x60?& *([a-zA-Z_][a-zA-Z_0-9]*)\x60? *的地址(?:$|[，,：:])").unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) || !sentence.contains(&d.flag)
+        {
+            continue;
+        }
+        if EXTRA_ADDRESS
+            .captures_iter(sentence)
+            .any(|c| c[1] == d.flag)
+        {
+            return Some(format!("第 {} 行的 &{} 已经表示 {} 的地址。请写“传入 {} 的地址”或“传入 &{}”，只取一次地址。", binding.end, d.flag, d.flag, d.flag, d.flag));
+        }
+        if POINTER.captures_iter(sentence).any(|c| {
+            let name = c.get(1).unwrap();
+            let prefix = sentence[..name.start()].trim_end_matches([' ', '\t', '`']);
+            name.as_str() == d.flag && !prefix.ends_with(['&', '*', '.', '>'])
+        }) {
+            return Some(format!("{} 中的 {} 是布尔变量，第 {} 行传入的是 &{}，即该变量的地址。调用的返回值赋给 {}。",m.symbol,d.flag,binding.end,d.flag,binding.result));
+        }
+    }
+    None
 }
 
 fn named(raw: &str, n: Node<'_>) -> Option<String> {
@@ -156,6 +223,7 @@ pub(super) fn extract(raw: &str, guard: Node<'_>, source: &Source) -> Option<Dec
                     == Some(&flag)
         });
     declared.then(|| Decision {
+        assignment: assignment(raw, previous, &args, &flag),
         callee,
         call_line,
         flag,
@@ -186,6 +254,20 @@ impl Decision {
 pub(in crate::code2book) fn decision_note(m: &Material, line: usize) -> Option<String> {
     let d = selected(m)?;
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
+    if let Some(binding) = &d.assignment {
+        if d.call_line == line {
+            return Some(format!(
+                "第 {line} 至 {} 行调用 {}，调用返回后把返回值赋给 {}。",
+                binding.end, d.callee, binding.result
+            ));
+        }
+        if binding.end == line {
+            return Some(format!(
+                "第 {} 个实参 &{} 传入布尔变量 {} 的地址。调用返回后，第 {} 行检查该变量的值。",
+                binding.position, d.flag, d.flag, d.guard_line
+            ));
+        }
+    }
     if d.guard_line == line {
         let expression = d.predicate.expression(&d.flag)?;
         let compact: String = source.split_whitespace().collect();
@@ -422,6 +504,46 @@ mod tests {
         };
         include(raw, &source, &mut m);
         m
+    }
+
+    #[test]
+    fn assignment_and_address_are_different_roles_on_replay() {
+        let raw = RAW
+            .replace("load(&ready);", "load(1,\n  &ready);")
+            .replace(" }\n return value;", " } return value;");
+        let m: Material = decode(&compact(&material(&raw)).unwrap()).unwrap();
+        let start = decision_note(&m, 4).unwrap();
+        let end = decision_note(&m, 5).unwrap();
+        assert!(start.contains("返回值赋给 value"));
+        assert!(end.contains("第 2 个实参 &ready"));
+        for (line, note) in [(4, start), (5, end)] {
+            assert_eq!(article_contract::note_error(&m, line, &note), None);
+            assert!(article_contract::ArticleContract::fixed_note(
+                &m,
+                line,
+                &json!(note)
+            ));
+        }
+        for bad in [
+            "把结果写到 ready 指向的变量。",
+            "ready 是指针。",
+            "传入的是 &ready 的地址，因此返回值赋给 value。",
+        ] {
+            assert!(article_contract::prose_error(&m, bad).is_some());
+            assert!(article_contract::locations::conflict(&m, bad).is_some());
+        }
+        for ok in [
+            "把 ready 的地址传入。",
+            "传入的是 &ready。",
+            "传入 ready 的地址。",
+            "&ready 指向的变量。",
+            "& ready 指向的变量。",
+            "already 是指针。",
+            "ready 是指针吗？",
+            "不能说“ready 是指针”。",
+        ] {
+            assert!(address_conflict(&m, ok).is_none(), "{ok}");
+        }
     }
 
     #[test]
