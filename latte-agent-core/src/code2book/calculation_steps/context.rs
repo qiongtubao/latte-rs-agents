@@ -1,6 +1,7 @@
 //! Keep the displayed excerpt small. Recover control statements from the
 //! unique enclosing definition in the same pinned file, never from a slice.
 use super::*;
+mod continuation;
 mod decision;
 mod paths;
 mod sites;
@@ -22,7 +23,7 @@ pub(super) struct Scope {
     pub(super) end: usize,
     returns: Vec<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    join_notes: BTreeMap<usize, String>,
+    join_notes: BTreeMap<usize, continuation::Join>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     decisions: Vec<decision::Decision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -151,12 +152,12 @@ pub(in crate::code2book) fn join_note(m: &Material, line: usize) -> Option<Strin
     if guide.function != m.symbol {
         return None;
     }
-    guide.definition.as_ref()?.join_notes.get(&line).cloned()
+    Some(guide.definition.as_ref()?.join_notes.get(&line)?.note())
 }
 
 // A lexical join, not a proof of runtime reachability. Only follow siblings
 // in the same compound statement. Calls may still fail or never return.
-fn join(raw: &str, node: Node<'_>) -> Option<String> {
+fn join(raw: &str, node: Node<'_>) -> Option<continuation::Join> {
     if node.parent()?.kind() != "compound_statement"
         || node.child_by_field_name("alternative").is_some()
     {
@@ -213,12 +214,20 @@ fn join(raw: &str, node: Node<'_>) -> Option<String> {
     }
     let prior = prev.start_position().row + 1;
     let stop = earlier.end_position().row + 1;
-    let range = if start == end {
-        format!("第 {start} 行")
-    } else {
-        format!("第 {start} 至 {end} 行")
-    };
-    Some(format!("第 {prior} 行的分支在第 {stop} 行结束。无论跳过该分支，还是进入后正常走出，只要后续顺序语句正常完成，都会到达本行。这里判断 {condition}，条件成立才进入{range}的分支体。"))
+    let earlier_children = argument_paths::children(earlier)?;
+    let tail_guard = earlier_children
+        .last()
+        .filter(|stmt| stmt.kind() == "if_statement")
+        .map(|stmt| stmt.start_position().row + 1);
+    Some(continuation::Join::Structured(continuation::Guard {
+        prior,
+        prior_end: stop,
+        tail_guard,
+        guard: row + 1,
+        condition,
+        body_start: start,
+        body_end: end,
+    }))
 }
 
 fn trace(raw: &str, source: &Source) -> Option<Guide> {

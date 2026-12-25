@@ -438,6 +438,12 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
     } else {
         reason
     };
+    let reason = if let Some(next) = continuation::after(m, d.guard_line) {
+        proof["continuation"] = json!(next);
+        format!("{reason}{}", next.explanation(d.return_line))
+    } else {
+        reason
+    };
     proof["cases"] = json!(d.predicate.cases());
     Some((d.result(), reason, proof))
 }
@@ -488,6 +494,11 @@ pub(in crate::code2book) fn scope_conflict(
             continue;
         }
         let plain = sentence.replace([' ', '\t', '`'], "");
+        if let Some(reason) =
+            continuation::after(m, d.guard_line).and_then(|next| next.conflict(&plain))
+        {
+            return Some(reason);
+        }
         if d.contradicts_case(&plain) {
             return Some(format!(
                 "标志值与第 {} 行的条件或返回路径不符。{}",
