@@ -326,7 +326,7 @@ pub(super) fn local_material(payload: &Value) -> Value {
 fn note_evidence(payload: &Value) -> Option<String> {
     let mut prior = call_and_macro_evidence(payload);
     for entry in payload["local_call_context"].as_array().into_iter().flatten()
-        .filter(|item| item["standalone"] == true)
+        .filter(|item| article_findings::catalog::call_lines(payload, item).is_some())
     {
         let extra = compact(entry).ok()?;
         if extra.len() + prior.as_ref().map_or(0, |s| s.len() + 1) <= MAX_REVIEW_TAIL_BYTES {

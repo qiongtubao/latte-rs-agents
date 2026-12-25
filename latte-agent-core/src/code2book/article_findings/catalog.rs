@@ -13,8 +13,33 @@ struct Entry {
 
 // Keep legacy start-line bindings. Extend them only with a matching
 // standalone invocation from the pinned function, inside the excerpt.
-fn call_lines(m: &Value, entry: &Value) -> Option<std::ops::RangeInclusive<u64>> {
+pub(in crate::code2book) fn call_lines(
+    m: &Value,
+    entry: &Value,
+) -> Option<std::ops::RangeInclusive<u64>> {
+    if entry["call_path"].as_str()? != m["source_path"].as_str()? {
+        return None;
+    }
     let line = entry["call_line"].as_u64()?;
+    if entry["standalone"] != true {
+        // The graph resolver also collects helpers inside the callee.
+        // Bind only a resolved call on its own visible source row.
+        let name = entry["via"].as_str()?;
+        let def = &entry["definition"]["source"];
+        let offset = line.checked_sub(m["start_line"].as_u64()?)?;
+        let row = m["code"].get(usize::try_from(offset).ok()?)?.as_str()?;
+        if !identifier(name)
+            || def["symbol"].as_str()? != name
+            || def["path"] != m["source_path"]
+            || !row.match_indices(name).any(|(i, _)| {
+                !row[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    && row[i + name.len()..].trim_start().starts_with('(')
+            })
+        {
+            return None;
+        }
+        return Some(line..=line);
+    }
     let end = (|| {
         let start = m["start_line"].as_u64()?;
         let rows = m["code"].as_array()?.len() as u64;
@@ -59,10 +84,7 @@ fn entries(m: &Value) -> Vec<Entry> {
             root,
             label,
             digest: publication::sha256(input.to_string().as_bytes()),
-            call_lines: if root == "local_call_context"
-                && value["call_path"] == m["source_path"]
-                && value["standalone"] == true
-            {
+            call_lines: if root == "local_call_context" {
                 call_lines(m, value)
             } else {
                 None
@@ -269,6 +291,28 @@ mod tests {
         assert!(verify(&m, "notes.37", &anchor));
         assert!(bind(&m, "notes.38", id).is_none());
         assert!(bind(&m, "example_result", id).is_none());
+    }
+
+    #[test]
+    fn resolved_condition_call_binds_only_its_visible_row() {
+        let mut m = json!({"revision":"pinned","source_path":"a.c","start_line":7,
+            "code":["if (unlikely(ready (bin))) {", "  return;"],
+            "local_call_context":[{"call_path":"a.c","call_line":7,"via":"ready",
+                "definition":{"source":{"path":"a.c","symbol":"ready"}}}]});
+        let id = entries(&m)
+            .into_iter()
+            .find(|e| e.root == "local_call_context")
+            .unwrap()
+            .id();
+        let anchor = bind(&m, "notes.7", &id).unwrap();
+        assert!(verify(&m, "notes.7", &anchor));
+        assert!(bind(&m, "notes.8", &id).is_none());
+        assert!(bind(&m, "recap", &id).is_none());
+        m["code"][0] = json!("if (already(bin)) {");
+        assert!(!verify(&m, "notes.7", &anchor));
+        m["code"][0] = json!("if (ready(bin)) {");
+        m["source_path"] = json!("other.c");
+        assert!(call_lines(&m, &m["local_call_context"][0]).is_none());
     }
 
     #[test]
