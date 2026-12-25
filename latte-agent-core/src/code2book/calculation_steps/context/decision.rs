@@ -1,6 +1,7 @@
 //! A call followed by a boolean guard proves a conditional outcome.
 //! Passing an address alone never proves that the callee writes it.
 use super::*;
+mod basis;
 mod returns;
 pub(in crate::code2book) use returns::include_returns;
 
@@ -81,6 +82,9 @@ struct Assignment {
     result: String,
     end: usize,
     position: usize,
+    // Legacy assignments always bound the final argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arity: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     null_exit: Vec<returns::Hop>,
 }
@@ -90,12 +94,14 @@ fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Optio
     let end = stmt.end_position().row + 1;
     let expr = stmt.named_child(0)?;
     let result = named(raw, expr.child_by_field_name("left")?)?;
-    let arg = args.last()?;
+    let mut matched = args.iter().enumerate().filter(|(_, arg)| {
+        arg.kind() == "pointer_expression"
+            && raw[arg.byte_range()].split_whitespace().collect::<String>() == format!("&{flag}")
+    });
+    let (index, arg) = matched.next()?;
     if expr.kind() != "assignment_expression"
-        || stmt.start_position().row + 1 >= end
-        || arg.kind() != "pointer_expression"
+        || matched.next().is_some()
         || arg.start_position().row + 1 != end
-        || raw[arg.byte_range()].split_whitespace().collect::<String>() != format!("&{flag}")
         || !raw[..stmt.start_byte()]
             .rsplit('\n')
             .next()?
@@ -108,7 +114,8 @@ fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Optio
     Some(Assignment {
         result,
         end,
-        position: args.len(),
+        position: index + 1,
+        arity: (index + 1 != args.len()).then_some(args.len()),
         null_exit: Vec::new(),
     })
 }
@@ -116,6 +123,9 @@ fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Optio
 pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
     let d = selected(m)?;
     let binding = d.assignment.as_ref()?;
+    if let Some(reason) = d.basis().and_then(|basis| basis.conflict(d, text)) {
+        return Some(reason);
+    }
     if let Some(reason) = returns::conflict(d, &binding.null_exit, text) {
         return Some(reason);
     }
@@ -266,6 +276,16 @@ pub(in crate::code2book) fn decision_note(m: &Material, line: usize) -> Option<S
     let d = selected(m)?;
     let source = m.code.get(line.checked_sub(m.start_line)?)?;
     if let Some(binding) = &d.assignment {
+        if d.call_line == line && line == binding.end {
+            return Some(format!(
+                "调用 {}，第 {} 个实参 &{} 传入布尔变量的地址，返回值赋给 {}。{}",
+                d.callee,
+                binding.position,
+                d.flag,
+                binding.result,
+                returns::note(&binding.null_exit).unwrap_or_default()
+            ));
+        }
         if d.call_line == line {
             return Some(format!(
                 "第 {line} 至 {} 行调用 {}，调用返回后把返回值赋给 {}。{}",
@@ -404,6 +424,12 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
     } = d;
     let reason = format!("第 {call_line} 行调用 {callee}，传入的是 {flag} 的地址。调用返回后，第 {guard_line} 行检查 {flag}。要区分两条路径，需记录此时的值，再核对是否执行第 {return_line} 行的返回语句。这里推演两种结果，并未实测该标志的值。");
     let mut proof = json!(d);
+    let reason = if let Some(basis) = d.basis() {
+        proof["branch_basis"] = json!(basis);
+        format!("第 {call_line} 行调用 {callee}，第 {} 个实参传入 {flag} 的地址。{}两种情况按调用结束后的 {flag} 值推演，未实测该标志的值。",basis.address_argument,basis.conclusion())
+    } else {
+        reason
+    };
     let reason = if let Some(selection) = article_contract::selection::derive(m) {
         proof["sample_selection"] = json!(selection);
         format!(
@@ -537,6 +563,10 @@ mod tests {
         let start = decision_note(&m, 4).unwrap();
         let end = decision_note(&m, 5).unwrap();
         assert!(start.contains("返回值赋给 value"));
+        let bad = "此处先读标志，第 4 至 5 行拿到的非空 value 才是分配成功的直接凭据。";
+        assert!(article_contract::prose_error(&m, bad).is_some());
+        assert!(article_contract::prose_error(&m, &bad.replace("4 至 5", "4 至 7")).is_none());
+        assert!(sentence::Edit::locate(&m, &format!("先看调用。{bad}再读结果。"), None).is_some());
         assert!(end.contains("第 2 个实参 &ready"));
         for (line, note) in [(4, start), (5, end)] {
             assert_eq!(article_contract::note_error(&m, line, &note), None);
@@ -637,6 +667,49 @@ mod tests {
         ] {
             assert!(article_contract::prose_error(&m, ok).is_none(), "{ok}");
         }
+    }
+
+    #[test]
+    fn branch_basis_binds_the_operand_not_a_correlated_result() {
+        let raw = RAW.replace("load(&ready)", "load(1, &ready, 3)");
+        let m: Material = decode(&compact(&material(&raw)).unwrap()).unwrap();
+        let (_, reason, proof) = prediction(&m).unwrap();
+        let basis = &proof["branch_basis"];
+        assert_eq!(basis["expression"], "ready == false");
+        assert_eq!(basis["assigned_result"], "value");
+        assert_eq!(basis["address_argument"], 2);
+        assert_eq!(proof["assignment"]["arity"], 3);
+        assert!(reason.contains("返回值赋给 value"));
+        assert!(reason.contains("第 5 行用 ready == false"));
+        assert!(article_contract::prose_error(&m, &reason).is_none());
+        let advice = |text: &str| {
+            let raw=format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「原文」「依据」建议改为“{text}”");
+            article_findings::evidence::repair_conflict(&m, &Value::Null, &raw)
+        };
+        for bad in [
+            "第 5 行检查 value 是否为空。",
+            "第 4 行拿到的非空 value 才是成功的直接凭据。",
+        ] {
+            assert!(article_contract::prose_error(&m, bad).is_some(), "{bad}");
+            assert!(advice(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "第 5 行检查 ready。",
+            "第 8 行检查 value。",
+            "第 5 行检查 value 吗？",
+            "第 5 行检查 value_count。",
+            "第 4 行拿到的非空 value 与成功相关。",
+            "即使 value 非空，第 5 行仍检查 ready。",
+        ] {
+            assert!(article_contract::prose_error(&m, ok).is_none(), "{ok}");
+            assert!(advice(ok).is_none(), "{ok}");
+        }
+        let ambiguous = material(&RAW.replace("load(&ready)", "load(&ready,&ready)"));
+        assert!(prediction(&ambiguous)
+            .unwrap()
+            .2
+            .get("branch_basis")
+            .is_none());
     }
 
     #[test]

@@ -123,11 +123,11 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
 
 fn trace(cwd: &Path, m: &Material) -> Option<Vec<Hop>> {
     let d = selected(m)?;
-    let position = d.assignment.as_ref()?.position;
-    // The bound address is the last argument of this call.
+    let binding = d.assignment.as_ref()?;
+    let position = binding.position;
     let mut target = Target {
         symbol: d.callee.clone(),
-        arity: position,
+        arity: binding.arity.unwrap_or(position),
         position,
     };
     let mut remaining = 2 * 1024 * 1024;
