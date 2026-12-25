@@ -108,7 +108,7 @@ impl FramingReview {
                 return None;
             }
             let view = article_blocks::polish_view(prior, &before, &current, &m, &field)?;
-            let numbered = article_repair::number_prompt_source(material, material)?;
+            let numbered = article_repair::local_review_source(material, &[&field])?;
             let format = article_findings::structured::GUIDE;
             let prompt = format!("核查 target 从 before 到 after 的变化是否符合固定源码，并逐项确认 affected 中依赖它的已验收段落仍然成立。read_only 仅作参照。改动引入的错误定位到 target，独立的其他字段问题转全文核查。\n{format}\n{numbered}\n本次改动与依赖：{view}");
             return Some(Self {
@@ -136,7 +136,7 @@ impl FramingReview {
                 "example_reason":current.example_reason}
         }))
         .ok()?;
-        let numbered = article_repair::number_prompt_source(material, material)?;
+        let numbered = article_repair::local_review_source(material, &["introduction", "recap"])?;
         let format = article_findings::structured::GUIDE;
         let prompt = format!(
             "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"

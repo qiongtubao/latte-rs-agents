@@ -196,9 +196,17 @@ impl Entry {
 
     // Only the prompt view changes. Old receipts keep the exact same
     // label, digest and target binding.
-    fn display(&self, m: &Value) -> Option<Value> {
+    fn display(&self, m: &Value, scope: Option<&[&str]>) -> Option<Value> {
         if self.global() {
             return Some(json!(self.label));
+        }
+        if let Some(fields) = scope {
+            let targets: Vec<_> = fields
+                .iter()
+                .copied()
+                .filter(|key| self.allows(m, key))
+                .collect();
+            return (!targets.is_empty()).then(|| json!({"source":self.label,"targets":targets}));
         }
         let mut targets: Vec<_> = m["article_contract"]["evidence"]
             .as_object()
@@ -224,11 +232,16 @@ pub(super) fn scoped_options(m: &Value, target: &str) -> Value {
     )
 }
 
+#[cfg(test)]
 pub(in crate::code2book) fn view(m: &Value) -> Value {
+    review_view(m, None)
+}
+
+pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Value {
     Value::Object(
         entries(m)
             .into_iter()
-            .filter_map(|e| Some((e.id(), e.display(m)?)))
+            .filter_map(|e| Some((e.id(), e.display(m, scope)?)))
             .collect(),
     )
 }
@@ -289,6 +302,58 @@ pub(super) fn verified_ids(m: &Value, target: &str, anchor: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_review_only_offers_handles_accepted_by_the_same_field_gate() {
+        let m = json!({"revision":"pinned","source_path":"a.c","start_line":37,
+            "code":["flush(x);", "return;"],
+            "article_contract":{"evidence":{"introduction":["local_call_context"],
+                "terms":["local_call_context"],"explanation":["local_call_context"]}},
+            "local_call_context":[{"call_path":"a.c","call_line":37,"standalone":true,
+                "via":"flush"}]});
+        let full = view(&m);
+        assert_eq!(full.as_object().unwrap().len(), 3);
+        let raw = m.to_string();
+        for targets in [
+            &["notes.38"][..],
+            &["notes.37"],
+            &["terms.flush"],
+            &["introduction", "recap"],
+        ] {
+            let prompt = article_repair::local_review_source(&raw, targets).unwrap();
+            let rendered: Value = decode(prompt.split_once('\n').unwrap().1).unwrap();
+            assert_eq!(rendered["code"][0]["source"], m["code"][0]);
+            assert_eq!(rendered["local_call_context"], m["local_call_context"]);
+            let ids = &rendered["review_evidence_ids"];
+            for (id, desc) in full.as_object().unwrap() {
+                let allowed: Vec<_> = targets
+                    .iter()
+                    .filter(|key| bind(&m, key, id).is_some())
+                    .collect();
+                if allowed.is_empty() {
+                    assert!(!prompt.contains(id));
+                } else if desc.is_string() {
+                    assert_eq!(&ids[id], desc);
+                } else {
+                    assert_eq!(ids[id]["targets"], json!(allowed));
+                }
+            }
+        }
+        let full_prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
+        assert!(article_repair::presents_numbered_material(
+            &raw,
+            &full_prompt
+        ));
+        assert!(full_prompt.contains(&full.to_string()));
+    }
+
+    #[test]
+    fn empty_local_catalog_does_not_inherit_stale_handles() {
+        let raw =
+            json!({"start_line":1,"code":["x"],"review_evidence_ids":{"@old":"x"}}).to_string();
+        let prompt = article_repair::local_review_source(&raw, &["notes.1"]).unwrap();
+        assert!(!prompt.contains("review_evidence_ids"));
+    }
 
     #[test]
     fn standalone_evidence_only_authorizes_the_corresponding_note() {

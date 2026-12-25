@@ -6,9 +6,11 @@ use std::collections::HashMap;
 
 // Render line identities for the model only. Keep the original material for
 // validation, checkpoint replay, review stamps and publication.
-fn numbered_material(raw: &str) -> Option<Value> {
+fn numbered_material(raw: &str, scope: Option<&[&str]>) -> Option<Value> {
     let mut payload: Value = serde_json::from_str(raw).ok()?;
-    let catalog = article_findings::catalog::view(&payload);
+    let catalog = article_findings::catalog::review_view(&payload, scope);
+    // Never inherit a stale catalog when the scoped view has no entries.
+    payload.as_object_mut()?.remove("review_evidence_ids");
     if catalog.as_object().is_some_and(|entries| !entries.is_empty()) {
         payload["review_evidence_ids"] = catalog;
     }
@@ -88,13 +90,21 @@ pub(super) fn presents_draft(vars: &HashMap<String, String>, prompt: &str) -> bo
 }
 
 pub(super) fn presents_numbered_material(raw: &str, prompt: &str) -> bool {
-    numbered_material(raw)
+    numbered_material(raw, None)
         .and_then(|view| compact(&view).ok())
         .is_some_and(|view| prompt.contains(&view))
 }
 
 pub(crate) fn number_prompt_source(raw: &str, prompt: &str) -> Option<String> {
-    let payload = numbered_material(raw)?;
+    render_numbered_source(raw, prompt, None)
+}
+
+pub(super) fn local_review_source(raw: &str, targets: &[&str]) -> Option<String> {
+    render_numbered_source(raw, raw, Some(targets))
+}
+
+fn render_numbered_source(raw: &str, prompt: &str, scope: Option<&[&str]>) -> Option<String> {
+    let payload = numbered_material(raw, scope)?;
     // Only rewrite an exact material expansion. Custom templates without
     // the full material still need the numbered excerpt as separate evidence.
     if prompt.contains(raw) {
