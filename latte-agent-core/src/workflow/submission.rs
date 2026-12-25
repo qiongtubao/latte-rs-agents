@@ -1185,9 +1185,10 @@ mod tests {
             ledger.observe(&retry);
             s.review_material = ledger.material(s.review_material.take());
             assert_eq!(
-                s.tool(false).parameters["properties"]["resolutions"],
-                schema["properties"]["resolutions"]
+                s.tool(false).parameters["properties"]["resolutions"]["items"]["properties"]["id"]["enum"],
+                json!([ids[1]])
             );
+            response["resolutions"] = json!([response["resolutions"][1]]);
             response["findings"][0]["evidence"] = json!("free(x);");
             let receipt = s.submit(&response.to_string(), native).unwrap();
             assert!(ledger

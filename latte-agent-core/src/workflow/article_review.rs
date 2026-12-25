@@ -393,6 +393,94 @@ mod tests {
     }
 
     #[test]
+    fn disputed_draft_quotes_and_unknown_sources_need_decisions_even_after_resume() {
+        use crate::code2book::article_findings::structured::decode_review;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let vars = article_repair::tests::fixture();
+        let digest = binding("topic", "review", FORMAT, &vars);
+        let log = CheckpointLog::new(
+            dir.path(),
+            "wf-evidence",
+            ARTICLE_WORKFLOW,
+            "topic",
+            [],
+            None,
+        );
+        let gate = || {
+            let mut gate = EvidenceReview::for_template(FORMAT, false);
+            gate.track_disputes = true;
+            gate
+        };
+        let mut live = gate();
+        let mut index = 0;
+        let raw = normalize("VERDICT: REJECT\nFIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放\nFIX: recap | [GAP]「材料里没有的文字」缺少条件\nFIX: answer | [FACT]「旧稿的内容」「free(x);」修订结论").unwrap();
+        let decision = assess(&mut live, &vars, &raw, true, &log, &digest, &mut index).unwrap();
+        assert!(matches!(decision, Assessment::Recheck(_)));
+        let material = |r: &EvidenceReview| r.scope.material(Some(Arc::new(json!({})))).unwrap();
+        let pending = material(&live);
+        let map = pending["_pending_review_scope"].as_object().unwrap();
+        assert_eq!(map.len(), 2);
+        let id = |target: &str| map.iter().find(|(_, v)| **v == target).unwrap().0;
+        let refile = json!({"summary":"补充","findings":[{"kind":"GAP","target":"recap","quote":"","evidence":"仍不存在的材料","impact":"缺少条件","suggestion":"核实条件"}],
+            "resolutions":[{"id":id("answer"),"finding":0,"reason":"旧稿已被替换"},
+            {"id":id("recap"),"finding":1,"reason":"更新证据"}]});
+        let response = decode_review(&refile.to_string(), Some(&pending)).unwrap();
+        assert!(matches!(
+            assess(&mut live, &vars, &response, true, &log, &digest, &mut index).unwrap(),
+            Assessment::Recheck(_)
+        ));
+        let state = load_checkpoint(dir.path(), "wf-evidence").unwrap();
+        let mut restored = gate();
+        replay(
+            &mut restored,
+            &vars,
+            &digest,
+            state.units.get(&UnitStream::Review),
+        )
+        .unwrap()
+        .unwrap();
+        let remaining = material(&restored);
+        assert_eq!(remaining, material(&live));
+        assert_eq!(
+            remaining["_pending_review_scope"],
+            json!({(id("recap")):"recap"})
+        );
+        assert!(matches!(
+            assess(
+                &mut restored,
+                &vars,
+                "VERDICT: PASS",
+                true,
+                &log,
+                &digest,
+                &mut index
+            )
+            .unwrap(),
+            Assessment::Recheck(_)
+        ));
+        let withdrawn = json!({"summary":"已核对","findings":[],"resolutions":[{"id":id("recap"),"finding":0,"reason":"没有可靠依据"}]});
+        let response = decode_review(&withdrawn.to_string(), Some(&remaining)).unwrap();
+        let Assessment::Checked(Some(repair)) = assess(
+            &mut restored,
+            &vars,
+            &response,
+            true,
+            &log,
+            &digest,
+            &mut index,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            repair.contains("explanation")
+                && !repair.contains("recap")
+                && !repair.contains("answer")
+        );
+    }
+
+    #[test]
     fn failed_checkpoint_cannot_dispatch_a_partial_repair() {
         let dir = tempfile::tempdir().unwrap();
         let vars = article_repair::tests::fixture();

@@ -212,7 +212,13 @@ fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
             let Some(original) = quotes.next() else {
                 return false;
             };
-            if !contains(article_repair::field(draft, &f.target), original) {
+            let value = article_repair::field(draft, &f.target);
+            let anchored = if f.reason.starts_with("[FACT]词条名「") {
+                value.is_string() && f.target.strip_prefix("terms.") == Some(original)
+            } else {
+                contains(value, original)
+            };
+            if !anchored {
                 return false;
             }
             Some(original)
@@ -386,6 +392,7 @@ pub(crate) struct EvidenceReview {
     scope_dispute: bool,
     pub(crate) scope: structured::scope::Ledger,
     typed: bool,
+    pub(crate) track_disputes: bool,
 }
 
 impl EvidenceReview {
@@ -442,6 +449,12 @@ impl EvidenceReview {
         Ok(())
     }
 
+    fn challenge(&mut self, finding: &Finding) {
+        if self.track_disputes && matches!(kind(&finding.reason), Kind::Fact | Kind::Gap) {
+            self.scope.challenge(finding);
+        }
+    }
+
     fn retain_writable(
         &mut self,
         vars: &HashMap<String, String>,
@@ -454,10 +467,12 @@ impl EvidenceReview {
         for f in kept {
             let single = receipt(std::slice::from_ref(&f)).expect("one finding");
             if let Some(conflict) = article_repair::review_conflict(vars, &single) {
+                self.challenge(&f);
                 missing.push(json!([f.target, f.reason, conflict]));
             } else if let Err(conflict) = article_repair::check_rejection(
                 &single, &vars["material"], &vars["article_draft"],
             ) {
+                self.challenge(&f);
                 missing.push(json!([f.target, f.reason, conflict]));
             } else if !self
                 .retained
@@ -524,17 +539,20 @@ impl EvidenceReview {
             }
             locate_prose(&mut f, &draft);
             if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &draft, &f.target, &f.reason)) {
+                self.challenge(&f);
                 missing.push(json!([f.target, reason]));
             } else if let Some(reason) = formula
                 .as_ref()
                 .and_then(|calc| calc.review_conflict(&f.reason))
             {
+                self.challenge(&f);
                 missing.push(json!([f.target, "审阅建议中的算术与源码运算冲突", reason]));
             } else if supported(&f, &material, &draft) {
                 let links = linked::expand(&f, &material, &draft);
                 kept.push(f);
                 kept.extend(links.into_iter().filter(|item| supported(item, &material, &draft)));
             } else {
+                self.challenge(&f);
                 missing.push(json!([f.target, f.reason]));
             }
         }
@@ -549,7 +567,14 @@ impl EvidenceReview {
                         && quoted_owner(m, &draft, &f.reason).is_none()
                 })
             });
-        if !missing.is_empty() || kept.is_empty() || mixed_ownership {
+        // The later ownership retry may otherwise accept a blanket PASS
+        // for a validly cited but read-only or contradictory proposal.
+        let ownership_dispute = self.track_disputes && missing.is_empty() && kept.iter().any(|f| {
+            let single = receipt(std::slice::from_ref(f)).expect("one finding");
+            filter_rejection(vars, &single).is_none()
+                && article_repair::review_conflict(vars, &single).is_some()
+        });
+        if !missing.is_empty() || kept.is_empty() || mixed_ownership || ownership_dispute {
             self.rechecking = true;
             self.retain_writable(vars, kept, &mut missing);
             return Err(if missing.is_empty() {

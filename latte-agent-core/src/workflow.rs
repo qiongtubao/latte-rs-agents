@@ -17520,6 +17520,8 @@ async fn run_workflow_serial(
                 let mut article_recheck: Option<crate::code2book::article_repair::Recheck> = None;
                 let mut disputed_fields = std::collections::BTreeMap::new();
                 let mut finding_evidence = crate::code2book::article_findings::evidence::EvidenceReview::for_template(&step.task, framing_review.is_some());
+                finding_evidence.track_disputes =
+                    crate::code2book::article_findings::structured::template(step, &wf.name).is_some();
                 let mut dispute_index = 0;
                 let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
                     .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));

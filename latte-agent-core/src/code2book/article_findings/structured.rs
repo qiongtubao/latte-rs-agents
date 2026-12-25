@@ -94,7 +94,15 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
         // A quoted omission must satisfy both FACT checks downstream:
         // the current field must contain the quote and the source must
         // support the finding. Never drop the quote to make it a GAP.
-        "FACT" | "GAP" => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
+        "FACT" | "GAP" => {
+            let quote = line(&field("quote"), &f.quote)?;
+            // Keep name and meaning anchors distinct in journalled receipts.
+            if f.target.trim().strip_prefix("terms.") == Some(quote) {
+                format!("[FACT]词条名「{quote}」")
+            } else {
+                format!("[FACT]「{quote}」")
+            }
+        }
         _ => return Err(format!("{} 只能是 FACT 或 GAP", field("kind"))),
     };
     let impact = line(&field("impact"), &f.impact)?;
@@ -263,6 +271,40 @@ fn decode_findings(review: &Review<'_>, material: Option<&Value>) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_term_name_can_authorize_a_scoped_rename_only_while_present() {
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["ptr_ptr.open"] = json!("打开对象");
+        vars.insert("article_draft".into(), draft.to_string());
+        let review = |quote: &str, source: &str| {
+            decode_review(
+                &json!({"summary":"核对术语","findings":[{
+            "target":"terms.ptr_ptr.open","kind":"FACT","quote":quote,"evidence":source,
+            "impact":"名称错误","suggestion":"更正词条名"}]})
+                .to_string(),
+                None,
+            )
+            .unwrap()
+        };
+        let assess =
+            |v: &HashMap<String, String>, s: &str| evidence::EvidenceReview::default().assess(v, s);
+        assert!(assess(&vars, &review("ptr.open", "free(x);")).is_err());
+        assert!(assess(&vars, &review("ptr_ptr.open", "unknown();")).is_err());
+        let raw = review("ptr_ptr.open", "free(x);");
+        let rejection = assess(&vars, &raw).unwrap().unwrap();
+        let repair = article_repair::Repair::prepare(&vars, &rejection)
+            .unwrap()
+            .unwrap();
+        let patch = json!({"base":repair.binding().base,"changes":[{"target":"terms.ptr_ptr.open","value":{"name":"ptr.open","meaning":"打开对象"}}]});
+        let after = repair.apply(&patch.to_string()).unwrap();
+        let updated: Value = decode(&after).unwrap();
+        assert_eq!(updated["terms"]["ptr.open"], "打开对象");
+        assert_eq!(updated["terms"]["指针"], draft["terms"]["指针"]);
+        vars.insert("article_draft".into(), after);
+        assert!(assess(&vars, &raw).is_err());
+    }
 
     #[test]
     fn explicit_advice_cannot_request_an_edit_or_grant_approval() {

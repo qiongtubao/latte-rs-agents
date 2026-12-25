@@ -1,4 +1,4 @@
-//! Scope disputes are bound to a single review snapshot by the checkpoint
+//! Evidence disputes are bound to a single review snapshot by the checkpoint
 //! digest. No reviewer-supplied explanation can authorize an edit.
 use super::*;
 
@@ -7,7 +7,15 @@ const MARK: &str = "[GAP] 越界证据待复核 ";
 const SUFFIX: &str = "\nSCOPE_RESOLUTIONS: ";
 
 #[derive(Default)]
-pub(crate) struct Ledger(BTreeMap<String, String>);
+pub(crate) struct Ledger {
+    open: BTreeMap<String, String>,
+    challenged: BTreeMap<String, String>,
+}
+
+fn identity(f: &Finding) -> String {
+    let key = json!([f.target, f.reason]);
+    publication::sha256(key.to_string().as_bytes())[..16].to_owned()
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +51,14 @@ fn disputed(f: &Finding) -> Option<(String, String)> {
 }
 
 impl Ledger {
+    pub(in crate::code2book::article_findings) fn challenge(&mut self, f: &Finding) {
+        if f.target != SCOPE_DISPUTE && f.target != "findings" {
+            self.challenged.insert(identity(f), f.target.clone());
+        }
+    }
+
+    // Only called after split validates the entire decision set. Rebuild
+    // pending work from failed checks, keeping the original ID on a retry.
     pub(crate) fn observe(&mut self, response: &str) {
         let (body, decisions) = response
             .rsplit_once(SUFFIX)
@@ -53,17 +69,22 @@ impl Ledger {
                 )
             })
             .unwrap_or((response, Vec::new()));
+        let mut next = std::mem::take(&mut self.challenged);
         for (i, f) in parse(body).unwrap_or_default().into_iter().enumerate() {
-            if let Some((id, target)) = disputed(&f) {
-                // A correction citing another out-of-scope source is still
-                // the same open dispute. Never grant the proposed edit.
-                if !decisions
+            let item = disputed(&f).or_else(|| {
+                let id = identity(&f);
+                next.remove(&id).map(|target| (id, target))
+            });
+            if let Some((id, target)) = item {
+                let original = decisions
                     .iter()
-                    .any(|d| d.finding == i + 1 && self.0.get(&d.id) == Some(&target))
-                {
-                    self.0.insert(id, target);
-                }
+                    .find(|d| d.finding == i + 1 && self.open.get(&d.id) == Some(&target));
+                next.insert(original.map_or(id, |d| d.id.clone()), target);
             }
+        }
+        // Never retire a pending decision on an unparseable retry.
+        if !next.is_empty() || !decisions.is_empty() {
+            self.open = next;
         }
     }
 
@@ -71,14 +92,14 @@ impl Ledger {
         &self,
         mut m: Option<std::sync::Arc<Value>>,
     ) -> Option<std::sync::Arc<Value>> {
-        if !self.0.is_empty() {
-            std::sync::Arc::make_mut(m.as_mut()?)[PENDING] = json!(self.0);
+        if !self.open.is_empty() {
+            std::sync::Arc::make_mut(m.as_mut()?)[PENDING] = json!(self.open);
         }
         m
     }
 
     pub(crate) fn prompt(&self, reason: String, vars: &HashMap<String, String>) -> String {
-        if self.0.is_empty() {
+        if self.open.is_empty() {
             return reason;
         }
         let material: Value = vars
@@ -86,31 +107,31 @@ impl Ledger {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         let options: BTreeMap<_, _> = self
-            .0
+            .open
             .values()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|target| (target, catalog::scoped_options(&material, target)))
             .collect();
-        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(self.0),json!(options))
+        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(self.open),json!(options))
     }
 
     pub(crate) fn pending(&self) -> bool {
-        !self.0.is_empty()
+        !self.open.is_empty()
     }
 
     // Revalidate even on replay or a transport that skipped tool validation.
     pub(crate) fn split<'a>(&self, response: &'a str) -> Result<&'a str, String> {
         let Some((body, raw)) = response.rsplit_once(SUFFIX) else {
             return if self.pending() {
-                Err("仍有越界意见未逐条裁决".into())
+                Err("仍有审阅意见未逐条裁决".into())
             } else {
                 Ok(response)
             };
         };
         let decisions: Vec<Resolution> =
             serde_json::from_str(raw).map_err(|_| "裁决记录格式错误")?;
-        validate(&self.0, &decisions, body)?;
+        validate(&self.open, &decisions, body)?;
         Ok(body)
     }
 }
