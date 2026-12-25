@@ -436,6 +436,9 @@ fn signatures_for(
     if let Some(paths) = payload["calculation_steps"][0]["definition"].get("paths") {
         policy.push_str(&compact(paths)?);
     }
+    if let Some(sites) = payload["calculation_steps"][0]["definition"].get("sites") {
+        policy.push_str(&compact(sites)?);
+    }
     let notes = publication::sha256(
         compact(&(
             rules.notes,

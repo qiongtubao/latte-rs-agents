@@ -3,11 +3,13 @@
 use super::*;
 mod decision;
 mod paths;
+mod sites;
 pub(in crate::code2book) use decision::{decision_note, exercise, prediction, scope_conflict};
 pub(in crate::code2book) use paths::path_note;
 
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
-    decision::address_conflict(m, text)
+    sites::conflict(m, text)
+        .or_else(|| decision::address_conflict(m, text))
         .or_else(|| paths::argument_conflict(m, text))
         .or_else(|| paths::path_conflict(m, text))
 }
@@ -23,6 +25,8 @@ pub(super) struct Scope {
     decisions: Vec<decision::Decision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     paths: BTreeMap<usize, paths::Call>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sites: BTreeMap<usize, sites::Site>,
 }
 
 // Reject only an explicit claim about the statement itself. A final return
@@ -93,6 +97,12 @@ pub(in crate::code2book) fn include(raw: &str, source: &Source, m: &mut Material
     m.calculation_steps.insert(0, guide);
     // Keep existing notes and the control trace ahead of optional examples.
     let fits = |m: &Material| compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096);
+    if fits(m) {
+        return;
+    }
+    if let Some(scope) = &mut m.calculation_steps[0].definition {
+        scope.sites.clear();
+    }
     if fits(m) {
         return;
     }
@@ -324,6 +334,7 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
             returns,
             join_notes,
             decisions,
+            sites: sites::index(raw, body),
             paths: paths::collect(raw, body, source).unwrap_or_default(),
         }),
         branch_line: None,
