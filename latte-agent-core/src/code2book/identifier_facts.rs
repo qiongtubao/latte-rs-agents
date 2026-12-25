@@ -1,7 +1,9 @@
 //! Conservative spelling checks against the article's source. Similarity
 //! can request a correction, but never substitutes for an exact reference.
 use super::*;
+mod calls;
 mod result_flow;
+pub(super) use calls::note_call_conflict;
 
 #[derive(Debug, Default)]
 pub(super) struct Index {
@@ -9,6 +11,7 @@ pub(super) struct Index {
     flow: Option<result_flow::Flow>,
     parameters: BTreeMap<String, String>,
     names: BTreeMap<String, usize>,
+    calls: calls::ByLine,
     known: BTreeSet<String>,
 }
 
@@ -69,6 +72,9 @@ impl Index {
             .extend(tokens(&raw).filter(|s| !s.is_ascii()).map(str::to_owned));
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
+            if node.kind() == "call_expression" {
+                index.calls.record(node, &raw, m.start_line);
+            }
             if matches!(
                 node.kind(),
                 "identifier" | "field_identifier" | "type_identifier"

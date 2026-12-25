@@ -1,0 +1,174 @@
+//! Bind a literal call in a line annotation to the pinned C syntax.
+//! A matching argument list is local to one line, not a global alias.
+use super::*;
+
+#[derive(Debug, Default)]
+pub(super) struct ByLine(BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>);
+
+impl ByLine {
+    pub(super) fn record(&mut self, node: tree_sitter::Node<'_>, raw: &str, start: usize) {
+        let (Some(name), Some(args)) = (
+            node.child_by_field_name("function"),
+            node.child_by_field_name("arguments"),
+        ) else {
+            return;
+        };
+        if name.kind() != "identifier"
+            || node.has_error()
+            || node.start_position().row != node.end_position().row
+        {
+            return;
+        }
+        let line = start.saturating_add(name.start_position().row);
+        let key = raw[args.byte_range()]
+            .split_ascii_whitespace()
+            .collect::<String>();
+        self.0
+            .entry(line)
+            .or_default()
+            .entry(key)
+            .or_default()
+            .insert(raw[name.byte_range()].to_owned());
+    }
+}
+
+pub(in crate::code2book) fn note_call_conflict(
+    m: &Material,
+    line: usize,
+    note: &str,
+) -> Option<String> {
+    if !note.contains('(') {
+        return None;
+    }
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    let calls = index.calls.0.get(&line)?;
+    // Bare words and single-argument examples are too weak. Compare only
+    // simple expressions with two operands and preserve the operator.
+    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*(\([ \t]*[a-zA-Z_][a-zA-Z_0-9]*[ \t]*(?:==|!=|<=|>=|<|>|,)[ \t]*[a-zA-Z_0-9]+[ \t]*\))").unwrap()
+    });
+    for matched in CALL.captures_iter(note) {
+        let claim = matched.get(1)?;
+        let name = claim.as_str();
+        let before = note[..claim.start()].trim_end();
+        if name.len() < 5
+            || !identifier(name)
+            || name == m.symbol
+            || index.names.contains_key(name)
+            || index.known.contains(name)
+            || m.calculation_steps
+                .iter()
+                .any(|g| g.caller().is_some_and(|(caller, _)| caller == name))
+            || m.callers.iter().any(|caller| caller.source.symbol == name)
+            || before.ends_with(['.', ':'])
+            || before.ends_with("->")
+        {
+            continue;
+        }
+        let key = matched[2].split_ascii_whitespace().collect::<String>();
+        let Some(names) = calls.get(&key) else {
+            continue;
+        };
+        if names.len() != 1 {
+            continue;
+        }
+        let actual = names.first()?;
+        // A non-trivial substitution needs corroboration in the same note.
+        // Never replace an unknown helper just because it takes the same args.
+        if !one_edit(name.as_bytes(), actual.as_bytes())
+            && !(name.as_bytes().get(..2) == actual.as_bytes().get(..2)
+                && crate::learn_cite::contains_word(note, actual))
+        {
+            continue;
+        }
+        return Some(format!("讲解中的 {name}{key} 与 {} 第 {line} 行不符，该行调用的是 {actual}{key}。请核对调用名。", m.source_path));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material(code: &[&str]) -> Material {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code = code.iter().map(|s| s.to_string()).collect();
+        m
+    }
+
+    #[test]
+    fn only_a_unique_direct_call_on_the_claimed_line_is_evidence() {
+        let m = material(&["if (unlikely(arena == NULL)) {", "return 0;", "}"]);
+        let bad = "当 unused(arena == NULL) 为真时进入该分支（unlikely 是给编译器的分支预测提示）；随后在下一行返回。";
+        let reason = article_contract::note_error(&m, 42, bad).unwrap();
+        assert!(reason.contains("unused") && reason.contains("unlikely") && reason.contains("42"));
+        assert!(article_contract::note_error(&m, 42, &bad.replace("unused", "unlikely")).is_none());
+        assert!(note_call_conflict(&m, 43, bad).is_none());
+        assert!(note_call_conflict(&m, 42, "调用 unlikley (arena==NULL)").is_some());
+        for note in [
+            "unused(arena == NULL)",
+            "调用 unlikley(arena != NULL)",
+            "调用 unlikley(other == NULL)",
+            "obj.unlikley(arena == NULL)",
+            "unlikley(arena)",
+        ] {
+            assert!(note_call_conflict(&m, 42, note).is_none(), "{note}");
+        }
+        for code in [
+            "/* unlikely(arena == NULL) */",
+            "log_msg(\"unlikely(arena == NULL)\");",
+            "if (obj->unlikely(arena == NULL)) {}",
+            "if (unlikely(arena == NULL) || check(arena == NULL)) {}",
+        ] {
+            assert!(
+                note_call_conflict(&material(&[code]), 42, bad).is_none(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_cited_symbols_and_languages_cannot_suggest_replacements() {
+        let note = "这里调用 merges(a,b)";
+        let lines = ["merge(a, b);"];
+        let mut m = material(&lines);
+        m.source_path = "test.rs".into();
+        assert!(note_call_conflict(&m, 42, note).is_none());
+        let mut m = material(&lines);
+        m.supporting_evidence = serde_json::from_value(json!([{"source":{"path":"other.c","symbol":"merges","start":1,"end":1},"code":["void merges(int a,int b);"]}])).unwrap();
+        assert!(note_call_conflict(&m, 42, note).is_none());
+        assert!(
+            note_call_conflict(&material(&["merge(a,b);", "merges(x,y);"]), 42, note).is_none()
+        );
+    }
+
+    #[test]
+    fn wrong_callee_rejects_only_the_corresponding_batch_entry() {
+        let workflow: crate::workflow::WorkflowDef = toml::from_str(
+            r#"
+name = "code2book_write_article"
+[[steps]]
+id = "write"
+role = "tech_writer"
+task = "材料 {{material}} 批次 {{article_batch}}"
+"#,
+        )
+        .unwrap();
+        let m = material(&["init();", "merge(a, b);"]);
+        let batch =
+            article_batches::Batch::start(&json!(m).to_string(), &workflow.steps[0], None).unwrap();
+        let submit = |name: &str| {
+            batch.accept_checked(
+                &json!({"notes":[
+                    {"line":42,"text":"初始化。"},
+                    {"line":43,"text":format!("调用 {name}(a,b) 合并两个对象。")}
+                ]})
+                .to_string(),
+            )
+        };
+        let rejection = submit("merges").err().unwrap();
+        assert_eq!(rejection.issues.len(), 1);
+        assert_eq!(rejection.issues[0].path, "/notes/1/text");
+        assert!(submit("merge").is_ok());
+    }
+}

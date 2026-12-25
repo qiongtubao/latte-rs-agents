@@ -536,6 +536,7 @@ pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String
     macro_evidence::conflict(m, &format!("notes.{line}"), note)
         .or_else(|| locations::conflict(m, note))
         .or_else(|| article_batches::guard_conflict(m, None, note))
+        .or_else(|| identifier_facts::note_call_conflict(m, line, note))
         .or_else(|| article_batches::symbol_conflict(m, note))
         .or_else(|| note_text_error(m, line, note).map(str::to_owned))
 }
