@@ -125,14 +125,17 @@ pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
     static EXTRA_ADDRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:传入|传递|实参)(?:的是|为|了|是)? *\x60?& *([a-zA-Z_][a-zA-Z_0-9]*)\x60? *的地址(?:$|[，,：:])").unwrap()
     });
+    static ADDRESS_OBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:把|将) *\x60?& *([a-zA-Z_][a-zA-Z_0-9]*)\x60? *的地址 *(?:传入|传给|传递|作为实参)").unwrap()
+    });
     for sentence in text.split(['。', '；', ';', '\n']) {
         if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) || !sentence.contains(&d.flag)
         {
             continue;
         }
-        if EXTRA_ADDRESS
-            .captures_iter(sentence)
-            .any(|c| c[1] == d.flag)
+        if [&*EXTRA_ADDRESS, &*ADDRESS_OBJECT]
+            .iter()
+            .any(|pattern| pattern.captures_iter(sentence).any(|c| c[1] == d.flag))
         {
             return Some(format!("第 {} 行的 &{} 已经表示 {} 的地址。请写“传入 {} 的地址”或“传入 &{}”，只取一次地址。", binding.end, d.flag, d.flag, d.flag, d.flag));
         }
@@ -539,12 +542,14 @@ mod tests {
             "把结果写到 ready 指向的变量。",
             "ready 是指针。",
             "传入的是 &ready 的地址，因此返回值赋给 value。",
+            "第 4 至 5 行把 &ready 的地址传给加载函数。",
         ] {
             assert!(article_contract::prose_error(&m, bad).is_some());
             assert!(article_contract::locations::conflict(&m, bad).is_some());
         }
         for ok in [
             "把 ready 的地址传入。",
+            "把 &ready 传给加载函数。",
             "传入的是 &ready。",
             "传入 ready 的地址。",
             "&ready 指向的变量。",
