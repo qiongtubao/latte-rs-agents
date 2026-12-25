@@ -2,6 +2,8 @@
 //! approval hashes and publication. Neither tool nor text can supply a seal.
 use super::*;
 
+pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
+
 pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。findings 只列阻断发布的实质问题，无问题时提交空数组。每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
@@ -126,7 +128,10 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
     let bound = if f.evidence.trim_start().starts_with('@') {
         use catalog::ReferenceError;
         let m = material.ok_or_else(|| format!("findings[{i}].evidence 缺少审阅材料"))?;
-        match catalog::resolve(m, target, &f.evidence) {
+        // Tolerate one trailing list separator on the wire only. The
+        // persisted receipt still binds every ID through strict resolution.
+        let ids = f.evidence.trim_end();
+        match catalog::resolve(m, target, ids.strip_suffix(',').unwrap_or(ids)) {
             Ok(anchor) => Some(anchor),
             Err(ReferenceError::Unknown(n)) => {
                 return Err(format!("findings[{i}].evidence 第 {} 个引用无效", n + 1))
@@ -147,7 +152,7 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
                     "目标字段"
                 };
                 return Ok(Finding {
-                    target: "findings".into(),
+                    target: SCOPE_DISPUTE.into(),
                     reason: format!("[GAP] 第 {} 条意见的 {} 超出 {field} 范围，整条意见待复核，请按证据目录重新核查。", i + 1, ids.join(",")),
                 });
             }
@@ -157,7 +162,25 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
     } else {
         None
     };
-    let reason = reason(&f, i, bound.as_deref().unwrap_or(&f.evidence))?;
+    let mut reason = reason(&f, i, bound.as_deref().unwrap_or(&f.evidence))?;
+    // Only an explicit final disposition in the suggestion can downgrade
+    // an item. Quoted draft text and explanations are not control fields.
+    // The existing STYLE gate requires recheck for an advisory-only list.
+    let disposition = f
+        .suggestion
+        .trim()
+        .trim_end_matches(['。', '.'])
+        .rsplit(['。', '；', ';'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if matches!(
+        disposition,
+        "非阻断" | "无需修改" | "无需修改，仅作核对记录"
+    ) && !reason.starts_with("[GAP] 跨行引文")
+    {
+        reason.insert_str(0, "[STYLE]");
+    }
     Ok(Finding {
         target: target.to_owned(),
         reason,
@@ -235,6 +258,55 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_advice_cannot_request_an_edit_or_grant_approval() {
+        let vars = article_repair::tests::fixture();
+        let advice = json!({"target":"recap","kind":"FACT","quote":"根据当前分支",
+            "evidence":"free(x);","impact":"术语可优化","suggestion":"可补充背景。非阻断。"});
+        let mut defect = advice.clone();
+        defect["target"] = json!("explanation");
+        defect["suggestion"] = json!("无需修改标题，但要说明释放条件。");
+        let review = |items: Value| {
+            decode_review(
+                &json!({"summary":"核对条件","findings":items}).to_string(),
+                None,
+            )
+            .unwrap()
+        };
+        let mut gate = evidence::EvidenceReview::default();
+        let only = review(json!([advice]));
+        assert!(only.starts_with("VERDICT: REJECT"));
+        assert!(gate.assess(&vars, &only).is_err());
+        assert!(gate.ready_repair(&vars).is_none());
+        let mixed = review(json!([advice, defect]));
+        let repair = gate.assess(&vars, &mixed).unwrap().unwrap();
+        assert!(repair.contains("explanation") && !repair.contains("recap"));
+    }
+
+    #[test]
+    fn one_trailing_separator_does_not_change_bound_evidence() {
+        let m = json!({"revision":"pinned","start_line":7,"code":["free(x);"]});
+        let ids = catalog::view(&m);
+        let id = ids.as_object().unwrap().keys().next().unwrap();
+        let decode = |evidence: &str| {
+            decode_review(
+                &json!({"summary":"核查","findings":[{
+            "target":"recap","kind":"GAP","quote":"","evidence":evidence,
+            "impact":"缺少条件","suggestion":"补充条件"}]})
+                .to_string(),
+                Some(&m),
+            )
+        };
+        assert_eq!(decode(id).unwrap(), decode(&format!("{id}, ")).unwrap());
+        for bad in [
+            format!("{id},,"),
+            format!("{id},@unknown,"),
+            format!("{id},{id},"),
+        ] {
+            assert!(decode(&bad).is_err());
+        }
+    }
 
     #[test]
     fn quoted_gaps_survive_a_disputed_sibling_only_with_current_text_and_evidence() {

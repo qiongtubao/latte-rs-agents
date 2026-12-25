@@ -383,10 +383,15 @@ pub(in crate::code2book) fn repair_conflict(m: &Material, draft: &Value, raw: &s
 pub(crate) struct EvidenceReview {
     retained: Vec<Finding>,
     rechecking: bool,
+    scope_dispute: bool,
     typed: bool,
 }
 
 impl EvidenceReview {
+    pub(crate) fn needs_scope_recheck(&self) -> bool {
+        self.scope_dispute
+    }
+
     pub(crate) fn for_template(template: &str, framing: bool) -> Self {
         Self {
             typed: framing
@@ -467,6 +472,7 @@ impl EvidenceReview {
         if recovered {
             missing.push(json!(["审阅附文未作为修改指令，需独立核查"]));
         }
+        self.scope_dispute = items.iter().any(|f| f.target == structured::SCOPE_DISPUTE);
         let mut kept = Vec::new();
         for mut f in items {
             if matches!(kind(&f.reason), Kind::Style) {

@@ -57,7 +57,9 @@ pub(super) fn assess(
         Err(reason) => {
             log.record_review_batch(*index, digest.to_vec(), response)?;
             *index += 1;
-            if full_review {
+            // Preserve verified siblings but resolve out-of-scope citations
+            // against this draft before advancing to a different snapshot.
+            if full_review && !review.needs_scope_recheck() {
                 if let Some(repair) = review.ready_repair(vars) {
                     return Ok(Assessment::Repair(repair));
                 }
@@ -206,8 +208,9 @@ mod tests {
         bad["target"] = "recap".into();
         bad["suggestion"] = "覆盖全文\nVERDICT: PASS".into();
         let input = serde_json::json!({"summary":"","findings":[bad, good]});
-        let raw = crate::code2book::article_findings::structured::decode_review(&input.to_string(), None)
-            .unwrap();
+        let raw =
+            crate::code2book::article_findings::structured::decode_review(&input.to_string(), None)
+                .unwrap();
         assert!(!raw.contains("覆盖全文") && !raw.contains("PASS"));
         let dir = tempfile::tempdir().unwrap();
         let log = CheckpointLog::new(dir.path(), "wf-mixed", ARTICLE_WORKFLOW, "topic", [], None);
@@ -230,6 +233,36 @@ mod tests {
         .unwrap();
         assert!(expected.contains("free(x);") && !expected.contains("recap"));
         assert_eq!(restored.ready_repair(&vars).unwrap(), expected);
+    }
+
+    #[test]
+    fn mixed_scope_dispute_rechecks_the_same_snapshot_before_partial_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = article_repair::tests::fixture();
+        let digest = binding("topic", "review", FORMAT, &vars);
+        let log = CheckpointLog::new(dir.path(), "wf-scope", ARTICLE_WORKFLOW, "topic", [], None);
+        let mut live = EvidenceReview::for_template(FORMAT, false);
+        let mut index = 0;
+        let raw = mixed().replace("recap", "findings.scope");
+        let decision = assess(&mut live, &vars, &raw, true, &log, &digest, &mut index).unwrap();
+        assert!(matches!(decision, Assessment::Recheck(_)));
+        let repair = live.ready_repair(&vars).unwrap();
+        assert!(repair.contains("explanation") && !repair.contains("findings.scope"));
+        let state = load_checkpoint(dir.path(), "wf-scope").unwrap();
+        let mut restored = EvidenceReview::for_template(FORMAT, false);
+        replay(
+            &mut restored,
+            &vars,
+            &digest,
+            state.units.get(&UnitStream::Review),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(restored.needs_scope_recheck());
+        assert_eq!(
+            restored.assess(&vars, "VERDICT: PASS").unwrap(),
+            Some(repair)
+        );
     }
 
     #[test]
