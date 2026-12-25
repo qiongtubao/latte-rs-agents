@@ -329,6 +329,8 @@ pub(crate) struct Session {
     pub(super) direct_verdict: bool,
     article_review: bool,
     pub(super) review_material: Option<Arc<Value>>,
+    pub(super) review_snapshot: Option<Arc<crate::code2book::article_findings::structured::scope::Snapshot>>,
+    retained_review: Option<String>,
     pub(super) experiment_batch: Option<BatchNormalizer>,
     pub(super) article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     pub(super) correction_keys: Option<Vec<String>>,
@@ -377,6 +379,8 @@ impl Session {
             direct_verdict: false,
             article_review: false,
             review_material: None,
+            review_snapshot: None,
+            retained_review: None,
             experiment_batch: None,
             article_binding: None,
             correction_keys: None,
@@ -705,7 +709,15 @@ impl Session {
                 Text::Explanation(value) if path == "/explanation" => value,
                 Text::Explanation(_) => return None,
             }
-        } else if native && !body.starts_with(['{', '[', '`']) {
+        } else if !body.starts_with(['{', '[', '`']) && (native || (
+            !body.is_empty()
+                && !body.contains(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+                && !body.contains("workflow_update")
+                && !["VERDICT:", "TARGETS:", "FIX:", "BOOK_REVIEW_"].iter().any(|key| body.starts_with(key))
+                && serde_json::from_str::<Value>(body).is_err()
+        )) {
+            // Some text transports unwrap the JSON string. Only the single
+            // engine-bound path can change, and the complete draft is rechecked.
             body.to_owned()
         } else {
             return None;
@@ -733,10 +745,17 @@ impl Session {
                 Some(snapshot) => structured::decode_bound_review(body, snapshot)?,
                 None => structured::decode_review(body, None)?,
             };
+            let text = match &self.review_snapshot {
+                Some(snapshot) => snapshot.check_initial(
+                    text, &mut self.retained_review, self.used.load(Ordering::Relaxed) < self.limit,
+                )?,
+                None => text,
+            };
             self.check(&text, false)?;
             if self.direct_verdict {
                 loop_verdict(&self.step, &text)?;
             }
+            self.retained_review = None;
             return Ok(text);
         }
         let mut text = if native && self.validator.is_none() {
@@ -1053,6 +1072,45 @@ mod tests {
         s.direct_verdict = true;
         s.configure_article_review(crate::code2book::ARTICLE_WORKFLOW);
         s
+    }
+
+    #[test]
+    fn initial_review_preserves_siblings_across_read_only_corrections() {
+        use crate::code2book::article_findings::{evidence, structured::scope::Snapshot};
+        let (mut vars, source, _) = evidence::tests::generated_note_fixture();
+        let locked = json!({"target":"notes.2","kind":"GAP","quote":"",
+            "evidence":"void *result;","impact":"缺少条件","suggestion":"补充条件"});
+        let mut other = locked.clone();
+        other["target"] = json!("recap");
+        let mixed = json!({"summary":"核查","findings":[locked,other]}).to_string();
+        let empty = json!({"summary":"已核对","findings":[]}).to_string();
+        for native in [true, false] {
+            let mut s = review_session();
+            s.review_snapshot = Snapshot::bind(&vars);
+            s.review_material = Some(Arc::new(source.clone()));
+            let disputed = mixed.replace("void *result;", "unknown();");
+            let deferred = s.submit(&disputed, native).unwrap();
+            assert!(deferred.contains("notes.2") && deferred.contains("recap"));
+            for _ in 0..2 {
+                assert!(s.submit(&mixed, native).unwrap_err().contains("只读"));
+            }
+            assert!(s.submit("{", native).is_err());
+            let receipt = s.submit(&empty, native).unwrap();
+            assert!(receipt.starts_with("VERDICT: REJECT"));
+            assert!(!receipt.contains("notes.2"));
+            assert_eq!(receipt.matches("recap：").count(), 1);
+            let mut gate = evidence::EvidenceReview::for_template(&s.step.task, false);
+            assert_eq!(gate.assess(&vars, &receipt).unwrap(), Some(receipt));
+            assert!(s.submit(&empty, native).unwrap().starts_with("VERDICT: PASS"));
+        }
+
+        let mut draft: Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+        draft["notes"]["2"] = json!("手写讲解");
+        vars.insert("article_draft".into(), draft.to_string());
+        let mut s = review_session();
+        s.review_snapshot = Snapshot::bind(&vars);
+        s.review_material = Some(Arc::new(source));
+        assert!(s.submit(&mixed, true).unwrap().contains("notes.2"));
     }
 
     #[test]
@@ -1435,6 +1493,7 @@ mod tests {
     #[test]
     fn one_text_correction_binds_the_candidate_and_revalidates_the_whole_draft() {
         for (raw, native) in [
+            ("修正", false),
             (r#""修正""#, false),
             (r#"{"解释":"修正"}"#, false),
             (r#"{"output":"修正"}"#, false),
@@ -1465,6 +1524,9 @@ mod tests {
             assert!(feedback.get("update_example").is_none());
             assert!(feedback["replace_rule"].as_str().unwrap().contains("JSON 字符串"));
             assert!(!note.contains("$workflow_update"));
+            for control in ["VERDICT: PASS", "null", "[]", "说明\n修正", "workflow_update"] {
+                assert!(s.article_text_update(control, false).is_none());
+            }
             for bad in [
                 r#"{"解释":"修正","terms":{}}"#,
                 r#"{"解释":"修正","revision":0}"#,

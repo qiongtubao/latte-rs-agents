@@ -2,6 +2,76 @@
 //! digest. No reviewer-supplied explanation can authorize an edit.
 use super::*;
 
+// Initial submissions have no dispute IDs yet. Keep the draft outside the
+// evidence catalog so draft text can never be cited as source material.
+pub(crate) struct Snapshot {
+    vars: HashMap<String, String>,
+}
+
+impl Snapshot {
+    pub(crate) fn bind(vars: &HashMap<String, String>) -> Option<std::sync::Arc<Self>> {
+        Some(std::sync::Arc::new(Self {
+            vars: HashMap::from([
+                ("article_draft".into(), vars.get("article_draft")?.clone()),
+                ("material".into(), vars.get("material")?.clone()),
+            ]),
+        }))
+    }
+
+    // Preserve siblings as unverified findings, never as patch permissions.
+    // They will go through the ordinary evidence gate on a successful submit.
+    pub(crate) fn check_initial(
+        &self,
+        text: String,
+        retained: &mut Option<String>,
+        can_correct: bool,
+    ) -> Result<String, String> {
+        if text.starts_with("VERDICT: PASS\n") {
+            return Ok(retained.clone().unwrap_or(text));
+        }
+        let original = if let Some(prior) = retained {
+            let mut all = parse(prior).ok_or("无法恢复同轮审阅意见")?;
+            all.extend(parse(&text).ok_or("无法定位审阅意见")?);
+            canonical_receipt(all).ok_or("无法合并同轮审阅意见")?
+        } else {
+            text
+        };
+        if !can_correct || !original.contains("notes.") {
+            return Ok(original);
+        }
+        let items = parse(&original).ok_or("无法定位审阅意见")?;
+        let mut kept = Vec::new();
+        let source: Material = decode(&self.vars["material"])?;
+        let draft: Value = decode(&self.vars["article_draft"])?;
+        let mut blocked = BTreeSet::new();
+        for f in items {
+            if !f.reason.starts_with("[STYLE]")
+                && derived_line(&source, &draft, &f.target).is_some()
+                && quoted_owner(&source, &draft, &f.reason).is_none()
+            {
+                blocked.insert(f.target);
+            } else {
+                kept.push(f);
+            }
+        }
+        if blocked.is_empty() {
+            return Ok(original);
+        }
+        // Submission corrections and workflow rechecks share one budget.
+        // If another issue needs adjudication, journal the complete set once.
+        if !kept.is_empty() {
+            let combined = canonical_receipt(kept).ok_or("无法合并同轮审阅意见")?;
+            let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
+            gate.track_disputes = true;
+            if !matches!(gate.assess(&self.vars, &combined), Ok(Some(_))) {
+                return Ok(original);
+            }
+            *retained = Some(combined);
+        }
+        Err(format!("{} 是按当前源码生成的只读讲解，不能原地修订。其他意见已保留，请只提交核实后的可编辑字段问题，无新增问题时 findings 填空数组。", json!(blocked)))
+    }
+}
+
 const PENDING: &str = "_pending_review_scope";
 const READ_ONLY: &str = "_review_read_only_targets";
 const MARK: &str = "[GAP] 越界证据待复核 ";

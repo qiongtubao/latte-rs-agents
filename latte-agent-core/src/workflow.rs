@@ -14562,6 +14562,7 @@ struct SpeakerDispatch {
     unit_label: Option<String>,
     experiment_batch: Option<(usize, draft_batches::Active)>,
     review_material: Option<Arc<serde_json::Value>>,
+    review_snapshot: Option<Arc<crate::code2book::article_findings::structured::scope::Snapshot>>,
     article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     correction_keys: Option<Vec<String>>,
     record_decoder: Option<submission::RecordDecoder>,
@@ -14635,6 +14636,7 @@ impl SpeakerDispatch {
             unit_label: None,
             experiment_batch: None,
             review_material: None,
+            review_snapshot: None,
             article_binding: None,
             correction_keys: None,
             record_decoder: None,
@@ -15227,6 +15229,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     session.direct_verdict = inp.direct_verdict;
                     session.configure_article_review(workflow_name);
                     session.review_material = inp.review_material.clone();
+                    session.review_snapshot = inp.review_snapshot.clone();
                     session.article_binding = inp.article_binding.clone();
                     session.correction_keys = inp.correction_keys.clone();
                     session.record_decoder = inp.record_decoder.clone();
@@ -17525,6 +17528,9 @@ async fn run_workflow_serial(
                 let mut dispute_index = 0;
                 let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
                     .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
+                let review_snapshot = finding_evidence.track_disputes.then(||
+                    crate::code2book::article_findings::structured::scope::Snapshot::bind(&step_vars)
+                ).flatten();
                 let review_material = dispute_binding.as_ref()
                     .and_then(|_| step_vars.get("material"))
                     .and_then(|raw| serde_json::from_str(raw).ok())
@@ -17603,6 +17609,9 @@ async fn run_workflow_serial(
                     // Scoped reviews submit JSON receipts. Their binder, not
                     // the model, produces the eventual control line.
                     dispatch.review_material = finding_evidence.scope.material(review_material.clone());
+                    if !finding_evidence.scope.pending() {
+                        dispatch.review_snapshot = review_snapshot.clone();
+                    }
                     dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     if let Some(round) = &review_round {
@@ -19572,6 +19581,7 @@ async fn run_dag_step(
                 unit_label: None,
                 experiment_batch: None,
                 review_material: None,
+                review_snapshot: None,
                 article_binding: None,
                 correction_keys: None,
                 record_decoder: None,

@@ -602,7 +602,7 @@ impl EvidenceReview {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn fix(body: &str) -> String {
         normalize(&format!("VERDICT: REJECT\n{body}")).unwrap()
@@ -889,8 +889,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mixed_dispute_cannot_replay_a_read_only_note_after_pass() {
+    pub(crate) fn generated_note_fixture() -> (HashMap<String, String>, Value, String) {
         let mut vars = article_repair::tests::fixture();
         let mut payload: Value = decode(&vars["material"]).unwrap();
         payload["code"] = json!([" void *result;", " void *other;"]);
@@ -907,6 +906,12 @@ mod tests {
         draft["notes"] = json!({"2":note});
         vars.insert("material".into(), payload.to_string());
         vars.insert("article_draft".into(), draft.to_string());
+        (vars, payload, note)
+    }
+
+    #[test]
+    fn mixed_dispute_cannot_replay_a_read_only_note_after_pass() {
+        let (vars, payload, note) = generated_note_fixture();
         let mut state = EvidenceReview::default();
         let review=fix(&format!("FIX: notes.2 | [FACT]「{note}」「void *result;」改注释\nFIX: recap | [GAP]「未知材料」缺少条件"));
         assert!(state.assess(&vars, &review).unwrap_err().contains("只读"));
