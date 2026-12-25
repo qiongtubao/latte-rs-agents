@@ -126,7 +126,11 @@ impl Failure {
     }
 
     pub(super) fn only_field(&self, field: &str) -> bool {
-        self.0.len() == 1 && self.0.contains_key(field)
+        self.single_field() == Some(field)
+    }
+
+    pub(super) fn single_field(&self) -> Option<&str> {
+        (self.0.len() == 1).then(|| self.0.first_key_value().unwrap().0.as_str())
     }
 
     pub(super) fn matches_missing_notes(&self, missing: &BTreeSet<usize>) -> bool {

@@ -1,4 +1,4 @@
-//! Limit review to validated framing edits or a selected single-field polish.
+//! Limit review to validated framing edits or a verified single-field change.
 //! A missed proof falls back to the original full review.
 use super::*;
 use crate::workflow::{WorkflowDef, WorkflowStepDef};
@@ -98,6 +98,15 @@ impl FramingReview {
         article_blocks::check_receipts(prior, &before, &m).ok()?;
         let current = validate_draft(raw, &m).ok()?;
         article_contract::check_submission(&current, &m).ok()?;
+        // Derive automatic repairs from the sealed original, never from
+        // a writer's change list. polish_view verifies the entire delta.
+        let target = match target {
+            Some(field) => Some(field),
+            None => match article_contract::check_submission(&before, &m) {
+                Ok(()) => None,
+                Err(failure) => Some(failure.single_field()?.to_owned()),
+            },
+        };
         if let Some(field) = target {
             let payload: Value = decode(material).ok()?;
             if !payload["_write_inputs"].is_string()
@@ -233,6 +242,43 @@ mod tests {
         assert_eq!(normalized(&legacy), normalized(review));
         legacy.task.push_str("额外核对引用来源");
         assert_ne!(normalized(&legacy), normalized(review));
+    }
+
+    #[test]
+    fn automatic_review_requires_one_original_failure_and_the_exact_delta() {
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["_write_inputs"] = json!("same");
+        let material = compact(&payload).unwrap();
+        let m: Material = decode(&material).unwrap();
+        let current: Value = decode(&vars["article_draft"]).unwrap();
+        let build = |old: &Value, new: &Value| {
+            let before: Draft = serde_json::from_value(old.clone()).unwrap();
+            let mut receipt = old.clone();
+            receipt["_approval_sha256"] = json!(publication::approval(&m, &before).unwrap());
+            receipt["_write_inputs"] = json!("same");
+            receipt["_blocks"] = json!({"evidence":{"local":"local"}});
+            receipt["_blocks"]["paragraphs"] =
+                article_blocks::receipts(&receipt, &before, &m).unwrap();
+            FramingReview::from_receipt(&receipt, "local", &material, &new.to_string(), None)
+        };
+        for (path, target) in [
+            ("/terms/指针", "terms.指针"),
+            ("/example_reason", "example_reason"),
+            ("/recap", "recap"),
+            ("/notes/42", "notes.42"),
+        ] {
+            let mut old = current.clone();
+            *old.pointer_mut(path).unwrap() = json!("此处只有满足判断条件才会提前返回。".repeat(2));
+            let review = build(&old, &current).unwrap();
+            assert_eq!(review.target.as_deref(), Some(target));
+            assert!(review.needs_full_review("VERDICT: REJECT\nTARGETS: [\"answer\"]"));
+            let mut extra = current.clone();
+            extra["introduction"] = json!("这是额外改变的开场内容");
+            assert!(build(&old, &extra).is_none());
+            old["introduction"] = json!("上一章的内容说明这个条件");
+            assert!(build(&old, &current).is_none());
+        }
     }
 
     #[test]

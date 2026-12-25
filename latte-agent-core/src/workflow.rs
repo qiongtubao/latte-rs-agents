@@ -17304,7 +17304,7 @@ async fn run_workflow_serial(
                         article_patch = Some(Arc::new(repair));
                         step_feedback = Some(feedback);
                         let _ = ctx.event_tx.send(ChatEvent::Status {
-                            message: "已核对验收稿版本，仅修订校验失效的字段，随后重新校验和审阅全文".into(),
+                            message: "已核对验收稿版本，仅修订失效字段，随后校验全文并复审受影响的段落".into(),
                         });
                     } else {
                         article_start = Some((saved, prior, imported.is_some()));
