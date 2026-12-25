@@ -130,7 +130,9 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
     }
     let f: Item = serde_json::from_str(raw).map_err(|e| format!("findings[{i}]：{e}"))?;
     let target = line(&format!("findings[{i}].target"), &f.target)?;
-    if target.contains([':', '：', '|', '｜'])
+    if matches!(target, "findings" | SCOPE_DISPUTE)
+        || target.starts_with("findings[")
+        || target.contains([':', '：', '|', '｜'])
         || matches!(target, "VERDICT" | "TARGETS" | "FIX" | "BOOK_REVIEW_SHA256")
     {
         return Err(format!("findings[{i}].target 只能指定一个字段"));
@@ -215,11 +217,21 @@ fn summary(raw: &str) -> Result<String, String> {
 }
 
 pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
+    decode_payload(raw, material, false)
+}
+
+// A workflow bound to a snapshot can journal even an entirely malformed
+// item list. A broken envelope is never recoverable at this layer.
+pub(crate) fn decode_bound_review(raw: &str, material: &Value) -> Result<String, String> {
+    decode_payload(raw, Some(material), true)
+}
+
+fn decode_payload(raw: &str, material: Option<&Value>, bound: bool) -> Result<String, String> {
     if !raw.trim_start().starts_with('{') {
         return Err("审阅结果必须是 JSON 对象".into());
     }
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
-    let body = decode_findings(&review, material)?;
+    let body = decode_findings(&review, material, bound)?;
     if review.resolutions.is_some()
         && !review.findings.is_empty()
         && parse(&body).is_none_or(|items| items.len() != review.findings.len())
@@ -229,7 +241,11 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
     scope::attach(body, material, review.resolutions)
 }
 
-fn decode_findings(review: &Review<'_>, material: Option<&Value>) -> Result<String, String> {
+fn decode_findings(
+    review: &Review<'_>,
+    material: Option<&Value>,
+    bound: bool,
+) -> Result<String, String> {
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
     if review.findings.is_empty() {
@@ -239,31 +255,24 @@ fn decode_findings(review: &Review<'_>, material: Option<&Value>) -> Result<Stri
         ));
     }
     let mut items = Vec::new();
-    let mut invalid = Vec::new();
     let mut first_error = None;
+    let mut valid = false;
     for (i, entry) in review.findings.iter().enumerate() {
         match decode_item(entry.get(), i, material) {
-            Ok(item) => items.push(item),
+            Ok(item) => {
+                valid = true;
+                items.push(item);
+            }
             Err(error) => {
                 first_error.get_or_insert(error);
-                invalid.push(i);
+                // Keep the original ordinal. Never replay a malformed target,
+                // quote, model instruction or serde diagnostic as evidence.
+                items.push(scope::unlocated(i + 1, entry.get()));
             }
         }
     }
-    if items.is_empty() {
+    if !valid && !bound {
         return Err(first_error.unwrap_or_else(|| "缺少可解析的审阅意见".into()));
-    }
-    // A non-addressable, quote-free dispute goes through the same journal
-    // and replay gate as unsupported evidence. Never echo bad payloads or
-    // let filtering turn a nonempty array into approval.
-    if !invalid.is_empty() {
-        items.push(Finding {
-            target: "findings".into(),
-            reason: format!(
-                "[GAP] 审阅意见格式有误，需独立复核。数组下标：{}",
-                json!(invalid)
-            ),
-        });
     }
     canonical_receipt(items).ok_or_else(|| "审阅意见无法映射到字段".into())
 }

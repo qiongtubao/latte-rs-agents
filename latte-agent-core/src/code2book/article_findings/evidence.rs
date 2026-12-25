@@ -206,6 +206,10 @@ fn numbered_source<'a>(anchor: &'a str, material: &Value) -> Option<&'a str> {
 }
 
 fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
+    // Metadata keys in a dispute are not quotations from a source file.
+    if matches!(f.target.as_str(), "findings" | structured::SCOPE_DISPUTE) {
+        return false;
+    }
     let mut quotes = revisions::quotes(&f.reason);
     let cited = match kind(&f.reason) {
         Kind::Fact => {
@@ -572,7 +576,10 @@ impl EvidenceReview {
         let ownership_dispute = self.track_disputes && missing.is_empty() && kept.iter().any(|f| {
             let single = receipt(std::slice::from_ref(f)).expect("one finding");
             filter_rejection(vars, &single).is_none()
-                && article_repair::review_conflict(vars, &single).is_some()
+                && (article_repair::review_conflict(vars, &single).is_some()
+                    || article_repair::check_rejection(
+                        &single, &vars["material"], &vars["article_draft"],
+                    ).is_err())
         });
         if !missing.is_empty() || kept.is_empty() || mixed_ownership || ownership_dispute {
             self.rechecking = true;

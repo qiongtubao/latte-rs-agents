@@ -241,11 +241,9 @@ mod tests {
         let log = CheckpointLog::new(dir.path(), "wf-mixed", ARTICLE_WORKFLOW, "topic", [], None);
         let mut live = EvidenceReview::for_template(FORMAT, false);
         let mut index = 0;
-        let Assessment::Repair(expected) =
-            assess(&mut live, &vars, &raw, true, &log, &digest, &mut index).unwrap()
-        else {
-            panic!("missing independently verified repair");
-        };
+        let decision = assess(&mut live, &vars, &raw, true, &log, &digest, &mut index).unwrap();
+        assert!(matches!(decision, Assessment::Recheck(_)));
+        let expected = live.ready_repair(&vars).unwrap();
         let state = load_checkpoint(dir.path(), "wf-mixed").unwrap();
         let mut restored = EvidenceReview::for_template(FORMAT, false);
         replay(
@@ -258,6 +256,59 @@ mod tests {
         .unwrap();
         assert!(expected.contains("free(x);") && !expected.contains("recap"));
         assert_eq!(restored.ready_repair(&vars).unwrap(), expected);
+        assert!(matches!(
+            assess(
+                &mut restored,
+                &vars,
+                "VERDICT: PASS",
+                true,
+                &log,
+                &digest,
+                &mut index
+            )
+            .unwrap(),
+            Assessment::Recheck(_)
+        ));
+        let snapshot = restored
+            .scope
+            .material(Some(Arc::new(serde_json::json!({}))))
+            .unwrap();
+        let pending = snapshot["_pending_review_scope"].as_object().unwrap();
+        assert_eq!(pending.len(), 1);
+        let id = pending.keys().next().unwrap();
+        assert_eq!(pending[id], "findings[1]");
+        let close = serde_json::json!({"summary":"核对条件","findings":[],"resolutions":[{"id":id,"finding":0,"reason":"原记录格式无效，已重新核查"}]});
+        let receipt = crate::code2book::article_findings::structured::decode_review(
+            &close.to_string(),
+            Some(&snapshot),
+        )
+        .unwrap();
+        let Assessment::Checked(Some(repair)) = assess(
+            &mut restored,
+            &vars,
+            &receipt,
+            true,
+            &log,
+            &digest,
+            &mut index,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(repair, expected);
+    }
+
+    #[test]
+    fn valid_evidence_for_an_absent_term_cannot_dispatch_a_patch() {
+        let vars = article_repair::tests::fixture();
+        let mut gate = EvidenceReview::for_template(FORMAT, false);
+        gate.track_disputes = true;
+        let raw =
+            normalize("VERDICT: REJECT\nFIX: terms.absent | [GAP]「free(x);」缺少条件").unwrap();
+        assert!(gate.assess(&vars, &raw).is_err());
+        gate.scope.observe(&raw);
+        assert!(gate.scope.pending());
+        assert!(gate.ready_repair(&vars).is_none());
     }
 
     #[test]

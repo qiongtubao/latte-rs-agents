@@ -39,7 +39,25 @@ pub(super) fn dispute(item: &Item, target: &str, ids: Vec<String>) -> String {
     format!("{MARK}{}", json!({"id":id,"target":target,"outside":ids}))
 }
 
+const UNLOCATED: &str = "[GAP] 无法定位的审阅意见 ";
+
+pub(super) fn unlocated(position: usize, raw: &str) -> Finding {
+    let digest = publication::sha256(raw.as_bytes());
+    Finding {
+        target: "findings".into(),
+        reason: format!(
+            "{UNLOCATED}{}",
+            json!({"position":position,"digest":digest})
+        ),
+    }
+}
+
 fn disputed(f: &Finding) -> Option<(String, String)> {
+    if f.target == "findings" {
+        let data: Value = serde_json::from_str(f.reason.strip_prefix(UNLOCATED)?).ok()?;
+        let pos = data["position"].as_u64()?;
+        return Some((identity(f), format!("findings[{pos}]")));
+    }
     if f.target != SCOPE_DISPUTE {
         return None;
     }
@@ -71,6 +89,21 @@ impl Ledger {
             .unwrap_or((response, Vec::new()));
         let mut next = std::mem::take(&mut self.challenged);
         for (i, f) in parse(body).unwrap_or_default().into_iter().enumerate() {
+            // Older checkpoints combined zero-based positions in one
+            // placeholder. Split them only when replaying that exact format.
+            if f.target == "findings" {
+                if let Some(indices) = f
+                    .reason
+                    .strip_prefix("[GAP] 审阅意见格式有误，需独立复核。数组下标：")
+                    .and_then(|s| serde_json::from_str::<Vec<usize>>(s).ok())
+                {
+                    for pos in indices.into_iter().filter_map(|i| i.checked_add(1)) {
+                        let marker = unlocated(pos, &f.reason);
+                        next.insert(identity(&marker), format!("findings[{pos}]"));
+                    }
+                    continue;
+                }
+            }
             let item = disputed(&f).or_else(|| {
                 let id = identity(&f);
                 next.remove(&id).map(|target| (id, target))
@@ -113,7 +146,16 @@ impl Ledger {
             .into_iter()
             .map(|target| (target, catalog::scoped_options(&material, target)))
             .collect();
-        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(self.open),json!(options))
+        let unlocated = if self
+            .open
+            .values()
+            .any(|target| target.starts_with("findings["))
+        {
+            "findings[n] 是原回执第 n 条损坏记录，只能填 0 并说明理由。重新核实的问题另列为独立的 findings。"
+        } else {
+            ""
+        };
+        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。{unlocated}",json!(self.open),json!(options))
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -154,6 +196,9 @@ fn validate(
         }
         if d.finding == 0 {
             continue;
+        }
+        if target.starts_with("findings[") {
+            return Err(format!("{} 没有可信目标字段，不能直接授权修改", d.id));
         }
         if !bound.insert(d.finding)
             || !items.get(d.finding - 1).is_some_and(|f| {
@@ -198,4 +243,22 @@ pub(super) fn attach(
     let rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
     validate(&pending, &rows, &body)?;
     Ok(format!("{body}{SUFFIX}{}", json!(rows)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_indices_replay_as_separate_non_editable_disputes() {
+        let raw = "VERDICT: REJECT\nTARGETS: [\"findings\"]\nfindings：[GAP] 审阅意见格式有误，需独立复核。数组下标：[0,2]";
+        let mut ledger = Ledger::default();
+        ledger.observe(raw);
+        let before = ledger.open.clone();
+        let fields = before.values().map(String::as_str).collect::<BTreeSet<_>>();
+        assert_eq!(fields, BTreeSet::from(["findings[1]", "findings[3]"]));
+        assert!(ledger.split("VERDICT: PASS").is_err());
+        ledger.observe(raw);
+        assert_eq!(ledger.open, before);
+    }
 }

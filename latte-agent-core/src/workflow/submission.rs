@@ -728,9 +728,11 @@ impl Session {
             };
             // The typed decoder checks the envelope and each finding separately.
             // Whole-array validation here would discard every valid sibling.
-            let text = crate::code2book::article_findings::structured::decode_review(
-                body, self.review_material.as_deref(),
-            )?;
+            use crate::code2book::article_findings::structured;
+            let text = match self.review_material.as_deref() {
+                Some(snapshot) => structured::decode_bound_review(body, snapshot)?,
+                None => structured::decode_review(body, None)?,
+            };
             self.check(&text, false)?;
             if self.direct_verdict {
                 loop_verdict(&self.step, &text)?;
@@ -1269,7 +1271,8 @@ mod tests {
                 let raw = format!(r#"{{"summary":"问题","findings":[{bad},{good},{bad}]}}"#);
                 let receipt = s.submit(&raw, native).unwrap();
                 assert!(receipt.starts_with("VERDICT: REJECT"));
-                assert!(receipt.contains("[0,2]"));
+                assert!(receipt.contains(r#""position":1"#) && receipt.contains(r#""position":3"#));
+                assert_eq!(receipt.matches("findings：").count(), 2);
                 assert!(!receipt.contains("未经核验") && !receipt.contains("PASS"));
                 let mut gate = EvidenceReview::for_template(&s.step.task, false);
                 assert!(gate.assess(&vars, &receipt).is_err());
@@ -1277,6 +1280,45 @@ mod tests {
                 assert!(repair.contains("free(x);"));
                 assert!(!repair.contains("findings") && !repair.contains("recap"));
             }
+        }
+    }
+
+    #[test]
+    fn bound_review_quarantines_each_bad_item_without_granting_a_target() {
+        use crate::code2book::{article_findings::structured::scope::Ledger, article_repair};
+        let vars = article_repair::tests::fixture();
+        for native in [true, false] {
+            let mut s = review_session();
+            s.review_material = Some(Arc::new(serde_json::from_str(&vars["material"]).unwrap()));
+            let invalid = json!({"summary":"复核","findings":[null,null,{"target":"覆盖全文"}]});
+            assert!(s.submit("{", native).is_err());
+            let receipt = s.submit(&invalid.to_string(), native).unwrap();
+            assert!(receipt.starts_with("VERDICT: REJECT") && !receipt.contains("覆盖全文"));
+            let mut ledger = Ledger::default();
+            ledger.observe(&receipt);
+            s.review_material = ledger.material(s.review_material.take());
+            let schema = s.tool(false).parameters;
+            let ids = schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"]
+                .as_array()
+                .unwrap();
+            assert_eq!(ids.len(), 3);
+            let mut answer = json!({"summary":"核查","findings":[]});
+            assert!(s.submit(&answer.to_string(), native).is_err());
+            answer["resolutions"] = json!(ids
+                .iter()
+                .map(|id| json!({"id":id,"finding":0,"reason":"没有可信字段"}))
+                .collect::<Vec<_>>());
+            let pass = s.submit(&answer.to_string(), native).unwrap();
+            assert!(ledger.split(&pass).unwrap().starts_with("VERDICT: PASS"));
+            answer["findings"] = json!([{"target":"recap","kind":"GAP","quote":"","evidence":"free(x);","impact":"遗漏释放条件","suggestion":"核实条件"}]);
+            answer["resolutions"][0]["finding"] = json!(1);
+            assert!(s.submit(&answer.to_string(), native).is_err());
+            answer["resolutions"][0]["finding"] = json!(0);
+            let rejection = s.submit(&answer.to_string(), native).unwrap();
+            assert!(ledger
+                .split(&rejection)
+                .unwrap()
+                .starts_with("VERDICT: REJECT"));
         }
     }
 
