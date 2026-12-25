@@ -208,6 +208,18 @@ impl Candidate {
         if !self.can_retry_article() {
             return Ok(None);
         }
+        // A retry can echo just one rejected change. Normalize only the
+        // exact row shape, then use the same identity and pointer checks.
+        let wrapped;
+        let raw = if base["changes"].is_array()
+            && raw.as_object().is_some_and(|row| row.len() == 2
+                && row.get("target").is_some_and(Value::is_string) && row.contains_key("value"))
+        {
+            wrapped = serde_json::json!({"changes":[raw]});
+            &wrapped
+        } else {
+            raw
+        };
         let mut aligned = raw.clone();
         let Some(incoming) = aligned.as_object_mut() else {
             return Ok(None);

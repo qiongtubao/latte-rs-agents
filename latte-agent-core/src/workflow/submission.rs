@@ -1841,6 +1841,10 @@ explanation：原文“这里需要解释返回的原因”缺少条件"#;
         }));
         assert!(s.submit(r#"{"base":"v1","changes":[{"target":"terms.x","value":"保留"},{"target":"answer","value":"旧"}]}"#,false).is_err());
         for bad in [
+            r#"{"target":"terms.x","value":"越界"}"#,
+            r#"{"target":"other","value":"越界"}"#,
+            r#"{"target":"answer","value":"修正","base":"v0"}"#,
+            r#"{"target":"answer","value":"修正","extra":true}"#,
             r#"{"status":"ok","revision":2,"changes":[{"target":"answer","value":"修正"}]}"#,
             r#"{"status":"pass","revision":1,"changes":[{"target":"answer","value":"修正"}]}"#,
             r#"{"status":"ok","changes":[{"target":"answer","value":"修正"}]}"#,
@@ -1850,6 +1854,11 @@ explanation：原文“这里需要解释返回的原因”缺少条件"#;
         ] {
             assert!(s.submit(bad, false).is_err());
         }
+        let row = json!({"target":"answer","value":"修正"});
+        let single = s.candidate.article_retry(&row).unwrap().unwrap();
+        assert_eq!(single["changes"][0]["value"], "保留");
+        assert_eq!(single["changes"][1], row);
+        assert_eq!(single["base"], "v1");
         let versioned = serde_json::json!({"revision":1,"status":"ok","changes":[{"target":"answer","value":"修正"}]});
         let merged = s.candidate.article_retry(&versioned).unwrap().unwrap();
         assert_eq!(merged["changes"][1]["value"], "修正");
