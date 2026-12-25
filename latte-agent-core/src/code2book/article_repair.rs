@@ -122,7 +122,16 @@ pub(super) struct Failure(BTreeMap<String, String>);
 
 impl Failure {
     pub(super) fn only_explanation(&self) -> bool {
-        self.0.len() == 1 && self.0.contains_key("explanation")
+        self.only_field("explanation")
+    }
+
+    pub(super) fn only_field(&self, field: &str) -> bool {
+        self.0.len() == 1 && self.0.contains_key(field)
+    }
+
+    pub(super) fn matches_missing_notes(&self, missing: &BTreeSet<usize>) -> bool {
+        !missing.is_empty() && self.0.len() == missing.len()
+            && self.0.keys().all(|key| note_line(key).is_some_and(|n| missing.contains(&n)))
     }
 
     pub(super) fn add(&mut self, field: &str, reason: impl Into<String>) {

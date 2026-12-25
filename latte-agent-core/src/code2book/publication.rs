@@ -251,6 +251,28 @@ pub(super) fn reusable_draft(
     // Prefix verification is read-only and cannot repair stale dependency seals.
     policy: Option<&ArticlePolicy>,
 ) -> Result<Option<(Value, Draft)>, String> {
+    let Some((receipt, draft)) = verified_base(cwd, id, book, chapter, article, m, inputs, policy)? else {
+        return Ok(None);
+    };
+    if article_contract::check_submission(&draft, m).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((receipt, draft)))
+}
+
+// Historical integrity is sufficient for a repair base, never for publishing.
+// The caller must enforce the current submission contract on the result.
+pub(super) fn verified_base(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    chapter: &str,
+    article: &str,
+    m: &Material,
+    inputs: &str,
+    // Prefix verification is read-only and cannot repair stale dependency seals.
+    policy: Option<&ArticlePolicy>,
+) -> Result<Option<(Value, Draft)>, String> {
     let path = published_draft(id, chapter, article);
     let raw = match std::fs::read_to_string(cwd.join(&path)) {
         Ok(raw) => raw,
@@ -279,11 +301,6 @@ pub(super) fn reusable_draft(
         || receipt["_verified_experiment"] != json!(m.experiment)
     {
         return Err("验收稿与摘要不符，请检查后使用 /book-write --force 重写".into());
-    }
-    // A valid historical receipt can still fail newer submission checks.
-    // Leave it available for offline export and verified block restoration.
-    if article_contract::check_submission(&draft, m).is_err() {
-        return Ok(None);
     }
     article_blocks::check_receipts(&receipt, &draft, m)?;
     if let Some((deps, policy)) = rebind {

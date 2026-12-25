@@ -3651,7 +3651,7 @@ struct SupportingEvidence {
     code: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Draft {
     introduction: String,
     terms: BTreeMap<String, String>,
@@ -7134,10 +7134,15 @@ pub(crate) async fn execute(
             }
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
             let polish_base = if polish::selection(topic).is_some() {
-                let (_, before) = publication::reusable_draft(cwd, id, &book, chapter, article, &material, &inputs, None)?
+                let (_, before) = publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)?
                     .ok_or("当前验收稿已过期，请先更新文章")?;
                 let base = publication::article_base(cwd, id, chapter, article)?;
                 let (field, _) = polish::selected(cwd, topic, &base, &before)?;
+                if let Err(failure) = article_contract::check_submission(&before, &material) {
+                    if !failure.only_field(&field) {
+                        return Err("验收稿另有失效字段，请先更新文章".into());
+                    }
+                }
                 Some((before, field))
             } else { None };
             if matches!(action, Action::LoadArticle)

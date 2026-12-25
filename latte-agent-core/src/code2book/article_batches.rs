@@ -292,6 +292,7 @@ pub(crate) struct Batch {
     windows: Vec<std::ops::Range<usize>>,
     restored_notes: usize,
     restored_example: bool,
+    note_repair: Option<Arc<Draft>>,
     notes: BTreeMap<usize, String>,
     example: Option<Example>,
     upstream: Option<Value>,
@@ -615,6 +616,7 @@ impl Batch {
             lines,
             restored_notes: 0,
             restored_example: false,
+            note_repair: None,
             notes,
             example: None,
             upstream: upstream(&payload).cloned(),
@@ -643,21 +645,33 @@ impl Batch {
         }
         // Older reviews could edit generated notes. Keep the authenticated
         // siblings, refresh changed facts and invalidate dependent prose.
-        // A failed handwritten note only reopens its own line. Keep the
-        // engine seeds and invalidate downstream blocks on any difference.
-        let keep_framing = previous.signatures["framing"] == current["framing"]
-            && article_contract::check_submission(&draft, &self.material)
-                .is_err_and(|failure| failure.only_explanation());
-        for (line, note) in draft.notes {
-            if self.notes.get(&line).is_some_and(|fixed| fixed != &note)
-                || self.note_error(line, &note).is_some()
+        // Only failed handwritten notes can be patched into an intact draft.
+        let failure = (previous.signatures["framing"] == current["framing"])
+            .then(|| article_contract::check_submission(&draft, &self.material).err())
+            .flatten();
+        let keep_framing = failure.as_ref().is_some_and(|f| f.only_explanation());
+        for (&line, note) in &draft.notes {
+            if self.notes.get(&line).is_some_and(|fixed| fixed != note)
+                || self.note_error(line, note).is_some()
             {
                 continue;
             }
-            self.notes.insert(line, note);
+            self.notes.insert(line, note.clone());
             self.restored_notes += 1;
         }
         if self.restored_notes != self.lines.len() {
+            // Keep text, never approval. Every gap must be a failed
+            // handwritten note and every generated note must still match.
+            let missing: BTreeSet<_> = self.lines.iter().copied()
+                .filter(|line| !self.notes.contains_key(line)).collect();
+            if self.restored_notes + missing.len() == self.lines.len()
+                && previous.signatures.get("review_sources").is_none()
+                && previous.signatures["example"] == current["example"]
+                && previous.signatures["body"] == current["body"]
+                && failure.is_some_and(|f| f.matches_missing_notes(&missing))
+            {
+                self.note_repair = Some(Arc::new(draft));
+            }
             return Ok(());
         }
         if previous.signatures["example"] == current["example"] {
@@ -1044,6 +1058,18 @@ impl Batch {
                 let message = issues.iter().map(|e| format!("{} {}", e.path, e.message))
                     .collect::<Vec<_>>().join("\n");
                 return Err(Rejection { message, issues });
+            }
+        }
+        if next.notes_only() {
+            return Ok(Output::Next(Arc::new(next)));
+        }
+        if let Some(base) = next.note_repair.take() {
+            let mut draft = (*base).clone();
+            draft.notes = next.notes.clone();
+            // The patched text goes through normal whole-article review.
+            // If it breaks another invariant, rebuild dependent blocks.
+            if article_contract::check_submission(&draft, &self.material).is_ok() {
+                return compact(&draft).map(Output::Complete).map_err(Into::into);
             }
         }
         next.seed_example();
@@ -1618,17 +1644,60 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         for invalid in [42, 43] {
             let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
             draft.notes.insert(invalid, "本行是空行".into());
-            let signatures = signatures(&payload, &draft, step).unwrap();
-            let batch = Batch::start(raw, step, Some(Prior { draft, signatures })).unwrap();
+            let saved = signatures(&payload, &draft, step).unwrap();
+            let restore = |draft: &Draft, signatures: Value| {
+                Batch::start(raw, step, Some(Prior { draft: draft.clone(), signatures })).unwrap()
+            };
+            let batch = restore(&draft, saved.clone());
             assert_eq!(batch.pending(), [invalid]);
             assert_eq!(batch.reused(), (1, false));
-            let reply = json!({"notes":[{"line":invalid,"text":"根据当前分支判断是否提前返回"}]});
-            let Output::Next(next) = batch.accept(&reply.to_string()).unwrap() else {
-                panic!()
+            let reply = json!({"notes":[{"line":invalid,"text":"根据当前分支判断是否提前返回"}]}).to_string();
+            let Output::Complete(result) = batch.accept(&reply).unwrap() else {
+                panic!("a single stale line must not request fresh prose")
             };
-            assert!(next.pending().is_empty());
-            assert!(!next.framing_only() && next.example.is_none());
+            let repaired: Draft = decode(&result).unwrap();
+            polish::check_change(&draft, &repaired, &format!("notes.{invalid}")).unwrap();
+            article_contract::check_submission(&repaired, &batch.material).unwrap();
+
+            for key in ["example", "body", "framing", "review_sources"] {
+                let mut stale = saved.clone();
+                stale[key] = json!("changed");
+                let Output::Next(next) = restore(&draft, stale).accept(&reply).unwrap() else {
+                    panic!("cannot retain prose with stale {key}")
+                };
+                assert!(next.pending().is_empty());
+                assert!(!next.framing_only() && next.example.is_none());
+            }
+            draft.introduction = "上一章介绍了分支".into();
+            let invalid_body = signatures(&payload, &draft, step).unwrap();
+            assert!(matches!(restore(&draft, invalid_body).accept(&reply), Ok(Output::Next(_))));
         }
+    }
+
+    #[test]
+    fn handwritten_repairs_across_windows_preserve_the_other_fields() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let step = workflow.steps.iter().find(|step| step.id == "write").unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["code"] = json!(vec!["free(x);"; NOTE_BATCH + 1]);
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let last = 42 + NOTE_BATCH;
+        draft.notes = (42..=last).map(|n| (n, "调用释放函数。".into())).collect();
+        let expected = json!(draft);
+        for n in [42, last] {
+            draft.notes.insert(n, "本行是空行".into());
+        }
+        let signatures = signatures(&payload, &draft, step).unwrap();
+        let batch = Batch::start(&payload.to_string(), step, Some(Prior { draft, signatures })).unwrap();
+        let patch = |line: usize| json!({"notes":[{"line":line,"text":"调用释放函数。"}]}).to_string();
+        assert_eq!(batch.pending(), [42]);
+        let Output::Next(next) = batch.accept(&patch(42)).unwrap() else { panic!() };
+        assert_eq!(next.pending(), [last]);
+        let Output::Complete(result) = next.accept(&patch(last)).unwrap() else { panic!() };
+        assert_eq!(decode::<Value>(&result).unwrap(), expected);
     }
 
     #[test]
