@@ -404,6 +404,14 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
     } = d;
     let reason = format!("第 {call_line} 行调用 {callee}，传入的是 {flag} 的地址。调用返回后，第 {guard_line} 行检查 {flag}。要区分两条路径，需记录此时的值，再核对是否执行第 {return_line} 行的返回语句。这里推演两种结果，并未实测该标志的值。");
     let mut proof = json!(d);
+    let reason = if let Some(selection) = article_contract::selection::derive(m) {
+        proof["sample_selection"] = json!(selection);
+        format!(
+            "先按输入中的筛选规则选取样本。仅完成准备步骤，还不能确定样本是否符合条件。{reason}"
+        )
+    } else {
+        reason
+    };
     proof["cases"] = json!(d.predicate.cases());
     Some((d.result(), reason, proof))
 }

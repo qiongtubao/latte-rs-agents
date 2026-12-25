@@ -71,12 +71,10 @@ fn entries(m: &Value) -> Vec<Entry> {
             add(key, key.into(), value);
         }
     }
-    if m["primary_request"].is_object() {
-        add(
-            "primary_request",
-            "primary_request".into(),
-            &m["primary_request"],
-        );
+    for key in ["primary_request", "sample_selection"] {
+        if m[key].is_object() {
+            add(key, key.into(), &m[key]);
+        }
     }
     let origin = "calculation_origins";
     let facts = &m[origin];
@@ -248,6 +246,17 @@ mod tests {
         assert!(verify(&m, "notes.37", &anchor));
         assert!(bind(&m, "notes.38", id).is_none());
         assert!(bind(&m, "example_result", id).is_none());
+    }
+
+    #[test]
+    fn sample_selection_cannot_certify_a_measured_result() {
+        let mut m = json!({"revision":"r","sample_selection":{"setup":"A","inclusion_rule":"B"},
+            "article_contract":{"evidence":{"explanation":["sample_selection"],"example_result":["experiment.result"]}}});
+        let id = entries(&m).into_iter().find(|e|e.root=="sample_selection").unwrap().id();
+        let anchor = bind(&m, "explanation", &id).unwrap();
+        assert!(bind(&m, "example_result", &id).is_none());
+        m["sample_selection"]["inclusion_rule"]=json!("C");
+        assert!(!verify(&m, "explanation", &anchor));
     }
 
     #[test]

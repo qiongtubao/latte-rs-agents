@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod locations;
 pub(super) mod request;
+pub(super) mod selection;
 
 // A result chapter can compare planned observations without waiting for
 // draft articles. This is pinned outline data, never a runtime trace.
@@ -311,9 +312,11 @@ impl<'a> ArticleContract<'a> {
         } else if facts.contains_key("local_call_context") {
             evidence.insert("terms", vec!["local_call_context"]);
         }
-        if facts.contains_key("primary_request") {
-            for field in ["introduction", "explanation", "recap", "example_reason"] {
-                evidence.entry(field).or_default().push("primary_request");
+        for key in ["primary_request", "sample_selection"] {
+            if facts.contains_key(key) {
+                for field in ["introduction", "explanation", "recap", "example_reason"] {
+                    evidence.entry(field).or_default().push(key);
+                }
             }
         }
         if m.experiment.is_some() {
@@ -392,6 +395,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = selection::conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = macro_evidence::conflict(m, "", text) {
         return Some(reason);
     }

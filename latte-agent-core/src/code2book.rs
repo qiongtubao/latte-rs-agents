@@ -6715,6 +6715,9 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(selection) = article_contract::selection::derive(&material) {
+        facts.insert("sample_selection", json!(selection));
+    }
     if let Some(request) = article_contract::request::derive(&material) {
         facts.insert("primary_request", json!(request));
     }

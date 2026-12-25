@@ -361,7 +361,8 @@ fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) ->
             }
         }
     }
-    article_contract::request::conflict(m, target, replacement)
+    article_contract::selection::conflict(m, replacement)
+        .or_else(|| article_contract::request::conflict(m, target, replacement))
         .or_else(|| article_contract::locations::conflict(m, replacement))
         .or_else(|| {
             identifier_facts::result_conflict(m, replacement)
