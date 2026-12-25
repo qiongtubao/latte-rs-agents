@@ -17524,12 +17524,30 @@ async fn run_workflow_serial(
                 // 仍拿得到任务上下文（与 DAG 引擎一致）。批注同时写进
                 // step_transcript，让同 step 的后续 speaker 看到返工。
                 // Keep the original prompt available for an independent full review.
-                let mut framing_review = if wf.name == crate::code2book::ARTICLE_WORKFLOW
-                    && step.output_key.as_deref() == Some("article_review")
-                    && resume.is_none() && step_transcript.is_empty() && !loop_repair && round == 0
+                let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
+                    .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
+                let local_binding = dispute_binding.as_deref()
+                    .filter(|_| resume.is_none() || batch_resume.is_some());
+                let mut framing_review = if local_binding.is_some()
+                    && step_transcript.is_empty() && !loop_repair && round == 0
                 {
                     crate::code2book::FramingReview::prepare(&ctx.cwd, topic, wf, step, article_baseline.as_ref(), &step_vars).await
                 } else { None };
+                if let Some(digest) = local_binding {
+                    let saved = batch_resume.map(|state| state.units.get(&UnitStream::Review));
+                    match article_review::begin_local(ckpt, saved, digest, &speaker,
+                        framing_review.as_ref().map(|review| review.prompt.as_str()))
+                    {
+                        Err(error) => return WfOutcome::CheckpointError(error),
+                        Ok(false) => framing_review = None,
+                        Ok(true) if saved.is_some() => {
+                            let _ = ctx.event_tx.send(ChatEvent::Status {
+                                message: "已核对原稿、证据与待审范围，恢复中断的局部复审".into(),
+                            });
+                        }
+                        Ok(true) => {}
+                    }
+                }
                 let mut prompt = if let Some(review) = &framing_review {
                     let _ = ctx.event_tx.send(ChatEvent::Status {
                         message: review.status(),
@@ -17538,6 +17556,7 @@ async fn run_workflow_serial(
                 } else {
                     full_prompt.clone()
                 };
+                let mut local_pending = framing_review.is_some();
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(SpeakerClock::default());
                 let mut rejected_article = false;
@@ -17548,8 +17567,6 @@ async fn run_workflow_serial(
                 finding_evidence.track_disputes =
                     crate::code2book::article_findings::structured::template(step, &wf.name).is_some();
                 let mut dispute_index = 0;
-                let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
-                    .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
                 let review_snapshot = finding_evidence.track_disputes.then(||
                     crate::code2book::article_findings::structured::scope::Snapshot::bind(&step_vars)
                 ).flatten();
@@ -17737,6 +17754,11 @@ async fn run_workflow_serial(
                             )
                         }
                     };
+                    // Never restart a completed request as a fresh local
+                    // review after an escalation, correction or dispute.
+                    if std::mem::take(&mut local_pending) {
+                        save_progress!(article_review::require_full(ckpt));
+                    }
                     // 监察批注（⚠️ [监察审查]…）是给人读的旁注，绝不参与
                     // 机器校验：envelope 分离——机器校验只认 speaker 的原始
                     // 产出。实测实锤：33 字符的合规 slug 被重做耗尽后拼上

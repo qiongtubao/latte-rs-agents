@@ -34,6 +34,50 @@ pub(super) fn binding(
     hash.finish().as_ref().to_vec()
 }
 
+// A pending request occupies slot zero only until the reviewer responds.
+// Reusing the review stream makes inheritance and step completion atomic with
+// existing checkpoints. The first dispute replaces the marker at index zero.
+// Distinct digest domains keep markers out of the evidence replay protocol.
+const LOCAL_PENDING: &str = "article-local-pending-v1";
+const FULL_REQUIRED: &str = "article-full-required-v1";
+
+pub(super) fn require_full(log: &CheckpointLog) -> std::io::Result<()> {
+    log.record_review_batch(0, Vec::new(), FULL_REQUIRED)
+}
+
+pub(super) fn begin_local(
+    log: &CheckpointLog,
+    saved: Option<&[BatchReceipt]>,
+    binding: &[u8],
+    speaker: &str,
+    prompt: Option<&str>,
+) -> std::io::Result<bool> {
+    let digest = prompt.map(|text| {
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(LOCAL_PENDING.as_bytes());
+        hash.update(binding);
+        hash.update(&nested_input_digest(speaker, text));
+        hash.finish().as_ref().to_vec()
+    });
+    if let Some(records) = saved {
+        // Old checkpoints and pending disputes always retain full review.
+        let [record] = records else { return Ok(false) };
+        if record.response != LOCAL_PENDING {
+            return Ok(false);
+        }
+        if digest.as_ref() != Some(&record.digest) {
+            require_full(log)?;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let Some(digest) = digest else {
+        return Ok(false);
+    };
+    log.record_review_batch(0, digest, LOCAL_PENDING)?;
+    Ok(true)
+}
+
 pub(super) enum Assessment {
     Checked(Option<String>),
     Repair(String),
@@ -143,6 +187,52 @@ mod tests {
             assert_eq!(uses_bound_feedback(&wf.name, step), step.id == "review");
             assert!(!uses_bound_feedback("custom", step));
         }
+    }
+
+    #[test]
+    fn only_a_matching_unanswered_local_request_survives_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let vars = article_repair::tests::fixture();
+        let digest = binding("topic", "review", FORMAT, &vars);
+        let log = CheckpointLog::new(cwd, "wf-original", ARTICLE_WORKFLOW, "topic", [], None);
+        let prompt = Some("notes.42 with dependencies");
+        assert!(begin_local(&log, None, &digest, "writer", prompt).unwrap());
+        let state = load_checkpoint(cwd, "wf-original").unwrap();
+        let next = CheckpointLog::resume_for_test(cwd, "wf-next", &state);
+        next.record_step("check", Some("article_check"), "ok")
+            .unwrap();
+        let checkpoint = || load_checkpoint(cwd, "wf-next").unwrap();
+        let resumed = checkpoint();
+        let saved = resumed.units.get(&UnitStream::Review);
+        assert!(begin_local(&next, Some(saved), &digest, "writer", prompt).unwrap());
+        assert!(!begin_local(&next, Some(&[]), &digest, "writer", prompt).unwrap());
+        assert!(!begin_local(&next, Some(saved), &digest, "writer", Some("notes.43")).unwrap());
+        assert!(!begin_local(&next, Some(saved), &digest, "other", prompt).unwrap());
+        let mut changed = vars.clone();
+        changed.insert("material".into(), "changed".into());
+        let stale = binding("topic", "review", FORMAT, &changed);
+        assert!(!begin_local(&next, Some(saved), &stale, "writer", prompt).unwrap());
+        let retired = checkpoint();
+        assert!(!begin_local(
+            &next,
+            Some(retired.units.get(&UnitStream::Review)),
+            &digest,
+            "writer",
+            prompt
+        )
+        .unwrap());
+        let mut gate = EvidenceReview::for_template(FORMAT, false);
+        assert!(replay(&mut gate, &vars, &digest, saved).unwrap().is_none());
+        next.record_review_batch(0, digest.clone(), &mixed())
+            .unwrap();
+        let disputed = checkpoint();
+        let rows = disputed.units.get(&UnitStream::Review);
+        assert!(!begin_local(&next, Some(rows), &digest, "writer", prompt).unwrap());
+        assert!(replay(&mut gate, &vars, &digest, rows).unwrap().is_some());
+        next.record_step("review", Some("article_review"), "done")
+            .unwrap();
+        assert!(checkpoint().units.get(&UnitStream::Review).is_empty());
     }
 
     #[test]
