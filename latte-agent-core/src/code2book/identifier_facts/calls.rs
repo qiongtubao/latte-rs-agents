@@ -3,7 +3,10 @@
 use super::*;
 
 #[derive(Debug, Default)]
-pub(super) struct ByLine(BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>);
+pub(super) struct ByLine {
+    single: BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>,
+    multiline: Vec<(std::ops::RangeInclusive<usize>, String)>,
+}
 
 impl ByLine {
     pub(super) fn record(&mut self, node: tree_sitter::Node<'_>, raw: &str, start: usize) {
@@ -13,17 +16,20 @@ impl ByLine {
         ) else {
             return;
         };
-        if name.kind() != "identifier"
-            || node.has_error()
-            || node.start_position().row != node.end_position().row
-        {
+        if name.kind() != "identifier" || node.has_error() {
             return;
         }
         let line = start.saturating_add(name.start_position().row);
+        if node.start_position().row != node.end_position().row {
+            let end = start.saturating_add(node.end_position().row);
+            self.multiline
+                .push((line..=end, raw[name.byte_range()].to_owned()));
+            return;
+        }
         let key = raw[args.byte_range()]
             .split_ascii_whitespace()
             .collect::<String>();
-        self.0
+        self.single
             .entry(line)
             .or_default()
             .entry(key)
@@ -32,16 +38,74 @@ impl ByLine {
     }
 }
 
+// A continuation may name its enclosing call without repeating arguments.
+// Require a unique syntax span and a long exact compound suffix. Never infer
+// a replacement for another known API, a qualified member or a numbered variant.
+fn multiline_conflict(m: &Material, index: &Index, line: usize, note: &str) -> Option<String> {
+    let mut spans = index
+        .calls
+        .multiline
+        .iter()
+        .filter(|(span, _)| span.contains(&line));
+    let (span, actual) = spans.next()?;
+    let (prefix, tail) = actual.split_once('_')?;
+    if spans.next().is_some()
+        || prefix.len() < 4
+        || tail.len() < 8
+        || !tail.contains('_')
+        || !actual.bytes().all(|c| c.is_ascii_alphabetic() || c == b'_')
+    {
+        return None;
+    }
+    for token in words(note) {
+        let Some((head, rest)) = token.split_once('_') else {
+            continue;
+        };
+        if rest != tail
+            || head.len() < 4
+            || !head.bytes().all(|c| c.is_ascii_alphabetic())
+            || head.as_bytes()[0] != prefix.as_bytes()[0]
+            || !one_edit(head.as_bytes(), prefix.as_bytes())
+            || token == m.symbol
+            || index.names.contains_key(token)
+            || index.known.contains(token)
+            || m.callers.iter().any(|c| c.source.symbol == token)
+            || m.calculation_steps
+                .iter()
+                .any(|g| g.caller().is_some_and(|(caller, _)| caller == token))
+            || note.match_indices(token).any(|(i, _)| {
+                let before = note[..i].trim_end();
+                before.ends_with(['.', ':']) || before.ends_with("->")
+            })
+        {
+            continue;
+        }
+        return Some(format!(
+            "讲解中的 {token} 与 {} 第 {} 至 {} 行的跨行调用 {actual} 拼写不符，请核对调用名。",
+            m.source_path,
+            span.start(),
+            span.end()
+        ));
+    }
+    None
+}
+
 pub(in crate::code2book) fn note_call_conflict(
     m: &Material,
     line: usize,
     note: &str,
 ) -> Option<String> {
-    if !note.contains('(') {
+    if !note.contains('(') && !note.contains('_') {
         return None;
     }
     let index = m.identifiers.get_or_init(|| Index::build(m));
-    let calls = index.calls.0.get(&line)?;
+    if let Some(reason) = multiline_conflict(m, index, line, note) {
+        return Some(reason);
+    }
+    if !note.contains('(') {
+        return None;
+    }
+    let calls = index.calls.single.get(&line)?;
     // Bare words and single-argument examples are too weak. Compare only
     // simple expressions with two operands and preserve the operator.
     static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -94,6 +158,39 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn continuation_checks_only_an_unambiguous_enclosing_call() {
+        let code = [
+            "cache_bin_flush_pending(buf,",
+            "    /* enabled */ true);",
+            "done();",
+        ];
+        let m = material(&code);
+        let bad = "czache_bin_flush_pending 的最后一个参数为真。";
+        let reason = article_contract::note_error(&m, 43, bad).unwrap();
+        assert!(
+            reason.contains("cache_bin_flush_pending") && reason.contains("42 至 43"),
+            "{reason}"
+        );
+        assert!(note_call_conflict(&m, 44, bad).is_none());
+        for ok in [
+            "cache_bin_flush_pending",
+            "obj.czache_bin_flush_pending",
+            "czache_bin_flush_other",
+            "cache2_bin_flush_pending",
+        ] {
+            assert!(note_call_conflict(&m, 43, ok).is_none(), "{ok}");
+        }
+        for other in [
+            vec![code[0], code[1], "czache_bin_flush_pending();"],
+            vec!["cache_bin_flush_pending(outer(", "    true));"],
+            vec!["/* cache_bin_flush_pending(buf,", "    true); */"],
+            vec!["obj->cache_bin_flush_pending(buf,", "    true);"],
+        ] {
+            assert!(note_call_conflict(&material(&other), 43, bad).is_none());
+        }
     }
 
     #[test]
