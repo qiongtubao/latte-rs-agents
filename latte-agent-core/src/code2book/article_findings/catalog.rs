@@ -8,7 +8,29 @@ struct Entry {
     root: &'static str,
     label: String,
     digest: String,
-    call_line: Option<u64>,
+    call_lines: Option<std::ops::RangeInclusive<u64>>,
+}
+
+// Keep legacy start-line bindings. Extend them only with a matching
+// standalone invocation from the pinned function, inside the excerpt.
+fn call_lines(m: &Value, entry: &Value) -> Option<std::ops::RangeInclusive<u64>> {
+    let line = entry["call_line"].as_u64()?;
+    let end = (|| {
+        let start = m["start_line"].as_u64()?;
+        let rows = m["code"].as_array()?.len() as u64;
+        let guide = &m["calculation_steps"][0];
+        let site = &guide["definition"]["paths"][line.to_string()];
+        let end = site["end"].as_u64()?;
+        (guide["function"].as_str()? == m["symbol"].as_str()?
+            && site["callee"].as_str()? == entry["via"].as_str()?
+            && site["returns"] == false
+            && start <= line
+            && line < end
+            && end < start.checked_add(rows)?)
+        .then_some(end)
+    })()
+    .unwrap_or(line);
+    Some(line..=end)
 }
 
 fn entries(m: &Value) -> Vec<Entry> {
@@ -37,11 +59,11 @@ fn entries(m: &Value) -> Vec<Entry> {
             root,
             label,
             digest: publication::sha256(input.to_string().as_bytes()),
-            call_line: if root == "local_call_context"
+            call_lines: if root == "local_call_context"
                 && value["call_path"] == m["source_path"]
                 && value["standalone"] == true
             {
-                value["call_line"].as_u64()
+                call_lines(m, value)
             } else {
                 None
             },
@@ -142,8 +164,9 @@ impl Entry {
         let root = target.split('.').next().unwrap_or_default();
         self.global()
             || self
-                .call_line
-                .is_some_and(|line| target == format!("notes.{line}"))
+                .call_lines
+                .clone()
+                .is_some_and(|mut lines| lines.any(|line| target == format!("notes.{line}")))
             || m["article_contract"]["evidence"][root]
                 .as_array()
                 .is_some_and(|keys| keys.iter().any(|key| key == self.root))
@@ -162,7 +185,7 @@ impl Entry {
             .filter(|target| self.allows(m, target))
             .cloned()
             .collect();
-        if let Some(line) = self.call_line {
+        for line in self.call_lines.clone().into_iter().flatten() {
             targets.push(format!("notes.{line}"));
         }
         (!targets.is_empty()).then(|| json!({"source":self.label,"targets":targets}))
@@ -249,13 +272,47 @@ mod tests {
     }
 
     #[test]
+    fn continuation_note_requires_the_same_pinned_invocation_on_replay() {
+        let mut m = json!({"revision":"pinned","source_path":"a.c","symbol":"run",
+            "start_line":37,"code":["flush(x,", "  true);","next();"],
+            "calculation_steps":[{"function":"run","definition":{"paths":{
+                "37":{"callee":"flush","returns":false,"end":38}}}}],
+            "local_call_context":[{"call_path":"a.c","call_line":37,"standalone":true,"via":"flush"}]});
+        let id = entries(&m)
+            .into_iter()
+            .find(|e| e.root == "local_call_context")
+            .unwrap()
+            .id();
+        assert_eq!(view(&m)[&id]["targets"], json!(["notes.37", "notes.38"]));
+        let anchor = bind(&m, "notes.38", &id).unwrap();
+        assert!(verify(&m, "notes.38", &anchor));
+        assert!(bind(&m, "notes.39", &id).is_none());
+        for (field, value) in [
+            ("callee", json!("other")),
+            ("returns", json!(true)),
+            ("end", json!(40)),
+        ] {
+            let mut changed = m.clone();
+            changed["calculation_steps"][0]["definition"]["paths"]["37"][field] = value;
+            assert!(!verify(&changed, "notes.38", &anchor));
+        }
+        m["calculation_steps"] = Value::Null;
+        assert!(!verify(&m, "notes.38", &anchor));
+        assert!(bind(&m, "notes.37", &id).is_some());
+    }
+
+    #[test]
     fn sample_selection_cannot_certify_a_measured_result() {
         let mut m = json!({"revision":"r","sample_selection":{"setup":"A","inclusion_rule":"B"},
             "article_contract":{"evidence":{"explanation":["sample_selection"],"example_result":["experiment.result"]}}});
-        let id = entries(&m).into_iter().find(|e|e.root=="sample_selection").unwrap().id();
+        let id = entries(&m)
+            .into_iter()
+            .find(|e| e.root == "sample_selection")
+            .unwrap()
+            .id();
         let anchor = bind(&m, "explanation", &id).unwrap();
         assert!(bind(&m, "example_result", &id).is_none());
-        m["sample_selection"]["inclusion_rule"]=json!("C");
+        m["sample_selection"]["inclusion_rule"] = json!("C");
         assert!(!verify(&m, "explanation", &anchor));
     }
 
