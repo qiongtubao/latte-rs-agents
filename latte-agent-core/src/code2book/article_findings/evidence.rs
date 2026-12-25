@@ -455,7 +455,9 @@ impl EvidenceReview {
         }
         let material: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
         let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
-        let source = if response.contains("右移") || response.contains("建议") {
+        let source = if response.contains("右移") || response.contains("建议")
+            || (items.len() > 1 && items.iter().any(|f| f.target.starts_with("notes.")))
+        {
             Some(decode::<Material>(&vars["material"])?)
         } else {
             None
@@ -486,7 +488,18 @@ impl EvidenceReview {
                 missing.push(json!([f.target, f.reason]));
             }
         }
-        if !missing.is_empty() || kept.is_empty() {
+        // A fully cited rejection can still mix a generated note with
+        // writable fields. Journal it before the later ownership retry,
+        // so a fresh PASS cannot erase the independently verified edits.
+        // Leave uniquely reroutable quotations to the normal router.
+        let mixed_ownership = kept.len() > 1
+            && source.as_ref().is_some_and(|m| {
+                kept.iter().any(|f| {
+                    derived_line(m, &draft, &f.target).is_some()
+                        && quoted_owner(m, &draft, &f.reason).is_none()
+                })
+            });
+        if !missing.is_empty() || kept.is_empty() || mixed_ownership {
             self.rechecking = true;
             // An exact quote can still name an engine-owned field. Put
             // that dispute before the reviewer too, never replay it as an
@@ -834,6 +847,13 @@ mod tests {
         let review=fix(&format!("FIX: notes.2 | [FACT]「{note}」「void *result;」改注释\nFIX: recap | [GAP]「未知材料」缺少条件"));
         assert!(state.assess(&vars, &review).unwrap_err().contains("只读"));
         assert_eq!(state.assess(&vars, "VERDICT: PASS").unwrap(), None);
+
+        let mut state = EvidenceReview::default();
+        let cited = review.replace("未知材料", "void *other;");
+        assert!(state.assess(&vars, &cited).unwrap_err().contains("只读"));
+        let repair = state.ready_repair(&vars).unwrap();
+        assert!(repair.contains("recap") && !repair.contains("notes.2"));
+        assert_eq!(state.assess(&vars, "VERDICT: PASS").unwrap(), Some(repair));
     }
 
     #[test]
