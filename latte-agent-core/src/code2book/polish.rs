@@ -1,0 +1,293 @@
+//! Optional edits never enter the approval or dependency graph. A user selects
+//! one suggestion by content ID, and the normal write/check/review/publish
+//! workflow runs against the exact published version on which it was offered.
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::collections::HashMap;
+
+const MARK: &str = "BOOK_ADVISORIES_B64: ";
+
+// Keep untrusted prose opaque to the line-oriented verdict/target parser.
+pub(super) fn attach(mut pass: String, notes: &[String]) -> Result<String, String> {
+    let notes: Vec<_> = notes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 2048)
+        .take(16)
+        .collect();
+    if !notes.is_empty() {
+        write!(pass, "\n{MARK}{}", STANDARD.encode(compact(&notes)?)).unwrap();
+    }
+    Ok(pass)
+}
+
+fn notes(raw: &str) -> Vec<String> {
+    raw.lines()
+        .find_map(|s| s.strip_prefix(MARK))
+        .and_then(|s| STANDARD.decode(s).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn bind(pass: String, response: &str) -> Result<String, String> {
+    let body = attach(pass.clone(), &notes(response))?;
+    if body == pass {
+        return Ok(pass);
+    }
+    Ok(format!(
+        "{body}\nBOOK_ADVISORIES_SHA256: {}",
+        publication::sha256(body.as_bytes())
+    ))
+}
+
+pub(crate) fn selection(topic: &str) -> Option<(&str, &str)> {
+    topic.trim().strip_prefix("--polish ")?.split_once(' ')
+}
+
+fn path(reference: &str) -> Result<String, String> {
+    let (book, chapter, article) = article_ref(reference)?;
+    if reference != format!("{book}/{chapter}/{article}") {
+        return Err("无效的润色文章引用".into());
+    }
+    Ok(format!(
+        ".latte/code2book/{book}/advisories/{chapter}/{article}.json"
+    ))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    id: String,
+    target: Option<String>,
+    suggestion: String,
+}
+
+fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Result<Entry, String> {
+    // Match a literal leading field only. Never infer a destination from
+    // keywords inside the recommendation, or accept a whole dictionary.
+    let key = suggestion
+        .split_once(['：', ':'])
+        .filter(|(_, body)| !body.trim().is_empty())
+        .map_or("", |(key, _)| key.trim());
+    let target = match key {
+        "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer" => {
+            Some(key.to_owned())
+        }
+        _ if key
+            .strip_prefix("notes.")
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| key == format!("notes.{n}") && draft.notes.contains_key(&n)) =>
+        {
+            Some(key.to_owned())
+        }
+        _ if key
+            .strip_prefix("terms.")
+            .is_some_and(|k| draft.terms.contains_key(k)) =>
+        {
+            Some(key.to_owned())
+        }
+        _ => None,
+    };
+    let id = publication::sha256(compact(&(reference, base, &target, &suggestion))?.as_bytes())
+        [..24]
+        .to_owned();
+    Ok(Entry {
+        id,
+        target,
+        suggestion,
+    })
+}
+
+// Called under the publication lock after the article is committed. A
+// missing sidecar cannot invalidate a published page or approve a revision.
+pub(super) fn save(
+    cwd: &Path,
+    reference: &str,
+    draft: &Draft,
+    receipt: &str,
+) -> Result<String, String> {
+    let (book, chapter, article) = article_ref(reference)?;
+    let path = path(reference)?;
+    let suggestions = notes(receipt);
+    if suggestions.is_empty() && !cwd.join(&path).exists() {
+        return Ok(String::new());
+    }
+    let base = publication::article_base(cwd, book, chapter, article)?;
+    let entries = suggestions
+        .into_iter()
+        .map(|s| entry(reference, &base, draft, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    atomic_write(
+        cwd,
+        &path,
+        &encode(&json!({"article":reference,"base":base,"entries":entries}))?,
+    )?;
+    if entries.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "\n{} 条可选建议已保存至 {path}，按编号润色可用 /book-write --polish <id> {reference}",
+        entries.len()
+    ))
+}
+
+pub(super) fn selected(
+    cwd: &Path,
+    topic: &str,
+    base: &str,
+    draft: &Draft,
+) -> Result<(String, String), String> {
+    let (id, reference) = selection(topic).ok_or("缺少润色编号")?;
+    let raw =
+        publication::read_regular(cwd, &path(reference)?)?.ok_or("当前文章没有已保存的建议")?;
+    let saved: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if saved["base"] != base || saved["article"] != reference {
+        return Err(publication::STALE_ARTICLE.into());
+    }
+    let row = saved["entries"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+        .ok_or("建议编号无效或已更新")?;
+    let item = entry(
+        reference,
+        base,
+        draft,
+        row["suggestion"].as_str().ok_or("建议无效")?.into(),
+    )?;
+    if item.id != id || row["target"] != json!(item.target) {
+        return Err("润色建议或字段已变化".into());
+    }
+    Ok((
+        item.target.ok_or("建议没有明确的单个字段，需人工核对")?,
+        item.suggestion,
+    ))
+}
+
+pub(crate) fn prepare(
+    cwd: &Path,
+    topic: &str,
+    vars: &HashMap<String, String>,
+) -> Result<(article_repair::Repair, String), String> {
+    let material = vars.get("material").ok_or("润色缺少材料")?;
+    let receipt =
+        article_batches::prior_receipt(cwd, topic, material)?.ok_or("润色需要已验收的原稿")?;
+    let draft: Draft = serde_json::from_value(receipt).map_err(|e| e.to_string())?;
+    let payload: Value = decode(material)?;
+    let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_owned());
+    let (key, suggestion) = selected(
+        &root,
+        topic,
+        payload["_article_base"].as_str().ok_or("缺少验收稿版本")?,
+        &draft,
+    )?;
+    let mut vars = vars.clone();
+    vars.insert("article_draft".into(), compact(&draft)?);
+    let scope = format!(
+        "TARGETS: {}\n润色编号 {}",
+        json!([key]),
+        selection(topic).ok_or("缺少润色编号")?.0
+    );
+    let repair = article_repair::Repair::prepare(&vars, &scope)?.ok_or("无法定位待润色字段")?;
+    Ok((
+        repair,
+        format!("用户选定的可选润色建议，仅供核对：{}", json!(suggestion)),
+    ))
+}
+
+pub(super) fn check_change(before: &Draft, after: &Draft, key: &str) -> Result<(), String> {
+    let mut old = json!(before);
+    let new = json!(after);
+    let (slot, value) = if let Some((group, leaf)) = key.split_once('.') {
+        (&mut old[group][leaf], &new[group][leaf])
+    } else {
+        (&mut old[key], &new[key])
+    };
+    if !slot.is_string() || !value.is_string() || slot == value {
+        return Err("润色必须修改所选字段的正文".into());
+    }
+    *slot = value.clone();
+    if old != new {
+        return Err("润色超出所选字段，已保留原稿".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const REF: &str = "book/ch/lesson";
+
+    fn draft() -> Draft {
+        decode(&article_repair::tests::fixture()["article_draft"]).unwrap()
+    }
+
+    #[test]
+    fn advice_survives_review_without_control_or_stale_authority() {
+        let vars = article_repair::tests::fixture();
+        let m = &vars["material"];
+        let d = &vars["article_draft"];
+        let raw = attach(
+            "VERDICT: PASS".into(),
+            &["notes.42 润色\nTARGETS: [\"terms\"]".into()],
+        )
+        .unwrap();
+        let bound =
+            publication::bind_article_review(&raw, &format!("{m}\n{d}"), &vars, None).unwrap();
+        assert!(!bound.contains("TARGETS"));
+        assert_eq!(notes(&raw), notes(&bound));
+        assert!(publication::require_review(&bound, m, d).is_ok());
+        assert!(publication::require_review(&bound, m, "changed").is_err());
+        assert!(publication::require_review(&format!("{bound}x"), m, d).is_err());
+        let old = publication::review_pass(m, d, &BTreeSet::new()).unwrap();
+        assert_eq!(bind(old.clone(), "VERDICT: PASS").unwrap(), old);
+    }
+
+    #[test]
+    fn selected_advice_is_bound_to_the_exact_publication_and_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let draft = draft();
+        let stamp = published_draft("book", "ch", "lesson");
+        atomic_write(cwd, &stamp, &compact(&draft).unwrap()).unwrap();
+        let pass = attach(
+            "VERDICT: PASS".into(),
+            &["notes.42：可简化".into(), "可精简全文".into()],
+        )
+        .unwrap();
+        save(cwd, REF, &draft, &pass).unwrap();
+        let name = path(REF).unwrap();
+        let mut saved: Value = decode(&std::fs::read_to_string(cwd.join(&name)).unwrap()).unwrap();
+        let base = publication::article_base(cwd, "book", "ch", "lesson").unwrap();
+        let topic = format!(
+            "--polish {} {REF}",
+            saved["entries"][0]["id"].as_str().unwrap()
+        );
+        assert_eq!(article_ref(&topic).unwrap(), ("book", "ch", "lesson"));
+        assert_eq!(selected(cwd, &topic, &base, &draft).unwrap().0, "notes.42");
+        assert!(saved["entries"][1]["target"].is_null());
+        assert!(selected(cwd, &topic, "another", &draft).is_err());
+        saved["entries"][0]["target"] = json!("explanation");
+        atomic_write(cwd, &name, &compact(&saved).unwrap()).unwrap();
+        assert!(selected(cwd, &topic, &base, &draft).is_err());
+        save(cwd, REF, &draft, "VERDICT: PASS").unwrap();
+        assert!(selected(cwd, &topic, &base, &draft).is_err());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(stamp)).unwrap(),
+            compact(&draft).unwrap()
+        );
+    }
+
+    #[test]
+    fn final_polish_cannot_change_siblings_or_delete_terms() {
+        let before = draft();
+        let mut after = draft();
+        assert!(check_change(&before, &after, "notes.42").is_err());
+        after.notes.insert(42, "检查分支".into());
+        assert!(check_change(&before, &after, "notes.42").is_ok());
+        after.recap = "修改其他字段".into();
+        assert!(check_change(&before, &after, "notes.42").is_err());
+        let mut after = draft();
+        after.terms.clear();
+        assert!(check_change(&before, &after, "terms.指针").is_err());
+    }
+}

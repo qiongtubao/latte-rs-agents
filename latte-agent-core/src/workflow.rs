@@ -17252,6 +17252,17 @@ async fn run_workflow_serial(
                     }
                 } else { None };
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
+                    && article_patch.is_none() && crate::code2book::polish::selection(topic).is_some()
+                {
+                    match crate::code2book::polish::prepare(&ctx.cwd, topic, &step_vars) {
+                        Ok((repair, advice)) => {
+                            article_patch = Some(Arc::new(repair));
+                            step_feedback = Some(advice);
+                        }
+                        Err(error) => return WfOutcome::step_failed(&step.id, error),
+                    }
+                }
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {
                     let Some(material) = step_vars.get("material") else {

@@ -14,6 +14,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 
 pub(crate) use review::review_limit;
 mod address;
+pub(crate) mod polish;
 mod review;
 mod revision_evidence;
 mod prose;
@@ -6076,7 +6077,7 @@ fn article_ownership_is_shared_by_force_board_and_normal_runs() {
     let dir = tempfile::tempdir().unwrap();
     let claim = |topic| claim_article(dir.path(), topic);
     let held = claim("book/ch/page").unwrap();
-    for alias in ["--force book/ch/page", "描述：@book-article book/ch/page"] {
+    for alias in ["--force book/ch/page", "--polish abc book/ch/page", "描述：@book-article book/ch/page"] {
         assert!(claim(alias).unwrap_err().contains("未重复启动"));
     }
     let _other = claim("book/ch/other").unwrap();
@@ -6085,7 +6086,9 @@ fn article_ownership_is_shared_by_force_board_and_normal_runs() {
 }
 
 fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {
-    let topic = topic.trim().strip_prefix("--force ").unwrap_or(topic);
+    let topic = polish::selection(topic)
+        .map(|(_, reference)| reference)
+        .unwrap_or_else(|| topic.trim().strip_prefix("--force ").unwrap_or(topic));
     let value = topic
         .lines()
         .find_map(|line| {
@@ -7130,7 +7133,15 @@ pub(crate) async fn execute(
                 publication::recover(cwd, id, &book)?;
             }
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
+            let polish_base = if polish::selection(topic).is_some() {
+                let (_, before) = publication::reusable_draft(cwd, id, &book, chapter, article, &material, &inputs, None)?
+                    .ok_or("当前验收稿已过期，请先更新文章")?;
+                let base = publication::article_base(cwd, id, chapter, article)?;
+                let (field, _) = polish::selected(cwd, topic, &base, &before)?;
+                Some((before, field))
+            } else { None };
             if matches!(action, Action::LoadArticle)
+                && polish_base.is_none()
                 && workflow.name == ARTICLE_WORKFLOW
                 && matches!(
                     workflow.steps.last().and_then(|step| step.book_action),
@@ -7167,6 +7178,9 @@ pub(crate) async fn execute(
                 Err(error) if matches!(action, Action::CheckArticle) => return Ok(verdict(Err(error))),
                 Err(error) => return Err(error),
             };
+            if let Some((before, field)) = polish_base {
+                polish::check_change(&before, &draft, &field)?;
+            }
             let checked = article_contract::check_submission(&draft, &material);
             if matches!(action, Action::CheckArticle) {
                 return Ok(match checked {
@@ -7186,8 +7200,10 @@ pub(crate) async fn execute(
                 signatures["review_sources"] = json!(reviewed);
             }
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
+            let advice = polish::save(cwd, &reference, &draft, get("article_review")?)
+                .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             Ok(format!(
-                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path})",
+                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){advice}",
                 material.title
             ))
         }

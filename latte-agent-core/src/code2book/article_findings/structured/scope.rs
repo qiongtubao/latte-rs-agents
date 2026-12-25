@@ -45,11 +45,15 @@ impl Snapshot {
         let draft: Value = decode(&self.vars["article_draft"])?;
         let mut blocked = BTreeSet::new();
         for f in items {
+            // An out-of-scope citation hides its destination in the dispute.
+            // Check that original target before spending the shared recheck.
+            let dispute = disputed(&f);
+            let target = dispute.as_ref().map_or(&f.target, |(_, key)| key);
             if !f.reason.starts_with("[STYLE]")
-                && derived_line(&source, &draft, &f.target).is_some()
-                && quoted_owner(&source, &draft, &f.reason).is_none()
+                && derived_line(&source, &draft, target).is_some()
+                && (dispute.is_some() || quoted_owner(&source, &draft, &f.reason).is_none())
             {
-                blocked.insert(f.target);
+                blocked.insert(target.clone());
             } else {
                 kept.push(f);
             }
@@ -381,6 +385,32 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_scope_citation_cannot_hide_a_read_only_note() {
+        let (vars, _, _) = evidence::tests::generated_note_fixture();
+        let snapshot = Snapshot::bind(&vars).unwrap();
+        let raw = receipt(&[Finding {
+            target: SCOPE_DISPUTE.into(),
+            reason: format!(
+                "{MARK}{}",
+                json!({"id":"p1","target":"notes.2","outside":["@out"]})
+            ),
+        }])
+        .unwrap();
+        let mut retained = None;
+        let error = snapshot
+            .check_initial(raw.clone(), &mut retained, true)
+            .unwrap_err();
+        assert!(error.contains("notes.2") && error.contains("只读"));
+        assert!(retained.is_none());
+        assert_eq!(
+            snapshot
+                .check_initial(raw.clone(), &mut retained, false)
+                .unwrap(),
+            raw
+        );
+    }
 
     #[test]
     fn legacy_indices_replay_as_separate_non_editable_disputes() {

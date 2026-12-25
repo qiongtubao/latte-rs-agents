@@ -78,13 +78,13 @@ pub(crate) fn bind_article_review(
         return Err("通过回执不能同时指定待修字段".into());
     }
     let sources = baseline.map(|b| b.reviewed_sources(vars, prompt)).transpose()?.unwrap_or_default();
-    review_pass(material, draft, &sources)
+    polish::bind(review_pass(material, draft, &sources)?, response)
 }
 
 pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Result<BTreeSet<Source>, String> {
     let sources = receipt.lines().find_map(|s| s.strip_prefix("BOOK_REVIEW_SOURCES: "))
         .map(decode::<BTreeSet<Source>>).transpose()?.unwrap_or_default();
-    if receipt != review_pass(material, draft, &sources)? {
+    if receipt != polish::bind(review_pass(material, draft, &sources)?, receipt)? {
         return Err("当前正文或材料缺少匹配的审阅通过记录，请重新审阅".into());
     }
     Ok(sources)
@@ -467,7 +467,7 @@ fn guard_pages(
     Ok((path, encode(&hashes)?))
 }
 
-fn read_regular(cwd: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read_regular(cwd: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
     let target = output_target(cwd, path)?;
     match target.symlink_metadata() {
         Ok(meta) if meta.is_file() => std::fs::read(target)

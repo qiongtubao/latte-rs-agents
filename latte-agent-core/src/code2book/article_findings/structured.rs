@@ -5,7 +5,7 @@ pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 是措辞润色或可选补充的字符串数组。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 是可选建议的字符串数组，单字段建议写成「字段名：建议」。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -34,7 +34,7 @@ pub(crate) fn parameters() -> Value {
         "required":["summary","findings","advisories"],
         "properties":{
             "summary":{"type":"string","description":"读者能独立回答的问题，不包含裁决或修改意见"},
-            "advisories":{"type":"array","items":{"type":"string"},"description":"非阻断的润色或扩展建议，不授权修改"},
+            "advisories":{"type":"array","items":{"type":"string"},"description":"可选润色建议，按 字段名：建议 记录，一条只涉及一个字段"},
             "findings":{"type":"array","description":"仅阻断发布的事实冲突与必要信息缺失","items":{
                 "type":"object","additionalProperties":false,
                 "required":["target","kind","quote","evidence","impact","suggestion"],
@@ -57,7 +57,7 @@ struct Review<'a> {
     resolutions: Option<Vec<scope::Resolution>>,
     summary: String,
     // Optional on old transports. A present field must be an array, even
-    // when empty. Editorial notes stay in the session, outside the receipt.
+    // when empty. Editorial notes carry no patch permissions.
     #[serde(default, deserialize_with = "advisories")]
     advisories: Option<Vec<String>>,
     // Keep object boundaries and duplicate keys intact. Deserializing
@@ -265,10 +265,8 @@ fn decode_findings(
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
     if review.findings.is_empty() {
-        return Ok(format!(
-            "VERDICT: PASS\n核验说明：{}",
-            summary(&review.summary)?
-        ));
+        let pass = format!("VERDICT: PASS\n核验说明：{}", summary(&review.summary)?);
+        return polish::attach(pass, review.advisories.as_deref().unwrap_or_default());
     }
     let mut items = Vec::new();
     let mut first_error = None;

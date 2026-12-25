@@ -247,7 +247,7 @@ pub(crate) fn migration_seed(
     loaded: &str,
     wf: &crate::workflow::WorkflowDef,
 ) -> Option<Seed> {
-    if topic.trim().starts_with("--force ") {
+    if topic.trim().starts_with("--force ") || polish::selection(topic).is_some() {
         return None;
     }
     let mut current: Value = decode(loaded).ok()?;
@@ -393,6 +393,9 @@ mod tests {
         assert!(
             matches!(seed(topic, &current),Some(Seed::Draft(raw)) if raw==compact(&draft).unwrap())
         );
+        // A selected edit must reach the patch writer even when the previous
+        // text qualifies for direct review with no new writing.
+        assert!(seed("--polish abc new/ch/entry", &current).is_none());
         let mut updated = current.clone();
         updated["chapter_goal"] = json!("新版目标");
         let Some(Seed::Notes(prior)) = seed(topic, &updated) else {

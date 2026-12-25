@@ -140,7 +140,7 @@ impl FramingReview {
                 Ok(checked)
             }
             "PASS" if !article_repair::has_targets(response) => {
-                publication::review_pass(material, draft, &self.sources)
+                polish::bind(publication::review_pass(material, draft, &self.sources)?, response)
             }
             _ => Err("通过回执不能同时指定待修字段".into()),
         }
