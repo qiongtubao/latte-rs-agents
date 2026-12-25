@@ -384,6 +384,7 @@ pub(crate) struct EvidenceReview {
     retained: Vec<Finding>,
     rechecking: bool,
     scope_dispute: bool,
+    pub(crate) scope: structured::scope::Ledger,
     typed: bool,
 }
 
@@ -423,6 +424,49 @@ impl EvidenceReview {
         }
         article_repair::Repair::prepare(vars, &raw).ok()??;
         Some(raw)
+    }
+
+    // A crash after journalling a correction may precede the normal
+    // step commit. Keep its verified edits, never a permission to publish.
+    pub(crate) fn replay_resolution(
+        &mut self,
+        vars: &HashMap<String, String>,
+        response: &str,
+    ) -> Result<(), String> {
+        if let Some(checked) = self.assess(vars, response)? {
+            if let Some(kept) = parse(&checked) {
+                self.retain_writable(vars, kept, &mut Vec::new());
+                self.rechecking = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn retain_writable(
+        &mut self,
+        vars: &HashMap<String, String>,
+        kept: Vec<Finding>,
+        missing: &mut Vec<Value>,
+    ) {
+        // An exact quote can still name an engine-owned field. Put
+        // that dispute before the reviewer too, never replay it as an
+        // authorized edit after the reviewer withdraws it.
+        for f in kept {
+            let single = receipt(std::slice::from_ref(&f)).expect("one finding");
+            if let Some(conflict) = article_repair::review_conflict(vars, &single) {
+                missing.push(json!([f.target, f.reason, conflict]));
+            } else if let Err(conflict) = article_repair::check_rejection(
+                &single, &vars["material"], &vars["article_draft"],
+            ) {
+                missing.push(json!([f.target, f.reason, conflict]));
+            } else if !self
+                .retained
+                .iter()
+                .any(|old| old.target == f.target && old.reason == f.reason)
+            {
+                self.retained.push(f);
+            }
+        }
     }
 
     // Older templates use untyped findings. Keep their original checks.
@@ -507,25 +551,7 @@ impl EvidenceReview {
             });
         if !missing.is_empty() || kept.is_empty() || mixed_ownership {
             self.rechecking = true;
-            // An exact quote can still name an engine-owned field. Put
-            // that dispute before the reviewer too, never replay it as an
-            // authorized edit after the reviewer withdraws it.
-            for f in kept {
-                let single = receipt(std::slice::from_ref(&f)).expect("one finding");
-                if let Some(conflict) = article_repair::review_conflict(vars, &single) {
-                    missing.push(json!([f.target, f.reason, conflict]));
-                } else if let Err(conflict) = article_repair::check_rejection(
-                    &single, &vars["material"], &vars["article_draft"],
-                ) {
-                    missing.push(json!([f.target, f.reason, conflict]));
-                } else if !self
-                    .retained
-                    .iter()
-                    .any(|old| old.target == f.target && old.reason == f.reason)
-                {
-                    self.retained.push(f);
-                }
-            }
+            self.retain_writable(vars, kept, &mut missing);
             return Err(if missing.is_empty() {
                 "拒绝回执中只有措辞建议，请独立核查是否存在实质问题".into()
             } else {

@@ -52,19 +52,35 @@ pub(super) fn assess(
     digest: &[u8],
     index: &mut usize,
 ) -> std::io::Result<Assessment> {
-    match review.assess(vars, response) {
+    let resolving = review.scope.pending();
+    let body = match review.scope.split(response) {
+        Ok(body) => body,
+        Err(reason) => return Ok(Assessment::Recheck(review.scope.prompt(reason, vars))),
+    };
+    match review.assess(vars, body) {
+        Ok(result) if resolving => {
+            // Decisions are durable before the step can advance. Never
+            // forward protocol metadata to the writer or publication seal.
+            log.record_review_batch(*index, digest.to_vec(), response)?;
+            *index += 1;
+            review.scope = Default::default();
+            Ok(Assessment::Checked(Some(
+                result.unwrap_or_else(|| body.to_owned()),
+            )))
+        }
         Ok(result) => Ok(Assessment::Checked(result)),
         Err(reason) => {
+            review.scope.observe(response);
             log.record_review_batch(*index, digest.to_vec(), response)?;
             *index += 1;
             // Preserve verified siblings but resolve out-of-scope citations
             // against this draft before advancing to a different snapshot.
-            if full_review && !review.needs_scope_recheck() {
+            if full_review && !review.needs_scope_recheck() && !review.scope.pending() {
                 if let Some(repair) = review.ready_repair(vars) {
                     return Ok(Assessment::Repair(repair));
                 }
             }
-            Ok(Assessment::Recheck(reason))
+            Ok(Assessment::Recheck(review.scope.prompt(reason, vars)))
         }
     }
 }
@@ -83,14 +99,23 @@ pub(super) fn replay(
         if item.digest != digest {
             return Err("审阅断点中的正文或材料不一致，无法恢复".into());
         }
-        // Only a dispute is journalled. A PASS or ordinary rejection here
-        // is not a valid recovery record and must never grant publication.
-        last = Some(
+        let resolving = review.scope.pending();
+        let body = review.scope.split(&item.response)?;
+        // A resolution saved before the normal step commit is an audit
+        // record, never a reusable PASS. Recheck on the restored snapshot.
+        let reason = if resolving {
+            match review.replay_resolution(vars, body) {
+                Ok(()) => continue,
+                Err(reason) => reason,
+            }
+        } else {
             review
-                .assess(vars, &item.response)
+                .assess(vars, body)
                 .err()
-                .ok_or("审阅断点未能还原待复核意见，已暂停")?,
-        );
+                .ok_or("审阅断点未能还原待复核意见，已暂停")?
+        };
+        review.scope.observe(&item.response);
+        last = Some(review.scope.prompt(reason, vars));
     }
     Ok(last)
 }
@@ -263,6 +288,108 @@ mod tests {
             restored.assess(&vars, "VERDICT: PASS").unwrap(),
             Some(repair)
         );
+    }
+
+    #[test]
+    fn scope_decisions_are_explicit_durable_and_cannot_approve_on_resume() {
+        use crate::code2book::article_findings::structured::{decode_review, scope};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let vars = article_repair::tests::fixture();
+        let digest = binding("topic", "review", FORMAT, &vars);
+        let log = CheckpointLog::new(
+            dir.path(),
+            "wf-resolution",
+            ARTICLE_WORKFLOW,
+            "topic",
+            [],
+            None,
+        );
+        let mut live = EvidenceReview::for_template(FORMAT, false);
+        let mut index = 0;
+        let raw = mixed().replace("recap", "findings.scope").replace(
+            "[GAP]「材料里没有的文字」缺少条件",
+            r#"[GAP] 越界证据待复核 {"id":"p1","target":"recap"}"#,
+        );
+        let decision = assess(&mut live, &vars, &raw, true, &log, &digest, &mut index).unwrap();
+        assert!(matches!(decision, Assessment::Recheck(_)));
+        assert!(live.scope.pending(), "{raw}");
+        assert!(matches!(
+            assess(
+                &mut live,
+                &vars,
+                "VERDICT: PASS",
+                true,
+                &log,
+                &digest,
+                &mut index
+            )
+            .unwrap(),
+            Assessment::Recheck(_)
+        ));
+        let m = live.scope.material(Some(Arc::new(json!({})))).unwrap();
+        assert_eq!(scope::parameters(Some(&m))["required"][2], "resolutions");
+        let answer = |rows: serde_json::Value| {
+            decode_review(
+                &json!({"summary":"核对条件","findings":[],"resolutions":rows}).to_string(),
+                Some(&m),
+            )
+        };
+        for rows in [
+            json!([]),
+            json!([{"id":"p1","finding":0,"reason":""}]),
+            json!([{"id":"other","finding":0,"reason":"撤销"}]),
+            json!([{"id":"p1","finding":1,"reason":"已更正"}]),
+        ] {
+            assert!(answer(rows).is_err());
+        }
+        let resolved =
+            answer(json!([{"id":"p1","finding":0,"reason":"原文已经说明条件"}])).unwrap();
+        let Assessment::Checked(Some(repair)) =
+            assess(&mut live, &vars, &resolved, true, &log, &digest, &mut index).unwrap()
+        else {
+            panic!()
+        };
+        assert!(repair.contains("explanation") && !repair.contains("SCOPE_RESOLUTIONS"));
+        assert!(!live.scope.pending());
+        let state = load_checkpoint(dir.path(), "wf-resolution").unwrap();
+        let saved = state.units.get(&UnitStream::Review);
+        assert_eq!(saved.len(), 2);
+        assert!(saved[1].response.contains("原文已经说明条件"));
+        let mut restored = EvidenceReview::for_template(FORMAT, false);
+        assert!(replay(&mut restored, &vars, &digest, saved)
+            .unwrap()
+            .unwrap()
+            .contains("p1"));
+        assert!(restored.scope.pending());
+        assert_eq!(restored.ready_repair(&vars).unwrap(), repair);
+
+        let correction = decode_review(
+            &json!({"summary":"补充条件","findings":[{
+                "kind":"GAP","target":"recap","quote":"","evidence":"free(x);",
+                "impact":"遗漏释放条件","suggestion":"补充条件"}],
+                "resolutions":[{"id":"p1","finding":1,"reason":"改用源码原文"}]
+            })
+            .to_string(),
+            Some(&m),
+        )
+        .unwrap();
+        let corrected = [
+            BatchReceipt {
+                digest: digest.clone(),
+                response: raw,
+            },
+            BatchReceipt {
+                digest: digest.clone(),
+                response: correction,
+            },
+        ];
+        let mut restored = EvidenceReview::for_template(FORMAT, false);
+        replay(&mut restored, &vars, &digest, &corrected)
+            .unwrap()
+            .unwrap();
+        let repair = restored.ready_repair(&vars).unwrap();
+        assert!(repair.contains("recap") && repair.contains("explanation"));
     }
 
     #[test]

@@ -1,0 +1,180 @@
+//! Scope disputes are bound to a single review snapshot by the checkpoint
+//! digest. No reviewer-supplied explanation can authorize an edit.
+use super::*;
+
+const PENDING: &str = "_pending_review_scope";
+const MARK: &str = "[GAP] 越界证据待复核 ";
+const SUFFIX: &str = "\nSCOPE_RESOLUTIONS: ";
+
+#[derive(Default)]
+pub(crate) struct Ledger(BTreeMap<String, String>);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resolution {
+    id: String,
+    // Zero withdraws, otherwise one-based position in this review's findings.
+    finding: usize,
+    reason: String,
+}
+
+pub(super) fn dispute(item: &Item, target: &str, ids: Vec<String>) -> String {
+    let key = json!([
+        target,
+        item.kind,
+        item.quote,
+        item.evidence,
+        item.impact,
+        item.suggestion
+    ]);
+    let id = &publication::sha256(key.to_string().as_bytes())[..16];
+    format!("{MARK}{}", json!({"id":id,"target":target,"outside":ids}))
+}
+
+fn disputed(f: &Finding) -> Option<(String, String)> {
+    if f.target != SCOPE_DISPUTE {
+        return None;
+    }
+    let data: Value = serde_json::from_str(f.reason.strip_prefix(MARK)?).ok()?;
+    Some((
+        data["id"].as_str()?.to_owned(),
+        data["target"].as_str()?.to_owned(),
+    ))
+}
+
+impl Ledger {
+    pub(crate) fn observe(&mut self, response: &str) {
+        let (body, decisions) = response
+            .rsplit_once(SUFFIX)
+            .map(|(body, raw)| {
+                (
+                    body,
+                    serde_json::from_str::<Vec<Resolution>>(raw).unwrap_or_default(),
+                )
+            })
+            .unwrap_or((response, Vec::new()));
+        for (i, f) in parse(body).unwrap_or_default().into_iter().enumerate() {
+            if let Some((id, target)) = disputed(&f) {
+                // A correction citing another out-of-scope source is still
+                // the same open dispute. Never grant the proposed edit.
+                if !decisions
+                    .iter()
+                    .any(|d| d.finding == i + 1 && self.0.get(&d.id) == Some(&target))
+                {
+                    self.0.insert(id, target);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn material(
+        &self,
+        mut m: Option<std::sync::Arc<Value>>,
+    ) -> Option<std::sync::Arc<Value>> {
+        if !self.0.is_empty() {
+            std::sync::Arc::make_mut(m.as_mut()?)[PENDING] = json!(self.0);
+        }
+        m
+    }
+
+    pub(crate) fn prompt(&self, reason: String, vars: &HashMap<String, String>) -> String {
+        if self.0.is_empty() {
+            return reason;
+        }
+        let material: Value = vars
+            .get("material")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let options: BTreeMap<_, _> = self
+            .0
+            .values()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|target| (target, catalog::scoped_options(&material, target)))
+            .collect();
+        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(self.0),json!(options))
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    // Revalidate even on replay or a transport that skipped tool validation.
+    pub(crate) fn split<'a>(&self, response: &'a str) -> Result<&'a str, String> {
+        let Some((body, raw)) = response.rsplit_once(SUFFIX) else {
+            return if self.pending() {
+                Err("仍有越界意见未逐条裁决".into())
+            } else {
+                Ok(response)
+            };
+        };
+        let decisions: Vec<Resolution> =
+            serde_json::from_str(raw).map_err(|_| "裁决记录格式错误")?;
+        validate(&self.0, &decisions, body)?;
+        Ok(body)
+    }
+}
+
+fn validate(
+    pending: &BTreeMap<String, String>,
+    decisions: &[Resolution],
+    body: &str,
+) -> Result<(), String> {
+    if pending.is_empty() || pending.len() != decisions.len() {
+        return Err("裁决数量与待复核意见不一致".into());
+    }
+    let items = parse(body).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut bound = BTreeSet::new();
+    for d in decisions {
+        let target = pending.get(&d.id).ok_or("未知的复核编号")?;
+        if !seen.insert(&d.id) || line("reason", &d.reason)?.len() > 1024 {
+            return Err("复核编号重复或理由过长".into());
+        }
+        if d.finding == 0 {
+            continue;
+        }
+        if !bound.insert(d.finding)
+            || !items.get(d.finding - 1).is_some_and(|f| {
+                (&f.target == target
+                    && (f.reason.starts_with("[FACT]") || f.reason.starts_with("[GAP]")))
+                    || disputed(f).is_some_and(|(_, field)| &field == target)
+            })
+        {
+            return Err(format!("{} 必须对应一个独立的 {target} 问题", d.id));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parameters(material: Option<&Value>) -> Value {
+    let mut schema = super::parameters();
+    if let Some(pending) = material.and_then(|m| m[PENDING].as_object()) {
+        schema["required"] = json!(["summary", "findings", "resolutions"]);
+        schema["properties"]["resolutions"] = json!({"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["id","finding","reason"],
+            "properties":{"id":{"type":"string","enum":pending.keys().collect::<Vec<_>>()},
+                "finding":{"type":"integer","description":"撤销填 0，否则填同字段问题序号，从 1 开始"},
+                "reason":{"type":"string","description":"本条裁决的依据"}}
+        }});
+    }
+    schema
+}
+
+pub(super) fn attach(
+    body: String,
+    material: Option<&Value>,
+    rows: Option<Vec<Resolution>>,
+) -> Result<String, String> {
+    let Some(map) = material.and_then(|m| m.get(PENDING)) else {
+        return if rows.is_none() {
+            Ok(body)
+        } else {
+            Err("当前没有待裁决意见".into())
+        };
+    };
+    let pending = serde_json::from_value(map.clone()).map_err(|_| "待复核清单无效")?;
+    let rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
+    validate(&pending, &rows, &body)?;
+    Ok(format!("{body}{SUFFIX}{}", json!(rows)))
+}

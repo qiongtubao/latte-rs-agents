@@ -214,6 +214,16 @@ impl Entry {
     }
 }
 
+pub(super) fn scoped_options(m: &Value, target: &str) -> Value {
+    Value::Object(
+        entries(m)
+            .into_iter()
+            .filter(|e| !e.global() && e.allows(m, target))
+            .map(|e| (e.id(), json!(e.label)))
+            .collect(),
+    )
+}
+
 pub(in crate::code2book) fn view(m: &Value) -> Value {
     Value::Object(
         entries(m)

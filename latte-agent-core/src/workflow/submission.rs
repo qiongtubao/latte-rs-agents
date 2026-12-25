@@ -475,7 +475,7 @@ impl Session {
 
     fn parameters(&self) -> Value {
         if self.article_review {
-            return crate::code2book::article_findings::structured::parameters();
+            return crate::code2book::article_findings::structured::scope::parameters(self.review_material.as_deref());
         }
         if let Some(schema) = &self.step.output_contract.schema {
             return schema.clone();
@@ -1127,6 +1127,73 @@ mod tests {
             let mut gate = EvidenceReview::for_template(&s.step.task, false);
             assert!(gate.assess(&vars, &mixed).is_err());
             assert_eq!(gate.ready_repair(&vars), Some(corrected));
+        }
+    }
+
+    #[test]
+    fn typed_scope_recheck_requires_one_same_field_decision_per_id() {
+        use crate::code2book::article_findings::structured::scope::Ledger;
+        for native in [true, false] {
+            let mut s = review_session();
+            let m = json!({"revision":"pinned","start_line":7,"code":["free(x);"],
+                "coverage":{"condition":"释放条件"},
+                "article_contract":{"evidence":{"example_input":["coverage.condition"]}}});
+            let ids = crate::code2book::article_repair::number_prompt_source(
+                &m.to_string(),
+                &m.to_string(),
+            )
+            .unwrap();
+            let view: Value = serde_json::from_str(ids.split_once('\n').unwrap().1).unwrap();
+            let id = view["review_evidence_ids"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, v)| v["source"] == "coverage.condition")
+                .unwrap()
+                .0;
+            s.review_material = Some(Arc::new(m));
+            let bad = json!({"target":"recap","kind":"GAP","quote":"","evidence":id,
+                "impact":"遗漏释放条件","suggestion":"核查释放"});
+            let mut other = bad.clone();
+            other["target"] = json!("explanation");
+            let input = json!({"summary":"核对条件","findings":[bad,other]});
+            let mut ledger = Ledger::default();
+            ledger.observe(&s.submit(&input.to_string(), native).unwrap());
+            s.review_material = ledger.material(s.review_material.take());
+            let schema = s.tool(false).parameters;
+            let ids = schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"]
+                .as_array()
+                .unwrap();
+            assert_eq!(ids.len(), 2);
+            let mut response = json!({"summary":"核对条件","findings":[]});
+            assert!(s.submit(&response.to_string(), native).is_err());
+            let withdraw = json!({"id":ids[0],"finding":0,"reason":"已核对原文"});
+            response["resolutions"] = json!([withdraw, withdraw]);
+            assert!(s.submit(&response.to_string(), native).is_err());
+            response["resolutions"][1] = json!({"id":ids[1],"finding":1,"reason":"更正引文"});
+            let mut corrected = bad.clone();
+            corrected["evidence"] = json!("free(x);");
+            corrected["target"] = json!("answer");
+            response["findings"] = json!([corrected]);
+            assert!(s.submit(&response.to_string(), native).is_err());
+            let pending = &s.review_material.as_ref().unwrap()["_pending_review_scope"];
+            response["findings"][0]["target"] = pending[ids[1].as_str().unwrap()].clone();
+            response["findings"][0]["evidence"] = json!(id);
+            response["findings"][0]["impact"] = json!("再次越界");
+            let retry = s.submit(&response.to_string(), native).unwrap();
+            assert!(ledger.split(&retry).unwrap().contains("findings.scope"));
+            ledger.observe(&retry);
+            s.review_material = ledger.material(s.review_material.take());
+            assert_eq!(
+                s.tool(false).parameters["properties"]["resolutions"],
+                schema["properties"]["resolutions"]
+            );
+            response["findings"][0]["evidence"] = json!("free(x);");
+            let receipt = s.submit(&response.to_string(), native).unwrap();
+            assert!(ledger
+                .split(&receipt)
+                .unwrap()
+                .starts_with("VERDICT: REJECT"));
         }
     }
 

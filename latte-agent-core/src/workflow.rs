@@ -17600,7 +17600,7 @@ async fn run_workflow_serial(
                     dispatch.review_async = review_is_advisory(&wf.name, step);
                     // Scoped reviews submit JSON receipts. Their binder, not
                     // the model, produces the eventual control line.
-                    dispatch.review_material = review_material.clone();
+                    dispatch.review_material = finding_evidence.scope.material(review_material.clone());
                     dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     if let Some(round) = &review_round {

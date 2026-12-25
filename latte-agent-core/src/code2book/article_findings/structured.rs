@@ -1,6 +1,7 @@
 //! Transport only. The workflow still owns evidence checks, repair scope,
 //! approval hashes and publication. Neither tool nor text can supply a seal.
 use super::*;
+pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
@@ -52,6 +53,7 @@ pub(crate) fn parameters() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review<'a> {
+    resolutions: Option<Vec<scope::Resolution>>,
     summary: String,
     // Keep object boundaries and duplicate keys intact. Deserializing
     // through Value first would silently turn duplicate keys into last-wins.
@@ -143,17 +145,9 @@ fn decode_item(raw: &str, i: usize, material: Option<&Value>) -> Result<Finding,
                 // A well-formed dispute belongs to the durable review gate.
                 // Keep no editable target, untrusted prose or partial binding.
                 reason(&f, i, &f.evidence)?;
-                let root = target.split('.').next().unwrap_or_default();
-                let field = if m["article_contract"]["evidence"].get(root).is_some()
-                    || matches!(root, "notes" | "terms")
-                {
-                    root
-                } else {
-                    "目标字段"
-                };
                 return Ok(Finding {
                     target: SCOPE_DISPUTE.into(),
-                    reason: format!("[GAP] 第 {} 条意见的 {} 超出 {field} 范围，整条意见待复核，请按证据目录重新核查。", i + 1, ids.join(",")),
+                    reason: scope::dispute(&f, target, ids),
                 });
             }
         }
@@ -217,6 +211,17 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
         return Err("审阅结果必须是 JSON 对象".into());
     }
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
+    let body = decode_findings(&review, material)?;
+    if review.resolutions.is_some()
+        && !review.findings.is_empty()
+        && parse(&body).is_none_or(|items| items.len() != review.findings.len())
+    {
+        return Err("复核问题序号无法唯一对应，请删除重复或无效问题".into());
+    }
+    scope::attach(body, material, review.resolutions)
+}
+
+fn decode_findings(review: &Review<'_>, material: Option<&Value>) -> Result<String, String> {
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
     if review.findings.is_empty() {
@@ -228,7 +233,7 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
     let mut items = Vec::new();
     let mut invalid = Vec::new();
     let mut first_error = None;
-    for (i, entry) in review.findings.into_iter().enumerate() {
+    for (i, entry) in review.findings.iter().enumerate() {
         match decode_item(entry.get(), i, material) {
             Ok(item) => items.push(item),
             Err(error) => {
