@@ -86,9 +86,11 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
         ));
     }
     let anchor = match f.kind.as_str() {
-        "FACT" => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
         "GAP" if f.quote.is_empty() => "[GAP]".into(),
-        "GAP" => return Err(format!("{} 在 GAP 中必须为空字符串", field("quote"))),
+        // A quoted omission must satisfy both FACT checks downstream:
+        // the current field must contain the quote and the source must
+        // support the finding. Never drop the quote to make it a GAP.
+        "FACT" | "GAP" => format!("[FACT]「{}」", line(&field("quote"), &f.quote)?),
         _ => return Err(format!("{} 只能是 FACT 或 GAP", field("kind"))),
     };
     let impact = line(&field("impact"), &f.impact)?;
@@ -228,4 +230,44 @@ pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<Strin
         });
     }
     canonical_receipt(items).ok_or_else(|| "审阅意见无法映射到字段".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_gaps_survive_a_disputed_sibling_only_with_current_text_and_evidence() {
+        let vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let ids = catalog::view(&m);
+        let id = ids.as_object().unwrap().keys().next().unwrap();
+        let note = json!({"target":"notes.42","kind":"GAP","quote":"根据当前分支",
+            "evidence":id,"impact":"缺少条件","suggestion":"补充返回条件"});
+        let mut other = note.clone();
+        other["target"] = json!("notes.43");
+        let mut prose = note.clone();
+        prose["target"] = json!("explanation");
+        prose["kind"] = json!("FACT");
+        let mut disputed = note.clone();
+        disputed["target"] = json!("introduction");
+        disputed["evidence"] = json!("@unknown");
+        for (key, value, valid) in [
+            ("quote", "根据当前分支", true),
+            ("quote", "已经改掉的注释", false),
+            ("evidence", "并不存在的源码", false),
+        ] {
+            let mut candidate = note.clone();
+            candidate[key] = json!(value);
+            let input = json!({"summary":"核对条件","findings":[prose,disputed,candidate,other]});
+            let receipt = decode_review(&input.to_string(), Some(&m)).unwrap();
+            let mut gate = evidence::EvidenceReview::default();
+            assert!(gate.assess(&vars, &receipt).is_err());
+            let repair = gate.ready_repair(&vars).unwrap();
+            assert!(repair.contains("explanation") && repair.contains("notes.43"));
+            assert_eq!(repair.contains("notes.42"), valid);
+            assert!(!repair.contains("introduction"));
+            assert_eq!(gate.assess(&vars, "VERDICT: PASS").unwrap(), Some(repair));
+        }
+    }
 }
