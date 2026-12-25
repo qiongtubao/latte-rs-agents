@@ -296,7 +296,9 @@ pub(super) fn verified_base(
         }
         Some((current, policy))
     };
-    let draft = validate_draft(&raw, m)?;
+    // Current field rules can reject historically valid text. Authenticate
+    // the original first; reusable_draft and polish enforce the current gate.
+    let draft: Draft = decode(&raw)?;
     if receipt["_approval_sha256"] != approval(m, &draft)?
         || receipt["_verified_experiment"] != json!(m.experiment)
     {
@@ -1290,6 +1292,38 @@ mod tests {
         assert!(!eligible(&receipt, "review-v1", &Dependencies::from([("other".into(), "new".into())])));
         receipt["_blocks"]["dependencies"]["upstream"] = json!("edited");
         assert!(!eligible(&receipt, "review-v1", &current));
+    }
+
+    #[test]
+    fn old_field_errors_allow_repair_but_not_reuse_or_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let book: Book = serde_json::from_value(json!({
+            "schema_version":SCHEMA,"revision":"abc","format":"md","review_sources":{},
+            "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行",
+                "chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[
+                    {"key":"first","title":"示例","question":"验证什么","write_after":[],
+                     "source":{"path":"a.c","symbol":"alloc","start":42,"end":43}}
+                ]}]}]}
+        })).unwrap();
+        let vars = article_repair::tests::fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.recap = "小结".into();
+        assert!(check_fields(&draft, &m).only_field("recap"));
+        let mut receipt = json!(draft);
+        receipt["_blocks"] = json!({"dependencies":{}});
+        receipt["_write_inputs"] = json!("same");
+        receipt["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        receipt["_review_seal"] = json!(seal(&receipt, &Dependencies::new()).unwrap());
+        let path = published_draft("book", "sample", "first");
+        atomic_write(cwd, &path, &compact(&receipt).unwrap()).unwrap();
+        let base = || verified_base(cwd, "book", &book, "sample", "first", &m, "same", None);
+        assert!(base().unwrap().is_some());
+        assert!(reusable_draft(cwd, "book", &book, "sample", "first", &m, "same", None).unwrap().is_none());
+        receipt["recap"] = json!("修改后的结论没有签名");
+        atomic_write(cwd, &path, &compact(&receipt).unwrap()).unwrap();
+        assert!(base().is_err());
     }
 
     #[test]

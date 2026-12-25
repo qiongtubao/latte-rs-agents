@@ -236,6 +236,7 @@ impl Origin {
 
 pub(crate) enum Seed {
     Draft(String),
+    Repair(Box<(article_repair::Repair, String)>),
     Notes(Box<article_batches::Prior>),
 }
 
@@ -254,7 +255,7 @@ pub(crate) fn migration_seed(
     if current.as_object_mut()?.remove("_article_base")? != "absent" {
         let receipt = article_batches::prior_receipt(cwd, topic, loaded).ok()??;
         let step = wf.steps.iter().find(|step| step.id == "write")?;
-        return article_batches::review_seed(&receipt, &current, step).map(Seed::Draft);
+        return article_batches::review_seed(&receipt, &current, step, loaded);
     }
     if !current["experiment"].is_null() {
         return None;

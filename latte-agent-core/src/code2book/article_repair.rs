@@ -134,6 +134,22 @@ impl Failure {
             && self.0.keys().all(|key| note_line(key).is_some_and(|n| missing.contains(&n)))
     }
 
+    // The validator owns this field set. Never let a model-facing routing
+    // rule widen it or turn an individual glossary entry into a dictionary edit.
+    pub(super) fn published_repair(&self, snapshot: &str, draft: &Draft) -> Option<(Repair, String)> {
+        if self.0.keys().all(|key| note_line(key).is_some()) || self.0.contains_key("terms") {
+            return None;
+        }
+        let feedback = self.rejection();
+        let repair = Repair::prepare_snapshot(snapshot, &compact(draft).ok()?, &feedback).ok()??;
+        if !repair.scope.iter().eq(self.0.keys())
+            || repair.scope.iter().any(|key| !field(&repair.before, key).is_string())
+        {
+            return None;
+        }
+        Some((repair, feedback))
+    }
+
     pub(super) fn add(&mut self, field: &str, reason: impl Into<String>) {
         self.0.entry(field.into()).or_insert_with(|| reason.into());
     }

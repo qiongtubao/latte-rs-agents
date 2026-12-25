@@ -501,7 +501,8 @@ pub(super) fn review_seed(
     receipt: &Value,
     payload: &Value,
     step: &crate::workflow::WorkflowStepDef,
-) -> Option<String> {
+    loaded: &str,
+) -> Option<migration::Seed> {
     let blocks = &receipt["_blocks"];
     let saved = blocks.get("framing")?.as_str()?;
     if blocks.get("review_sources").is_some() {
@@ -514,9 +515,22 @@ pub(super) fn review_seed(
     {
         return None;
     }
-    article_contract::check_submission(&draft, &m).ok()?;
     article_blocks::check_receipts(receipt, &draft, &m).ok()?;
-    compact(&draft).ok()
+    match article_contract::check_submission(&draft, &m) {
+        Ok(()) => Some(migration::Seed::Draft(compact(&draft).ok()?)),
+        Err(failure) => {
+            // Patch only an intact, current publication. Changed inputs,
+            // dynamic evidence and legacy receipts use block restoration.
+            if !payload["_write_inputs"].is_string()
+                || receipt["_write_inputs"] != payload["_write_inputs"]
+                || !blocks["paragraphs"]["entries"].is_object()
+            {
+                return None;
+            }
+            let patch = failure.published_repair(loaded, &draft)?;
+            Some(migration::Seed::Repair(Box::new(patch)))
+        }
+    }
 }
 
 pub(crate) struct Prior {
@@ -1560,6 +1574,56 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn published_field_failures_reuse_the_bound_patch_and_recheck_the_merge() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let step = workflow.steps.iter().find(|step| step.id == "write").unwrap();
+        let vars = article_repair::tests::fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["_write_inputs"] = json!("same");
+        let mut loaded = payload.clone();
+        loaded["_article_base"] = json!("current");
+        let loaded = loaded.to_string();
+        let original: Value = decode(&vars["article_draft"]).unwrap();
+        let mut prior = original.clone();
+        let repeated = "此处只有满足判断条件才会提前返回。".repeat(2);
+        prior["terms"]["指针"] = json!(repeated);
+        prior["example_reason"] = json!(repeated);
+        prior["recap"] = json!(repeated);
+        let draft: Draft = decode(&prior.to_string()).unwrap();
+        prior["_write_inputs"] = json!("same");
+        prior["_blocks"] = signatures(&payload, &draft, step).unwrap();
+        prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
+        prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
+        let seed = |receipt: &Value| review_seed(receipt, &payload, step, &loaded);
+        let Some(migration::Seed::Repair(patch)) = seed(&prior) else {
+            panic!("failed fields should produce a scoped repair");
+        };
+        let (repair, reason) = *patch;
+        assert_eq!(article_repair::targets(&reason).unwrap(), ["example_reason", "recap", "terms.指针"]);
+        let mut changes = json!({"base":repair.binding().base, "changes":[
+            {"target":"terms.指针", "value":original["terms"]["指针"]},
+            {"target":"recap", "value":original["recap"]},
+            {"target":"example_reason", "value":original["example_reason"]}]});
+        let result = repair.apply(&changes.to_string()).unwrap();
+        assert_eq!(decode::<Value>(&result).unwrap(), original);
+        changes["changes"][0]["target"] = json!("introduction");
+        assert!(repair.apply(&changes.to_string()).is_err());
+        changes["changes"][0]["target"] = json!("terms.指针");
+        changes["changes"][2]["value"] = json!("此处需要判断输入是否有效才能得出结论。".repeat(2));
+        assert!(repair.apply(&changes.to_string()).is_err());
+        for path in ["/_write_inputs", "/_blocks/framing", "/_approval_sha256", "/_blocks/paragraphs"] {
+            let mut changed = prior.clone();
+            *changed.pointer_mut(path).unwrap() = json!("changed");
+            assert!(seed(&changed).is_none(), "{path}");
+        }
+        prior["_blocks"]["review_sources"] = json!([]);
+        assert!(seed(&prior).is_none());
+    }
+
+    #[test]
     fn unchanged_text_can_go_directly_to_review_but_never_carries_a_verdict() {
         let workflow: WorkflowDef = toml::from_str(include_str!(
             "../../../config/workflows/code2book_write_article.toml"
@@ -1583,7 +1647,12 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         prior["_blocks"] = signatures_for(old, &payload, &draft, step).unwrap();
         prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
         prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
-        let seed = review_seed(&prior, &payload, step).unwrap();
+        let review_seed = |receipt: &Value, payload: &Value, step| {
+            review_seed(receipt, payload, step, &payload.to_string())
+        };
+        let Some(migration::Seed::Draft(seed)) = review_seed(&prior, &payload, step) else {
+            panic!("valid draft should proceed directly to review")
+        };
         assert_eq!(decode::<Value>(&seed).unwrap(), json!(draft));
         let mut changed = payload.clone();
         changed["article_contract"]["upstream"]["recaps"]["one"] = json!("另一结论");

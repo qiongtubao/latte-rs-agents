@@ -16466,6 +16466,7 @@ async fn run_workflow_serial(
                 task: step.task_text().to_string(),
             });
             let mut migrated_notes = None;
+            let mut published_repair = None;
             if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                 && entry == 0 && !vars.contains_key("article_draft")
                 && !resume.is_some_and(|state| !state.units.get(&UnitStream::Draft).is_empty())
@@ -16476,6 +16477,7 @@ async fn run_workflow_serial(
                 let seed = vars.get("material").and_then(|raw|
                     crate::code2book::migration_seed(&ctx.cwd, topic, raw, wf));
                 match seed {
+                    Some(MigrationSeed::Repair(patch)) => published_repair = Some(patch),
                     Some(MigrationSeed::Notes(prior)) => migrated_notes = Some(*prior),
                     None => {}
                     Some(MigrationSeed::Draft(draft)) => {
@@ -17294,6 +17296,15 @@ async fn run_workflow_serial(
                         step_feedback = Some(feedback);
                         let _ = ctx.event_tx.send(ChatEvent::Status {
                             message: "已复核上次被拒的草稿，仅修订指定字段，随后重新校验和审阅全文".into(),
+                        });
+                    } else if let Some(patch) = published_repair.take().filter(|_| {
+                        saved.is_empty() && step_feedback.is_none() && !step_vars.contains_key("article_draft")
+                    }) {
+                        let (repair, feedback) = *patch;
+                        article_patch = Some(Arc::new(repair));
+                        step_feedback = Some(feedback);
+                        let _ = ctx.event_tx.send(ChatEvent::Status {
+                            message: "已核对验收稿版本，仅修订校验失效的字段，随后重新校验和审阅全文".into(),
                         });
                     } else {
                         article_start = Some((saved, prior, imported.is_some()));
