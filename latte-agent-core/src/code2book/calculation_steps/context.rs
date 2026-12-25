@@ -11,7 +11,8 @@ pub(in crate::code2book) use decision::{
 pub(in crate::code2book) use paths::path_note;
 
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
-    sites::conflict(m, text)
+    paths::exits::conflict(m, text)
+        .or_else(|| sites::conflict(m, text))
         .or_else(|| decision::address_conflict(m, text))
         .or_else(|| paths::argument_conflict(m, text))
         .or_else(|| paths::path_conflict(m, text))
@@ -28,6 +29,8 @@ pub(super) struct Scope {
     decisions: Vec<decision::Decision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     paths: BTreeMap<usize, paths::Call>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exit_paths: paths::exits::Exits,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sites: BTreeMap<usize, sites::Site>,
 }
@@ -100,6 +103,12 @@ pub(in crate::code2book) fn include(raw: &str, source: &Source, m: &mut Material
     m.calculation_steps.insert(0, guide);
     // Keep existing notes and the control trace ahead of optional examples.
     let fits = |m: &Material| compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096);
+    if fits(m) {
+        return;
+    }
+    if let Some(scope) = &mut m.calculation_steps[0].definition {
+        scope.exit_paths.clear();
+    }
     if fits(m) {
         return;
     }
@@ -337,7 +346,11 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
         children.reverse();
         pending.extend(children);
     }
-    (!steps.is_empty()).then(|| Guide {
+    if steps.is_empty() {
+        return None;
+    }
+    let (paths, exit_paths) = paths::collect(raw, body, source).unwrap_or_default();
+    Some(Guide {
         function: source.symbol.clone(),
         definition: Some(Scope {
             start: span.start,
@@ -346,7 +359,8 @@ fn trace(raw: &str, source: &Source) -> Option<Guide> {
             join_notes,
             decisions,
             sites: sites::index(raw, body),
-            paths: paths::collect(raw, body, source).unwrap_or_default(),
+            paths,
+            exit_paths,
         }),
         branch_line: None,
         caller_path: None,

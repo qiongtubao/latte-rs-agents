@@ -1,5 +1,6 @@
 //! Necessary past branch outcomes, never assertions about current variable values.
 use super::*;
+pub(super) mod exits;
 
 type Outcomes = BTreeMap<usize, bool>;
 
@@ -166,21 +167,27 @@ pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<St
     None
 }
 
-pub(super) fn collect(raw: &str, body: Node<'_>, source: &Source) -> Option<BTreeMap<usize, Call>> {
+pub(super) fn collect(
+    raw: &str,
+    body: Node<'_>,
+    source: &Source,
+) -> Option<(BTreeMap<usize, Call>, exits::Exits)> {
     let mut scan = Scan {
         raw,
         source,
         calls: BTreeMap::new(),
+        exits: BTreeMap::new(),
         guards: std::collections::BTreeSet::new(),
     };
     scan.walk(body, Outcomes::new(), 0).ok()?;
-    Some(scan.calls)
+    Some((scan.calls, scan.exits))
 }
 
 struct Scan<'a> {
     raw: &'a str,
     source: &'a Source,
     calls: BTreeMap<usize, Call>,
+    exits: exits::Exits,
     guards: std::collections::BTreeSet<usize>,
 }
 
@@ -258,6 +265,13 @@ impl Scan<'_> {
                     }
                 }
                 if returns {
+                    if line >= self.source.start
+                        && n.end_position().row < self.source.end
+                        && !facts.is_empty()
+                        && self.isolated(n)
+                    {
+                        self.exits.insert(line, facts);
+                    }
                     return Ok(None);
                 }
             }
@@ -267,18 +281,19 @@ impl Scan<'_> {
         Ok(Some(facts))
     }
 
-    fn direct_call(&self, n: Node<'_>) -> Option<(String, Option<String>)> {
-        if !self.raw[..n.start_byte()]
+    fn isolated(&self, n: Node<'_>) -> bool {
+        self.raw[..n.start_byte()]
             .rsplit('\n')
-            .next()?
-            .trim()
-            .is_empty()
-            || !self.raw[n.end_byte()..]
+            .next()
+            .is_some_and(|s| s.trim().is_empty())
+            && self.raw[n.end_byte()..]
                 .split('\n')
-                .next()?
-                .trim()
-                .is_empty()
-        {
+                .next()
+                .is_some_and(|s| s.trim().is_empty())
+    }
+
+    fn direct_call(&self, n: Node<'_>) -> Option<(String, Option<String>)> {
+        if !self.isolated(n) {
             return None;
         }
         let children = argument_paths::children(n)?;
@@ -338,6 +353,53 @@ mod tests {
         };
         include(raw, &src, &mut m);
         decode(&compact(&m).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn exclusive_exit_proof_replays_and_keeps_predicates_separate() {
+        let raw = "int choose(int n) {
+ if (outer) {
+  if (!n) {
+   return 0;
+  }
+  if (bad) {
+   return fallback(n);
+  }
+  if (failed) {
+   return 0;
+  }
+ }
+ return 1;
+}";
+        let m = material(raw);
+        let (note, proof) = exits::excluded(&m, 10).unwrap();
+        assert_eq!(proof, json!({"4":3,"7":6}));
+        assert!(note.contains("第 4 行、第 7 行"));
+        assert!(exits::excluded(&m, 13).is_none());
+        let bad = "这两种提前返回 NULL 的分支彼此独立，位置不同（第 4 行与第 10 行）。";
+        for text in [bad, "同一次调用中第 10 行和第 4 行的返回语句会先后执行。"]
+        {
+            let reason = article_contract::prose_error(&m, text).unwrap();
+            assert!(reason.contains("第 3 行") && reason.contains("互斥"));
+            let raw=format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「原文」「依据」建议改为“{text}”");
+            assert!(article_findings::evidence::repair_conflict(&m, &Value::Null, &raw).is_some());
+        }
+        let good = "第 4 行与第 10 行的返回语句不能在同一次调用中同时执行。";
+        for text in [
+            good,
+            "第 4 行与第 10 行的提前返回彼此独立吗？",
+            "第 4 行与第 10 行的返回位置不同，两个条件彼此独立。",
+            "第 3 行与第 10 行的提前返回相互独立。",
+        ] {
+            assert!(exits::conflict(&m, text).is_none(), "{text}");
+        }
+        let draft = format!("读取参数。{bad}结束。");
+        let edit = sentence::Edit::locate(&m, &draft, None).unwrap();
+        assert_eq!(
+            edit.apply(&draft, good).unwrap(),
+            format!("读取参数。{good}结束。")
+        );
+        assert!(exits::excluded(&material(&raw.replace("if (bad)", "while (bad)")), 10).is_none());
     }
 
     #[test]

@@ -438,6 +438,12 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
     } else {
         reason
     };
+    let reason = if let Some((explanation, excluded)) = paths::exits::excluded(m, d.return_line) {
+        proof["excluded_exit_guards"] = excluded;
+        format!("{reason}{explanation}")
+    } else {
+        reason
+    };
     let reason = if let Some(next) = continuation::after(m, d.guard_line) {
         proof["continuation"] = json!(next);
         format!("{reason}{}", next.explanation(d.return_line))
