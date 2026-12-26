@@ -190,17 +190,29 @@ impl Writing {
         };
         let mut prompt = state.render(step, vars, speaker);
         for receipt in saved {
-            if state.digest != receipt.digest {
+            if !receipt.digest.starts_with(&state.digest) {
                 break;
             }
             let Ok(Output::Next(next)) = state.batch.accept(&receipt.response) else {
                 break;
             };
+            if Self::receipt_digest(state.digest.clone(), &next, &receipt.response) != receipt.digest {
+                break;
+            }
             state.batch = next;
             state.index += 1;
             prompt = state.render(step, vars, speaker);
         }
         Ok((state, prompt))
+    }
+
+    // Distinguish an intentional partial checkpoint from a legacy complete
+    // batch that fails a newer validator. Never reinterpret the latter.
+    fn receipt_digest(mut digest: Vec<u8>, next: &Batch, raw: &str) -> Vec<u8> {
+        if next.retrying_notes() {
+            digest.extend(nested_input_digest("article-partial-notes-v1", raw));
+        }
+        digest
     }
 
     fn render(
@@ -239,7 +251,7 @@ impl Writing {
             Output::Next(next) => {
                 let index = self.index;
                 let receipt = BatchReceipt {
-                    digest: std::mem::take(&mut self.digest),
+                    digest: Self::receipt_digest(std::mem::take(&mut self.digest), &next, raw),
                     response: raw.into(),
                 };
                 self.batch = next;
@@ -293,14 +305,48 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let wf = workflow();
         let (writing, _) = Writing::start(&wf.steps[0], &vars(3), "writer", &[]).unwrap();
         let mut batch: serde_json::Value = serde_json::from_str(&notes([42, 40, 41])).unwrap();
+        batch["notes"][1]["text"] = json!("invalid");
         batch["notes"][0]["text"] = json!("only English");
         batch["notes"][2]["text"] = json!("这段解释只在条件满足时成立。".repeat(2));
         let error = writing.batch.accept_checked(&batch.to_string()).err().unwrap();
-        assert_eq!(error.issues.len(), 2);
+        assert_eq!(error.issues.len(), 3);
         assert_eq!(error.issues[0].path, "/notes/0/text");
         assert!(error.issues[0].message.contains("notes.42"));
-        assert_eq!(error.issues[1].path, "/notes/2/text");
-        assert!(error.issues[1].message.contains("notes.41"));
+        assert_eq!(error.issues[2].path, "/notes/2/text");
+        assert!(error.issues[2].message.contains("notes.41"));
+    }
+
+    #[test]
+    fn mixed_notes_resume_only_the_failed_rows_and_freeze_valid_siblings() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let vars = vars(3);
+        let start = |saved: &[BatchReceipt]| Writing::start(step, &vars, "writer", saved).unwrap();
+        let (mut writing, _) = start(&[]);
+        let mixed = notes([42, 40, 41]).replacen("释放当前对象", "invalid", 1);
+        let Progress::Continue(0, receipt, retry) =
+            writing.advance(&mixed, step, &vars, "writer").unwrap()
+        else { panic!() };
+        let request = retry.split_once("本批 JSON 格式：").unwrap().1;
+        let rows: serde_json::Value = serde_json::from_str(request).unwrap();
+        assert_eq!(rows["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(rows["notes"][0]["line"], 42);
+        let (mut resumed, prompt) = start(std::slice::from_ref(&receipt));
+        assert_eq!(resumed.index, 1);
+        assert_eq!(prompt, retry);
+        assert!(resumed.advance(&mixed, step, &vars, "writer").is_err());
+        assert_eq!(resumed.index, 1);
+        let echo = notes([40, 41, 42]).replace("释放当前对象", "这里是新讲解");
+        let Progress::Continue(1, next, example) =
+            resumed.advance(&echo, step, &vars, "writer").unwrap()
+        else { panic!() };
+        assert_eq!(example.matches("释放当前对象").count(), 2);
+        assert_eq!(example.matches("这里是新讲解").count(), 1);
+        assert!(!resumed.batch.retrying_notes());
+        let mut saved = [receipt, next];
+        assert_eq!(start(&saved).0.index, 2);
+        saved[0].response = mixed.replace("invalid", "changed");
+        assert_eq!(start(&saved).0.index, 0);
     }
 
     #[test]

@@ -18439,7 +18439,11 @@ async fn run_workflow_serial(
                                 prompt = full_prompt.clone();
                                 attempt = 0;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
-                                    message: format!("文章第 {} 批通过机械校验，继续写作", state.index),
+                                    message: if state.batch.retrying_notes() {
+                                        format!("文章第 {} 批已保留校验通过的讲解，仅重试未通过的行", state.index)
+                                    } else {
+                                        format!("文章第 {} 批通过机械校验，继续写作", state.index)
+                                    },
                                 });
                                 continue;
                             }

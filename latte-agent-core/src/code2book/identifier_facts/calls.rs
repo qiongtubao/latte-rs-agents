@@ -351,9 +351,13 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                 .to_string(),
             )
         };
-        let rejection = submit("merges").err().unwrap();
+        let article_batches::Output::Next(next) = submit("merges").unwrap() else { panic!() };
+        assert!(next.retrying_notes());
+        let rejection = next.accept_checked(&json!({"notes":[
+            {"line":43,"text":"调用 merges(a,b) 合并两个对象。"}
+        ]}).to_string()).err().unwrap();
         assert_eq!(rejection.issues.len(), 1);
-        assert_eq!(rejection.issues[0].path, "/notes/1/text");
+        assert_eq!(rejection.issues[0].path, "/notes/0/text");
         assert!(submit("merge").is_ok());
     }
 }
