@@ -385,23 +385,22 @@ impl ShiftTerm {
 // check is used for fresh batches, replay, review targets and dictionary edits.
 pub(in crate::code2book) struct GeneratedTerms {
     shift: Option<ShiftTerm>,
-    flag: Option<(String, String)>,
+    outputs: BTreeMap<String, String>,
 }
 
 impl GeneratedTerms {
     pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
         let shift = ShiftTerm::derive_for(m);
-        let flag = calculation_steps::context::output_term(m);
-        (shift.is_some() || flag.is_some()).then_some(Self { shift, flag })
+        let outputs: BTreeMap<_, _> = [
+            calculation_steps::context::output_term(m),
+            calculation_steps::context::ordered_term(m),
+        ].into_iter().flatten().collect();
+        (shift.is_some() || !outputs.is_empty()).then_some(Self { shift, outputs })
     }
 
     pub(in crate::code2book) fn definition(&self, key: &str) -> Option<&str> {
-        if let Some((name, meaning)) = &self.flag {
-            if key.trim() == name {
-                return Some(meaning);
-            }
-        }
-        self.shift.as_ref()?.definition(key)
+        self.outputs.get(key.trim()).map(String::as_str)
+            .or_else(|| self.shift.as_ref()?.definition(key))
     }
 
     pub(in crate::code2book) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {

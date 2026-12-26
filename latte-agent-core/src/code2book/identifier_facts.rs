@@ -261,6 +261,14 @@ pub(super) fn bind_glossary(m: &Material, terms: &mut BTreeMap<String, String>) 
             terms.insert(actual, meaning);
         }
     }
+    // A freshly generated body may use a conceptual label instead of
+    // naming the function. Keep that label and supply its verified call
+    // sequence separately. Never let this mask an empty model response.
+    if !terms.is_empty() {
+        if let Some((name, meaning)) = calculation_steps::context::ordered_term(m) {
+            terms.entry(name).or_insert(meaning);
+        }
+    }
 }
 
 // A dotted glossary key is a single literal name. Use only a unique

@@ -3,7 +3,7 @@
 use super::*;
 mod basis;
 mod returns;
-pub(in crate::code2book) use returns::{include_returns, output_term, verified_output};
+pub(in crate::code2book) use returns::{include_returns, ordered_term, output_term, verified_output};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -623,7 +623,7 @@ mod tests {
         let cwd = root.path();
         git(cwd, &["init", "-q"]).unwrap();
         for (path,raw) in [
-            ("load.c","void *load(int n, bool *ok) {\n void *p;\n p = fetch(ok,n);\n return p;\n}"),
+            ("load.c","void *load(int n, bool *ok) {\n void *p;\n prepare(n, count);\n p = fetch(ok,n);\n return p;\n}"),
             ("api.h","void *fetch(bool *ok, int n) {\n return inner(n,ok);\n}"),
             ("inner.c","void *inner(int n, bool *ok) {\n if(n) { *ok = true; return item; }\n *ok = false;\n return NULL;\n}")
         ] {std::fs::write(cwd.join(path),raw).unwrap();}
@@ -670,9 +670,18 @@ mod tests {
         assert_eq!(verified_output(&m, "load", 5), None);
         let mut terms = BTreeMap::from([
             ("ready".to_owned(), "猜测的处理结果".to_owned()),
+            ("load".to_owned(), "两个操作任选其一".to_owned()),
             ("other".to_owned(), "保持原文".to_owned()),
         ]);
+        let mut fresh = BTreeMap::new();
+        identifier_facts::bind_glossary(&m, &mut fresh);
+        assert!(fresh.is_empty());
+        fresh.insert("概念".into(), "保持原文".into());
+        identifier_facts::bind_glossary(&m, &mut fresh);
+        assert_eq!(fresh["概念"], "保持原文");
         article_batches::GeneratedTerms::bind(&m, &mut terms);
+        assert_eq!(fresh["load"], terms["load"]);
+        assert!(terms["load"].contains("先调用 prepare") && terms["load"].contains("再调用 fetch"));
         assert!(terms["ready"].contains("inner") && terms["ready"].contains("*ok"));
         assert_eq!(terms["other"], "保持原文");
         let text = "根据当前分支判断是否提前返回";

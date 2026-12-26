@@ -11,6 +11,8 @@ pub(super) struct Hop {
     parameter: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     other_exits: Vec<FlagExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_call: Option<PriorCall>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +105,79 @@ fn exits(
         return None;
     }
     Some(pairs)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PriorCall {
+    symbol: String,
+    line: usize,
+    shared: String,
+    last_arg: String,
+}
+
+// Require a standalone call and the returned call in the same straight-line
+// suffix. Record a common argument spelling, not identity through aliases.
+fn prior_call(
+    prior: &[Node<'_>],
+    site: Node<'_>,
+    raw: &str,
+    first: usize,
+    flag: &str,
+) -> Option<PriorCall> {
+    let args = argument_paths::children(site.child_by_field_name("arguments")?)?;
+    let names: BTreeSet<_> = args
+        .into_iter()
+        .filter_map(|n| named(raw, n))
+        .filter(|n| n != flag)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    for stmt in prior.iter().rev() {
+        if stmt.start_byte() <= site.start_byte() && site.end_byte() <= stmt.end_byte() {
+            continue;
+        }
+        if stmt.kind() != "expression_statement" {
+            return None;
+        }
+        let expr = stmt.named_child(0)?;
+        if expr.kind() == "assignment_expression" {
+            let lhs = expr.child_by_field_name("left")?;
+            if !matches!(lhs.kind(), "field_expression" | "subscript_expression")
+                || !matches!(
+                    expr.child_by_field_name("right")?.kind(),
+                    "true" | "false" | "number_literal"
+                )
+            {
+                return None;
+            }
+            continue;
+        }
+        if expr.kind() != "call_expression" {
+            return None;
+        }
+        let symbol = named(raw, expr.child_by_field_name("function")?)?;
+        if symbol == named(raw, site.child_by_field_name("function")?)? {
+            return None;
+        }
+        let earlier = argument_paths::children(expr.child_by_field_name("arguments")?)?;
+        let last_arg = named(raw, *earlier.last()?)?;
+        let mut common = earlier
+            .into_iter()
+            .filter_map(|n| named(raw, n))
+            .filter(|n| names.contains(n));
+        let shared = common.next()?;
+        if common.next().is_some() || shared == last_arg {
+            return None;
+        }
+        return Some(PriorCall {
+            symbol,
+            line: first.checked_add(expr.start_position().row)?,
+            shared,
+            last_arg,
+        });
+    }
+    None
 }
 
 struct Target {
@@ -199,6 +274,7 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
             symbol: target.symbol.clone(),
             line: first.checked_add(site.start_position().row)?,
             returned: first.checked_add(exit.start_position().row)?,
+            prior_call: forwarded.and_then(|_| prior_call(prior, site, &raw, first, &parameter)),
             parameter,
             other_exits,
         },
@@ -224,6 +300,10 @@ fn trace(cwd: &Path, m: &Material) -> Option<Vec<Hop>> {
         }
         let def = call_facts::effects::resolve(cwd, m, &target.symbol, &mut remaining)?;
         let (hop, next) = step(&def, &target)?;
+        let mut hop = hop;
+        if !chain.is_empty() {
+            hop.prior_call = None;
+        }
         chain.push(hop);
         let Some(next) = next else { return Some(chain) };
         target = next;
@@ -251,6 +331,11 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     }
     // Extra exits are optional. Never evict the original null path for them.
     let fits = |m: &Material| compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096);
+    if !fits(m) {
+        if let Some(first) = binding(m).and_then(|b| b.null_exit.first_mut()) {
+            first.prior_call = None;
+        }
+    }
     if !fits(m) {
         if let Some(last) = binding(m).and_then(|b| b.null_exit.last_mut()) {
             last.other_exits.clear();
@@ -291,6 +376,20 @@ pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)
         d.callee, last.symbol, last.parameter, alternate.line, alternate.result, last.line
     );
     Some((d.flag.clone(), meaning))
+}
+
+pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String)> {
+    let (d, _, _) = output_evidence(m)?;
+    let binding = d.assignment.as_ref()?;
+    let [first, next, ..] = binding.null_exit.as_slice() else {
+        return None;
+    };
+    let earlier = first.prior_call.as_ref()?;
+    let meaning=format!(
+        "在 {} 的这条返回路径上，先调用 {}，末尾实参是 {}，再调用 {}。两次调用都传入 {}。后一次调用的返回值原样返回给调用方，输出标志通过指针 {} 写回。",
+        first.path,earlier.symbol,earlier.last_arg,next.symbol,earlier.shared,first.parameter
+    );
+    Some((d.callee.clone(), meaning))
 }
 
 pub(super) fn note(chain: &[Hop]) -> Option<String> {
@@ -478,5 +577,27 @@ mod tests {
         )
         .unwrap();
         assert!(!note(&[old]).unwrap().contains("true"));
+    }
+
+    #[test]
+    fn only_a_straight_line_pair_can_describe_the_callee() {
+        let code="void *load(bool *ok) { prepare(bin, count); state->done = true; return fetch(bin,ok); }";
+        let prior = check(code).unwrap().0.prior_call.unwrap();
+        assert_eq!(
+            (
+                prior.symbol.as_str(),
+                prior.shared.as_str(),
+                prior.last_arg.as_str()
+            ),
+            ("prepare", "bin", "count")
+        );
+        for other in [
+            code.replace("prepare", "if (x) prepare"),
+            code.replace("bin, count", "other, count"),
+            code.replace("state->done = true", "bin = other"),
+            code.replace("state->done = true", "if (stop) return NULL"),
+        ] {
+            assert!(check(&other).unwrap().0.prior_call.is_none(), "{other}");
+        }
     }
 }
