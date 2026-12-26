@@ -34,10 +34,14 @@ fn fingerprint(draft: &Value, target: &str) -> String {
 }
 
 impl Ledger {
+    pub(super) fn reasons<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
+        self.entries.iter().filter(move |e| e.target == field).map(|e| e.reason.as_str())
+    }
+
     // Match only the same field on the verified predecessor chain. A new
     // reason that merely quotes a shorter slice of old evidence is not new.
     pub(super) fn cited(&self, field: &str, fragment: &str) -> bool {
-        self.entries.iter().any(|e| e.target == field && e.reason.contains(fragment))
+        self.reasons(field).any(|reason| reason.contains(fragment))
     }
 
 

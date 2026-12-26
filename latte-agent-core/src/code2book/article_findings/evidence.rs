@@ -189,6 +189,10 @@ fn pinned_column<'a>(column: &'a str, material: &Value) -> Option<&'a str> {
 // Reviewers see numbered source, while the snapshot stores plain lines.
 // A location is a constraint: never strip it and search elsewhere.
 fn numbered_source<'a>(anchor: &'a str, material: &Value) -> Option<&'a str> {
+    numbered_row(anchor, material).map(|(_, text)| text)
+}
+
+pub(super) fn numbered_row<'a>(anchor: &'a str, material: &Value) -> Option<(u64, &'a str)> {
     let qualified = material["source_path"].as_str()
         .and_then(|path| anchor.strip_prefix(path))
         .and_then(|tail| tail.strip_prefix(':'));
@@ -199,13 +203,14 @@ fn numbered_source<'a>(anchor: &'a str, material: &Value) -> Option<&'a str> {
     if !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let offset = number.parse::<u64>().ok()?.checked_sub(material["start_line"].as_u64()?)?;
+    let line = number.parse::<u64>().ok()?;
+    let offset = line.checked_sub(material["start_line"].as_u64()?)?;
     let actual = material["code"].as_array()?.get(usize::try_from(offset).ok()?)?.as_str()?;
     let text = text.trim();
-    (text.chars().count() >= 4 && text == actual.trim()).then_some(text)
+    (text.chars().count() >= 4 && text == actual.trim()).then_some((line, text))
 }
 
-fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
+pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
     // Metadata keys in a dispute are not quotations from a source file.
     if matches!(f.target.as_str(), "findings" | structured::SCOPE_DISPUTE) {
         return false;

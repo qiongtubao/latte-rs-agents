@@ -127,14 +127,15 @@ pub(super) fn bind(m: &Value, target: &str, text: &str) -> Option<String> {
 // Rebuild the citation on replay. A stale digest, changed range, or newly
 // ambiguous match cannot grant edit permission.
 pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {
-    let Some((_, path, start, end, _)) = anchor
+    verified_range(m, target, anchor).is_some()
+}
+
+pub(super) fn verified_range(m: &Value, target: &str, anchor: &str) -> Option<(String, u64, u64)> {
+    let (_, path, start, end, _) = anchor
         .strip_prefix(PREFIX)
-        .and_then(|s| serde_json::from_str::<(String, String, u64, u64, String)>(s).ok())
-    else {
-        return false;
-    };
+        .and_then(|s| serde_json::from_str::<(String, String, u64, u64, String)>(s).ok())?;
     let sources = blocks(m, target);
-    sources.iter().filter(|src| src.path == path).any(|src| {
+    let verified = sources.iter().filter(|src| src.path == path).any(|src| {
         let offset = |n: u64| usize::try_from(n.checked_sub(src.start)?).ok();
         let (Some(a), Some(b)) = (offset(start), offset(end)) else {
             return false;
@@ -142,7 +143,8 @@ pub(super) fn verify(m: &Value, target: &str, anchor: &str) -> bool {
         a < b
             && b < src.lines.len()
             && locate(m, &sources, &src.lines[a..=b]).as_deref() == Some(anchor)
-    })
+    });
+    verified.then_some((path, start, end))
 }
 
 #[cfg(test)]

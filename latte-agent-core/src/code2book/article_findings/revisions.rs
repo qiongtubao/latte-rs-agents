@@ -39,9 +39,138 @@ pub(in crate::code2book) fn stale_targets(
         .collect()
 }
 
+// A structured finding has a designated evidence column. The draft quote,
+// impact and suggested replacement cannot supply additional evidence.
+fn anchor(reason: &str) -> Option<&str> {
+    let tail = if let Some(gap) = reason.strip_prefix("[GAP]") {
+        gap
+    } else {
+        let fact = reason.strip_prefix("[FACT]")?.trim_start();
+        fact.strip_prefix("词条名")
+            .unwrap_or(fact)
+            .strip_prefix('「')?
+            .split_once('」')?
+            .1
+    };
+    tail.trim_start()
+        .strip_prefix('「')?
+        .split_once('」')
+        .map(|(s, _)| s)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Proof {
+    Line(String, u64),
+    Handle(String),
+}
+
+// Compare individual locations, not the digest of an ordered bundle.
+// A multiline span and catalog IDs for those rows prove the same thing.
+fn proofs(m: &Value, target: &str, citation: &str) -> Option<BTreeSet<Proof>> {
+    if citation.starts_with(source_span::PREFIX) {
+        let (path, start, end) = source_span::verified_range(m, target, citation)?;
+        return Some(
+            (start..=end)
+                .map(|line| Proof::Line(path.clone(), line))
+                .collect(),
+        );
+    }
+    if !citation.starts_with(catalog::PREFIX) {
+        let line = if let Some((line, _)) = evidence::numbered_row(citation, m) {
+            line
+        } else {
+            if citation.chars().count() < 8 {
+                return None;
+            }
+            let mut rows = m["code"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.as_str().is_some_and(|s| s.contains(citation)));
+            let (index, _) = rows.next()?;
+            if rows.next().is_some() {
+                return None;
+            }
+            m["start_line"].as_u64()?.checked_add(index as u64)?
+        };
+        return Some(BTreeSet::from([Proof::Line(
+            m["source_path"].as_str()?.into(),
+            line,
+        )]));
+    }
+    catalog::verified_ids(m, target, citation)?;
+    let (refs, _) = citation.strip_prefix(catalog::PREFIX)?.split_once(' ')?;
+    refs.split(',')
+        .map(|item| {
+            let (id, label) = item.split_once('=')?;
+            if let Some(line) = label.strip_prefix("code:L") {
+                Some(Proof::Line(
+                    m["source_path"].as_str()?.into(),
+                    line.parse().ok()?,
+                ))
+            } else {
+                Some(Proof::Handle(id.into()))
+            }
+        })
+        .collect()
+}
+
+fn new_evidence(ledger: &ledger::Ledger, m: &Value, current: &Value, item: &Finding) -> bool {
+    if let Some(citation) = anchor(&item.reason) {
+        if let Some(mut new) = proofs(m, &item.target, citation) {
+            if !evidence::supported(item, m, current) {
+                return false;
+            }
+            for old in ledger.reasons(&item.target).filter_map(anchor) {
+                if let Some(prior) = proofs(m, &item.target, old) {
+                    new.retain(|key| !prior.contains(key));
+                    if new.is_empty() {
+                        return false;
+                    }
+                }
+            }
+            return !new.is_empty();
+        }
+        // Never reinterpret a stale or out-of-scope binding as free text.
+        if citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX) {
+            return false;
+        }
+    }
+    let value = article_repair::field(current, &item.target);
+    let columns = item
+        .reason
+        .split_once("影响：")
+        .map_or(item.reason.as_str(), |(text, _)| text);
+    let mut quotes = quotes(columns);
+    quotes.any(|s| {
+        if ledger.cited(&item.target, s) {
+            return false;
+        }
+        value.as_str().is_some_and(|text| matches_text(text, s))
+            || value.as_object().is_some_and(|rows| {
+                rows.values()
+                    .filter_map(Value::as_str)
+                    .any(|v| matches_text(v, s))
+            })
+            || (s.chars().count() >= 8
+                && std::iter::once(&m["code"])
+                    .chain(
+                        m["supporting_evidence"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|e| &e["code"]),
+                    )
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|line| line.contains(s)))
+    })
+}
+
 pub(in crate::code2book) fn unsupported_reopens(
     ledger: &ledger::Ledger,
-    m: &Material,
+    m: &Value,
     current: &Value,
     receipt: &str,
     disputed: &BTreeMap<String, usize>,
@@ -54,24 +183,7 @@ pub(in crate::code2book) fn unsupported_reopens(
         if !disputed.contains_key(&item.target) {
             continue;
         }
-        let value = article_repair::field(current, &item.target);
-        let supported = quotes(&item.reason).any(|s| {
-            if ledger.cited(&item.target, s) {
-                return false;
-            }
-            value.as_str().is_some_and(|text| matches_text(text, s))
-                || value.as_object().is_some_and(|rows| {
-                    rows.values()
-                        .filter_map(Value::as_str)
-                        .any(|v| matches_text(v, s))
-                })
-                || (s.chars().count() >= 8
-                    && m.code
-                        .iter()
-                        .chain(m.supporting_evidence.iter().flat_map(|e| &e.code))
-                        .any(|line| line.contains(s)))
-        });
-        if !supported {
+        if !new_evidence(ledger, m, current, &item) {
             missing.insert(item.target);
         }
     }
@@ -85,6 +197,64 @@ mod tests {
 
     fn reject(field: &str, reason: &str) -> String {
         normalize(&format!("VERDICT: REJECT\nFIX: {field} | {reason}")).unwrap()
+    }
+
+    #[test]
+    fn reopens_compare_verified_rows_across_bundles_spans_and_replay() {
+        let vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let draft: Value = decode(&vars["article_draft"]).unwrap();
+        let view = catalog::view(&m);
+        let id = |label: &str| {
+            view.as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, value)| *value == label)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let a = id("code:L42");
+        let b = id("code:L43");
+        let bind = |ids: &str| catalog::bind(&m, "answer", ids).unwrap();
+        let span = source_span::bind(&m, "answer", "if (x) return;\nfree(x);").unwrap();
+        let gap = |citation: &str| {
+            reject(
+                "answer",
+                &format!("[GAP]「{citation}」影响：建议补充「根据当前分支判断是否提前返回」"),
+            )
+        };
+        let disputed = BTreeMap::from([("answer".to_string(), 1)]);
+        let mut history = ledger::Ledger::default();
+        history.reject(&draft, &gap(&bind(&a)));
+        let blocked = |h: &ledger::Ledger, raw: &str| {
+            unsupported_reopens(h, &m, &draft, raw, &disputed).contains("answer")
+        };
+        assert!(blocked(&history, &gap(&bind(&a))));
+        assert!(!blocked(&history, &gap(&bind(&b))));
+        assert!(!blocked(&history, &gap(&span)));
+        assert!(blocked(&history, &gap(&format!("{}x", bind(&b)))));
+        let fact = |quote: &str| {
+            reject(
+                "answer",
+                &format!("[FACT]「{quote}」「{}」影响：条件错误", bind(&b)),
+            )
+        };
+        assert!(blocked(&history, &fact("已经删除的原文")));
+        assert!(!blocked(&history, &fact("根据当前分支判断是否提前返回")));
+        history.reject(&draft, &gap(&bind(&b)));
+        assert!(blocked(&history, &gap(&bind(&format!("{b},{a}")))));
+        assert!(blocked(&history, &gap(&span)));
+        let mut replay = ledger::Ledger::default();
+        replay.reject(&draft, &gap(&span));
+        assert!(blocked(&replay, &gap(&bind(&a))));
+        assert!(blocked(&replay, &gap("if (x) return;")));
+        assert!(blocked(&replay, &gap("a.c:43:free(x);")));
+        assert!(!blocked(
+            &ledger::Ledger::default(),
+            &gap("a.c:43:free(x);")
+        ));
+        assert!(blocked(&replay, &fact("根据当前分支判断是否提前返回")));
     }
 
     #[tokio::test]

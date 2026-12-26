@@ -736,7 +736,7 @@ impl ReviewBaseline {
         }
         self.focus(vars, "")?;
         let mut unsupported = article_findings::unsupported_reopens(
-            &self.findings, &self.repair.material, &current, &original, &disputed,
+            &self.findings, &decode::<Value>(material).ok()?, &current, &original, &disputed,
         );
         unsupported.extend(stale);
         Some(Recheck { original, remaining, disputed, unsupported })
