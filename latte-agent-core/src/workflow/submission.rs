@@ -337,6 +337,8 @@ pub(crate) struct Session {
     pub(super) record_decoder: Option<RecordDecoder>,
     pub(super) require_records: bool,
     verdict_error: bool,
+    pub(super) review_clock: Arc<SpeakerClock>,
+    review_syntax_error: bool,
     article_error: Option<String>,
     malformed_delta: bool,
     combined_patch: bool,
@@ -387,6 +389,8 @@ impl Session {
             record_decoder: None,
             require_records: false,
             verdict_error: false,
+            review_clock: Default::default(),
+            review_syntax_error: false,
             article_error: None,
             malformed_delta: false,
             combined_patch: false,
@@ -618,6 +622,7 @@ impl Session {
     pub(crate) fn submit(&mut self, raw: &str, native: bool) -> Result<String, String> {
         self.combined_patch = false;
         self.verdict_error = false;
+        self.review_syntax_error = false;
         let before = self.candidate.revision;
         let prior = self.candidate.article_scope()
             .filter(|paths| paths.len() > 1 && self.step.output_key.as_deref() == Some("article_draft"))
@@ -742,9 +747,18 @@ impl Session {
             // Whole-array validation here would discard every valid sibling.
             use crate::code2book::article_findings::structured;
             let text = match self.review_material.as_deref() {
-                Some(snapshot) => structured::decode_bound_review(body, snapshot)?,
-                None => structured::decode_review(body, None)?,
-            };
+                Some(snapshot) => structured::decode_bound_review(body, snapshot),
+                None => structured::decode_review(body, None),
+            }.inspect_err(|_| {
+                // A dispute can use the last redispatch before this model
+                // answers. Allow one in-turn syntax correction, never a new
+                // verdict, a schema bypass or a reset of the shared clock.
+                self.review_syntax_error = self.step.max_retries > 0
+                    && body.len() <= MAX_DRAFT
+                    && body.starts_with('{')
+                    && serde_json::from_str::<Value>(body)
+                        .is_err_and(|e| e.is_syntax() || e.is_eof());
+            })?;
             let text = match &self.review_snapshot {
                 Some(snapshot) => snapshot.check_initial(
                     text, &mut self.retained_review, self.used.load(Ordering::Relaxed) < self.limit,
@@ -1010,6 +1024,18 @@ impl Session {
     }
 
     pub(crate) fn retry(&self, error: &str) -> Option<String> {
+        // A broken envelope is not a decision about disputed evidence.
+        // Share one correction across runners without spending a recheck.
+        if self.review_syntax_error {
+            if self.review_clock.review_syntax_used.swap(true, Ordering::Relaxed) {
+                return None;
+            }
+            return Some(json!({
+                "status": "needs_correction",
+                "errors": [output_excerpt(error, 4000)],
+                "remaining": 1,
+            }).to_string());
+        }
         // One in-turn format correction even for gates without a
         // redispatch budget. The outer loop still validates the final reply.
         let limit = self.limit.max(u32::from(self.verdict_error && self.step.max_retries == 0));
@@ -1429,6 +1455,36 @@ mod tests {
                 .split(&rejection)
                 .unwrap()
                 .starts_with("VERDICT: REJECT"));
+        }
+    }
+
+    #[test]
+    fn final_review_recheck_can_correct_broken_json_once_without_relaxing_the_schema() {
+        let broken = r#"{"summary":"核对返回路径","findings":[]</findings>}"#;
+        for native in [true, false] {
+            let mut initial = review_session();
+            let err = initial.submit(broken, native).unwrap_err();
+            assert!(initial.retry(&err).is_some());
+            assert_eq!(initial.used.load(Ordering::Relaxed), 0);
+            let mut recheck = review_session();
+            recheck.review_clock = initial.review_clock.clone();
+            let err = recheck.submit(broken, native).unwrap_err();
+            assert!(recheck.retry(&err).is_none());
+            let mut s = review_session();
+            s.limit = 0; // the preceding dispute used the redispatch
+            let schema = s.submit(r#"{"summary":false,"findings":[]}"#, native).unwrap_err();
+            assert!(s.retry(&schema).is_none());
+            let err = s.submit(broken, native).unwrap_err();
+            assert!(s.retry(&err).is_some());
+            let err = s.submit(broken, native).unwrap_err();
+            assert!(s.retry(&err).is_none());
+            assert!(s.submit(r#"{"summary":"核对返回路径","findings":[]}"#, native)
+                .unwrap().contains("VERDICT: PASS"));
+            let mut disabled = review_session();
+            Arc::make_mut(&mut disabled.step).max_retries = 0;
+            disabled.limit = 0;
+            let err = disabled.submit(broken, native).unwrap_err();
+            assert!(disabled.retry(&err).is_none());
         }
     }
 

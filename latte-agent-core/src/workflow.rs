@@ -5409,6 +5409,7 @@ fn retry_safe_step(limit: Option<usize>, tools: &[String]) -> bool {
 pub(crate) struct SpeakerClock {
     start: std::sync::OnceLock<crate::choice::AskWaitScope>,
     batch_started: std::sync::atomic::AtomicBool,
+    review_syntax_used: std::sync::atomic::AtomicBool,
 }
 
 impl SpeakerClock {
@@ -15228,6 +15229,7 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
                     ).map_err(StepFail::Failed)?;
                     session.direct_verdict = inp.direct_verdict;
                     session.configure_article_review(workflow_name);
+                    session.review_clock = inp.clock.clone();
                     session.review_material = inp.review_material.clone();
                     session.review_snapshot = inp.review_snapshot.clone();
                     session.article_binding = inp.article_binding.clone();
