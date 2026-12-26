@@ -625,7 +625,7 @@ mod tests {
         for (path,raw) in [
             ("load.c","void *load(int n, bool *ok) {\n void *p;\n p = fetch(ok,n);\n return p;\n}"),
             ("api.h","void *fetch(bool *ok, int n) {\n return inner(n,ok);\n}"),
-            ("inner.c","void *inner(int n, bool *ok) {\n if(n) return data();\n *ok = false;\n return NULL;\n}")
+            ("inner.c","void *inner(int n, bool *ok) {\n if(n) { *ok = true; return item; }\n *ok = false;\n return NULL;\n}")
         ] {std::fs::write(cwd.join(path),raw).unwrap();}
         git(cwd, &["add", "."]).unwrap();
         git(
@@ -663,9 +663,12 @@ mod tests {
         let note = decision_note(&m, 4).unwrap();
         assert!(note.contains("load → fetch → inner"), "{note}");
         assert!(note.contains("返回 NULL"));
+        assert!(note.contains("*ok 设为 true，再返回 item"), "{note}");
         assert_eq!(article_contract::note_error(&m, 4, &note), None);
         for bad in [
             "load 总是返回非空指针。",
+            "load 直接把 *ok 设为 true。",
+            "fetch 直接将 *ok 置为 false。",
             "若失败，沿途 inner 会把 ok 置为 false 并返回 NULL。",
             "尚未执行到第 6 行前 ready 还未被写入结果。",
             "load 不会返回 NULL。",
@@ -676,6 +679,8 @@ mod tests {
         }
         for ok in [
             "成功时，load 返回非空指针。",
+            "inner 直接将 *ok 置为 false。",
+            "load 直接把 *ok 设为 true 吗？",
             "inner 会把 *ok 置为 false。",
             "第 4 行前 ready 尚未赋值。",
             "other 总是返回非空指针。",

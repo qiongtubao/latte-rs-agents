@@ -9,6 +9,100 @@ pub(super) struct Hop {
     line: usize,
     returned: usize,
     parameter: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_exits: Vec<FlagExit>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FlagExit {
+    line: usize,
+    value: bool,
+    returned: usize,
+    result: String,
+}
+
+// Accept only a bare *parameter = literal statement. In particular a
+// reassignment of the pointer, an escape or a shadow invalidates the chain.
+fn flag_store<'a>(id: Node<'a>, raw: &str) -> Option<(Node<'a>, bool)> {
+    let ptr = id.parent()?;
+    if ptr.kind() != "pointer_expression" || ptr.child(0)?.kind() != "*" {
+        return None;
+    }
+    let assign = ptr.parent()?;
+    if assign.kind() != "assignment_expression"
+        || assign.child_by_field_name("left")? != ptr
+        || assign.child_by_field_name("operator")?.kind() != "="
+    {
+        return None;
+    }
+    let value = match &raw[assign.child_by_field_name("right")?.byte_range()] {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    let stmt = assign.parent()?;
+    (stmt.kind() == "expression_statement").then_some((stmt, value))
+}
+
+// Collect syntactic pairs, never a truth table or a reachability claim.
+// A direct sibling return cannot be taken from a different branch.
+fn exits(
+    body: Node<'_>,
+    raw: &str,
+    parameter: &str,
+    first: usize,
+    forwarded: Option<Node<'_>>,
+) -> Option<Vec<FlagExit>> {
+    let mut stack = vec![body];
+    let mut pairs = Vec::new();
+    let mut terminal = None;
+    while let Some(node) = stack.pop() {
+        if node.kind().starts_with("preproc_")
+            || matches!(
+                node.kind(),
+                "function_definition" | "goto_statement" | "labeled_statement"
+            )
+        {
+            return None;
+        }
+        if node.kind() == "identifier" && &raw[node.byte_range()] == parameter {
+            if Some(node) == forwarded {
+                continue;
+            }
+            if forwarded.is_some() {
+                return None;
+            }
+            let (store, value) = flag_store(node, raw)?;
+            if store.parent()?.kind() != "compound_statement" {
+                return None;
+            }
+            let mut ret = store.next_named_sibling()?;
+            while ret.is_extra() {
+                ret = ret.next_named_sibling()?;
+            }
+            if ret.kind() != "return_statement" {
+                return None;
+            }
+            let result = ret.named_child(0)?;
+            if !matches!(result.kind(), "identifier" | "null") {
+                return None;
+            }
+            terminal = Some(ret);
+            pairs.push(FlagExit {
+                line: first.checked_add(store.start_position().row)?,
+                value,
+                returned: first.checked_add(ret.start_position().row)?,
+                result: raw[result.byte_range()].into(),
+            });
+        } else {
+            stack.extend(argument_paths::children(node)?.into_iter().rev());
+        }
+    }
+    // Distinct branches can share a source line. Match the exact return node.
+    if forwarded.is_none() && terminal != argument_paths::children(body)?.last().copied() {
+        return None;
+    }
+    Some(pairs)
 }
 
 struct Target {
@@ -47,17 +141,8 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
         return None;
     }
     let value = exit.named_child(0)?;
-    let (site, next) = if &raw[value.byte_range()] == "NULL" {
-        let store = prior.last()?;
-        if store.kind() != "expression_statement"
-            || raw[store.byte_range()]
-                .split_whitespace()
-                .collect::<String>()
-                != format!("*{parameter}=false;")
-        {
-            return None;
-        }
-        (*store, None)
+    let (site, next, forwarded) = if &raw[value.byte_range()] == "NULL" {
+        (*prior.last()?, None, None)
     } else {
         let call = match value.kind() {
             "call_expression" => value,
@@ -86,7 +171,7 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
             .iter()
             .enumerate()
             .filter(|(_, a)| named(&raw, **a).as_ref() == Some(&parameter));
-        let position = positions.next()?.0 + 1;
+        let (index, arg) = positions.next()?;
         if positions.next().is_some() {
             return None;
         }
@@ -95,27 +180,27 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
             Some(Target {
                 symbol,
                 arity: args.len(),
-                position,
+                position: index + 1,
             }),
+            Some(*arg),
         )
     };
-    // Do not infer identity through reassignment, aliasing or multiple
-    // uses of the forwarded parameter.
-    let uses = raw[body.byte_range()]
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|id| *id == parameter)
-        .count();
-    if next.is_some() && uses != 1 {
-        return None;
-    }
     let first = def.source.start;
+    let mut other_exits = exits(body, &raw, &parameter, first, forwarded)?;
+    if next.is_none() {
+        let terminal = other_exits.pop()?;
+        if terminal.value || terminal.result != "NULL" {
+            return None;
+        }
+    }
     Some((
         Hop {
             path: def.source.path.clone(),
             symbol: target.symbol.clone(),
-            line: first + site.start_position().row,
-            returned: first + exit.start_position().row,
+            line: first.checked_add(site.start_position().row)?,
+            returned: first.checked_add(exit.start_position().row)?,
             parameter,
+            other_exits,
         },
         next,
     ))
@@ -164,7 +249,14 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     if let Some(b) = binding(m) {
         b.null_exit = chain
     }
-    if !compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096) {
+    // Extra exits are optional. Never evict the original null path for them.
+    let fits = |m: &Material| compact(&m.calculation_steps).is_ok_and(|s| s.len() <= 4096);
+    if !fits(m) {
+        if let Some(last) = binding(m).and_then(|b| b.null_exit.last_mut()) {
+            last.other_exits.clear();
+        }
+    }
+    if !fits(m) {
         if let Some(b) = binding(m) {
             b.null_exit.clear()
         }
@@ -183,7 +275,23 @@ pub(super) fn note(chain: &[Hop]) -> Option<String> {
     } else {
         ""
     };
-    Some(format!("沿返回值追踪 {names}。若执行到 {} 第 {} 至 {} 行，先把 *{} 设为 false，再返回 NULL{propagation}。",last.path,last.line,last.returned,last.parameter))
+    let alternative = last
+        .other_exits
+        .iter()
+        .find(|e| e.value)
+        .map(|e| {
+            let lines = if e.line == e.returned {
+                e.line.to_string()
+            } else {
+                format!("{} 至 {}", e.line, e.returned)
+            };
+            format!(
+                "若执行到同一函数第 {lines} 行，则先把 *{} 设为 true，再返回 {}。",
+                last.parameter, e.result
+            )
+        })
+        .unwrap_or_default();
+    Some(format!("沿返回值追踪 {names}。若执行到 {} 第 {} 至 {} 行，先把 *{} 设为 false，再返回 NULL{propagation}。{alternative}",last.path,last.line,last.returned,last.parameter))
 }
 
 // A lexical exit does not prove reachability for a given input. Require
@@ -193,6 +301,9 @@ pub(super) fn conflict(d: &Decision, chain: &[Hop], text: &str) -> Option<String
     let last = chain.last()?;
     static STORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[^a-zA-Z_0-9])([a-zA-Z_][a-zA-Z_0-9]*)(?:会)?(?:把|将)([a-zA-Z_][a-zA-Z_0-9]*)(?:设为|置为|写成)false").unwrap()
+    });
+    static DIRECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^([a-zA-Z_][a-zA-Z_0-9]*)(?:本身)?直接(?:把|将)\*([a-zA-Z_][a-zA-Z_0-9]*)(?:设为|置为|写成)(?:true|false)$").unwrap()
     });
     static BEFORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:尚未执行到|执行到|到达)?第([0-9]+)行之?前[，,]?([a-zA-Z_][a-zA-Z_0-9]*)(?:还|仍)?(?:未被写入|没有被写入|尚未赋值)").unwrap()
@@ -208,6 +319,23 @@ pub(super) fn conflict(d: &Decision, chain: &[Hop], text: &str) -> Option<String
         let plain = sentence.replace([' ', '\t', '`'], "");
         if plain.contains(['？', '?', '“', '”', '「', '」', '"']) {
             continue;
+        }
+        if let Some(claim) = DIRECT.captures(&plain) {
+            if let Some(pair) = chain
+                .windows(2)
+                .find(|p| p[0].symbol == claim[1] && p[0].parameter == claim[2])
+            {
+                return Some(format!(
+                    "{} 第 {} 行把 {} 传给 {}。已核实的写入位于 {} 第 {} 行，写入目标是 *{}。",
+                    pair[0].path,
+                    pair[0].line,
+                    pair[0].parameter,
+                    pair[1].symbol,
+                    last.path,
+                    last.line,
+                    last.parameter
+                ));
+            }
         }
         if STORE
             .captures_iter(&plain)
@@ -280,5 +408,45 @@ mod tests {
         let terminal = "void *load(bool *ok) {\n *ok = false;\n return NULL;\n}";
         assert!(check(terminal).unwrap().1.is_none());
         assert!(check(&terminal.replace("false", "true")).is_none());
+    }
+
+    #[test]
+    fn terminal_writes_must_still_target_the_original_pointer() {
+        assert!(check(
+            "void *load(bool *ok) { if (x) { *ok=false; return NULL; } log(); return NULL; }"
+        )
+        .is_none());
+        for stmt in [
+            "ok = fallback;",
+            "redirect(&ok);",
+            "if (x) { bool *ok = other; *ok = true; }",
+            "ok++;",
+            "alias = ok;",
+        ] {
+            let code = format!("void *load(bool *ok) {{ {stmt} *ok = false; return NULL; }}");
+            assert!(check(&code).is_none(), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn paired_stores_are_branch_local_and_survive_replay() {
+        let code="void *load(bool *ok) {\n if (ready) { *ok = true; /* write */ return item; }\n if (empty) { *ok=false; return NULL; }\n *ok = false;\n return NULL;\n}";
+        let (hop, _) = check(code).unwrap();
+        let saved = serde_json::to_value(&hop).unwrap();
+        let restored: Hop = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.other_exits.len(), 2);
+        let text = note(&[restored]).unwrap();
+        assert!(
+            text.contains("第 21 行") && text.contains("true，再返回 item"),
+            "{text}"
+        );
+        assert!(check(&code.replace("*ok = true;", "*ok = true; touch();")).is_none());
+        assert!(check(&code.replace("*ok = true;", "*ok = unknown;")).is_none());
+        assert!(check("void *load(bool *ok) { /* ok */ return child(ok); }").is_some());
+        let old: Hop = serde_json::from_value(
+            json!({"path":"x.c","symbol":"load","line":2,"returned":3,"parameter":"ok"}),
+        )
+        .unwrap();
+        assert!(!note(&[old]).unwrap().contains("true"));
     }
 }
