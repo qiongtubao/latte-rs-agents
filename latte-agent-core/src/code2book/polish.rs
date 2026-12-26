@@ -218,17 +218,23 @@ pub(crate) fn prepare(
 }
 
 pub(super) fn check_change(before: &Draft, after: &Draft, key: &str) -> Result<(), String> {
+    check_changes(before, after, &[key])
+}
+
+pub(super) fn check_changes(before: &Draft, after: &Draft, keys: &[&str]) -> Result<(), String> {
     let mut old = json!(before);
     let new = json!(after);
-    let (slot, value) = if let Some((group, leaf)) = key.split_once('.') {
-        (&mut old[group][leaf], &new[group][leaf])
-    } else {
-        (&mut old[key], &new[key])
-    };
-    if !slot.is_string() || !value.is_string() || slot == value {
-        return Err("润色必须修改所选字段的正文".into());
+    for &key in keys {
+        let (slot, value) = if let Some((group, leaf)) = key.split_once('.') {
+            (&mut old[group][leaf], &new[group][leaf])
+        } else {
+            (&mut old[key], &new[key])
+        };
+        if !slot.is_string() || !value.is_string() || slot == value {
+            return Err("润色必须修改所选字段的正文".into());
+        }
+        *slot = value.clone();
     }
-    *slot = value.clone();
     if old != new {
         return Err("润色超出所选字段，已保留原稿".into());
     }

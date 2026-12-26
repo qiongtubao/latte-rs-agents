@@ -133,6 +133,10 @@ impl Failure {
         (self.0.len() == 1).then(|| self.0.first_key_value().unwrap().0.as_str())
     }
 
+    pub(super) fn into_fields(self) -> Vec<String> {
+        self.0.into_keys().collect()
+    }
+
     pub(super) fn matches_missing_notes(&self, missing: &BTreeSet<usize>) -> bool {
         !missing.is_empty() && self.0.len() == missing.len()
             && self.0.keys().all(|key| note_line(key).is_some_and(|n| missing.contains(&n)))
@@ -758,7 +762,7 @@ impl ReviewBaseline {
     pub(super) fn local_feedback(
         &self,
         vars: &HashMap<String, String>,
-        target: Option<&str>,
+        targets: Option<&[String]>,
     ) -> Option<Value> {
         if self.supplement.is_some() || !self.sources.is_empty() {
             return None;
@@ -768,12 +772,17 @@ impl ReviewBaseline {
         // cannot hide an extra change since the last review.
         let current: Value = decode(vars.get("article_draft")?).ok()?;
         let scope = &self.repair.scope;
-        if let Some(key) = target {
-            if !matches!(scope.as_slice(), [only] if only == key)
-                || self.prior_targets.iter().any(|prior| prior != key)
-                || field(&self.repair.before, key).as_str()? == field(&current, key).as_str()?
-            {
+        if let Some(keys) = targets {
+            if keys.is_empty() || self.prior_targets.iter().any(|prior| !keys.contains(prior)) {
                 return None;
+            }
+            // A follow-up rejection may cover only part of the original delta.
+            for key in scope {
+                if !keys.contains(key)
+                    || field(&self.repair.before, key).as_str()? == field(&current, key).as_str()?
+                {
+                    return None;
+                }
             }
         } else if scope.iter().chain(&self.prior_targets)
             .any(|k| !matches!(k.as_str(), "introduction" | "recap"))
@@ -1570,14 +1579,15 @@ TARGETS: ["terms"]"#;
         let mut vars = fixture();
         let feedback = "VERDICT: REJECT\nTARGETS: [\"example_reason\"]\n核对提前返回条件";
         let mut base = ReviewBaseline::capture(root.path(), &vars, feedback, None).await.unwrap();
-        let target = Some("example_reason");
+        let keys = ["example_reason".to_string()];
+        let target = Some(keys.as_slice());
         assert!(base.local_feedback(&vars, target).is_none());
         let mut draft: Value = decode(&vars["article_draft"]).unwrap();
         draft["example_reason"] = json!("如果输入非空就直接返回调用者。");
         vars.insert("article_draft".into(), draft.to_string());
         assert!(base.local_feedback(&vars, target).is_some());
         assert!(base.local_feedback(&vars, None).is_none());
-        assert!(base.local_feedback(&vars, Some("answer")).is_none());
+        assert!(base.local_feedback(&vars, Some(&["answer".into()])).is_none());
         base.prior_targets.insert("answer".into());
         assert!(base.local_feedback(&vars, target).is_none());
         base.prior_targets.clear();
@@ -1589,6 +1599,9 @@ TARGETS: ["terms"]"#;
             "VERDICT: REJECT\nTARGETS: [\"example_reason\",\"answer\"]", None).await.unwrap();
         vars.insert("article_draft".into(), draft.to_string());
         assert!(multi.local_feedback(&vars, target).is_none());
+        let both = ["example_reason".into(), "answer".into()];
+        assert!(multi.local_feedback(&vars, Some(&both)).is_some());
+        assert!(base.local_feedback(&vars, Some(&both)).is_none());
     }
 
     #[tokio::test]

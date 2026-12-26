@@ -199,31 +199,34 @@ pub(super) fn polish_view(
     before: &Draft,
     current: &Draft,
     m: &Material,
-    target: &str,
+    targets: &[&str],
 ) -> Option<Value> {
-    polish::check_change(before, current, target).ok()?;
+    let first = *targets.first()?;
+    polish::check_changes(before, current, targets).ok()?;
     let old = prior["_blocks"]["paragraphs"]["entries"].as_object()?;
     let updated = receipts(prior, current, m).ok()?;
     let new = updated["entries"].as_object()?;
-    let changed = block_id(target);
+    let changed: BTreeSet<_> = targets.iter().map(|key| block_id(key)).collect();
     if !old.keys().eq(new.keys())
-        || !old.contains_key(&changed)
-        || old[&changed]["content_sha256"] == new[&changed]["content_sha256"]
+        || changed.iter().any(|id| {
+            !old.contains_key(id) || old[id]["content_sha256"] == new[id]["content_sha256"]
+        })
     {
         return None;
     }
     let mut affected = BTreeMap::new();
     let mut context = BTreeMap::new();
-    let line = target
-        .strip_prefix("notes.")
-        .and_then(|v| v.parse::<usize>().ok());
+    let lines: BTreeSet<_> = targets
+        .iter()
+        .filter_map(|target| target.strip_prefix("notes.")?.parse::<usize>().ok())
+        .collect();
     let mut labels = BTreeMap::new();
     for term in current.terms.keys() {
         let field = format!("terms.{term}");
         labels.insert(block_id(&field), field);
     }
     for (id, text) in editable(current, m) {
-        if id == changed {
+        if changed.contains(&id) {
             continue;
         }
         if old[&id]["content_sha256"] != new[&id]["content_sha256"] {
@@ -233,7 +236,7 @@ pub(super) fn polish_view(
         if old[&id]["evidence_sha256"] != new[&id]["evidence_sha256"] {
             affected.insert(label, text);
         } else if !id.starts_with("notes.")
-            || line.is_some_and(|n| {
+            || lines.iter().any(|&n| {
                 id[6..]
                     .parse::<usize>()
                     .is_ok_and(|other| other.abs_diff(n) == 1)
@@ -242,13 +245,23 @@ pub(super) fn polish_view(
             context.insert(label, text);
         }
     }
-    Some(json!({
-        "target":target,
-        "before":article_repair::field(&json!(before), target),
-        "after":article_repair::field(&json!(current), target),
-        "affected":affected,
-        "read_only":context,
-    }))
+    let before = json!(before);
+    let after = json!(current);
+    let delta = |target: &str| {
+        json!({
+            "target":target,
+            "before":article_repair::field(&before, target),
+            "after":article_repair::field(&after, target),
+        })
+    };
+    let mut view = if targets.len() == 1 {
+        delta(first)
+    } else {
+        json!({"changes": targets.iter().map(|key| delta(key)).collect::<Vec<_>>()})
+    };
+    view["affected"] = json!(affected);
+    view["read_only"] = json!(context);
+    Some(view)
 }
 
 pub(super) fn check_patch(

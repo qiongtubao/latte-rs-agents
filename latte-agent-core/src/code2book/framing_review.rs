@@ -1,4 +1,4 @@
-//! Limit review to validated framing edits or a verified single-field change.
+//! Limit review to validated framing edits or an exact set of verified changes.
 //! A missed proof falls back to the original full review.
 use super::*;
 use crate::workflow::{WorkflowDef, WorkflowStepDef};
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 pub(crate) struct FramingReview {
     pub(crate) prompt: String,
-    target: Option<String>,
+    targets: Option<Vec<String>>,
     snapshot: String,
     sources: BTreeSet<Source>,
 }
@@ -69,7 +69,7 @@ impl FramingReview {
             .ok()?;
         let mut review = Self::from_receipt(&prior, &local, material, raw, target)?;
         if let Some(baseline) = baseline {
-            let feedback = baseline.local_feedback(vars, review.target.as_deref())?;
+            let feedback = baseline.local_feedback(vars, review.targets.as_deref())?;
             let _ = write!(
                 review.prompt,
                 "\n上轮待核问题（以当前段落为准）：{}",
@@ -100,14 +100,14 @@ impl FramingReview {
         article_contract::check_submission(&current, &m).ok()?;
         // Derive automatic repairs from the sealed original, never from
         // a writer's change list. polish_view verifies the entire delta.
-        let target = match target {
-            Some(field) => Some(field),
+        let targets = match target {
+            Some(field) => Some(vec![field]),
             None => match article_contract::check_submission(&before, &m) {
                 Ok(()) => None,
-                Err(failure) => Some(failure.single_field()?.to_owned()),
+                Err(failure) => Some(failure.into_fields()),
             },
         };
-        if let Some(field) = target {
+        if let Some(fields) = targets {
             let payload: Value = decode(material).ok()?;
             if !payload["_write_inputs"].is_string()
                 || payload["_write_inputs"] != prior["_write_inputs"]
@@ -116,13 +116,14 @@ impl FramingReview {
             {
                 return None;
             }
-            let view = article_blocks::polish_view(prior, &before, &current, &m, &field)?;
-            let numbered = article_repair::local_review_source(material, &[&field])?;
+            let keys: Vec<_> = fields.iter().map(String::as_str).collect();
+            let view = article_blocks::polish_view(prior, &before, &current, &m, &keys)?;
+            let numbered = article_repair::local_review_source(material, &keys)?;
             let format = article_findings::structured::GUIDE;
             let prompt = format!("核查 target 从 before 到 after 的变化是否符合固定源码，并逐项确认 affected 中依赖它的已验收段落仍然成立。read_only 仅作参照。改动引入的错误定位到 target，独立的其他字段问题转全文核查。\n{format}\n{numbered}\n本次改动与依赖：{view}");
             return Some(Self {
                 prompt,
-                target: Some(field),
+                targets: Some(fields),
                 snapshot: identity(material, raw).ok()?,
                 sources: BTreeSet::new(),
             });
@@ -151,7 +152,7 @@ impl FramingReview {
             "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
         );
         Some(Self {
-            target: None,
+            targets: None,
             prompt,
             snapshot: identity(material, raw).ok()?,
             sources,
@@ -159,17 +160,20 @@ impl FramingReview {
     }
 
     pub(crate) fn status(&self) -> String {
-        match &self.target {
-            Some(target) => format!("局部复审 {target} 的变更及受影响段落，沿用未变段落的验收记录"),
+        match &self.targets {
+            Some(fields) => format!(
+                "局部复审 {} 的变更及受影响段落，沿用未变段落的验收记录",
+                fields.join("、")
+            ),
             None => "本篇局部证据与验收稿一致，仅复审开场和小结".into(),
         }
     }
 
     fn accepts(&self, field: &str) -> bool {
-        self.target
+        self.targets
             .as_deref()
-            .map_or(matches!(field, "introduction" | "recap"), |key| {
-                key == field
+            .map_or(matches!(field, "introduction" | "recap"), |keys| {
+                keys.iter().any(|key| key == field)
             })
     }
 
@@ -245,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_review_requires_one_original_failure_and_the_exact_delta() {
+    fn automatic_review_requires_the_exact_set_of_original_failures() {
         let vars = article_repair::tests::fixture();
         let mut payload: Value = decode(&vars["material"]).unwrap();
         payload["_write_inputs"] = json!("same");
@@ -271,14 +275,47 @@ mod tests {
             let mut old = current.clone();
             *old.pointer_mut(path).unwrap() = json!("此处只有满足判断条件才会提前返回。".repeat(2));
             let review = build(&old, &current).unwrap();
-            assert_eq!(review.target.as_deref(), Some(target));
+            assert_eq!(review.targets.as_ref().unwrap().len(), 1);
+            assert!(review.accepts(target));
             assert!(review.needs_full_review("VERDICT: REJECT\nTARGETS: [\"answer\"]"));
             let mut extra = current.clone();
             extra["introduction"] = json!("这是额外改变的开场内容");
             assert!(build(&old, &extra).is_none());
-            old["introduction"] = json!("上一章的内容说明这个条件");
+            old["introduction"] = json!("本篇从提前返回的条件开始讲解");
             assert!(build(&old, &current).is_none());
+            // A forbidden cross-chapter opening is itself a second failure.
+            old["introduction"] = json!("上一章的内容说明这个条件");
+            let pair = build(&old, &current).unwrap();
+            assert!(pair.accepts(target) && pair.accepts("introduction"));
+            assert_eq!(pair.targets.as_ref().unwrap().len(), 2);
         }
+
+        let mut old = current.clone();
+        let repeated = json!("此处只有满足判断条件才会提前返回。".repeat(2));
+        old["notes"]["42"] = repeated.clone();
+        old["terms"]["指针"] = repeated.clone();
+        old["recap"] = repeated;
+        let review = build(&old, &current).unwrap();
+        let view: Value = decode(review.prompt.split_once("本次改动与依赖：").unwrap().1).unwrap();
+        let changes = view["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        for (row, key) in changes.iter().zip(["notes.42", "recap", "terms.指针"]) {
+            assert_eq!(row["target"], key);
+            assert_eq!(&row["before"], article_repair::field(&old, key));
+            assert_eq!(&row["after"], article_repair::field(&current, key));
+            assert!(view["affected"].get(key).is_none());
+            assert!(view["read_only"].get(key).is_none());
+        }
+        assert!(view["affected"]["explanation"].is_string());
+        assert!(view["read_only"]["notes.43"].is_string());
+        assert!(!review.needs_full_review("VERDICT: REJECT\nTARGETS: [\"terms.指针\",\"recap\"]"));
+        assert!(review.needs_full_review("VERDICT: REJECT\nTARGETS: [\"recap\",\"explanation\"]"));
+        let mut extra = current.clone();
+        extra["answer"] = json!("不在本次修订授权范围中的额外变更");
+        assert!(build(&old, &extra).is_none());
+        let mut partial = current.clone();
+        partial["recap"] = old["recap"].clone();
+        assert!(build(&old, &partial).is_none());
     }
 
     #[test]
