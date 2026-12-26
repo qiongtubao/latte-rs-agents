@@ -69,7 +69,7 @@ impl FramingReview {
             .ok()?;
         let mut review = Self::from_receipt(&prior, &local, material, raw, target)?;
         if let Some(baseline) = baseline {
-            let feedback = baseline.framing_feedback(vars)?;
+            let feedback = baseline.local_feedback(vars, review.target.as_deref())?;
             let _ = write!(
                 review.prompt,
                 "\n上轮待核问题（以当前段落为准）：{}",

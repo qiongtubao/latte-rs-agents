@@ -16110,6 +16110,7 @@ async fn run_workflow_serial(
     // learn_loop：QUIZ_FAIL / SUPPLEMENT 之后还没有新的 doc_review
     // 完成记录时，doc_review 不算做完，续跑必须再写一轮。
     let mut article_baseline = None;
+    let mut revised_article_in_run = false;
     let mut rework_pending = resume
         .map(|state| learn_rework_invalidated(&wf.name, &state.completed))
         .unwrap_or_default();
@@ -17526,15 +17527,19 @@ async fn run_workflow_serial(
                 // Keep the original prompt available for an independent full review.
                 let dispute_binding = article_review::uses_bound_feedback(&wf.name, step)
                     .then(|| article_review::binding(topic, &step.id, &step.task, &step_vars));
+                // A write accepted after recovery starts a new review. A draft
+                // loaded from disk still needs its exact pending marker.
+                let saved_review = batch_resume.map(|state| state.units.get(&UnitStream::Review));
+                let fresh_revision = revised_article_in_run && saved_review.is_none_or(|s| s.is_empty());
                 let local_binding = dispute_binding.as_deref()
-                    .filter(|_| resume.is_none() || batch_resume.is_some());
+                    .filter(|_| resume.is_none() || batch_resume.is_some() || fresh_revision);
                 let mut framing_review = if local_binding.is_some()
                     && step_transcript.is_empty() && !loop_repair && round == 0
                 {
                     crate::code2book::FramingReview::prepare(&ctx.cwd, topic, wf, step, article_baseline.as_ref(), &step_vars).await
                 } else { None };
                 if let Some(digest) = local_binding {
-                    let saved = batch_resume.map(|state| state.units.get(&UnitStream::Review));
+                    let saved = saved_review.filter(|_| !fresh_revision);
                     match article_review::begin_local(ckpt, saved, digest, &speaker,
                         framing_review.as_ref().map(|review| review.prompt.as_str()))
                     {
@@ -18817,8 +18822,13 @@ async fn run_workflow_serial(
             }
             drop(ledger_guard);
             if let Some(key) = &step.output_key {
-                if wf.name == crate::code2book::ARTICLE_WORKFLOW && key == "article_review" {
-                    article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, &last_output, article_baseline.as_ref()).await;
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW {
+                    if key == "article_review" {
+                        revised_article_in_run = false;
+                        article_baseline = crate::code2book::article_repair::ReviewBaseline::capture(&ctx.cwd, &vars, &last_output, article_baseline.as_ref()).await;
+                    } else if key == "article_draft" {
+                        revised_article_in_run = article_baseline.is_some();
+                    }
                 }
                 // 监察批注（⚠️ [监察审查]…）不进 vars：它给人看，
                 // 穿给下游 step / 嵌套 workflow 是污染。

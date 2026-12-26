@@ -755,15 +755,32 @@ impl ReviewBaseline {
             .then(|| self.supplement.as_ref()?.prompt()).flatten()
     }
 
-    pub(super) fn framing_feedback(&self, vars: &HashMap<String, String>) -> Option<Value> {
-        if self.supplement.is_some() || !self.sources.is_empty()
-            || self.repair.scope.iter().any(|k| !matches!(k.as_str(), "introduction" | "recap"))
+    pub(super) fn local_feedback(
+        &self,
+        vars: &HashMap<String, String>,
+        target: Option<&str>,
+    ) -> Option<Value> {
+        if self.supplement.is_some() || !self.sources.is_empty() {
+            return None;
+        }
+        // The published receipt and the rejection must authorize the same edit.
+        // Replay the patch too, so reverting a sibling to its published value
+        // cannot hide an extra change since the last review.
+        let current: Value = decode(vars.get("article_draft")?).ok()?;
+        let scope = &self.repair.scope;
+        if let Some(key) = target {
+            if !matches!(scope.as_slice(), [only] if only == key)
+                || self.prior_targets.iter().any(|prior| prior != key)
+                || field(&self.repair.before, key).as_str()? == field(&current, key).as_str()?
+            {
+                return None;
+            }
+        } else if scope.iter().chain(&self.prior_targets)
+            .any(|k| !matches!(k.as_str(), "introduction" | "recap"))
         {
             return None;
         }
-        // Require an exact replay of the last rejected edit before narrowing.
         self.focus(vars, "")?;
-        let current: Value = decode(vars.get("article_draft")?).ok()?;
         Some(self.findings.context(&current, &self.feedback))
     }
 
@@ -1545,6 +1562,33 @@ TARGETS: ["terms"]"#;
         draft["answer"] = json!("额外修改");
         vars.insert("article_draft".into(), draft.to_string());
         assert!(base.focus(&vars, "").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_rework_requires_the_same_field_and_an_exact_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vars = fixture();
+        let feedback = "VERDICT: REJECT\nTARGETS: [\"example_reason\"]\n核对提前返回条件";
+        let mut base = ReviewBaseline::capture(root.path(), &vars, feedback, None).await.unwrap();
+        let target = Some("example_reason");
+        assert!(base.local_feedback(&vars, target).is_none());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["example_reason"] = json!("如果输入非空就直接返回调用者。");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.local_feedback(&vars, target).is_some());
+        assert!(base.local_feedback(&vars, None).is_none());
+        assert!(base.local_feedback(&vars, Some("answer")).is_none());
+        base.prior_targets.insert("answer".into());
+        assert!(base.local_feedback(&vars, target).is_none());
+        base.prior_targets.clear();
+        draft["answer"] = json!("另一个字段也发生了改动。");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(base.local_feedback(&vars, target).is_none());
+        vars.insert("article_draft".into(), base.repair.before.to_string());
+        let multi = ReviewBaseline::capture(root.path(), &vars,
+            "VERDICT: REJECT\nTARGETS: [\"example_reason\",\"answer\"]", None).await.unwrap();
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(multi.local_feedback(&vars, target).is_none());
     }
 
     #[tokio::test]
