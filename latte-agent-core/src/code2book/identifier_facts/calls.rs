@@ -88,6 +88,87 @@ impl DirectCall {
     }
 }
 
+// An abbreviated function label needs both an unambiguous component suffix
+// and independent evidence in its definition. Do not infer aliases from a
+// single word or rename a real identifier from another cited snippet.
+pub(super) fn callee_key(m: &Material, key: &str, meaning: &str) -> Option<String> {
+    if !identifier(key)
+        || key.split('_').filter(|s| !s.is_empty()).count() < 2
+        || !meaning.contains("函数")
+        || key == m.symbol
+    {
+        return None;
+    }
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    let suffix = format!("_{key}");
+    if index.names.contains_key(key)
+        || index.known.contains(key)
+        || m.local_call_context
+            .iter()
+            .filter_map(|e| e["definition"]["source"]["symbol"].as_str())
+            .any(|name| name == key || (name.ends_with(&suffix) && !index.names.contains_key(name)))
+    {
+        return None;
+    }
+    let mut matching = index
+        .calls
+        .direct
+        .iter()
+        .filter(|c| c.name.ends_with(&suffix));
+    let call = matching.next()?;
+    if matching.next().is_some()
+        || !identifier(&call.name)
+        || index
+            .names
+            .keys()
+            .chain(index.known.iter())
+            .any(|name| name != &call.name && name.ends_with(&suffix))
+    {
+        return None;
+    }
+    let plain = meaning.replace([' ', '`'], "");
+    let explicit = crate::learn_cite::contains_word(meaning, &call.name)
+        || plain.contains(&format!("第{}行调用", call.span.start()));
+    let output = call
+        .arguments
+        .iter()
+        .flatten()
+        .filter_map(|s| s.strip_prefix('&'))
+        .any(|id| {
+            crate::learn_cite::contains_word(meaning, id)
+                || (plain.contains("指针")
+                    && plain.contains("写回")
+                    && calculation_steps::context::verified_output(
+                        m,
+                        &call.name,
+                        *call.span.start(),
+                    ) == Some(id))
+        });
+    (explicit || output).then(|| call.name.clone())
+}
+
+fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<String> {
+    static SET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:把|将)\s*第\s*([1-9][0-9]*|[一二三四五六七八九十])\s*个实参\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:置真|置假|设为|置为|写成)"
+        ).unwrap()
+    });
+    for c in SET.captures_iter(sentence) {
+        let pos = ordinal(&c[1])?;
+        let name = &c[2];
+        if call
+            .arguments
+            .get(pos - 1)
+            .and_then(Option::as_deref)
+            .and_then(|v| v.strip_prefix('&'))
+            == Some(name)
+        {
+            return Some(format!("{} 第 {} 行调用 {} 时，第 {pos} 个实参是 &{name}。写回的是它指向的变量 {name}，请区分地址和变量。",m.source_path,call.span.start(),call.name));
+        }
+    }
+    None
+}
+
 // Bind a positive assertion to a unique invocation. A note can disambiguate
 // repeated calls by its own line. Only a glossary key can imply the callee.
 pub(in crate::code2book) fn position_conflict(
@@ -118,9 +199,18 @@ pub(in crate::code2book) fn position_conflict(
     // Join only an explicit call-site introduction immediately followed by
     // an ordinal. Do not borrow the nearest symbol from unrelated prose.
     static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^((?:第\s*[1-9][0-9]*\s*行\s*)?调用\s*[a-zA-Z_][a-zA-Z_0-9]*)\s*[，,]\s*第").unwrap()
+        regex::Regex::new(
+            r"^((?:第\s*[1-9][0-9]*\s*行\s*)?调用\s*[a-zA-Z_][a-zA-Z_0-9]*)\s*[，,]\s*第",
+        )
+        .unwrap()
     });
     let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
+    // A replacement may target an older abbreviated key. Resolve it for
+    // validation only; a scoped edit cannot change the dictionary key.
+    let canonical = term.and_then(|key| callee_key(m, key, text));
+    let term = canonical.as_deref().or(term);
+    let mut scoped = calls.iter().filter(|c| Some(c.name.as_str()) == term);
+    let owner = scoped.next().filter(|_| scoped.next().is_none());
     for sentence in text.split(['。', '；', ';', '\n']) {
         if sentence.contains(['？', '?', '「', '」', '“', '”', '"'])
             || ["假设", "如果", "若", "并非", "不是", "误写", "错误"]
@@ -130,6 +220,16 @@ pub(in crate::code2book) fn position_conflict(
             continue;
         }
         let plain = sentence.replace('`', "");
+        if let Some(call) = owner {
+            if !["不能", "不应", "没有", "避免", "不可", "不要"]
+                .iter()
+                .any(|w| plain.contains(w))
+            {
+                if let Some(error) = output_conflict(m, call, &plain) {
+                    return Some(error);
+                }
+            }
+        }
         let joined = SITE.replace(plain.trim(), "${1} 的第");
         for (index, clause) in joined.split(['，', ',']).enumerate() {
             let normalized = REVERSE.replace(clause.trim(), "${2}是${1}");
@@ -158,6 +258,17 @@ pub(in crate::code2book) fn position_conflict(
             } else {
                 c[5].into()
             };
+            // Compare syntax only for the same identifier at the claimed
+            // position. An unrelated operand is not a proven address error.
+            if let Some(pos) = ordinal(&c[3]) {
+                if let Some(Some(arg)) = call.arguments.get(pos - 1) {
+                    if arg.strip_prefix('&') == Some(value.as_str())
+                        || value.strip_prefix('&') == Some(arg.as_str())
+                    {
+                        return Some(format!("{} 第 {} 行调用 {name} 的第 {pos} 个实参为 {arg}，请按源码区分变量和地址。",m.source_path,call.span.start()));
+                    }
+                }
+            }
             let Some(actual) = call.unique_position(&value) else {
                 continue;
             };
@@ -336,6 +447,71 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn abbreviated_function_terms_need_a_unique_corroborated_call() {
+        let m = material(&["ret = pool_fetch_small_hard(slot,", "    &ready);"]);
+        let alias = "fetch_small_hard";
+        let full = "pool_fetch_small_hard";
+        let meaning = "缓存未命中时调用的函数，通过指针参数写回 ready 标志。";
+        let original = BTreeMap::from([(alias.to_owned(), meaning.to_owned())]);
+        let mut terms = original.clone();
+        bind_glossary(&m, &mut terms);
+        assert_eq!(terms.get(full).map(String::as_str), Some(meaning));
+        assert!(!terms.contains_key(alias));
+        for other in [
+            material(&["pool_fetch_small_hard(slot,&ready); other_fetch_small_hard(slot,&ok);"]),
+            material(&["pool_fetch_small_hard(fetch_small_hard,&ready);"]),
+            material(&["pool_fetch_small_hard(slot,ready);"]),
+        ] {
+            let mut terms = original.clone();
+            bind_glossary(&other, &mut terms);
+            assert_eq!(terms, original);
+        }
+        let mut collision = original.clone();
+        collision.insert(full.to_owned(), "已有释义".into());
+        let before = collision.clone();
+        bind_glossary(&m, &mut collision);
+        assert_eq!(collision, before);
+        let mut concept = BTreeMap::from([(alias.to_owned(), "一种缓存策略".to_owned())]);
+        bind_glossary(&m, &mut concept);
+        assert!(concept.contains_key(alias));
+    }
+
+    #[test]
+    fn address_operands_are_not_output_variables() {
+        let m = material(&["ret = pool_fetch_small_hard(slot,", "    &ready);"]);
+        let full = "pool_fetch_small_hard";
+        let bad="先填充缓存箱，再调用内层 fetch 借块；取到则返回块地址并把第 2 个实参 ready 置真，取不到则返回 NULL 并置假";
+        let error = position_conflict(&m, Some(full), None, bad).unwrap();
+        assert!(error.contains("&ready") && error.contains("第 2 个实参"));
+        for text in [
+            "pool_fetch_small_hard 的第二个实参为 ready。",
+            "pool_fetch_small_hard 的第一个实参为 &slot。",
+        ] {
+            assert!(article_contract::prose_error(&m, text).is_some(), "{text}");
+        }
+        for text in [
+            "第 2 个实参是 &ready。",
+            "将第 2 个实参指向的 ready 置真。",
+            "把第 2 个实参 ready 的地址传给下游。",
+            "不能把第 2 个实参 ready 置真。",
+            "把第 2 个实参 ready 置真吗？",
+            "第 2 个实参是 ready 的地址。",
+        ] {
+            assert!(
+                position_conflict(&m, Some(full), None, text).is_none(),
+                "{text}"
+            );
+        }
+        assert!(position_conflict(&m, Some("other"), None, bad).is_none());
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft.terms.insert(full.into(), bad.into());
+        let err = article_contract::check_submission(&draft, &m).unwrap_err();
+        assert!(err.into_fields().contains(&format!("terms.{full}")));
+        let fix=format!("VERDICT: REJECT\nTARGETS: [\"terms.{full}\"]\nterms.{full}: [FACT]「原文」「依据」建议改为{bad}");
+        assert!(article_findings::evidence::repair_conflict(&m, &json!(draft), &fix).is_some());
     }
 
     #[test]
@@ -518,11 +694,19 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                 .to_string(),
             )
         };
-        let article_batches::Output::Next(next) = submit("merges").unwrap() else { panic!() };
+        let article_batches::Output::Next(next) = submit("merges").unwrap() else {
+            panic!()
+        };
         assert!(next.retrying_notes());
-        let rejection = next.accept_checked(&json!({"notes":[
-            {"line":43,"text":"调用 merges(a,b) 合并两个对象。"}
-        ]}).to_string()).err().unwrap();
+        let rejection = next
+            .accept_checked(
+                &json!({"notes":[
+                    {"line":43,"text":"调用 merges(a,b) 合并两个对象。"}
+                ]})
+                .to_string(),
+            )
+            .err()
+            .unwrap();
         assert_eq!(rejection.issues.len(), 1);
         assert_eq!(rejection.issues[0].path, "/notes/0/text");
         assert!(submit("merge").is_ok());

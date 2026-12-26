@@ -263,17 +263,29 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     }
 }
 
-// A forwarded address is not proof of what operation succeeded. Describe
-// only the observed pairs and avoid assigning business meaning to the flag.
-pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)> {
+fn output_evidence(m: &Material) -> Option<(&Decision, &Hop, &FlagExit)> {
     let d = selected(m)?;
-    let binding = d.assignment.as_ref()?;
-    let chain = &binding.null_exit;
+    let chain = &d.assignment.as_ref()?.null_exit;
     let last = chain.last()?;
     if chain.first()?.symbol != d.callee {
         return None;
     }
-    let alternate = last.other_exits.iter().find(|e| e.value)?;
+    Some((d, last, last.other_exits.iter().find(|e| e.value)?))
+}
+
+pub(in crate::code2book) fn verified_output<'a>(
+    m: &'a Material,
+    callee: &str,
+    line: usize,
+) -> Option<&'a str> {
+    let (d, _, _) = output_evidence(m)?;
+    (d.callee == callee && d.call_line == line).then_some(d.flag.as_str())
+}
+
+// A forwarded address is not proof of what operation succeeded. Describe
+// only the observed pairs and avoid assigning business meaning to the flag.
+pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)> {
+    let (d, last, alternate) = output_evidence(m)?;
     let meaning = format!(
         "布尔输出变量。{} 接收它的地址。沿已追踪的返回路径，{} 通过 *{} 写回结果。第 {} 行写入 true 后返回 {}，第 {} 行写入 false 后返回 NULL。",
         d.callee, last.symbol, last.parameter, alternate.line, alternate.result, last.line

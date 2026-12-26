@@ -3,7 +3,7 @@
 use super::*;
 mod basis;
 mod returns;
-pub(in crate::code2book) use returns::{include_returns, output_term};
+pub(in crate::code2book) use returns::{include_returns, output_term, verified_output};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -665,6 +665,9 @@ mod tests {
         assert!(note.contains("返回 NULL"));
         assert!(note.contains("*ok 设为 true，再返回 item"), "{note}");
         assert_eq!(article_contract::note_error(&m, 4, &note), None);
+        assert_eq!(verified_output(&m, "load", 4), Some("ready"));
+        assert_eq!(verified_output(&m, "other", 4), None);
+        assert_eq!(verified_output(&m, "load", 5), None);
         let mut terms = BTreeMap::from([
             ("ready".to_owned(), "猜测的处理结果".to_owned()),
             ("other".to_owned(), "保持原文".to_owned()),

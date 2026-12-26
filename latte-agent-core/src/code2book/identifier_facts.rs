@@ -247,10 +247,10 @@ fn parameter_key(m: &Material, key: &str) -> Option<String> {
 
 // Only normalize a newly generated glossary. Never overwrite another entry
 // or silently rename a field in a scoped repair.
-pub(super) fn bind_parameters(m: &Material, terms: &mut BTreeMap<String, String>) {
+pub(super) fn bind_glossary(m: &Material, terms: &mut BTreeMap<String, String>) {
     let mut corrections = BTreeMap::new();
-    for key in terms.keys() {
-        if let Some(actual) = parameter_key(m, key) {
+    for (key, meaning) in terms.iter() {
+        if let Some(actual) = parameter_key(m, key).or_else(|| calls::callee_key(m, key, meaning)) {
             if !terms.contains_key(&actual) {
                 corrections.entry(actual).and_modify(|old| *old = None).or_insert(Some(key.clone()));
             }
@@ -396,19 +396,19 @@ mod tests {
         m.code = vec!["void *alloc(index_t slot, index_t *other, size_t count) { return 0; }".into()];
         let mut terms = BTreeMap::from([("imdex_t slot".to_owned(), "编号".to_owned())]);
         assert!(glossary_key(&m, "imdex_t slot").unwrap().contains("index_t slot"));
-        bind_parameters(&m, &mut terms);
+        bind_glossary(&m, &mut terms);
         assert_eq!(terms["index_t slot"], "编号");
         for key in ["index_t slot", "imdex_t other", "imdex_t / slot", "imdex_t unknown", "size_t slot"] {
             assert!(glossary_key(&m, key).is_none(), "{key}");
         }
         terms.insert("imdex_t slot".into(), "另一条".into());
         let before = terms.clone();
-        bind_parameters(&m, &mut terms);
+        bind_glossary(&m, &mut terms);
         assert_eq!(terms, before);
         terms.remove("index_t slot");
         terms.insert("indexx_t slot".into(), "第三条".into());
         let before = terms.clone();
-        bind_parameters(&m, &mut terms);
+        bind_glossary(&m, &mut terms);
         assert_eq!(terms, before);
     }
 
