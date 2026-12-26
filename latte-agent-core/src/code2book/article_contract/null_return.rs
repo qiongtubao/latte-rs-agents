@@ -1,100 +1,25 @@
 //! A caller can show how it handles NULL without showing why it was returned.
+use super::guarded_returns::null_exit;
 use super::*;
-use tree_sitter::Node;
 
-fn guarded_call<'a>(raw: &'a str, guard: Node<'_>) -> Option<(&'a str, usize)> {
-    if guard.has_error() {
+pub(super) fn prose_conflict(m: &Material, text: &str) -> Option<String> {
+    if !text.contains("NULL") {
         return None;
     }
-    let text = |node: Node<'_>| &raw[node.byte_range()];
-    let exit = calculation_steps::callers::exit_statement(guard)?;
-    if text(exit.named_child(0)?) != "NULL" {
-        return None;
-    }
-    let mut test = guard.child_by_field_name("condition")?.named_child(0)?;
-    if test.kind() == "call_expression"
-        && matches!(
-            text(test.child_by_field_name("function")?),
-            "likely" | "unlikely"
-        )
-    {
-        let args = argument_paths::children(test.child_by_field_name("arguments")?)?;
-        let [arg] = args.as_slice() else { return None };
-        test = *arg;
-    }
-    if test.kind() != "binary_expression" || text(test.child_by_field_name("operator")?) != "==" {
-        return None;
-    }
-    let var = match (
-        text(test.child_by_field_name("left")?),
-        text(test.child_by_field_name("right")?),
-    ) {
-        ("NULL", var) | (var, "NULL") => var,
-        _ => return None,
-    };
-    let mut stmt = guard.prev_named_sibling()?;
-    while stmt.kind() == "comment" {
-        stmt = stmt.prev_named_sibling()?;
-    }
-    if stmt.kind() != "expression_statement" || stmt.has_error() {
-        return None;
-    }
-    let assignment = stmt.named_child(0)?;
-    let lhs = assignment.child_by_field_name("left")?;
-    let call = assignment.child_by_field_name("right")?;
-    if assignment.kind() != "assignment_expression"
-        || text(assignment.child_by_field_name("operator")?) != "="
-        || lhs.kind() != "identifier"
-        || text(lhs) != var
-        || call.kind() != "call_expression"
-    {
-        return None;
-    }
-    let name = call.child_by_field_name("function")?;
-    (name.kind() == "identifier").then(|| (text(name), exit.start_position().row))
-}
-
-// A supplementary excerpt can end immediately before the primary guard.
-// Never bridge a gap, choose between competing predecessors or join files.
-fn null_exit(m: &Material, term: &str) -> Option<usize> {
-    let mut preceding = m.supporting_evidence.iter().filter(|e| {
-        let s = &e.source;
-        s.path == m.source_path
-            && s.symbol == m.symbol
-            && s.end.checked_add(1) == Some(m.start_line)
-            && m.start_line.checked_sub(s.start) == Some(e.code.len())
+    // Require an explicit callee in the same clause, never infer it from
+    // the nearest mention in the paragraph or from a glossary definition.
+    static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^a-zA-Z0-9_.])([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\(\))?\s*返回\s*NULL")
+            .unwrap()
     });
-    let prefix = preceding
-        .next()
-        .map(|e| e.code.as_slice())
-        .unwrap_or_default();
-    if preceding.next().is_some() {
-        return None;
-    }
-    let raw = prefix
-        .iter()
-        .chain(&m.code)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tree = return_facts::parse_c(&raw)?;
-    let mut stack = vec![tree.root_node()];
-    let mut found = None;
-    while let Some(node) = stack.pop() {
-        if node.kind() == "if_statement" {
-            if let Some((name, row)) = guarded_call(&raw, node) {
-                if name == term && node.start_position().row >= prefix.len() {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(m.start_line.checked_add(row.checked_sub(prefix.len())?)?);
-                }
-            }
+    text.split(['。', '；', ';']).find_map(|sentence| {
+        let c = NAMED.captures(sentence)?;
+        // Multiple return claims in a sentence have ambiguous ownership.
+        if sentence.matches("返回").count() != 1 {
+            return None;
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    found
+        conflict(m, &c[1], sentence)
+    })
 }
 
 pub(super) fn conflict(m: &Material, term: &str, meaning: &str) -> Option<String> {
@@ -168,6 +93,49 @@ mod tests {
             "}".into(),
         ];
         m
+    }
+
+    #[test]
+    fn prose_and_notes_require_an_explicit_unique_call_owner() {
+        let m = fixture();
+        let bad = "choose 返回 NULL 表示没有可用的连接。";
+        assert!(prose_error(&m, bad).unwrap().contains("第 43 行"));
+        assert!(note_error(&m, 42, bad).unwrap().contains("第 43 行"));
+        for safe in [
+            "choose 返回 NULL 时提前退出。",
+            "choose 返回 NULL，other 返回 NULL 表示资源耗尽。",
+            "other 返回 NULL 表示资源耗尽。",
+            "choose 返回 NULL 可能表示资源耗尽。",
+            "返回 NULL 表示没有可用的连接。",
+        ] {
+            assert!(prose_conflict(&m, safe).is_none(), "{safe}");
+        }
+    }
+
+    #[test]
+    fn caller_facts_are_rebuilt_from_pinned_rows_for_writing_review_and_repair() {
+        let m = fixture();
+        let mut payload = json!(m);
+        payload["guarded_returns"] = json!([{"callee":"forged"}]);
+        let raw = payload.to_string();
+        let step = toml::from_str("id='write'\nrole='worker'\ntask='{{article_batch}}'").unwrap();
+        let batch = article_batches::Batch::start(&raw, &step, None).unwrap();
+        let local: Value = decode(batch.local_context().unwrap()).unwrap();
+        let expected = json!([{"callee":"choose","call_line":41,"receiver":"conn",
+            "guard_line":42,"operator":"==","compared_to":"NULL","return_line":43,"returns":"NULL"}]);
+        assert_eq!(local["guarded_returns"], expected);
+        for prompt in [
+            article_repair::number_prompt_source(&raw, &raw).unwrap(),
+            article_repair::local_review_source(&raw, &["terms.choose"]).unwrap(),
+        ] {
+            let view: Value = decode(prompt.split_once('\n').unwrap().1).unwrap();
+            assert_eq!(view["guarded_returns"], expected);
+            assert!(!prompt.contains("forged"));
+        }
+        payload["code"][0] = json!("if (other == NULL) {");
+        let raw = payload.to_string();
+        let prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
+        assert!(!prompt.contains("guarded_returns"));
     }
 
     #[test]

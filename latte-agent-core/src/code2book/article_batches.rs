@@ -613,7 +613,8 @@ impl Batch {
                 notes.entry(line).or_insert(note);
             }
         }
-        let local = local_material(&payload);
+        let mut local = local_material(&payload);
+        article_contract::guarded_returns::project(&m, &mut local);
         let prose_material = calculation_steps::prose_context(&local)
             .map(|view| compact(&view).map(Arc::from))
             .transpose()?;

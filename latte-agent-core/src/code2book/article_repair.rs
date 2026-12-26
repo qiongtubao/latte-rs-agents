@@ -8,6 +8,10 @@ use std::collections::HashMap;
 // validation, checkpoint replay, review stamps and publication.
 fn numbered_material(raw: &str, scope: Option<&[&str]>) -> Option<Value> {
     let mut payload: Value = serde_json::from_str(raw).ok()?;
+    payload.as_object_mut()?.remove("guarded_returns");
+    if let Ok(material) = decode::<Material>(raw) {
+        article_contract::guarded_returns::project(&material, &mut payload);
+    }
     let catalog = article_findings::catalog::review_view(&payload, scope);
     // Never inherit a stale catalog when the scoped view has no entries.
     payload.as_object_mut()?.remove("review_evidence_ids");

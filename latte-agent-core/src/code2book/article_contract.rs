@@ -1,6 +1,7 @@
 //! Derive the writer and reviewer's obligations from the same pinned inputs.
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
+pub(super) mod guarded_returns;
 pub(super) mod locations;
 mod null_return;
 pub(super) mod request;
@@ -396,6 +397,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = null_return::prose_conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = selection::conflict(m, text) {
         return Some(reason);
     }
@@ -535,7 +539,8 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
-    macro_evidence::conflict(m, &format!("notes.{line}"), note)
+    null_return::prose_conflict(m, note)
+        .or_else(|| macro_evidence::conflict(m, &format!("notes.{line}"), note))
         .or_else(|| locations::conflict(m, note))
         .or_else(|| article_batches::guard_conflict(m, None, note))
         .or_else(|| identifier_facts::note_call_conflict(m, line, note))
