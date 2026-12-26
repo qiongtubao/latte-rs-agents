@@ -596,7 +596,6 @@ pub(crate) struct ReviewBaseline {
     repair: Repair,
     material: String,
     feedback: String,
-    findings: article_findings::ledger::Ledger,
     supplement: Option<review_calls::Supplement>,
     sources: BTreeSet<Source>,
 }
@@ -682,8 +681,12 @@ impl ReviewBaseline {
                 repair.rejected_drafts.insert(publication::sha256(compact(&old.repair.before).ok()?.as_bytes()));
             }
         }
-        let mut findings = prior.map(|old| old.findings.clone()).unwrap_or_default();
-        findings.reject(&repair.before, response);
+        // The writer, review replay and final approval share the same verified
+        // history. A fresh/unrelated draft keeps only its current objections.
+        if let Some(old) = prior {
+            repair.objections.clone_from(&old.repair.objections);
+            repair.objections.reject(&repair.before, response);
+        }
         Some(Self {
             prior_targets,
             inactive,
@@ -693,7 +696,6 @@ impl ReviewBaseline {
             repair,
             material: publication::sha256(vars.get("material")?.as_bytes()),
             feedback: response.chars().take(2400).collect(),
-            findings,
         })
     }
 
@@ -736,7 +738,7 @@ impl ReviewBaseline {
         }
         self.focus(vars, "")?;
         let mut unsupported = article_findings::unsupported_reopens(
-            &self.findings, &decode::<Value>(material).ok()?, &current, &original, &disputed,
+            &self.repair.objections, &decode::<Value>(material).ok()?, &current, &original, &disputed,
         );
         unsupported.extend(stale);
         Some(Recheck { original, remaining, disputed, unsupported })
@@ -761,7 +763,7 @@ impl ReviewBaseline {
     ) -> Result<BTreeSet<Source>, String> {
         if vars.get("material").is_some_and(|m| publication::sha256(m.as_bytes()) == self.material) {
             let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
-            let open = self.findings.retained(&draft);
+            let open = self.repair.retained(&draft);
             if !open.is_empty() {
                 return Err(format!("以下字段仍有被拒绝的原句，不能批准：{}", json!(open)));
             }
@@ -810,7 +812,7 @@ impl ReviewBaseline {
             return None;
         }
         self.focus(vars, "")?;
-        Some(self.findings.context(&current, &self.feedback))
+        Some(self.repair.objections.context(&current, &self.feedback))
     }
 
     pub(crate) fn focus(&self, vars: &HashMap<String, String>, prompt: &str) -> Option<String> {
@@ -821,26 +823,8 @@ impl ReviewBaseline {
         let repair = &self.repair;
         // Replay the exact approved edit scope against the rejected draft,
         // including deletions. A second edit outside that scope invalidates it.
-        // Infer a rename only from a unique removed/added pair. Ambiguous
-        // changes fall back to full review, never a guessed correspondence.
-        let old = repair.before["terms"].as_object()?;
         let new = current["terms"].as_object()?;
-        let removed = old
-            .keys()
-            .filter(|k| !new.contains_key(*k))
-            .collect::<Vec<_>>();
-        let added = new
-            .keys()
-            .filter(|k| !old.contains_key(*k))
-            .collect::<Vec<_>>();
-        let rename = match (removed.as_slice(), added.as_slice()) {
-            // The whole dictionary is replayed as one value below. Its
-            // additions need no inference about individual renames.
-            _ if repair.scope.iter().any(|key| key == "terms") => None,
-            ([from], [to]) => Some((format!("terms.{from}"), *to)),
-            (_, []) => None,
-            _ => return None,
-        };
+        let rename = repair.term_rename(&current).ok()?;
         // A sentence patch consumes one replacement, not the assembled
         // paragraph. Replay it through the same validator and compare the
         // complete result below before carrying any review history forward.
@@ -886,7 +870,7 @@ impl ReviewBaseline {
         let (changed, retained): (Vec<_>, Vec<_>) = repair.scope.iter()
             .partition(|key| field(&repair.before, key) != field(&current, key));
         related.extend(retained.into_iter().cloned());
-        let mut context = json!({"changed":changed,"related":related,"previous_review":self.findings.context(&current, &self.feedback)});
+        let mut context = json!({"changed":changed,"related":related,"previous_review":self.repair.objections.context(&current, &self.feedback)});
         // The standard review template already contains the full current draft.
         if !presents_draft(vars, prompt) {
             let current_values: BTreeMap<_, _> = repair
@@ -917,13 +901,50 @@ impl ReviewBaseline {
     }
 }
 
+fn correction_path(positions: &HashMap<String, usize>, field: &str) -> Option<String> {
+    if let Some(index) = positions.get(field) {
+        return Some(format!("/changes/{index}/value"));
+    }
+    let term = field.strip_prefix("terms.")?;
+    let index = positions.get("terms")?;
+    Some(format!("/changes/{index}/value/{}", pointer_key(term)))
+}
+
 impl Repair {
+    // Only a single removed/added pair in a leaf patch has an unambiguous
+    // identity. Never infer a rename from a dictionary replacement.
+    fn term_rename<'a>(&self, current: &'a Value) -> Result<Option<(String, &'a String)>, ()> {
+        if self.scope.iter().any(|key| key == "terms") {
+            return Ok(None);
+        }
+        let old = self.before["terms"].as_object().ok_or(())?;
+        let new = current["terms"].as_object().ok_or(())?;
+        let mut added = new.keys().filter(|k| !old.contains_key(*k));
+        let Some(to) = added.next() else { return Ok(None) };
+        let mut removed = old.keys().filter(|k| !new.contains_key(*k));
+        let from = removed.next().ok_or(())?;
+        if removed.next().is_some() || added.next().is_some() {
+            return Err(());
+        }
+        Ok(Some((format!("terms.{from}"), to)))
+    }
+
+    fn retained(&self, draft: &Value) -> BTreeSet<&str> {
+        let rename = self.term_rename(draft).ok().flatten();
+        self.objections.retained(|target| match &rename {
+            Some((from, to)) if from == target => &draft["terms"][*to],
+            _ => field(draft, target),
+        })
+    }
+
+
     pub(crate) fn binding(&self) -> PatchBinding {
         PatchBinding { base: self.base.clone(), targets: self.scope.iter().cloned().collect() }
     }
 
     pub(crate) fn bind_review(mut self, review: Option<&ReviewBaseline>) -> Self {
         if let Some(previous) = review.filter(|r| r.repair.base == self.base) {
+            self.objections.clone_from(&previous.repair.objections);
             self.revised_last_round.clone_from(&previous.repair.revised_last_round);
             self.rejected_drafts.clone_from(&previous.repair.rejected_drafts);
         }
@@ -1264,9 +1285,8 @@ impl Repair {
                 positions.get(key).is_some_and(|index| issue.path == format!("/changes/{index}/value"))
             }));
         }
-        for target in self.objections.retained(&next) {
-            if let Some(index) = positions.get(target) {
-                let path = format!("/changes/{index}/value");
+        for target in self.retained(&next) {
+            if let Some(path) = correction_path(&positions, target) {
                 if !unchanged.iter().any(|issue| issue.path == path) {
                     conflicts.push(Issue {
                         path, code: "unresolved_finding".into(),
@@ -1305,13 +1325,7 @@ impl Repair {
         article_contract::check_submission(&draft, &self.material).map_err(|failure| {
             let message = failure.reason();
             let issues = failure.0.into_iter().map(|(field, message)| {
-                let path = if let Some(index) = positions.get(&field) {
-                    format!("/changes/{index}/value")
-                } else if let (Some(term), Some(index)) = (field.strip_prefix("terms."), positions.get("terms")) {
-                    format!("/changes/{index}/value/{}", pointer_key(term))
-                } else {
-                    String::new()
-                };
+                let path = correction_path(&positions, &field).unwrap_or_default();
                 Issue { path, code: "article_patch".into(), message }
             }).collect();
             Rejection { message, issues }

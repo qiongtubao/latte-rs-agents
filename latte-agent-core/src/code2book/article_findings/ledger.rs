@@ -45,10 +45,13 @@ impl Ledger {
     }
 
 
-    pub(in crate::code2book) fn retained(&self, draft: &Value) -> BTreeSet<&str> {
+    pub(in crate::code2book) fn retained<'a>(
+        &self,
+        lookup: impl Fn(&str) -> &'a Value,
+    ) -> BTreeSet<&str> {
         self.entries.iter().filter_map(|entry| {
-            let text = article_repair::field(draft, &entry.target);
-            linked::retained(text, entry.sentence.as_deref()?).then_some(entry.target.as_str())
+            let sentence = entry.sentence.as_deref()?;
+            linked::retained(lookup(&entry.target), sentence).then_some(entry.target.as_str())
         }).collect()
     }
 

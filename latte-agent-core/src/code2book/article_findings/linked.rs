@@ -160,6 +160,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn later_patch_cannot_restore_an_earlier_rejected_sentence() {
+        use article_repair::{Repair, ReviewBaseline};
+        let (mut vars, _, first) = setup();
+        let cwd = tempfile::tempdir().unwrap();
+        let baseline = ReviewBaseline::capture(cwd.path(), &vars, &first, None)
+            .await
+            .unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["指针"] = json!("释放后不能再访问原对象。");
+        vars.insert("article_draft".into(), draft.to_string());
+        assert!(baseline.focus(&vars, "").is_some());
+        let next = "VERDICT: REJECT\nTARGETS: [\"terms.指针\",\"recap\"]\nterms.指针：补充指针定义\nrecap：说明释放条件";
+        let review = ReviewBaseline::capture(cwd.path(), &vars, next, Some(&baseline))
+            .await
+            .unwrap();
+        let prepare = || Repair::prepare(&vars, next).unwrap().unwrap();
+        let repair = prepare().bind_review(Some(&review));
+        let patch = |value: Value| {
+            json!({"base":repair.binding().base,"changes":[
+                {"target":"recap","value":"先判断输入是否为空，再决定是否释放。"},
+                {"target":"terms.指针","value":value}
+            ]})
+            .to_string()
+        };
+        let reverted = patch(json!("指针保存对象地址。指针地址永远不会失效。"));
+        assert!(prepare().apply(&reverted).is_ok());
+        let failure = repair.apply_checked(&reverted).unwrap_err();
+        assert_eq!(failure.issues.len(), 1);
+        assert_eq!(failure.issues[0].path, "/changes/1/value");
+        assert_eq!(failure.issues[0].code, "unresolved_finding");
+        let renamed = patch(json!({"name":"对象指针","meaning":"指针地址永远不会失效。"}));
+        assert!(repair.apply(&renamed).unwrap_err().contains("原句"));
+        let whole = "VERDICT: REJECT\nTARGETS: [\"terms\"]";
+        let whole_review = ReviewBaseline::capture(cwd.path(), &vars, whole, Some(&baseline))
+            .await
+            .unwrap();
+        let dictionary = Repair::prepare(&vars, whole)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&whole_review));
+        let edit = json!({"base":dictionary.binding().base,"changes":[
+            {"target":"terms","value":{"指针":"指针地址永远不会失效。"}}
+        ]});
+        let err = dictionary.apply_checked(&edit.to_string()).unwrap_err();
+        assert_eq!(err.issues[0].path, "/changes/0/value/指针");
+        assert!(prepare()
+            .bind_review(Some(&whole_review))
+            .apply(&reverted)
+            .is_ok());
+        let fixed = repair
+            .apply(&patch(json!("指针保存对象地址，释放后不可访问原对象。")))
+            .unwrap();
+        vars.insert("article_draft".into(), fixed);
+        assert!(review.focus(&vars, "").is_some());
+    }
+
     #[test]
     fn ambiguous_references_and_suggestions_never_grant_a_second_edit() {
         let (vars, m, raw) = setup();
