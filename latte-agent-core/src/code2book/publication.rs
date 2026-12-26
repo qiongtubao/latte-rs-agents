@@ -1252,6 +1252,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn restore_requires_the_entire_sealed_set_of_pinned_direct_calls() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]).unwrap();
+        let code = "void release(void) {}\nvoid other(void) {}\nvoid run(void) { release(); }";
+        std::fs::write(root.join("demo.c"), code).unwrap();
+        git(root, &["add", "demo.c"]).unwrap();
+        git(root, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "commit", "-qm", "fixture"]).unwrap();
+        let rev = String::from_utf8(git(root, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(root.join("demo.c"), "void release(void) { changed(); }").unwrap();
+        let mut payload: Value = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        payload["revision"] = json!(rev.trim());
+        payload["symbol"] = json!("run");
+        payload["source_path"] = json!("demo.c");
+        payload["start_line"] = json!(3);
+        payload["code"] = json!(["void run(void) { release(); }"]);
+        payload["_write_inputs"] = json!("same");
+        let source = json!({"path":"demo.c","symbol":"release","start":1,"end":1});
+        let other = json!({"path":"demo.c","symbol":"other","start":2,"end":2});
+        let signed = |sources: Value| {
+            let mut receipt = json!({"_approval_sha256":"approved","_write_inputs":"same",
+                "_blocks":{"review_sources":sources,"dependencies":{}}});
+            receipt["_review_seal"] = json!(seal(&receipt, &Dependencies::new()).unwrap());
+            receipt
+        };
+        let mut prior = signed(json!([source]));
+        let restored = review_calls::restore(root, &prior, &payload).await.unwrap();
+        let prompt = restored.prompt().unwrap();
+        assert!(prompt.contains("void release(void) {}") && !prompt.contains("changed"));
+        for rows in [json!([]), json!([source, source]), json!([source, other]), json!([other])] {
+            assert!(review_calls::restore(root, &signed(rows), &payload).await.is_none());
+        }
+        prior["_blocks"]["review_sources"][0]["start"] = json!(2);
+        assert!(review_calls::restore(root, &prior, &payload).await.is_none());
+        payload["_write_inputs"] = json!("new");
+        assert!(review_calls::restore(root, &signed(json!([source])), &payload).await.is_none());
+    }
+
     #[test]
     fn block_receipt_checks_the_original_seal_without_approving_stale_dependencies() {
         let deps = Dependencies::from([("upstream".into(), "before".into())]);

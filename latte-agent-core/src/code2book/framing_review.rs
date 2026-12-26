@@ -67,7 +67,8 @@ impl FramingReview {
         let local = ARTICLE_RULES
             .local_digest(&format!("{:?}", workflow.steps), &payload)
             .ok()?;
-        let mut review = Self::from_receipt(&prior, &local, material, raw, target)?;
+        let restored = review_calls::restore(cwd, &prior, &payload).await;
+        let mut review = Self::from_receipt(&prior, &local, material, raw, target, restored)?;
         if let Some(baseline) = baseline {
             let feedback = baseline.local_feedback(vars, review.targets.as_deref())?;
             let _ = write!(
@@ -85,6 +86,7 @@ impl FramingReview {
         material: &str,
         raw: &str,
         target: Option<String>,
+        restored: Option<review_calls::Supplement>,
     ) -> Option<Self> {
         let blocks = &prior["_blocks"];
         if blocks["evidence"]["local"] != local || !blocks["paragraphs"]["entries"].is_object() {
@@ -111,7 +113,7 @@ impl FramingReview {
             let payload: Value = decode(material).ok()?;
             if !payload["_write_inputs"].is_string()
                 || payload["_write_inputs"] != prior["_write_inputs"]
-                || blocks.get("review_sources").is_some()
+                || (blocks.get("review_sources").is_some() && restored.is_none())
                 || json!(current) != decode::<Value>(raw).ok()?
             {
                 return None;
@@ -120,12 +122,16 @@ impl FramingReview {
             let view = article_blocks::polish_view(prior, &before, &current, &m, &keys)?;
             let numbered = article_repair::local_review_source(material, &keys)?;
             let format = article_findings::structured::GUIDE;
-            let prompt = format!("核查 target 从 before 到 after 的变化是否符合固定源码，并逐项确认 affected 中依赖它的已验收段落仍然成立。read_only 仅作参照。改动引入的错误定位到 target，独立的其他字段问题转全文核查。\n{format}\n{numbered}\n本次改动与依赖：{view}");
+            let (extra, sources) = match restored {
+                Some(evidence) => (format!("{}\n", evidence.prompt()?), evidence.sources().cloned().collect()),
+                None => (String::new(), BTreeSet::new()),
+            };
+            let prompt = format!("{extra}核查 target 从 before 到 after 的变化是否符合固定源码，并逐项确认 affected 中依赖它的已验收段落仍然成立。read_only 仅作参照。改动引入的错误定位到 target，独立的其他字段问题转全文核查。\n{format}\n{numbered}\n本次改动与依赖：{view}");
             return Some(Self {
                 prompt,
                 targets: Some(fields),
                 snapshot: identity(material, raw).ok()?,
-                sources: BTreeSet::new(),
+                sources,
             });
         }
         let mut frozen = json!(before);
@@ -264,7 +270,7 @@ mod tests {
             receipt["_blocks"] = json!({"evidence":{"local":"local"}});
             receipt["_blocks"]["paragraphs"] =
                 article_blocks::receipts(&receipt, &before, &m).unwrap();
-            FramingReview::from_receipt(&receipt, "local", &material, &new.to_string(), None)
+            FramingReview::from_receipt(&receipt, "local", &material, &new.to_string(), None, None)
         };
         for (path, target) in [
             ("/terms/指针", "terms.指针"),
@@ -341,6 +347,7 @@ mod tests {
                 &material,
                 &compact(text).unwrap(),
                 Some(key.into()),
+                None,
             )
         };
         let review = build(&prior, &draft, "notes.42").unwrap();
@@ -399,7 +406,7 @@ mod tests {
         let raw = compact(&current).unwrap();
         vars.insert("article_draft".into(), raw.clone());
         let build = |record: &Value, local: &str, text: &str| {
-            FramingReview::from_receipt(record, local, &material, text, None)
+            FramingReview::from_receipt(record, local, &material, text, None, None)
         };
         let mut review = build(&prior, "same", &raw).unwrap();
         assert!(!review.prompt.contains("\"notes\":"));

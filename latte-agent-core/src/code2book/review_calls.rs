@@ -721,6 +721,28 @@ pub(super) async fn prefetch_named(
     Ok(())
 }
 
+// A sealed source location is a lookup hint, not evidence by itself. Replay
+// the same direct-call resolver and require the complete original set.
+pub(super) async fn restore(cwd: &Path, receipt: &Value, payload: &Value) -> Option<Supplement> {
+    let rows = receipt["_blocks"].get("review_sources")?.as_array()?;
+    // A fresh supplement resolves at most two definitions. Never truncate.
+    if rows.is_empty() || rows.len() > 2
+        || !payload["_write_inputs"].is_string()
+        || payload["_write_inputs"] != receipt["_write_inputs"]
+        || !publication::verified_blocks(receipt).ok()?
+    {
+        return None;
+    }
+    let wanted: BTreeSet<Source> = serde_json::from_value(Value::Array(rows.clone())).ok()?;
+    if wanted.len() != rows.len() || wanted.iter().any(|s| !identifier(&s.symbol)) {
+        return None;
+    }
+    let material: Material = serde_json::from_value(payload.clone()).ok()?;
+    let names = wanted.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>().join(" ");
+    let resolved = supplement(cwd, &material, &names, payload, None).await?;
+    (resolved.sources().cloned().collect::<BTreeSet<_>>() == wanted).then_some(resolved)
+}
+
 pub(super) async fn supplement(
     cwd: &Path,
     m: &Material,

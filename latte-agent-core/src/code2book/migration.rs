@@ -242,7 +242,7 @@ pub(crate) enum Seed {
 
 // A cache miss only costs a normal write. Never import seals, experiments or
 // approvals, even if both versions contain exactly the same code.
-pub(crate) fn migration_seed(
+pub(crate) async fn migration_seed(
     cwd: &Path,
     topic: &str,
     loaded: &str,
@@ -255,7 +255,8 @@ pub(crate) fn migration_seed(
     if current.as_object_mut()?.remove("_article_base")? != "absent" {
         let receipt = article_batches::prior_receipt(cwd, topic, loaded).ok()??;
         let step = wf.steps.iter().find(|step| step.id == "write")?;
-        return article_batches::review_seed(&receipt, &current, step, loaded);
+        let restored = review_calls::restore(cwd, &receipt, &current).await;
+        return article_batches::review_seed(&receipt, &current, step, loaded, restored);
     }
     if !current["experiment"].is_null() {
         return None;
@@ -390,7 +391,8 @@ mod tests {
         let topic = "new/ch/entry";
         let (_, mut current, _) = article_inputs(cwd, topic, &book, &wf).unwrap();
         current["_article_base"] = json!("absent");
-        let seed = |t: &str, p: &Value| migration_seed(cwd, t, &compact(p).unwrap(), &wf);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let seed = |t: &str, p: &Value| rt.block_on(migration_seed(cwd, t, &compact(p).unwrap(), &wf));
         assert!(
             matches!(seed(topic, &current),Some(Seed::Draft(raw)) if raw==compact(&draft).unwrap())
         );

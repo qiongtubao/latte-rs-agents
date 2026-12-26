@@ -16477,8 +16477,10 @@ async fn run_workflow_serial(
                 && step.task_text().contains("{{article_batch}}")
             {
                 use crate::code2book::MigrationSeed;
-                let seed = vars.get("material").and_then(|raw|
-                    crate::code2book::migration_seed(&ctx.cwd, topic, raw, wf));
+                let seed = match vars.get("material") {
+                    Some(raw) => crate::code2book::migration_seed(&ctx.cwd, topic, raw, wf).await,
+                    None => None,
+                };
                 match seed {
                     Some(MigrationSeed::Repair(patch)) => published_repair = Some(patch),
                     Some(MigrationSeed::Notes(prior)) => migrated_notes = Some(*prior),

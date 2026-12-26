@@ -559,6 +559,7 @@ impl PatchBinding {
 }
 
 pub(crate) struct Repair {
+    pub(super) restored_evidence: Option<String>,
     objections: article_findings::ledger::Ledger,
     sentence: Option<sentence::Edit>,
     // Exact rejected paragraphs in isolation are not enough: a sibling
@@ -965,6 +966,7 @@ impl Repair {
         let mut objections = article_findings::ledger::Ledger::default();
         objections.reject(&before, feedback);
         Ok(Some(Self {
+            restored_evidence: None,
             objections,
             sentence,
             rejected_drafts: BTreeSet::new(),
@@ -1051,8 +1053,9 @@ impl Repair {
                 .map(|terms| terms.keys().collect::<Vec<_>>()).unwrap_or_default());
             related.insert("occupied_term_names".to_owned(), &occupied);
         }
+        let extra = self.restored_evidence.as_deref().unwrap_or_default();
         format!(
-            "{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{extra}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})

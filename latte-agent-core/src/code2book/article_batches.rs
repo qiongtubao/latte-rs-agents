@@ -503,10 +503,11 @@ pub(super) fn review_seed(
     payload: &Value,
     step: &crate::workflow::WorkflowStepDef,
     loaded: &str,
+    restored: Option<review_calls::Supplement>,
 ) -> Option<migration::Seed> {
     let blocks = &receipt["_blocks"];
     let saved = blocks.get("framing")?.as_str()?;
-    if blocks.get("review_sources").is_some() {
+    if blocks.get("review_sources").is_some() && restored.is_none() {
         return None;
     }
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
@@ -518,17 +519,21 @@ pub(super) fn review_seed(
     }
     article_blocks::check_receipts(receipt, &draft, &m).ok()?;
     match article_contract::check_submission(&draft, &m) {
+        Ok(()) if restored.is_some() => None,
         Ok(()) => Some(migration::Seed::Draft(compact(&draft).ok()?)),
         Err(failure) => {
             // Patch only an intact, current publication. Changed inputs,
-            // dynamic evidence and legacy receipts use block restoration.
+            // unresolved evidence and legacy receipts use block restoration.
             if !payload["_write_inputs"].is_string()
                 || receipt["_write_inputs"] != payload["_write_inputs"]
                 || !blocks["paragraphs"]["entries"].is_object()
             {
                 return None;
             }
-            let patch = failure.published_repair(loaded, &draft)?;
+            let mut patch = failure.published_repair(loaded, &draft)?;
+            if let Some(extra) = restored {
+                patch.0.restored_evidence = Some(format!("{}\n", extra.prompt()?));
+            }
             Some(migration::Seed::Repair(Box::new(patch)))
         }
     }
@@ -1616,7 +1621,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         prior["_blocks"] = signatures(&payload, &draft, step).unwrap();
         prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
         prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
-        let seed = |receipt: &Value| review_seed(receipt, &payload, step, &loaded);
+        let seed = |receipt: &Value| review_seed(receipt, &payload, step, &loaded, None);
         let Some(migration::Seed::Repair(patch)) = seed(&prior) else {
             panic!("failed fields should produce a scoped repair");
         };
@@ -1667,7 +1672,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
         prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
         let review_seed = |receipt: &Value, payload: &Value, step| {
-            review_seed(receipt, payload, step, &payload.to_string())
+            review_seed(receipt, payload, step, &payload.to_string(), None)
         };
         let Some(migration::Seed::Draft(seed)) = review_seed(&prior, &payload, step) else {
             panic!("valid draft should proceed directly to review")
