@@ -559,6 +559,7 @@ impl PatchBinding {
 }
 
 pub(crate) struct Repair {
+    pub(super) dispatches: Vec<review_calls::dispatch::Dispatch>,
     pub(super) restored_evidence: Option<String>,
     objections: article_findings::ledger::Ledger,
     sentence: Option<sentence::Edit>,
@@ -633,6 +634,12 @@ impl Recheck {
 }
 
 impl ReviewBaseline {
+    pub(crate) fn bind_evidence(&self, vars: &HashMap<String, String>, gate: &mut article_findings::evidence::EvidenceReview) {
+        if !self.repair.dispatches.is_empty() && self.focus(vars, "").is_some() {
+            gate.dispatches.clone_from(&self.repair.dispatches);
+        }
+    }
+
     pub(crate) async fn capture(cwd: &Path, vars: &HashMap<String, String>, response: &str, prior: Option<&Self>) -> Option<Self> {
         crate::workflow::parse_verdict_field(response, "VERDICT", &["REJECT"]).ok()?;
         let mut repair = Repair::prepare(vars, response).ok()??;
@@ -643,6 +650,7 @@ impl ReviewBaseline {
         // Keep dependency locations even after older snippets leave the prompt.
         let mut sources = prior.map(|old| old.sources.clone()).unwrap_or_default();
         if let Some(extra) = &supplement {
+            repair.dispatches = extra.dispatches();
             sources.extend(extra.sources().cloned());
         }
         let mut prior_targets = BTreeSet::new();
@@ -763,6 +771,15 @@ impl ReviewBaseline {
     ) -> Result<BTreeSet<Source>, String> {
         if vars.get("material").is_some_and(|m| publication::sha256(m.as_bytes()) == self.material) {
             let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
+            // A failed patch replay can drop focus, but cannot authorize a conflicting edit.
+            for fact in &self.repair.dispatches {
+                let key = format!("terms.{}", fact.symbol);
+                if field(&draft, &key) != field(&self.repair.before, &key) {
+                    if let Some(message) = field(&draft, &key).as_str().and_then(|s| fact.conflict(&key, s)) {
+                        return Err(message);
+                    }
+                }
+            }
             let open = self.repair.retained(&draft);
             if !open.is_empty() {
                 return Err(format!("以下字段仍有被拒绝的原句，不能批准：{}", json!(open)));
@@ -944,6 +961,7 @@ impl Repair {
 
     pub(crate) fn bind_review(mut self, review: Option<&ReviewBaseline>) -> Self {
         if let Some(previous) = review.filter(|r| r.repair.base == self.base) {
+            self.dispatches.clone_from(&previous.repair.dispatches);
             self.objections.clone_from(&previous.repair.objections);
             self.revised_last_round.clone_from(&previous.repair.revised_last_round);
             self.rejected_drafts.clone_from(&previous.repair.rejected_drafts);
@@ -987,6 +1005,7 @@ impl Repair {
         let mut objections = article_findings::ledger::Ledger::default();
         objections.reject(&before, feedback);
         Ok(Some(Self {
+            dispatches: Vec::new(),
             restored_evidence: None,
             objections,
             sentence,
@@ -1292,6 +1311,14 @@ impl Repair {
                         path, code: "unresolved_finding".into(),
                         message: format!("{target} 仍保留被拒绝的原句，请修正该句并保留其他已核实的内容"),
                     });
+                }
+            }
+        }
+        for fact in &self.dispatches {
+            let target = format!("terms.{}", fact.symbol);
+            if let Some(path) = correction_path(&positions, &target) {
+                if let Some(message) = field(&next, &target).as_str().and_then(|s| fact.conflict(&target, s)) {
+                    conflicts.push(Issue { path, code: "article_patch".into(), message });
                 }
             }
         }

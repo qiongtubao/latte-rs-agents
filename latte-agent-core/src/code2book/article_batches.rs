@@ -532,6 +532,7 @@ pub(super) fn review_seed(
             }
             let mut patch = failure.published_repair(loaded, &draft)?;
             if let Some(extra) = restored {
+                patch.0.dispatches = extra.dispatches();
                 patch.0.restored_evidence = Some(format!("{}\n", extra.prompt()?));
             }
             Some(migration::Seed::Repair(Box::new(patch)))

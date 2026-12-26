@@ -4,7 +4,7 @@ use super::*;
 use argument_paths::children;
 use tree_sitter::Node;
 
-fn returned_call<'a>(stmt: Node<'a>, text: &'a str) -> Option<(&'a str, Vec<Node<'a>>)> {
+pub(super) fn returned_call<'a>(stmt: Node<'a>, text: &'a str) -> Option<(&'a str, Vec<Node<'a>>)> {
     if stmt.kind() != "return_statement" {
         return None;
     }

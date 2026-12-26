@@ -357,17 +357,21 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
 
 // A valid citation proves what the reviewer read, not what the writer
 // should change. Never treat the criticized quotation as the replacement.
-fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) -> Option<String> {
+fn proposed_text(reason: &str) -> Option<&str> {
     let (_, advice) = reason.rsplit_once("建议")?;
     // In "建议将 X 改为 Y", X is precisely what the reviewer rejects.
-    let proposal = ["改为", "改成", "替换为", "写成"]
+    ["改为", "改成", "替换为", "写成"]
         .iter()
         .filter_map(|marker| advice.rsplit_once(marker).map(|(_, tail)| tail))
         .min_by_key(|s| s.len())
         .or_else(|| {
             let text = advice.trim_start_matches(['：', ':', ' ']);
             (!["删除", "移除", "去掉"].iter().any(|verb| text.starts_with(verb))).then_some(text)
-        })?;
+        })
+}
+
+fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) -> Option<String> {
+    let proposal = proposed_text(reason)?;
     let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
     if matches!(target, "example_reason" | "introduction" | "explanation" | "recap" | "answer") {
         if let (Some(input), Some(result)) = (draft["example_input"].as_str(), draft["example_result"].as_str()) {
@@ -399,6 +403,7 @@ pub(in crate::code2book) fn repair_conflict(m: &Material, draft: &Value, raw: &s
 
 #[derive(Default)]
 pub(crate) struct EvidenceReview {
+    pub(in crate::code2book) dispatches: Vec<review_calls::dispatch::Dispatch>,
     retained: Vec<Finding>,
     rechecking: bool,
     scope_dispute: bool,
@@ -550,7 +555,12 @@ impl EvidenceReview {
                 continue;
             }
             locate_prose(&mut f, &draft);
-            if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &draft, &f.target, &f.reason)) {
+            if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &draft, &f.target, &f.reason))
+                .or_else(|| {
+                    let advice = proposed_text(&f.reason)?;
+                    self.dispatches.iter().find_map(|fact| fact.conflict(&f.target, advice))
+                })
+            {
                 self.challenge(&f);
                 missing.push(json!([f.target, reason]));
             } else if let Some(reason) = formula

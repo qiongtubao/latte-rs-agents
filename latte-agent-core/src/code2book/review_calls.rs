@@ -3,6 +3,7 @@
 use super::*;
 
 mod delegation;
+pub(super) mod dispatch;
 
 const LIMIT: usize = 4096;
 
@@ -110,6 +111,10 @@ struct Entry {
 pub(super) struct Supplement(Vec<Entry>);
 
 impl Supplement {
+    pub(super) fn dispatches(&self) -> Vec<dispatch::Dispatch> {
+        self.0.iter().filter_map(|item| dispatch::derive(&item.definition)).collect()
+    }
+
     pub(super) fn sources(&self) -> impl Iterator<Item = &Source> {
         self.0.iter().map(|item| &item.definition.source)
     }
@@ -141,6 +146,12 @@ impl Supplement {
                 rows[index]["return_delegation"] = facts.clone();
                 if compact(&rows).ok()?.len() > LIMIT {
                     rows[index].as_object_mut()?.remove("return_delegation");
+                }
+            }
+            if let Some(fact) = dispatch::derive(&item.definition) {
+                rows[index]["return_dispatch"] = json!(fact);
+                if compact(&rows).ok()?.len() > LIMIT {
+                    rows[index].as_object_mut()?.remove("return_dispatch");
                 }
             }
         }

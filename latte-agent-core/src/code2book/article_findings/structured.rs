@@ -191,10 +191,12 @@ fn decode_item(
         .next()
         .unwrap_or_default()
         .trim();
-    if matches!(
+    let optional = f.suggestion.trim_start().strip_prefix("可选")
+        .is_some_and(|s| s.trim_start().starts_with(['：', ':']));
+    if (optional || matches!(
         disposition,
         "非阻断" | "无需修改" | "无需修改，仅作核对记录"
-    ) && !reason.starts_with("[GAP] 跨行引文")
+    )) && !reason.starts_with("[GAP] 跨行引文")
     {
         if !legacy {
             return Ok(scope::conflicting_disposition(&f, target));
@@ -351,6 +353,14 @@ mod tests {
             )
             .unwrap()
         };
+        let mut gate = evidence::EvidenceReview::default();
+        let mut optional = advice.clone();
+        optional["suggestion"] = json!("可选：在词条末尾加半句");
+        let live = json!({"summary":"核对条件","findings":[optional],"advisories":[]});
+        assert!(decode_review(&live.to_string(), None).unwrap().contains(SCOPE_DISPUTE));
+        let mixed = review(json!([optional, defect]));
+        let repair = gate.assess(&vars, &mixed).unwrap().unwrap();
+        assert!(repair.contains("explanation") && !repair.contains("recap"));
         let mut gate = evidence::EvidenceReview::default();
         let only = review(json!([advice]));
         assert!(only.starts_with("VERDICT: REJECT"));
