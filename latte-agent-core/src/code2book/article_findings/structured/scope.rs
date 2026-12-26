@@ -12,7 +12,10 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn bind(vars: &HashMap<String, String>) -> Option<std::sync::Arc<Self>> {
         Some(std::sync::Arc::new(Self {
-            targets: article_repair::review_targets(vars.get("article_draft")?, vars.get("material")?),
+            targets: article_repair::review_targets(
+                vars.get("article_draft")?,
+                vars.get("material")?,
+            ),
             vars: HashMap::from([
                 ("article_draft".into(), vars.get("article_draft")?.clone()),
                 ("material".into(), vars.get("material")?.clone()),
@@ -286,16 +289,16 @@ impl Ledger {
             .into_iter()
             .map(|target| (target, catalog::scoped_options(&material, target)))
             .collect();
-        let unlocated = if self
+        let (withdraw, editable): (BTreeMap<_, _>, BTreeMap<_, _>) = self
             .open
-            .values()
-            .any(|target| target.starts_with("findings["))
-        {
-            "findings[n] 是原回执第 n 条损坏记录，只能填 0 并说明理由。重新核实的问题另列为独立的 findings。"
+            .iter()
+            .partition(|(_, target)| withdrawal_only(target, &self.read_only));
+        let restricted = if withdraw.is_empty() {
+            String::new()
         } else {
-            ""
+            format!("只读或缺少可信目标的编号和字段 {} 仅可撤销（finding=0，说明理由），不能列入 findings。其他可编辑字段的问题另列。", json!(withdraw))
         };
-        format!("{reason}\n待裁决的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。{unlocated}",json!(self.open),json!(options))
+        format!("{reason}\n{restricted}可更正的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(editable),json!(options))
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -313,20 +316,40 @@ impl Ledger {
         };
         let decisions: Vec<Resolution> =
             serde_json::from_str(raw).map_err(|_| "裁决记录格式错误")?;
-        validate(&self.open, &decisions, body)?;
+        validate(&self.open, &decisions, body, &self.read_only)?;
         Ok(body)
     }
+}
+
+fn read_only_targets(material: Option<&Value>) -> BTreeSet<String> {
+    material
+        .and_then(|m| m[READ_ONLY].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn withdrawal_only(target: &str, read_only: &BTreeSet<String>) -> bool {
+    target.starts_with("findings[") || read_only.contains(target)
 }
 
 fn validate(
     pending: &BTreeMap<String, String>,
     decisions: &[Resolution],
     body: &str,
+    read_only: &BTreeSet<String>,
 ) -> Result<(), String> {
     if pending.is_empty() || pending.len() != decisions.len() {
         return Err("裁决数量与待复核意见不一致".into());
     }
     let items = parse(body).unwrap_or_default();
+    for item in &items {
+        let target = disputed(item).map_or_else(|| item.target.clone(), |(_, field)| field);
+        if read_only.contains(&target) {
+            return Err(format!("{target} 是源码生成的只读讲解，无法原地修订。请移除此项，撤销填 0 并说明理由，可编辑字段的问题须另列。"));
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut bound = BTreeSet::new();
     for d in decisions {
@@ -364,12 +387,32 @@ pub(crate) fn parameters(material: Option<&Value>) -> Value {
             .as_array_mut()
             .expect("review schema required keys")
             .push(json!("resolutions"));
-        schema["properties"]["resolutions"] = json!({"type":"array","items":{
-            "type":"object","additionalProperties":false,"required":["id","finding","reason"],
-            "properties":{"id":{"type":"string","enum":pending.keys().collect::<Vec<_>>()},
-                "finding":{"type":"integer","description":"撤销填 0，否则填同字段问题序号，从 1 开始"},
-                "reason":{"type":"string","description":"本条裁决的依据"}}
-        }});
+        let read_only = read_only_targets(material);
+        let (restricted, editable): (Vec<_>, Vec<_>) = pending.keys().partition(|id| {
+            pending[*id]
+                .as_str()
+                .is_some_and(|target| withdrawal_only(target, &read_only))
+        });
+        let branch = |ids: Vec<&String>, finding: Value| {
+            json!({
+                "type":"object","additionalProperties":false,"required":["id","finding","reason"],
+                "properties":{"id":{"type":"string","enum":ids},"finding":finding,
+                    "reason":{"type":"string","description":"本条裁决的依据"}}
+            })
+        };
+        let normal =
+            json!({"type":"integer","description":"撤销填 0，否则填同字段问题序号，从 1 开始"});
+        let items = if restricted.is_empty() {
+            branch(editable, normal)
+        } else {
+            let only = branch(restricted, json!({"type":"integer","enum":[0]}));
+            if editable.is_empty() {
+                only
+            } else {
+                json!({"anyOf":[only, branch(editable, normal)]})
+            }
+        };
+        schema["properties"]["resolutions"] = json!({"type":"array","items":items});
     }
     schema
 }
@@ -388,23 +431,56 @@ pub(super) fn attach(
     };
     let pending = serde_json::from_value(map.clone()).map_err(|_| "待复核清单无效")?;
     let rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
-    validate(&pending, &rows, &body)?;
-    // Reject invalid operations in the submission channel, while the
-    // reviewer can still correct them without spending a workflow retry.
-    if let Some(fields) = material.and_then(|m| m[READ_ONLY].as_array()) {
-        for item in parse(&body).unwrap_or_default() {
-            let target = disputed(&item).map_or(item.target, |(_, field)| field);
-            if fields.iter().any(|f| f.as_str() == Some(target.as_str())) {
-                return Err(format!("{target} 是源码生成的只读讲解，无法原地修订。请移除此项，撤销填 0 并说明理由，可编辑字段的问题须另列。"));
-            }
-        }
-    }
+    let read_only = read_only_targets(material);
+    validate(&pending, &rows, &body, &read_only)?;
     Ok(format!("{body}{SUFFIX}{}", json!(rows)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_resolution_is_restricted_on_submit_and_replay() {
+        let mut ledger = Ledger::default();
+        ledger.open.insert("p1".into(), "notes.2".into());
+        ledger.open.insert("p2".into(), "body".into());
+        ledger.read_only.insert("notes.2".into());
+        let material = ledger
+            .material(Some(std::sync::Arc::new(json!({}))))
+            .unwrap();
+        let schema = parameters(Some(&material));
+        let branches = &schema["properties"]["resolutions"]["items"]["anyOf"];
+        assert_eq!(branches[0]["properties"]["id"]["enum"], json!(["p1"]));
+        assert_eq!(branches[0]["properties"]["finding"]["enum"], json!([0]));
+        assert_eq!(branches[1]["properties"]["id"]["enum"], json!(["p2"]));
+        let body = receipt(&[Finding {
+            target: SCOPE_DISPUTE.into(),
+            reason: format!(
+                "{MARK}{}",
+                json!({"id":"p1","target":"notes.2","outside":["@out"]})
+            ),
+        }])
+        .unwrap();
+        let rows = json!([{"id":"p1","finding":0,"reason":"只读"},{"id":"p2","finding":0,"reason":"核实无误"}]);
+        assert!(ledger
+            .split(&format!("{body}{SUFFIX}{rows}"))
+            .unwrap_err()
+            .contains("只读"));
+        assert!(attach(
+            body,
+            Some(&material),
+            Some(serde_json::from_value(rows.clone()).unwrap())
+        )
+        .unwrap_err()
+        .contains("只读"));
+        assert_eq!(
+            ledger
+                .split(&format!("VERDICT: PASS{SUFFIX}{rows}"))
+                .unwrap(),
+            "VERDICT: PASS"
+        );
+    }
 
     #[test]
     fn out_of_scope_citation_cannot_hide_a_read_only_note() {
