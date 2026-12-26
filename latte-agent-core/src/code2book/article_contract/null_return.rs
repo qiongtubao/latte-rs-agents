@@ -3,14 +3,16 @@ use super::guarded_returns::null_exit;
 use super::*;
 
 pub(super) fn prose_conflict(m: &Material, text: &str) -> Option<String> {
-    if !text.contains("NULL") {
+    if !text.contains("NULL") && !text.contains('空') {
         return None;
     }
     // Require an explicit callee in the same clause, never infer it from
     // the nearest mention in the paragraph or from a glossary definition.
     static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[^a-zA-Z0-9_.])([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\(\))?\s*返回\s*NULL")
-            .unwrap()
+        regex::Regex::new(
+            r"(?:^|[^a-zA-Z0-9_.])([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\(\))?\s*返回\s*(?:NULL|空指针|空)",
+        )
+        .unwrap()
     });
     text.split(['。', '；', ';']).find_map(|sentence| {
         let c = NAMED.captures(sentence)?;
@@ -23,7 +25,7 @@ pub(super) fn prose_conflict(m: &Material, text: &str) -> Option<String> {
 }
 
 pub(super) fn conflict(m: &Material, term: &str, meaning: &str) -> Option<String> {
-    if !meaning.contains("NULL")
+    if (!meaning.contains("NULL") && !meaning.contains('空'))
         || !identifier(term)
         || term == m.symbol
         || graph_language(&m.source_path).ok()? != "c"
@@ -39,7 +41,7 @@ pub(super) fn conflict(m: &Material, term: &str, meaning: &str) -> Option<String
     // Require an explicit diagnosis. A branch outcome, a possibility or
     // a question about failure is not an assertion about internal state.
     static DIAGNOSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"返回NULL(?:就|即)?(?:表示|意味着|说明|证明|是因为|代表)[^，,。；;]{0,20}(?:没有可用|无可用|已耗尽|不足|未初始化|不存在|分配失败|资源耗尽)").unwrap()
+        regex::Regex::new(r"返回(?:NULL|空指针|空)(?:就|即)?(?:表示|意味着|说明|证明|是因为|代表)[^，,。；;]{0,20}(?:没有可用|无可用|已耗尽|不足|未初始化|不存在|分配失败|资源耗尽)").unwrap()
     });
     if !meaning.split(['。', '；', ';']).any(|s| {
         ![
@@ -93,6 +95,23 @@ mod tests {
             "}".into(),
         ];
         m
+    }
+
+    #[test]
+    fn chinese_null_descriptions_are_bound_to_the_same_caller_guard() {
+        let m = fixture();
+        for word in ["空", "空指针"] {
+            let claim = format!("返回{word}表示没有可用的连接。");
+            assert!(conflict(&m, "choose", &claim).is_some());
+            assert!(prose_error(&m, &format!("choose {claim}")).is_some());
+        }
+        for safe in [
+            "返回空数组表示没有可用的连接。",
+            "返回空指针可能表示没有可用的连接。",
+            "返回空时调用方退出。",
+        ] {
+            assert!(conflict(&m, "choose", safe).is_none());
+        }
     }
 
     #[test]
