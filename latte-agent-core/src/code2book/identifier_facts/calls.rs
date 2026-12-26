@@ -5,14 +5,14 @@ use super::*;
 #[derive(Debug, Default)]
 pub(super) struct ByLine {
     single: BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>,
-    multiline: Vec<MultilineCall>,
+    direct: Vec<DirectCall>,
 }
 
 #[derive(Debug)]
-struct MultilineCall {
+struct DirectCall {
     span: std::ops::RangeInclusive<usize>,
     name: String,
-    arguments: Vec<Option<bool>>,
+    arguments: Vec<Option<String>>,
 }
 
 impl ByLine {
@@ -27,19 +27,19 @@ impl ByLine {
             return;
         }
         let line = start.saturating_add(name.start_position().row);
-        if node.start_position().row != node.end_position().row {
-            let end = start.saturating_add(node.end_position().row);
-            let mut cursor = args.walk();
-            let arguments = args
-                .named_children(&mut cursor)
-                .filter(|child| !child.is_extra())
-                .map(|child| raw[child.byte_range()].parse::<bool>().ok())
-                .collect();
-            self.multiline.push(MultilineCall {
-                span: line..=end,
-                name: raw[name.byte_range()].to_owned(),
-                arguments,
-            });
+        let end = start.saturating_add(node.end_position().row);
+        let mut cursor = args.walk();
+        let arguments = args
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra())
+            .map(|child| operand(child, raw))
+            .collect();
+        self.direct.push(DirectCall {
+            span: line..=end,
+            name: raw[name.byte_range()].to_owned(),
+            arguments,
+        });
+        if line != end {
             return;
         }
         let key = raw[args.byte_range()]
@@ -54,9 +54,129 @@ impl ByLine {
     }
 }
 
+// Retain syntax only. Nested calls and expressions still occupy their slot,
+// but do not establish an identity, type, or runtime value.
+fn operand(node: tree_sitter::Node<'_>, raw: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" | "true" | "false" => Some(raw[node.byte_range()].into()),
+        "pointer_expression" if &raw[node.child_by_field_name("operator")?.byte_range()] == "&" => {
+            let id = node.child_by_field_name("argument")?;
+            (id.kind() == "identifier").then(|| format!("&{}", &raw[id.byte_range()]))
+        }
+        _ => None,
+    }
+}
+
+fn ordinal(text: &str) -> Option<usize> {
+    text.parse().ok().or_else(|| {
+        "一二三四五六七八九十"
+            .chars()
+            .position(|ch| text == ch.to_string())
+            .map(|i| i + 1)
+    })
+}
+
+impl DirectCall {
+    fn unique_position(&self, value: &str) -> Option<usize> {
+        let mut positions = self
+            .arguments
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| arg.as_deref() == Some(value));
+        let (index, _) = positions.next()?;
+        positions.next().is_none().then_some(index + 1)
+    }
+}
+
+// Bind a positive assertion to a unique invocation. A note can disambiguate
+// repeated calls by its own line. Only a glossary key can imply the callee.
+pub(in crate::code2book) fn position_conflict(
+    m: &Material,
+    term: Option<&str>,
+    line: Option<usize>,
+    text: &str,
+) -> Option<String> {
+    if !text.contains('第') || !(text.contains("实参") || text.contains("参数")) {
+        return None;
+    }
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:第\s*([1-9][0-9]*)\s*行\s*)?(?:调用\s*)?",
+            r"(?:([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:的\s*)?)?",
+            r"第\s*([1-9][0-9]*|[一二三四五六七八九十])\s*个(?:实参\s*(?:是|为|传入)|参数\s*传入)\s*",
+            r"(&\s*)?([a-zA-Z_][a-zA-Z_0-9]*)\s*(的地址)?$"
+        ))
+        .unwrap()
+    });
+    static REVERSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(&?\s*[a-zA-Z_][a-zA-Z_0-9]*\s*(?:的地址)?)\s*(?:是|为)\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*\s*的\s*第\s*(?:[1-9][0-9]*|[一二三四五六七八九十])\s*个实参)$"
+        ))
+        .unwrap()
+    });
+    // Join only an explicit call-site introduction immediately followed by
+    // an ordinal. Do not borrow the nearest symbol from unrelated prose.
+    static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^((?:第\s*[1-9][0-9]*\s*行\s*)?调用\s*[a-zA-Z_][a-zA-Z_0-9]*)\s*[，,]\s*第").unwrap()
+    });
+    let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '「', '」', '“', '”', '"'])
+            || ["假设", "如果", "若", "并非", "不是", "误写", "错误"]
+                .iter()
+                .any(|w| sentence.contains(w))
+        {
+            continue;
+        }
+        let plain = sentence.replace('`', "");
+        let joined = SITE.replace(plain.trim(), "${1} 的第");
+        for (index, clause) in joined.split(['，', ',']).enumerate() {
+            let normalized = REVERSE.replace(clause.trim(), "${2}是${1}");
+            let Some(c) = CLAIM.captures(&normalized) else {
+                continue;
+            };
+            let implicit = term.filter(|_| index == 0);
+            let Some(name) = c.get(2).map(|v| v.as_str()).or(implicit) else {
+                continue;
+            };
+            let mut candidates = calls.iter().filter(|call| {
+                call.name == name
+                    && line.is_none_or(|n| call.span.contains(&n))
+                    && c.get(1).is_none_or(|n| {
+                        n.as_str().parse::<usize>().ok() == Some(*call.span.start())
+                    })
+            });
+            let Some(call) = candidates.next() else {
+                continue;
+            };
+            if candidates.next().is_some() || (c.get(4).is_some() && c.get(6).is_some()) {
+                continue;
+            }
+            let value = if c.get(4).is_some() || c.get(6).is_some() {
+                format!("&{}", &c[5])
+            } else {
+                c[5].into()
+            };
+            let Some(actual) = call.unique_position(&value) else {
+                continue;
+            };
+            if ordinal(&c[3]).is_some_and(|pos| pos != actual) {
+                return Some(format!(
+                    "{} 第 {} 行调用 {name} 时，{value} 是第 {actual} 个实参，非第 {} 个。",
+                    m.source_path,
+                    call.span.start(),
+                    &c[3]
+                ));
+            }
+        }
+    }
+    None
+}
+
 // Only check assertions about literal arguments. A variable may evaluate
 // to true at runtime; its value cannot be inferred from its position.
-fn literal_position(call: &MultilineCall, note: &str) -> Option<String> {
+fn literal_position(call: &DirectCall, note: &str) -> Option<String> {
     static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"第([1-9][0-9]*|[一二三四五六七八九十])个实参(?:是|为|传入)(?:注释(?:标明|标注)的)?(true|false)(?:[，。；,;.]|$)").unwrap()
     });
@@ -72,28 +192,18 @@ fn literal_position(call: &MultilineCall, note: &str) -> Option<String> {
         {
             continue;
         }
-        let pos = claim[1].parse::<usize>().ok().or_else(|| {
-            "一二三四五六七八九十"
-                .chars()
-                .position(|ch| claim[1].starts_with(ch))
-                .map(|i| i + 1)
-        })?;
-        let value = claim[2].parse::<bool>().ok()?;
-        let mut positions = call
-            .arguments
-            .iter()
-            .enumerate()
-            .filter(|(_, arg)| **arg == Some(value));
-        let Some((index, _)) = positions.next() else {
+        let pos = ordinal(&claim[1])?;
+        let value = &claim[2];
+        let Some(actual) = call.unique_position(value) else {
             continue;
         };
-        if positions.next().is_none() && pos != index + 1 {
+        if pos != actual {
             return Some(format!(
                 "{} 第 {} 至 {} 行调用的字面量 {value} 是第 {} 个实参，非第 {pos} 个。",
                 call.name,
                 call.span.start(),
                 call.span.end(),
-                index + 1
+                actual
             ));
         }
     }
@@ -106,9 +216,9 @@ fn literal_position(call: &MultilineCall, note: &str) -> Option<String> {
 fn multiline_conflict(m: &Material, index: &Index, line: usize, note: &str) -> Option<String> {
     let mut spans = index
         .calls
-        .multiline
+        .direct
         .iter()
-        .filter(|call| call.span.contains(&line));
+        .filter(|call| call.span.start() != call.span.end() && call.span.contains(&line));
     let call = spans.next()?;
     if spans.next().is_some() {
         return None;
@@ -226,6 +336,63 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn caller_positions_are_checked_across_text_notes_terms_and_repairs() {
+        let m = material(&["out = fetch(pair(x, y), slot,", "  /* result */ &ready);"]);
+        let bad = "fetch 的第二个实参为 &ready。";
+        for claim in [
+            bad,
+            "fetch 第 2 个实参传入 ready 的地址。",
+            "fetch 的第 2 个参数传入 &ready。",
+            "&ready 是 fetch 的第二个实参。",
+            "第 42 行调用 fetch 的第 1 个实参是 slot。",
+            "第 42 行调用 fetch，第 2 个实参传入 ready 的地址。",
+        ] {
+            let error = article_contract::prose_error(&m, claim).unwrap();
+            assert!(error.contains("fetch") && error.contains("42"), "{error}");
+        }
+        assert!(article_contract::note_error(&m, 43, bad)
+            .unwrap()
+            .contains("第 3 个实参"));
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft
+            .terms
+            .insert("fetch".into(), "第一个实参是 &ready。".into());
+        let err = article_contract::check_submission(&draft, &m).unwrap_err();
+        assert!(err.into_fields().contains(&"terms.fetch".to_owned()));
+        for safe in [
+            "fetch 的第三个实参为 &ready。",
+            "第 42 行调用 fetch，第 3 个实参传入 ready 的地址。",
+            "第 41 行调用 fetch，第 2 个实参传入 ready 的地址。",
+            "假设 fetch 的第二个实参为 &ready。",
+            "另一个函数 other 的第 2 个实参为 &ready。",
+            "fetch 的第二个实参为 &ready 吗？",
+            "fetch 的第二个实参为 &ready[index]。",
+            "fetch 的第二个实参为 ready。",
+            "fetch 的第一个参数是 slot。",
+        ] {
+            assert!(article_contract::prose_error(&m, safe).is_none(), "{safe}");
+        }
+    }
+
+    #[test]
+    fn argument_identity_needs_a_unique_site_and_operand() {
+        let m = material(&["fetch(flag, slot);", "fetch(slot, flag);"]);
+        let claim = "fetch 的第 1 个实参是 slot。";
+        assert!(article_contract::prose_error(&m, claim).is_none());
+        assert!(article_contract::note_error(&m, 42, claim).is_some());
+        assert!(article_contract::note_error(&m, 43, claim).is_none());
+        assert!(position_conflict(
+            &m,
+            Some("fetch"),
+            Some(42),
+            "转交 other，第一个实参为 slot。"
+        )
+        .is_none());
+        let repeated = material(&["fetch(slot, x, slot);"]);
+        assert!(article_contract::prose_error(&repeated, "fetch 的第 2 个实参为 slot。").is_none());
     }
 
     #[test]

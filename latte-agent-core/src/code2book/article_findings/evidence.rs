@@ -376,7 +376,10 @@ fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) ->
             }
         }
     }
-    article_contract::selection::conflict(m, replacement)
+    let term = target.strip_prefix("terms.");
+    let line = target.strip_prefix("notes.").and_then(|n| n.parse().ok());
+    identifier_facts::position_conflict(m, term, line, replacement)
+        .or_else(|| article_contract::selection::conflict(m, replacement))
         .or_else(|| article_contract::request::conflict(m, target, replacement))
         .or_else(|| article_contract::locations::conflict(m, replacement))
         .or_else(|| {
@@ -615,6 +618,16 @@ pub(crate) mod tests {
     const FACT: &str = "FIX: explanation | [FACT]「根据当前分支」「free(x);」未说明释放";
     const STYLE: &str = "FIX: recap | [STYLE] 建议换一个词";
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
+
+    #[test]
+    fn review_cannot_propose_a_contradictory_argument_position() {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code = vec!["fetch(ctx, &ready);".into()];
+        let check = |advice| proposal_conflict(&m, &Value::Null, "explanation", advice);
+        assert!(check("建议将 fetch 的第一个实参是 &ready 改为 fetch 的第二个实参是 &ready。").is_none());
+        assert!(check("建议改为 fetch 的第一个实参是 &ready。").is_some());
+        assert!(check("建议删除 fetch 的第一个实参是 &ready。").is_none());
+    }
 
     #[test]
     fn line_claims_check_only_the_reviewer_replacement() {
