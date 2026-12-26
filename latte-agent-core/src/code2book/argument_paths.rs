@@ -6,6 +6,12 @@ mod values;
 pub(super) mod references;
 use tree_sitter::{Node, Tree};
 
+pub(super) fn forwarded_position(function: Node<'_>, arg: Node<'_>, raw: &str) -> Option<usize> {
+    values::forwarded(function, arg, raw, true)
+        .or_else(|| values::forwarded(function, arg, raw, false))
+        .map(|(index, _)| index)
+}
+
 struct File {
     text: String,
     tree: Tree,
