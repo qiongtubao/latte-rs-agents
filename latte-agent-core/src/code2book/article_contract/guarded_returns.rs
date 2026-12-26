@@ -140,6 +140,11 @@ pub(in crate::code2book) fn project(m: &Material, payload: &mut Value) {
     let Some(fields) = payload.as_object_mut() else {
         return;
     };
+    fields.remove("return_dispatches");
+    let dispatches = review_calls::dispatch::material_facts(m, None);
+    if !dispatches.is_empty() {
+        fields.insert("return_dispatches".into(), json!(dispatches));
+    }
     fields.remove("guarded_returns");
     if let Some(facts) = derive(m).filter(|v| !v.is_empty()) {
         fields.insert("guarded_returns".into(), json!(facts));
