@@ -206,6 +206,40 @@ fn options(list: &[Entry], m: &Value, target: &str) -> Value {
     )
 }
 
+// Bind the target and its complete citation list in one schema branch.
+// Group fields with identical permissions, notably individual glossary keys.
+// The decoder still checks uniqueness, quote provenance and the full digest.
+pub(super) fn citation_branches(m: &Value, targets: &Value) -> Option<Value> {
+    let list = entries(m);
+    if list.iter().all(Entry::global) {
+        return None;
+    }
+    let mut groups = BTreeMap::<Vec<&str>, Vec<&str>>::new();
+    for target in targets.as_array()? {
+        let target = target.as_str()?;
+        let ids = list.iter().filter(|e| e.allows(m, target))
+            .map(|e| &e.digest[..10]).collect();
+        groups.entry(ids).or_default().push(target);
+    }
+    if groups.len() == 1 && groups.keys().next()?.len() == list.len() {
+        return None;
+    }
+    let branches = groups.into_iter().map(|(ids, fields)| {
+        // Literal quotations remain available, including multiline excerpts.
+        // Never allow a leading space to turn a handle into a quotation.
+        let pattern = if ids.is_empty() {
+            r"^\s*[^@\s]".into()
+        } else {
+            format!(r"^(?:\s*[^@\s]|(?:\s*@(?:{})\s*(?:,|$)){{1,6}}\s*$)", ids.join("|"))
+        };
+        json!({"properties":{
+            "target":{"enum":fields},
+            "evidence":{"pattern":pattern}
+        }})
+    }).collect::<Vec<_>>();
+    (!branches.is_empty()).then(|| Value::Array(branches))
+}
+
 pub(super) fn scoped_options(m: &Value, target: &str) -> Value {
     options(&entries(m), m, target)
 }

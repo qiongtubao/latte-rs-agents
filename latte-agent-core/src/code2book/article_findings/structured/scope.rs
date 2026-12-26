@@ -23,7 +23,11 @@ impl Snapshot {
     pub(crate) fn parameters(&self, material: Option<&Value>) -> Value {
         let mut schema = parameters(material);
         if let Some(targets) = &self.targets {
-            let field = &mut schema["properties"]["findings"]["items"]["properties"]["target"];
+            let item = &mut schema["properties"]["findings"]["items"];
+            if let Some(branches) = material.and_then(|m| catalog::citation_branches(m, targets)) {
+                item["anyOf"] = branches;
+            }
+            let field = &mut item["properties"]["target"];
             field["enum"] = targets.clone();
             field["description"] = json!("当前稿件可编辑字段");
         }

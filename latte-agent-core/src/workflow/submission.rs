@@ -1281,6 +1281,45 @@ mod tests {
     }
 
     #[test]
+    fn review_schema_binds_all_citations_to_the_selected_target() {
+        use crate::code2book::{article_findings::structured::scope::Snapshot, article_repair};
+        let mut vars = article_repair::tests::fixture();
+        let mut m: Value = serde_json::from_str(&vars["material"]).unwrap();
+        m["coverage"] = json!({"condition":"先清空缓存","stages":[],"observe":"检查返回值"});
+        m["article_contract"] = json!({"evidence":{
+            "terms":["coverage.condition"], "example_result":["coverage.observe"]
+        }});
+        let raw = m.to_string();
+        let prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
+        let view: Value = serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+        let ids = &view["review_evidence_ids"];
+        let first = |v: &Value| v.as_object().unwrap().keys().next().unwrap().clone();
+        let common = first(&ids["common"]);
+        let condition = first(&ids["by_target"]["terms"]);
+        let observe = first(&ids["by_target"]["example_result"]);
+        vars.insert("material".into(), raw);
+        let mut session = review_session();
+        session.review_snapshot = Snapshot::bind(&vars);
+        session.review_material = Some(Arc::new(m));
+        let validator = schema(&session.tool(false).parameters).unwrap();
+        let accepts = |target: &str, evidence: &str| validator.is_valid(&json!({
+            "summary":"核对条件","advisories":[],"findings":[{
+                "kind":"GAP","target":target,"quote":"","evidence":evidence,
+                "impact":"无法区分两个分支","suggestion":"补充条件"
+            }]
+        }));
+        for key in ["terms", "terms.指针", "example_result", "recap"] {
+            assert!(accepts(key, &common));
+            assert!(accepts(key, "if (x) return;\nfree(x);"));
+            assert!(!accepts(key, "  @0000000000"));
+            assert!(!accepts(key, &format!("{condition},{observe}")));
+            assert_eq!(accepts(key, &format!("{common}, {condition},")), key.starts_with("terms"));
+            assert_eq!(accepts(key, &format!("{observe},{common}")), key == "example_result");
+        }
+        assert!(!accepts("recap", &vec![common.as_str(); 7].join(",")));
+    }
+
+    #[test]
     fn typed_review_rechecks_scope_disputes_without_partial_edit_authority() {
         use crate::code2book::{article_findings::evidence::EvidenceReview, article_repair};
         let mut s = review_session();
