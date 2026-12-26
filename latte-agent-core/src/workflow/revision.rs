@@ -156,7 +156,8 @@ impl Candidate {
     fn can_retry_article(&self) -> bool {
         !self.allowed.is_empty() && !self.issues.is_empty() && self.issues.iter().all(|i| {
             matches!(i.code.as_str(),
-                "article_field" | "article_note" | "article_patch" | "unchanged" | "sentence")
+                "article_field" | "article_note" | "article_patch" | "unchanged" | "sentence"
+                | "unresolved_finding")
         })
     }
 

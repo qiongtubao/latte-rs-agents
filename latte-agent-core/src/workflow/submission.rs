@@ -1858,6 +1858,58 @@ mod tests {
     }
 
     #[test]
+    fn retained_review_sentence_retries_only_the_rejected_change() {
+        use crate::code2book::article_repair::{Repair, tests::fixture};
+        let mut vars = fixture();
+        let mut draft = object(&vars["article_draft"]).unwrap();
+        draft["terms"]["指针"] = json!("指针地址永远不会失效。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let feedback = r#"VERDICT: REJECT
+TARGETS: ["recap","terms.指针","answer","example_reason"]
+recap：总结不清
+terms.指针：[FACT]「指针地址永远不会失效。」「证据@@test=code:L43」影响：忽略释放。建议：核对生命周期。
+answer：答案不清
+example_reason：未说明原因"#;
+        let repair = Arc::new(Repair::prepare(&vars, feedback).unwrap().unwrap());
+        for native in [true, false] {
+            let encode = |v: &Value| {
+                if native { json!({"output":v.to_string()}).to_string() } else { v.to_string() }
+            };
+            let mut s = session("output_key='article_draft'");
+            s.article_binding = Some(repair.binding());
+            let check = repair.clone();
+            s.extra = Some(Arc::new(move |text| check.apply_checked(text).map(drop)));
+            let first = json!({"changes":[
+                {"target":"recap","value":"先判断是否返回，再核对释放条件。"},
+                {"target":"terms.指针","value":"指针地址永远不会失效。还要注意释放。"},
+                {"target":"answer","value":"条件成立时直接返回。"},
+                {"target":"example_reason","value":"条件不成立时执行释放操作。"}
+            ]});
+            let err = s.submit(&encode(&first), native).unwrap_err();
+            assert!(err.contains("仍保留被拒绝的原句"), "{err}");
+            let retry = s.retry(&err).unwrap();
+            let feedback = object(retry.lines().last().unwrap()).unwrap();
+            assert_eq!(s.article_text_path(), Some("/changes/1/value"));
+            let edits = feedback["issues"].as_array().unwrap();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(edits[0]["target"], "terms.指针");
+            // Appending a sentence cannot resolve the disputed assertion.
+            // Revalidate the merged draft without reopening its siblings.
+            let stale = json!({"changes":[{"target":"terms.指针","value":"指针地址永远不会失效。还要注意使用范围。"}]});
+            let err = s.submit(&encode(&stale), native).unwrap_err();
+            assert!(err.contains("仍保留被拒绝的原句"), "{err}");
+            let delta = json!({"changes":[{"target":"terms.指针","value":"释放后不能再通过原指针访问对象。"}]});
+            let accepted = s.submit(&encode(&delta), native).unwrap();
+            let result = object(&repair.apply(&accepted).unwrap()).unwrap();
+            assert_eq!(result["terms"]["指针"], delta["changes"][0]["value"]);
+            for index in [0, 2, 3] {
+                let row = &first["changes"][index];
+                assert_eq!(result[row["target"].as_str().unwrap()], row["value"]);
+            }
+        }
+    }
+
+    #[test]
     fn sentence_retries_only_replace_the_failed_sentence_in_a_multi_field_patch() {
         use crate::code2book::article_repair::{Repair, tests::fixture};
         let mut vars = fixture();
