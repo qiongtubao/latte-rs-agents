@@ -3643,6 +3643,9 @@ struct Material {
     calculation_steps: Vec<calculation_steps::Guide>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     callee_locals: Vec<article_contract::locations::Locals>,
+    // Already carried by the writer facts. Do not duplicate it in approval digests.
+    #[serde(default, skip_serializing)]
+    local_call_context: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -6149,6 +6152,7 @@ fn article_material(
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
+        local_call_context: Vec::new(),
         revision: book.revision.clone(),
         title: article.title.clone(),
         question: article.question.clone(),
@@ -6787,6 +6791,7 @@ fn prepare_article(
             call_facts::effects::extend(cwd, &raw, &item.source, &material, &mut calls);
             if !calls.is_empty() {
                 material.callee_locals = article_contract::locations::collect(&calls);
+                material.local_call_context = calls.clone();
                 facts.insert("local_call_context", Value::Array(calls));
             }
         }

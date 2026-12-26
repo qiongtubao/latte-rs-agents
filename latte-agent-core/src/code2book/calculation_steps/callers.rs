@@ -94,7 +94,7 @@ fn signature(m: &Material) -> Option<Signature> {
     found
 }
 
-fn exit_statement(guard: Node<'_>) -> Option<Node<'_>> {
+pub(in crate::code2book) fn exit_statement(guard: Node<'_>) -> Option<Node<'_>> {
     if guard.kind() != "if_statement" || guard.child_by_field_name("alternative").is_some() {
         return None;
     }

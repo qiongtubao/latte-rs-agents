@@ -2,6 +2,7 @@
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
 pub(super) mod locations;
+mod null_return;
 pub(super) mod request;
 pub(super) mod selection;
 
@@ -500,6 +501,7 @@ pub(super) fn check_body_prose(
                 issues.add(&format!("terms.{term}"), error);
             }
             if let Some(error) = identifier_facts::conflict(material, term)
+                .or_else(|| null_return::conflict(material, term, meaning))
                 .or_else(|| macro_evidence::conflict(material, &format!("terms.{term}"), meaning))
                 .or_else(|| article_batches::guard_conflict(material, Some(term), meaning))
                 .or_else(|| article_batches::symbol_conflict(material, meaning)) {
