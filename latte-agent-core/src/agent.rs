@@ -6555,6 +6555,7 @@ impl AgentRunner {
         // 已生成内容，让模型从截断处接着写，engine 侧累加，直到
         // finish_reason 正常收尾或达到 MAX_LENGTH_CONTINUATIONS。
         let mut length_continued: u8 = 0;
+        let mut text_review_retry = false;
         // 丢弃式恢复已用掉的重试次数（见 LENGTH_DISCARD_MAX_RETRIES）；工具轮之后清零。
         let mut length_discarded: u8 = 0;
         // 已续写确认的前缀：截断续写模式下，每轮真正的产出 =
@@ -6825,7 +6826,11 @@ impl AgentRunner {
                 }
                 // 必需工具强制（opt-in，见 force_required_tool_from_env）：只作用于这一次请求，
                 // 取出即清空——下一轮（工具结果回来之后）恢复调用方原本的 tool_choice。
-                if let Some(name) = forced_tool.take() {
+                if text_review_retry {
+                    p.tools.clear();
+                    p.tool_choice = latte_ai::models::ToolChoice::None;
+                    p.parallel_tool_calls = None;
+                } else if let Some(name) = forced_tool.take() {
                     p.tool_choice = latte_ai::models::ToolChoice::Specific(name);
                 }
                 Some(p)
@@ -7390,9 +7395,18 @@ impl AgentRunner {
                         if let Some(budget) = &self.dispatch_deadline {
                             budget.retry_in_slot();
                         }
-                        messages.push(Message::assistant_with_tool_calls(final_response.clone(),tool_calls));
-                        for call in &parsed_calls {
-                            messages.push(Message::tool_result(call.id.clone(),feedback.clone()));
+                        let fallback = match parsed_calls.as_slice() {
+                            [call] => session.text_review_retry(&call.args, &feedback),
+                            _ => None,
+                        };
+                        if let Some(request) = fallback {
+                            text_review_retry = true;
+                            messages.push(Message::user(request));
+                        } else {
+                            messages.push(Message::assistant_with_tool_calls(final_response.clone(),tool_calls));
+                            for call in &parsed_calls {
+                                messages.push(Message::tool_result(call.id.clone(),feedback.clone()));
+                            }
                         }
                         final_response.clear();
                         continuation_prefix.clear();

@@ -5,17 +5,29 @@ use super::*;
 // Initial submissions have no dispute IDs yet. Keep the draft outside the
 // evidence catalog so draft text can never be cited as source material.
 pub(crate) struct Snapshot {
+    targets: Option<Value>,
     vars: HashMap<String, String>,
 }
 
 impl Snapshot {
     pub(crate) fn bind(vars: &HashMap<String, String>) -> Option<std::sync::Arc<Self>> {
         Some(std::sync::Arc::new(Self {
+            targets: article_repair::review_targets(vars.get("article_draft")?, vars.get("material")?),
             vars: HashMap::from([
                 ("article_draft".into(), vars.get("article_draft")?.clone()),
                 ("material".into(), vars.get("material")?.clone()),
             ]),
         }))
+    }
+
+    pub(crate) fn parameters(&self, material: Option<&Value>) -> Value {
+        let mut schema = parameters(material);
+        if let Some(targets) = &self.targets {
+            let field = &mut schema["properties"]["findings"]["items"]["properties"]["target"];
+            field["enum"] = targets.clone();
+            field["description"] = json!("当前稿件可编辑字段");
+        }
+        schema
     }
 
     // Preserve siblings as unverified findings, never as patch permissions.
@@ -335,6 +347,10 @@ fn validate(
         }
     }
     Ok(())
+}
+
+pub(crate) fn resolving(material: Option<&Value>) -> bool {
+    material.is_some_and(|m| m.get(PENDING).is_some())
 }
 
 pub(crate) fn parameters(material: Option<&Value>) -> Value {

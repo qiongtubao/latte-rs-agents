@@ -481,9 +481,27 @@ impl Session {
         self.article_review
     }
 
+    // A malformed native envelope cannot safely be replayed as a tool call.
+    // Retry through the existing text decoder, preserving the bound schema.
+    pub(crate) fn text_review_retry(&self, raw: &str, feedback: &str) -> Option<String> {
+        if !self.article_review || crate::code2book::article_findings::structured::intact_envelope(raw) {
+            return None;
+        }
+        Some(json!({
+            "correction": feedback,
+            "response_format": "json_object",
+            "schema": self.parameters(),
+        }).to_string())
+    }
+
     fn parameters(&self) -> Value {
         if self.article_review {
-            return crate::code2book::article_findings::structured::scope::parameters(self.review_material.as_deref());
+            use crate::code2book::article_findings::structured::scope;
+            let material = self.review_material.as_deref();
+            return match &self.review_snapshot {
+                Some(snapshot) => snapshot.parameters(material),
+                None => scope::parameters(material),
+            };
         }
         if let Some(schema) = &self.step.output_contract.schema {
             return schema.clone();
@@ -760,10 +778,11 @@ impl Session {
                         .is_err_and(|e| e.is_syntax() || e.is_eof());
             })?;
             let text = match &self.review_snapshot {
-                Some(snapshot) => snapshot.check_initial(
-                    text, &mut self.retained_review, self.used.load(Ordering::Relaxed) < self.limit,
-                )?,
-                None => text,
+                Some(snapshot) if !structured::scope::resolving(self.review_material.as_deref()) =>
+                    snapshot.check_initial(
+                        text, &mut self.retained_review, self.used.load(Ordering::Relaxed) < self.limit,
+                    )?,
+                _ => text,
             };
             self.check(&text, false)?;
             if self.direct_verdict {
@@ -1106,6 +1125,7 @@ mod tests {
         let vars = article_repair::tests::fixture();
         for native in [true, false] {
             let mut s = review_session();
+            s.review_snapshot = crate::code2book::article_findings::structured::scope::Snapshot::bind(&vars);
             s.review_material = Some(Arc::new(serde_json::from_str(&vars["material"]).unwrap()));
             let schema = s.tool(false).parameters;
             assert_eq!(schema["properties"]["advisories"]["items"]["type"], "string");
@@ -1144,6 +1164,43 @@ mod tests {
             raw.as_object_mut().unwrap().remove("findings");
             assert!(s.submit(&raw.to_string(), native).is_err());
         }
+    }
+
+    #[test]
+    fn article_review_target_schema_tracks_the_draft_across_disputes() {
+        use crate::code2book::{article_findings::{evidence, structured::scope::Snapshot}, article_repair};
+        let (mut vars, source, _) = evidence::tests::generated_note_fixture();
+        let mut draft: Value = serde_json::from_str(&vars["article_draft"]).unwrap();
+        draft["terms"]["ptr.next"] = json!("下一个节点");
+        draft["notes"]["3"] = json!("手写的说明");
+        vars.insert("article_draft".into(), draft.to_string());
+        let shown: Value = serde_json::from_str(
+            &article_repair::separate_source_notes(&vars, &vars["article_draft"]).unwrap()
+        ).unwrap();
+        let mut s = review_session();
+        s.review_snapshot = Snapshot::bind(&vars);
+        s.review_material = Some(Arc::new(source));
+        let targets = |s: &Session| s.tool(false).parameters["properties"]["findings"]
+            ["items"]["properties"]["target"]["enum"].clone();
+        let initial = targets(&s);
+        assert_eq!(initial, shown["editable_targets"]);
+        let allowed = initial.as_array().unwrap();
+        assert!(!allowed.contains(&json!("notes.2")));
+        assert!(allowed.contains(&json!("notes.3")));
+        assert!(allowed.contains(&json!("terms.ptr.next")));
+        assert!(!allowed.contains(&json!("notes")));
+        let mut gate = evidence::EvidenceReview::for_template(&s.step.task, false);
+        let broken = json!({"summary":"核对条件","findings":[{"kind":"FACT"}]});
+        let disputed = s.submit(&broken.to_string(), true).unwrap();
+        gate.scope.observe_bound(&disputed, &vars);
+        assert!(gate.scope.pending());
+        s.review_material = gate.scope.material(s.review_material.take());
+        assert!(s.tool(false).parameters["properties"]["resolutions"].is_object());
+        assert_eq!(targets(&s), initial);
+        draft["notes"]["2"] = json!("现在是手写的讲解");
+        vars.insert("article_draft".into(), draft.to_string());
+        s.review_snapshot = Snapshot::bind(&vars);
+        assert!(targets(&s).as_array().unwrap().contains(&json!("notes.2")));
     }
 
     #[test]

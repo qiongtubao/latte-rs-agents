@@ -17655,9 +17655,8 @@ async fn run_workflow_serial(
                     // Scoped reviews submit JSON receipts. Their binder, not
                     // the model, produces the eventual control line.
                     dispatch.review_material = finding_evidence.scope.material(review_material.clone());
-                    if !finding_evidence.scope.pending() {
-                        dispatch.review_snapshot = review_snapshot.clone();
-                    }
+                    // Rechecks need the same field inventory as the first submission.
+                    dispatch.review_snapshot = review_snapshot.clone();
                     dispatch.direct_verdict = one_speaker && review_round.is_none();
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     if let Some(round) = &review_round {
@@ -24625,6 +24624,54 @@ mod contract_engine_tests {
     use crate::role::RoleTemplate;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
+
+    #[tokio::test]
+    async fn malformed_native_review_retries_as_text_without_replaying_tool_arguments() {
+        let server = wiremock::MockServer::start().await;
+        let mut first: serde_json::Value = serde_json::from_str(&openai_body("")).unwrap();
+        first["choices"][0]["finish_reason"] = serde_json::json!("tool_calls");
+        first["choices"][0]["message"] = serde_json::json!({
+            "role":"assistant","content":"","tool_calls":[
+                {"id":"broken_review","type":"function","function":{
+                    "name":"structured_output","arguments":r#"{"summary":"核对条件</summary>"#
+                }}
+            ]
+        });
+        let pass = r#"{"summary":"核对条件","findings":[],"advisories":[]}"#;
+        for body in [first.to_string(), openai_body(pass)] {
+            Mock::given(method("POST")).and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .up_to_n_times(1).expect(1).mount(&server).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = test_ctx(test_config_at(&server.uri()));
+        ctx.cwd = dir.path().to_owned();
+        let wf: WorkflowDef = toml::from_str(include_str!(
+            "../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let step = wf.steps.into_iter().find(|step| step.id == "review").unwrap();
+        let id = "wf-code2book_write_article-123";
+        let log = AnswerLog::new(&ctx.cwd, id, None, None, Default::default());
+        let mut dispatch = SpeakerDispatch::from_ctx(
+            &ctx, None, id, "review", "worker".into(), "核对条件".into(),
+            vec![], Arc::new(log), "核对".into(),
+        );
+        dispatch.max_tool_calls = Some(0);
+        dispatch.direct_verdict = true;
+        dispatch.gate_step = Some(Arc::new(step));
+        let result = run_step_speaker(dispatch).await.ok().expect("review failed");
+        assert!(result.response.starts_with("VERDICT: PASS"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let retry: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(retry["tools"].as_array().is_none_or(Vec::is_empty));
+        let messages = &retry["messages"];
+        assert!(!messages.to_string().contains("broken_review"));
+        assert!(!messages.to_string().contains("</summary>"));
+        let last = messages.as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].to_string().contains("findings"));
+    }
 
     #[tokio::test]
     async fn structured_output_corrects_in_one_dispatch_serial_and_dag() {

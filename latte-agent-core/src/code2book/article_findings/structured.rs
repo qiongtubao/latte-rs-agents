@@ -232,6 +232,10 @@ fn summary(raw: &str) -> Result<String, String> {
     Ok(parts.join(" "))
 }
 
+pub(crate) fn intact_envelope(raw: &str) -> bool {
+    raw.trim_start().starts_with('{') && serde_json::from_str::<Review<'_>>(raw).is_ok()
+}
+
 pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
     decode_payload(raw, material, false)
 }

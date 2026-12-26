@@ -25,7 +25,7 @@ fn numbered_material(raw: &str, scope: Option<&[&str]>) -> Option<Value> {
 // A reviewer must see the same line inventory as the published draft.
 // Mark ownership separately. Moving fixed lines out of notes can make
 // a fully generated excerpt appear to have no annotations at all.
-fn review_view(raw: &str, material: &str) -> Option<String> {
+fn review_inventory(raw: &str, material: &str) -> Option<Value> {
     let m: Material = decode(material).ok()?;
     let mut draft: Value = decode(raw).ok()?;
     if draft.get("read_only_source_notes").is_some() || draft.get("editable_targets").is_some() {
@@ -38,15 +38,18 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
         })
         .collect();
     let ownership = article_contract::ArticleContract::example_ownership(&m, &draft);
-    if fixed.is_empty() && ownership.input.is_none() && ownership.result.is_none() {
-        return None;
-    }
     let mut editable = Vec::new();
     for (field, value) in draft.as_object()? {
         if field == "notes" || field == "terms" {
-            editable.extend(value.as_object()?.keys()
-                .filter(|key| field != "notes" || !fixed.contains_key(*key))
-                .map(|key| format!("{field}.{key}")));
+            for (key, text) in value.as_object()? {
+                let target = format!("{field}.{key}");
+                if text.is_string() && match field.as_str() {
+                    "notes" => note_line(&target).is_some() && !fixed.contains_key(key),
+                    _ => check_targets(std::slice::from_ref(&target), &m, &draft).is_ok(),
+                } {
+                    editable.push(target);
+                }
+            }
         }
         let writable = match field.as_str() {
             "example_input" | "example_result" => ownership.source(field).is_none(),
@@ -71,7 +74,19 @@ fn review_view(raw: &str, material: &str) -> Option<String> {
     }
     draft["editable_targets"] = json!(editable);
     draft["read_only_source_notes"] = json!(fixed);
-    compact(&draft).ok()
+    Some(draft)
+}
+
+// The native schema and the text fallback use the same address inventory.
+// Keep all source text out of the tool definition.
+pub(super) fn review_targets(raw: &str, material: &str) -> Option<Value> {
+    let mut view = review_inventory(raw, material)?;
+    let targets = view["editable_targets"].take();
+    (!targets.as_array()?.is_empty()).then_some(targets)
+}
+
+fn review_view(raw: &str, material: &str) -> Option<String> {
+    compact(&review_inventory(raw, material)?).ok()
 }
 
 pub(crate) fn separate_source_notes(vars: &HashMap<String, String>, prompt: &str) -> Option<String> {
