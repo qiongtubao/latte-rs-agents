@@ -499,11 +499,11 @@ pub(super) fn check_body_prose(
     }
     // A structural glossary failure already targets the entire dictionary.
     if terms.iter().all(|(term, meaning)| !term.trim().is_empty() && article_text_error(meaning).is_none()) {
-        let fixed = article_batches::ShiftTerm::derive_for(material);
+        let fixed = article_batches::GeneratedTerms::derive_for(material);
         let dispatches = review_calls::dispatch::material_facts(material, None);
         for (term, meaning) in terms {
             if fixed.as_ref().and_then(|t| t.definition(term)).is_some_and(|s| s != meaning) {
-                issues.add(&format!("terms.{term}"), "右移位数的释义由源码生成，请保留原定义");
+                issues.add(&format!("terms.{term}"), "该术语的释义由源码生成，请保留原定义");
             }
             if let Some(error) = identifier_facts::glossary_key(material, term) {
                 issues.add(&format!("terms.{term}"), error);

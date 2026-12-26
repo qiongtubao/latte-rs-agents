@@ -350,7 +350,7 @@ pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) 
 
 fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
     if let Some(term) = key.strip_prefix("terms.") {
-        return article_batches::ShiftTerm::derive_for(m).is_some_and(|fixed| {
+        return article_batches::GeneratedTerms::derive_for(m).is_some_and(|fixed| {
             fixed.definition(term).is_some_and(|s| draft["terms"][term] == s)
         });
     }
@@ -1334,7 +1334,7 @@ impl Repair {
             });
         }
         if next["terms"] != self.before["terms"] {
-            if let Some(fixed) = article_batches::ShiftTerm::derive_for(&self.material) {
+            if let Some(fixed) = article_batches::GeneratedTerms::derive_for(&self.material) {
                 for (key, old) in self.before["terms"].as_object().into_iter().flatten() {
                     if fixed.definition(key).is_some_and(|s| old == s) && next["terms"][key] != *old {
                         return Err(format!("请保留由源码生成的术语 {key} 及释义").into());

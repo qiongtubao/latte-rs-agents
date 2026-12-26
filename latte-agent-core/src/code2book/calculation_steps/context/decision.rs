@@ -3,7 +3,7 @@
 use super::*;
 mod basis;
 mod returns;
-pub(in crate::code2book) use returns::include_returns;
+pub(in crate::code2book) use returns::{include_returns, output_term};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -665,6 +665,21 @@ mod tests {
         assert!(note.contains("返回 NULL"));
         assert!(note.contains("*ok 设为 true，再返回 item"), "{note}");
         assert_eq!(article_contract::note_error(&m, 4, &note), None);
+        let mut terms = BTreeMap::from([
+            ("ready".to_owned(), "猜测的处理结果".to_owned()),
+            ("other".to_owned(), "保持原文".to_owned()),
+        ]);
+        article_batches::GeneratedTerms::bind(&m, &mut terms);
+        assert!(terms["ready"].contains("inner") && terms["ready"].contains("*ok"));
+        assert_eq!(terms["other"], "保持原文");
+        let text = "根据当前分支判断是否提前返回";
+        let mut issues = article_repair::Failure::default();
+        article_contract::check_body_prose(&m, &terms, text, text, text, &mut issues);
+        issues.finish().unwrap();
+        terms.insert("ready".into(), "猜测的处理结果".into());
+        let mut issues = article_repair::Failure::default();
+        article_contract::check_body_prose(&m, &terms, text, text, text, &mut issues);
+        assert_eq!(issues.finish().unwrap_err().single_field(), Some("terms.ready"));
         for bad in [
             "load 总是返回非空指针。",
             "load 直接把 *ok 设为 true。",

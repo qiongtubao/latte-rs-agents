@@ -341,7 +341,7 @@ fn shift_product(m: &Material, term: Option<&str>, text: &str) -> Option<&'stati
 
 // A paired update identifies a mutable shift count, never its trajectory.
 // Bind an indexed spelling only when the complete operand matches the pinned read.
-pub(in crate::code2book) struct ShiftTerm {
+struct ShiftTerm {
     names: Vec<String>,
     meaning: String,
 }
@@ -379,7 +379,32 @@ impl ShiftTerm {
         Some(&self.meaning)
     }
 
-    pub(super) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {
+}
+
+// Bind only named terms already selected for the article. The same ownership
+// check is used for fresh batches, replay, review targets and dictionary edits.
+pub(in crate::code2book) struct GeneratedTerms {
+    shift: Option<ShiftTerm>,
+    flag: Option<(String, String)>,
+}
+
+impl GeneratedTerms {
+    pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
+        let shift = ShiftTerm::derive_for(m);
+        let flag = calculation_steps::context::output_term(m);
+        (shift.is_some() || flag.is_some()).then_some(Self { shift, flag })
+    }
+
+    pub(in crate::code2book) fn definition(&self, key: &str) -> Option<&str> {
+        if let Some((name, meaning)) = &self.flag {
+            if key.trim() == name {
+                return Some(meaning);
+            }
+        }
+        self.shift.as_ref()?.definition(key)
+    }
+
+    pub(in crate::code2book) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {
         if let Some(term) = Self::derive_for(m) {
             for (key, value) in terms {
                 if let Some(meaning) = term.definition(key) {
@@ -861,7 +886,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         draft.terms.insert(key.into(), "随补货次数调整的指数".into());
         draft.terms.insert("order[index]".into(), "逆移".into());
         draft.terms.insert("order[other]".into(), "单独说明索引".into());
-        ShiftTerm::bind(&m, &mut draft.terms);
+        GeneratedTerms::bind(&m, &mut draft.terms);
         assert!(draft.terms[key].contains("计算 count 时读取的右移位数"));
         assert_eq!(draft.terms["order[index]"], draft.terms[key]);
         assert_eq!(draft.terms["order[other]"], "单独说明索引");
@@ -871,7 +896,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert!(term.definition("order[index] 的来源").is_none());
         let first = draft.terms.clone();
         draft.terms.insert(key.into(), "随连续成功而逐次减半".into());
-        ShiftTerm::bind(&m, &mut draft.terms);
+        GeneratedTerms::bind(&m, &mut draft.terms);
         assert_eq!(first, draft.terms);
         let mut input = json!(m);
         input["calculation_origins"] = json!(m.calculation_origins);

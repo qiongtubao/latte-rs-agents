@@ -263,6 +263,24 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     }
 }
 
+// A forwarded address is not proof of what operation succeeded. Describe
+// only the observed pairs and avoid assigning business meaning to the flag.
+pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)> {
+    let d = selected(m)?;
+    let binding = d.assignment.as_ref()?;
+    let chain = &binding.null_exit;
+    let last = chain.last()?;
+    if chain.first()?.symbol != d.callee {
+        return None;
+    }
+    let alternate = last.other_exits.iter().find(|e| e.value)?;
+    let meaning = format!(
+        "布尔输出变量。{} 接收它的地址。沿已追踪的返回路径，{} 通过 *{} 写回结果。第 {} 行写入 true 后返回 {}，第 {} 行写入 false 后返回 NULL。",
+        d.callee, last.symbol, last.parameter, alternate.line, alternate.result, last.line
+    );
+    Some((d.flag.clone(), meaning))
+}
+
 pub(super) fn note(chain: &[Hop]) -> Option<String> {
     let last = chain.last()?;
     let names = chain

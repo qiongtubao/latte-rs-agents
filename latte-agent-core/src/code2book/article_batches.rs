@@ -7,7 +7,7 @@ use std::sync::Arc;
 mod calculation;
 mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
-pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula, ShiftTerm};
+pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula, GeneratedTerms};
 
 // Use the same precedence as Batch::start when validating a repair.
 pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
@@ -713,7 +713,7 @@ impl Batch {
                         self_check: draft.self_check,
                         answer: draft.answer,
                     };
-                    ShiftTerm::bind(&self.material, &mut body.terms);
+                    GeneratedTerms::bind(&self.material, &mut body.terms);
                     match body.validate(&self.material, self.example.as_ref()) {
                         Ok(()) => self.body = Some(body),
                         Err(rejection)
@@ -921,7 +921,7 @@ impl Batch {
         if self.sentence.is_none() {
             identifier_facts::bind_parameters(&self.material, &mut body.terms);
         }
-        ShiftTerm::bind(&self.material, &mut body.terms);
+        GeneratedTerms::bind(&self.material, &mut body.terms);
         self.bind_check(&mut body.self_check, &mut body.answer);
         if let Err(rejection) = body.validate(&self.material, self.example.as_ref()) {
             if self.sentence.is_none() && rejection.issues.len() == 1 && rejection.issues[0].path == "/explanation" {
@@ -1016,7 +1016,7 @@ impl Batch {
             if self.sentence.is_none() {
                 identifier_facts::bind_parameters(&self.material, &mut draft.terms);
             }
-            ShiftTerm::bind(&self.material, &mut draft.terms);
+            GeneratedTerms::bind(&self.material, &mut draft.terms);
             self.bind_check(&mut draft.self_check, &mut draft.answer);
             if let Err(failure) = article_contract::check_submission(&draft, &self.material) {
                 if failure.only_explanation() {
