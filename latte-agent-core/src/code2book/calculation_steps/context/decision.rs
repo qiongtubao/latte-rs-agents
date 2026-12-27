@@ -2,8 +2,12 @@
 //! Passing an address alone never proves that the callee writes it.
 use super::*;
 mod basis;
+pub(in crate::code2book) use claims::trim_unproven_cause;
+use returns::claims;
 mod returns;
-pub(in crate::code2book) use returns::{include_returns, operation_terms, ordered_term, output_term, qualify_output, verified_output};
+pub(in crate::code2book) use returns::{
+    include_returns, operation_terms, ordered_term, output_term, qualify_output, verified_output,
+};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -122,6 +126,9 @@ fn assignment(raw: &str, stmt: Node<'_>, args: &[Node<'_>], flag: &str) -> Optio
 
 pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
     let d = selected(m)?;
+    if let Some(reason) = claims::conflict(m, d, text) {
+        return Some(reason);
+    }
     let binding = d.assignment.as_ref()?;
     if let Some(reason) = d.basis().and_then(|basis| basis.conflict(d, text)) {
         return Some(reason);
@@ -362,6 +369,16 @@ impl Decision {
         })
     }
 
+    fn case_error(&self, plain: &str) -> Option<String> {
+        self.contradicts_case(plain).then(|| {
+            format!(
+                "标志值与第 {} 行的条件或返回路径不符。{}",
+                self.guard_line,
+                self.outcomes()
+            )
+        })
+    }
+
     // When the predicate inverts the flag, a bare "为真" after the
     // comparison has two possible antecedents with opposite outcomes.
     fn ambiguous_comparison(&self, plain: &str) -> bool {
@@ -507,12 +524,8 @@ pub(in crate::code2book) fn scope_conflict(
         {
             return Some(reason);
         }
-        if d.contradicts_case(&plain) {
-            return Some(format!(
-                "标志值与第 {} 行的条件或返回路径不符。{}",
-                d.guard_line,
-                d.outcomes()
-            ));
+        if let Some(reason) = d.case_error(&plain) {
+            return Some(reason);
         }
         if d.ambiguous_comparison(&plain) {
             return Some(format!(

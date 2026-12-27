@@ -6,7 +6,7 @@ mod decision;
 mod paths;
 mod sites;
 pub(in crate::code2book) use decision::{
-    decision_note, exercise, include_returns, operation_terms, ordered_term, output_term, prediction, scope_conflict, verified_output,
+    trim_unproven_cause, decision_note, exercise, include_returns, operation_terms, ordered_term, output_term, prediction, scope_conflict, verified_output,
 };
 pub(in crate::code2book) use paths::path_note;
 

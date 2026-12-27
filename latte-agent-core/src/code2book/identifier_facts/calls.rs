@@ -79,6 +79,24 @@ fn ordinal(text: &str) -> Option<usize> {
     })
 }
 
+// A shortened subject must also be an actual input at this exact
+// call site. A name prefix alone cannot establish participation.
+pub(in crate::code2book) fn has_input(
+    m: &Material,
+    callee: &str,
+    line: usize,
+    subject: &str,
+) -> bool {
+    let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
+    let mut matching = calls
+        .iter()
+        .filter(|c| c.name == callee && *c.span.start() == line);
+    matching
+        .next()
+        .is_some_and(|c| c.unique_position(subject).is_some())
+        && matching.next().is_none()
+}
+
 impl DirectCall {
     fn unique_position(&self, value: &str) -> Option<usize> {
         let mut positions = self

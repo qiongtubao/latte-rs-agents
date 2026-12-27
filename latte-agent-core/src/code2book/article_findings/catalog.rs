@@ -436,6 +436,76 @@ mod tests {
     }
 
     #[test]
+    fn guarded_return_does_not_prove_a_previous_operation_failed() {
+        let mut raw = output_material();
+        raw["code"][0] = json!("value = load(prepare, &ready);");
+        raw["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["position"] =
+            json!(2);
+        let m: Material = decode(&raw.to_string()).unwrap();
+        let correct = "第 43 行判断 ready == false：条件成立，于是第 43 行返回 NULL。";
+        for subject in ["prepare_data", "prepare"] {
+            let bad = correct.replace("条件成立", &format!("条件成立说明 {subject} 失败"));
+            assert!(article_contract::prose_error(&m, &bad)
+                .unwrap()
+                .contains("先前操作"));
+            let mut text = format!("先核对输入。{bad}继续。{bad}");
+            assert!(identifier_facts::restore_citations(&m, &mut text));
+            assert_eq!(text, format!("先核对输入。{correct}继续。{correct}"));
+            assert!(!identifier_facts::restore_citations(&m, &mut text));
+        }
+        let bad = correct.replace("条件成立", "条件成立说明 prepare 失败");
+        for mut safe in [
+            bad.replace("prepare", "other"),
+            bad.replace("说明", "不能说明"),
+            bad.replace("说明", "说明可能是"),
+            bad.replace("第 43 行返回", "第 44 行返回"),
+            bad.replace("== false", "!= false"),
+            format!("“{bad}”"),
+            bad.replace("。", "吗？"),
+        ] {
+            assert!(
+                !identifier_facts::restore_citations(&m, &mut safe),
+                "{safe}"
+            );
+        }
+        let no_input: Material = decode(&output_material().to_string()).unwrap();
+        assert!(!identifier_facts::restore_citations(
+            &no_input,
+            &mut bad.clone()
+        ));
+        raw["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["null_exit"][0]
+            ["prior_call"] = Value::Null;
+        let legacy: Material = decode(&raw.to_string()).unwrap();
+        assert!(!identifier_facts::restore_citations(
+            &legacy,
+            &mut bad.clone()
+        ));
+    }
+
+    #[test]
+    fn prose_checks_explicit_return_actions_against_the_current_predicate() {
+        let mut raw = output_material();
+        for (rhs, value) in [(false, "true"), (true, "false")] {
+            raw["calculation_steps"][0]["definition"]["decisions"][0]["equals"] = json!(rhs);
+            raw["code"][1] = json!(format!("if (ready == {rhs}) return NULL;"));
+            let m: Material = decode(&raw.to_string()).unwrap();
+            let bad = format!("ready 为 {value} 时，执行第 43 行。");
+            assert!(article_contract::prose_error(&m, &bad)
+                .unwrap()
+                .contains("返回路径"));
+            for safe in [
+                bad.replace("执行", "跳过"),
+                bad.replace("ready", "other_ready"),
+                bad.replace("第 43 行", "第 45 行"),
+                bad.replace("。", "吗？"),
+                format!("“{bad}”不成立。"),
+            ] {
+                assert!(article_contract::prose_error(&m, &safe).is_none(), "{safe}");
+            }
+        }
+    }
+
+    #[test]
     fn completion_does_not_determine_the_output_or_business_outcome() {
         let mut raw = output_material();
         raw["question"] = json!("load 返回后，如何用 ready 判断加载是否成功？");

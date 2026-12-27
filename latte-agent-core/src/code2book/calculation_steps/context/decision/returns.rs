@@ -54,6 +54,7 @@ fn exits(
     parameter: &str,
     first: usize,
     forwarded: Option<Node<'_>>,
+    excluded: &[std::ops::Range<usize>],
 ) -> Option<Vec<FlagExit>> {
     let mut stack = vec![body];
     let mut pairs = Vec::new();
@@ -90,6 +91,12 @@ fn exits(
                 return None;
             }
             terminal = Some(ret);
+            if excluded
+                .iter()
+                .any(|span| span.contains(&store.start_byte()))
+            {
+                continue;
+            }
             pairs.push(FlagExit {
                 line: first.checked_add(store.start_position().row)?,
                 value,
@@ -181,9 +188,86 @@ fn prior_call(
 }
 
 struct Target {
+    constants: Vec<(usize, bool)>,
     symbol: String,
     arity: usize,
     position: usize,
+}
+
+// Specialize only a direct boolean guard whose parameter occurs exactly
+// once in the body. Any mutation, alias, shadowing or second use forfeits
+// this proof. Never skip the syntax/escape checks inside a dead branch.
+fn excluded_branches(
+    body: Node<'_>,
+    params: &[Node<'_>],
+    raw: &str,
+    target: &Target,
+) -> Vec<std::ops::Range<usize>> {
+    if target.constants.is_empty() || body.has_error() {
+        return vec![];
+    }
+    let mut skipped = Vec::new();
+    for &(slot, value) in &target.constants {
+        let Some(param) = params.get(slot) else {
+            continue;
+        };
+        let Some(ty) = param.child_by_field_name("type") else {
+            continue;
+        };
+        if !matches!(&raw[ty.byte_range()], "bool" | "_Bool") {
+            continue;
+        }
+        let Some(id) = param.child_by_field_name("declarator") else {
+            continue;
+        };
+        if id.kind() != "identifier" {
+            continue;
+        }
+        let name = &raw[id.byte_range()];
+        let mut stack = vec![body];
+        let mut uses = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier" && &raw[node.byte_range()] == name {
+                uses.push(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        let [usage] = uses.as_slice() else { continue };
+        let Some(mut expr) = usage.parent() else {
+            continue;
+        };
+        let mut taken = value;
+        if expr.kind() == "unary_expression"
+            && expr
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "!")
+        {
+            taken = !taken;
+            let Some(parent) = expr.parent() else {
+                continue;
+            };
+            expr = parent;
+        }
+        if expr.kind() != "parenthesized_expression" {
+            continue;
+        }
+        let Some(branch) = expr.parent() else {
+            continue;
+        };
+        if branch.kind() != "if_statement"
+            || branch.child_by_field_name("condition") != Some(expr)
+            || branch.parent() != Some(body)
+        {
+            continue;
+        }
+        if let Some(dead) =
+            branch.child_by_field_name(if taken { "alternative" } else { "consequence" })
+        {
+            skipped.push(dead.byte_range());
+        }
+    }
+    skipped
 }
 
 fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target>)> {
@@ -253,6 +337,15 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
         (
             call,
             Some(Target {
+                constants: args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, arg)| match arg.kind() {
+                        "true" => Some((slot, true)),
+                        "false" => Some((slot, false)),
+                        _ => None,
+                    })
+                    .collect(),
                 symbol,
                 arity: args.len(),
                 position: index + 1,
@@ -261,7 +354,8 @@ fn step(def: &SupportingEvidence, target: &Target) -> Option<(Hop, Option<Target
         )
     };
     let first = def.source.start;
-    let mut other_exits = exits(body, &raw, &parameter, first, forwarded)?;
+    let excluded = excluded_branches(body, &params, &raw, target);
+    let mut other_exits = exits(body, &raw, &parameter, first, forwarded, &excluded)?;
     if next.is_none() {
         let terminal = other_exits.pop()?;
         if terminal.value || terminal.result != "NULL" {
@@ -287,6 +381,7 @@ fn trace(cwd: &Path, m: &Material) -> Option<Vec<Hop>> {
     let binding = d.assignment.as_ref()?;
     let position = binding.position;
     let mut target = Target {
+        constants: vec![],
         symbol: d.callee.clone(),
         arity: binding.arity.unwrap_or(position),
         position,
@@ -348,6 +443,7 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     }
 }
 
+pub(super) mod claims;
 mod outcome;
 use outcome::ReturnedOutput;
 pub(in crate::code2book) use outcome::{
@@ -485,11 +581,46 @@ mod tests {
         step(
             &def,
             &Target {
+                constants: vec![],
                 symbol: "load".into(),
                 arity: 1,
                 position: 1,
             },
         )
+    }
+
+    #[test]
+    fn only_constant_unmodified_boolean_guards_exclude_flag_writes() {
+        let exits = |input: &str, body: &str| {
+            let code = format!("void *load(bool *ok) {{ return read_data(ok, {input}); }}");
+            let target = check(&code).unwrap().1.unwrap();
+            let definition = SupportingEvidence {
+                source: Source {
+                    symbol: "read_data".into(),
+                    path: "read.c".into(),
+                    start: 10,
+                    end: 14,
+                    definition: None,
+                },
+                code: body.lines().map(str::to_owned).collect(),
+            };
+            let (hop, _) = step(&definition, &target).unwrap();
+            hop.other_exits
+                .into_iter()
+                .map(|e| e.line)
+                .collect::<Vec<_>>()
+        };
+        let code = "void *read_data(bool *ok, bool enabled) {\n if (!enabled) { *ok = false; return NULL; }\n if (found) { *ok = true; return item; }\n *ok = false; return NULL;\n}";
+        assert_eq!(exits("true", code), [12]);
+        assert_eq!(exits("false", code), [11, 12]);
+        assert_eq!(exits("unknown", code), [11, 12]);
+        assert_eq!(exits("false", &code.replace("!enabled", "enabled")), [12]);
+        for change in ["enabled = false;", "mutate(&enabled);", "observe(enabled);"] {
+            let changed = code.replacen("if (!enabled)", &format!("{change} if (!enabled)"), 1);
+            assert_eq!(exits("true", &changed), [11, 12]);
+        }
+        let complex = code.replace("!enabled", "!enabled || other");
+        assert_eq!(exits("true", &complex), [11, 12]);
     }
 
     #[test]

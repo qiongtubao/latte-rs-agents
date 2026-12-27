@@ -3,11 +3,18 @@
 use super::*;
 mod calls;
 mod result_flow;
-pub(super) use calls::restore_headers;
-pub(super) use calls::{check_polish_advice, verified_counts, line_conflict, note_call_conflict, position_conflict};
+pub(super) fn restore_citations(m: &Material, text: &mut String) -> bool {
+    let restored = calls::restore_headers(m, text);
+    calculation_steps::context::trim_unproven_cause(m, text) || restored
+}
+
+pub(super) use calls::{
+    check_polish_advice, has_input, line_conflict, note_call_conflict, position_conflict,
+    verified_counts,
+};
 
 pub(super) fn correct_source_citations(m: &Material, text: &mut String) -> bool {
-    let restored = restore_headers(m, text);
+    let restored = restore_citations(m, text);
     calls::correct_call_number(m, text) || restored
 }
 
