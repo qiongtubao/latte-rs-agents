@@ -1947,6 +1947,26 @@ mod tests {
     }
 
     #[test]
+    fn current_quote_routes_a_finding_only_to_its_editable_owner() {
+        let mut outline = draft();
+        let article = &mut outline["parts"][0]["chapters"][0]["articles"][0];
+        article["question"] = json!("入口委托谁执行检查？");
+        article["coverage"] = json!({"stages":["state"],"condition":"进入入口","observe":"入口路径从未检查"});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let reject = |quote| round.compile_decision(&json!({"decision":"revise",
+            "changes":[{"quote":quote,"reason":"实际经被调函数检查"}]}).to_string());
+        let bound = round.bind(&reject("路径从未检查").unwrap(), &text).unwrap();
+        assert_eq!(parse_record(&bound).unwrap().issues[0].target, "articles.page-0.coverage.observe");
+        for bad in ["入口", "过期措辞", "src/a.rs", " "] {
+            assert!(reject(bad).is_err());
+        }
+        assert!(round.compile_decision(r#"{"decision":"revise","changes":[
+            {"quote":"路径从未检查","slot":"question","reason":"冲突"}]}"#).is_err());
+    }
+
+    #[test]
     fn single_article_patch_accepts_exact_nested_or_flat_slots_only() {
         let mut outline = draft();
         outline["parts"][0]["chapters"][0]["articles"][0]["coverage"] =
@@ -3606,7 +3626,7 @@ mod tests {
         let mut value = draft();
         value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,
             "issue":{"target":"articles.page-0.title","requirement":"前篇"},"before":"旧","after":"新"},
-            {"id":2,"batch":2,"issue":{"target":"articles.page-1.question","requirement":"本篇"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-1.question","requirement":"本篇核销"},
                 "before":"旧问题","after":"新问题"}]);
         let text = value.to_string();
         let mut round = ReviewRound::new(&text, None).unwrap();
@@ -3618,7 +3638,19 @@ mod tests {
         let mut vars = Default::default();
         round.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
         let prompt = round.item_prompt(&vars).unwrap();
+        assert!(!prompt.contains("待核销问题") && !prompt.contains("本篇核销"));
+        let independent = r#"{"decision":"pass","reason":"已核对当前源码"}"#;
+        assert!(round.start_recheck(&vars, &pass(1)).is_err());
+        let (prompt, reason) = round.start_recheck(&vars, independent).unwrap().unwrap();
         assert!(prompt.contains(r#""id":1"#) && !prompt.contains(r#""id":2"#));
+        assert!(round.finish_item(independent, Some(&reason)).is_err());
+        let revised = r#"{"decision":"revise","changes":[{"slot":"question","reason":"当前问题有误"}]}"#;
+        assert!(round.start_recheck(&vars, revised).unwrap().is_none());
+        let rejected: Value = decode(&round.finish_item(revised, Some(&reason)).unwrap()).unwrap();
+        assert_eq!(rejected["status"], "revise");
+        let closed: Value = decode(&round.finish_item(&pass(1), Some(&reason)).unwrap()).unwrap();
+        assert_eq!(closed["resolutions"][0]["id"], 2);
+        assert!(closed["reason"].as_str().unwrap().contains("已核对当前源码"));
         assert!(round.compile_decision(&pass(0)).is_err());
         assert!(round.compile_decision(&pass(2)).is_err());
         let with_notes = |ids: &[usize]| json!({"decision":"pass","reason":"已核对",

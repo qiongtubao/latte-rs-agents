@@ -565,8 +565,9 @@ pub(crate) enum Decision {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ChangeRequest {
-    pub slot: String,
-    pub reason: String,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum ChangeRequest {
+    Quote { quote: String, reason: String },
+    // Compatibility with responses from the previous single-item contract.
+    Slot { slot: String, reason: String },
 }

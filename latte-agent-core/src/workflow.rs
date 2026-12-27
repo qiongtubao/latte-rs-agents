@@ -5948,6 +5948,10 @@ fn review_batch_digest(
         hash.update(&(value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
     }
+    if let Some(recheck) = vars.get("outline_item_recheck") {
+        hash.update(&(recheck.len() as u64).to_be_bytes());
+        hash.update(recheck.as_bytes());
+    }
     hash.finish().as_ref().to_vec()
 }
 
@@ -17616,6 +17620,7 @@ async fn run_workflow_serial(
                         Err(reason) => return WfOutcome::review_paused(reason),
                     }
                 }
+                let mut independent_review: Option<String> = None;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
@@ -17682,7 +17687,11 @@ async fn run_workflow_serial(
                     dispatch.gate_step = Some(Arc::new(step.clone()));
                     if let Some(round) = &review_round {
                         if round.item_prompt(&step_vars).is_some() {
-                            dispatch.unit_label = Some(format!("核验大纲文章 {} 的学习目标与源码依据。", round.targets.join(", ")));
+                            dispatch.unit_label = Some(if independent_review.is_some() {
+                                format!("核销大纲文章 {} 的历史问题。", round.targets.join(", "))
+                            } else {
+                                format!("核验大纲文章 {} 的学习目标与源码依据。", round.targets.join(", "))
+                            });
                         }
                     }
                     dispatch.prior_attempts = attempt;
@@ -18569,7 +18578,19 @@ async fn run_workflow_serial(
                     if let (Some(round), Some(draft)) = (&mut review_round, prior_outline) {
                         let item_review = round.item_prompt(&step_vars).is_some();
                         if item_review {
-                            response = match round.compile_decision(&response) {
+                            let next = if independent_review.is_none() {
+                                round.start_recheck(&step_vars, &response)
+                            } else {
+                                Ok(None)
+                            };
+                            if let Ok(Some((task, reason))) = next {
+                                // No checkpoint or clock reset until both verdicts bind.
+                                independent_review = Some(reason);
+                                full_prompt = task;
+                                prompt = full_prompt.clone();
+                                continue;
+                            }
+                            response = match next.and_then(|_| round.finish_item(&response, independent_review.as_deref())) {
                                 Ok(receipt) => receipt,
                                 Err(e) if receipt_retry.is_none() => {
                                     let Some(retry) = crate::code2book::ReviewRound::item_retry(&response) else {
@@ -18610,6 +18631,7 @@ async fn run_workflow_serial(
                                     task
                                 });
                                 prompt = full_prompt.clone();
+                                independent_review = None;
                                 receipt_retry = None;
                                 attempted_field_selection = false;
                                 retried_repair_format = false;
@@ -27360,7 +27382,7 @@ task = "check {{outline_review_focus}}"
         let original = digest(&vars, "draft", "reviewer");
         assert_ne!(original, digest(&vars, "changed", "reviewer"));
         assert_ne!(original, digest(&vars, "draft", "alternate"));
-        for key in ["outline_evidence", "outline_review_focus", "outline_review", "outline_item_prompt"] {
+        for key in ["outline_evidence", "outline_review_focus", "outline_review", "outline_item_prompt", "outline_item_recheck"] {
             let mut changed = vars.clone();
             changed.insert(key.to_owned(), "changed".into());
             assert_ne!(original, digest(&changed, "draft", "reviewer"));
