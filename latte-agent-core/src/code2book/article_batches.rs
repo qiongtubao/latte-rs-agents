@@ -498,7 +498,7 @@ fn signatures_for(
 
 // Keep the normal repair authorization checks. Only a single writable
 // prose field can skip the writer, and only after full revalidation.
-fn corrected_count(draft: &Draft, m: &Material, failure: &article_repair::Failure) -> Option<String> {
+fn corrected_call_number(draft: &Draft, m: &Material, failure: &article_repair::Failure) -> Option<String> {
     let field = failure.single_field()?;
     let mut next = draft.clone();
     let text = match field {
@@ -508,7 +508,7 @@ fn corrected_count(draft: &Draft, m: &Material, failure: &article_repair::Failur
         "example_reason" => &mut next.example_reason,
         _ => return None,
     };
-    identifier_facts::correct_site_count(m, text).then_some(())?;
+    identifier_facts::correct_call_number(m, text).then_some(())?;
     polish::check_change(draft, &next, field).ok()?;
     article_contract::check_submission(&next, m).ok()?;
     compact(&next).ok()
@@ -550,7 +550,7 @@ pub(super) fn review_seed(
             }
             let mut patch = failure.published_repair(loaded, &draft)?;
             if restored.is_none() {
-                if let Some(raw) = corrected_count(&draft, &m, &failure) {
+                if let Some(raw) = corrected_call_number(&draft, &m, &failure) {
                     return Some(migration::Seed::Corrected(raw));
                 }
             }
@@ -943,7 +943,7 @@ impl Batch {
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
         if self.sentence.is_none() {
             identifier_facts::bind_glossary(&self.material, &mut body.terms);
-            identifier_facts::correct_site_count(&self.material, &mut body.explanation);
+            identifier_facts::correct_call_number(&self.material, &mut body.explanation);
         }
         GeneratedTerms::bind(&self.material, &mut body.terms);
         calculation_steps::context::qualify_output(&self.material, "explanation", &mut body.explanation);
@@ -1042,10 +1042,10 @@ impl Batch {
             if self.sentence.is_none() {
                 identifier_facts::bind_glossary(&self.material, &mut draft.terms);
                 if self.body.is_none() {
-                    identifier_facts::correct_site_count(&self.material, &mut draft.explanation);
+                    identifier_facts::correct_call_number(&self.material, &mut draft.explanation);
                 }
-                identifier_facts::correct_site_count(&self.material, &mut draft.introduction);
-                identifier_facts::correct_site_count(&self.material, &mut draft.recap);
+                identifier_facts::correct_call_number(&self.material, &mut draft.introduction);
+                identifier_facts::correct_call_number(&self.material, &mut draft.recap);
             }
             GeneratedTerms::bind(&self.material, &mut draft.terms);
             calculation_steps::context::qualify_output(&self.material, "explanation", &mut draft.explanation);
@@ -1075,7 +1075,7 @@ impl Batch {
         let mut next = self.clone();
         if self.pending().is_empty() {
             let mut example: Example = decode(raw)?;
-            identifier_facts::correct_site_count(&self.material, &mut example.example_reason);
+            identifier_facts::correct_call_number(&self.material, &mut example.example_reason);
             self.validate_example(&example)?;
             next.example = Some(example);
         } else {
@@ -1633,7 +1633,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
-    fn verified_count_repairs_only_the_number_and_requires_fresh_review() {
+    fn verified_numeric_repairs_change_only_the_number_and_require_fresh_review() {
         let workflow: WorkflowDef = toml::from_str(include_str!(
             "../../../config/workflows/code2book_write_article.toml"
         ))
@@ -1650,31 +1650,37 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let mut loaded = payload.clone();
         loaded["_article_base"] = json!("current");
         let loaded = loaded.to_string();
-        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
-        draft.explanation = "先核对第 43 行。本段共有三处 free 调用。最后核对结果。".into();
-        let mut prior = json!(draft);
-        prior["_write_inputs"] = json!("same");
-        prior["_blocks"] = signatures(&payload, &draft, step).unwrap();
-        prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
-        prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
         let seed = |receipt: &Value| review_seed(receipt, &payload, step, &loaded, None);
-        let Some(migration::Seed::Corrected(raw)) = seed(&prior) else {
-            panic!("expected an exact count repair");
-        };
-        draft.explanation = draft.explanation.replace("三处", "一处");
-        assert_eq!(decode::<Value>(&raw).unwrap(), json!(draft));
-        for path in [
-            "/_write_inputs",
-            "/_blocks/framing",
-            "/_approval_sha256",
-            "/_blocks/paragraphs",
+        for (old, expected) in [
+            ("先核对第 43 行。本段共有三处 free 调用。最后核对结果。", "先核对第 43 行。本段共有一处 free 调用。最后核对结果。"),
+            ("第 42 行 free(x)。", "第 43 行 free(x)。"),
+            ("x 是 free 的第二个实参。", "x 是 free 的第一个实参。"),
         ] {
-            let mut changed = prior.clone();
-            *changed.pointer_mut(path).unwrap() = json!("changed");
-            assert!(seed(&changed).is_none(), "{path}");
+            let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+            draft.explanation = old.into();
+            let mut prior = json!(draft);
+            prior["_write_inputs"] = json!("same");
+            prior["_blocks"] = signatures(&payload, &draft, step).unwrap();
+            prior["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
+            prior["_blocks"]["paragraphs"] = article_blocks::receipts(&prior, &draft, &m).unwrap();
+            let Some(migration::Seed::Corrected(raw)) = seed(&prior) else {
+                panic!("expected an exact numeric repair for {old}");
+            };
+            draft.explanation = expected.into();
+            assert_eq!(decode::<Value>(&raw).unwrap(), json!(draft));
+            for path in [
+                "/_write_inputs",
+                "/_blocks/framing",
+                "/_approval_sha256",
+                "/_blocks/paragraphs",
+            ] {
+                let mut changed = prior.clone();
+                *changed.pointer_mut(path).unwrap() = json!("changed");
+                assert!(seed(&changed).is_none(), "{path}");
+            }
+            prior["_blocks"]["review_sources"] = json!([]);
+            assert!(seed(&prior).is_none());
         }
-        prior["_blocks"]["review_sources"] = json!([]);
-        assert!(seed(&prior).is_none());
     }
 
     #[test]

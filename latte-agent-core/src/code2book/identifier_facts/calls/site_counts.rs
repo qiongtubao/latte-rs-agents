@@ -155,28 +155,9 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     ))
 }
 
-// Never apply a partial fix if another count in this field still conflicts.
-// The caller must validate the assembled draft before sending it to review.
-pub(in crate::code2book) fn correct_site_count(m: &Material, text: &mut String) -> bool {
-    let Some(issue) = mismatch(m, text).filter(|issue| issue.simple) else {
-        return false;
-    };
-    let mut candidate = text.clone();
-    let replacement = if !text[issue.range.clone()].is_ascii() && issue.actual <= 10 {
-        "零一两三四五六七八九十"
-            .chars()
-            .nth(issue.actual)
-            .unwrap()
-            .to_string()
-    } else {
-        issue.actual.to_string()
-    };
-    candidate.replace_range(issue.range, &replacement);
-    if mismatch(m, &candidate).is_some() {
-        return false;
-    }
-    *text = candidate;
-    true
+pub(super) fn edit(m: &Material, text: &str) -> Option<super::numbers::Edit> {
+    let issue = mismatch(m, text).filter(|issue| issue.simple)?;
+    Some(super::numbers::Edit::new(text, issue.range, issue.actual, true))
 }
 
 // An advisory can contain several inline citations. A single unsupported

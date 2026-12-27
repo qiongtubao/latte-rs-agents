@@ -437,34 +437,13 @@ pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
     static RECORD: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"coverage\.(?:contrast\.)?observe\s*(?:记录|实测|测得)").unwrap()
     });
-    static QUOTE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"第\s*([0-9]{1,9})\s*行\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*\(([^()\n]{0,96})\)").unwrap()
-    });
     if let Some(error) = repetition_error(text) {
         return Some(error.into());
     }
     if m.experiment.is_none() && RECORD.is_match(text) {
         return Some("观察目标是预期结果，不能当作运行记录。请直接描述预期现象。".into());
     }
-    for hit in QUOTE.captures_iter(text) {
-        let line = hit[1].parse::<usize>().ok()?;
-        let mut excerpts = std::iter::once((m.start_line, &m.code))
-            .chain(m.supporting_evidence.iter().map(|e| (e.source.start, &e.code)))
-            .filter(|(start, code)| line >= *start && line - *start < code.len());
-        let Some((start, code)) = excerpts.next() else { continue };
-        let idx = line - start;
-        if excerpts.next().is_some() || code[idx].contains(&hit[2]) {
-            continue;
-        }
-        let normalize = |s: &str| s.split_whitespace().collect::<String>();
-        let expr = format!("{}({})", &hit[2], normalize(&hit[3]));
-        let mut matches = [idx.checked_sub(1), Some(idx + 1)].into_iter().flatten()
-            .filter(|&i| code.get(i).is_some_and(|s| normalize(s).starts_with(&expr)));
-        if let (Some(found), None) = (matches.next(), matches.next()) {
-            return Some(format!("第{line}行没有 {expr}，相邻的第{}行有该表达式。请核对行号或直接引用表达式。", start + found));
-        }
-    }
-    None
+    identifier_facts::line_conflict(m, text)
 }
 
 pub(super) fn check_example_prose(

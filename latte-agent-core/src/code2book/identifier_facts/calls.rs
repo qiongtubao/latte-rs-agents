@@ -169,8 +169,10 @@ fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<St
     None
 }
 
+mod numbers;
 mod site_counts;
-pub(in crate::code2book) use site_counts::{check_advisory_sites, correct_site_count};
+pub(in crate::code2book) use numbers::{correct_call_number, line_conflict};
+pub(in crate::code2book) use site_counts::check_advisory_sites;
 
 // Bind a positive assertion to a unique invocation. A note can disambiguate
 // repeated calls by its own line. Only a glossary key can imply the callee.
@@ -180,9 +182,16 @@ pub(in crate::code2book) fn position_conflict(
     line: Option<usize>,
     text: &str,
 ) -> Option<String> {
-    if let Some(reason) = site_counts::conflict(m, text) {
-        return Some(reason);
-    }
+    site_counts::conflict(m, text)
+        .or_else(|| argument_issue(m, term, line, text).map(|issue| issue.reason))
+}
+
+fn argument_issue(
+    m: &Material,
+    term: Option<&str>,
+    line: Option<usize>,
+    text: &str,
+) -> Option<numbers::Issue> {
     if !text.contains('第') || !(text.contains("实参") || text.contains("参数")) {
         return None;
     }
@@ -217,7 +226,11 @@ pub(in crate::code2book) fn position_conflict(
     let term = canonical.as_deref().or(term);
     let mut scoped = calls.iter().filter(|c| Some(c.name.as_str()) == term);
     let owner = scoped.next().filter(|_| scoped.next().is_none());
-    for sentence in text.split(['。', '；', ';', '\n']) {
+    let mut offset = 0;
+    for part in text.split_inclusive(['。', '；', ';', '\n']) {
+        let start = offset + part.len() - part.trim_start().len();
+        offset += part.len();
+        let sentence = part.trim_end_matches(['。', '；', ';', '\n']);
         if sentence.contains(['？', '?', '「', '」', '“', '”', '"'])
             || ["假设", "如果", "若", "并非", "不是", "误写", "错误"]
                 .iter()
@@ -232,7 +245,7 @@ pub(in crate::code2book) fn position_conflict(
                 .any(|w| plain.contains(w))
             {
                 if let Some(error) = output_conflict(m, call, &plain) {
-                    return Some(error);
+                    return Some(numbers::Issue::report(error));
                 }
             }
         }
@@ -271,7 +284,7 @@ pub(in crate::code2book) fn position_conflict(
                     if arg.strip_prefix('&') == Some(value.as_str())
                         || value.strip_prefix('&') == Some(arg.as_str())
                     {
-                        return Some(format!("{} 第 {} 行调用 {name} 的第 {pos} 个实参为 {arg}，请按源码区分变量和地址。",m.source_path,call.span.start()));
+                        return Some(numbers::Issue::report(format!("{} 第 {} 行调用 {name} 的第 {pos} 个实参为 {arg}，请按源码区分变量和地址。",m.source_path,call.span.start())));
                     }
                 }
             }
@@ -279,12 +292,21 @@ pub(in crate::code2book) fn position_conflict(
                 continue;
             };
             if ordinal(&c[3]).is_some_and(|pos| pos != actual) {
-                return Some(format!(
+                let reason = format!(
                     "{} 第 {} 行调用 {name} 时，{value} 是第 {actual} 个实参，非第 {} 个。",
                     m.source_path,
                     call.span.start(),
                     &c[3]
-                ));
+                );
+                let edit = if c.get(2).is_some()
+                    && !article_contract::locations::overlaps_other_file(m, *call.span.start())
+                    && !m.supporting_evidence.iter().any(|e| e.code.iter().any(|s| words(s).any(|w| w == name)))
+                {
+                    numbers::ordinal_edit(sentence.trim(), start, &c[3], actual, &joined)
+                } else {
+                    None
+                };
+                return Some(numbers::Issue { reason, edit });
             }
         }
     }
@@ -456,6 +478,67 @@ mod tests {
     }
 
     #[test]
+    fn corrections_change_only_the_bound_numeric_token() {
+        let m = material(&["fetch2(ctx, slot, &ready);", "release(slot);"]);
+        for (old, expected) in [
+            (
+                "先检查输入。 第 42 行调用 fetch2，第 2 个实参传入 ready 的地址。",
+                "先检查输入。 第 42 行调用 fetch2，第 3 个实参传入 ready 的地址。",
+            ),
+            (
+                "&ready 是 fetch2 的第二个实参。",
+                "&ready 是 fetch2 的第三个实参。",
+            ),
+            (
+                "fetch2 的第三个实参为 slot。",
+                "fetch2 的第二个实参为 slot。",
+            ),
+            (
+                "前文有 42 个对象；第 42 行 release(slot)。",
+                "前文有 42 个对象；第 43 行 release(slot)。",
+            ),
+        ] {
+            let mut text = old.to_string();
+            assert!(article_contract::prose_error(&m, old).is_some(), "{old}");
+            assert!(correct_call_number(&m, &mut text), "{old}");
+            assert_eq!(text, expected);
+            assert!(!correct_call_number(&m, &mut text));
+        }
+        for old in [
+            "第 42 行 release(slot) 是错误引用。",
+            "“第 42 行 release(slot)”是旧稿。",
+            "第 42 行 release(slot)。fetch2 的第二个实参是 &ready。",
+            "fetch2 的第三个实参是 ready。",
+            "fetch2 的第二个实参是 &ready，同时检查变量。",
+            "如果 fetch2 的第二个实参为 &ready。",
+            "fetch2 的第二个实参是 &ready 吗？",
+        ] {
+            let mut text = old.to_string();
+            assert!(!correct_call_number(&m, &mut text), "{old}");
+            assert_eq!(text, old);
+        }
+        for (code, old) in [
+            (
+                ["fetch(ctx, slot, slot);", "done();"],
+                "fetch 的第一个实参为 slot。",
+            ),
+            (
+                ["fetch(ctx, slot);", "fetch(ctx, slot);"],
+                "fetch 的第一个实参为 slot。",
+            ),
+            (["fetch(ctx);", "fetch(ctx);"], "第 42 行 fetch(ctx)。"),
+            (
+                ["done();", "log_msg(\"a b\");"],
+                "第 42 行 log_msg(\"ab\")。",
+            ),
+        ] {
+            let mut text = old.to_string();
+            assert!(!correct_call_number(&material(&code), &mut text), "{old}");
+            assert_eq!(text, old);
+        }
+    }
+
+    #[test]
     fn exact_count_patch_preserves_utf8_offsets_and_declines_ambiguous_edits() {
         let m = material(&["inspect(a);", "inspect(b);"]);
         for (old, expected) in [
@@ -473,9 +556,9 @@ mod tests {
             ),
         ] {
             let mut text = old.to_string();
-            assert!(correct_site_count(&m, &mut text), "{old}");
+            assert!(correct_call_number(&m, &mut text), "{old}");
             assert_eq!(text, expected);
-            assert!(!correct_site_count(&m, &mut text));
+            assert!(!correct_call_number(&m, &mut text));
         }
         for old in [
             "三处 inspect 在调试时检查。",
@@ -485,7 +568,7 @@ mod tests {
             "“本段共有三处 inspect”是旧说法。",
         ] {
             let mut text = old.to_string();
-            assert!(!correct_site_count(&m, &mut text), "{old}");
+            assert!(!correct_call_number(&m, &mut text), "{old}");
             assert_eq!(text, old);
         }
     }
