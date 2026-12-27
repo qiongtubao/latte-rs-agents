@@ -3653,6 +3653,10 @@ struct Material {
     // Keep derived context out of the legacy material approval digest.
     #[serde(skip)]
     callers: Vec<call_facts::Caller>,
+    // Same-file ancestors are not direct callers. Rebuild before validation
+    // and export, without changing historical material signatures.
+    #[serde(default, skip_serializing)]
+    upstream_sources: Vec<SupportingEvidence>,
     // Reconstructed from pinned calls, never supplied by a draft.
     #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
@@ -6239,6 +6243,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.shared_writes = shared.writes;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
+    m.upstream_sources = return_facts::calls::upstream(&m, &raw);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
     Ok(m)
 }
@@ -6265,6 +6270,7 @@ fn article_material(
         shared_writes: BTreeMap::new(),
         entry_writes: BTreeMap::new(),
         field_evidence: None,
+        upstream_sources: Vec::new(),
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
@@ -6838,6 +6844,9 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if !material.upstream_sources.is_empty() {
+        facts.insert("upstream_sources", json!(material.upstream_sources));
+    }
     if let Some(selection) = article_contract::selection::derive(&material) {
         facts.insert("sample_selection", json!(selection));
     }

@@ -283,7 +283,7 @@ impl<'a> ArticleContract<'a> {
             reason.push("calculation_steps");
         }
         for key in [
-            "forwarded_context", "local_call_context", "continuation", "address_calculation",
+            "upstream_sources", "forwarded_context", "local_call_context", "continuation", "address_calculation",
             "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "shared_returns", "shared_writes", "entry_writes", "field_evidence",
         ] {
             if facts.contains_key(key) {

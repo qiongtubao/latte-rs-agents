@@ -2,6 +2,7 @@
 //! unknown, never evidence that a heading is wrong.
 use super::*;
 pub(super) mod branches;
+pub(super) mod calls;
 use std::sync::LazyLock;
 use tree_sitter::Node;
 

@@ -108,12 +108,20 @@ impl Index {
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"第[ \t]*([1-9][0-9]{0,8})[ \t]*行[ \t]*(?:直接)?(执行|调用|判断|声明|赋值)?[ \t]*",
+            r"第[ \t]*([1-9][0-9]{0,8})[ \t]*行[ \t]*(?:直接)?(执行|调用|判断|判|声明|赋值)?[ \t]*",
+        )
+        .unwrap()
+    });
+    // Compare tokens only for a complete identifier / integer comparison.
+    // Expressions with strings or compound operators require exact spelling.
+    static TEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^([a-zA-Z_][a-zA-Z_0-9]*)\s*(==|!=|<=|>=|<|>)\s*(-?[0-9]+)(?:\s*为[真假](?:后.*)?)?$",
         )
         .unwrap()
     });
     static RETURN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^`?(?:return\b|(?:就|立即)?提前返回(?:[，。\s]|$)|返回[ \t]*`?(?:[-+]?\d|true\b|false\b))").unwrap()
+        regex::Regex::new(r"^`?(?:return\b|(?:就|立即)?提前返回(?:[，。\s]|$)|返回(?:退出码)?[ \t]*`?(?:[-+]?\d|true\b|false\b))").unwrap()
     });
     // A block or a definition can end on a brace. Only an explicit claim
     // about the function exiting describes execution of the return.
@@ -138,6 +146,10 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
             }
             let line = hit[1].parse::<usize>().ok()?;
             let quote = sentence[hit.get(0)?.end()..].split('，').next()?.trim();
+            let test = hit
+                .get(2)
+                .filter(|v| matches!(v.as_str(), "判" | "判断"))
+                .and_then(|_| TEST.captures(quote));
             let returning =
                 RETURN.is_match(quote) || (prefix.ends_with("函数在") && EXIT.is_match(quote));
             // Bare equations may describe a runtime state, not an assignment.
@@ -148,6 +160,7 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
                 .chain(
                     m.supporting_evidence
                         .iter()
+                        .chain(&m.upstream_sources)
                         .map(|e| (&e.source.path, &e.source.symbol, e.source.start, &e.code)),
                 )
                 .enumerate()
@@ -159,6 +172,7 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
             let terminal = returning && row > 0 && code[row].trim() == "}";
             if windows.next().is_some()
                 || (!terminal
+                    && test.is_none()
                     && (code[row].contains(quote) || !code.iter().any(|r| r.contains(quote))))
             {
                 continue;
@@ -172,6 +186,19 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
             let (target, detail) = if terminal && index.return_ends.contains(&row) {
                 (line - 1, "只有右花括号，前一条返回语句")
             } else {
+                let quote = if let Some(expected) = test {
+                    let mut matches = index.rows.keys().filter(|key| {
+                        TEST.captures(key)
+                            .is_some_and(|actual| (1..=3).all(|i| actual[i] == expected[i]))
+                    });
+                    let Some(key) = matches.next() else { continue };
+                    if matches.next().is_some() || code[row].contains(key) {
+                        continue;
+                    }
+                    key.as_str()
+                } else {
+                    quote
+                };
                 let Some(rows) = index.rows.get(quote) else {
                     continue;
                 };
@@ -190,9 +217,12 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
             }) || (path != &m.source_path
                 && target >= m.start_line
                 && target - m.start_line < m.code.len())
-                || m.supporting_evidence.iter().any(|e| {
-                    e.source.path != *path && (e.source.start..=e.source.end).contains(&target)
-                })
+                || m.supporting_evidence
+                    .iter()
+                    .chain(&m.upstream_sources)
+                    .any(|e| {
+                        e.source.path != *path && (e.source.start..=e.source.end).contains(&target)
+                    })
             {
                 continue;
             }
@@ -304,6 +334,7 @@ mod tests {
         for (claim, actual) in [
             ("第42行声明 int n = 0。", 41),
             ("第44行判断 x > 0。", 42),
+            ("第44行判 x>0 为真后继续。", 42),
             ("第41行执行 n = x + 1。", 43),
             ("第46行调用 emit(n)。", 44),
             ("第44行 return n。", 46),
@@ -319,6 +350,7 @@ mod tests {
             );
         }
         for ok in [
+            "第42行判 x>0 为真后继续。",
             "第41行执行 n = x。",
             "第44行 n = x + 1。",
             "第43行判断 x > 0？",
