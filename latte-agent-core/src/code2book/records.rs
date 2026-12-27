@@ -582,6 +582,7 @@ impl Draft {
         let survey: Survey = decode(survey)?;
         let inventory = EvidenceInventory::default();
         let mut checked = CheckedCitations::default();
+        let root = run_context::Root::pinned(cwd, &survey.revision).unwrap_or_default();
         for article in plan
             .outline
             .parts
@@ -595,6 +596,7 @@ impl Draft {
             {
                 repair_indexed_path(cwd, &survey, &inventory, &article.key, source);
             }
+            root.draft(article);
             citation_choices::normalize_plan_sources(cwd, &survey, article, &inventory, &mut checked);
         }
         planning::entry::bind(cwd, &survey, &mut plan.outline, entry)?;
@@ -868,11 +870,12 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
                 message,
             });
         };
+        let root = run_context::Root::pinned(&self.cwd, &self.survey.revision).unwrap_or_default();
         for (i, (article, detail)) in self.current().zip(details.articles).enumerate() {
             if detail.key != article.key {
                 return Err(format!("需要文章 {}，收到 {}", article.key, detail.key).into());
             }
-            let coverage: Coverage = match serde_path_to_error::deserialize(&detail.coverage) {
+            let mut coverage: Coverage = match serde_path_to_error::deserialize(&detail.coverage) {
                 Ok(c) => c,
                 Err(e) => {
                     let mut field = String::from("coverage");
@@ -920,6 +923,7 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
                     format!("{} branch 须有 coverage.contrast", article.key),
                 );
             }
+            root.experiment(&mut coverage);
             let mut filled = article.clone();
             filled.coverage = Some(coverage);
             result.push((i, filled));

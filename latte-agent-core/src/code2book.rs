@@ -32,6 +32,7 @@ mod call_facts;
 mod review_calls;
 pub(crate) mod bit_transition;
 mod argument_paths;
+mod run_context;
 mod article_contract;
 mod impact;
 mod migration;
@@ -570,6 +571,7 @@ pub(crate) fn normalize_outline_draft(
         return value.to_string();
     };
     if let Some(survey) = survey {
+        let root = run_context::Root::pinned(cwd, &survey.revision).unwrap_or_default();
         for article in draft
             .parts
             .iter_mut()
@@ -585,6 +587,7 @@ pub(crate) fn normalize_outline_draft(
             ) {
                 repair_indexed_path(cwd, &survey, evidence, &article.key, source);
             }
+            root.draft(article);
             if let Some(route) = &survey.route {
                 route.bind_experiment(article);
             }
@@ -3684,6 +3687,8 @@ struct Material {
     callers: Vec<call_facts::Caller>,
     #[serde(default, skip_serializing)]
     reachable_functions: Vec<String>,
+    #[serde(default, skip_serializing)]
+    run_root: run_context::Root,
     // Rebuilt from pinned definitions at publication and export.
     #[serde(default, skip_serializing, alias = "rust_call_arities")]
     call_signatures: BTreeMap<String, argument_paths::scope::Signature>,
@@ -5406,6 +5411,7 @@ fn experiment_errors_except<'a>(
 ) {
     let mut lines = planning::ReferenceLines::new(cwd);
     let indexed = survey.map(|s| (s, planning::indexed_definitions(s)));
+    let root = cwd.zip(survey).and_then(|(cwd, s)| run_context::Root::pinned(cwd, &s.revision)).unwrap_or_default();
     let mut experiments = BTreeMap::<_, BTreeSet<(String, String)>>::new();
     for (index, article) in articles {
         let mut report = |field: &str, reason: &str| {
@@ -5430,7 +5436,10 @@ fn experiment_errors_except<'a>(
             let mut valid = true;
             for (name, value) in [("condition", condition), ("observe", observe)] {
                 let known = survey.and_then(|s| planning::operation::diagnostics(s, &article.key));
-                if let Some(error) = checked_experiment_text(value, known) {
+                if let Some(error) = root.conflict(value) {
+                    report(&format!("{field}.{name}"), &error);
+                    valid = false;
+                } else if let Some(error) = checked_experiment_text(value, known) {
                     report(&format!("{field}.{name}"), error);
                     valid = false;
                 } else if let Some(error) = indexed.as_ref().and_then(|(s, definitions)| {
@@ -5601,6 +5610,7 @@ fn validate_outline_structure_except(
     if outline_articles(outline).take(MAX_BOOK_ARTICLES + 1).count() > MAX_BOOK_ARTICLES {
         return Err(String::from("首版每本书需要 2–24 篇文章").into());
     }
+    let root = run_context::Root::pinned(cwd, &survey.revision).unwrap_or_default();
     let mut verify = |article: &str, source: &mut Source| -> Result<(), String> {
         let key = (article.to_owned(), source.clone());
         if let Some(verified) = checked.get(&key) {
@@ -5678,6 +5688,9 @@ fn validate_outline_structure_except(
                         if !pending_reference(deferred, id, field, &reason) {
                             report(row, &format!("/{field}"), format!("文章 {id} 的 {field} {reason}"));
                         }
+                    }
+                    if let Some(error) = root.conflict(text) {
+                        report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));
                     }
                     if let Some(error) = definition_claim_error(cwd, &survey.revision, &article.source, text) {
                         report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));
@@ -6305,6 +6318,10 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         .find(|a| a.key == article_key)
         .ok_or("找不到文章")?;
     let mut m = article_material(cwd, book, chapter, article)?;
+    m.run_root = run_context::Root::pinned(cwd, &book.revision).unwrap_or_default();
+    if let Some(reason) = m.run_root.prior(article) {
+        return Err(format!("文章 {article_key} 的已保存大纲需要修订。{reason}"));
+    }
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
     m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
     let mut shared = shared_statements::Index::default();
@@ -6365,6 +6382,7 @@ fn article_material(
     Ok(Material {
         callers: Vec::new(),
         reachable_functions: Vec::new(),
+        run_root: Default::default(),
         call_signatures: BTreeMap::new(),
         argument_paths: None,
         branch_prediction: None,
@@ -6518,7 +6536,7 @@ fn check_paragraph(
         failures.add(field, reason);
     }
     if field == "self_check" {
-        if let Some(reason) = argument_paths::scope::signature_conflict(material, text) {
+        if let Some(reason) = material.run_root.conflict(text).or_else(|| argument_paths::scope::signature_conflict(material, text)) {
             failures.add(field, reason);
         }
     } else {
@@ -7133,6 +7151,7 @@ fn prepare_article(
         payload[key] = value;
     }
     payload["_write_inputs"] = json!(inputs);
+    payload["run_root"] = json!(material.run_root);
     // Validation-only evidence. Recheck old drafts without expiring unrelated approvals.
     if !material.reachable_functions.is_empty() {
         payload["reachable_functions"] = json!(material.reachable_functions);
