@@ -3,7 +3,7 @@
 //! never an assertion that the callback ran.
 use super::*;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Lesson {
     // Only during graph construction. Supplemental targets must not steal
     // ownership of calls from the lesson explaining the target itself.
@@ -348,6 +348,11 @@ pub(super) fn advance(
         return Err(format!("大纲 {id} 的源码范围或待展开队列无法重现"));
     }
     validate_lessons(&route.operation, &book.outline)?;
+    roll_volume(route, id, number);
+    Ok(())
+}
+
+fn roll_volume(route: &mut Route, id: String, number: usize) {
     let skip = usize::from(route.volume.is_some());
     for mut lesson in route.operation.drain(..).skip(skip) {
         lesson.key = format!("{id}/{}", lesson.key);
@@ -395,8 +400,10 @@ pub(super) fn advance(
         number,
         links: BTreeMap::new(),
     });
-    Ok(())
 }
+
+mod preview;
+pub(super) use preview::{Preview, preview};
 
 fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) -> Vec<Pending> {
     let mut targets = BTreeMap::new();

@@ -180,6 +180,8 @@ pub(super) struct Route {
     later_starts: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier_stop: Option<FrontierStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<operation::Preview>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -219,6 +221,8 @@ pub(super) struct SourceScope {
     later_starts: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier_stop: Option<FrontierStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<operation::Preview>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -231,7 +235,9 @@ struct Volume {
 
 impl SourceScope {
     pub(super) fn can_continue(&self) -> bool {
-        self.skipped_files == 0 && self.pending_definitions.iter().any(|d| !d.state_only)
+        self.skipped_files == 0
+            && self.pending_definitions.iter().any(|d| !d.state_only)
+            && self.continuation.as_ref().is_none_or(operation::Preview::has_next)
     }
 
     pub(super) fn from_survey(survey: &Survey) -> Option<Self> {
@@ -252,6 +258,7 @@ impl SourceScope {
             followup_start: route.followup_start,
             later_starts: route.later_starts.clone(),
             frontier_stop: route.frontier_stop,
+            continuation: route.continuation.clone(),
         })
     }
 
@@ -290,6 +297,9 @@ impl SourceScope {
                 Some(FrontierStop::NoWholeFunctionFits) => summary.push_str("剩余篇幅不足以容纳完整函数。"),
                 None => {}
             }
+        }
+        if let Some(preview) = &self.continuation {
+            preview.describe(&mut summary);
         }
         summary
     }
@@ -955,7 +965,7 @@ pub(super) fn history(cwd: &Path, revision: &str, parent: Option<&str>) -> Resul
         if !revisit && scope.pending_definitions.is_empty() {
             return Err(format!("大纲 {id} 没有待展开函数"));
         }
-        if !revisit && !scope.can_continue() {
+        if !revisit && scope.pending_definitions.iter().all(|d| d.state_only) {
             return Err(format!("大纲 {id} 仅余指针写入，缺少独立成卷所需的分支"));
         }
         next = scope.volume.as_ref().map(|v| v.parent.clone());
@@ -1232,6 +1242,9 @@ pub(super) fn discover(
             }
         }
     }
+    // The preview consumes only the private index caches after this
+    // volume's visible file inventory and dependency graph are complete.
+    route.continuation = operation::preview(&mut route, &nodes, &by_name, &mut sources);
     Ok(route)
 }
 
@@ -4319,6 +4332,7 @@ int serve(int x) { return route(x, &recover); }"#;
         let scope = SourceScope::from_survey(&survey).unwrap();
         let outline = operation_fixture(&cwd, &raw, &survey);
         println!("scope: {} {:?}", outline_articles(&outline).count(), scope.frontier_stop);
+        println!("{}", scope.summary());
         for a in outline_articles(&outline) {
             println!("{} {} {}..{}", a.key, a.source.symbol, a.source.start, a.source.end);
         }
@@ -4326,12 +4340,9 @@ int serve(int x) { return route(x, &recover); }"#;
         assert_eq!(raw, survey_pinned(&cwd, &topic).unwrap());
     }
 
-    #[test]
-    fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
-        let dir = fixture();
-        let cwd = dir.path();
-        let mut code = String::from("int step50(int x) { if(x) return 1; return 0; }\n");
-        for i in (0..50).rev() {
+    fn pin_deep_chain(cwd: &Path, end: usize) {
+        let mut code = format!("int step{end}(int x) {{ if(x) return 1; return 0; }}\n");
+        for i in (0..end).rev() {
             if i == 20 {
                 code.push_str("int relay(int x) { return step21(x); }\n");
                 code.push_str("int step20(int x) { if(x) return relay(x); return 0; }\n");
@@ -4350,6 +4361,34 @@ int serve(int x) { return route(x, &recover); }"#);
         git(cwd, &["add", "lib.c"]).unwrap();
         git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
             "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin chain"]).unwrap();
+    }
+
+    #[test]
+    fn preview_bounds_long_chains_without_publishing_synthetic_ids() {
+        let dir = fixture();
+        pin_deep_chain(dir.path(), 120);
+        let raw = survey_pinned(dir.path(), "paths=lib.c").unwrap();
+        assert!(!raw.contains("preview-"));
+        let scope = SourceScope::from_survey(&decode(&raw).unwrap()).unwrap();
+        assert!(scope.can_continue());
+        let plan = json!(scope.continuation);
+        assert_eq!(plan["stop"], "window_full");
+        let volumes = plan["volumes"].as_array().unwrap();
+        assert_eq!(volumes.len(), 3);
+        let mut seen = scope.planned_symbols.clone();
+        for v in volumes {
+            assert_eq!(v["articles"], MAX_BOOK_ARTICLES);
+            for symbol in v["symbols"].as_array().unwrap() {
+                assert!(seen.insert(symbol.as_str().unwrap().to_owned()));
+            }
+        }
+    }
+
+    #[test]
+    fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
+        let dir = fixture();
+        let cwd = dir.path();
+        pin_deep_chain(cwd, 50);
         let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
         let survey: Survey = decode(&raw).unwrap();
         let scope = SourceScope::from_survey(&survey).unwrap();
@@ -4377,6 +4416,15 @@ int serve(int x) { return route(x, &recover); }"#);
         let second = survey_pinned(cwd, "--continue first").unwrap();
         assert_eq!(second, survey_pinned(cwd, "--continue first").unwrap());
         let next = save(&second, "second");
+        let preview = &first.source_scope.as_ref().unwrap().continuation;
+        let projected = json!(preview);
+        assert_eq!(projected["volumes"].as_array().unwrap().len(), 2);
+        assert_eq!(projected["volumes"][0]["number"], 2);
+        assert_eq!(projected["volumes"][0]["articles"], outline_articles(&next.outline).count());
+        assert_eq!(projected["volumes"][0]["symbols"][0], "step21");
+        assert_eq!(projected["volumes"][1]["number"], 3);
+        assert_eq!(projected["stop"], "queue_empty");
+        assert!(!scope.planned_symbols.contains("step21"));
         assert!(next.outline.title.contains("step21"));
         let entry = outline_articles(&next.outline).next().unwrap();
         assert!(entry.question.contains("relay"));
@@ -4390,10 +4438,16 @@ int serve(int x) { return route(x, &recover); }"#);
         assert!(!scope.planned_symbols.contains("step19"));
         let third = survey_pinned(cwd, "--continue second").unwrap();
         let last = save(&third, "third").source_scope.unwrap();
+        assert_eq!(json!(scope.continuation)["volumes"][0], projected["volumes"][1]);
+        assert!(last.continuation.is_none());
         assert_eq!(last.volume.unwrap().number, 3);
         assert!(last.planned_symbols.contains("step50"));
         assert!(survey_pinned(cwd, "--continue third").unwrap_err().contains("没有待展开"));
         assert_eq!(raw, survey_pinned(cwd, "paths=lib.c").unwrap());
+        let mut forged = json!(&first);
+        forged["source_scope"]["continuation"]["volumes"][0]["symbols"][0] = json!("invented");
+        atomic_write(cwd, &book_store("first"), &encode(&forged).unwrap()).unwrap();
+        assert_eq!(survey_pinned(cwd, "--continue first").unwrap(), second);
         first.source_scope.as_mut().unwrap().pending_definitions[0].start += 1;
         atomic_write(cwd, &book_store("first"), &encode(&first).unwrap()).unwrap();
         assert!(survey_pinned(cwd, "--continue second").unwrap_err().contains("无法重现"));
