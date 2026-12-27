@@ -9,6 +9,10 @@ pub(super) struct Call {
     requires: Outcomes,
     callee: String,
     returns: bool,
+    // Required outcomes alone do not prove that taking a branch
+    // necessarily reaches its return. Older receipts have no such proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_guard: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +31,10 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     if guide.function != m.symbol {
         return None;
     }
-    let call = guide.definition.as_ref()?.paths.get(&line)?;
+    let paths = &guide.definition.as_ref()?.paths;
+    let Some(call) = paths.get(&line) else {
+        return guard_note(m, paths, line);
+    };
     let history = call
         .requires
         .iter()
@@ -50,6 +57,48 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
         "执行到本行之前，{history}。{site}调用 {}{args}{exit}。",
         call.callee
     ))
+}
+
+fn guard_note(m: &Material, paths: &BTreeMap<usize, Call>, guard: usize) -> Option<String> {
+    let (&line, exit) = paths
+        .iter()
+        .find(|(_, call)| call.direct_guard == Some(guard))?;
+    if !exit.returns || exit.requires.get(&guard) != Some(&true) || line <= guard {
+        return None;
+    }
+    let row = m.code.get(guard.checked_sub(m.start_line)?)?.trim();
+    let condition = m
+        .calculation_steps
+        .first()?
+        .steps
+        .iter()
+        .find(|step| step.line == line)?
+        .when
+        .last()?;
+    // The innermost predicate on the return must be this very guard.
+    if row.strip_prefix("if")?.trim_end_matches('{').trim() != condition {
+        return None;
+    }
+    let condition = condition.strip_prefix('(')?.strip_suffix(')')?;
+    let span = match exit.end {
+        Some(end) => format!("第 {line} 至 {end} 行"),
+        None => format!("第 {line} 行"),
+    };
+    let mut note = format!(
+        "若 {condition} 成立，{span}调用 {} 并直接返回其结果。",
+        exit.callee
+    );
+    // Opposite requirements prove exclusion, not execution on the other path.
+    if let Some((next, call)) = paths
+        .range(line..)
+        .find(|(_, call)| call.requires.get(&guard) == Some(&false))
+    {
+        note.push_str(&format!(
+            "这条返回路径不会执行第 {next} 行的 {} 调用。",
+            call.callee
+        ));
+    }
+    Some(note)
 }
 
 // Bind an explicit argument claim to one exact pinned call span. Do not
@@ -245,10 +294,11 @@ impl Scan<'_> {
             "return_statement" | "expression_statement" => {
                 let returns = n.kind() == "return_statement";
                 let line = n.start_position().row + 1;
+                let direct_guard = if returns { self.direct_guard(n) } else { None };
                 if self.calls.len() < 8
                     && line >= self.source.start
                     && n.end_position().row < self.source.end
-                    && facts.values().any(|taken| !taken)
+                    && (direct_guard.is_some() || facts.values().any(|taken| !taken))
                 {
                     if let Some((callee, arguments)) = self.direct_call(n) {
                         let end = n.end_position().row + 1;
@@ -258,6 +308,7 @@ impl Scan<'_> {
                                 requires: facts.clone(),
                                 callee,
                                 returns,
+                                direct_guard,
                                 end: (end > line).then_some(end),
                                 arguments,
                             },
@@ -279,6 +330,25 @@ impl Scan<'_> {
             _ => return Err(()),
         }
         Ok(Some(facts))
+    }
+
+    fn direct_guard(&self, exit: Node<'_>) -> Option<usize> {
+        let parent = exit.parent()?;
+        let guard = if parent.kind() == "compound_statement" {
+            parent.parent()?
+        } else {
+            parent
+        };
+        let line = guard.start_position().row + 1;
+        if line < self.source.start
+            || guard.end_position().row >= self.source.end
+            || !self.isolated(guard)
+            || calculation_steps::callers::exit_statement(guard)? != exit
+        {
+            return None;
+        }
+        let condition = fragment(self.raw, guard.child_by_field_name("condition")?)?;
+        (condition.len() <= 120 && !condition.contains(['"', '\''])).then_some(line)
     }
 
     fn isolated(&self, n: Node<'_>) -> bool {
@@ -400,6 +470,58 @@ mod tests {
             format!("读取参数。{good}结束。")
         );
         assert!(exits::excluded(&material(&raw.replace("if (bad)", "while (bad)")), 10).is_none());
+    }
+
+    #[test]
+    fn direct_return_guard_owns_only_proven_branch_effects() {
+        let raw = "int choose(int n) {
+ int value = n;
+ if (unlikely(disabled(n))) {
+  /* fallback */
+  return alternate(
+   value);
+ }
+ clean(n);
+ return value;
+}";
+        let m = material(raw);
+        let note = review_calls::call_note(&m, 3).unwrap();
+        for part in [
+            "disabled(n)",
+            "第 5 至 6 行",
+            "alternate",
+            "直接返回",
+            "第 8 行",
+            "clean",
+        ] {
+            assert!(note.contains(part), "{note}");
+        }
+        assert_eq!(article_contract::note_error(&m, 3, &note), None);
+        assert!(article_contract::ArticleContract::fixed_note(
+            &m,
+            3,
+            &json!(note)
+        ));
+        let mut stale = material(raw);
+        stale.code[0] = " if (other(n)) {".into();
+        assert!(path_note(&stale, 3).is_none());
+        let mut legacy = json!(m);
+        legacy["calculation_steps"][0]["definition"]["paths"]["5"]
+            .as_object_mut()
+            .unwrap()
+            .remove("direct_guard");
+        let legacy: Material = decode(&legacy.to_string()).unwrap();
+        assert!(path_note(&legacy, 3).is_none());
+        assert!(path_note(&legacy, 5).is_some());
+        for other in [
+            raw.replace("/* fallback */", "if (value)"),
+            raw.replace("/* fallback */", "log(n);"),
+            raw.replace("return alternate", "return 1 + alternate"),
+            raw.replace("}\n clean", "} else { log(n); }\n clean"),
+            raw.replace("clean(n);", "while (n) n--;"),
+        ] {
+            assert!(path_note(&material(&other), 3).is_none(), "{other}");
+        }
     }
 
     #[test]
