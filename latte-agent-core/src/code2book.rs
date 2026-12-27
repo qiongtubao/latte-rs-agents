@@ -5699,7 +5699,8 @@ fn validate_outline_structure_except(
                 article_keys.insert(id);
                 let mut seen = HashSet::new();
                 let mut check = |field: &str, label: &str, source: &mut Source| {
-                    if !seen.insert((source.path.clone(), source.start, source.end)) {
+                    // Distinct pinned definitions may share one physical line.
+                    if !seen.insert((source.path.clone(), source.symbol.clone(), source.start, source.end)) {
                         report(row, field, format!("文章 {id} 重复引用同一行段"));
                     }
                     if let Err(error) = verify(id, source) {

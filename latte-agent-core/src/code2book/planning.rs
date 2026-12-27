@@ -2670,6 +2670,25 @@ impl OutlineReview {
             return repair.apply(cwd, draft, raw, &patch, inventory, evidence).ok();
         }
         let gaps = self.gap_repair.as_ref()?;
+        // A single missing definition with one authorized owner needs no
+        // model rewrite. Verify the pinned edge and use the normal patch gate.
+        if let (1, 1, Some(Gap::Definition(name))) =
+            (gaps.issues.len(), gaps.source_edits.len(), gaps.issues.first())
+        {
+            let survey: Survey = decode(raw).ok()?;
+            let outline: Outline = decode(draft).ok()?;
+            let key = gaps.source_edits.first()?;
+            let article = outline_articles(&outline).find(|a| a.key == *key)?;
+            if article.supporting_sources.len() >= MAX_SUPPORTING_SOURCES {
+                return None;
+            }
+            let extra = verified_callee(cwd, &survey, article, name, 1, None)?;
+            if extra.path != article.source.path {
+                return None;
+            }
+            let patch = json!({"articles":[{"key":key,"add_sources":[extra]}]}).to_string();
+            return self.apply(cwd, draft, raw, &patch, inventory, evidence).ok();
+        }
         if gaps.issues.is_empty() || !gaps.issues.iter().all(|g| matches!(g, Gap::Contrast(..) | Gap::Call(..))) {
             return None;
         }
@@ -7663,6 +7682,36 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         a.supporting_sources.push(next);
         assert!(external_call(dir.path(), &s, &a, request).is_none());
         assert!(requested_call(&s, &a, "核对 step1 → step2").is_none());
+    }
+
+    #[tokio::test]
+    async fn single_missing_definition_is_attached_to_the_verified_caller() {
+        let dir = fixture();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("f0.rs"), "fn main() { done(); } fn done() {}").unwrap();
+        git(cwd, &["add", "f0.rs"]).unwrap();
+        git(cwd, &["-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin call"]).unwrap();
+        let mut s: Survey = decode(&survey(cwd, "").await.unwrap()).unwrap();
+        s.route.as_mut().unwrap().groups.clear();
+        let mut first = article("open", 0, &["entry", "branch"]);
+        first["question"] = json!("main 如何调用 done？");
+        first["coverage"]["contrast"] = json!({"condition":"更改输入","observe":"核对结果"});
+        let draft = json!({"title":"跟踪 done","promise":"跟踪 main 的流程",
+            "parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
+            "articles":[first,article("finish",9,&["state","result"])]}]}]}).to_string();
+        let repair = |s: &Survey| {
+            let raw = compact(s).unwrap();
+            let status = verdict(check(s, &decode(&draft).unwrap()));
+            gap_review(&draft, &raw, &status)?.fixed_branch_repair(cwd, &draft, &raw, &Default::default(), None)
+        };
+        let fixed: Outline = decode(&repair(&s).unwrap()).unwrap();
+        let extra = &fixed.parts[0].chapters[0].articles[0].supporting_sources;
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].symbol, "done");
+        check(&s, &fixed).unwrap();
+        s.files.get_mut("f0.rs").unwrap()["result"]["definitions"][0]["calls"] = json!([]);
+        assert!(repair(&s).is_none());
     }
 
     #[tokio::test]
