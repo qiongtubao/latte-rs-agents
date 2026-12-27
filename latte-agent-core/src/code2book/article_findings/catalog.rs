@@ -9,6 +9,7 @@ struct Entry {
     label: String,
     digest: String,
     call_lines: Option<std::ops::RangeInclusive<u64>>,
+    generated_targets: Vec<String>,
 }
 
 // Keep legacy start-line bindings. Extend them only with a matching
@@ -58,6 +59,27 @@ pub(in crate::code2book) fn call_lines(
     Some(line..=end)
 }
 
+// Rebuild the dependency from the same material used by the generator.
+// Never trust projected review IDs or a target list supplied in the draft.
+fn calculation_targets(m: &Value) -> Vec<String> {
+    if m["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["null_exit"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+    {
+        return Vec::new();
+    }
+    Material::deserialize(m)
+        .map(|material| article_batches::GeneratedTerms::calculation_targets(&material))
+        .unwrap_or_default()
+}
+
+pub(super) fn term_calculation<'a>(m: &'a Value, target: &str) -> Option<&'a Value> {
+    calculation_targets(m)
+        .iter()
+        .any(|key| key == target)
+        .then(|| &m["calculation_steps"][0])
+}
+
 fn entries(m: &Value) -> Vec<Entry> {
     let Some(rev) = m["revision"].as_str().filter(|s| !s.is_empty()) else {
         return vec![];
@@ -81,6 +103,11 @@ fn entries(m: &Value) -> Vec<Entry> {
             value
         ]);
         list.push(Entry {
+            generated_targets: if label == "calculation_steps[0]" {
+                calculation_targets(m)
+            } else {
+                Vec::new()
+            },
             root,
             label,
             digest: publication::sha256(input.to_string().as_bytes()),
@@ -185,6 +212,7 @@ impl Entry {
     fn allows(&self, m: &Value, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or_default();
         self.global()
+            || self.generated_targets.iter().any(|key| key == target)
             || self
                 .call_lines
                 .clone()
@@ -257,6 +285,10 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
             .as_object()
             .into_iter()
             .flat_map(|fields| fields.keys().cloned())
+            .chain(
+                list.iter()
+                    .flat_map(|e| e.generated_targets.iter().cloned()),
+            )
             .chain(
                 list.iter()
                     .flat_map(|e| e.call_lines.clone().into_iter().flatten())
@@ -351,6 +383,138 @@ pub(super) fn verified_ids(m: &Value, target: &str, anchor: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output_material() -> Value {
+        let mut m: Value = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m["question"] = json!("如何判断 ready 的值？");
+        m["coverage"] = json!({"condition":"设置输入后调用加载操作","observe":"观察 ready 与返回路径","stages":["state"]});
+        m["code"] = json!(["value = load(&ready);", "if (ready == false) return NULL;"]);
+        m["calculation_steps"] = json!([{"function":"alloc","steps":[],"definition":{
+            "start":40,"end":45,"returns":[43],"decisions":[{
+                "callee":"load","call_line":42,"flag":"ready","guard_line":43,
+                "equals":false,"return_line":43,"returned":"NULL",
+                "assignment":{"result":"value","end":42,"position":1,"null_exit":[
+                    {"path":"load.c","symbol":"load","line":5,"returned":5,"parameter":"ok",
+                     "prior_call":{"symbol":"prepare_data","line":4,"shared":"bin","last_arg":"count"}},
+                    {"path":"read.c","symbol":"read_data","line":12,"returned":13,"parameter":"ok",
+                     "other_exits":[{"line":8,"value":true,"returned":9,"result":"item"}]}
+                ]}
+            }]
+        }},{"function":"unrelated","steps":[]}]);
+        m
+    }
+
+    #[test]
+    fn calculation_citation_never_unlocks_an_engine_definition() {
+        let m = output_material();
+        let material: Material = decode(&m.to_string()).unwrap();
+        let terms = article_batches::GeneratedTerms::derive_for(&material).unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["ready"] = json!(terms.definition("ready").unwrap());
+        vars.insert("material".into(), m.to_string());
+        vars.insert("article_draft".into(), draft.to_string());
+        let target = "terms.ready";
+        let ids = scoped_options(&m, target);
+        let id = ids.as_object().unwrap().keys().next().unwrap();
+        let raw = json!({"summary":"核对结果","findings":[{"kind":"GAP","target":target,
+            "quote":"","evidence":id,"impact":"含义不清","suggestion":"补充返回条件"}]})
+        .to_string();
+        let response = structured::decode_bound_review(&raw, &m).unwrap();
+        assert!(!response.contains("findings.scope"));
+        let snapshot = structured::scope::Snapshot::bind(&vars).unwrap();
+        let mut retained = None;
+        assert!(snapshot
+            .check_initial(response.clone(), &mut retained, true)
+            .unwrap_err()
+            .contains("只读"));
+        assert!(article_repair::check_rejection(
+            &response,
+            &vars["material"],
+            &vars["article_draft"]
+        )
+        .is_err());
+        let outside = entries(&m)
+            .into_iter()
+            .find(|e| e.label == "calculation_steps[1]")
+            .unwrap()
+            .id();
+        let disputed = structured::decode_bound_review(&raw.replace(id, &outside), &m).unwrap();
+        assert!(disputed.contains("findings.scope"));
+        let mut ledger = structured::scope::Ledger::default();
+        ledger.observe_bound(&disputed, &vars);
+        let bound = ledger
+            .material(Some(std::sync::Arc::new(m.clone())))
+            .unwrap();
+        assert_eq!(bound["_review_read_only_targets"], json!([target]));
+        // A handwritten value at the same address remains editable.
+        draft["terms"]["ready"] = json!("待修订");
+        vars.insert("article_draft".into(), draft.to_string());
+        ledger.observe_bound(&disputed, &vars);
+        let bound = ledger.material(Some(std::sync::Arc::new(m))).unwrap();
+        assert_eq!(bound["_review_read_only_targets"], json!([]));
+        assert!(article_repair::check_rejection(
+            &response,
+            &vars["material"],
+            &vars["article_draft"]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn only_generated_terms_can_cite_their_own_calculation() {
+        let m = output_material();
+        let material: Material = decode(&m.to_string()).unwrap();
+        let terms = article_batches::GeneratedTerms::derive_for(&material).unwrap();
+        let list = entries(&m);
+        let id = list
+            .iter()
+            .find(|e| e.label == "calculation_steps[0]")
+            .unwrap()
+            .id();
+        let unrelated = list
+            .iter()
+            .find(|e| e.label == "calculation_steps[1]")
+            .unwrap()
+            .id();
+        let full = review_view(&m, None);
+        for key in ["ready", "load"] {
+            let target = format!("terms.{key}");
+            assert!(terms.definition(key).is_some());
+            assert_eq!(full["by_target"][&target][&id], "calculation_steps[0]");
+            assert_eq!(
+                scoped_options(&m, &target),
+                review_view(&m, Some(&[&target]))["by_target"][&target]
+            );
+            let receipt = bind(&m, &target, &id).unwrap();
+            assert!(verify(&m, &target, &receipt));
+            assert!(bind(&m, &target, &unrelated).is_none());
+            assert!(!verify(&m, "terms.other", &receipt));
+            let mut changed = m.clone();
+            changed["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]
+                ["null_exit"][0]["prior_call"]["line"] = json!(3);
+            assert!(!verify(&changed, &target, &receipt));
+            let claim = Finding {
+                target: target.clone(),
+                reason: "[GAP]「prepare_data」缺少调用顺序".into(),
+            };
+            assert!(evidence::supported(&claim, &m, &Value::Null));
+        }
+        for target in ["terms", "terms.other", "terms.load.extra", "notes.42"] {
+            assert!(bind(&m, target, &id).is_none());
+            let claim = Finding {
+                target: target.into(),
+                reason: "[GAP]「prepare_data」缺少调用顺序".into(),
+            };
+            assert!(!evidence::supported(&claim, &m, &Value::Null));
+        }
+        let mut stale = m.clone();
+        stale["symbol"] = json!("changed");
+        assert!(scoped_options(&stale, "terms.ready")
+            .as_object()
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn local_review_only_offers_handles_accepted_by_the_same_field_gate() {

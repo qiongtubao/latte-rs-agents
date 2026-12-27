@@ -55,7 +55,7 @@ impl Snapshot {
         } else {
             text
         };
-        if !can_correct || !original.contains("notes.") {
+        if !can_correct || !(original.contains("notes.") || original.contains("terms.")) {
             return Ok(original);
         }
         let items = parse(&original).ok_or("无法定位审阅意见")?;
@@ -69,8 +69,9 @@ impl Snapshot {
             let dispute = disputed(&f);
             let target = dispute.as_ref().map_or(&f.target, |(_, key)| key);
             if !f.reason.starts_with("[STYLE]")
-                && derived_line(&source, &draft, target).is_some()
-                && (dispute.is_some() || quoted_owner(&source, &draft, &f.reason).is_none())
+                && (generated_term(&source, &draft, target)
+                    || (derived_line(&source, &draft, target).is_some()
+                        && (dispute.is_some() || quoted_owner(&source, &draft, &f.reason).is_none())))
             {
                 blocked.insert(target.clone());
             } else {
@@ -93,6 +94,10 @@ impl Snapshot {
         }
         Err(format!("{} 是按当前源码生成的只读讲解，不能原地修订。其他意见已保留，请只提交核实后的可编辑字段问题，无新增问题时 findings 填空数组。", json!(blocked)))
     }
+}
+
+fn generated_term(m: &Material, draft: &Value, target: &str) -> bool {
+    target.starts_with("terms.") && article_repair::generated_target(target, m, draft)
 }
 
 const PENDING: &str = "_pending_review_scope";
@@ -257,7 +262,8 @@ impl Ledger {
         self.read_only.extend(
             self.open
                 .values()
-                .filter(|target| derived_line(&m, &draft, target).is_some())
+                .filter(|target| generated_term(&m, &draft, target)
+                    || derived_line(&m, &draft, target).is_some())
                 .cloned(),
         );
     }

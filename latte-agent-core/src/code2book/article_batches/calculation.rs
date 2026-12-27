@@ -389,6 +389,15 @@ pub(in crate::code2book) struct GeneratedTerms {
 }
 
 impl GeneratedTerms {
+    // Both output definitions come from the selected decision in guide zero.
+    // Shift definitions have different provenance and must not inherit it.
+    pub(in crate::code2book) fn calculation_targets(m: &Material) -> Vec<String> {
+        Self::derive_for(m).into_iter()
+            .flat_map(|terms| terms.outputs.into_keys())
+            .map(|name| format!("terms.{name}"))
+            .collect()
+    }
+
     pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
         let shift = ShiftTerm::derive_for(m);
         let outputs: BTreeMap<_, _> = [

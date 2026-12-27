@@ -279,6 +279,7 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
         if root == "terms" {
             return in_material("code")
                 || in_material("supporting_evidence")
+                || catalog::term_calculation(material, &f.target).is_some_and(|step| contains(step, anchor))
                 || declared
                     .as_array()
                     .into_iter()

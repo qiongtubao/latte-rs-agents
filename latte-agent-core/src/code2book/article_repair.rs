@@ -300,7 +300,7 @@ fn check_targets(fields: &[String], material: &Material, draft: &Value) -> Resul
                 return Err("terms 与单个术语不能同时修订，请只选择一种范围".into());
             }
             if generated_target(key, material, draft) {
-                return Err(format!("{key} 的右移位数释义由源码生成，不能单独修改"));
+                return Err(format!("{key} 的释义由源码生成，不能单独修改"));
             }
             // The suffix is one literal dictionary key, even when it contains dots.
             if !term.is_empty() && draft["terms"][term].is_string() {
@@ -348,7 +348,7 @@ pub(crate) fn remaining_targets(feedback: &str, vars: &HashMap<String, String>) 
     i64::try_from(fields.len()).ok()
 }
 
-fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
+pub(super) fn generated_target(key: &str, m: &Material, draft: &Value) -> bool {
     if let Some(term) = key.strip_prefix("terms.") {
         return article_batches::GeneratedTerms::derive_for(m).is_some_and(|fixed| {
             fixed.definition(term).is_some_and(|s| draft["terms"][term] == s)
