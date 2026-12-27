@@ -363,10 +363,12 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
 
 // A valid citation proves what the reviewer read, not what the writer
 // should change. Never treat the criticized quotation as the replacement.
+const REPLACEMENT_MARKERS: [&str; 4] = ["改为", "改成", "替换为", "写成"];
+
 fn proposed_text(reason: &str) -> Option<&str> {
     let (_, advice) = reason.rsplit_once("建议")?;
     // In "建议将 X 改为 Y", X is precisely what the reviewer rejects.
-    ["改为", "改成", "替换为", "写成"]
+    REPLACEMENT_MARKERS
         .iter()
         .filter_map(|marker| advice.rsplit_once(marker).map(|(_, tail)| tail))
         .min_by_key(|s| s.len())
@@ -378,6 +380,15 @@ fn proposed_text(reason: &str) -> Option<&str> {
 
 fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) -> Option<String> {
     let proposal = proposed_text(reason)?;
+    // A reviewer may quote a fabricated name to ask for its removal.
+    // Only check the proposed literal replacement, not the quoted defect.
+    if reason.rsplit_once("建议").is_some_and(|(_, advice)| {
+        REPLACEMENT_MARKERS.iter().any(|marker| advice.contains(marker))
+    }) {
+        if let Some(error) = identifier_facts::References::new(m).proposed_call(proposal) {
+            return Some(error);
+        }
+    }
     let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
     if matches!(target, "example_reason" | "introduction" | "explanation" | "recap" | "answer") {
         if let (Some(input), Some(result)) = (draft["example_input"].as_str(), draft["example_result"].as_str()) {
@@ -669,6 +680,9 @@ pub(crate) mod tests {
         let check = |advice| proposal_conflict(&m, &Value::Null, "explanation", advice);
         assert!(check("建议将第 101 行读 count 改为第 102 行读 count。").is_none());
         assert!(check("建议改为第 101 行读 count。").is_some());
+        assert!(check("建议将 foreign_worker() 改为 load。").is_none());
+        assert!(check("建议删去 foreign_worker()。").is_none());
+        assert!(check("建议将 load 改为 foreign_worker()。").is_some());
     }
 
     #[test]

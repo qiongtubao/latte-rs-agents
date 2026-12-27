@@ -1827,6 +1827,9 @@ TARGETS: ["terms"]"#;
     fn review_can_fix_one_literal_term_without_replacing_the_glossary() {
         let mut vars = fixture();
         let mut before: Value = decode(&vars["article_draft"]).unwrap();
+        let mut material: Value = decode(&vars["material"]).unwrap();
+        material["code"][1] = json!("arena_malloc(x);");
+        vars.insert("material".into(), material.to_string());
         before["terms"]["arena_malloc"] = json!("原始解释");
         before["terms"]["a.b"] = json!("待删除词条");
         vars.insert("article_draft".into(), before.to_string());

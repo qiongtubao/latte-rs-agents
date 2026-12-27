@@ -32,10 +32,14 @@ pub(super) struct Index {
 // Keep Greek and Cyrillic letters inside a token. Splitting on every non-ASCII
 // character can hide a spelling error or flag a fragment of a real name.
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    spans(text).map(|m| m.as_str())
+}
+
+fn spans(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
     static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"[a-zA-Z0-9_\p{Greek}\p{Cyrillic}]+").unwrap()
     });
-    TOKEN.find_iter(text).map(|m| m.as_str())
+    TOKEN.find_iter(text)
 }
 
 // Only diagnose a single foreign letter between stable ASCII fragments.
@@ -62,6 +66,77 @@ fn mixed_candidate(token: &str, name: &str) -> bool {
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     tokens(text).filter(|s| identifier(s) || !s.is_ascii())
+}
+
+// Keep this cache local to one validation pass. Repair and replay may
+// supply different evidence even when the main source text is unchanged.
+pub(super) struct References<'a> {
+    material: &'a Material,
+    names: std::cell::OnceCell<HashSet<String>>,
+}
+
+impl<'a> References<'a> {
+    pub(super) fn new(material: &'a Material) -> Self {
+        Self { material, names: Default::default() }
+    }
+
+    fn collect(&self) -> HashSet<String> {
+        // Only values can supply a name. Schema keys and draft fields
+        // (including the draft's glossary) never authorize an identifier.
+        fn visit(names: &mut HashSet<String>, value: &Value) {
+            match value {
+                Value::String(s) => names.extend(words(s).filter(|s| s.is_ascii()).map(str::to_owned)),
+                Value::Array(values) => values.iter().for_each(|v| visit(names, v)),
+                Value::Object(map) => map.values().for_each(|v| visit(names, v)),
+                _ => {}
+            }
+        }
+        let m = self.material;
+        let mut names = HashSet::new();
+        visit(&mut names, &json!(m));
+        visit(&mut names, &json!([
+            m.callers, m.upstream_sources, m.argument_paths, m.branch_prediction,
+            m.calculation_origins, m.macro_candidates, m.field_evidence, m.local_call_context
+        ]));
+        names
+    }
+
+    pub(super) fn conflict(&self, text: &str) -> Option<String> {
+        self.missing(text, false)
+    }
+
+    // Review suggestions may discuss absent identifiers. Intervene before
+    // rewriting only for concrete calls. Check the whole merged draft later.
+    pub(super) fn proposed_call(&self, text: &str) -> Option<String> {
+        self.missing(text, true)
+    }
+
+    fn missing(&self, text: &str, calls_only: bool) -> Option<String> {
+        // Ordinary prose and acronyms are ambiguous. Check compound names
+        // and mixed-case calls, retaining exact case for evidence lookup.
+        let missing = spans(text).find_map(|span| {
+            let name = span.as_str();
+            if name.len() < 6 || !identifier(name) {
+                return None;
+            }
+            let compound = name.split('_').filter(|part| part.len() >= 2).nth(1).is_some();
+            let call = text[span.end()..].trim_start().starts_with('(');
+            if calls_only && !call {
+                return None;
+            }
+            let camel_call = call && name.as_bytes().windows(2)
+                    .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+            ((compound || camel_call) && !self.names.get_or_init(|| self.collect()).contains(name))
+                .then_some(name)
+        })?;
+        Some(format!("标识符 {missing} 在本篇源码、实验材料和先修篇标题中均无依据，请核对名称。"))
+    }
+
+    pub(super) fn check(&self, field: &str, text: &str, failures: &mut article_repair::Failure) {
+        if let Some(reason) = self.conflict(text) {
+            failures.add(field, reason);
+        }
+    }
 }
 
 impl Index {
@@ -690,45 +765,4 @@ mod tests {
             .is_some()
         );
     }
-}
-
-// An opening may connect the approved plan and prior lessons to the example.
-// Do not let a draft's own glossary or explanation authenticate a new API.
-pub(super) fn opening_conflict(m: &Material, text: &str) -> Option<String> {
-    let mut names: BTreeSet<_> = words(text)
-        .filter(|s| {
-            s.len() >= 6 && s.split('_').filter(|part| {
-                part.len() >= 2 && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            }).count() >= 2
-        })
-        .collect();
-    if names.is_empty() {
-        return None;
-    }
-    // Only string values can supply a name. Internal JSON field names
-    // (e.g. source_path) are not source evidence.
-    fn consume(names: &mut BTreeSet<&str>, value: &Value) {
-        if names.is_empty() {
-            return;
-        }
-        match value {
-            Value::String(s) => {
-                for word in words(s) {
-                    names.remove(word);
-                }
-            }
-            Value::Array(values) => values.iter().for_each(|v| consume(names, v)),
-            Value::Object(map) => map.values().for_each(|v| consume(names, v)),
-            _ => {}
-        }
-    }
-    consume(&mut names, &json!(m));
-    if !names.is_empty() {
-        consume(&mut names, &json!([
-            m.callers, m.upstream_sources, m.argument_paths, m.branch_prediction,
-            m.calculation_origins, m.macro_candidates, m.field_evidence, m.local_call_context
-        ]));
-    }
-    let missing = names.first()?;
-    Some(format!("开场中的标识符 {missing} 在本篇源码、实验材料和先修篇标题中均无依据，请用已给出的名称说明。"))
 }

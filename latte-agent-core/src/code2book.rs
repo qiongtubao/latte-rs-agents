@@ -6523,6 +6523,7 @@ fn check_example(
     reason: &str,
     failures: &mut article_repair::Failure,
 ) {
+    let references = identifier_facts::References::new(material);
     if let Some(record) = &material.experiment {
         for (field, actual, expected) in [
             ("example_input", input, &record.input),
@@ -6544,9 +6545,12 @@ fn check_example(
                 }
             }
         }
+        references.check("example_input", input, failures);
+        references.check("example_result", result, failures);
         check_paragraph("example_input", input, material, failures);
         check_paragraph("example_result", result, material, failures);
     }
+    references.check("example_reason", reason, failures);
     check_paragraph("example_reason", reason, material, failures);
     if let Some(error) = calculation_steps::context::scope_conflict(material, input, result, reason) {
         failures.add("example_reason", error);
@@ -6571,7 +6575,9 @@ fn check_body(
             }
         }
     }
+    let references = identifier_facts::References::new(material);
     for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
+        references.check(field, text, failures);
         check_paragraph(field, text, material, failures);
     }
     if terms.is_empty()
@@ -6580,6 +6586,8 @@ fn check_body(
         failures.add("terms", "请用日常语言解释在文章首次出现的术语");
     } else {
         for (term, meaning) in terms {
+            references.check("terms", term, failures);
+            references.check(&format!("terms.{term}"), meaning, failures);
             if let Err(reason) = argument_paths::references::check(material, "terms", term)
                 .and_then(|_| argument_paths::references::check(material, "terms", meaning))
             {
@@ -6599,9 +6607,17 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     let mut failures = article_repair::Failure::default();
     check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
     check_paragraph("introduction", &d.introduction, material, &mut failures);
-    if let Some(reason) = identifier_facts::opening_conflict(material, &d.introduction) {
-        failures.add("introduction", reason);
+    let references = identifier_facts::References::new(material);
+    references.check("introduction", &d.introduction, &mut failures);
+    if material.previous.is_empty()
+        && (["上一篇", "前一篇", "先修篇", "上游总结"]
+            .iter().any(|marker| d.introduction.contains(marker))
+            || ["前文", "以前文", "接着前文", "沿用前文", "如前文"]
+                .iter().any(|prefix| d.introduction.trim_start().starts_with(prefix)))
+    {
+        failures.add("introduction", "本篇没有已确认的先修篇，请直接从本篇示例切入");
     }
+    references.check("recap", &d.recap, &mut failures);
     if let Some((line, expected)) = article_batches::stale_guard(material, d) {
         failures.add(&format!("notes.{line}"), format!("条件行应沿用主例推演。{expected}"));
     }
@@ -6619,6 +6635,7 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     }
     check_body(material, &d.terms, &d.explanation, &d.self_check, &d.answer, &mut failures);
     for (line, note) in &d.notes {
+        references.check(&format!("notes.{line}"), note, &mut failures);
         if let Some(reason) = article_contract::locations::conflict(material, note) {
             failures.add(&format!("notes.{line}"), reason);
         }

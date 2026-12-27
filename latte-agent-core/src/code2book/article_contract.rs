@@ -941,24 +941,59 @@ mod tests {
     }
 
     #[test]
+    fn ungrounded_names_are_scoped_to_the_contributing_field() {
+        let m = material();
+        let text = "根据源码推演预期结果";
+        let base = json!({"terms":{"术语":"解释"},"notes":{"42":text,"44":text},"introduction":text,"explanation":text,
+            "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text});
+        for (path, field) in [
+            ("/introduction","introduction"), ("/explanation","explanation"), ("/recap","recap"),
+            ("/example_input","example_input"), ("/example_reason","example_reason"),
+            ("/example_result","example_result"), ("/self_check","self_check"), ("/answer","answer"),
+            ("/terms/术语","terms.术语"), ("/notes/42","notes.42"),
+        ] {
+            let mut value = base.clone();
+            *value.pointer_mut(path).unwrap() = json!("根据 foreignWorker() 返回的值判断");
+            let draft: Draft = serde_json::from_value(value.clone()).unwrap();
+            let failure = check_submission(&draft, &m).unwrap_err();
+            assert!(failure.only_field(field), "{path}: {}", failure.reason());
+            assert!(validate_draft(&value.to_string(), &m).unwrap_err().contains("foreignWorker"));
+        }
+        let mut fabricated = base.clone();
+        fabricated["terms"]["missing_entry"] = json!("本篇额外引入的词条");
+        assert!(validate_draft(&fabricated.to_string(), &m).unwrap_err().contains("missing_entry"));
+        let references = identifier_facts::References::new(&m);
+        assert!(references.conflict("从 UNKNOWN_FLAG 读取配置").is_some());
+        assert!(references.conflict("介绍 GitHub 和 HTTP").is_none());
+        assert!(references.conflict("调用 knownWorker (x)").is_some());
+    }
+
+    #[test]
     fn reject_hidden_notes_and_unsupported_measurements() {
         let m = material();
         let text = "根据源码推演预期结果";
         let mut draft = validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"42":text,"44":text},"introduction":text,"explanation":text,
             "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text}).to_string(),&m).unwrap();
         check_submission(&draft, &m).unwrap();
+        draft.introduction = "当前文件的入口如何分配内存？".into();
+        check_submission(&draft, &m).unwrap();
+        draft.introduction = "以前文对入口的观察为衔接，看看本次调用。".into();
+        assert!(check_submission(&draft, &m).unwrap_err().only_field("introduction"));
+        let mut with_prior = material();
+        with_prior.previous.push("函数的入口".into());
+        check_submission(&draft, &with_prior).unwrap();
         draft.introduction = "从 foreign_worker 场景切入主例。".into();
         draft.terms.insert("foreign_worker".into(), "额外的名字".into());
         assert!(check_submission(&draft, &m).unwrap_err().reason().contains("foreign_worker"));
         assert!(validate_draft(&compact(&draft).unwrap(), &m).is_err());
         let mut linked = material();
         linked.previous.push("先修篇 foreign_worker".into());
-        assert!(identifier_facts::opening_conflict(&linked, &draft.introduction).is_none());
+        assert!(identifier_facts::References::new(&linked).conflict(&draft.introduction).is_none());
         linked.previous.clear();
         linked.local_call_context.push(json!({"definition":{"code":["int foreign_worker(void);"]}}));
-        assert!(identifier_facts::opening_conflict(&linked, &draft.introduction).is_none());
-        assert!(identifier_facts::opening_conflict(&linked, "先看 source_path 的含义").is_some());
-        assert!(identifier_facts::opening_conflict(&linked, "只读 size_t 和普通中文").is_none());
+        assert!(identifier_facts::References::new(&linked).conflict(&draft.introduction).is_none());
+        assert!(identifier_facts::References::new(&linked).conflict("先看 source_path 的含义").is_some());
+        assert!(identifier_facts::References::new(&linked).conflict("只读 size_t 和普通中文").is_none());
         draft.terms.remove("foreign_worker");
         draft.introduction = text.into();
         draft.notes.insert(46, text.into());
