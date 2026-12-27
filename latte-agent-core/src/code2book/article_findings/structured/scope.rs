@@ -414,6 +414,9 @@ fn withdrawal_only(target: &str, read_only: &BTreeSet<String>) -> bool {
     target.starts_with("findings[") || read_only.contains(target)
 }
 
+// JSON Schema maxLength counts Unicode scalar values, not UTF-8 bytes.
+const MAX_REASON_CHARS: usize = 1024;
+
 fn validate(
     pending: &BTreeMap<String, String>,
     decisions: &[Resolution],
@@ -444,8 +447,16 @@ fn validate(
     let mut bound = BTreeSet::new();
     for d in decisions {
         let target = pending.get(&d.id).ok_or("未知的复核编号")?;
-        if !seen.insert(&d.id) || line("reason", &d.reason)?.len() > 1024 {
-            return Err("复核编号重复或理由过长".into());
+        if !seen.insert(&d.id) {
+            return Err(format!("复核编号重复：{}", d.id));
+        }
+        line("reason", &d.reason)?;
+        let chars = d.reason.chars().count();
+        if chars > MAX_REASON_CHARS {
+            return Err(format!(
+                "复核编号 {} 的 reason 有 {chars} 个字符，最多允许 {MAX_REASON_CHARS} 个字符",
+                d.id
+            ));
         }
         if d.finding == 0 {
             continue;
@@ -490,7 +501,7 @@ pub(crate) fn parameters(material: Option<&Value>) -> Value {
             };
             properties.insert(id.clone(), json!({
                 "type":"object","additionalProperties":false,"required":["finding","reason"],
-                "properties":{"finding":finding, "reason":{"type":"string","description":"本条裁决的依据"}}
+                "properties":{"finding":finding, "reason":{"type":"string","maxLength":MAX_REASON_CHARS,"description":"本条裁决的依据"}}
             }));
         }
         schema["properties"]["resolutions"] = json!({
@@ -523,6 +534,33 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reason_limit_matches_schema_on_submit_and_replay() {
+        let mut ledger = Ledger::default();
+        ledger.open.insert("r0".into(), "recap".into());
+        let material = ledger.material(Some(std::sync::Arc::new(json!({})))).unwrap();
+        let schema = parameters(Some(&material));
+        let reason = &schema["properties"]["resolutions"]["properties"]["r0"]["properties"]["reason"];
+        assert_eq!(reason["maxLength"], MAX_REASON_CHARS);
+        let submit = |text: &str| {
+            decode_bound_review(
+                &json!({"summary":"依据","findings":[],"advisories":[],
+                    "resolutions":{"r0":{"finding":0,"reason":text}}}).to_string(),
+                &material,
+            )
+        };
+        let full = "核🦀".repeat(MAX_REASON_CHARS / 2);
+        let receipt = submit(&full).unwrap();
+        assert!(ledger.split(&receipt).is_ok());
+        let over = format!("{full}对");
+        for err in [
+            submit(&over).unwrap_err(),
+            ledger.split(&receipt.replace(&full, &over)).unwrap_err(),
+        ] {
+            assert!(err.contains("r0") && err.contains("1025") && !err.contains("重复"));
+        }
+    }
 
     #[test]
     fn mixed_review_requires_even_the_withdrawal_only_decision() {
