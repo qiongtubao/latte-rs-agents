@@ -838,9 +838,8 @@ mod tests {
         let response = structured::decode_bound_review(&raw, &m).unwrap();
         assert!(!response.contains("findings.scope"));
         let snapshot = structured::scope::Snapshot::bind(&vars).unwrap();
-        let mut retained = None;
         assert!(snapshot
-            .check_initial(response.clone(), &mut retained, true)
+            .check_initial(response.clone(), true)
             .unwrap_err()
             .contains("只读"));
         assert!(article_repair::check_rejection(

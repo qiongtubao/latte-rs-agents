@@ -174,6 +174,14 @@ fn saved_note(row: &Value) -> Option<Note> {
     }
 }
 
+// A polish operation can only replace one existing text field. The
+// review schema intersects this set with the current editable inventory.
+pub(in crate::code2book) fn supports_target(key: &str) -> bool {
+    matches!(key, "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer")
+        || key.starts_with("notes.")
+        || key.starts_with("terms.")
+}
+
 fn entry(
     reference: &str,
     base: &str,
@@ -198,30 +206,20 @@ fn entry(
                 .trim_start_matches(' ')
         }
     };
-    let target = match key {
-        "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer" => {
-            Some(key.to_owned())
-        }
-        _ if key
-            .strip_prefix("notes.")
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|n| key == format!("notes.{n}") && draft.notes.contains_key(&n)) =>
-        {
-            Some(key.to_owned())
-        }
-        _ if key
-            .strip_prefix("terms.")
-            .is_some_and(|k| draft.terms.contains_key(k)) =>
-        {
-            Some(key.to_owned())
-        }
-        _ => None,
-    };
+    let target = (supports_target(key)
+        && key.strip_prefix("terms.").is_none_or(|name| draft.terms.contains_key(name))
+        && key.strip_prefix("notes.").is_none_or(|row| {
+            row.parse::<usize>().is_ok_and(|n| row == n.to_string() && draft.notes.contains_key(&n))
+        }))
+        .then(|| key.to_owned());
     let binding = match (target.as_deref(), &proposal) {
         (Some(key), Some(p)) => p
             .validate(draft, key, &suggestion, payload)
             .and_then(|_| article_findings::catalog::advisory_binding(payload, key, &suggestion)),
         (Some(key), None) => article_findings::catalog::advisory_binding(payload, key, &suggestion),
+        (None, Some(p)) if key == "terms" && draft.terms.contains_key(p.quote.trim()) => {
+            Err("该词条已存在，建议没有定位到具体释义，需人工核对".into())
+        }
         (None, _) => Ok(None),
     };
     // Preserve IDs for suggestions without handles. A scoped suggestion
@@ -388,6 +386,9 @@ pub(super) fn selected(
         .as_str()
         .ok_or("原文已变化")?;
     let m = Material::deserialize(payload).map_err(|e| e.to_string())?;
+    if article_repair::generated_target(&key, &m, &current) {
+        return Err("该字段由源码生成，不能润色".into());
+    }
     identifier_facts::check_polish_advice(&m, before, &item.suggestion)?;
     Ok((key, item.suggestion))
 }
@@ -717,6 +718,19 @@ mod tests {
             let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
             assert!(selected(dir.path(), &topic, "absent", &draft(), &payload()).is_err());
         }
+    }
+
+    #[test]
+    fn dictionary_advice_cannot_add_an_existing_term() {
+        let note = Note::Scoped(Proposal {
+            target: "terms".into(),
+            quote: "指针".into(),
+            evidence_ids: vec![],
+            suggestion: "补充定义".into(),
+        });
+        let item = entry(REF, "base", &draft(), note, &payload()).unwrap();
+        assert!(item.target.is_none());
+        assert!(item.manual_reason.unwrap().contains("已存在"));
     }
 
     #[test]

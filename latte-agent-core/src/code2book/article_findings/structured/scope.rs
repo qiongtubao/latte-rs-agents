@@ -51,29 +51,30 @@ impl Snapshot {
             let field = &mut item["properties"]["target"];
             field["enum"] = targets.clone();
             field["description"] = json!("当前稿件可编辑字段");
+            let allowed: Vec<_> = targets.as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .filter(|key| polish::supports_target(key))
+                .collect();
+            let advice = &mut schema["properties"]["advisories"];
+            if allowed.is_empty() {
+                advice["maxItems"] = json!(0);
+            } else {
+                advice["items"]["properties"]["target"]["enum"] = json!(allowed);
+            }
         }
         schema
     }
 
-    // Preserve siblings as unverified findings, never as patch permissions.
-    // They will go through the ordinary evidence gate on a successful submit.
+    // A verified, writable rejection already requires another review after
+    // repair. Never spend a second model turn just to restate that rejection.
     pub(crate) fn check_initial(
         &self,
-        text: String,
-        retained: &mut Option<String>,
+        original: String,
         can_correct: bool,
     ) -> Result<String, String> {
-        if text.starts_with("VERDICT: PASS\n") {
-            return Ok(retained.clone().unwrap_or(text));
-        }
-        let original = if let Some(prior) = retained {
-            let mut all = parse(prior).ok_or("无法恢复同轮审阅意见")?;
-            all.extend(parse(&text).ok_or("无法定位审阅意见")?);
-            canonical_receipt(all).ok_or("无法合并同轮审阅意见")?
-        } else {
-            text
-        };
-        if !can_correct || !(original.contains("notes.") || original.contains("terms.")) {
+        if original.starts_with("VERDICT: PASS\n")
+            || !(original.contains("notes.") || original.contains("terms."))
+        {
             return Ok(original);
         }
         let items = parse(&original).ok_or("无法定位审阅意见")?;
@@ -99,18 +100,28 @@ impl Snapshot {
         if blocked.is_empty() {
             return Ok(original);
         }
-        // Submission corrections and workflow rechecks share one budget.
-        // If another issue needs adjudication, journal the complete set once.
-        if !kept.is_empty() {
-            let combined = canonical_receipt(kept).ok_or("无法合并同轮审阅意见")?;
-            let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
-            gate.track_disputes = true;
-            if !matches!(gate.assess(&self.vars, &combined), Ok(Some(_))) {
+        if kept.is_empty() {
+            if !can_correct {
                 return Ok(original);
             }
-            *retained = Some(combined);
+            return Err(format!("{} 是按当前源码生成的只读讲解，不能原地修订。请核实可编辑字段，无新增问题时 findings 填空数组。", json!(blocked)));
         }
-        Err(format!("{} 是按当前源码生成的只读讲解，不能原地修订。其他意见已保留，请只提交核实后的可编辑字段问题，无新增问题时 findings 填空数组。", json!(blocked)))
+
+        // Preserve the entire submission for adjudication if any sibling
+        // is disputed, changes scope, or fails the normal writer gate.
+        let combined = canonical_receipt(kept).ok_or("无法合并同轮审阅意见")?;
+        let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
+        gate.track_disputes = true;
+        if let Ok(Some(verified)) = gate.assess(&self.vars, &combined) {
+            if verified == combined
+                && article_repair::check_rejection(
+                    &combined, &self.vars["material"], &self.vars["article_draft"],
+                ).as_deref() == Ok(combined.as_str())
+            {
+                return Ok(combined);
+            }
+        }
+        Ok(original)
     }
 }
 
@@ -518,15 +529,13 @@ mod tests {
             ),
         }])
         .unwrap();
-        let mut retained = None;
         let error = snapshot
-            .check_initial(raw.clone(), &mut retained, true)
+            .check_initial(raw.clone(), true)
             .unwrap_err();
         assert!(error.contains("notes.2") && error.contains("只读"));
-        assert!(retained.is_none());
         assert_eq!(
             snapshot
-                .check_initial(raw.clone(), &mut retained, false)
+                .check_initial(raw.clone(), false)
                 .unwrap(),
             raw
         );

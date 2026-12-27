@@ -330,7 +330,6 @@ pub(crate) struct Session {
     article_review: bool,
     pub(super) review_material: Option<Arc<Value>>,
     pub(super) review_snapshot: Option<Arc<crate::code2book::article_findings::structured::scope::Snapshot>>,
-    retained_review: Option<String>,
     pub(super) experiment_batch: Option<BatchNormalizer>,
     pub(super) article_binding: Option<crate::code2book::article_repair::PatchBinding>,
     pub(super) correction_keys: Option<Vec<String>>,
@@ -382,7 +381,6 @@ impl Session {
             article_review: false,
             review_material: None,
             review_snapshot: None,
-            retained_review: None,
             experiment_batch: None,
             article_binding: None,
             correction_keys: None,
@@ -783,7 +781,7 @@ impl Session {
             let text = match &self.review_snapshot {
                 Some(snapshot) if !structured::scope::resolving(self.review_material.as_deref()) =>
                     snapshot.check_initial(
-                        text, &mut self.retained_review, self.used.load(Ordering::Relaxed) < self.limit,
+                        text, self.used.load(Ordering::Relaxed) < self.limit,
                     )?,
                 _ => text,
             };
@@ -791,7 +789,6 @@ impl Session {
             if self.direct_verdict {
                 loop_verdict(&self.step, &text)?;
             }
-            self.retained_review = None;
             return Ok(text);
         }
         let mut text = if native && self.validator.is_none() {
@@ -1187,6 +1184,13 @@ mod tests {
             ["items"]["properties"]["target"]["enum"].clone();
         let initial = targets(&s);
         assert_eq!(initial, shown["editable_targets"]);
+        let schema = s.tool(false).parameters;
+        let advice = schema["properties"]["advisories"]["items"]["properties"]["target"]["enum"]
+            .as_array().unwrap();
+        assert!(!advice.contains(&json!("terms")));
+        assert!(!advice.contains(&json!("notes.2")));
+        assert!(advice.contains(&json!("terms.ptr.next")));
+        assert!(advice.contains(&json!("notes.3")));
         let allowed = initial.as_array().unwrap();
         assert!(!allowed.contains(&json!("notes.2")));
         assert!(allowed.contains(&json!("notes.3")));
@@ -1207,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_review_preserves_siblings_across_read_only_corrections() {
+    fn mixed_review_rejects_verified_siblings_without_a_second_turn() {
         use crate::code2book::article_findings::{evidence, structured::scope::Snapshot};
         let (mut vars, source, _) = evidence::tests::generated_note_fixture();
         let locked = json!({"target":"notes.2","kind":"GAP","quote":"",
@@ -1223,11 +1227,7 @@ mod tests {
             let disputed = mixed.replace("void *result;", "unknown();");
             let deferred = s.submit(&disputed, native).unwrap();
             assert!(deferred.contains("notes.2") && deferred.contains("recap"));
-            for _ in 0..2 {
-                assert!(s.submit(&mixed, native).unwrap_err().contains("只读"));
-            }
-            assert!(s.submit("{", native).is_err());
-            let receipt = s.submit(&empty, native).unwrap();
+            let receipt = s.submit(&mixed, native).unwrap();
             assert!(receipt.starts_with("VERDICT: REJECT"));
             assert!(!receipt.contains("notes.2"));
             assert_eq!(receipt.matches("recap：").count(), 1);
