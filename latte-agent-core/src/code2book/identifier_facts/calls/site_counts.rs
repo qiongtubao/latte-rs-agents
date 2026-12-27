@@ -157,13 +157,51 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
 
 pub(super) fn edit(m: &Material, text: &str) -> Option<super::numbers::Edit> {
     let issue = mismatch(m, text).filter(|issue| issue.simple)?;
-    Some(super::numbers::Edit::new(text, issue.range, issue.actual, true))
+    Some(super::numbers::Edit::new(
+        text,
+        issue.range,
+        issue.actual,
+        true,
+    ))
+}
+
+// An advisory is optional, so keep an inconsistent claim visible for manual
+// review. Strip markup only around individual identifiers, never around a
+// quoted passage or the wording the reviewer proposes to remove.
+fn advisory_count_conflict(m: &Material, text: &str) -> Option<String> {
+    if !text.contains('处') {
+        return None;
+    }
+    static SYMBOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"“([a-zA-Z_]\w*)”|「([a-zA-Z_]\w*)」|`([a-zA-Z_]\w*)`|"([a-zA-Z_]\w*)""#,
+        )
+        .unwrap()
+    });
+    let (_, body) = text.split_once(['：', ':'])?;
+    for sentence in body.split(['。', '；', ';', '\n']) {
+        let clause = sentence.split(['，', ',']).next()?.trim();
+        if !["本段", "这段代码", "本片段", "主引文"]
+            .iter()
+            .any(|scope| clause.starts_with(scope))
+        {
+            continue;
+        }
+        let plain = SYMBOL.replace_all(clause, "$1$2$3$4");
+        if let Some(reason) = conflict(m, &plain) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 // An advisory can contain several inline citations. A single unsupported
 // location makes the entire suggestion unsuitable for automatic execution.
 // Out-of-window citations cannot authorize an edit to the main excerpt.
 pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Result<(), String> {
+    if let Some(reason) = advisory_count_conflict(m, text) {
+        return Err(format!("{reason} 请人工核对建议。"));
+    }
     if !text.contains("行")
         || !text.contains('(')
         || graph_language(&m.source_path).ok() != Some("c")

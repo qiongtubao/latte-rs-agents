@@ -478,6 +478,24 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_advisory_totals_are_not_executable() {
+        let m = material(&["inspect(a);", "inspect(b);"]);
+        for name in ["inspect", "“inspect”", "「inspect」", "`inspect`", "\"inspect\""] {
+            let note = format!("explanation：本段有 4 处 {name}，但后面只提到两处。");
+            let reason = check_advisory_sites(&m, &note).unwrap_err();
+            assert!(reason.contains("42、43"), "{reason}");
+            assert!(check_advisory_sites(&m, &note.replace("4 处", "2 处")).is_ok());
+        }
+        for safe in [
+            "recap：原文写的是“三处 inspect”，建议按两处解释。",
+            "answer：本段有三处 inspect 吗？",
+            "explanation：请删除“本段有 4 处 inspect”。",
+        ] {
+            assert!(check_advisory_sites(&m, safe).is_ok());
+        }
+    }
+
+    #[test]
     fn corrections_change_only_the_bound_numeric_token() {
         let m = material(&["fetch2(ctx, slot, &ready);", "release(slot);"]);
         for (old, expected) in [
