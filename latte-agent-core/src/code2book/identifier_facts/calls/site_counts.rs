@@ -178,3 +178,49 @@ pub(in crate::code2book) fn correct_site_count(m: &Material, text: &mut String) 
     *text = candidate;
     true
 }
+
+// An advisory can contain several inline citations. A single unsupported
+// location makes the entire suggestion unsuitable for automatic execution.
+// Out-of-window citations cannot authorize an edit to the main excerpt.
+pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Result<(), String> {
+    if !text.contains("行")
+        || !text.contains('(')
+        || graph_language(&m.source_path).ok() != Some("c")
+    {
+        return Ok(());
+    }
+    static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"第\s*([0-9]{1,9})(?:\s*[-–—~至]\s*([0-9]{1,9}))?\s*行\s*",
+            r"(?:（[^（）\n。]{1,80}）\s*)?(?:的|调用|为|是)?\s*",
+            r"`([a-zA-Z_][a-zA-Z_0-9]*)\s*\([^`\n]*\)`"
+        ))
+        .unwrap()
+    });
+    for c in SITE.captures_iter(text) {
+        let Ok(start) = c[1].parse::<usize>() else {
+            continue;
+        };
+        let end = c
+            .get(2)
+            .and_then(|s| s.as_str().parse::<usize>().ok())
+            .unwrap_or(start);
+        let name = &c[3];
+        if start > end || start < m.start_line || end >= m.start_line.saturating_add(m.code.len()) {
+            return Err(format!(
+                "建议引用的第 {start} 至 {end} 行 {name} 调用不在主引文范围内，请人工核对"
+            ));
+        }
+        let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
+        if !calls
+            .iter()
+            .any(|call| call.name == name && (start..=end).contains(call.span.start()))
+        {
+            return Err(format!(
+                "无法在主引文 {} 第 {start} 至 {end} 行确认 {name} 调用，请人工核对建议",
+                m.source_path
+            ));
+        }
+    }
+    Ok(())
+}

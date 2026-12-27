@@ -58,6 +58,8 @@ fn path(reference: &str) -> Result<String, String> {
 struct Entry {
     id: String,
     target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_reason: Option<String>,
     suggestion: String,
 }
 
@@ -98,6 +100,7 @@ fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Resu
     Ok(Entry {
         id,
         target,
+        manual_reason: None,
         suggestion,
     })
 }
@@ -163,7 +166,17 @@ pub(super) fn save(
         .collect::<Result<Vec<_>, _>>()?;
     // A literal field label can still name an engine-owned block. Give the
     // user a manual note, not a command that the patch writer cannot run.
+    let source = vars
+        .get("material")
+        .and_then(|raw| decode::<Material>(raw).ok());
     for entry in &mut entries {
+        if let Some(m) = &source {
+            if let Err(reason) = identifier_facts::check_advisory_sites(m, &entry.suggestion) {
+                entry.manual_reason = Some(reason);
+                entry.target = None;
+                continue;
+            }
+        }
         if let Some(key) = &entry.target {
             let scope = format!("TARGETS: {}", json!([key]));
             if article_repair::remaining_targets(&scope, vars) != Some(1) {
@@ -208,7 +221,7 @@ pub(super) fn selected(
         .and_then(|rows| rows.iter().find(|row| row["id"] == id))
         .ok_or("建议编号无效或已更新")?;
     if row["target"].is_null() {
-        return Err("建议涉及只读内容或未指定单个字段，需人工核对".into());
+        return Err("建议涉及只读内容、引用未核实或未指定单个字段，需人工核对".into());
     }
     let item = entry(
         reference,
@@ -243,6 +256,7 @@ pub(crate) fn prepare(
         payload["_article_base"].as_str().ok_or("缺少验收稿版本")?,
         &draft,
     )?;
+    identifier_facts::check_advisory_sites(&decode(material)?, &suggestion)?;
     let mut vars = vars.clone();
     vars.insert("article_draft".into(), compact(&draft)?);
     let scope = format!(
@@ -391,6 +405,38 @@ mod tests {
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
         );
+    }
+
+    #[test]
+    fn unsupported_inline_call_location_keeps_advice_manual() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let good = "explanation：第 43 行 `free(x)` 可以解释得更清楚。";
+        let bad = "recap：第 43 行 `free(x)`、第 42-43 行（`flag` 下）的 `cleanup(check(x))`。";
+        let wrong_line = "answer：第 42 行 `free(x)`。";
+        let pass = attach(
+            "VERDICT: PASS".into(),
+            &[
+                good.into(),
+                bad.into(),
+                wrong_line.into(),
+                "answer：第 44-46 行（条件分支）的 `free(x)`。".into(),
+            ],
+        )
+        .unwrap();
+        vars.insert("article_review".into(), pass);
+        save(dir.path(), REF, &draft(), &vars, None).unwrap();
+        let saved: Value =
+            decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        let rows = saved["entries"].as_array().unwrap();
+        assert_eq!(rows[0]["target"], "explanation");
+        assert!(rows[0].get("manual_reason").is_none());
+        for row in &rows[1..] {
+            assert!(row["target"].is_null());
+            assert!(row["manual_reason"].as_str().unwrap().contains("人工核对"));
+            let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+            assert!(selected(dir.path(), &topic, "absent", &draft()).is_err());
+        }
     }
 
     #[test]
