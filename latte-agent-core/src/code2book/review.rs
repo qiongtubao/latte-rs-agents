@@ -3180,6 +3180,38 @@ mod tests {
     }
 
     #[test]
+    fn mechanical_followup_preserves_only_the_same_scoped_parent_and_unchanged_approvals() {
+        let mut value = draft();
+        let text = value.to_string();
+        let raw = json!({"status":"revise","reason":"修订","scope":["page-1"],
+            "approved_articles":["page-0"],
+            "issues":[{"target":"page-1#2","requirement":"说明判断位置"}]}).to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let bound = round.bind(&raw, &text).unwrap();
+        let receipt = parse_record(&bound).unwrap();
+        let scope = vec!["page-1".to_string()];
+        assert!(receipt.parent_for_check(&text, &scope).is_none());
+        value[REVIEW_PARENT] = json!(outline_version(&text));
+        value[REVISED_ARTICLES] = json!(scope);
+        value["parts"][0]["chapters"][0]["articles"][1]["question"] = json!("第一次修订");
+        let intermediate = value.to_string();
+        assert!(receipt.parent_for_check(&intermediate, &["page-0".into()]).is_none());
+        let parent = receipt.parent_for_check(&intermediate, &scope).unwrap();
+        value[REVIEW_PARENT] = json!(parent);
+        value["parts"][0]["chapters"][0]["articles"][1]["question"] = json!("再次修订");
+        let approved = |draft: &Value| ReviewRound::new(&draft.to_string(), Some(&bound))
+            .unwrap().ledger.approved("page-0");
+        assert!(approved(&value));
+        value["parts"][0]["chapters"][0]["articles"][0]["title"] = json!("内容已变");
+        assert!(!approved(&value));
+        value[REVIEW_PARENT] = json!([]);
+        assert!(receipt.parent_for_check(&value.to_string(), &scope).is_none());
+        value[REVIEW_PARENT] = json!(parent);
+        value[REVISED_ARTICLES] = json!(["page-0"]);
+        assert!(receipt.parent_for_check(&value.to_string(), &scope).is_none());
+    }
+
+    #[test]
     fn revised_batches_keep_resolution_ids_and_require_all_local_findings() {
         let mut value = draft();
         value[REVIEW_ISSUES] = json!([

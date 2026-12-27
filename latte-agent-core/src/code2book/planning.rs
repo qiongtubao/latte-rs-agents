@@ -3761,6 +3761,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         withdraw: vec![],
         reason: reason.into(),
         gap_repair: Some(report),
+        check_parent: None,
         citation_repair: None,
     })
 }

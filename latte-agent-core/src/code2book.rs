@@ -421,6 +421,10 @@ pub(crate) struct OutlineReview {
     gap_repair: Option<planning::Gaps>,
     #[serde(skip)]
     citation_repair: Option<citation_repair::CitationRepair>,
+    // Only the engine can bridge a mechanical correction back to the
+    // preceding scoped reviewer. Never accept this link from a receipt.
+    #[serde(skip)]
+    check_parent: Option<Vec<u8>>,
     base: Vec<u8>,
     approved: bool,
     #[serde(default)]
@@ -1330,6 +1334,7 @@ fn parse_review(
         levels: None,
         gap_repair: None,
         citation_repair: None,
+        check_parent: None,
         base: outline_version(draft),
         approved,
         evidence_only,
@@ -2495,6 +2500,7 @@ pub(crate) fn outline_repair_for(
     // article has an invalid experiment. Match the first reported field.
     findings.sort_by_key(|(_, field, _)| field.starts_with("coverage."));
     let Some((key, field, reason)) = findings.first() else { return prior };
+    let mechanical = prior.is_none();
     let mut review = if let Some(review) = prior {
         review
     } else {
@@ -2507,7 +2513,7 @@ pub(crate) fn outline_repair_for(
             levels: None, base: outline_version(draft), approved: false, evidence_only: false,
             articles: Some(vec![]), requests: vec![], withdraw: vec![],
             reason: "按固定版本证据修订大纲字段".into(),
-            gap_repair: None, citation_repair: None,
+            gap_repair: None, citation_repair: None, check_parent: None,
         }
     };
     for (key, field, requirement) in findings {
@@ -2521,6 +2527,10 @@ pub(crate) fn outline_repair_for(
             review.issues.push(Issue { target, requirement, alternatives: vec![] });
         }
     }
+    if mechanical {
+        review.check_parent = raw.and_then(review::parse_record)
+            .and_then(|receipt| receipt.parent_for_check(draft, review.articles.as_deref()?));
+    }
     Some(review)
 }
 
@@ -2530,6 +2540,20 @@ pub(crate) fn display_outline_review(raw: &str) -> &str {
 }
 
 impl OutlineReview {
+    // A check between patch and re-review has no approvals of its own.
+    // Preserve the reviewer link only for the same authorized article set.
+    // ReviewRound still verifies every article and dependency digest.
+    fn parent_for_check(&self, draft: &str, scope: &[String]) -> Option<Vec<u8>> {
+        if self.approved || self.needs_evidence() || self.ledger.is_none()
+            || scope.is_empty() || self.article_scope()?.as_slice() != scope
+        {
+            return None;
+        }
+        let metadata: Value = decode(draft).ok()?;
+        (metadata[REVIEW_PARENT] == json!(self.base) && metadata[REVISED_ARTICLES] == json!(scope))
+            .then(|| self.base.clone())
+    }
+
     pub(crate) fn approved(&self) -> bool {
         self.approved
     }
@@ -3540,7 +3564,7 @@ impl OutlineReview {
             snapshot[REVIEW_ISSUES] = json!(blockers);
         }
         if revised.is_some() {
-            snapshot[REVIEW_PARENT] = json!(self.base);
+            snapshot[REVIEW_PARENT] = json!(self.check_parent.as_ref().unwrap_or(&self.base));
         }
         if !retained.is_empty() {
             snapshot[RETAINED_REVIEW_SOURCES] = json!(retained);

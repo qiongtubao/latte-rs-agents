@@ -77,6 +77,7 @@ pub(crate) fn citation_review(
         withdraw: vec![],
         reason: reason.into(),
         gap_repair: None,
+        check_parent: None,
         citation_repair: Some(CitationRepair { invalid, hints }),
     })
 }
