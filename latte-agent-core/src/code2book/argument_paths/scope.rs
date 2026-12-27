@@ -1,5 +1,6 @@
 //! A lower bound from pinned definitions, never a build or runtime inventory.
 use super::*;
+mod rust;
 
 pub(in crate::code2book) fn reachable<'a>(
     cwd: &Path,
@@ -26,6 +27,8 @@ pub(in crate::code2book) fn reachable<'a>(
                 .or_insert(Some(s));
         }
     }
+    let mut modules =
+        (lang == "rust").then(|| rust::Modules::new(cwd, revision, &root.path, raw, sites.clone()));
     let mut queue = vec![(root.symbol.clone(), root.path.clone(), sites)];
     let mut cursor = 0;
     let mut budget = 64;
@@ -44,6 +47,17 @@ pub(in crate::code2book) fn reachable<'a>(
                 break;
             }
             budget -= 1;
+            if let Some(modules) = &mut modules {
+                if let Some((target, sites)) = modules.target(&path, def, call) {
+                    if !queue
+                        .iter()
+                        .any(|(name, file, _)| name == &call.name && file == &target)
+                    {
+                        queue.push((call.name.clone(), target, sites));
+                    }
+                }
+                continue;
+            }
             if queue.iter().any(|(known, _, _)| known == &call.name) {
                 continue;
             }
@@ -74,7 +88,24 @@ pub(in crate::code2book) fn reachable<'a>(
             }
         }
     }
-    (queue.len() > 1).then(|| queue.into_iter().map(|(name, _, _)| name).collect())
+    if queue.len() < 2 {
+        return None;
+    }
+    Some(
+        queue
+            .iter()
+            .map(|(name, path, _)| {
+                if queue
+                    .iter()
+                    .any(|(other, file, _)| other == name && file != path)
+                {
+                    format!("{path}::{name}")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 pub(in crate::code2book) fn conflict(names: &[String], text: &str) -> Option<String> {
