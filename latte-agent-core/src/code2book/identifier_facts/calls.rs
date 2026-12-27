@@ -10,6 +10,7 @@ pub(super) struct ByLine {
 
 #[derive(Debug)]
 struct DirectCall {
+    bytes: std::ops::Range<usize>,
     span: std::ops::RangeInclusive<usize>,
     name: String,
     arguments: Vec<Option<String>>,
@@ -35,6 +36,7 @@ impl ByLine {
             .map(|child| operand(child, raw))
             .collect();
         self.direct.push(DirectCall {
+            bytes: node.byte_range(),
             span: line..=end,
             name: raw[name.byte_range()].to_owned(),
             arguments,
@@ -475,6 +477,35 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn advisory_citations_require_the_complete_call_not_just_a_matching_callee() {
+        let m = material(&[
+            "inspect(item,",
+            "  /* output */ &ready, read(ctx, 1));",
+            "emit(\"a b\"); emit(\"xyz\");",
+            "use_value(i + +j);",
+        ]);
+        for valid in [
+            "第 42-43 行 `inspect(item,&ready,read(ctx, 1))`",
+            "第 43 行 `read(ctx,1)`",
+            "第 44 行 `emit( \"a b\" )`",
+            "第 44 行 `emit(\"xyz\")`",
+            "第 45 行 `use_value(i+ +j)`",
+        ] {
+            assert!(check_advisory_sites(&m, valid).is_ok(), "{valid}");
+        }
+        for wrong in [
+            "第 42 行 `inspect(item,ready,read(ctx,1))`",
+            "第 42 行 `inspect(item, &ready, read(ctx, 2))`",
+            "第 44 行 `emit(\"ab\")`",
+            "第 44 行 `emit(\"xyz\"); emit(\"a b\")`",
+            "第 45 行 `use_value(i++j)`",
+            "第 43 行 `read(ctx,1)`，第 44 行 `emit(\"other\")`",
+        ] {
+            assert!(check_advisory_sites(&m, wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

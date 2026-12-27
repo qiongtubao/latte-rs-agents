@@ -368,6 +368,31 @@ pub(super) fn resolve(m: &Value, target: &str, ids: &str) -> Result<String, Refe
     Ok(format!("{PREFIX}{} {digest}", labels.join(",")))
 }
 
+// Optional suggestions can cite the same short handles as blocking findings.
+// Resolve them as one set against the current field, never against a saved
+// projection. Repeated mentions of one handle have the same dependency.
+pub(in crate::code2book) fn advisory_binding(
+    m: &Value,
+    target: &str,
+    text: &str,
+) -> Result<Option<String>, String> {
+    if !text.contains('@') {
+        return Ok(None);
+    }
+    static HANDLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"@[a-zA-Z0-9_]+").unwrap()
+    });
+    let ids: BTreeSet<_> = HANDLE.find_iter(text).map(|id| id.as_str()).collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let ids = ids.into_iter().collect::<Vec<_>>().join(",");
+    resolve(m, target, &ids).map(Some).map_err(|error| match error {
+        ReferenceError::OutsideScope(_) => format!("建议引用超出 {target} 的证据范围，请人工核对"),
+        _ => "建议引用的证据编号无效或过期，请人工核对".to_owned(),
+    })
+}
+
 pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
     resolve(m, target, ids).ok()
 }

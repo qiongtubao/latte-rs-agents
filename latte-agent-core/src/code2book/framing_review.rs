@@ -53,7 +53,7 @@ impl FramingReview {
                 let root =
                     crate::task_worktree::TaskWorktree::resolve_repo_root(&root).unwrap_or(root);
                 Some(
-                    polish::selected(&root, &reference, base["_article_base"].as_str()?, &draft)
+                    polish::selected(&root, &reference, base["_article_base"].as_str()?, &draft, &base)
                         .ok()?
                         .0,
                 )

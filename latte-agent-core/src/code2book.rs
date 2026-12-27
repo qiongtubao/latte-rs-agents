@@ -7142,7 +7142,7 @@ pub(crate) async fn execute(
                 let (_, before) = publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)?
                     .ok_or("当前验收稿已过期，请先更新文章")?;
                 let base = publication::article_base(cwd, id, chapter, article)?;
-                let (field, suggestion) = polish::selected(cwd, topic, &base, &before)?;
+                let (field, suggestion) = polish::selected(cwd, topic, &base, &before, &payload)?;
                 identifier_facts::check_advisory_sites(&material, &suggestion)?;
                 if let Err(failure) = article_contract::check_submission(&before, &material) {
                     if !failure.only_field(&field) {

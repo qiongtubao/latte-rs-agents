@@ -195,6 +195,36 @@ fn advisory_count_conflict(m: &Material, text: &str) -> Option<String> {
     None
 }
 
+// Compare complete C tokens. Removing whitespace from raw source would
+// also change literals and merge operators such as "+ +" into "++".
+fn call_tokens(raw: &str) -> Option<Vec<&str>> {
+    let source = format!("{raw};");
+    let tree = return_facts::parse_c(&source)?;
+    let root = tree.root_node();
+    let call = root.named_child(0)?.named_child(0)?;
+    if root.has_error() || call.kind() != "call_expression" || call.byte_range() != (0..raw.len()) {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut cursor = call.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() != "comment" {
+            if !matches!(node.kind(), "string_literal" | "char_literal")
+                && cursor.goto_first_child()
+            {
+                continue;
+            }
+            tokens.push(&raw[node.byte_range()]);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(tokens);
+            }
+        }
+    }
+}
+
 // An advisory can contain several inline citations. A single unsupported
 // location makes the entire suggestion unsuitable for automatic execution.
 // Out-of-window citations cannot authorize an edit to the main excerpt.
@@ -212,10 +242,11 @@ pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Re
         regex::Regex::new(concat!(
             r"第\s*([0-9]{1,9})(?:\s*[-–—~至]\s*([0-9]{1,9}))?\s*行\s*",
             r"(?:（[^（）\n。]{1,80}）\s*)?(?:的|调用|为|是)?\s*",
-            r"`([a-zA-Z_][a-zA-Z_0-9]*)\s*\([^`\n]*\)`"
+            r"`(([a-zA-Z_][a-zA-Z_0-9]*)\s*\([^`\n]*\))`"
         ))
         .unwrap()
     });
+    let source = std::cell::OnceCell::new();
     for c in SITE.captures_iter(text) {
         let Ok(start) = c[1].parse::<usize>() else {
             continue;
@@ -224,19 +255,31 @@ pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Re
             .get(2)
             .and_then(|s| s.as_str().parse::<usize>().ok())
             .unwrap_or(start);
-        let name = &c[3];
+        let quoted = &c[3];
+        let name = &c[4];
         if start > end || start < m.start_line || end >= m.start_line.saturating_add(m.code.len()) {
             return Err(format!(
                 "建议引用的第 {start} 至 {end} 行 {name} 调用不在主引文范围内，请人工核对"
             ));
         }
         let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
-        if !calls
-            .iter()
-            .any(|call| call.name == name && (start..=end).contains(call.span.start()))
-        {
+        let raw = source.get_or_init(|| m.code.join("\n"));
+        let expected = std::cell::OnceCell::new();
+        if !calls.iter().any(|call| {
+            if call.name != name || !(start..=end).contains(call.span.start()) {
+                return false;
+            }
+            let Some(actual) = raw.get(call.bytes.clone()) else {
+                return false;
+            };
+            actual == quoted
+                || expected
+                    .get_or_init(|| call_tokens(quoted))
+                    .as_ref()
+                    .is_some_and(|tokens| call_tokens(actual).as_ref() == Some(tokens))
+        }) {
             return Err(format!(
-                "无法在主引文 {} 第 {start} 至 {end} 行确认 {name} 调用，请人工核对建议",
+                "无法在主引文 {} 第 {start} 至 {end} 行确认 {name} 调用及实参，请人工核对建议",
                 m.source_path
             ));
         }

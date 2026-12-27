@@ -63,7 +63,13 @@ struct Entry {
     suggestion: String,
 }
 
-fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Result<Entry, String> {
+fn entry(
+    reference: &str,
+    base: &str,
+    draft: &Draft,
+    suggestion: String,
+    payload: &Value,
+) -> Result<Entry, String> {
     // Match a literal leading field only. Never infer a destination from
     // keywords inside the recommendation, or accept a whole dictionary.
     let key = suggestion
@@ -94,13 +100,21 @@ fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Resu
         }
         _ => None,
     };
-    let id = publication::sha256(compact(&(reference, base, &target, &suggestion))?.as_bytes())
-        [..24]
-        .to_owned();
+    let binding = match target.as_deref() {
+        Some(key) => article_findings::catalog::advisory_binding(payload, key, &suggestion),
+        None => Ok(None),
+    };
+    // Preserve IDs for suggestions without handles. A scoped suggestion
+    // incorporates the full evidence digest, not only its displayed prefix.
+    let identity = match &binding {
+        Ok(Some(anchor)) => compact(&(reference, base, &target, &suggestion, anchor))?,
+        _ => compact(&(reference, base, &target, &suggestion))?,
+    };
+    let id = publication::sha256(identity.as_bytes())[..24].to_owned();
     Ok(Entry {
         id,
-        target,
-        manual_reason: None,
+        target: target.filter(|_| binding.is_ok()),
+        manual_reason: binding.err(),
         suggestion,
     })
 }
@@ -128,6 +142,7 @@ pub(super) fn save(
 ) -> Result<String, String> {
     let (book, chapter, article) = article_ref(reference)?;
     let path = path(reference)?;
+    let payload: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
     let mut suggestions = notes(vars.get("article_review").ok_or("缺少审阅记录")?);
     // A local review only saw the changed field. Carry forward verified
     // siblings, never a global suggestion or an old authorization token.
@@ -146,7 +161,7 @@ pub(super) fn save(
                 let Some(text) = row["suggestion"].as_str().filter(|s| s.len() <= 2048) else {
                     continue;
                 };
-                let prior = entry(reference, old_base, draft, text.to_owned())?;
+                let prior = entry(reference, old_base, draft, text.to_owned(), &payload)?;
                 if prior.target.as_deref() == Some(key) && row["id"] == prior.id {
                     suggestions.push(prior.suggestion);
                 }
@@ -162,7 +177,7 @@ pub(super) fn save(
     let base = publication::article_base(cwd, book, chapter, article)?;
     let mut entries = suggestions
         .into_iter()
-        .map(|s| entry(reference, &base, draft, s))
+        .map(|s| entry(reference, &base, draft, s, &payload))
         .collect::<Result<Vec<_>, _>>()?;
     // A literal field label can still name an engine-owned block. Give the
     // user a manual note, not a command that the patch writer cannot run.
@@ -208,6 +223,7 @@ pub(super) fn selected(
     topic: &str,
     base: &str,
     draft: &Draft,
+    payload: &Value,
 ) -> Result<(String, String), String> {
     let (id, reference) = selection(topic).ok_or("缺少润色编号")?;
     let raw =
@@ -228,7 +244,11 @@ pub(super) fn selected(
         base,
         draft,
         row["suggestion"].as_str().ok_or("建议无效")?.into(),
+        payload,
     )?;
+    if let Some(reason) = item.manual_reason {
+        return Err(reason);
+    }
     if item.id != id || row["target"] != json!(item.target) {
         return Err("润色建议或字段已变化".into());
     }
@@ -255,6 +275,7 @@ pub(crate) fn prepare(
         topic,
         payload["_article_base"].as_str().ok_or("缺少验收稿版本")?,
         &draft,
+        &payload,
     )?;
     identifier_facts::check_advisory_sites(&decode(material)?, &suggestion)?;
     let mut vars = vars.clone();
@@ -351,7 +372,11 @@ mod tests {
     #[test]
     fn explicit_field_label_still_requires_one_literal_key() {
         let d = draft();
-        let target = |s: &str| entry(REF, "base", &d, s.into()).unwrap().target;
+        let target = |s: &str| {
+            entry(REF, "base", &d, s.into(), &Value::Null)
+                .unwrap()
+                .target
+        };
         assert_eq!(
             target("字段名 example_reason：补充断言条件").as_deref(),
             Some("example_reason")
@@ -392,19 +417,70 @@ mod tests {
             saved["entries"][0]["id"].as_str().unwrap()
         );
         assert_eq!(article_ref(&topic).unwrap(), ("book", "ch", "lesson"));
-        assert_eq!(selected(cwd, &topic, &base, &draft).unwrap().0, "notes.42");
+        assert_eq!(
+            selected(cwd, &topic, &base, &draft, &Value::Null)
+                .unwrap()
+                .0,
+            "notes.42"
+        );
         assert!(saved["entries"][1]["target"].is_null());
-        assert!(selected(cwd, &topic, "another", &draft).is_err());
+        assert!(selected(cwd, &topic, "another", &draft, &Value::Null).is_err());
         saved["entries"][0]["target"] = json!("explanation");
         atomic_write(cwd, &name, &compact(&saved).unwrap()).unwrap();
-        assert!(selected(cwd, &topic, &base, &draft).is_err());
+        assert!(selected(cwd, &topic, &base, &draft, &Value::Null).is_err());
         vars.insert("article_review".into(), "VERDICT: PASS".into());
         save(cwd, REF, &draft, &vars, None).unwrap();
-        assert!(selected(cwd, &topic, &base, &draft).is_err());
+        assert!(selected(cwd, &topic, &base, &draft, &Value::Null).is_err());
         assert_eq!(
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
         );
+    }
+
+    #[test]
+    fn advice_requires_every_cited_fact_to_match_the_current_field_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["primary_request"] = json!({"size":64});
+        payload["article_contract"]["evidence"]["explanation"] = json!(["primary_request"]);
+        vars.insert("material".into(), payload.to_string());
+        let view = article_findings::catalog::review_view(&payload, Some(&["explanation"]));
+        let code = view["common"].as_object().unwrap().keys().next().unwrap();
+        let scoped = view["by_target"]["explanation"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        let pass = attach(
+            "VERDICT: PASS".into(),
+            &[
+                format!("explanation：核对 {scoped} 和 {code}，再说明 {scoped}。"),
+                format!("answer：核对 {code} 和 {scoped}。"),
+                format!("recap：引用 {code} 和 @0000000000。"),
+            ],
+        )
+        .unwrap();
+        vars.insert("article_review".into(), pass);
+        save(dir.path(), REF, &draft(), &vars, None).unwrap();
+        let saved: Value =
+            decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        let rows = saved["entries"].as_array().unwrap();
+        assert_eq!(rows[0]["target"], "explanation");
+        for row in &rows[1..] {
+            assert!(row["target"].is_null());
+            assert!(row["manual_reason"].is_string());
+        }
+        let topic = format!("--polish {} {REF}", rows[0]["id"].as_str().unwrap());
+        let pick = |m| selected(dir.path(), &topic, "absent", &draft(), m);
+        assert!(pick(&payload).is_ok());
+        let mut stale = payload.clone();
+        stale["revision"] = json!("next");
+        assert!(pick(&stale).is_err());
+        let mut restricted = payload.clone();
+        restricted["article_contract"]["evidence"]["explanation"] = json!([]);
+        assert!(pick(&restricted).is_err());
     }
 
     #[test]
@@ -420,6 +496,7 @@ mod tests {
                 good.into(),
                 bad.into(),
                 wrong_line.into(),
+                "recap：第 43 行 `free(y)`。".into(),
                 "answer：第 44-46 行（条件分支）的 `free(x)`。".into(),
             ],
         )
@@ -435,7 +512,7 @@ mod tests {
             assert!(row["target"].is_null());
             assert!(row["manual_reason"].as_str().unwrap().contains("人工核对"));
             let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
-            assert!(selected(dir.path(), &topic, "absent", &draft()).is_err());
+            assert!(selected(dir.path(), &topic, "absent", &draft(), &Value::Null).is_err());
         }
     }
 
@@ -454,7 +531,7 @@ mod tests {
         assert_eq!(row["suggestion"], "notes.2：补充解释");
         assert!(row["target"].is_null());
         let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
-        assert!(selected(dir.path(), &topic, "absent", &draft).is_err());
+        assert!(selected(dir.path(), &topic, "absent", &draft, &Value::Null).is_err());
     }
 
     #[test]
@@ -549,7 +626,14 @@ mod tests {
         assert_eq!(row["target"], "notes.42");
         assert_ne!(row["id"], old["entries"][1]["id"]);
         let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
-        assert!(selected(cwd, &topic, new["base"].as_str().unwrap(), &article).is_ok());
+        assert!(selected(
+            cwd,
+            &topic,
+            new["base"].as_str().unwrap(),
+            &article,
+            &Value::Null
+        )
+        .is_ok());
     }
 
     #[test]
