@@ -5,6 +5,7 @@ pub(super) mod blueprint;
 pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
+mod experiment_facts;
 mod index;
 pub(super) mod operation;
 pub(super) mod placement;
@@ -1785,16 +1786,23 @@ pub(super) fn indexed_definitions(survey: &Survey) -> Definitions<'_> {
     definitions
 }
 
-// A batch can mention the same file many times. Cache line counts,
-// loading source again only when a claim needs syntax evidence.
+// Reuse a pinned blob across line and syntax checks in the same survey batch.
 pub(super) struct ReferenceLines<'a> {
     cwd: Option<&'a Path>,
-    counts: BTreeMap<String, usize>,
+    pinned_files: BTreeMap<String, String>,
 }
 
 impl<'a> ReferenceLines<'a> {
     pub(super) fn new(cwd: Option<&'a Path>) -> Self {
-        Self { cwd, counts: BTreeMap::new() }
+        Self { cwd, pinned_files: BTreeMap::new() }
+    }
+
+    fn pinned(&mut self, cwd: &Path, survey: &Survey, path: &str) -> Result<&str, String> {
+        Ok(match self.pinned_files.entry(path.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) =>
+                e.insert(source_text(cwd, &survey.revision, path)?),
+        })
     }
 
     fn check(
@@ -1809,27 +1817,18 @@ impl<'a> ReferenceLines<'a> {
         let target = (path == source.path)
             .then(|| argument_paths::write_target(suffix))
             .flatten();
-        let mut content = None;
-        let count = match self.counts.get(path) {
-            Some(count) if target.is_none() => *count,
-            _ => {
-                let raw = match source_text(cwd, &survey.revision, path) {
-                    Ok(raw) => raw,
-                    Err(error) => return Some(format!("无法核对 {path} 的固定版本行号：{error}")),
-                };
-                let count = raw.lines().count();
-                self.counts.insert(path.to_owned(), count);
-                content = Some(raw);
-                count
-            }
+        let content = match self.pinned(cwd, survey, path) {
+            Ok(raw) => raw,
+            Err(error) => return Some(format!("无法核对 {path} 的固定版本行号：{error}")),
         };
+        let count = content.lines().count();
         let (start, end) = range.split_once(['-', '–', '—']).unwrap_or((range, range));
         let start = start.parse::<usize>().unwrap_or(0);
         let end = end.parse::<usize>().unwrap_or(0);
         if start == 0 || end < start || end > count {
             return Some(format!("引用 {path}:{range} 行号无效，固定版本范围为 1-{count}"));
         }
-        argument_paths::write_evidence_error(content.as_deref()?, source, start, end, target?)
+        argument_paths::write_evidence_error(content, source, start, end, target?)
     }
 }
 
@@ -1874,9 +1873,6 @@ pub(super) fn experiment_reference_error(
     text: &str,
     lines: &mut ReferenceLines<'_>,
 ) -> Option<String> {
-    if !EXPERIMENT_FILE.is_match(text) {
-        return None;
-    }
     // Generated recipes are owned by the engine, not editable prose.
     let contrast = field.starts_with("coverage.contrast.");
     if (!contrast && checkpoints::pinned_experiments(survey).any(|key| key == article.key))
@@ -1885,6 +1881,12 @@ pub(super) fn experiment_reference_error(
                 || route.fixed_experiments(article)[usize::from(contrast)].is_some()
         })
     {
+        return None;
+    }
+    if let Some(reason) = experiment_facts::check(lines, survey, article, field, text) {
+        return Some(reason);
+    }
+    if !EXPERIMENT_FILE.is_match(text) {
         return None;
     }
     if let Some(reason) = check_definition_claim(&article.source, text, || {

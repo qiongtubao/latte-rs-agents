@@ -1,0 +1,338 @@
+//! Narrow contradictions in editable experiment prose. Never infer a
+//! control-flow edge from a word match or a partial lesson excerpt.
+use super::*;
+use regex::Regex;
+use std::sync::LazyLock;
+
+static CHECK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([0-9]+)(?:[-–—]([0-9]+))?\s*行的?(?:溢出|条件|分支|边界|参数|空指针)?(?:检查|判断|判定|执行|调用|赋值|返回|断言)").unwrap()
+});
+static ABOVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)([A-Za-z_][A-Za-z_0-9]*)\s*(?:改为|设置为)?\s*(?:>|超过|大于|越过)\s*([A-Za-z_][A-Za-z_0-9]*)(?:[^A-Za-z_0-9]|$)").unwrap()
+});
+static FAILURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:assert|断言)\s*(?:先|会|首先)?失败").unwrap());
+
+fn claims_failure(observe: &str) -> bool {
+    let Some(hit) = FAILURE.find(observe) else {
+        return false;
+    };
+    let prefix = observe[..hit.start()]
+        .rsplit(['，', '。', '；', ',', ';'])
+        .next()
+        .unwrap_or_default();
+    !prefix.contains(['不', '未', '无', '否', '没']) && !prefix.contains("避免")
+}
+
+pub(super) fn check(
+    lines: &mut ReferenceLines<'_>,
+    survey: &Survey,
+    article: &Article,
+    field: &str,
+    text: &str,
+) -> Option<String> {
+    let source = &article.source;
+    let coverage = article.coverage.as_ref()?;
+    let (condition, observe) = if field.starts_with("coverage.contrast.") {
+        let c = coverage.contrast.as_ref()?;
+        (&c.condition, &c.observe)
+    } else {
+        (&coverage.condition, &coverage.observe)
+    };
+    let assertion = claims_failure(observe) && ABOVE.is_match(condition);
+    if !assertion && !CHECK.is_match(text) {
+        return None;
+    }
+    if graph_language(&source.path).ok()? != "c" {
+        return None;
+    }
+    let span = indexed_definition(survey, source)?;
+    let raw = lines.pinned(lines.cwd?, survey, &source.path).ok()?;
+    let code = raw
+        .lines()
+        .skip(span.start.checked_sub(1)?)
+        .take(span.end.checked_sub(span.start)? + 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !EXPERIMENT_FILE.is_match(text) {
+        for hit in CHECK.captures_iter(text) {
+            let start = hit[1].parse::<usize>().ok()?;
+            let end = hit
+                .get(2)
+                .map_or(&hit[1], |m| m.as_str())
+                .parse::<usize>()
+                .ok()?;
+            if start < span.start || end < start || end > span.end {
+                continue;
+            }
+            if comments_only(&code, start - span.start, end - span.start)? {
+                return Some(format!(
+                    "固定版本 {}:{start}-{end} 只有注释，不能作为执行检查的证据，请核对实际语句行号",
+                    source.path
+                ));
+            }
+        }
+    }
+    if !assertion {
+        return None;
+    }
+    let (guard, target) = unreachable(&code, condition, observe)?;
+    let line = span.start + target;
+    if !(source.start..=source.end).contains(&line) {
+        return None;
+    }
+    Some(format!(
+        "固定版本 {}:{} 的提前返回会截断该输入，无法到达第 {line} 行断言。请核对触发条件与实际返回路径",
+        source.path,
+        span.start + guard
+    ))
+}
+
+fn comments_only(code: &str, lo: usize, hi: usize) -> Option<bool> {
+    let tree = return_facts::parse_c(code)?;
+    let mut found = false;
+    for (row, line) in code.lines().enumerate().take(hi + 1).skip(lo) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let first = tree_sitter::Point::new(row, line.len() - line.trim_start().len());
+        let last = tree_sitter::Point::new(row, line.trim_end().len());
+        if tree
+            .root_node()
+            .named_descendant_for_point_range(first, last)?
+            .kind()
+            != "comment"
+        {
+            return Some(false);
+        }
+        found = true;
+    }
+    Some(found)
+}
+
+// Only accept a direct top-level return guard on the input, optionally
+// wrapped by a branch hint. An OR is sufficient, an AND is not.
+fn unreachable(code: &str, condition: &str, observe: &str) -> Option<(usize, usize)> {
+    let hit = ABOVE.captures(condition)?;
+    let (var, limit) = (&hit[1], &hit[2]);
+    let expected = format!("{var}<={limit}");
+    if !crate::learn_cite::contains_word(&observe.replace(' ', ""), &expected) {
+        return None;
+    }
+    let brace = code.find('{')?;
+    if !crate::learn_cite::contains_word(&code[..brace], var) {
+        return None;
+    }
+    let body = format!("void test(){}", &code[brace..]);
+    let tree = return_facts::parse_c(&body)?;
+    let block = return_facts::definition(&tree, &body, "test")?.child_by_field_name("body")?;
+    let text = |n: tree_sitter::Node<'_>| n.utf8_text(body.as_bytes()).ok();
+    let offset = code[..brace].matches('\n').count();
+    let mut guard = None;
+    let mut cursor = block.walk();
+    for n in block.named_children(&mut cursor) {
+        if n.kind() == "comment" {
+            continue;
+        }
+        if n.kind() == "if_statement" {
+            let mut arm = n.child_by_field_name("consequence")?;
+            if arm.kind() == "compound_statement" && arm.named_child_count() == 1 {
+                arm = arm.named_child(0)?;
+            }
+            if arm.kind() == "return_statement" && n.child_by_field_name("alternative").is_none() {
+                let mut cond = plain(n.child_by_field_name("condition")?)?;
+                if cond.kind() == "call_expression"
+                    && matches!(
+                        text(cond.child_by_field_name("function")?)?,
+                        "likely" | "unlikely"
+                    )
+                {
+                    cond = argument(cond)?;
+                }
+                // Follow only the first operand of a disjunction. No proof
+                // based on an operand that might never be evaluated.
+                while op(cond, &body) == Some("||") {
+                    cond = plain(cond.child_by_field_name("left")?)?;
+                }
+                if op(cond, &body) == Some(">") && text(cond.child_by_field_name("left")?)? == var {
+                    let bound = text(cond.child_by_field_name("right")?)?;
+                    if bound
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                    {
+                        guard = Some((offset + n.start_position().row, bound));
+                        continue;
+                    }
+                }
+            }
+        }
+        if may_change_input(n, &body, var) {
+            return None;
+        }
+        let call = n
+            .named_child(0)
+            .filter(|c| n.kind() == "expression_statement" && c.kind() == "call_expression");
+        if let (Some(call), Some((line, bound))) = (call, guard) {
+            if text(call.child_by_field_name("function")?)? != "assert" {
+                continue;
+            }
+            let mut test = argument(call)?;
+            if op(test, &body) == Some("&&") {
+                let order = plain(test.child_by_field_name("left")?)?;
+                if op(order, &body) != Some("<")
+                    || text(order.child_by_field_name("left")?)? != bound
+                    || text(order.child_by_field_name("right")?)? != limit
+                {
+                    continue;
+                }
+                test = plain(test.child_by_field_name("right")?)?;
+            } else if bound != limit {
+                continue;
+            }
+            if op(test, &body) == Some("<=")
+                && text(test.child_by_field_name("left")?)? == var
+                && text(test.child_by_field_name("right")?)? == limit
+            {
+                return Some((line, offset + n.start_position().row));
+            }
+        }
+    }
+    None
+}
+
+fn plain(mut n: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    while n.kind() == "parenthesized_expression" {
+        n = n.named_child(0)?;
+    }
+    Some(n)
+}
+
+fn argument(call: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let args = call.child_by_field_name("arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    plain(args.named_child(0)?)
+}
+
+fn op<'s>(n: tree_sitter::Node<'_>, code: &'s str) -> Option<&'s str> {
+    n.child_by_field_name("operator")?
+        .utf8_text(code.as_bytes())
+        .ok()
+}
+
+fn may_change_input(n: tree_sitter::Node<'_>, code: &str, var: &str) -> bool {
+    if matches!(
+        n.kind(),
+        "assignment_expression" | "update_expression" | "pointer_expression"
+    ) && n
+        .utf8_text(code.as_bytes())
+        .is_ok_and(|s| crate::learn_cite::contains_word(s, var))
+    {
+        return true;
+    }
+    let mut cursor = n.walk();
+    let changed = n
+        .named_children(&mut cursor)
+        .any(|c| may_change_input(c, code, var));
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires LATTE_SURVEY_REPO and LATTE_SURVEY_BOOK"]
+    fn inspect_saved_experiments() {
+        let cwd = std::path::PathBuf::from(std::env::var_os("LATTE_SURVEY_REPO").unwrap());
+        let id = std::env::var("LATTE_SURVEY_BOOK").unwrap();
+        let book: Book =
+            decode(&std::fs::read_to_string(cwd.join(book_store(&id))).unwrap()).unwrap();
+        let raw = survey_pinned(&cwd, "").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        assert_eq!(book.revision, survey.revision);
+        let mut errors = Vec::new();
+        experiment_errors(
+            Some(&cwd),
+            outline_articles(&book.outline).enumerate(),
+            Some(&survey),
+            |_, _, msg| errors.push(msg),
+        );
+        for msg in &errors {
+            println!("{msg}");
+        }
+        if let Some(first) = errors.first() {
+            let check = format!("VERDICT: REJECT\n{first}");
+            let draft = encode(&book.outline).unwrap();
+            let review = outline_repair_for(&cwd, &draft, None, Some(&check), Some(&raw)).unwrap();
+            for issue in review.issues {
+                println!("repair {}", issue.target);
+            }
+        }
+    }
+
+    #[test]
+    fn validates_paired_fields_and_accepts_a_corrected_experiment() {
+        let survey:Survey=serde_json::from_value(json!({"revision":"pinned","topic":"test","format":"md",
+            "files":{"lib.c":{"result":{"definitions":[{"path":"lib.c","symbol":"run","start":1,"end":6}]}}}
+        })).unwrap();
+        let mut article: Article =
+            serde_json::from_value(json!({"key":"run","title":"入口","question":"何时退出？",
+          "source":{"path":"lib.c","symbol":"run","start":3,"end":6},
+          "coverage":{"stages":["branch"],"condition":"普通输入","observe":"第 3 行的检查",
+            "contrast":{"condition":"传入 n > LIMIT","observe":"断言失败（n <= LIMIT）"}}}))
+            .unwrap();
+        let mut lines = ReferenceLines::new(Some(Path::new(".")));
+        lines.pinned_files.insert("lib.c".into(),"int run(int n) {\n if (n > LIMIT) return -1;\n /* check */\n assert(n <= LIMIT);\n return n;\n}".into());
+        let index = indexed_definitions(&survey);
+        let mut invalid = |a: &Article| {
+            a.review_fields()
+                .filter(|(field, text)| {
+                    field.starts_with("coverage.")
+                        && experiment_reference_error(&survey, &index, a, field, text, &mut lines)
+                            .is_some()
+                })
+                .map(|(f, _)| f)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            invalid(&article),
+            [
+                "coverage.observe",
+                "coverage.contrast.condition",
+                "coverage.contrast.observe"
+            ]
+        );
+        let c = article.coverage.as_mut().unwrap();
+        c.observe = "第 4 行的检查".into();
+        c.contrast.as_mut().unwrap().observe = "提前返回，不会触发断言失败（n <= LIMIT）".into();
+        assert!(invalid(&article).is_empty());
+    }
+
+    #[test]
+    fn distinguishes_comment_ranges_from_executable_checks() {
+        let code = "int f() {\n /*\n  * reason\n  */\n return 0; /* result */\n}";
+        assert_eq!(comments_only(code, 2, 3), Some(true));
+        assert_eq!(comments_only(code, 2, 4), Some(false));
+        assert_eq!(comments_only(code, 4, 4), Some(false));
+    }
+
+    #[test]
+    fn proves_only_an_unconditional_exit_before_the_claimed_assertion() {
+        let code = "int allocate(int bytes) {\nif (unlikely((bytes > FAST) || !ready)) { return slow(bytes); }\nassert((FAST < MAX) && (bytes <= MAX));\nreturn 1;\n}";
+        let input = "把 bytes 改为越过 MAX 后调用";
+        let claim = "核对哪条 assert 先失败（bytes <= MAX）";
+        assert_eq!(unreachable(code, input, claim), Some((1, 2)));
+        for other in [
+            code.replace("||", "&&"),
+            code.replace("if (", "bytes -= 1; if ("),
+            code.replace("if (", "adjust(&bytes); if ("),
+            code.replace("if (", "if (ready) if ("),
+            code.replace("return slow", "slow"),
+            code.replace("FAST < MAX", "OTHER < MAX"),
+        ] {
+            assert_eq!(unreachable(&other, input, claim), None);
+        }
+        assert_eq!(unreachable(code, input, "提前返回，未触发断言"), None);
+    }
+}
