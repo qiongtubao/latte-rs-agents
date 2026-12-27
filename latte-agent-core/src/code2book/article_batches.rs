@@ -32,6 +32,7 @@ fn local_note(m: &Material, line: usize) -> Option<String> {
         .or_else(|| macro_evidence::guarded_note(m, line))
 }
 
+mod refresh;
 mod windows;
 
 const NOTE_BATCH: usize = 8;
@@ -530,9 +531,10 @@ pub(super) fn review_seed(
     }
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
-    if signatures(payload, &draft, step).ok()?["framing"] != saved
-        || receipt["_approval_sha256"] != publication::approval(&m, &draft).ok()?
-    {
+    if signatures(payload, &draft, step).ok()?["framing"] != saved {
+        return refresh::candidate(receipt, payload, step, &draft, &m);
+    }
+    if receipt["_approval_sha256"] != publication::approval(&m, &draft).ok()? {
         return None;
     }
     article_blocks::check_receipts(receipt, &draft, &m).ok()?;

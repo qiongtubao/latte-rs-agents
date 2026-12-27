@@ -217,10 +217,46 @@ pub(super) fn write_inputs(
     input_digest(id, key, m, policy, &dependencies)
 }
 
-fn input_digest(id: &str, key: &str, m: &Material, policy: &str, dependencies: &Dependencies) -> Result<String, String> {
+fn input_digest(
+    id: &str,
+    key: &str,
+    m: &Material,
+    policy: &str,
+    dependencies: &Dependencies,
+) -> Result<String, String> {
+    input_digest_from_policy_hash(id, key, m, &sha256(policy.as_bytes()), dependencies)
+}
+
+fn input_digest_from_policy_hash(
+    id: &str,
+    key: &str,
+    m: &Material,
+    policy_hash: &str,
+    dependencies: &Dependencies,
+) -> Result<String, String> {
     Ok(sha256(
-        compact(&(id, key, m, dependencies, sha256(policy.as_bytes())))?.as_bytes(),
+        compact(&(id, key, m, dependencies, policy_hash))?.as_bytes(),
     ))
+}
+
+// Replay both digests with the same sealed policy and upstream hashes.
+// The caller separately verifies the permitted material delta.
+pub(super) fn same_policy_inputs(
+    receipt: &Value,
+    payload: &Value,
+    old: &Material,
+    current: &Material,
+) -> Option<bool> {
+    let (id, _, key) = article_ref(payload["article_contract"]["article"].as_str()?).ok()?;
+    let blocks = &receipt["_blocks"];
+    let policy = blocks["evidence"]["full"].as_str()?;
+    let deps: Dependencies = serde_json::from_value(blocks["dependencies"].clone()).ok()?;
+    let digest = |m: &Material| input_digest_from_policy_hash(id, key, m, policy, &deps).ok();
+    Some(
+        verified_blocks(receipt).ok()?
+            && receipt["_write_inputs"] == digest(old)?
+            && payload["_write_inputs"] == digest(current)?,
+    )
 }
 
 // The policy assembled by prepare_article includes every fact presented to
@@ -1320,6 +1356,78 @@ mod tests {
         }
         receipt.as_object_mut().unwrap().remove("_blocks");
         assert!(!verified_blocks(&receipt).unwrap());
+    }
+
+    #[test]
+    fn pruned_exit_reuses_only_verified_text_and_never_its_verdict() {
+        let vars = article_repair::tests::fixture();
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = wf.steps.iter().find(|s| s.id == "write").unwrap();
+        let mut original: Value = decode(&vars["material"]).unwrap();
+        original["article_contract"] = json!({"article":"book/ch/child"});
+        original["calculation_steps"] = json!([{"function":"alloc","steps":[],"definition":{
+            "start":40,"end":45,"returns":[43],"decisions":[{
+                "callee":"load","call_line":42,"flag":"ready","guard_line":43,
+                "equals":false,"return_line":43,"returned":"NULL",
+                "assignment":{"result":"value","end":42,"position":1,"null_exit":[
+                    {"path":"load.c","symbol":"load","line":90,"returned":91,"parameter":"ok",
+                     "other_exits":[{"line":80,"value":false,"returned":81,"result":"NULL"},
+                     {"line":83,"value":true,"returned":84,"result":"item"}]}
+                ]}
+            }]
+        }}]);
+        let old: Material = decode(&original.to_string()).unwrap();
+        let deps = Dependencies::new();
+        let digest = |m: &Material| input_digest("book", "child", m, "policy", &deps).unwrap();
+        original["_write_inputs"] = json!(digest(&old));
+        let mut current = original.clone();
+        let exits =
+            "/calculation_steps/0/definition/decisions/0/assignment/null_exit/0/other_exits";
+        current
+            .pointer_mut(exits)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        current["_write_inputs"] = json!(digest(&decode(&current.to_string()).unwrap()));
+        let signed = |draft: &Draft| {
+            let mut receipt = json!(draft);
+            receipt["_write_inputs"] = original["_write_inputs"].clone();
+            receipt["_approval_sha256"] = json!(approval(&old, draft).unwrap());
+            receipt["_blocks"] = article_batches::signatures(&original, draft, step).unwrap();
+            receipt["_blocks"]["dependencies"] = json!(deps);
+            receipt["_blocks"]["evidence"]["full"] = json!(sha256(b"policy"));
+            receipt["_blocks"]["calculation_steps"] = original["calculation_steps"].clone();
+            receipt["_blocks"]["paragraphs"] =
+                article_blocks::receipts(&receipt, draft, &old).unwrap();
+            receipt["_review_seal"] = json!(seal(&receipt, &deps).unwrap());
+            receipt
+        };
+        let seed =
+            |r: &Value, p: &Value| article_batches::review_seed(r, p, step, &p.to_string(), None);
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let receipt = signed(&draft);
+        let Some(migration::Seed::Draft(text)) = seed(&receipt, &current) else {
+            panic!("expected a fresh review")
+        };
+        assert_eq!(decode::<Value>(&text).unwrap(), json!(draft));
+        for key in ["_review_seal", "_approval_sha256", "explanation"] {
+            let mut changed = receipt.clone();
+            changed[key] = json!("changed");
+            assert!(seed(&changed, &current).is_none());
+        }
+        let mut changed = current.clone();
+        changed["_write_inputs"] = json!("changed");
+        assert!(seed(&receipt, &changed).is_none());
+        let mut changed = current.clone();
+        changed.pointer_mut(exits).unwrap()[0]["line"] = json!(85);
+        changed["_write_inputs"] = json!(digest(&decode(&changed.to_string()).unwrap()));
+        assert!(seed(&receipt, &changed).is_none());
+        draft.explanation = "第 80 行写回了一个标志。".into();
+        assert!(seed(&signed(&draft), &current).is_none());
     }
 
     #[test]
