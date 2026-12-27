@@ -1426,6 +1426,17 @@ mod tests {
         changed.pointer_mut(exits).unwrap()[0]["line"] = json!(85);
         changed["_write_inputs"] = json!(digest(&decode(&changed.to_string()).unwrap()));
         assert!(seed(&receipt, &changed).is_none());
+        for ranges in ["第 80 至 81 行或第 90 至 91 行", "第 90 至 91 行或第 80 至 81 行"] {
+            draft.explanation = format!("执行到 load.c {ranges}时先把 *ok 设为 false。");
+            let Some(migration::Seed::Draft(text)) = seed(&signed(&draft), &current) else {
+                panic!("equivalent citations should only need a fresh review")
+            };
+            let mut expected = json!(draft);
+            expected["explanation"] = json!("执行到 load.c 第 90 至 91 行时先把 *ok 设为 false。");
+            assert_eq!(decode::<Value>(&text).unwrap(), expected);
+        }
+        draft.explanation = "执行到 load.c 第 80 至 81 行或第 83 至 84 行时先把 *ok 设为 false。".into();
+        assert!(matches!(seed(&signed(&draft),&current),Some(migration::Seed::Repair(_))));
         draft.explanation = "先检查输入。第 80 行写回了一个标志。最后核对结果。".into();
         let Some(migration::Seed::Repair(patch)) = seed(&signed(&draft), &current) else {
             panic!("expected repair only for the stale citation")
