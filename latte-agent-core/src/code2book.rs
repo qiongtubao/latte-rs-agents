@@ -5605,6 +5605,7 @@ fn validate_outline_structure_except(
         }
         Ok(())
     };
+    planning::requested_examples::validate(cwd, survey, outline)?;
     // Assembly preserves exactly one row per plan, part, chapter and article.
     // These are positions in the submitted records, never model-provided keys.
     let mut issues = Vec::new();

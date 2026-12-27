@@ -9,7 +9,7 @@ pub(in crate::code2book) struct Call<'a> {
 }
 
 // Do not match a suffix of a longer identifier or another receiver's method.
-fn calls<'a>(symbol: &'a str, text: &'a str) -> impl Iterator<Item = &'a str> {
+pub(in crate::code2book) fn calls<'a>(symbol: &'a str, text: &'a str) -> impl Iterator<Item = &'a str> {
     text.match_indices(symbol).filter_map(move |(start, _)| {
         let before = &text[..start];
         if before.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))

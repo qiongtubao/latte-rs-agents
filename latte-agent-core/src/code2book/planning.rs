@@ -11,6 +11,7 @@ pub(super) mod return_variants;
 mod index;
 pub(super) mod operation;
 pub(super) mod placement;
+pub(super) mod requested_examples;
 
 const MAX_ROUTE_FILES: usize = 24;
 pub(super) const MAX_ROUTE_DEFINITIONS: usize = 80;
@@ -1921,6 +1922,15 @@ pub(super) fn experiment_reference_error(
 ) -> Option<String> {
     if field == "question" || field == "title" {
         return return_variants::check(lines, survey, article, text);
+    }
+    if field == "coverage.condition"
+        && definitions.get(article.source.symbol.as_str()).is_some_and(|defs| defs.len() == 1)
+    {
+        if let Some(reason) = requested_examples::condition_error(
+            &survey.topic, &article.source.symbol, &article.title, text,
+        ) {
+            return Some(reason);
+        }
     }
     // Generated recipes are owned by the engine, not editable prose.
     let contrast = field.starts_with("coverage.contrast.");
