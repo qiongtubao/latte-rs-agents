@@ -2825,6 +2825,19 @@ impl OutlineReview {
         inventory: &EvidenceInventory,
         review_evidence: Option<&str>,
     ) -> Result<String, String> {
+        self.apply_inner(cwd, draft, survey, patch, inventory, review_evidence, &[])
+    }
+
+    fn apply_inner(
+        &self,
+        cwd: &Path,
+        draft: &str,
+        survey: &str,
+        patch: &str,
+        inventory: &EvidenceInventory,
+        review_evidence: Option<&str>,
+        deferred: &[Issue],
+    ) -> Result<String, String> {
         if self.evidence_only {
             return Err("补证回执不能用于修订".into());
         }
@@ -2849,6 +2862,7 @@ impl OutlineReview {
                 inventory,
                 retained.clone(),
                 &mut sources,
+                deferred,
             )
         };
         match (apply(patch), &self.gap_repair) {
@@ -2899,6 +2913,7 @@ impl OutlineReview {
         inventory: &EvidenceInventory,
         mut retained: ReviewSources,
         sources: &mut CheckedCitations,
+        deferred: &[Issue],
     ) -> Result<String, String> {
         let global = self.articles.is_none();
         let mut paged = false;
@@ -3467,7 +3482,7 @@ impl OutlineReview {
             // next CheckOutline handles any previously unreachable route gaps.
             validate_outline_articles(cwd, survey, &mut outline, inventory, sources)?;
         } else {
-            validate_outline(cwd, survey, &mut outline, inventory)?;
+            validate_outline_except(cwd, survey, &mut outline, inventory, deferred)?;
             // A review is issued only after CheckOutline. Never publish a
             // revision that would lose a previously verified edge or case.
             planning::check(survey, &outline)?;
@@ -5227,14 +5242,24 @@ fn validate_experiments<'a>(
     required: bool,
     survey: Option<&Survey>,
 ) -> Result<(), String> {
+    validate_experiments_except(cwd, outline, required, survey, &[])
+}
+
+fn validate_experiments_except<'a>(
+    cwd: Option<&Path>,
+    outline: &'a Outline,
+    required: bool,
+    survey: Option<&Survey>,
+    deferred: &[crate::workflow::review::Issue],
+) -> Result<(), String> {
     if !required && outline_articles(outline).all(|a| a.coverage.is_none()) {
         return Ok(());
     }
     let articles = outline_articles(outline);
     let mut errors = Vec::new();
-    experiment_errors(cwd, articles.enumerate(), survey, |_, _, message| {
+    experiment_errors_except(cwd, articles.enumerate(), survey, |_, _, message| {
         errors.push(message)
-    });
+    }, deferred);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -5301,7 +5326,25 @@ fn experiment_errors<'a>(
     cwd: Option<&Path>,
     articles: impl Iterator<Item = (usize, &'a Article)>,
     survey: Option<&Survey>,
+    report: impl FnMut(usize, &str, String),
+) {
+    experiment_errors_except(cwd, articles, survey, report, &[])
+}
+
+// Only defer the exact same pinned finding on a sibling field. A new
+// diagnostic at that location, or any structural violation, still blocks.
+fn pending_reference(deferred: &[Issue], key: &str, field: &str, reason: &str) -> bool {
+    deferred.iter().any(|issue| {
+        issue.requirement == reason && issue.target == format!("articles.{key}.{field}")
+    })
+}
+
+fn experiment_errors_except<'a>(
+    cwd: Option<&Path>,
+    articles: impl Iterator<Item = (usize, &'a Article)>,
+    survey: Option<&Survey>,
     mut report: impl FnMut(usize, &str, String),
+    deferred: &[crate::workflow::review::Issue],
 ) {
     let mut lines = planning::ReferenceLines::new(cwd);
     let indexed = survey.map(|s| (s, planning::indexed_definitions(s)));
@@ -5335,7 +5378,10 @@ fn experiment_errors<'a>(
                 } else if let Some(error) = indexed.as_ref().and_then(|(s, definitions)| {
                     planning::experiment_reference_error(s, definitions, article, &format!("{field}.{name}"), value, &mut lines)
                 }) {
-                    report(&format!("{field}.{name}"), &error);
+                    let path = format!("{field}.{name}");
+                    if !pending_reference(deferred, &article.key, &path, &error) {
+                        report(&path, &error);
+                    }
                     valid = false;
                 }
             }
@@ -5398,13 +5444,19 @@ fn validate_outline(
     outline: &mut Outline,
     inventory: &EvidenceInventory,
 ) -> Result<(), String> {
-    validate_outline_articles(
-        cwd,
-        survey,
-        outline,
-        inventory,
-        &mut CheckedCitations::default(),
-    )?;
+    validate_outline_except(cwd, survey, outline, inventory, &[])
+}
+
+fn validate_outline_except(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    inventory: &EvidenceInventory,
+    deferred: &[crate::workflow::review::Issue],
+) -> Result<(), String> {
+    validate_outline_structure_except(cwd, survey, outline, inventory, &mut CheckedCitations::default(), deferred)
+        .map_err(|failure| failure.message)?;
+    validate_experiments_except(Some(cwd), outline, survey.coverage_contract.is_some(), Some(survey), deferred)?;
     return_facts::validate(cwd, &survey.revision, outline)?;
     validate_stages(outline, Some(survey))
 }
@@ -5473,6 +5525,17 @@ fn validate_outline_structure(
     outline: &mut Outline,
     inventory: &EvidenceInventory,
     checked: &mut CheckedCitations,
+) -> Result<(), crate::workflow::revision::Rejection> {
+    validate_outline_structure_except(cwd, survey, outline, inventory, checked, &[])
+}
+
+fn validate_outline_structure_except(
+    cwd: &Path,
+    survey: &Survey,
+    outline: &mut Outline,
+    inventory: &EvidenceInventory,
+    checked: &mut CheckedCitations,
+    deferred: &[crate::workflow::review::Issue],
 ) -> Result<(), crate::workflow::revision::Rejection> {
     use crate::workflow::revision::{Issue, Rejection};
 
@@ -5553,7 +5616,9 @@ fn validate_outline_structure(
                         );
                     }
                     if let Some(reason) = planning::return_variants::check(&mut lines, survey, article, text) {
-                        report(row, &format!("/{field}"), format!("文章 {id} 的 {field} {reason}"));
+                        if !pending_reference(deferred, id, field, &reason) {
+                            report(row, &format!("/{field}"), format!("文章 {id} 的 {field} {reason}"));
+                        }
                     }
                     if let Some(error) = definition_claim_error(cwd, &survey.revision, &article.source, text) {
                         report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));

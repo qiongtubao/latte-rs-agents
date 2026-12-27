@@ -287,6 +287,155 @@ mod tests {
     }
 
     #[test]
+    fn sibling_findings_wait_for_their_own_batch_but_never_survive_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::write(cwd.join("lib.c"),"int read_value(void) {\n /* first */\n return 1;\n}\nint write_value(void) {\n /* second */\n return 2;\n}\n").unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        let raw = json!({"revision":rev.trim(),"topic":"test","format":"md",
+        "files":{"lib.c":{"result":{"definitions":[
+            {"path":"lib.c","symbol":"read_value","start":1,"end":4},
+            {"path":"lib.c","symbol":"write_value","start":5,"end":8}
+        ]}}}})
+        .to_string();
+        let survey: Survey = decode(&raw).unwrap();
+        let draft = json!({"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"sample","title":"章","goal":"目标","articles":[
+                {"key":"read","title":"读取","question":"读取返回什么？",
+                "source":{"path":"lib.c","symbol":"read_value","start":1,"end":4},
+                "coverage":{"stages":["entry","state"],"condition":"读取输入","observe":"第 2 行的返回"}},
+                {"key":"write","title":"写入","question":"写入返回什么？",
+                "source":{"path":"lib.c","symbol":"write_value","start":5,"end":8},
+                "coverage":{"stages":["branch","result"],"condition":"写入输入","observe":"第 6 行的返回",
+                "contrast":{"condition":"再次写入","observe":"记录结果"}}}
+            ]}]}]}).to_string();
+        let inv = EvidenceInventory::default();
+        let err = validate_outline(cwd, &survey, &mut decode(&draft).unwrap(), &inv).unwrap_err();
+        let check = format!("VERDICT: REJECT\n{err}");
+        let repair = outline_repair_for(cwd, &draft, None, Some(&check), Some(&raw)).unwrap();
+        let batches = repair.prose_batches(cwd, &draft, &raw, None, &inv).unwrap();
+        assert_eq!(batches.len(), 2);
+        let patch = |key: &str, line| {
+            json!({"articles":[{"key":key,"coverage":{"observe":format!("检查第 {line} 行的返回")}}]}).to_string()
+        };
+        let mut rows = vec![];
+        for (i, key, wrong, right) in [(0, "read", 2, 3), (1, "write", 6, 7)] {
+            let check = |line| batches[i].check(cwd, &draft, &raw, &patch(key, line), &inv, None);
+            assert!(check(wrong).unwrap_err().contains("只有注释"));
+            let edit = check(right).unwrap();
+            assert_eq!(edit, check(right).unwrap());
+            rows.extend(edit);
+        }
+        let apply = |rows: &[Value]| {
+            repair.apply(
+                cwd,
+                &draft,
+                &raw,
+                &json!({"articles":rows}).to_string(),
+                &inv,
+                None,
+            )
+        };
+        assert!(apply(&rows[..1]).is_err());
+        let merged = apply(&rows).unwrap();
+        assert!(!review::issue_ledger(&merged).unwrap().is_empty());
+        // A stale finding cannot excuse another error on the same sibling.
+        let mut stale = repair.clone();
+        stale.issues[1].requirement = "早期版本的诊断".into();
+        let other = stale.prose_batches(cwd, &draft, &raw, None, &inv).unwrap();
+        assert!(
+            other[0]
+                .check(cwd, &draft, &raw, &patch("read", 3), &inv, None)
+                .unwrap_err()
+                .contains("只有注释")
+        );
+        rows[1]["coverage"]["observe"] = json!("检查第 6 行的返回");
+        assert!(apply(&rows).unwrap_err().contains("只有注释"));
+    }
+
+    // Export only the workflow's own repair prompts and replay external
+    // responses through the same batch and final checks as a resumed draft.
+    #[tokio::test]
+    #[ignore = "requires a pinned survey, saved book and LATTE_REPAIR_DIR"]
+    async fn replay_saved_prose_repairs() {
+        let cwd = std::path::PathBuf::from(std::env::var_os("LATTE_SURVEY_REPO").unwrap());
+        let id = std::env::var("LATTE_SURVEY_BOOK").unwrap();
+        let dir = std::path::PathBuf::from(std::env::var_os("LATTE_REPAIR_DIR").unwrap());
+        let book: Book =
+            decode(&std::fs::read_to_string(cwd.join(book_store(&id))).unwrap()).unwrap();
+        // A planner upgrade may change slots even for identical Git bytes.
+        // Keep the original route and refresh only the new source fact index.
+        let mut survey: Survey =
+            decode(&std::fs::read_to_string(dir.join("survey.json")).unwrap()).unwrap();
+        let current: Survey = decode(&survey_pinned(&cwd, "").unwrap()).unwrap();
+        assert_eq!(book.revision, survey.revision);
+        assert_eq!(current.revision, survey.revision);
+        if let (Some(saved), Some(now)) = (&mut survey.route, current.route) {
+            saved.boolean_callees = now.boolean_callees;
+        }
+        let raw = encode(&survey).unwrap();
+        let draft = encode(&book.outline).unwrap();
+        let mut candidate = book.outline;
+        let error =
+            validate_outline(&cwd, &survey, &mut candidate, &Default::default()).unwrap_err();
+        let check = format!("VERDICT: REJECT\n{error}");
+        let review = outline_repair_for(&cwd, &draft, None, Some(&check), Some(&raw)).unwrap();
+        let inventory = review
+            .collect_evidence(&cwd, &draft, &raw, None)
+            .await
+            .unwrap();
+        let batches = review
+            .prose_batches(&cwd, &draft, &raw, None, &inventory)
+            .unwrap();
+        assert!(!batches.is_empty());
+        for (i, batch) in batches.iter().enumerate() {
+            println!("batch {i} {:?} bytes {}", batch.keys, batch.prompt.len());
+            let path = dir.join(format!("prompt-{i}"));
+            if path.exists() {
+                assert_eq!(
+                    std::fs::read_to_string(path).unwrap(),
+                    batch.prompt,
+                    "stale repair prompt"
+                );
+            } else {
+                std::fs::write(path, &batch.prompt).unwrap();
+            }
+        }
+        if std::env::var_os("LATTE_EXPORT_ONLY").is_some() {
+            return;
+        }
+        let mut rows = vec![];
+        for (i, batch) in batches.iter().enumerate() {
+            let response = std::fs::read_to_string(dir.join(format!("response-{i}"))).unwrap();
+            let checked = batch
+                .check(&cwd, &draft, &raw, &response, &inventory, None)
+                .unwrap();
+            assert_eq!(
+                checked,
+                batch
+                    .check(&cwd, &draft, &raw, &response, &inventory, None)
+                    .unwrap()
+            );
+            rows.extend(checked);
+        }
+        let patch = json!({"articles":rows}).to_string();
+        let merged = review
+            .apply(&cwd, &draft, &raw, &patch, &inventory, None)
+            .unwrap();
+        let mut revised: Outline = decode(&merged).unwrap();
+        validate_outline(&cwd, &survey, &mut revised, &inventory).unwrap();
+        planning::check(&survey, &revised).unwrap();
+        assert!(
+            review
+                .apply(&cwd, &merged, &raw, &patch, &inventory, None)
+                .is_err()
+        );
+        println!("revalidated {} batches, {} rows", batches.len(), rows.len());
+    }
+
+    #[test]
     fn validates_paired_fields_and_accepts_a_corrected_experiment() {
         let survey:Survey=serde_json::from_value(json!({"revision":"pinned","topic":"test","format":"md",
             "files":{"lib.c":{"result":{"definitions":[{"path":"lib.c","symbol":"run","start":1,"end":6}]}}}

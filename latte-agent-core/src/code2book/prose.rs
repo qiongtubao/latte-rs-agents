@@ -19,6 +19,9 @@ pub(crate) struct ProseBatch {
     pub(crate) prompt: String,
     pub(crate) keys: Vec<String>,
     review: OutlineReview,
+    // Only sibling diagnostics already present on this exact base draft.
+    // Never serialized into a receipt or passed to the final merge.
+    deferred: Vec<Issue>,
     template: Value,
     citations: BTreeMap<String, Value>,
     can_add_contrast: BTreeSet<String>,
@@ -175,11 +178,10 @@ impl OutlineReview {
         for group in order.chunks(if nested { 1 } else { 3 }) {
             let mut review: OutlineReview = decode(&compact(self)?)?;
             review.articles = Some(group.to_vec());
-            review.issues.retain(|i| {
-                group
-                    .iter()
-                    .any(|key| i.target.starts_with(&format!("articles.{key}.")))
+            let (local, deferred) = review.issues.into_iter().partition(|i| {
+                group.iter().any(|key| i.target.starts_with(&format!("articles.{key}.")))
             });
+            review.issues = local;
             review.reason = "按本批阻断字段逐项修订。".into();
             let template = json!({"articles":group.iter().map(|k| &fields[k]).collect::<Vec<_>>()});
             let wire = if local_text {
@@ -223,6 +225,7 @@ impl OutlineReview {
                 prompt,
                 keys: group.to_vec(),
                 review,
+                deferred,
                 template,
             });
         }
@@ -358,13 +361,14 @@ impl ProseBatch {
         evidence: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let rows = self.rows(raw)?;
-        self.review.apply(
+        self.review.apply_inner(
             cwd,
             draft,
             survey,
             &json!({"articles":rows}).to_string(),
             inventory,
             evidence,
+            &self.deferred,
         )?;
         Ok(rows)
     }
