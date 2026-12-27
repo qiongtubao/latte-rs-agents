@@ -2,6 +2,7 @@
 //! one suggestion by content ID, and the normal write/check/review/publish
 //! workflow runs against the exact published version on which it was offered.
 use super::*;
+mod context;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::HashMap;
 
@@ -495,6 +496,7 @@ pub(crate) fn prepare(
 // A structured glossary suggestion addresses a literal substring. Keep
 // its surroundings from the verified publication through retries and replay.
 pub(super) struct TermEdit {
+    original: String,
     prefix: String,
     suffix: String,
     inline: bool,
@@ -514,7 +516,7 @@ impl TermEdit {
         let (prefix, suffix) = text.split_once(quote).ok_or("词条引用已失效")?;
         let inline = (!prefix.is_empty() || !suffix.is_empty())
             && !quote.contains(['；', ';', '。', '！', '？']);
-        Ok(Some(Self { prefix: prefix.into(), suffix: suffix.into(), inline }))
+        Ok(Some(Self { original: quote.into(), prefix: prefix.into(), suffix: suffix.into(), inline }))
     }
 
     pub(super) fn fragment<'a>(&self, text: &'a str) -> Option<&'a str> {
@@ -540,6 +542,7 @@ impl TermEdit {
         {
             return Err("只提交选中片段的新文本，不要重复词条前后文".into());
         }
+        self.check_context(text)?;
         Ok(format!("{}{text}{}", self.prefix, self.suffix))
     }
 }
