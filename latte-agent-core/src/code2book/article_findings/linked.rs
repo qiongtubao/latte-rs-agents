@@ -1,4 +1,5 @@
-//! An impact can explicitly cite a second occurrence of the same error.
+//! Link a second occurrence through an explicit impact or an independently
+//! verified contradiction at the same pinned source statement.
 //! Field names alone, suggestions and fuzzy matches never grant edit scope.
 use super::*;
 
@@ -10,7 +11,7 @@ pub(super) fn expand(f: &Finding, m: &Value, draft: &Value) -> Vec<Finding> {
     else {
         return vec![];
     };
-    let Some((_, anchor)) = head.split_once("」「") else {
+    let Some((original, anchor)) = head.split_once("」「") else {
         return vec![];
     };
     let Some((impact, _)) = tail.split_once("。建议：") else {
@@ -57,7 +58,92 @@ pub(super) fn expand(f: &Finding, m: &Value, draft: &Value) -> Vec<Finding> {
             ),
         });
     }
+    if !out.iter().any(|item| item.target == "explanation") {
+        out.extend(declaration_link(f, m, draft, anchor, &ids, original));
+    }
     out
+}
+
+// Only a direct predicate, not a reference to an assertion or its inputs.
+fn assertion_claim(text: &str) -> bool {
+    let Some((_, predicate)) = text.split_once("断言") else {
+        return false;
+    };
+    let predicate = predicate.trim_start().trim_start_matches('`');
+    predicate.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || ["该", "此", "指针", "返回值"]
+            .iter()
+            .any(|prefix| predicate.starts_with(prefix))
+}
+
+// A verified note and a direct line claim in the body can describe the
+// same statement incorrectly. Never infer ownership from a line number
+// alone. Require a single pinned declaration and two positive claims.
+fn declaration_link(
+    f: &Finding,
+    m: &Value,
+    draft: &Value,
+    anchor: &str,
+    ids: &str,
+    quote: &str,
+) -> Option<Finding> {
+    let line: usize = f.target.strip_prefix("notes.")?.parse().ok()?;
+    let note = article_repair::field(draft, &f.target).as_str()?;
+    if line == 0
+        || ids.contains(',')
+        || !anchor.starts_with(&format!("{}{ids}=code:L{line} ", catalog::PREFIX))
+        || !note.starts_with(quote)
+        || !assertion_claim(quote)
+        || !["在此断言", "此处断言", "这里断言", "断言"]
+            .iter()
+            .any(|prefix| quote.starts_with(prefix))
+        || note.contains(['？', '?', '“', '「'])
+    {
+        return None;
+    }
+    let source = Material::deserialize(m).ok()?;
+    if graph_language(&source.source_path).ok()? != "c"
+        || article_contract::locations::overlaps_other_file(&source, line)
+        || derived_line(&source, draft, &f.target).is_some()
+    {
+        return None;
+    }
+    let row = source.code.get(line.checked_sub(source.start_line)?)?;
+    let tree = return_facts::parse_c(row)?;
+    let root = tree.root_node();
+    let stmt = root.named_child(0)?;
+    if root.has_error()
+        || root.named_child_count() != 1
+        || stmt.kind() != "declaration"
+        || stmt.child_by_field_name("declarator")?.kind() != "init_declarator"
+        || row.to_ascii_lowercase().contains("assert")
+    {
+        return None;
+    }
+    let target = "explanation";
+    let text = draft[target].as_str()?;
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[，,；;、])\s*(第\s*([0-9]+)\s*行\s*断言[^，,；;、。！？\n]+)")
+            .unwrap()
+    });
+    let mut claims = text
+        .split_inclusive(['。', '！', '？', '\n'])
+        .filter(|s| !s.contains(['？', '?', '“', '”', '「', '」', '"']))
+        .flat_map(|s| CLAIM.captures_iter(s))
+        .filter(|c| c[2].parse::<usize>() == Ok(line));
+    let claim = claims.next()?.get(1)?.as_str().trim();
+    if !assertion_claim(claim)
+        || claims.next().is_some()
+        || normalize(claim).chars().count() < 8
+        || text.matches(claim).count() != 1
+    {
+        return None;
+    }
+    let bound = catalog::bind(m, target, ids)?;
+    Some(Finding {
+        target: target.into(),
+        reason: format!("[FACT]「{claim}」「{bound}」影响：关联问题 notes.{line}。第 {line} 行是带初始值的声明，正文将其写成了断言。建议：按该行的声明和初始化表达式修正这处说明。"),
+    })
 }
 
 // Compare the full sentence around a unique citation. A valid correction
@@ -119,6 +205,68 @@ mod tests {
         "suggestion":"核对释放条件"}]});
         let response = structured::decode_review(&review.to_string(), Some(&m)).unwrap();
         (vars, m, response)
+    }
+
+    #[test]
+    fn one_pinned_declaration_links_only_unique_direct_assertion_claims() {
+        let mut vars = article_repair::tests::fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        m["code"][0] = json!("size_t bytes = capacity(index);");
+        let note = "在此断言指针非空。";
+        draft["notes"]["42"] = json!(note);
+        let claim = "第 42 行断言该指针可用";
+        draft["explanation"] = json!(format!("先选择输入，{claim}，第 43 行释放资源。"));
+        let id = catalog::view(&m)
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, label)| **label == "code:L42")
+            .unwrap()
+            .0
+            .clone();
+        let raw = json!({"summary":"语句类型","findings":[{"kind":"FACT","target":"notes.42",
+            "quote":note,"evidence":id,"impact":"这里是声明，非断言","suggestion":"说明如何初始化变量"}]});
+        let response = structured::decode_review(&raw.to_string(), Some(&m)).unwrap();
+        vars.insert("material".into(), m.to_string());
+        vars.insert("article_draft".into(), draft.to_string());
+        let mut gate = evidence::EvidenceReview::for_template(evidence::FORMAT, false);
+        let receipt = gate.assess(&vars, &response).unwrap().unwrap();
+        assert_eq!(
+            article_repair::targets(&receipt).unwrap(),
+            ["notes.42", "explanation"]
+        );
+        let repair = article_repair::Repair::prepare(&vars, &receipt)
+            .unwrap()
+            .unwrap();
+        let patch = |body: &str| {
+            json!({"base":repair.binding().base,"changes":[
+                {"target":"notes.42","value":"声明 bytes 并用容量计算结果初始化。"},
+                {"target":"explanation","value":body}
+            ]})
+            .to_string()
+        };
+        assert!(repair
+            .apply(&patch("第 42 行定义 bytes 并计算容量。第 43 行释放资源。"))
+            .is_ok());
+        let stale = format!("先核对输入。{}", draft["explanation"].as_str().unwrap());
+        assert!(repair.apply(&patch(&stale)).unwrap_err().contains("原句"));
+        let items = parse(&response).unwrap();
+        let f = &items[0];
+        let mut changed = m.clone();
+        changed["code"][0] = json!("size_t size = capacity(index);");
+        assert!(expand(f, &changed, &draft).is_empty());
+        for body in [
+            format!("{claim}。{claim}。"),
+            format!("{claim}吗？"),
+            format!("“{claim}”是错误的。"),
+            "第 42 行没有断言该指针可用。".into(),
+            "第 42 行断言所需的大小由函数算出。".into(),
+            "第 43 行断言该指针可用。".into(),
+        ] {
+            draft["explanation"] = json!(body);
+            assert!(expand(f, &m, &draft).is_empty(), "{body}");
+        }
     }
 
     #[tokio::test]
