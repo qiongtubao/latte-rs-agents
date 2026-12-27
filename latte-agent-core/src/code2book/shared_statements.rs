@@ -1,6 +1,7 @@
 //! Coordinate split lessons by the statements in their common pinned
 //! definition. No dependency on publication order or another writer's prose.
 use super::*;
+pub(super) mod guards;
 use std::sync::LazyLock;
 use tree_sitter::Node;
 
@@ -15,6 +16,8 @@ pub(super) struct Write {
     lesson: String,
     target: String,
     value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard: Option<guards::Guard>,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -46,6 +49,7 @@ fn assignment(stmt: Node<'_>, raw: &str, owner: &Article) -> Option<Write> {
         lesson: owner.key.clone(),
         target,
         value: value.into(),
+        guard: guards::guard(stmt, raw),
     })
 }
 
@@ -69,7 +73,11 @@ pub(super) fn collect(
                 && s.end <= function.end_position().row + 1
         })
         .collect();
-    if slices.len() < 2 {
+    collect_slices(&slices, function, raw)
+}
+
+fn collect_slices(slices: &[&Article], function: Node<'_>, raw: &str) -> Index {
+    if slices.is_empty() {
         return Index::default();
     }
     let mut index = Index::default();
@@ -107,8 +115,13 @@ pub(super) fn collect(
             }
             if node.kind() == "expression_statement" {
                 if let Some(write) = assignment(node, raw, owner) {
-                    index.writes.insert(line, write);
+                    if slices.len() > 1 || write.guard.is_some() {
+                        index.writes.insert(line, write);
+                    }
                 }
+                continue;
+            }
+            if slices.len() < 2 {
                 continue;
             }
             let Some(expr) = node.named_child(0) else {
@@ -156,6 +169,9 @@ fn literal(value: &str) -> bool {
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     if m.shared_returns.is_empty() && m.shared_writes.is_empty() {
         return None;
+    }
+    if let Some(reason) = guards::prose(m, text) {
+        return Some(reason);
     }
     static EXIT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -357,6 +373,16 @@ mod tests {
         let id = std::env::var("LATTE_SURVEY_BOOK").unwrap();
         let book: Book =
             decode(&std::fs::read_to_string(cwd.join(book_store(&id))).unwrap()).unwrap();
+        let guides = guards::guides(&cwd, &book);
+        let markdown = outline_markdown(&cwd, &book);
+        let plan = plan_tasks(&id, &book, true, &guides).unwrap();
+        for (key, notes) in &guides {
+            for note in notes {
+                println!("guard {key} {note}");
+                assert!(markdown.contains(&escape(note)));
+                assert!(plan.contains(&escape(note)));
+            }
+        }
         let mut count = 0;
         for chapter in chapters(&book) {
             for a in &chapter.articles {

@@ -476,7 +476,7 @@ pub(super) fn initialize_pages(
     outline: &str,
 ) -> Result<(), String> {
     let mut pages = index_pages(cwd, id, book, |_| false);
-    pages.push((outline.to_owned(), outline_markdown(book)));
+    pages.push((outline.to_owned(), outline_markdown(cwd, book)));
     let manifest = guard_pages(cwd, id, &pages, None)?;
     pages.push(manifest);
     install(cwd, stage_all(cwd, pages)?)

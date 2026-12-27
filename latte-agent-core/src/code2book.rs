@@ -5654,7 +5654,8 @@ fn stage_bytes(root: &Path, relative: &str, bytes: &[u8]) -> Result<tempfile::Te
     Ok(staged.into_temp_path())
 }
 
-fn outline_markdown(book: &Book) -> String {
+fn outline_markdown(cwd: &Path, book: &Book) -> String {
+    let guides = shared_statements::guards::guides(cwd, book);
     let outline = &book.outline;
     let mut out = format!("# {}\n\n{}\n", outline.title, outline.promise);
     if let Some(scope) = &book.source_scope {
@@ -5687,6 +5688,9 @@ fn outline_markdown(book: &Book) -> String {
                             escape(&other.condition), escape(&other.observe)
                         );
                     }
+                }
+                for note in guides.get(&article.key).into_iter().flatten() {
+                    let _ = writeln!(out, "  - 源码对照：{}", escape(note));
                 }
                 for source in article
                     .supporting_sources
@@ -5868,10 +5872,10 @@ fn legacy_check(article: &Article) -> Option<Coverage> {
 
 fn tasks(cwd: &Path, book_id: &str, book: &Book) -> Result<String, String> {
     validate_book_materials(cwd, book)?;
-    plan_tasks(book_id, book, true)
+    plan_tasks(book_id, book, true, &shared_statements::guards::guides(cwd, book))
 }
 
-fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, String> {
+fn plan_tasks(book_id: &str, book: &Book, upgrade: bool, guides: &BTreeMap<String, Vec<String>>) -> Result<String, String> {
     let mut titles = BTreeMap::new();
     let mut earlier = HashSet::new();
     for chapter in chapters(book) {
@@ -5896,6 +5900,9 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool) -> Result<String, Strin
                 if let Some(other)=&c.contrast {
                     let _=write!(description,"\n对照条件为{}。预期差异为{}。",escape(&other.condition), escape(&other.observe));
                 }
+            }
+            for note in guides.get(&article.key).into_iter().flatten() {
+                let _ = write!(description, "\n源码对照：{}", escape(note));
             }
             let mut paths = vec![&article.source.path];
             for extra in &article.supporting_sources {
@@ -5932,7 +5939,7 @@ pub fn refresh_pending_book(cwd: &Path, event: &mut Value) -> Result<(), String>
     if !outline_articles(&book.outline).any(|a| legacy_check(a).is_some()) {
         return Ok(());
     }
-    let old: Value = decode(&plan_tasks(id, &book, false)?)?;
+    let old: Value = decode(&plan_tasks(id, &book, false, &BTreeMap::new())?)?;
     // The event serializer may omit empty dependency lists.
     let mut actual = event["tasks"].clone();
     if let Some(chapters) = actual
@@ -5950,7 +5957,7 @@ pub fn refresh_pending_book(cwd: &Path, event: &mut Value) -> Result<(), String>
         }
     }
     if actual == old["tasks"] {
-        event["tasks"] = decode::<Value>(&plan_tasks(id, &book, true)?)?["tasks"].take();
+        event["tasks"] = decode::<Value>(&plan_tasks(id, &book, true, &shared_statements::guards::guides(cwd, &book))?)?["tasks"].take();
     }
     Ok(())
 }
@@ -7527,7 +7534,7 @@ mod outline_repair_tests {
             "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行","chapters":[{"key":"sample","title":"示例","goal":"复现",
             "articles":[article("one",vec![]),article("two",vec!["one"])]}]}]}})).unwrap();
         atomic_write(cwd, &book_store("book"), &encode(&book).unwrap()).unwrap();
-        let old: Value = decode(&plan_tasks("book", &book, false).unwrap()).unwrap();
+        let old: Value = decode(&plan_tasks("book", &book, false, &BTreeMap::new()).unwrap()).unwrap();
         let mut event = json!({"type":"PlanProposed","role_id":"workflow:code2book_plan:book","tasks":old["tasks"]});
         let articles = &mut event["tasks"][0]["subtasks"][0]["subtasks"];
         articles[0].as_object_mut().unwrap().remove("depends_on");

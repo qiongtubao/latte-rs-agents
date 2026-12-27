@@ -39,11 +39,16 @@ pub(super) fn check(
     } else {
         (&coverage.condition, &coverage.observe)
     };
-    let assertion = claims_failure(observe) && ABOVE.is_match(condition);
-    if !assertion && !CHECK.is_match(text) {
+    if graph_language(&source.path).ok()? != "c" {
         return None;
     }
-    if graph_language(&source.path).ok()? != "c" {
+    if let Some(reason) = shared_statements::guards::experiment(article, condition, observe, || {
+        lines.pinned(lines.cwd?, survey, &source.path).ok()
+    }) {
+        return Some(reason);
+    }
+    let assertion = claims_failure(observe) && ABOVE.is_match(condition);
+    if !assertion && !CHECK.is_match(text) {
         return None;
     }
     let span = indexed_definition(survey, source)?;
