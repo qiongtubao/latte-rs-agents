@@ -71,30 +71,13 @@ pub(in crate::code2book) struct Comparison {
     hypothetical_only_returns: BTreeSet<usize>,
 }
 
-// Read only a complete leading list of assignments. Never extract a value
-// from a comparison, an arithmetic expression or a later explanation.
-fn bindings(condition: &str) -> Option<Locals> {
-    let head = condition.split(['，', '；', '。']).next()?.trim();
-    let head = head.strip_prefix("传入").unwrap_or(head).trim();
-    let mut args = Locals::new();
-    for pair in head.split(['、', ',']) {
-        let (key, value) = pair.split_once('=')?;
-        let key = key.trim();
-        let value = value.trim();
-        let value = match value.split_once("（或") {
-            Some((example, note)) if note.ends_with('）') => example.trim(),
-            _ => value,
-        };
-        if !identifier(key) || args.insert(key.into(), literal(value)?).is_some() {
-            return None;
-        }
-    }
-    Some(args)
-}
+mod inputs;
+pub(in crate::code2book) use inputs::Inputs;
 
 fn run(m: &Material, entry: &str, replace: Option<(String, Locals)>) -> Option<Trace> {
     let mut proof = Proof {
         material: m,
+        helpers: &[],
         remaining: 6,
         exits: Vec::new(),
         trace: Some(Trace {
@@ -110,15 +93,21 @@ pub(in crate::code2book) fn derive(m: &Material) -> Option<Comparison> {
     let [root] = m.upstream_sources.as_slice() else {
         return None;
     };
-    let coverage = m.coverage.as_ref()?;
-    let original_args = bindings(&coverage.condition)?;
-    let alternate = bindings(&coverage.contrast.as_ref()?.condition)?;
-    if original_args == alternate || original_args.keys().ne(alternate.keys()) {
+    let legacy;
+    let inputs = match &m.comparison_inputs {
+        Some(saved) => saved,
+        None => {
+            legacy = Inputs::parse(m)?;
+            &legacy
+        }
+    };
+    if inputs.independent {
         return None;
     }
+    let (original_args, alternate) = (&inputs.original, &inputs.contrast);
     let entry = &root.source.symbol;
     let original = run(m, entry, None)?;
-    if original.inputs.get(&m.symbol)? != &original_args {
+    if original.inputs.get(&m.symbol)? != original_args {
         return None;
     }
     // Substitute the direct callee's parameter values, never mutate source
@@ -137,7 +126,7 @@ pub(in crate::code2book) fn derive(m: &Material) -> Option<Comparison> {
         }
     }
     let hypothetical = run(m, entry, Some((target.clone(), replacements)))?;
-    if hypothetical.inputs.get(&m.symbol)? != &alternate
+    if hypothetical.inputs.get(&m.symbol)? != alternate
         || hypothetical.inputs.keys().ne(original.inputs.keys())
     {
         return None;

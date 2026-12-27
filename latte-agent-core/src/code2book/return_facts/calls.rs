@@ -107,6 +107,7 @@ fn convert(ty: &str, value: i32) -> Option<i32> {
 
 struct Proof<'a> {
     material: &'a Material,
+    helpers: &'a [SupportingEvidence],
     remaining: u8,
     trace: Option<comparison::Trace>,
     exits: Vec<(std::ops::RangeInclusive<usize>, String)>,
@@ -124,6 +125,7 @@ impl Proof<'_> {
                 m.supporting_evidence
                     .iter()
                     .chain(&m.upstream_sources)
+                    .chain(self.helpers)
                     .map(|e| (&e.source.path, &e.source.symbol, e.source.start, &e.code)),
             )
             .filter(|(_, symbol, _, _)| symbol.as_str() == name);
@@ -346,6 +348,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
             let claimed = literal(&hit[4])?;
             let mut proof = Proof {
                 material: m,
+                helpers: &[],
                 remaining: 6,
                 trace: None,
                 exits: Vec::new(),
@@ -561,6 +564,83 @@ mod tests {
         );
         m.supporting_evidence[0].code[4] = " return b-a;".into();
         check(&m);
+    }
+
+    #[test]
+    fn named_and_positional_inputs_produce_the_same_trace() {
+        let mut m = contrast_material();
+        let expected = json!(comparison::derive(&m).unwrap());
+        let c = m.coverage.as_mut().unwrap();
+        c.condition = "调用 valid(12, 4)，观察分支".into();
+        c.contrast.as_mut().unwrap().condition = "valid(12, 0)".into();
+        assert_eq!(json!(comparison::derive(&m).unwrap()), expected);
+        for invalid in [
+            "other(12,0)",
+            "valid(12)",
+            "valid(12,0,1)",
+            "valid(12,0)+1",
+            "valid(12, 0x0)",
+            "n=0,other=12",
+            "valid(0, 12 + 1)",
+        ] {
+            m.coverage
+                .as_mut()
+                .unwrap()
+                .contrast
+                .as_mut()
+                .unwrap()
+                .condition = invalid.into();
+            assert!(comparison::derive(&m).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn independent_branch_examples_require_a_proven_flip_and_stay_out_of_coverage() {
+        let mut m = material();
+        let middle = m.supporting_evidence.remove(0);
+        m.code = middle.code;
+        m.symbol = middle.source.symbol;
+        m.start_line = middle.source.start;
+        m.coverage = Some(
+            serde_json::from_value(json!({
+                "stages":["branch"], "condition":"输入超过上限", "observe":"拒绝",
+                "contrast":{"condition":"输入有效", "observe":"放行"}
+            }))
+            .unwrap(),
+        );
+        let before = compact(&m).unwrap();
+        let pair = ComparisonInputs::probe(&m).unwrap();
+        let data = pair.examples(&m).unwrap();
+        assert_eq!(data["source"], "independent_ast_examples");
+        let examples = data["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 2);
+        let mut outcomes = BTreeSet::new();
+        for row in examples {
+            let a = row["args"]["a"].as_i64().unwrap();
+            let b = row["args"]["b"].as_i64().unwrap();
+            let rejected = b <= 0 || b > a;
+            outcomes.insert(rejected);
+            assert_eq!(row["branches"]["21"][1], rejected);
+            assert_eq!(row["return"], if rejected { -1 } else { a - b });
+        }
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(before, compact(&m).unwrap());
+        m.coverage.as_mut().unwrap().case_id = Some("fixed".into());
+        assert!(ComparisonInputs::probe(&m).is_none());
+        m.coverage.as_mut().unwrap().case_id = None;
+        let helper = m.supporting_evidence.pop().unwrap();
+        assert!(ComparisonInputs::probe(&m).is_none());
+        let local = json!({"via":"valid", "definition":helper});
+        m.local_call_context.push(local.clone());
+        assert_eq!(ComparisonInputs::examples_for(&m).unwrap(), data);
+        m.local_call_context.push(local);
+        assert!(ComparisonInputs::probe(&m).is_none());
+        m.local_call_context.pop();
+        let mut partial = helper;
+        partial.code.truncate(1);
+        partial.source.end = partial.source.start;
+        m.supporting_evidence.push(partial);
+        assert!(ComparisonInputs::probe(&m).is_none());
     }
 
     #[test]

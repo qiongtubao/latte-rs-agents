@@ -4459,7 +4459,7 @@ int serve(int x) { return route(x, &recover); }"#);
             let book = Book {
                 source_scope: SourceScope::from_survey(&survey),
                 schema_version: SCHEMA, revision: survey.revision, format: survey.format,
-                outline, review_sources: None, argument_calls: BTreeMap::new(), migration: None,
+                outline, review_sources: None, argument_calls: BTreeMap::new(), comparison_inputs: BTreeMap::new(), migration: None,
             };
             atomic_write(cwd, &book_store(id), &encode(&book).unwrap()).unwrap();
             book

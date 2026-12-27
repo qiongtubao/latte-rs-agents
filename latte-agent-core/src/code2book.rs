@@ -27,6 +27,7 @@ mod identifier_facts;
 mod calculation_steps;
 pub(crate) use review_evidence::LocatorRepair;
 mod return_facts;
+use return_facts::calls::comparison::Inputs as ComparisonInputs;
 mod call_facts;
 mod review_calls;
 pub(crate) mod bit_transition;
@@ -3567,6 +3568,9 @@ struct Book {
     review_sources: Option<ReviewSources>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     argument_calls: BTreeMap<String, Vec<Value>>,
+    // Created by the engine from the approved article and pinned signature.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    comparison_inputs: BTreeMap<String, ComparisonInputs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migration: Option<migration::Origin>,
 }
@@ -3657,6 +3661,8 @@ struct Material {
     // and export, without changing historical material signatures.
     #[serde(default, skip_serializing)]
     upstream_sources: Vec<SupportingEvidence>,
+    #[serde(default, skip_serializing)]
+    comparison_inputs: Option<ComparisonInputs>,
     // Reconstructed from pinned calls, never supplied by a draft.
     #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
@@ -5922,10 +5928,41 @@ fn article_filenames(article: &str) -> (String, String) {
 }
 
 fn validate_book_materials(cwd: &Path, book: &Book) -> Result<(), String> {
+    visit_book_materials(cwd, book, |_, _| Ok(()))
+}
+
+fn collect_book_inputs(cwd: &Path, book: &Book) -> Result<BTreeMap<String, ComparisonInputs>, String> {
+    let mut inputs = BTreeMap::new();
+    visit_book_materials(cwd, book, |article, m| {
+        // Planning may cite a caller without repeating a helper already
+        // indexed by Code Graph. Use the same bounded context as the writer.
+        if article.coverage.as_ref().is_some_and(|c| c.contrast.is_some())
+            && graph_language(&m.source_path).ok() == Some("c")
+        {
+            let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
+            let mut budget = MAX_REVIEW_TAIL_BYTES;
+            if let Some(Value::Array(entries)) = review_calls::outline_context(&raw, article, &mut budget) {
+                m.local_call_context = entries;
+            }
+        }
+        if let Some(pair) = ComparisonInputs::from_reviewed(article, m)? {
+            inputs.insert(article.key.clone(), pair);
+        }
+        Ok(())
+    })?;
+    Ok(inputs)
+}
+
+fn visit_book_materials(
+    cwd: &Path,
+    book: &Book,
+    mut visit: impl FnMut(&Article, &mut Material) -> Result<(), String>,
+) -> Result<(), String> {
     for chapter in chapters(book) {
         for article in &chapter.articles {
-            article_material(cwd, book, chapter, article)
+            let mut m = article_material(cwd, book, chapter, article)
                 .map_err(|error| format!("文章 {} 的写作材料不可用：{error}", article.key))?;
+            visit(article, &mut m)?;
         }
     }
     Ok(())
@@ -6254,6 +6291,9 @@ fn article_material(
     chapter: &Chapter,
     article: &Article,
 ) -> Result<Material, String> {
+    if let Some(inputs) = book.comparison_inputs.get(&article.key) {
+        inputs.verify(&book.revision, article)?;
+    }
     let previous = chapters(book)
         .flat_map(|ch| &ch.articles)
         .filter(|a| article.after.contains(&a.key))
@@ -6271,6 +6311,7 @@ fn article_material(
         entry_writes: BTreeMap::new(),
         field_evidence: None,
         upstream_sources: Vec::new(),
+        comparison_inputs: book.comparison_inputs.get(&article.key).cloned(),
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
@@ -6844,9 +6885,6 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
-    if let Some(comparison) = return_facts::calls::comparison::derive(&material) {
-        facts.insert("branch_comparison", json!(comparison));
-    }
     if !material.upstream_sources.is_empty() {
         facts.insert("upstream_sources", json!(material.upstream_sources));
     }
@@ -6938,6 +6976,14 @@ fn prepare_article(
             material.field_evidence = Some(fields.clone());
             facts.insert("field_evidence", fields);
         }
+    }
+    if let Some(inputs) = &material.comparison_inputs {
+        facts.insert("comparison_inputs", json!(inputs));
+    }
+    if let Some(comparison) = return_facts::calls::comparison::derive(&material) {
+        facts.insert("branch_comparison", json!(comparison));
+    } else if let Some(examples) = ComparisonInputs::examples_for(&material) {
+        facts.insert("branch_examples", examples);
     }
     // Scope cache invalidation to calculations for which the engine can
     // actually derive an evidence boundary from this pinned expression.
@@ -7214,7 +7260,8 @@ pub(crate) async fn execute(
                 vars.get("outline_evidence").map(String::as_str),
             )?;
             let review_sources = Some(canonical_review_sources(&outline, sources)?);
-            let book = Book {
+            let mut book = Book {
+                comparison_inputs: BTreeMap::new(),
                 source_scope: planning::SourceScope::from_survey(&survey),
                 schema_version: SCHEMA,
                 revision: survey.revision,
@@ -7224,7 +7271,7 @@ pub(crate) async fn execute(
                 migration: survey.migration,
                 argument_calls: argument_paths::reviewed_calls(vars.get("outline_evidence").map(String::as_str)),
             };
-            validate_book_materials(cwd, &book)?;
+            book.comparison_inputs = collect_book_inputs(cwd, &book)?;
             let _guard = publication::lock_for_run(cwd, wf_id, ctx).await?;
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
@@ -7888,6 +7935,37 @@ mod outline_repair_tests {
         assert_eq!(context("src/pac.c")[3], "4 return 17;");
         assert!(context("src/arena.c").is_null());
         assert!(context("src/long.c").is_null());
+    }
+
+    #[test]
+    fn published_comparison_inputs_follow_the_pinned_signature_and_review() {
+        let (repo, revision) = pinned_c_fixture();
+        let cwd = repo.path();
+        let mut book: Book = serde_json::from_value(json!({
+            "schema_version":SCHEMA,"revision":revision,"format":"md","review_sources":{},
+            "outline":{"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"sample","title":"章","goal":"目标","articles":[
+                {"key":"leaf","title":"调用","question":"传入多少","after":[],
+                    "source":{"path":"src/split.c","symbol":"leaf","start":1,"end":1},
+                    "coverage":{"stages":["branch"],"condition":"调用 leaf(1)","observe":"主路径",
+                       "contrast":{"condition":"n=0","observe":"对照"}}}
+            ]}]}]}
+        })).unwrap();
+        assert!(json!(book).get("comparison_inputs").is_none());
+        std::fs::write(cwd.join("src/split.c"), "void leaf(int other) {}").unwrap();
+        book.comparison_inputs = collect_book_inputs(cwd, &book).unwrap();
+        let saved = json!(book);
+        assert_eq!(saved["comparison_inputs"]["leaf"]["original"], json!({"n":1}));
+        assert_eq!(saved["comparison_inputs"]["leaf"]["contrast"], json!({"n":0}));
+        let mut restored: Book = decode(&compact(&book).unwrap()).unwrap();
+        validate_book_materials(cwd, &restored).unwrap();
+        let mut tampered = saved;
+        tampered["comparison_inputs"]["leaf"]["contrast"]["n"] = json!(2);
+        let invalid: Book = serde_json::from_value(tampered).unwrap();
+        assert!(validate_book_materials(cwd, &invalid).is_err());
+        let article = &mut restored.outline.parts[0].chapters[0].articles[0];
+        article.coverage.as_mut().unwrap().condition = "leaf(3)".into();
+        assert!(validate_book_materials(cwd, &restored).is_err());
     }
 
     #[test]
@@ -8985,6 +9063,7 @@ mod outline_repair_tests {
             format: Format::Md,
             outline: after,
             review_sources: None,
+            comparison_inputs: BTreeMap::new(),
             argument_calls: BTreeMap::new(),
             migration: None,
         };
