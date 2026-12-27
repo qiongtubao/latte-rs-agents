@@ -5,6 +5,10 @@ use super::*;
 pub(crate) const GUIDE: &str = r#"
 每个定义的 cite_ranges 列出可用片段。source 和 supporting_sources 的每一项可以只复制片段的 cite 字符串，例如 {"cite":"main"}。对照 calls 和 call_context 选择片段。没有合适的候选时才填写精确路径、符号与行号。"#;
 
+fn qualified(name: &str, path: &str, start: usize, end: usize) -> String {
+    format!("{name}@{path}:{start}-{end}")
+}
+
 // In call order, cover the visible call sites with room for their guards.
 // Keep entry and return windows even for a long leaf without outgoing calls.
 fn windows(start: usize, end: usize, calls: &Value) -> Vec<(usize, usize)> {
@@ -90,7 +94,7 @@ pub(super) fn prepare(survey: &mut Survey) -> Vec<(String, Source)> {
                 let id = match (unique, whole) {
                     (true, true) => name.to_owned(),
                     (true, false) => format!("{name}@{start}-{end}"),
-                    _ => format!("{name}@{path}:{start}-{end}"),
+                    _ => qualified(name, path, start, end),
                 };
                 ids.push(json!({"cite":id,"start":start,"end":end}));
                 choices.push((
@@ -302,10 +306,15 @@ pub(super) fn expand(value: &mut Value, choices: &[(String, Source)]) -> Result<
         return Ok(());
     };
     // Numeric indexes and call-site line numbers are indistinguishable.
-    // Accept only an exact, unique label issued by this survey.
-    let mut matches = choices
-        .iter()
-        .filter(|(label, _)| id.as_str() == Some(label.as_str()));
+    // A compact label and its fully qualified spelling identify the same
+    // pinned range. Compare both in one pass so collisions stay ambiguous.
+    let mut matches = choices.iter().filter(|(label, source)| {
+        id.as_str().is_some_and(|s| {
+            s == label || (s.contains('@')
+                && s.starts_with(&source.symbol)
+                && s == qualified(&source.symbol, &source.path, source.start, source.end))
+        })
+    });
     let Some((_, source)) = matches.next().filter(|_| matches.next().is_none()) else {
         let options: Vec<_> = choices.iter().take(8).map(|(label, _)| label).collect();
         return Err(format!(
@@ -485,6 +494,7 @@ mod tests {
             let choices = prepare(&mut survey);
             for (id, path, start) in [
                 ("start", "a.c", 1),
+                ("start@a.c:1-6", "a.c", 1),
                 ("check@a.c:8-13", "a.c", 8),
                 ("check@b.c:8-13", "b.c", 8),
             ] {
@@ -493,6 +503,13 @@ mod tests {
                 assert_eq!(reference["path"], path);
                 assert_eq!(reference["start"], start);
             }
+            for id in ["start@b.c:1-6", "start@a.c:1-5", "start@1-6"] {
+                assert!(expand(&mut json!({"cite":id}), &choices).is_err());
+            }
+            let mut list = json!({"source":{"cite":["start","start@a.c:1-6"]}});
+            assert!(expand_list(&mut list, &choices).is_err());
+            let mut conflict = json!({"cite":"start@a.c:1-6","path":"b.c"});
+            assert!(expand(&mut conflict, &choices).is_err());
             for id in [json!("check"), json!(3), json!("3"), json!(0), json!(18)] {
                 assert!(expand(&mut json!({"cite":id}), &choices).is_err());
             }
