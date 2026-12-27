@@ -45,7 +45,7 @@ fn single(node: Node<'_>) -> Option<Node<'_>> {
     (children.len() == 1).then(|| children[0])
 }
 
-pub(super) fn supports(path: &str) -> bool {
+pub(in crate::code2book) fn supports(path: &str) -> bool {
     Syntax::for_path(path).is_some()
 }
 

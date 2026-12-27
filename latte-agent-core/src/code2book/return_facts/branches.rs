@@ -105,35 +105,44 @@ fn statements(block: Node<'_>) -> Option<Vec<Node<'_>>> {
     }
 }
 
-impl Builder<'_> {
-    fn returned(&self, node: Node<'_>) -> Option<Exit> {
-        if node.start_position().row != node.end_position().row {
-            return None;
-        }
-        let mut expr = single(node)?;
-        if expr.kind() == "expression_list" {
-            expr = single(expr)?;
-        }
-        while expr.kind() == "parenthesized_expression" {
-            expr = single(expr)?;
-        }
-        let text = &self.code[expr.byte_range()];
-        if text.len() > 256 {
-            return None;
-        }
-        let value = match (self.lang, text) {
-            ("python", "True") => Some(true),
-            ("python", "False") => Some(false),
-            ("python", _) => None,
-            _ => text.parse::<bool>().ok(),
-        };
-        Some(Exit {
-            line: self.start + node.start_position().row,
-            value,
-            expression: value.is_none().then(|| text.into()),
-        })
+fn returned(code: &str, lang: &str, start: usize, node: Node<'_>) -> Option<Exit> {
+    if node.start_position().row != node.end_position().row {
+        return None;
     }
+    let mut expr = single(node)?;
+    if expr.kind() == "expression_list" {
+        expr = single(expr)?;
+    }
+    while expr.kind() == "parenthesized_expression" {
+        expr = single(expr)?;
+    }
+    let text = &code[expr.byte_range()];
+    if text.len() > 256 {
+        return None;
+    }
+    let value = match (lang, text) {
+        ("python", "True") => Some(true),
+        ("python", "False") => Some(false),
+        ("python", _) => None,
+        _ => text.parse::<bool>().ok(),
+    };
+    Some(Exit {
+        line: start + node.start_position().row,
+        value,
+        expression: value.is_none().then(|| text.into()),
+    })
+}
 
+// A literal belongs to its own statement, independently of whether a
+// complete suffix can be reconstructed or the statement is reachable.
+pub(in crate::code2book) fn literal_return(code: &str, lang: &str, node: Node<'_>) -> Option<bool> {
+    if !matches!(node.kind(), "return_statement" | "return_expression") {
+        return None;
+    }
+    returned(code, lang, 1, node)?.value
+}
+
+impl Builder<'_> {
     // Build backwards: a nested if without an else rejoins the next
     // statement in its enclosing block. Never skip an unknown statement.
     fn edge(&mut self, mut stmt: Node<'_>, next: Option<Edge>, depth: usize) -> Option<Edge> {
@@ -156,7 +165,7 @@ impl Builder<'_> {
             return continuation;
         }
         if matches!(stmt.kind(), "return_statement" | "return_expression") {
-            return self.returned(stmt).map(Edge::Return);
+            return returned(self.code, self.lang, self.start, stmt).map(Edge::Return);
         }
         if !matches!(stmt.kind(), "if_statement" | "if_expression")
             || stmt.child_by_field_name("initializer").is_some()
@@ -349,6 +358,28 @@ fn claims(text: &str) -> impl Iterator<Item = Claim> + '_ {
                 excluded: hit[4].parse().ok()?,
             })
         })
+}
+
+pub(in crate::code2book) fn article_conflict(m: &Material, text: &str) -> Option<String> {
+    if !text.contains('行') || m.local_facts.is_empty() || planning::EXPERIMENT_FILE.is_match(text)
+    {
+        return None;
+    }
+    claims(text).find_map(|claim| {
+        let Claim::Literal { line, value } = claim else {
+            return None;
+        };
+        let local_facts::Fact::BooleanReturn { value: actual } = m.local_facts.get(&line)? else {
+            return None;
+        };
+        if *actual == value || article_contract::locations::overlaps_other_file(m, line) {
+            return None;
+        }
+        Some(format!(
+            "固定版本 {}:{line} 的返回表达式为 {actual}，与所述返回 {value} 矛盾",
+            m.source_path
+        ))
+    })
 }
 
 impl Flow {

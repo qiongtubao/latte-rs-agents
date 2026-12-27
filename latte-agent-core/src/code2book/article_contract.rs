@@ -409,6 +409,9 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 // A prose citation is actionable only if we can show the quoted expression
 // on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = return_facts::branches::article_conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = identifier_facts::position_conflict(m, None, None, text) {
         return Some(reason);
     }
@@ -504,7 +507,8 @@ pub(super) fn check_body_prose(
             if let Some(error) = identifier_facts::glossary_key(material, term) {
                 issues.add(&format!("terms.{term}"), error);
             }
-            if let Some(error) = identifier_facts::conflict(material, term)
+            if let Some(error) = return_facts::branches::article_conflict(material, meaning)
+                .or_else(|| identifier_facts::conflict(material, term))
                 .or_else(|| identifier_facts::position_conflict(material, Some(term), None, meaning))
                 .or_else(|| dispatches.iter().find_map(|fact| fact.conflict(&format!("terms.{term}"), meaning)))
                 .or_else(|| null_return::conflict(material, term, meaning))
@@ -541,7 +545,8 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
-    identifier_facts::position_conflict(m, None, Some(line), note)
+    return_facts::branches::article_conflict(m, note)
+        .or_else(|| identifier_facts::position_conflict(m, None, Some(line), note))
         .or_else(|| null_return::prose_conflict(m, note))
         .or_else(|| macro_evidence::conflict(m, &format!("notes.{line}"), note))
         .or_else(|| locations::conflict(m, note))

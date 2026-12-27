@@ -1,4 +1,4 @@
-//! Local C statements in the pinned function. These facts describe syntax,
+//! Local statements in the pinned function. These facts describe syntax,
 //! not execution, storage allocation, aliasing or reaching definitions.
 use super::*;
 use tree_sitter::Node;
@@ -27,6 +27,9 @@ pub(super) enum Fact {
     Assignment {
         name: String,
         call: String,
+    },
+    BooleanReturn {
+        value: bool,
     },
     Return {
         name: String,
@@ -73,6 +76,9 @@ impl Fact {
             }
             Self::Assignment { name, call } => {
                 format!("将调用表达式 {call} 的结果赋给局部变量 {name}。")
+            }
+            Self::BooleanReturn { value } => {
+                format!("执行到本行时，return 语句的返回表达式为 {value}。")
             }
             Self::Return { name } => format!("将局部变量 {name} 的当前值作为函数结果返回。"),
         }
@@ -289,12 +295,74 @@ fn signature(
     Some(facts)
 }
 
+// Match a complete primary row, including its byte columns. Do not follow
+// returns into nested functions, closures, macros or arbitrary expressions.
+fn boolean_rows(m: &Material, raw: &str, lang: &str, body: Node<'_>) -> BTreeMap<usize, Fact> {
+    let mut facts = BTreeMap::new();
+    if body.has_error() || m.start_line == 0 {
+        return facts;
+    }
+    for (offset, row) in m.code.iter().enumerate() {
+        let line = m.start_line + offset;
+        if !row.trim_start().starts_with("return") {
+            continue;
+        }
+        let start = tree_sitter::Point::new(line - 1, row.len() - row.trim_start().len());
+        let end = tree_sitter::Point::new(line - 1, row.trim_end().len());
+        let Some(mut stmt) = body.named_descendant_for_point_range(start, end) else {
+            continue;
+        };
+        if stmt.start_position() != start
+            || stmt.end_position() != end
+            || &raw[stmt.byte_range()] != row.trim()
+        {
+            continue;
+        }
+        if lang == "rust" && stmt.kind() == "expression_statement" {
+            let Some(expr) = stmt.named_child(0) else {
+                continue;
+            };
+            stmt = expr;
+        }
+        let Some(value) = return_facts::branches::literal_return(raw, lang, stmt) else {
+            continue;
+        };
+        let mut parent = stmt.parent();
+        while let Some(node) = parent {
+            if node == body {
+                facts.insert(line, Fact::BooleanReturn { value });
+                break;
+            }
+            if !matches!(
+                node.kind(),
+                "block"
+                    | "compound_statement"
+                    | "statement_block"
+                    | "statement_list"
+                    | "if_statement"
+                    | "if_expression"
+                    | "else_clause"
+                    | "elif_clause"
+                    | "expression_statement"
+            ) {
+                break;
+            }
+            parent = node.parent();
+        }
+    }
+    facts
+}
+
 #[cfg(test)]
 pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> {
     with_definition(m, raw, |_, _, _| {})
 }
 
-pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node<'_>, &[symbols::Site], &tree_sitter::Tree)) -> Option<BTreeMap<usize, Fact>> {
+pub(super) fn with_definition(
+    m: &Material,
+    raw: &str,
+    inspect: impl FnOnce(Node<'_>, &[symbols::Site], &tree_sitter::Tree),
+) -> Option<BTreeMap<usize, Fact>> {
     if m.code.is_empty() {
         return None;
     }
@@ -305,14 +373,33 @@ pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node
         end: m.start_line.checked_add(m.code.len() - 1)?,
         definition: None,
     };
-    let (sites, tree) = shared_statements::parse(&m.source_path, raw)?;
+    let lang = graph_language(&m.source_path).ok()?;
+    let shared = shared_statements::inputs::supports(&m.source_path);
+    let (sites, tree) = if shared {
+        shared_statements::parse(&m.source_path, raw)?
+    } else {
+        if !m
+            .code
+            .iter()
+            .any(|line| line.trim_start().starts_with("return"))
+        {
+            return None;
+        }
+        (
+            symbols::index(lang, raw).ok()?,
+            symbols::parser_for(lang).ok()?.parse(raw, None)?,
+        )
+    };
     let site = defining_site(&sites, &source)?;
     let function = site.syntax_node(&tree)?;
-    inspect(function, &sites, &tree);
-    if function.kind() != "function_definition" {
-        return None;
+    if shared {
+        inspect(function, &sites, &tree);
     }
     let body = function.child_by_field_name("body")?;
+    let returns = boolean_rows(m, raw, lang, body);
+    if lang != "c" || function.kind() != "function_definition" {
+        return (!returns.is_empty()).then_some(returns);
+    }
     // A type macro may confuse the signature parser. In that case bind
     // only complete declarations in a separately valid body.
     if body.kind() != "compound_statement" || body.has_error() {
@@ -324,6 +411,7 @@ pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node
     } else {
         signature(m, raw, function, body).unwrap_or_default()
     };
+    facts.extend(returns);
     // A block-local declaration is self-contained. Never export its name
     // to the function-level use-site analysis or infer a branch was taken.
     let mut pending = argument_paths::children(body)?;
@@ -381,6 +469,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn article_boolean_notes_and_prose_share_the_pinned_line() {
+        let c = "bool run(bool x) {\n if(x) {\n  return true;\n }\n return false;\n}";
+        let js = "function run(x) {\n if(x) {\n  return true;\n }\n return false;\n}";
+        for (path, code) in [
+            ("unit.c", c),
+            ("unit.cpp", c),
+            ("unit.js", js),
+            ("unit.ts", js),
+            ("unit.tsx", js),
+            (
+                "unit.rs",
+                "fn run(x: bool) -> bool {\n if x {\n  return true;\n }\n return false;\n}",
+            ),
+            (
+                "unit.go",
+                "func run(x bool) bool {\n if x {\n  return true\n }\n return false\n}",
+            ),
+            (
+                "unit.py",
+                "def run(x):\n    if x:\n        return True\n\n    return False",
+            ),
+        ] {
+            let raw = format!("\n\n{code}");
+            let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+            m.source_path = path.into();
+            m.symbol = "run".into();
+            m.start_line = 5;
+            m.code = raw.lines().skip(4).take(3).map(str::to_owned).collect();
+            m.local_facts = collect(&m, &raw).unwrap_or_else(|| panic!("{path}"));
+            for (line, value) in [(5, true), (7, false)] {
+                assert!(
+                    matches!(m.local_facts.get(&line),Some(Fact::BooleanReturn{value:v}) if *v==value),
+                    "{path}:{line}"
+                );
+                let note = article_batches::derived_note(&m, line).unwrap();
+                assert!(note.contains(&value.to_string()));
+                assert!(article_contract::note_error(&m, line, &note).is_none());
+                let bad = format!("第 {line} 行返回 {}", !value);
+                assert!(
+                    article_contract::prose_error(&m, &bad)
+                        .unwrap()
+                        .contains("矛盾")
+                );
+                assert!(
+                    article_contract::note_error(&m, line, &bad)
+                        .unwrap()
+                        .contains("矛盾")
+                );
+                assert!(
+                    article_contract::prose_error(&m, &format!("第 {line} 行返回 {value}"))
+                        .is_none()
+                );
+                assert!(
+                    return_facts::branches::article_conflict(&m, &format!("{bad}？")).is_none()
+                );
+            }
+            m.supporting_evidence.push(serde_json::from_value(json!({
+                "source":{"path":"other.c","symbol":"other","start":5,"end":5},"code":["return false;"]
+            })).unwrap());
+            assert!(return_facts::branches::article_conflict(&m, "第 5 行返回 false").is_none());
+            m.code[0] = "return false;".into();
+            assert!(!collect(&m, &raw).unwrap_or_default().contains_key(&5));
+        }
+    }
+
+    #[test]
+    fn boolean_notes_skip_nested_functions_and_partial_statements() {
+        let raw = "function run(x) {\n function inner() {\n  return true;\n }\n if (x) return true;\n return inner();\n}";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.source_path = "unit.js".into();
+        m.symbol = "run".into();
+        m.start_line = 1;
+        m.code = raw.lines().map(str::to_owned).collect();
+        assert!(collect(&m, raw).unwrap_or_default().is_empty());
+    }
+
+    #[test]
     fn nested_declarations_do_not_escape_or_infer_branch_execution() {
         let raw = "void *alloc(int n) {
  if (n) {
@@ -394,9 +559,11 @@ mod tests {
         m.code = raw.lines().skip(1).take(5).map(str::to_owned).collect();
         let facts = collect(&m, raw).unwrap();
         assert_eq!(facts.keys().copied().collect::<Vec<_>>(), [3]);
-        assert!(facts[&3]
-            .note()
-            .contains("bytes，用 capacity(n) 的值初始化"));
+        assert!(
+            facts[&3]
+                .note()
+                .contains("bytes，用 capacity(n) 的值初始化")
+        );
         let decorated = format!("ALWAYS_INLINE {raw}");
         let decorated_facts = collect(&m, &decorated).unwrap();
         assert_eq!(decorated_facts[&3].note(), facts[&3].note());
