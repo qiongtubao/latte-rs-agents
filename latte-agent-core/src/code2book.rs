@@ -3706,7 +3706,7 @@ struct Material {
     #[serde(default, skip_serializing)]
     branch_prediction: Option<worked_example::Proof>,
     #[serde(default, skip_serializing)]
-    boundary_note: Option<String>,
+    boundary_cases: Option<boundary::Cases>,
     // Rebuilt from pinned syntax and included in the write policy, not the
     // historical material digest.
     #[serde(default, skip_serializing)]
@@ -6336,16 +6336,16 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let mut shared = shared_statements::Index::default();
     let mut entry_writes = BTreeMap::new();
     let mut forwarding = None;
-    let mut boundary_note = None;
+    let mut boundary_cases = None;
     m.local_facts = local_facts::with_definition(&m, &raw, |function, sites, tree| {
-        boundary_note = boundary::note(article, function, &raw);
+        boundary_cases = boundary::derive(article, function, &raw);
         forwarding = worked_example::Proof::forwarding(&m, &raw, function, sites);
         entry_writes = shared_statements::inputs::collect(&book.outline, article, &raw, sites, tree);
         if function.kind() == "function_definition" {
             shared = shared_statements::collect(&book.outline, article, function, &raw);
         }
     }).unwrap_or_default();
-    m.boundary_note = boundary_note;
+    m.boundary_cases = boundary_cases;
     m.entry_writes = entry_writes;
     m.shared_returns = shared.returns;
     m.shared_writes = shared.writes;
@@ -6401,7 +6401,7 @@ fn article_material(
         call_signatures: BTreeMap::new(),
         argument_paths: None,
         branch_prediction: None,
-        boundary_note: None,
+        boundary_cases: None,
         calculation_origins: None,
         article_contract: None,
         macro_candidates: Vec::new(),
@@ -6804,8 +6804,8 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         }
         if heading == "实现为什么这样写" {
             calculation_steps::render(m, &mut md, &mut html);
-            if let Some(note) = &m.boundary_note {
-                let note = escape(note);
+            if let Some(cases) = &m.boundary_cases {
+                let note = escape(&cases.note());
                 let _ = write!(md, "\n### 边界对照\n\n{note}\n");
                 let _ = write!(html, "<h3>边界对照</h3><p>{note}</p>");
             }
@@ -7070,8 +7070,8 @@ fn prepare_article(
     if !material.shared_returns.is_empty() {
         facts.insert("shared_returns", json!(material.shared_returns));
     }
-    if let Some(note) = &material.boundary_note {
-        facts.insert("boundary_note", json!(note));
+    if let Some(cases) = &material.boundary_cases {
+        facts.insert("boundary_cases", json!(cases));
     }
     if !material.entry_writes.is_empty() {
         facts.insert("entry_writes", json!(material.entry_writes));

@@ -26,7 +26,108 @@ fn bounds(ty: &str) -> Option<(i128, i128)> {
     })
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Cases {
+    line: usize,
+    symbol: String,
+    parameters: Vec<String>,
+    predictions: [Prediction; 2],
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Prediction {
+    arguments: Vec<Literal>,
+    expected: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Literal {
+    Integer(serde_json::Number),
+    Flag(bool),
+}
+
+impl std::fmt::Display for Literal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(v) => v.fmt(f),
+            Self::Flag(v) => v.fmt(f),
+        }
+    }
+}
+
+impl Cases {
+    fn call(&self, prediction: &Prediction) -> String {
+        let args = prediction
+            .arguments
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}({args})", self.symbol)
+    }
+
+    pub(super) fn note(&self) -> String {
+        let [lo, hi] = &self.predictions;
+        format!(
+            "按第 {} 行推导，{} 应返回 {}，{} 应返回 {}。",
+            self.line,
+            self.call(lo),
+            lo.expected,
+            self.call(hi),
+            hi.expected
+        )
+    }
+
+    // Only expand a complete named representation of a known prediction.
+    // Never evaluate expressions or guess the order from the writer's text.
+    pub(super) fn positional(&self, prose: &str) -> String {
+        use std::sync::LazyLock;
+        static CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?P<name>[\w#]+)\((?P<args>[\w=, \t-]+)\)").unwrap()
+        });
+        CALL.replace_all(prose, |cap: &regex::Captures<'_>| {
+            let original = || cap[0].to_owned();
+            let prefix = &prose[..cap.get(0).unwrap().start()];
+            if cap["name"] != self.symbol
+                || (prefix.trim_end().ends_with('.') || prefix.trim_end().ends_with("::"))
+            {
+                return original();
+            }
+            let mut named = BTreeMap::new();
+            for pair in cap["args"].split(',') {
+                let Some((name, value)) = pair.split_once('=') else {
+                    return original();
+                };
+                if named.insert(name.trim(), value.trim()).is_some() {
+                    return original();
+                }
+            }
+            if named.len() != self.parameters.len() {
+                return original();
+            }
+            self.predictions
+                .iter()
+                .find(|p| {
+                    p.arguments.len() == self.parameters.len()
+                        && self.parameters.iter().zip(&p.arguments).all(|(name, arg)| {
+                            named
+                                .get(name.as_str())
+                                .is_some_and(|v| *v == arg.to_string())
+                        })
+                })
+                .map(|p| self.call(p))
+                .unwrap_or_else(original)
+        })
+        .into_owned()
+    }
+}
+
 pub(super) fn note(article: &Article, function: Node<'_>, raw: &str) -> Option<String> {
+    Some(derive(article, function, raw)?.note())
+}
+
+pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option<Cases> {
     let source = &article.source;
     if function.kind() != "function_item"
         || function.has_error()
@@ -120,28 +221,29 @@ pub(super) fn note(article: &Article, function: Node<'_>, raw: &str) -> Option<S
     if hi <= min || hi > max {
         return None;
     }
-    let call = |value: i128| {
-        let args = names
+    let prediction = |value: i128, expected| {
+        let number = serde_json::Number::from_i128(value)?;
+        let arguments = names
             .iter()
             .map(|name| {
                 if *name == param {
-                    value.to_string()
+                    Literal::Integer(number.clone())
                 } else {
-                    enabled.to_string()
+                    Literal::Flag(enabled)
                 }
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{}({args})", source.symbol)
+            .collect();
+        Some(Prediction {
+            arguments,
+            expected,
+        })
     };
-    Some(format!(
-        "按第 {} 行推导，{} 应返回 {}，{} 应返回 {}。",
-        expr.start_position().row + 1,
-        call(hi - 1),
-        !above,
-        call(hi),
-        above
-    ))
+    Some(Cases {
+        line: expr.start_position().row + 1,
+        symbol: source.symbol.clone(),
+        predictions: [prediction(hi - 1, !above)?, prediction(hi, above)?],
+        parameters: names.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 // Count distinct text inputs, not invocations (the same text may be tested
@@ -217,6 +319,61 @@ mod tests {
         serde_json::from_value(json!({"key":"branch","title":"判断","question":"以两个整数文本和非法文本作为输入",
             "source":{"path":"lib.rs","symbol":"gate","start":1,"end":1},
             "coverage":{"stages":["branch"],"condition":"分别以 \"42\" 和 \"invalid\" 为输入","observe":"观察结果"}})).unwrap()
+    }
+
+    #[test]
+    fn only_known_named_predictions_are_rendered_in_signature_order() {
+        let raw = "fn gate(on:bool,n:u64)->bool{on && n>18446744073709551614}";
+        let (sites, tree) = shared_statements::parse("lib.rs", raw).unwrap();
+        let a = article();
+        let site = defining_site(&sites, &a.source).unwrap();
+        let cases = derive(&a, site.syntax_node(&tree).unwrap(), raw).unwrap();
+        let payload = json!(cases);
+        assert_eq!(
+            payload["predictions"][1]["arguments"],
+            json!([true, u64::MAX])
+        );
+        let cases: Cases = serde_json::from_value(payload).unwrap();
+        let named = "gate(n = 18446744073709551615, on=true)";
+        let call = "gate(true, 18446744073709551615)";
+        assert_eq!(
+            cases.positional(&format!("输入：{named} 和 {named}")),
+            format!("输入：{call} 和 {call}")
+        );
+        for other in [
+            format!("obj.{named}"),
+            format!("other::{named}"),
+            format!("another_{named}"),
+            named.replace("true", "false"),
+            named.replace("on=", "on=="),
+            named.replace("on=", "missing="),
+            named.replace("on=", "n="),
+            named.replace("on=true", "on=true,on=false"),
+            named.replace("15,", "16,"),
+        ] {
+            assert_eq!(cases.positional(&other), other);
+        }
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        let mut d: Draft = decode(&vars["article_draft"]).unwrap();
+        m.source_path = "lib.rs".into();
+        m.symbol = "gate".into();
+        m.code = vec![raw.into()];
+        m.boundary_cases = Some(cases);
+        d.example_input = named.into();
+        d.introduction = named.into();
+        for out in [render_article(&m, &d).0, render_article(&m, &d).1] {
+            assert!(!out.contains(named));
+            assert_eq!(out.matches(call).count(), 3);
+        }
+        m.experiment = Some(Experiment {
+            article: a.key,
+            revision: m.revision.clone(),
+            probe_sha256: "a".repeat(64),
+            input: named.into(),
+            result: "true".into(),
+        });
+        assert!(render_article(&m, &d).0.contains(&format!("输入：{named}")));
     }
 
     fn predict(raw: &str) -> Option<String> {
