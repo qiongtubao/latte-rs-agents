@@ -524,9 +524,30 @@ pub(super) fn attach(
             Err("当前没有待裁决意见".into())
         };
     };
-    let pending = serde_json::from_value(map.clone()).map_err(|_| "待复核清单无效")?;
-    let rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
+    let pending: BTreeMap<String, String> = serde_json::from_value(map.clone()).map_err(|_| "待复核清单无效")?;
+    let mut rows = rows.ok_or("缺少逐条复核结果 resolutions")?;
     let read_only = read_only_targets(material);
+    // Only canonicalize an out-of-range ordinal in a fresh submission.
+    // Never reinterpret withdrawals, valid positions or stored receipts.
+    if let Some(items) = parse(&body) {
+        for row in &mut rows {
+            if row.finding <= items.len() {
+                continue;
+            }
+            let Some(target) = pending.get(&row.id) else { continue };
+            if withdrawal_only(target, &read_only)
+                || pending.values().filter(|field| *field == target).count() != 1
+            {
+                continue;
+            }
+            let mut matching = items.iter().enumerate().filter(|(_, f)| &f.target == target);
+            if let Some((index, _)) = matching.next() {
+                if matching.next().is_none() {
+                    row.finding = index + 1;
+                }
+            }
+        }
+    }
     validate(&pending, &rows, &body, &read_only)?;
     Ok(format!("{body}{SUFFIX}{}", json!(rows)))
 }
@@ -534,6 +555,31 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fix_unique_out_of_range_bindings_before_sealing() {
+        let mut ledger = Ledger::default();
+        ledger.open.insert("q".into(), "self_check".into());
+        let build = |targets: &[&str], position: usize| {
+            let findings = targets.iter().enumerate().map(|(i, field)| Finding {
+                target: field.to_string(),
+                reason: format!("[FACT] 需要更正第 {i} 处"),
+            }).collect::<Vec<_>>();
+            let body = receipt(&findings).unwrap();
+            let material = ledger.material(Some(std::sync::Arc::new(json!({})))).unwrap();
+            let rows = vec![Resolution { id: "q".into(), finding: position, reason: "核实".into() }];
+            attach(body, Some(&material), Some(rows))
+        };
+        let fields = ["answer", "self_check"];
+        let fixed = build(&fields, 8).unwrap();
+        assert_eq!(fixed, build(&fields, 2).unwrap());
+        assert!(ledger.split(&fixed).is_ok());
+        assert!(ledger.split(&fixed.replace(r#""finding":2"#, r#""finding":8"#)).is_err());
+        assert!(build(&fields, 1).is_err());
+        assert!(build(&["self_check", "self_check"], 8).is_err());
+        assert!(build(&["answer"], 8).is_err());
+        assert!(build(&fields, 0).unwrap().contains(r#""finding":0"#));
+    }
 
     #[test]
     fn reason_limit_matches_schema_on_submit_and_replay() {
