@@ -5,7 +5,7 @@ pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 是可选建议的字符串数组，单字段建议写成「字段名：建议」。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 每项给出 target、原文唯一片段 quote、证据编号数组 evidence_ids 和 suggestion。纯文字润色可用空数组，事实建议须引用对应编号。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -34,7 +34,16 @@ pub(crate) fn parameters() -> Value {
         "required":["summary","findings","advisories"],
         "properties":{
             "summary":{"type":"string","description":"读者能独立回答的问题，不包含裁决或修改意见"},
-            "advisories":{"type":"array","items":{"type":"string"},"description":"可选润色建议，按 字段名：建议 记录，一条只涉及一个字段"},
+            "advisories":{"type":"array","items":{
+                "type":"object","additionalProperties":false,
+                "required":["target","quote","evidence_ids","suggestion"],
+                "properties":{
+                    "target":{"type":"string","description":"一个可编辑字段名"},
+                    "quote":{"type":"string","description":"该字段内唯一的原文片段，至少四个字，限一句内"},
+                    "evidence_ids":{"type":"array","items":{"type":"string"},"description":"相关 review_evidence_ids 的 @编号，纯文字润色可为空"},
+                    "suggestion":{"type":"string"}
+                }
+            }},
             "findings":{"type":"array","description":"仅阻断发布的事实冲突与必要信息缺失","items":{
                 "type":"object","additionalProperties":false,
                 "required":["target","kind","quote","evidence","impact","suggestion"],
@@ -59,15 +68,17 @@ struct Review<'a> {
     // Optional on old transports. A present field must be an array, even
     // when empty. Editorial notes carry no patch permissions.
     #[serde(default, deserialize_with = "advisories")]
-    advisories: Option<Vec<String>>,
+    advisories: Option<Vec<polish::Note>>,
     // Keep object boundaries and duplicate keys intact. Deserializing
     // through Value first would silently turn duplicate keys into last-wins.
     #[serde(borrow)]
     findings: Vec<&'a serde_json::value::RawValue>,
 }
 
-fn advisories<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
-    Vec::<String>::deserialize(d).map(Some)
+fn advisories<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<polish::Note>>, D::Error> {
+    Vec::<polish::Note>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -272,7 +283,7 @@ fn decode_findings(
     // empty list can proceed to the workflow's PASS checks.
     if review.findings.is_empty() {
         let pass = format!("VERDICT: PASS\n核验说明：{}", summary(&review.summary)?);
-        return polish::attach(pass, review.advisories.as_deref().unwrap_or_default());
+        return polish::attach_review(pass, review.advisories.as_deref().unwrap_or_default());
     }
     let mut items = Vec::new();
     let mut first_error = None;

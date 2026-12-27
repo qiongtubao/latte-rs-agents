@@ -7,12 +7,60 @@ use std::collections::HashMap;
 
 const MARK: &str = "BOOK_ADVISORIES_B64: ";
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proposal {
+    target: String,
+    quote: String,
+    evidence_ids: Vec<String>,
+    suggestion: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Note {
+    Scoped(Proposal),
+    Legacy(String),
+}
+
+#[cfg(test)]
+impl From<&str> for Note {
+    fn from(text: &str) -> Self {
+        Self::Legacy(text.to_owned())
+    }
+}
+
+// Input from older models remains visible, but a label in free text
+// cannot create a new command. Already sealed receipts replay unchanged.
+pub(super) fn attach_review(pass: String, notes: &[Note]) -> Result<String, String> {
+    let notes = notes
+        .iter()
+        .map(|n| match n {
+            Note::Legacy(s) if !s.trim().is_empty() => {
+                Note::Legacy(format!("人工核对：{}", s.trim()))
+            }
+            n => n.clone(),
+        })
+        .collect::<Vec<_>>();
+    attach_notes(pass, &notes)
+}
+
+#[cfg(test)]
+fn attach(pass: String, notes: &[String]) -> Result<String, String> {
+    attach_notes(
+        pass,
+        &notes.iter().cloned().map(Note::Legacy).collect::<Vec<_>>(),
+    )
+}
+
 // Keep untrusted prose opaque to the line-oriented verdict/target parser.
-pub(super) fn attach(mut pass: String, notes: &[String]) -> Result<String, String> {
+fn attach_notes(mut pass: String, notes: &[Note]) -> Result<String, String> {
     let notes: Vec<_> = notes
         .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && s.len() <= 2048)
+        .filter(|n| match n {
+            Note::Legacy(s) => !s.trim().is_empty() && s.len() <= 2048,
+            Note::Scoped(p) => p.render().len() <= 2048,
+        })
         .take(16)
         .collect();
     if !notes.is_empty() {
@@ -21,7 +69,7 @@ pub(super) fn attach(mut pass: String, notes: &[String]) -> Result<String, Strin
     Ok(pass)
 }
 
-fn notes(raw: &str) -> Vec<String> {
+fn notes(raw: &str) -> Vec<Note> {
     raw.lines()
         .find_map(|s| s.strip_prefix(MARK))
         .and_then(|s| STANDARD.decode(s).ok())
@@ -30,7 +78,7 @@ fn notes(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn bind(pass: String, response: &str) -> Result<String, String> {
-    let body = attach(pass.clone(), &notes(response))?;
+    let body = attach_notes(pass.clone(), &notes(response))?;
     if body == pass {
         return Ok(pass);
     }
@@ -57,30 +105,99 @@ fn path(reference: &str) -> Result<String, String> {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<Proposal>,
     target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_reason: Option<String>,
     suggestion: String,
 }
 
+impl Proposal {
+    fn render(&self) -> String {
+        format!(
+            "{}：原文「{}」 {} {}",
+            self.target,
+            self.quote,
+            self.suggestion,
+            self.evidence_ids.join(",")
+        )
+        .trim_end()
+        .to_owned()
+    }
+
+    fn validate(
+        &self,
+        draft: &Draft,
+        key: &str,
+        rendered: &str,
+        payload: &Value,
+    ) -> Result<(), String> {
+        let current = json!(draft);
+        let before = article_repair::field(&current, key)
+            .as_str()
+            .unwrap_or_default();
+        let quote = &self.quote;
+        if self.suggestion.trim().is_empty()
+            || rendered.contains(['\n', '\r'])
+            || quote.contains(['「', '」'])
+            || quote.chars().filter(|c| c.is_alphanumeric()).count() < 4
+            || before.find(quote).is_none()
+            || before.find(quote) != before.rfind(quote)
+            || (key == "explanation" && sentence::Edit::advisory(before, rendered).is_none())
+        {
+            return Err("建议未唯一定位到目标原文，请人工核对".into());
+        }
+        if !self.evidence_ids.is_empty() {
+            if self
+                .evidence_ids
+                .iter()
+                .any(|id| id.contains(',') || id.trim() != id)
+            {
+                return Err("建议的证据编号格式无效".into());
+            }
+            article_findings::catalog::bind(payload, key, &self.evidence_ids.join(","))
+                .ok_or("建议证据重复、过期或超出目标范围")?;
+        }
+        Ok(())
+    }
+}
+
+fn saved_note(row: &Value) -> Option<Note> {
+    let text = row["suggestion"].as_str().filter(|s| s.len() <= 2048)?;
+    match row.get("proposal") {
+        None => Some(Note::Legacy(text.to_owned())),
+        Some(raw) => {
+            let p: Proposal = serde_json::from_value(raw.clone()).ok()?;
+            (p.render() == text).then_some(Note::Scoped(p))
+        }
+    }
+}
+
 fn entry(
     reference: &str,
     base: &str,
     draft: &Draft,
-    suggestion: String,
+    note: Note,
     payload: &Value,
 ) -> Result<Entry, String> {
-    // Match a literal leading field only. Never infer a destination from
-    // keywords inside the recommendation, or accept a whole dictionary.
-    let key = suggestion
-        .split_once(['：', ':'])
-        .filter(|(_, body)| !body.trim().is_empty())
-        .map_or("", |(key, _)| key.trim());
-    // Some transports echo the schema's literal field label before the key.
-    let key = key
-        .strip_prefix("字段名 ")
-        .unwrap_or(key)
-        .trim_start_matches(' ');
+    let (suggestion, proposal) = match note {
+        Note::Scoped(p) => (p.render(), Some(p)),
+        Note::Legacy(s) => (s, None),
+    };
+    // Only old receipts need to recover a key from the display text.
+    let key = match &proposal {
+        Some(p) => p.target.as_str(),
+        None => {
+            let key = suggestion
+                .split_once(['：', ':'])
+                .filter(|(_, body)| !body.trim().is_empty())
+                .map_or("", |(key, _)| key.trim());
+            key.strip_prefix("字段名 ")
+                .unwrap_or(key)
+                .trim_start_matches(' ')
+        }
+    };
     let target = match key {
         "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer" => {
             Some(key.to_owned())
@@ -100,9 +217,12 @@ fn entry(
         }
         _ => None,
     };
-    let binding = match target.as_deref() {
-        Some(key) => article_findings::catalog::advisory_binding(payload, key, &suggestion),
-        None => Ok(None),
+    let binding = match (target.as_deref(), &proposal) {
+        (Some(key), Some(p)) => p
+            .validate(draft, key, &suggestion, payload)
+            .and_then(|_| article_findings::catalog::advisory_binding(payload, key, &suggestion)),
+        (Some(key), None) => article_findings::catalog::advisory_binding(payload, key, &suggestion),
+        (None, _) => Ok(None),
     };
     // Preserve IDs for suggestions without handles. A scoped suggestion
     // incorporates the full evidence digest, not only its displayed prefix.
@@ -110,8 +230,13 @@ fn entry(
         Ok(Some(anchor)) => compact(&(reference, base, &target, &suggestion, anchor))?,
         _ => compact(&(reference, base, &target, &suggestion))?,
     };
+    let identity = match &proposal {
+        Some(p) => compact(&(identity, p))?,
+        None => identity,
+    };
     let id = publication::sha256(identity.as_bytes())[..24].to_owned();
     Ok(Entry {
+        proposal,
         id,
         target: target.filter(|_| binding.is_ok()),
         manual_reason: binding.err(),
@@ -158,12 +283,12 @@ pub(super) fn save(
                 else {
                     continue;
                 };
-                let Some(text) = row["suggestion"].as_str().filter(|s| s.len() <= 2048) else {
+                let Some(note) = saved_note(row) else {
                     continue;
                 };
-                let prior = entry(reference, old_base, draft, text.to_owned(), &payload)?;
+                let prior = entry(reference, old_base, draft, note.clone(), &payload)?;
                 if prior.target.as_deref() == Some(key) && row["id"] == prior.id {
-                    suggestions.push(prior.suggestion);
+                    suggestions.push(note);
                 }
             }
         }
@@ -248,7 +373,7 @@ pub(super) fn selected(
         reference,
         base,
         draft,
-        row["suggestion"].as_str().ok_or("建议无效")?.into(),
+        saved_note(row).ok_or("建议无效")?,
         payload,
     )?;
     if let Some(reason) = item.manual_reason {
@@ -464,6 +589,55 @@ mod tests {
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
         );
+    }
+
+    #[test]
+    fn structured_advice_requires_live_evidence_and_one_original_sentence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut draft = draft();
+        draft.explanation = "先看输入。读取数据时出现重复文字。最后核对结果。".into();
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let payload = payload();
+        let view = article_findings::catalog::review_view(&payload, Some(&["explanation"]));
+        let code = view["common"].as_object().unwrap().keys().next().unwrap();
+        let good = json!({"target":"explanation","quote":"出现重复文字","evidence_ids":[code],"suggestion":"精简重复表达"});
+        let mut rows = vec![good.clone(), json!("explanation：改写全文")];
+        for (key, value) in [
+            ("quote", json!("已经消失的片段")),
+            ("quote", json!("先看输入。读取数据")),
+            ("evidence_ids", json!([code, code])),
+            ("evidence_ids", json!(["@0000000000"])),
+            ("target", json!("answer")),
+            ("suggestion", json!("同时改掉「最后核对结果」")),
+        ] {
+            let mut item = good.clone();
+            item[key] = value;
+            rows.push(item);
+        }
+        let raw = json!({"summary":"核对条件","findings":[],"advisories":rows});
+        let pass =
+            article_findings::structured::decode_bound_review(&raw.to_string(), &payload).unwrap();
+        let bound = bind("VERDICT: PASS".into(), &pass).unwrap();
+        vars.insert("article_review".into(), bound);
+        save(dir.path(), REF, &draft, &vars, None).unwrap();
+        let path = path(REF).unwrap();
+        let mut saved: Value =
+            decode(&std::fs::read_to_string(dir.path().join(&path)).unwrap()).unwrap();
+        let entries = saved["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), rows.len());
+        assert_eq!(entries[0]["proposal"], good);
+        assert_eq!(entries[0]["target"], "explanation");
+        assert!(entries[1..].iter().all(|row| row["target"].is_null()));
+        let topic = format!("--polish {} {REF}", entries[0]["id"].as_str().unwrap());
+        let pick = || selected(dir.path(), &topic, "absent", &draft, &payload);
+        assert!(pick().is_ok());
+        saved["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("proposal");
+        atomic_write(dir.path(), &path, &compact(&saved).unwrap()).unwrap();
+        assert!(pick().is_err());
     }
 
     #[test]

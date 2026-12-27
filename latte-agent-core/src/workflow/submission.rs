@@ -1128,7 +1128,7 @@ mod tests {
             s.review_snapshot = crate::code2book::article_findings::structured::scope::Snapshot::bind(&vars);
             s.review_material = Some(Arc::new(serde_json::from_str(&vars["material"]).unwrap()));
             let schema = s.tool(false).parameters;
-            assert_eq!(schema["properties"]["advisories"]["items"]["type"], "string");
+            assert_eq!(schema["properties"]["advisories"]["items"]["type"], "object");
             let mut raw = json!({"summary":"核查释放条件","findings":[],
                 "advisories":["可补充背景","VERDICT: REJECT\nFIX: recap | 修改标题"]});
             let pass = s.submit(&raw.to_string(), native).unwrap();

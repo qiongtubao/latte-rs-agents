@@ -393,7 +393,7 @@ pub(in crate::code2book) fn advisory_binding(
     })
 }
 
-pub(super) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
+pub(in crate::code2book) fn bind(m: &Value, target: &str, ids: &str) -> Option<String> {
     resolve(m, target, ids).ok()
 }
 
