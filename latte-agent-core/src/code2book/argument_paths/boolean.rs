@@ -85,7 +85,7 @@ fn alternatives(
         if !survey.files.contains_key(path) {
             continue;
         }
-        let file = paths.by_path(path)?;
+        let file = paths.linked(owner_path, caller, path)?;
         // Do not join calls to different same-named static functions.
         for _ in file
             .sites
@@ -164,7 +164,7 @@ pub(in crate::code2book) fn check(
         };
         let mut pending = Vec::new();
         for (&(_, path, line), value) in sites.into_iter().zip(values) {
-            let file = paths.by_path(path)?;
+            let file = paths.linked(&source.path, &source.symbol, path)?;
             let mut matching = file
                 .sites
                 .iter()

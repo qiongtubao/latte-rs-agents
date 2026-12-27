@@ -210,13 +210,14 @@ fn origin(
 
 fn forwarded_origins(
     paths: &mut Paths<'_>,
+    target: &str,
     via: &Value,
     index: usize,
     arity: usize,
     boolean: bool,
     hints: &[Value],
 ) -> Option<Vec<Value>> {
-    let (param, (i, n)) = paths.file(via).and_then(|f| {
+    let (param, (i, n)) = paths.caller(target, via).and_then(|f| {
         let (func, arg) = f.call(via, index, arity)?;
         Some((
             f.text[arg.byte_range()].to_owned(),
@@ -229,7 +230,7 @@ fn forwarded_origins(
         .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
     {
         let Some((key, mut row)) = paths
-            .file(from)
+            .caller(via["path"].as_str()?, from)
             .and_then(|f| origin(f, from, i, n, boolean))
         else {
             continue;
@@ -243,7 +244,7 @@ fn forwarded_origins(
 
 pub(super) fn trace(
     paths: &mut Paths<'_>,
-    symbol: &str,
+    source: &Source,
     inputs: Inputs,
     hints: &[Value],
 ) -> Option<Value> {
@@ -271,10 +272,10 @@ pub(super) fn trace(
         let mut selected = None;
         for via in hints
             .iter()
-            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
+            .filter(|h| h["depth"] == 1 && h["callee"] == source.symbol)
         {
             let origins =
-                forwarded_origins(paths, via, index, arity, boolean, hints).unwrap_or_default();
+                forwarded_origins(paths, &source.path, via, index, arity, boolean, hints).unwrap_or_default();
             if origins.len() >= 2 {
                 selected = fit(&origins);
                 if selected.is_some() {
@@ -284,7 +285,7 @@ pub(super) fn trace(
                 // Preserve the more informative two-hop comparisons first.
                 // A sole origin still identifies the source of a calculation.
                 let row = origins.into_iter().next().or_else(|| {
-                    let (_, mut row) = origin(paths.file(via)?, via, index, arity, false)?;
+                    let (_, mut row) = origin(paths.caller(&source.path, via)?, via, index, arity, false)?;
                     row["direct"] = json!(true);
                     Some(row)
                 });

@@ -2,6 +2,7 @@
 //! Recheck graph hints against the pinned tree, including their call lines.
 use super::*;
 pub(super) mod boolean;
+mod linkage;
 mod values;
 pub(super) mod references;
 use tree_sitter::{Node, Tree};
@@ -492,7 +493,7 @@ pub(super) async fn for_plan(
         for article in articles {
             let source = &article.source;
             if let Some(g) = probe(source, &raw) {
-                guards.insert(&article.key, (&source.symbol, g));
+                guards.insert(&article.key, (source, g));
             }
         }
     }
@@ -501,14 +502,14 @@ pub(super) async fn for_plan(
     }
     let roots = guards
         .values()
-        .map(|(symbol, _)| (*symbol).clone())
+        .map(|(source, _)| source.symbol.clone())
         .collect::<Vec<_>>();
     let hints = caller_hints(cwd, revision, &roots, &cited, &mut BTreeSet::new(), 2).await;
     let mut paths = Paths::new(cwd, revision);
     guards
         .into_iter()
-        .filter_map(|(key, (symbol, g))| {
-            Some((key.clone(), paths.trace(symbol, g, hints.get(symbol)?)?))
+        .filter_map(|(key, (source, g))| {
+            Some((key.clone(), paths.trace(source, g, hints.get(&source.symbol)?)?))
         })
         .collect()
 }
@@ -690,9 +691,6 @@ impl<'a> Paths<'a> {
             remaining: 2048,
         }
     }
-    fn file(&mut self, hint: &Value) -> Option<&File> {
-        self.by_path(hint["path"].as_str()?)
-    }
 
     fn by_path(&mut self, path: &str) -> Option<&File> {
         if self.files.len() >= 8 && !self.files.contains_key(path) {
@@ -713,13 +711,13 @@ impl<'a> Paths<'a> {
         if self.remaining < 100 || !hints.iter().any(|h| h["depth"] == 1) {
             return None;
         }
-        self.trace(&source.symbol, probe(source, raw)?, hints)
+        self.trace(source, probe(source, raw)?, hints)
     }
 
-    fn trace(&mut self, symbol: &str, probe: Probe, hints: &[Value]) -> Option<Value> {
+    fn trace(&mut self, source: &Source, probe: Probe, hints: &[Value]) -> Option<Value> {
         let g = match probe {
             Probe::Guard(guard) => guard,
-            Probe::Values(inputs) => return values::trace(self, symbol, inputs, hints),
+            Probe::Values(inputs) => return values::trace(self, source, inputs, hints),
         };
         let mut result = json!({"parameter":g.name, "position":g.index+1,
             "guard_line":g.line, "prior_returns":g.prior_returns, "paths":[]});
@@ -727,9 +725,9 @@ impl<'a> Paths<'a> {
         let rows = result["paths"].as_array_mut()?;
         for via in hints
             .iter()
-            .filter(|h| h["depth"] == 1 && h["callee"] == symbol)
+            .filter(|h| h["depth"] == 1 && h["callee"] == source.symbol)
         {
-            let Some((param, index, arity)) = self.file(via).and_then(|f| f.forward(via, &g))
+            let Some((param, index, arity)) = self.caller(&source.path, via).and_then(|f| f.forward(via, &g))
             else {
                 continue;
             };
@@ -738,7 +736,7 @@ impl<'a> Paths<'a> {
                 .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
             {
                 let Some((expr, address)) =
-                    self.file(from).and_then(|f| f.origin(from, index, arity))
+                    self.caller(via["path"].as_str()?, from).and_then(|f| f.origin(from, index, arity))
                 else {
                     continue;
                 };
