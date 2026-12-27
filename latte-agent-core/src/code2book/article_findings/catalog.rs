@@ -411,6 +411,51 @@ mod tests {
     }
 
     #[test]
+    fn completion_does_not_determine_the_output_or_business_outcome() {
+        let mut raw = output_material();
+        raw["question"] = json!("load 返回后，如何用 ready 判断加载是否成功？");
+        raw["coverage"]["observe"] = json!("记录加载后的 ready，失败时检查是否返回 NULL。");
+        let m: Material = decode(&raw.to_string()).unwrap();
+        for bad in [
+            "load 正常返回就说明加载成功。",
+            "load() 调用完成就表示 ready 一定为 false。",
+            "load 返回就意味着 ready 为 true。",
+        ] {
+            let error = article_contract::prose_error(&m, bad).unwrap();
+            assert!(error.contains("第 8 行写入 true") && error.contains("第 12 行写入 false"));
+            let review = format!("VERDICT: REJECT\nTARGETS: [\"recap\"]\nrecap: [FACT]「原文」「依据」建议改为{bad}");
+            assert!(evidence::repair_conflict(&m, &Value::Null, &review).is_some());
+        }
+        for safe in [
+            "load 正常返回就说明加载成功吗？",
+            "“load 返回就意味着 ready 为 true”不成立。",
+            "若 load 返回且 ready 为 true，则继续。",
+            "unload 返回就说明加载成功。",
+            "load 返回后检查 ready 是否为 true。",
+        ] {
+            assert!(article_contract::prose_error(&m, safe).is_none(), "{safe}");
+        }
+        let mut body = "ready 为 false 表示加载失败。".to_owned();
+        calculation_steps::context::qualify_output(&m, "explanation", &mut body);
+        assert!(body.contains("正常返回") && body.contains("第 43 行"));
+        let once = body.clone();
+        calculation_steps::context::qualify_output(&m, "explanation", &mut body);
+        assert_eq!(body, once);
+        let mut recap = "read_data 写回 ready，仅凭它无法确认 prepare_data 是否成功。".to_owned();
+        let authored = recap.clone();
+        recap.push_str("这里的成功或失败以 prepare_data 之后那次 read_data 的结果为准。仅凭 ready 不能判定 prepare_data 失败。");
+        calculation_steps::context::qualify_output(&m, "recap", &mut recap);
+        assert_eq!(recap, authored);
+        raw["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["null_exit"][1]
+            ["other_exits"] = json!([]);
+        let legacy: Material = decode(&raw.to_string()).unwrap();
+        assert!(article_contract::prose_error(&legacy, "load 返回就说明加载成功。").is_none());
+        let mut text = "ready 为 false 表示加载失败。".to_owned();
+        calculation_steps::context::qualify_output(&legacy, "explanation", &mut text);
+        assert_eq!(text, "ready 为 false 表示加载失败。");
+    }
+
+    #[test]
     fn failure_label_requires_both_observation_and_verified_false_exit() {
         let mut m = output_material();
         m["question"] = json!("load 返回后，如何用 ready 判断加载是否成功？");

@@ -126,7 +126,7 @@ pub(super) fn address_conflict(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = d.basis().and_then(|basis| basis.conflict(d, text)) {
         return Some(reason);
     }
-    if let Some(reason) = returns::conflict(d, &binding.null_exit, text) {
+    if let Some(reason) = returns::conflict(m, d, text) {
         return Some(reason);
     }
     static POINTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

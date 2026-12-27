@@ -348,189 +348,11 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
     }
 }
 
-fn output_evidence(m: &Material) -> Option<(&Decision, &Hop, &FlagExit)> {
-    let d = selected(m)?;
-    let chain = &d.assignment.as_ref()?.null_exit;
-    let last = chain.last()?;
-    if chain.first()?.symbol != d.callee {
-        return None;
-    }
-    Some((d, last, last.other_exits.iter().find(|e| e.value)?))
-}
-
-pub(in crate::code2book) fn verified_output<'a>(
-    m: &'a Material,
-    callee: &str,
-    line: usize,
-) -> Option<&'a str> {
-    let (d, _, _) = output_evidence(m)?;
-    (d.callee == callee && d.call_line == line).then_some(d.flag.as_str())
-}
-
-// A forwarded address is not proof of what operation succeeded. Describe
-// only the observed pairs and avoid assigning business meaning to the flag.
-pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)> {
-    let (d, last, alternate) = output_evidence(m)?;
-    let meaning = format!(
-        "布尔输出变量。{} 接收它的地址。沿已追踪的返回路径，{} 通过 *{} 写回结果。第 {} 行写入 true 后返回 {}，第 {} 行写入 false 后返回 NULL。",
-        d.callee, last.symbol, last.parameter, alternate.line, alternate.result, last.line
-    );
-    Some((d.flag.clone(), meaning))
-}
-
-// Keep the directly observed operation distinct from the caller's higher-
-// level goal. The earlier call shares an operand, but not the output pointer.
-struct OutputPath<'a> {
-    decision: &'a Decision,
-    first: &'a Hop,
-    earlier: &'a PriorCall,
-    next: &'a Hop,
-}
-
-fn output_path(m: &Material) -> Option<OutputPath<'_>> {
-    let (decision, _, _) = output_evidence(m)?;
-    let [first, next, ..] = decision.assignment.as_ref()?.null_exit.as_slice() else {
-        return None;
-    };
-    let earlier = first.prior_call.as_ref()?;
-    Some(OutputPath {
-        decision,
-        first,
-        earlier,
-        next,
-    })
-}
-
-pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String)> {
-    let OutputPath {
-        decision,
-        first,
-        earlier,
-        next,
-    } = output_path(m)?;
-    let meaning=format!(
-        "在 {} 的这条返回路径上，先调用 {}，末尾实参是 {}，再调用 {}。两次调用都传入 {}。后一次调用的返回值原样返回给调用方，输出标志通过指针 {} 写回。",
-        first.path,earlier.symbol,earlier.last_arg,next.symbol,earlier.shared,first.parameter
-    );
-    Some((decision.callee.clone(), meaning))
-}
-
-// The question supplies only the label. Require the observation plan to
-// identify the same operation and failure exit, and the pinned chain to
-// prove the actual flag write. Never derive a cause from that label.
-pub(in crate::code2book) fn failure_term(m: &Material) -> Option<(String, String)> {
-    let path = output_path(m)?;
-    let d = path.decision;
-    let (subject, operation) = m
-        .question
-        .trim_end_matches(['？', '?'])
-        .strip_suffix("是否成功")?
-        .rsplit_once("判断")?;
-    let operation = operation.trim();
-    let observe = &m.coverage.as_ref()?.observe;
-    if d.returned != "NULL"
-        || d.predicate.return_when()
-        || !subject.trim_end().ends_with(&d.flag)
-        || !crate::learn_cite::contains_word(subject, &d.flag)
-        || d.assignment.as_ref()?.null_exit.iter().any(|hop| {
-            hop.other_exits
-                .iter()
-                .any(|exit| !exit.value && exit.result != "NULL")
-        })
-        || !crate::learn_cite::contains_word(subject, &d.callee)
-        || !(2..=12).contains(&operation.chars().count())
-        || !operation
-            .chars()
-            .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-        || !observe.contains(operation)
-        || !observe.contains("失败")
-        || !crate::learn_cite::contains_word(observe, "NULL")
-    {
-        return None;
-    }
-    let meaning = format!(
-        "本节按 {} 返回后的 {} 判断。沿这条路径，{} 之后的 {} 返回 NULL，{} 为 false，调用方在第 {} 行返回 NULL。仅凭这个标志无法确定失败原因。",
-        d.callee, d.flag, path.earlier.symbol, path.next.symbol, d.flag, d.return_line
-    );
-    Some((format!("{operation}失败"), meaning))
-}
-
-// Apply only to newly authored text. A scoped patch may replace a complete
-// paragraph, so rebuilding the qualification must be idempotent.
-pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut String) {
-    if text.trim().is_empty() || !matches!(field, "explanation" | "recap" | "example_reason") {
-        return;
-    }
-    let Some(OutputPath {
-        decision,
-        earlier,
-        next,
-        ..
-    }) = output_path(m)
-    else {
-        return;
-    };
-    let flag = &decision.flag;
-    let before = &earlier.symbol;
-    let after = &next.symbol;
-    if field != "example_reason"
-        && (!(text.contains("成功") || text.contains("失败"))
-            || !crate::learn_cite::contains_word(text, flag))
-    {
-        return;
-    }
-    let scope=match field {
-        "explanation"=>format!("{before} 执行后，{after} 才接收输出指针。用 {flag} 判断成功或失败时，判断的是后一次调用的结果。仅凭这个标志无法单独确认 {before} 是否成功。"),
-        "recap"=>format!("这里的成功或失败以 {before} 之后那次 {after} 的结果为准。仅凭 {flag} 不能判定 {before} 失败。"),
-        _=>format!("沿这条路径，先执行 {before}，再执行 {after}。记录 {flag} 时，观察的是后一次调用写回的值。")
-    };
-    if field == "explanation" {
-        let context = format!("在 {} 的这条返回路径上，", decision.callee);
-        if text.starts_with(&scope) {
-            text.insert_str(0, &context);
-        } else if !text.contains(&scope) {
-            text.insert_str(0, &format!("{context}{scope}"));
-        }
-        return;
-    }
-    if text.contains(&scope) {
-        return;
-    }
-    if field == "recap" {
-        if !text.ends_with(['。', '！', '？', '.', '!', '?']) {
-            text.push('。');
-        }
-        text.push_str(&scope);
-    } else {
-        text.insert_str(0, &scope);
-    }
-}
-
-fn wrong_origin(d: &Decision, chain: &[Hop], clause: &str) -> Option<String> {
-    let [first, next, ..] = chain else {
-        return None;
-    };
-    let earlier = first.prior_call.as_ref()?;
-    if first.symbol != d.callee || !chain.last()?.other_exits.iter().any(|exit| exit.value) {
-        return None;
-    }
-    let name = &earlier.symbol;
-    let flag = &d.flag;
-    if !clause.contains(name) || !clause.contains(flag) {
-        return None;
-    }
-    if ["表示", "反映", "直接反映", "记录"]
-        .iter()
-        .any(|verb| clause == format!("{flag}{verb}{name}是否成功"))
-        || ["直接写回", "写回", "直接设置"]
-            .iter()
-            .any(|verb| clause == format!("{name}{verb}{flag}"))
-        || clause == format!("{flag}由{name}写回")
-    {
-        return Some(format!("{} 第 {} 行调用的 {} 没有接收输出指针 {}。第 {} 行把它传给 {}，请将 {} 的直接来源与前一步区分开。",first.path,earlier.line,name,first.parameter,first.line,next.symbol,flag));
-    }
-    None
-}
+mod outcome;
+use outcome::ReturnedOutput;
+pub(in crate::code2book) use outcome::{
+    failure_term, ordered_term, output_term, qualify_output, verified_output,
+};
 
 pub(super) fn note(chain: &[Hop]) -> Option<String> {
     let last = chain.last()?;
@@ -565,7 +387,9 @@ pub(super) fn note(chain: &[Hop]) -> Option<String> {
 
 // A lexical exit does not prove reachability for a given input. Require
 // qualification only for explicit blanket claims about the named result.
-pub(super) fn conflict(d: &Decision, chain: &[Hop], text: &str) -> Option<String> {
+pub(super) fn conflict(m: &Material, d: &Decision, text: &str) -> Option<String> {
+    let chain = &d.assignment.as_ref()?.null_exit;
+    let output = ReturnedOutput::derive(d);
     let first = chain.first()?;
     let last = chain.last()?;
     static STORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -589,10 +413,17 @@ pub(super) fn conflict(d: &Decision, chain: &[Hop], text: &str) -> Option<String
         if plain.contains(['？', '?', '“', '”', '「', '」', '"']) {
             continue;
         }
-        if let Some(error) = plain
-            .split(['，', ',', '：', ':'])
-            .find_map(|clause| wrong_origin(d, chain, clause))
+        if let Some(error) = output
+            .as_ref()
+            .and_then(|o| o.completion_conflict(m, &plain))
         {
+            return Some(error);
+        }
+        if let Some(error) = output.as_ref().and_then(|o| {
+            plain
+                .split(['，', ',', '：', ':'])
+                .find_map(|clause| o.wrong_origin(clause))
+        }) {
             return Some(error);
         }
         if let Some(claim) = DIRECT.captures(&plain) {
