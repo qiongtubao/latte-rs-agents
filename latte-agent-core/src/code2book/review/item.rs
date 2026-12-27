@@ -283,6 +283,19 @@ impl ReviewRound {
         }
     }
 
+    fn quoted_metadata(&self, key: &str, quote: &str) -> bool {
+        ARTICLE_FIELDS.iter().any(|field| {
+            let Some(value) = self.current.get(&format!("articles.{key}.{field}")) else {
+                return false;
+            };
+            if !value.is_array() && !value.is_object() {
+                return false;
+            }
+            let name = field.rsplit('.').next().unwrap();
+            quote.trim() == format!(r#""{name}":{value}"#)
+        })
+    }
+
     fn item_issues(&self, key: &str, changes: Vec<ChangeRequest>) -> Result<Vec<Issue>, String> {
         let allowed = self.slots(key);
         let mut used = BTreeSet::new();
@@ -301,7 +314,16 @@ impl ReviewRound {
                             && self.current[&format!("articles.{key}.{field}")]
                                 .as_str().is_some_and(|text| text.contains(&quote))
                     });
-                    let field = matches.next().ok_or("quote 须逐字引用当前稿可修改槽位中的连续原文")?;
+                    let Some(field) = matches.next() else {
+                        // A reviewer sometimes quotes a read-only JSON member
+                        // alongside a real prose defect. It cannot authorize
+                        // an edit or approve the item. Keep the actionable
+                        // rejection and require another review after repair.
+                        if self.quoted_metadata(key, &quote) {
+                            continue;
+                        }
+                        return Err("quote 须逐字引用当前稿可修改槽位中的连续原文".into());
+                    };
                     if matches.next().is_some() {
                         return Err("quote 命中多个槽位，请扩大引用范围以唯一定位".into());
                     }

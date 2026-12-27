@@ -9,41 +9,46 @@ fn claims(text: &str) -> impl Iterator<Item = &str> {
         regex::Regex::new(concat!(
             r"(?:^|[^A-Za-z0-9_:.])`?([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`?\s*",
             r"(?:的\s*返回值\s*(?:如何|怎样|怎么|随|会随|发生|产生)\s*(?:[^，。；！？\n]{0,32}?(?:变化|改变|不同))",
+            r"|(?:与|和|及)\s*`?([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`?\s*的(?:取值关系|布尔返回值|返回值变化)",
             r"|返回的\s*(?:布尔|整数|数值|字符串)(?:类型的)?(?:结果|返回值|值)",
             r"|(?:的\s*返回值\s*(?:是|为)|返回)\s*`?(?:true|false|布尔值|布尔类型)(?:[，。；！？、,.!?\s`]|$))"
         )).unwrap()
     });
-    CLAIM.captures_iter(text).filter_map(move |hit| {
-        let name = hit.get(1)?;
-        if ["不变", "不随", "不发生", "不会", "是否", "无关"]
+    CLAIM
+        .captures_iter(text)
+        .filter_map(move |hit| {
+            let name = hit.get(1)?;
+            if ["不变", "不随", "不发生", "不会", "是否", "无关"]
+                .iter()
+                .any(|w| hit[0].contains(w))
+                || text[hit.get(0)?.end()..].trim_start().starts_with("吗")
+            {
+                return None;
+            }
+            let before = text[..name.start()]
+                .rsplit(['。', '！', '；', '，', '？', '\n'])
+                .next()?;
+            if [
+                "并非",
+                "不是",
+                "不能",
+                "不会",
+                "是否",
+                "假设",
+                "如果",
+                "误以为",
+                "并不",
+                "没有",
+            ]
             .iter()
-            .any(|w| hit[0].contains(w))
-            || text[hit.get(0)?.end()..].trim_start().starts_with("吗")
-        {
-            return None;
-        }
-        let before = text[..name.start()]
-            .rsplit(['。', '！', '；', '，', '？', '\n'])
-            .next()?;
-        if [
-            "并非",
-            "不是",
-            "不能",
-            "不会",
-            "是否",
-            "假设",
-            "如果",
-            "误以为",
-            "并不",
-            "没有",
-        ]
-        .iter()
-        .any(|w| before.contains(w))
-        {
-            return None;
-        }
-        Some(name.as_str())
-    })
+            .any(|w| before.contains(w))
+            {
+                return None;
+            }
+            Some([Some(name.as_str()), hit.get(2).map(|other| other.as_str())])
+        })
+        .flatten()
+        .flatten()
 }
 
 fn unit_lines(raw: &str) -> BTreeMap<&str, Option<(usize, usize)>> {
@@ -258,6 +263,13 @@ mod tests {
         assert_eq!(failure.issues.len(), 1, "{failure:?}");
         assert_eq!(failure.issues[0].path, "/records/1/goal");
         assert!(validate_saved(cwd, &book).unwrap_err().contains("lib.rs:3"));
+        for text in [
+            "观察 verify 与 accepts 的取值关系",
+            "核对 accepts 和 verify 的布尔返回值",
+        ] {
+            book.outline.parts[0].goal = text.into();
+            assert!(validate_saved(cwd, &book).unwrap_err().contains("lib.rs:3"));
+        }
         book.outline.parts[0].goal = "verify 通过断言检查 accepts 的返回值怎样变化".into();
         validate_saved(cwd, &book).unwrap();
         book.outline.parts[0].chapters[0].goal = "观察 `verify()` 返回 true".into();

@@ -132,6 +132,21 @@ fn merge_prose_delta(
     }
     let mut merged = fields(key, prior)?;
     merged.remove("key");
+    // A single-article retry may echo the replacement map without its
+    // envelope. Resolve only literal top-level slots in this staged object.
+    // Never infer a revision, traverse nested paths or add missing fields.
+    if let Some(delta) = incoming.as_object().filter(|o| {
+        !o.is_empty() && o.keys().all(|path| path.starts_with('/'))
+    }) {
+        for (path, value) in delta {
+            let slot = path.strip_prefix('/')?;
+            if !value.is_string() || prior.get(slot) != merged.get(slot) {
+                return None;
+            }
+            *merged.get_mut(slot)? = value.clone();
+        }
+        return Some(Value::Object(merged));
+    }
     let mut changes = fields(key, incoming)?;
     changes.remove("key");
     if changes.is_empty() || merged.keys().all(|k| changes.contains_key(k)) {
@@ -2454,6 +2469,30 @@ explanation：原文“这里需要解释返回的原因”缺少条件"#;
             {
                 assert!(merge_prose_delta(&["entry".into()], &prior, &invalid, output.extra.as_ref()).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn prose_pointer_retry_preserves_siblings_and_revalidates_the_candidate() {
+        let keys = vec!["entry".to_string()];
+        let original = json!({"question":"为什么","condition":"初稿","observe":"结果"});
+        let mut output = session("");
+        output.correction_keys = Some(keys.clone());
+        output.extra = Some(Arc::new(|text| {
+            let v: Value = object(text).unwrap();
+            if v != json!({"question":"为什么","condition":"修正","observe":"结果"}) {
+                return Err("condition 需要修正".to_string().into());
+            }
+            Ok(())
+        }));
+        assert!(output.submit(&original.to_string(), false).is_err());
+        assert!(output.submit(r#"{"/condition":"仍有误"}"#, false).is_err());
+        assert_eq!(output.candidate.value.as_ref().unwrap()["question"], "为什么");
+        let text = output.submit("```json\n{\"/condition\":\"修正\"}\n```", false).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["observe"],"结果");
+        for bad in [json!({"/key":"other"}),json!({"/title":"extra"}),json!({"/condition":null}),
+            json!({"/coverage/condition":"extra"}),json!({"/condition":"x","question":"y"})] {
+            assert!(merge_prose_delta(&keys,&original,&bad,None).is_none());
         }
     }
 

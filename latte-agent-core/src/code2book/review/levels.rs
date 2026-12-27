@@ -6,12 +6,18 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::code2book) struct Levels {
     layout_version: Vec<u8>,
+    #[serde(default)]
+    chapter_versions: BTreeMap<String, String>,
+    #[serde(default)]
+    part_versions: Vec<String>,
     // Empty lists denote complete chapters. Keep pending keys in reading order.
     pending_by_chapter: BTreeMap<String, Vec<String>>,
 }
 
 impl Levels {
     pub(super) fn collect(outline: &Outline, ledger: &Ledger) -> Result<Self, String> {
+        let mut chapter_versions = BTreeMap::new();
+        let mut part_versions = Vec::new();
         let mut pending_by_chapter = BTreeMap::new();
         if outline.parts.is_empty() || outline.promise.trim().is_empty() {
             return Err("全书验收缺少目标或分编".into());
@@ -20,6 +26,7 @@ impl Levels {
             if part.chapters.is_empty() {
                 return Err(format!("全书验收缺少章节：{}", part.title));
             }
+            let mut children = Vec::new();
             for chapter in &part.chapters {
                 if chapter.key.trim().is_empty()
                     || chapter.goal.trim().is_empty()
@@ -27,6 +34,23 @@ impl Levels {
                 {
                     return Err(format!("章节验收缺少标识、目标或文章：{}", chapter.key));
                 }
+                // Bind ordered membership and dependency-aware article versions.
+                // Approval status is tracked separately and may change on retry.
+                let articles = chapter
+                    .articles
+                    .iter()
+                    .map(|a| {
+                        let version = ledger.version(&a.key).ok_or_else(|| {
+                            format!("章节 {} 缺少文章 {} 的审阅版本", chapter.key, a.key)
+                        })?;
+                        Ok::<_, String>((&a.key, version))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let version = publication::sha256(
+                    compact(&(&chapter.key, &chapter.title, &chapter.goal, articles))?.as_bytes(),
+                );
+                children.push(version.clone());
+                chapter_versions.insert(chapter.key.clone(), version);
                 let pending = chapter
                     .articles
                     .iter()
@@ -40,15 +64,35 @@ impl Levels {
                     return Err(format!("章节验收标识重复：{}", chapter.key));
                 }
             }
+            part_versions.push(publication::sha256(
+                compact(&(&part.title, &part.goal, children))?.as_bytes(),
+            ));
         }
-        // The article ledger binds content and upstream versions. Bind the
-        // remaining metadata, including goals, membership and ordering, here.
-        let fields = fields(outline);
-        let layout = compact(&(&outline.title, &outline.promise, &fields["layout"]))?;
+        let layout = compact(&(&outline.title, &outline.promise, &part_versions))?;
         Ok(Self {
             layout_version: outline_version(&layout),
+            chapter_versions,
+            part_versions,
             pending_by_chapter,
         })
+    }
+
+    // Pre-upgrade checkpoints bound the layout separately. The caller still
+    // verifies every article version and status against the same saved ledger.
+    pub(super) fn verify_saved(&self, saved: &Self, outline: &Outline) -> Result<(), String> {
+        if saved == self {
+            return Ok(());
+        }
+        if saved.chapter_versions.is_empty()
+            && saved.part_versions.is_empty()
+            && saved.pending_by_chapter == self.pending_by_chapter
+        {
+            let layout = compact(&(&outline.title, &outline.promise, &fields(outline)["layout"]))?;
+            if saved.layout_version == outline_version(&layout) {
+                return Ok(());
+            }
+        }
+        Err("章节归属、目标或验收状态已变化，请重新审阅大纲".into())
     }
 
     pub(super) fn require_book(&self) -> Result<(), String> {
@@ -106,11 +150,9 @@ mod tests {
         ] {
             assert!(!prompt.contains(outer), "{outer}");
         }
-        assert!(
-            round
-                .compile_decision(r#"{"decision":"blocked","reason":"固定实验与代码矛盾"}"#)
-                .is_err()
-        );
+        assert!(round
+            .compile_decision(r#"{"decision":"blocked","reason":"固定实验与代码矛盾"}"#)
+            .is_err());
         let revise = round
             .compile_decision(
                 r#"{"decision":"revise","changes":[{"slot":"question","reason":"收窄问题"}]}"#,
@@ -139,6 +181,22 @@ mod tests {
             }
         };
         assert!(saved.complete_for(&text));
+        let mut legacy = parse_record(&render_review(&saved).unwrap()).unwrap();
+        let levels = legacy.levels.as_mut().unwrap();
+        let outline: Outline = decode(&text).unwrap();
+        levels.chapter_versions.clear();
+        levels.part_versions.clear();
+        levels.layout_version = outline_version(
+            &compact(&(
+                &outline.title,
+                &outline.promise,
+                &fields(&outline)["layout"],
+            ))
+            .unwrap(),
+        );
+        require_complete(&outline, &legacy).unwrap();
+        legacy.levels.as_mut().unwrap().layout_version.clear();
+        assert!(require_complete(&outline, &legacy).is_err());
         let ledger = saved.ledger.as_ref().unwrap();
         raw["parts"][0]["chapters"][1]["goal"] = json!("改变章目标");
         let changed: Outline = decode(&raw.to_string()).unwrap();
@@ -158,5 +216,47 @@ mod tests {
         assert_eq!(levels.pending_by_chapter["two"], ["page-two"]);
         assert!(levels.pending_by_chapter["three"].is_empty());
         assert!(levels.require_book().is_err());
+    }
+
+    #[test]
+    fn renewed_approvals_change_only_dependent_ancestors() {
+        let mut raw = draft();
+        let other = raw["parts"][0]["chapters"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        raw["parts"].as_array_mut().unwrap().push(json!({
+            "title":"独立分编", "goal":"独立学习目标", "chapters":[other]
+        }));
+        let approve = |raw: &Value, prior: Option<&Ledger>| {
+            let outline: Outline = decode(&raw.to_string()).unwrap();
+            let ledger = versions(&outline).unwrap().ledger(prior).unwrap();
+            let keys = ledger.open();
+            let approved = ledger
+                .decide(
+                    keys.iter().map(|key| (key.as_str(), Status::Approved)),
+                    true,
+                )
+                .unwrap();
+            let receipt = Levels::collect(&outline, &approved).unwrap();
+            receipt.require_book().unwrap();
+            (receipt, approved)
+        };
+        let (old, ledger) = approve(&raw, None);
+        raw["parts"][0]["chapters"][0]["articles"][0]["question"] = json!("新问题");
+        let (updated, fresh) = approve(&raw, Some(&ledger));
+        assert_eq!(old.pending_by_chapter, updated.pending_by_chapter);
+        for id in ["one", "two"] {
+            assert_ne!(old.chapter_versions[id], updated.chapter_versions[id]);
+        }
+        assert_eq!(
+            old.chapter_versions["three"],
+            updated.chapter_versions["three"]
+        );
+        assert_ne!(old.part_versions[0], updated.part_versions[0]);
+        assert_eq!(old.part_versions[1], updated.part_versions[1]);
+        assert_ne!(old.layout_version, updated.layout_version);
+        assert_eq!(approve(&raw, Some(&fresh)).0, updated);
     }
 }

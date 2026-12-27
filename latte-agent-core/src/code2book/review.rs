@@ -1824,8 +1824,8 @@ pub(super) fn require_complete(outline: &Outline, review: &OutlineReview) -> Res
         .ok_or("缺少逐篇审阅记录，请重新审阅大纲")?;
     let current = versions(outline)?.ledger(Some(ledger))?;
     let levels = Levels::collect(outline, &current)?;
-    if review.levels.as_ref().is_some_and(|saved| saved != &levels) {
-        return Err("章节归属、目标或验收状态已变化，请重新审阅大纲".into());
+    if let Some(saved) = &review.levels {
+        levels.verify_saved(saved, outline)?;
     }
     levels.require_book()?;
     if !review.approved || current != *ledger || !current.open().is_empty() {
@@ -1959,6 +1959,18 @@ mod tests {
             "changes":[{"quote":quote,"reason":"实际经被调函数检查"}]}).to_string());
         let bound = round.bind(&reject("路径从未检查").unwrap(), &text).unwrap();
         assert_eq!(parse_record(&bound).unwrap().issues[0].target, "articles.page-0.coverage.observe");
+        let metadata = r#""stages":["state"]"#;
+        assert!(reject(metadata).is_err());
+        let mixed = |extra| round.compile_decision(&json!({"decision":"revise","changes":[
+            {"quote":extra,"reason":"只读字段"},
+            {"quote":"路径从未检查","reason":"实际经被调函数检查"}
+        ]}).to_string());
+        assert!(mixed(r#""stages":["branch"]"#).is_err());
+        let bound = round.bind(&mixed(metadata).unwrap(), &text).unwrap();
+        let receipt = parse_record(&bound).unwrap();
+        assert!(!receipt.approved);
+        assert_eq!(receipt.issues.len(), 1);
+        assert_eq!(receipt.issues[0].target, "articles.page-0.coverage.observe");
         for bad in ["入口", "过期措辞", "src/a.rs", " "] {
             assert!(reject(bad).is_err());
         }

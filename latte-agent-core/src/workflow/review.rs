@@ -119,6 +119,10 @@ impl Ledger {
         self.0.get(key).is_some_and(|item| item.status == Status::Pending)
     }
 
+    pub(crate) fn version(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(|item| item.version.as_str())
+    }
+
     pub(crate) fn approved(&self, key: &str) -> bool {
         self.0
             .get(key)
