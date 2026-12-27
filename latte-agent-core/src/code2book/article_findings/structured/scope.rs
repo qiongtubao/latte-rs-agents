@@ -23,6 +23,24 @@ impl Snapshot {
         }))
     }
 
+    // A quote can narrow an initial glossary finding, never widen one.
+    // Count frozen entries too, so duplicates cannot redirect a correction.
+    pub(super) fn term_owner(&self, quote: &str) -> Option<String> {
+        let draft: Value = decode(&self.vars["article_draft"]).ok()?;
+        let mut matches = draft["terms"].as_object()?.iter().filter(|(key, value)| {
+            key.as_str() == quote || value.as_str().is_some_and(|text| text.contains(quote))
+        });
+        let (key, _) = matches.next()?;
+        let target = format!("terms.{key}");
+        (matches.next().is_none()
+            && self.targets.as_ref()?.as_array()?.iter().any(|t| t == &target))
+            .then_some(target)
+    }
+
+    pub(crate) fn decode_initial(&self, raw: &str, material: &Value) -> Result<String, String> {
+        decode_payload(raw, Some(material), true, Some(self))
+    }
+
     pub(crate) fn parameters(&self, material: Option<&Value>) -> Value {
         let mut schema = parameters(material);
         if let Some(targets) = &self.targets {

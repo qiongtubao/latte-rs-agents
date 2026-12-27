@@ -13,6 +13,7 @@ fn numbered_material(raw: &str, scope: Option<&[&str]>) -> Option<Value> {
         article_contract::guarded_returns::project(&material, &mut payload);
     }
     let catalog = article_findings::catalog::review_view(&payload, scope);
+    article_findings::catalog::label_call_sites(&mut payload);
     // Never inherit a stale catalog when the scoped view has no entries.
     payload.as_object_mut()?.remove("review_evidence_ids");
     if catalog.as_object().is_some_and(|entries| !entries.is_empty()) {

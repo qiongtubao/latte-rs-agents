@@ -116,6 +116,32 @@ pub(super) fn generated_calculation<'a>(m: &'a Value, target: &str) -> Option<&'
         .then(|| &m["calculation_steps"][0])
 }
 
+// Review-only labels. A hop records a site in its own file, while the
+// next hop names the callee and records a different site in its body.
+// Leave the material used for evidence hashes and publication untouched.
+pub(in crate::code2book) fn label_call_sites(view: &mut Value) {
+    let Some(guides) = view.get_mut("calculation_steps").and_then(Value::as_array_mut) else { return };
+    for guide in guides {
+        let Some(decisions) = guide.pointer_mut("/definition/decisions").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for decision in decisions {
+            let Some(chain) = decision.pointer_mut("/assignment/null_exit").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for i in 1..chain.len() {
+                let (prior, next) = chain.split_at_mut(i);
+                let hop = &mut prior[i - 1];
+                if let (Some(symbol), Some(site), Some(exit)) = (
+                    next[0]["symbol"].as_str(), hop["line"].as_u64(), hop["returned"].as_u64()
+                ) {
+                    hop["call_site"] = json!({"callee":symbol,"call_line":site,"return_line":exit});
+                }
+            }
+        }
+    }
+}
+
 fn entries(m: &Value) -> Vec<Entry> {
     let Some(rev) = m["revision"].as_str().filter(|s| !s.is_empty()) else {
         return vec![];
@@ -275,20 +301,21 @@ fn options(list: &[Entry], m: &Value, target: &str) -> Value {
 // The decoder still checks uniqueness, quote provenance and the full digest.
 pub(super) fn citation_branches(m: &Value, targets: &Value) -> Option<Value> {
     let list = entries(m);
-    if list.iter().all(Entry::global) {
+    let glossary = targets.as_array()?.iter().any(|key| key == "terms");
+    if !glossary && list.iter().all(Entry::global) {
         return None;
     }
-    let mut groups = BTreeMap::<Vec<&str>, Vec<&str>>::new();
+    let mut groups = BTreeMap::<(bool, Vec<&str>), Vec<&str>>::new();
     for target in targets.as_array()? {
         let target = target.as_str()?;
         let ids = list.iter().filter(|e| e.allows(m, target))
             .map(|e| &e.digest[..10]).collect();
-        groups.entry(ids).or_default().push(target);
+        groups.entry((target == "terms", ids)).or_default().push(target);
     }
-    if groups.len() == 1 && groups.keys().next()?.len() == list.len() {
+    if !glossary && groups.len() == 1 && groups.keys().next()?.1.len() == list.len() {
         return None;
     }
-    let branches = groups.into_iter().map(|(ids, fields)| {
+    let branches = groups.into_iter().map(|((dictionary, ids), fields)| {
         // Literal quotations remain available, including multiline excerpts.
         // Never allow a leading space to turn a handle into a quotation.
         let pattern = if ids.is_empty() {
@@ -296,10 +323,12 @@ pub(super) fn citation_branches(m: &Value, targets: &Value) -> Option<Value> {
         } else {
             format!(r"^(?:\s*[^@\s]|(?:\s*@(?:{})\s*(?:,|$)){{1,6}}\s*$)", ids.join("|"))
         };
-        json!({"properties":{
-            "target":{"enum":fields},
-            "evidence":{"pattern":pattern}
-        }})
+        let mut properties = json!({"target":{"enum":fields}, "evidence":{"pattern":pattern}});
+        if dictionary {
+            properties["kind"] = json!({"enum":["GAP"]});
+            properties["quote"] = json!({"enum":[""]});
+        }
+        json!({"properties":properties})
     }).collect::<Vec<_>>();
     (!branches.is_empty()).then(|| Value::Array(branches))
 }
@@ -468,6 +497,54 @@ mod tests {
             }]
         }},{"function":"unrelated","steps":[]}]);
         m
+    }
+
+    #[test]
+    fn glossary_quote_is_located_before_evidence_binding() {
+        let m = output_material();
+        let target = "terms.准备（prepare_data）";
+        let id = entries(&m).into_iter().find(|e| e.label == "calculation_steps[0]").unwrap().id();
+        let mut vars = article_repair::tests::fixture();
+        vars.insert("material".into(), m.to_string());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"]["准备（prepare_data）"] = json!("准备工作使用额外参数");
+        vars.insert("article_draft".into(), draft.to_string());
+        let snapshot = structured::scope::Snapshot::bind(&vars).unwrap();
+        let mut raw = json!({"summary":"核对结果","findings":[{"kind":"FACT","target":"terms",
+            "quote":"准备工作使用额外参数","evidence":id,"impact":"含义不清","suggestion":"核实参数"}]});
+        let read = |s: &structured::scope::Snapshot, r: &Value| {
+            let receipt = s.decode_initial(&r.to_string(), &m).unwrap();
+            parse(&receipt).unwrap().remove(0).target
+        };
+        assert_eq!(read(&snapshot, &raw), target);
+        draft["terms"]["另一个"] = json!("准备工作使用额外参数");
+        vars.insert("article_draft".into(), draft.to_string());
+        let duplicate = structured::scope::Snapshot::bind(&vars).unwrap();
+        assert_eq!(read(&duplicate, &raw), "findings");
+        raw["findings"][0]["kind"] = json!("GAP");
+        raw["findings"][0]["quote"] = json!("");
+        raw["findings"][0]["evidence"] = m["code"][0].clone();
+        assert_eq!(read(&snapshot, &raw), "terms");
+        let schema = snapshot.parameters(Some(&m));
+        let branches = schema["properties"]["findings"]["items"]["anyOf"].as_array().unwrap();
+        let parent = branches.iter().find(|v| v["properties"]["target"]["enum"] == json!(["terms"])).unwrap();
+        assert_eq!(parent["properties"]["kind"]["enum"], json!(["GAP"]));
+        assert_eq!(parent["properties"]["quote"]["enum"], json!([""]));
+    }
+
+    #[test]
+    fn reviewer_sees_call_and_return_sites_in_the_callers_file() {
+        let mut m = output_material();
+        let path = "/calculation_steps/0/definition/decisions/0/assignment/null_exit";
+        m.pointer_mut(path).unwrap()[0]["returned"] = json!(7);
+        let id = entries(&m).into_iter().find(|e| e.label == "calculation_steps[0]").unwrap().id();
+        let shown = article_repair::local_review_source(&m.to_string(), &["terms.load"]).unwrap();
+        let view: Value = decode(shown.lines().last().unwrap()).unwrap();
+        let chain = view.pointer(path).unwrap();
+        assert_eq!(chain[0]["call_site"], json!({"callee":"read_data","call_line":5,"return_line":7}));
+        assert!(chain[1].get("call_site").is_none());
+        assert_eq!(view["review_evidence_ids"]["by_target"]["terms.load"][&id], "calculation_steps[0]");
+        assert!(bind(&m, "terms.load", &id).is_some());
     }
 
     #[test]

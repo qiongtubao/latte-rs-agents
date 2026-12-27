@@ -147,13 +147,21 @@ fn decode_item(
     i: usize,
     material: Option<&Value>,
     legacy: bool,
+    snapshot: Option<&scope::Snapshot>,
 ) -> Result<Finding, String> {
     // Serde also accepts positional arrays for structs. The tool contract
     // requires an object, even on the tool-free fallback.
     if !raw.starts_with('{') {
         return Err(format!("findings[{i}] 必须是对象"));
     }
-    let f: Item = serde_json::from_str(raw).map_err(|e| format!("findings[{i}]：{e}"))?;
+    let mut f: Item = serde_json::from_str(raw).map_err(|e| format!("findings[{i}]：{e}"))?;
+    if let Some(snapshot) = snapshot {
+        if f.target.trim() == "terms" && !(f.kind == "GAP" && f.quote.is_empty()) {
+            let quote = line(&format!("findings[{i}].quote"), &f.quote)?;
+            f.target = snapshot.term_owner(quote)
+                .ok_or_else(|| format!("findings[{i}] 无法唯一定位可编辑词条"))?;
+        }
+    }
     let target = line(&format!("findings[{i}].target"), &f.target)?;
     if matches!(target, "findings" | SCOPE_DISPUTE)
         || target.starts_with("findings[")
@@ -250,21 +258,21 @@ pub(crate) fn intact_envelope(raw: &str) -> bool {
 }
 
 pub(crate) fn decode_review(raw: &str, material: Option<&Value>) -> Result<String, String> {
-    decode_payload(raw, material, false)
+    decode_payload(raw, material, false, None)
 }
 
 // A workflow bound to a snapshot can journal even an entirely malformed
 // item list. A broken envelope is never recoverable at this layer.
 pub(crate) fn decode_bound_review(raw: &str, material: &Value) -> Result<String, String> {
-    decode_payload(raw, Some(material), true)
+    decode_payload(raw, Some(material), true, None)
 }
 
-fn decode_payload(raw: &str, material: Option<&Value>, bound: bool) -> Result<String, String> {
+fn decode_payload(raw: &str, material: Option<&Value>, bound: bool, snapshot: Option<&scope::Snapshot>) -> Result<String, String> {
     if !raw.trim_start().starts_with('{') {
         return Err("审阅结果必须是 JSON 对象".into());
     }
     let review: Review = serde_json::from_str(raw).map_err(|e| format!("审阅结果结构错误：{e}"))?;
-    let body = decode_findings(&review, material, bound)?;
+    let body = decode_findings(&review, material, bound, snapshot)?;
     if review.resolutions.is_some()
         && !review.findings.is_empty()
         && parse(&body).is_none_or(|items| items.len() != review.findings.len())
@@ -278,6 +286,7 @@ fn decode_findings(
     review: &Review<'_>,
     material: Option<&Value>,
     bound: bool,
+    snapshot: Option<&scope::Snapshot>,
 ) -> Result<String, String> {
     // There is no independent model-supplied verdict. Only an explicit
     // empty list can proceed to the workflow's PASS checks.
@@ -292,7 +301,7 @@ fn decode_findings(
     // snapshot back into the legacy prose-based disposition.
     let legacy = !bound && review.advisories.is_none();
     for (i, entry) in review.findings.iter().enumerate() {
-        match decode_item(entry.get(), i, material, legacy) {
+        match decode_item(entry.get(), i, material, legacy, snapshot) {
             Ok(item) => {
                 valid = true;
                 items.push(item);

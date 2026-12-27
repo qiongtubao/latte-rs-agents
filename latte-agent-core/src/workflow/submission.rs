@@ -764,9 +764,12 @@ impl Session {
             // The typed decoder checks the envelope and each finding separately.
             // Whole-array validation here would discard every valid sibling.
             use crate::code2book::article_findings::structured;
-            let text = match self.review_material.as_deref() {
-                Some(snapshot) => structured::decode_bound_review(body, snapshot),
-                None => structured::decode_review(body, None),
+            let text = match (self.review_material.as_deref(), self.review_snapshot.as_deref()) {
+                (Some(material), Some(snapshot)) if !structured::scope::resolving(Some(material)) => {
+                    snapshot.decode_initial(body, material)
+                }
+                (Some(material), _) => structured::decode_bound_review(body, material),
+                (None, _) => structured::decode_review(body, None),
             }.inspect_err(|_| {
                 // A dispute can use the last redispatch before this model
                 // answers. Allow one in-turn syntax correction, never a new
