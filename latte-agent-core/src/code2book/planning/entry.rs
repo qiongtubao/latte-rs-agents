@@ -6,6 +6,7 @@ pub(in crate::code2book) fn bind(
     cwd: &Path,
     survey: &Survey,
     outline: &mut Outline,
+    entry: usize,
 ) -> Result<(), crate::workflow::revision::Rejection> {
     use crate::workflow::revision::{Issue, Rejection};
     if !operation::active(survey).is_empty() || survey.prior_outline.is_some()
@@ -18,7 +19,7 @@ pub(in crate::code2book) fn bind(
         .parts
         .first_mut()
         .and_then(|p| p.chapters.first_mut())
-        .and_then(|c| c.articles.first_mut())
+        .and_then(|c| c.articles.get_mut(entry))
     else {
         return Ok(());
     };
@@ -40,7 +41,7 @@ pub(in crate::code2book) fn bind(
         Rejection {
             issues: ["title", "question", "source"]
                 .map(|field| Issue {
-                    path: format!("/records/3/{field}"),
+                    path: format!("/records/{}/{field}", 3 + entry),
                     code: "entry_call".into(),
                     message: message.clone(),
                 })

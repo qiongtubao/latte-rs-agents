@@ -355,6 +355,7 @@ fn assemble(
             if records[i]["stages"]
                 .as_array()
                 .is_some_and(|s| !s.iter().any(|v| v == "entry"))
+                && plan.entry_position().is_none()
             {
                 let message = "第一篇 stages 必须包含 entry，保留其余已覆盖环节".to_string();
                 return Err(Rejection {
@@ -367,7 +368,7 @@ fn assemble(
                 });
             }
         }
-        plan.validate()?;
+        plan.validate(plan.entry_position().unwrap_or(0))?;
         return Ok(json!({"_outline_plan":plan}));
     }
     serde_json::to_value(outline).map_err(|e| e.to_string().into())
@@ -391,7 +392,23 @@ struct Plan {
 }
 
 impl Plan {
-    fn validate(&self) -> Result<(), String> {
+    // Only an independent, unique entry can move within the first chapter.
+    fn entry_position(&self) -> Option<usize> {
+        let articles = &self.outline.parts.first()?.chapters.first()?.articles;
+        let mut candidates = articles.iter().enumerate().filter(|(_, article)| {
+            self.stages.get(&article.key).is_some_and(|s| s.iter().any(|v| v == "entry"))
+        });
+        let (index, article) = candidates.next()?;
+        if index != 0 && (candidates.next().is_some()
+            || !article.after.is_empty()
+            || article.write_after.as_ref().is_some_and(|deps| !deps.is_empty()))
+        {
+            return None;
+        }
+        Some(index)
+    }
+
+    fn validate(&self, entry: usize) -> Result<(), String> {
         let mut keys = HashSet::new();
         let mut errors = Vec::new();
         let mut missing = BTreeSet::from(COVERAGE_STAGES);
@@ -407,7 +424,7 @@ impl Plan {
                 continue;
             };
             for stage in stages {
-                if stage != "entry" || i == 0 {
+                if stage != "entry" || i == entry {
                     missing.remove(stage.as_str());
                 }
             }
@@ -560,7 +577,8 @@ impl Draft {
             return Ok(None);
         };
         let mut plan: Plan = serde_json::from_value(plan.take()).map_err(|e| e.to_string())?;
-        plan.validate()?;
+        let entry = plan.entry_position().unwrap_or(0);
+        plan.validate(entry)?;
         let survey: Survey = decode(survey)?;
         let inventory = EvidenceInventory::default();
         let mut checked = CheckedCitations::default();
@@ -579,7 +597,7 @@ impl Draft {
             }
             citation_choices::normalize_plan_sources(cwd, &survey, article, &inventory, &mut checked);
         }
-        planning::entry::bind(cwd, &survey, &mut plan.outline)?;
+        planning::entry::bind(cwd, &survey, &mut plan.outline, entry)?;
         validate_outline_structure(
             cwd,
             &survey,
@@ -587,10 +605,12 @@ impl Draft {
             &inventory,
             &mut checked,
         )?;
+        // Keep submitted row numbers intact until field diagnostics are complete.
+        plan.outline.parts[0].chapters[0].articles[..=entry].rotate_right(1);
         planning::allocate_plan_calls(cwd, &survey, &mut plan.outline, &mut plan.stages);
         planning::order_plan_entry(cwd, &survey, &mut plan.outline, &plan.stages)?;
         planning::reserve_fixed_branches(cwd, &survey, &plan.outline, &mut plan.stages)?;
-        plan.validate()?;
+        plan.validate(0)?;
         let extensions = planning::comparison_extensions(cwd, &survey, &plan.outline, &plan.stages);
         for article in plan.outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
             if let Some(source) = extensions.get(&article.key) {
@@ -615,7 +635,7 @@ impl Draft {
             }
             route.project_probes(cwd, &survey, &mut plan.outline, &plan.stages, &mut fixed);
             planning::checkpoints::expand(cwd, &survey, &mut plan.outline, &mut plan.stages, &mut fixed, &plan.checkpoint_copy)?;
-            plan.validate()?;
+            plan.validate(0)?;
         }
         Ok(Some(Self {
             cwd: cwd.to_owned(),
@@ -1105,6 +1125,18 @@ mod tests {
         rows[3]["question"] = json!("如何读取 `ptr->field`？");
         let raw = assemble(&rows, None, &[]).unwrap().to_string();
         assert!(raw.contains("如何读取 ptr→field？"));
+        let mut late = rows.clone();
+        late[3..=5].rotate_left(1);
+        let late_raw = assemble(&late, None, &[]).unwrap().to_string();
+        let reordered = Draft::start(cwd, &late_raw, &survey).unwrap().unwrap();
+        assert_eq!(outline_articles(&reordered.plan.outline).next().unwrap().key, "page-0");
+        for field in ["after", "write_after"] {
+            let mut blocked = late.clone();
+            blocked[5][field] = json!(["page-1"]);
+            assert_eq!(assemble(&blocked, None, &[]).unwrap_err().issues[0].code, "entry");
+        }
+        late[4]["stages"] = json!(["branch", "entry"]);
+        assert_eq!(assemble(&late, None, &[]).unwrap_err().issues[0].code, "entry");
         let mut excessive = rows.clone();
         for index in [3, 5] {
             excessive[index]["supporting_sources"] =

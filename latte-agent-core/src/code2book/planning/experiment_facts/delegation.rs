@@ -95,6 +95,7 @@ fn check<'a, 'b>(
     let raw = load()?;
     let Guard {
         name,
+        forwarding,
         path,
         line,
         a,
@@ -104,12 +105,13 @@ fn check<'a, 'b>(
         conditional,
         ..
     } = guard(source, raw, external)?;
+    let leaf = forwarding.last().copied().unwrap_or(name);
     for hit in claims {
         // With early exits, only flag an explicit attribution to the same
         // helper. The comparison may not run on a particular path.
         if hit
             .get(4)
-            .map_or(conditional, |callee| callee.as_str() != name)
+            .map_or(conditional, |callee| callee.as_str() != leaf)
         {
             continue;
         }
@@ -133,7 +135,7 @@ fn check<'a, 'b>(
             || (hit[1] == b && hit[3] == a && expected == reversed)
         {
             return Some(format!(
-                "固定版本 {}:{line} 的 {} 用 {name} 的结果决定分支，{name} 在 {}:{at} 包含对应比较 {a} {op} {b}。请区分函数体内未直接比较与整条路径未检查，说明判断由谁执行及适用条件",
+                "固定版本 {}:{line} 的 {} 用 {name} 的结果决定分支，{leaf} 在 {}:{at} 包含对应比较 {a} {op} {b}。请区分函数体内未直接比较与整条路径未检查，说明判断由谁执行及适用条件",
                 source.path, source.symbol, path
             ));
         }
@@ -143,6 +145,7 @@ fn check<'a, 'b>(
 
 struct Guard<'a> {
     name: &'a str,
+    forwarding: Vec<&'a str>,
     path: String,
     line: usize,
     a: String,
@@ -189,7 +192,7 @@ fn guard<'a, 'b>(
     let mut defs = sites
         .iter()
         .filter(|s| s.kind == Kind::Definition && s.name == name);
-    let (citation, code, callee) = if let Some(helper) = defs.next() {
+    let (citation, code, mut callee) = if let Some(helper) = defs.next() {
         if defs.next().is_some() {
             return None;
         }
@@ -229,7 +232,63 @@ fn guard<'a, 'b>(
             return None;
         }
     }
-    let (comparison, conditional) = result_comparison(callee, code)?;
+    // A cited external definition only authorizes that one source span.
+    // Locally, compose parameter maps across pure integer forwarding calls.
+    let mut forwarding = Vec::new();
+    const MAX_FORWARDERS: usize = 4;
+    let (comparison, conditional) = loop {
+        if let Some(result) = result_comparison(callee, code) {
+            break result;
+        }
+        if citation.is_some() || forwarding.len() >= MAX_FORWARDERS {
+            return None;
+        }
+        let call = forwarding_call(callee)?;
+        let target = call.child_by_field_name("function")?;
+        let next = &raw[target.byte_range()];
+        if target.kind() != "identifier"
+            || next == name
+            || next == source.symbol
+            || forwarding.contains(&next)
+            || origins.contains_key(next)
+            || sites
+                .iter()
+                .any(|s| s.name == next && matches!(s.kind, Kind::Macro(_)))
+        {
+            return None;
+        }
+        let mut defs = sites
+            .iter()
+            .filter(|s| s.kind == Kind::Definition && s.name == next);
+        let helper = defs.next()?.syntax_node(&tree)?;
+        if defs.next().is_some()
+            || helper.parent()?.kind() != "translation_unit"
+            || helper.end_position().row - helper.start_position().row >= MAX_REPAIR_FUNCTION_LINES
+        {
+            return None;
+        }
+        example::integer_function(raw, callee)?;
+        example::integer_function(raw, helper)?;
+        let args = children(call.child_by_field_name("arguments")?)?;
+        let params = parameters(helper)?;
+        if args.len() != params.len() {
+            return None;
+        }
+        let mut mapped = BTreeMap::new();
+        for (param, arg) in params.into_iter().zip(args) {
+            if arg.kind() != "identifier" {
+                return None;
+            }
+            let formal = &raw[param.child_by_field_name("declarator")?.byte_range()];
+            let origin = origins.get(&raw[arg.byte_range()])?;
+            if mapped.insert(formal, origin.clone()).is_some() {
+                return None;
+            }
+        }
+        forwarding.push(next);
+        origins = mapped;
+        callee = helper;
+    };
     let origin = |key| {
         origins
             .get(&code[comparison.child_by_field_name(key)?.byte_range()])
@@ -248,6 +307,7 @@ fn guard<'a, 'b>(
         shape: example::shape(raw, caller, code, callee),
         path: citation.as_ref().unwrap_or(source).path.clone(),
         name,
+        forwarding,
         line,
         a: a.to_owned(),
         op: op.to_owned(),
@@ -255,6 +315,20 @@ fn guard<'a, 'b>(
         at,
         conditional,
     })
+}
+
+fn forwarding_call(function: Node<'_>) -> Option<Node<'_>> {
+    let body = children(function.child_by_field_name("body")?)?;
+    let [stmt] = body.as_slice() else { return None };
+    if stmt.kind() != "return_statement" {
+        return None;
+    }
+    let expressions = children(*stmt)?;
+    let [expr] = expressions.as_slice() else {
+        return None;
+    };
+    let call = plain(*expr)?;
+    (call.kind() == "call_expression").then_some(call)
 }
 
 // Only accept a direct return after zero or more simple early exits.

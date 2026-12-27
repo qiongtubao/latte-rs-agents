@@ -22,7 +22,7 @@ fn calls<'a>(symbol: &'a str, text: &'a str) -> impl Iterator<Item = &'a str> {
     })
 }
 
-fn arguments(tail: &str) -> Option<Vec<i64>> {
+pub(in crate::code2book) fn arguments(tail: &str) -> Option<Vec<i64>> {
     tail.split_once(')')?
         .0
         .split(',')

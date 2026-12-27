@@ -5676,6 +5676,12 @@ fn validate_outline_structure_except(
                         report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));
                     }
                 }
+                if let Some(reason) = planning::Prediction::title_conflict(
+                    &article.source, &article.title,
+                    || lines.pinned(cwd, survey, &article.source.path).ok(),
+                ) {
+                    report(row, "/title", format!("文章 {id} 的 title：{reason}"));
+                }
                 if !questions.insert(&article.question) {
                     report(
                         row,
@@ -6307,6 +6313,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
     // Rebuild for both authoring and export, never trust saved model text.
+    if let Some(reason) = planning::Prediction::title_conflict(&article.source, &article.title, || Some(&raw)) {
+        return Err(format!("文章 {} 的 title：{reason}", article.key));
+    }
     m.branch_prediction = planning::Prediction::derive(cwd, book, article, &m, &raw);
     m.upstream_sources = return_facts::calls::upstream(&m, &raw);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);

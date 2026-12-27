@@ -1843,7 +1843,7 @@ impl<'a> ReferenceLines<'a> {
         Self { cwd, pinned_files: BTreeMap::new() }
     }
 
-    fn pinned(&mut self, cwd: &Path, survey: &Survey, path: &str) -> Result<&str, String> {
+    pub(super) fn pinned(&mut self, cwd: &Path, survey: &Survey, path: &str) -> Result<&str, String> {
         Ok(match self.pinned_files.entry(path.to_owned()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) =>
@@ -4708,9 +4708,9 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let mut duplicate: Survey = decode(&compact(&survey).unwrap()).unwrap();
         duplicate.files.get_mut("f0.rs").unwrap()["result"]["definitions"] =
             json!([{"symbol":"run"},{"symbol":"run"}]);
-        assert!(entry::bind(cwd, &duplicate, &mut ambiguous).is_err());
-        entry::bind(cwd, &survey, &mut outline).unwrap();
-        entry::bind(cwd, &survey, &mut outline).unwrap();
+        assert!(entry::bind(cwd, &duplicate, &mut ambiguous, 0).is_err());
+        entry::bind(cwd, &survey, &mut outline, 0).unwrap();
+        entry::bind(cwd, &survey, &mut outline, 0).unwrap();
         let first = outline_articles(&outline).next().unwrap();
         assert_eq!(first.source.symbol, "run");
         assert!(excerpt(cwd, &survey.revision, &first.source).unwrap().iter().any(|l| l.contains("step1();")));

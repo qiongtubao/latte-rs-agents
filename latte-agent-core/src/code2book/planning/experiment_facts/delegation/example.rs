@@ -1,4 +1,4 @@
-//! Evaluate only a direct integer comparison feeding two literal returns.
+//! Evaluate integer comparisons feeding two literal returns through pure calls.
 //! These are predictions for an approved call, never measurements.
 use super::*;
 
@@ -31,7 +31,7 @@ fn literal(raw: &str, mut stmt: Node<'_>) -> Option<(usize, i32)> {
     ))
 }
 
-fn integer_function(raw: &str, node: Node<'_>) -> Option<Vec<String>> {
+pub(super) fn integer_function(raw: &str, node: Node<'_>) -> Option<Vec<String>> {
     if &raw[node.child_by_field_name("type")?.byte_range()] != "int"
         || node.child_by_field_name("declarator")?.kind() != "function_declarator"
     {
@@ -157,6 +157,47 @@ impl Shape {
 }
 
 impl Prediction {
+    // A parent lesson may cite the guard's owner, without naming the leaf.
+    // Only expand the exact path proven by the same resolver used for examples.
+    pub(in crate::code2book) fn forwarding_path<'a>(
+        src: &Source,
+        raw: &'a str,
+    ) -> Option<Vec<&'a str>> {
+        let g = guard(src, raw, |_, _| None)?;
+        if g.conditional || g.shape.is_none() || g.forwarding.is_empty() {
+            return None;
+        }
+        Some(std::iter::once(g.name).chain(g.forwarding).collect())
+    }
+
+    // A numeric question ("...返回 3 吗？") is not a claim. Only match
+    // an explicit leading call and a definite result at a title boundary.
+    pub(in crate::code2book) fn title_conflict<'a>(
+        src: &Source,
+        title: &str,
+        load: impl FnOnce() -> Option<&'a str>,
+    ) -> Option<String> {
+        static RESULT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\s*(?:[：:]\s*)?(?:为何|为什么|如何)?\s*(?:会)?返回(?:值为|值是|了)?\s*(-?[0-9]+)\s*(?:$|[：:，,。]|的路径$)").unwrap()
+        });
+        if !src.path.ends_with(".c") || src.symbol.is_empty() {
+            return None;
+        }
+        let tail = title
+            .trim_start()
+            .strip_prefix(&src.symbol)?
+            .trim_start()
+            .strip_prefix('(')?;
+        let (_, suffix) = tail.split_once(')')?;
+        let claim = RESULT.captures(suffix)?[1].parse::<i64>().ok()?;
+        let args = article_contract::primary_call::arguments(tail)?;
+        let proof = Self::evaluate(src, load()?, &args, |_, _| None)?;
+        (claim != i64::from(proof.result)).then(|| format!(
+            "标题中的 {} 返回值写成了 {claim}。{} 比较 {}，按 {}:{} 应返回 {}，请同步核对问题和实验",
+            proof.call, proof.comparison_site, proof.comparison, src.path, proof.return_line, proof.result
+        ))
+    }
+
     pub(in crate::code2book) fn derive(
         cwd: &Path,
         book: &Book,
@@ -241,7 +282,15 @@ impl Prediction {
             contrast: shape.contrast(&g, args, taken),
             parameters,
             comparison: format!("{a} {} {b}", g.op),
-            comparison_site: format!("{}:{} 的 {}", g.path, g.at, g.name),
+            comparison_site: if let Some((leaf, middle)) = g.forwarding.split_last() {
+                let chain = std::iter::once(g.name)
+                    .chain(middle.iter().copied())
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                format!("{chain} 转发至 {}:{} 的 {leaf}", g.path, g.at)
+            } else {
+                format!("{}:{} 的 {}", g.path, g.at, g.name)
+            },
             comparison_value,
             guard_line: g.line,
             negated: shape.negated,
@@ -347,6 +396,92 @@ mod tests {
     }
     fn predict(raw: &str, values: &[i64]) -> Option<Prediction> {
         Prediction::evaluate(&source(), raw, values, |_, _| None)
+    }
+
+    #[test]
+    fn follows_only_unambiguous_integer_forwarders() {
+        let raw = RAW
+            .replace(
+                "int pick",
+                "static int fits(int cap, int size) { return lower(size, cap); }\nint pick",
+            )
+            .replace("!lower(y, x)", "!fits(x, y)");
+        let src = Source {
+            start: 3,
+            end: 8,
+            ..source()
+        };
+        let eval = |text: &str| Prediction::evaluate(&src, text, &[8, 7], |_, _| None);
+        let p = eval(&raw).unwrap();
+        assert_eq!(p.comparison_site, "fits 转发至 sample.c:1 的 lower");
+        assert_eq!(p.comparison, "7 < 8");
+        let conflict = |title| Prediction::title_conflict(&src, title, || Some(&raw));
+        assert!(
+            conflict("pick(8,7) 为何返回 3：调用链")
+                .unwrap()
+                .contains("应返回 9")
+        );
+        assert!(conflict("pick(8,7)：返回 3 的路径").is_some());
+        assert!(conflict("pick(8,7)：返回 3").is_some());
+        for title in [
+            "pick(8,7) 返回 9",
+            "pick(8,7) 返回 3 吗？",
+            "pick(8,7) 返回 3 + 6",
+            "pick(08,7) 返回 3",
+        ] {
+            assert!(conflict(title).is_none());
+        }
+        assert_eq!(p.result, 9);
+        assert_eq!(p.contrast.unwrap().result, 3);
+        for bad in [
+            "fits(size, cap)",
+            "lower(size + 1, cap)",
+            "lower(7, cap)",
+            "lower(cap, cap)",
+            "!lower(size, cap)",
+        ] {
+            assert!(eval(&raw.replace("lower(size, cap)", bad)).is_none());
+        }
+        assert!(eval(&raw.replace("return lower", "cap++; return lower")).is_none());
+        assert!(eval(&format!("{raw}\n{}", RAW.lines().next().unwrap())).is_none());
+        assert!(eval(&raw.replace("int size", "unsigned int size")).is_none());
+    }
+
+    #[test]
+    fn bounded_forwarding_stops_at_cycles_macros_and_the_depth_limit() {
+        let mut raw = RAW.to_owned();
+        for depth in 1..=5 {
+            let previous = if depth == 1 {
+                "lower".into()
+            } else {
+                format!("wrap{}", depth - 1)
+            };
+            raw = raw
+                .replace(&format!("!{previous}("), &format!("!wrap{depth}("))
+                .replace(
+                    "int pick",
+                    &format!(
+                        "int wrap{depth}(int a, int b) {{ return {previous}(a, b); }}\nint pick"
+                    ),
+                );
+            let src = Source {
+                start: 2 + depth,
+                end: 7 + depth,
+                ..source()
+            };
+            let eval = |text: &str| Prediction::evaluate(&src, text, &[8, 7], |_, _| None);
+            assert_eq!(eval(&raw).map(|p| p.result), (depth <= 4).then_some(9));
+            let mut shifted = src.clone();
+            shifted.start += 1;
+            shifted.end += 1;
+            let shadowed = raw.replacen("\n", "\n#define lower(a,b) 0\n", 1);
+            assert!(Prediction::evaluate(&shifted, &shadowed, &[8, 7], |_, _| None).is_none());
+            assert_eq!(
+                eval(&format!("{raw}\n#define lower(a,b) 0\n")).is_some(),
+                depth <= 4
+            );
+            assert!(eval(&raw.replace("return lower(", "return wrap1(")).is_none());
+        }
     }
 
     #[test]

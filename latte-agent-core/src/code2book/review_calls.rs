@@ -224,6 +224,25 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
             break;
         }
     }
+    // A guard may delegate the actual comparison beyond the two preferred
+    // calls. Keep the existing byte cap and stop at any missing edge.
+    if source.path.ends_with(".c") {
+        if let Some(first) = selected.0.first() {
+            let mut parent = first.definition.source.clone();
+            if let Some(path) = planning::Prediction::forwarding_path(&parent, raw) {
+                for name in path {
+                    let Some(next) = candidates(raw, &parent, name).into_iter().find_map(entry) else {
+                        break;
+                    };
+                    parent = next.definition.source.clone();
+                    selected.add_within_budget(next);
+                    if !selected.sources().any(|s| s == &parent) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     while !selected.0.is_empty() {
         let value = json!(selected.0);
         if let Some(left) = remaining.checked_sub(compact(&value).ok()?.len()) {
@@ -984,6 +1003,30 @@ mod tests {
         assert_eq!(gap["code"], json!(["  prepare();", "  commit();"]));
         assert!(continuation(raw, &primary, &[tail(5), tail(3)]).is_none());
         assert!(continuation(raw, &primary, &[tail(7)]).is_none());
+    }
+
+    #[test]
+    fn caller_review_gets_the_proven_comparison_beyond_the_wrapper() {
+        let raw = "static int lower(int n, int b) { return n <= b; }\nstatic int fits(int x, int y) { return lower(y, x); }\nint pick(int x, int y) { if (!fits(x, y)) return 3; return 9; }\nint main(void) { return pick(8,7); }";
+        let src = Source {
+            path: "demo.c".into(),
+            symbol: "main".into(),
+            start: 4,
+            end: 4,
+            definition: None,
+        };
+        let mut bytes = LIMIT;
+        let value = local_context(raw, &src, "pick", &mut bytes).unwrap();
+        assert_eq!(value[2]["via"], "lower");
+        assert_eq!(value[2]["call_line"], 2);
+        assert_eq!(bytes + compact(&value).unwrap().len(), LIMIT);
+        let mut small = LIMIT - bytes - 1;
+        let short = local_context(raw, &src, "pick", &mut small).unwrap();
+        assert_eq!(short.as_array().unwrap().len(), 2);
+        let changed = raw.replace("lower(y, x)", "lower(y + 1, x)");
+        let mut bytes = LIMIT;
+        let short = local_context(&changed, &src, "pick", &mut bytes).unwrap();
+        assert_eq!(short.as_array().unwrap().len(), 2);
     }
 
     #[test]
