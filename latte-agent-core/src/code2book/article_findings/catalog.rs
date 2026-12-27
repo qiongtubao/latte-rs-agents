@@ -488,6 +488,9 @@ mod tests {
         let meaning = generated.definition(label).unwrap();
         assert!(meaning.contains("read_data") && meaning.contains("反映后一次调用的结果"));
         assert_eq!(generated.definition("加载（load_cached）"), Some(meaning));
+        assert_eq!(generated.fact_id(label, meaning), Some("calculation_steps[0].operation"));
+        assert_eq!(generated.fact_id("加载（load_cached）", meaning), generated.fact_id(label, meaning));
+        assert_eq!(generated.fact_id(label, "未核实"), None);
         assert!(generated_calculation(&raw, &format!("terms.{label}")).is_some());
         for other in [
             "加载",
@@ -501,6 +504,43 @@ mod tests {
         raw["coverage"]["observe"] = json!("记录加载后的 ready，失败时检查是否返回 NULL。");
         raw["calculation_steps"][0]["definition"]["decisions"][0]["flag"] = json!("ready");
         assert!(generated_calculation(&raw, &format!("terms.{label}")).is_none());
+    }
+
+    #[test]
+    fn reviewer_sees_verified_facts_even_when_the_writer_uses_a_new_label() {
+        let raw = output_material();
+        let m: Material = decode(&raw.to_string()).unwrap();
+        let mut terms = BTreeMap::from([("加载（fetch）".to_owned(), "从缓存读取".to_owned())]);
+        let mut replay = terms.clone();
+        article_batches::GeneratedTerms::bind(&m, &mut replay);
+        assert_eq!(terms, replay);
+        identifier_facts::bind_glossary(&m, &mut terms);
+        assert_eq!(terms["加载（fetch）"], "从缓存读取");
+        assert!(terms["ready"].contains("read_data"));
+        let mut vars = article_repair::tests::fixture();
+        vars.insert("material".into(), raw.to_string());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["terms"] = json!(terms);
+        let view = |draft: &Value| {
+            let mut vars = vars.clone();
+            vars.insert("article_draft".into(), draft.to_string());
+            article_repair::separate_source_notes(&vars, &draft.to_string())
+                .map(|s| decode::<Value>(&s).unwrap())
+        };
+        let review = view(&draft).unwrap();
+        assert_eq!(review["read_only_source_terms"], json!({
+            "load": "calculation_steps[0].call_order",
+            "ready": "calculation_steps[0].output_flag"
+        }));
+        let editable = review["editable_targets"].as_array().unwrap();
+        assert!(editable.contains(&json!("terms.加载（fetch）")));
+        assert!(!editable.contains(&json!("terms.ready")));
+        draft["terms"]["ready"] = json!("手写定义");
+        let changed = view(&draft).unwrap();
+        assert!(changed["read_only_source_terms"].get("ready").is_none());
+        assert!(changed["editable_targets"].as_array().unwrap().contains(&json!("terms.ready")));
+        draft["read_only_source_terms"] = review["read_only_source_terms"].clone();
+        assert!(view(&draft).is_none());
     }
 
     #[test]

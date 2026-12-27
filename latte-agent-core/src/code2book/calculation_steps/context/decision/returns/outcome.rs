@@ -184,7 +184,9 @@ impl ReturnedOutput<'_> {
     }
 }
 
-pub(in crate::code2book) fn operation_terms(m: &Material) -> Option<BTreeMap<String, String>> {
+type OperationTerms = ((String, String), BTreeMap<String, String>);
+
+pub(in crate::code2book) fn operation_terms(m: &Material) -> Option<OperationTerms> {
     let output = ReturnedOutput::derive(selected(m)?)?;
     let operation = output.operation(m)?;
     let d = output.decision;
@@ -193,7 +195,7 @@ pub(in crate::code2book) fn operation_terms(m: &Material) -> Option<BTreeMap<Str
         "本节按 {} 返回后的 {} 判断。沿这条路径，{} 之后的 {} 返回 NULL，{} 为 false，调用方在第 {} 行返回 NULL。仅凭这个标志无法确定失败原因。",
         d.callee, d.flag, path.earlier.symbol, path.next.symbol, d.flag, d.return_line
     );
-    let mut terms = BTreeMap::from([(format!("{operation}失败"), meaning)]);
+    let mut terms = BTreeMap::new();
     // Do not infer aliases from a topic alone. Only a full callee or an
     // exact trailing component independently present in the flag qualifies.
     let definition = format!(
@@ -209,7 +211,7 @@ pub(in crate::code2book) fn operation_terms(m: &Material) -> Option<BTreeMap<Str
             terms.insert(format!("{operation}（{suffix} 路径）"), definition);
         }
     }
-    Some(terms)
+    Some(((format!("{operation}失败"), meaning), terms))
 }
 
 // Apply only to newly authored text. A scoped patch may replace a complete

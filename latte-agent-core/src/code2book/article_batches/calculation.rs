@@ -381,11 +381,30 @@ impl ShiftTerm {
 
 }
 
-// Bind only named terms already selected for the article. The same ownership
-// check is used for fresh batches, replay, review targets and dictionary edits.
+// IDs are local to the pinned material. Labels are presentation aliases,
+// never authority to grant a write or to import a fact from another draft.
+#[derive(Clone, Copy)]
+enum OutputFact {
+    Flag,
+    Order,
+    Operation,
+    Failure,
+}
+
+impl OutputFact {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Flag => "calculation_steps[0].output_flag",
+            Self::Order => "calculation_steps[0].call_order",
+            Self::Operation => "calculation_steps[0].operation",
+            Self::Failure => "calculation_steps[0].failure",
+        }
+    }
+}
+
 pub(in crate::code2book) struct GeneratedTerms {
     shift: Option<ShiftTerm>,
-    outputs: BTreeMap<String, String>,
+    outputs: BTreeMap<String, (OutputFact, String)>,
 }
 
 impl GeneratedTerms {
@@ -400,18 +419,50 @@ impl GeneratedTerms {
 
     pub(in crate::code2book) fn derive_for(m: &Material) -> Option<Self> {
         let shift = ShiftTerm::derive_for(m);
-        let outputs: BTreeMap<_, _> = [
-            calculation_steps::context::output_term(m),
-            calculation_steps::context::ordered_term(m),
-        ].into_iter().flatten()
-            .chain(calculation_steps::context::operation_terms(m).into_iter().flatten())
-            .collect();
+        let mut outputs = BTreeMap::new();
+        if let Some((name, text)) = calculation_steps::context::output_term(m) {
+            outputs.insert(name, (OutputFact::Flag, text));
+        }
+        if let Some((name, text)) = calculation_steps::context::ordered_term(m) {
+            outputs.insert(name, (OutputFact::Order, text));
+        }
+        if let Some((failure, aliases)) = calculation_steps::context::operation_terms(m) {
+            outputs.insert(failure.0, (OutputFact::Failure, failure.1));
+            for (name, text) in aliases {
+                outputs.insert(name, (OutputFact::Operation, text));
+            }
+        }
         (shift.is_some() || !outputs.is_empty()).then_some(Self { shift, outputs })
     }
 
     pub(in crate::code2book) fn definition(&self, key: &str) -> Option<&str> {
-        self.outputs.get(key.trim()).map(String::as_str)
+        self.outputs.get(key.trim()).map(|(_, text)| text.as_str())
             .or_else(|| self.shift.as_ref()?.definition(key))
+    }
+
+    pub(in crate::code2book) fn fact_id(&self, key: &str, value: &str) -> Option<&'static str> {
+        if self.definition(key)? != value {
+            return None;
+        }
+        Some(match self.outputs.get(key.trim()) {
+            Some((fact, _)) => fact.id(),
+            None => "shift",
+        })
+    }
+
+    // Only on a new, nonempty glossary. Replay and scoped patches must
+    // never grow the dictionary or infer a concept from an unfamiliar alias.
+    pub(in crate::code2book) fn supply_outputs(m: &Material, terms: &mut BTreeMap<String, String>) {
+        if terms.is_empty() {
+            return;
+        }
+        if let Some(fixed) = Self::derive_for(m) {
+            for (key, (fact, text)) in fixed.outputs {
+                if matches!(fact, OutputFact::Flag | OutputFact::Order) {
+                    terms.entry(key).or_insert(text);
+                }
+            }
+        }
     }
 
     pub(in crate::code2book) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {

@@ -32,7 +32,10 @@ fn numbered_material(raw: &str, scope: Option<&[&str]>) -> Option<Value> {
 fn review_inventory(raw: &str, material: &str) -> Option<Value> {
     let m: Material = decode(material).ok()?;
     let mut draft: Value = decode(raw).ok()?;
-    if draft.get("read_only_source_notes").is_some() || draft.get("editable_targets").is_some() {
+    if draft.get("read_only_source_notes").is_some()
+        || draft.get("read_only_source_terms").is_some()
+        || draft.get("editable_targets").is_some()
+    {
         return None;
     }
     let fixed: BTreeMap<_, _> = draft.get("notes")?.as_object()?.iter()
@@ -42,10 +45,18 @@ fn review_inventory(raw: &str, material: &str) -> Option<Value> {
         })
         .collect();
     let ownership = article_contract::ArticleContract::example_ownership(&m, &draft);
+    let generated = article_batches::GeneratedTerms::derive_for(&m);
+    let mut fixed_terms = BTreeMap::new();
     let mut editable = Vec::new();
     for (field, value) in draft.as_object()? {
         if field == "notes" || field == "terms" {
             for (key, text) in value.as_object()? {
+                if field == "terms" {
+                    if let Some(id) = generated.as_ref().and_then(|g| g.fact_id(key, text.as_str()?)) {
+                        fixed_terms.insert(key.clone(), id);
+                        continue;
+                    }
+                }
                 let target = format!("{field}.{key}");
                 if text.is_string() && match field.as_str() {
                     "notes" => note_line(&target).is_some() && !fixed.contains_key(key),
@@ -75,6 +86,9 @@ fn review_inventory(raw: &str, material: &str) -> Option<Value> {
     }
     if let Some(proof) = ownership.proof {
         draft["read_only_calculation"] = proof;
+    }
+    if !fixed_terms.is_empty() {
+        draft["read_only_source_terms"] = json!(fixed_terms);
     }
     draft["editable_targets"] = json!(editable);
     draft["read_only_source_notes"] = json!(fixed);
