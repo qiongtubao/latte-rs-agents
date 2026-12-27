@@ -73,17 +73,20 @@ pub(super) fn derive(
         };
         let mut forwarded = vec![];
         for (index, arg) in args.into_iter().enumerate() {
-            let Some(pos) = argument_paths::forwarded_position(function, arg, &text) else {
+            let Some((pos, parameter)) = argument_paths::forwarded_parameter(function, arg, &text) else {
                 continue;
             };
             let actual = actuals.get(pos)?;
             if actual.kind() != "identifier" {
                 continue;
             }
-            forwarded.push(
-                json!({"caller_arg":pos+1,"actual":&snippet[actual.byte_range()],
-                "parameter":&text[arg.byte_range()],"downstream_arg":index+1}),
-            );
+            let mut edge = json!({"caller_arg":pos+1,"actual":&snippet[actual.byte_range()],
+                "parameter":parameter,"downstream_arg":index+1});
+            let passed = &text[arg.byte_range()];
+            if passed != parameter {
+                edge["downstream_actual"] = json!(passed);
+            }
+            forwarded.push(edge);
         }
         if !forwarded.is_empty() {
             edges.push(
@@ -152,6 +155,16 @@ mod tests {
         let prompt = supplement.prompt().unwrap();
         assert!(!prompt.contains("return_delegation"));
         assert!(prompt.contains("return slow(p,reset)"));
+    }
+
+    #[test]
+    fn copied_argument_keeps_formal_and_downstream_names_separate() {
+        let (source, rows, def) = fixture("bool local = reset; return slow(local,p);");
+        let facts = derive(&source, &rows, 20, &def).unwrap();
+        assert_eq!(facts["downstream_returns"][0]["forwarded"], json!([{
+            "caller_arg":2,"actual":"clear","parameter":"reset",
+            "downstream_arg":1,"downstream_actual":"local"
+        }]));
     }
 
     #[test]

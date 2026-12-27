@@ -137,8 +137,8 @@ fn from_rows(path: &str, symbol: &str, start: usize, code: &[String]) -> Option<
     let left = unparen(test.child_by_field_name("left")?)?;
     let right = unparen(test.child_by_field_name("right")?)?;
     let (input, threshold) = match (
-        argument_paths::forwarded_position(function, left, &raw),
-        argument_paths::forwarded_position(function, right, &raw),
+        argument_paths::forwarded_parameter(function, left, &raw),
+        argument_paths::forwarded_parameter(function, right, &raw),
     ) {
         (Some(_), None) => (left, right),
         (None, Some(_)) => (right, left),
@@ -161,9 +161,8 @@ fn from_rows(path: &str, symbol: &str, start: usize, code: &[String]) -> Option<
         .into_iter()
         .chain(second)
         .filter_map(|arg| {
-            argument_paths::forwarded_position(function, arg, &raw)?;
-            let name = &raw[arg.byte_range()];
-            (name != parameter).then(|| name.to_owned())
+            let (_, name) = argument_paths::forwarded_parameter(function, arg, &raw)?;
+            (name != parameter).then_some(name)
         })
         .collect();
     if forwarded.is_empty() {

@@ -2,15 +2,21 @@
 //! Recheck graph hints against the pinned tree, including their call lines.
 use super::*;
 pub(super) mod boolean;
+mod copies;
+use copies::Forward;
 mod linkage;
 mod values;
 pub(super) mod references;
 use tree_sitter::{Node, Tree};
 
-pub(super) fn forwarded_position(function: Node<'_>, arg: Node<'_>, raw: &str) -> Option<usize> {
-    values::forwarded(function, arg, raw, true)
-        .or_else(|| values::forwarded(function, arg, raw, false))
-        .map(|(index, _)| index)
+pub(super) fn forwarded_parameter(
+    function: Node<'_>,
+    arg: Node<'_>,
+    raw: &str,
+) -> Option<(usize, String)> {
+    values::resolve(function, arg, raw, true)
+        .or_else(|| values::resolve(function, arg, raw, false))
+        .map(|forward| (forward.index, forward.name))
 }
 
 struct File {
@@ -427,8 +433,11 @@ impl File {
         Some((owner, *args.get(index)?))
     }
 
-    fn forward(&self, hint: &Value, g: &Guard) -> Option<(String, usize, usize)> {
+    fn forward(&self, hint: &Value, g: &Guard) -> Option<Forward> {
         let (function, arg) = self.call(hint, g.index, g.arity)?;
+        if let Some(copy) = copies::trace(function, arg, &self.text, true) {
+            return Some(copy);
+        }
         let name = &self.text[arg.byte_range()];
         let body = function.child_by_field_name("body")?;
         let call = arg.parent()?.parent()?;
@@ -444,7 +453,7 @@ impl File {
         let index = params
             .iter()
             .position(|p| pointer_name(*p, &self.text).as_deref() == Some(name))?;
-        Some((name.into(), index, params.len()))
+        Some(Forward::direct(name, index, params.len()))
     }
 
     fn origin(&self, hint: &Value, index: usize, arity: usize) -> Option<(String, bool)> {
@@ -629,6 +638,12 @@ fn example(input: &Value, row: &Value, symbol: &str) -> Option<String> {
         text.push('。');
         return Some(text);
     }
+    if let Some(copies) = row["via_copies"].as_array() {
+        write!(text, "，在 {}", row["via_path"].as_str()?).ok()?;
+        for copy in copies {
+            write!(text, "，第 {} 行复制到 {}", copy[0].as_u64()?, copy[1].as_str()?).ok()?;
+        }
+    }
     write!(
         text,
         "，再由 {}:{} 转发给 {} 的第 {} 个参数 {}。",
@@ -727,7 +742,7 @@ impl<'a> Paths<'a> {
             .iter()
             .filter(|h| h["depth"] == 1 && h["callee"] == source.symbol)
         {
-            let Some((param, index, arity)) = self.caller(&source.path, via).and_then(|f| f.forward(via, &g))
+            let Some(forward) = self.caller(&source.path, via).and_then(|f| f.forward(via, &g))
             else {
                 continue;
             };
@@ -736,14 +751,15 @@ impl<'a> Paths<'a> {
                 .filter(|h| h["depth"] == 2 && h["callee"] == via["caller"])
             {
                 let Some((expr, address)) =
-                    self.caller(via["path"].as_str()?, from).and_then(|f| f.origin(from, index, arity))
+                    self.caller(via["path"].as_str()?, from).and_then(|f| f.origin(from, forward.index, forward.arity))
                 else {
                     continue;
                 };
-                let row = json!({"from":[from["caller"],from["line"],index+1,expr],
-                    "via":[via["caller"],via["line"],param],
+                let mut row = json!({"from":[from["caller"],from["line"],forward.index+1,expr],
+                    "via":[via["caller"],via["line"],forward.name],
                     "from_path":from["path"],"via_path":via["path"],
                     "if_reached":address==g.not_equal});
+                forward.annotate(&mut row);
                 if let Some(left) = budget.checked_sub(row.to_string().len() + 1) {
                     budget = left;
                     rows.push(row);

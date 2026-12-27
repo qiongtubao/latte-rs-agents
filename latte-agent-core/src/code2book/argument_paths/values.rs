@@ -60,6 +60,15 @@ pub(super) fn forwarded(
     Some(pos)
 }
 
+pub(super) fn resolve(function: Node<'_>, arg: Node<'_>, raw: &str, boolean: bool) -> Option<Forward> {
+    if let Some((index, arity)) = forwarded(function, arg, raw, boolean) {
+        return Some(Forward::direct(&raw[arg.byte_range()], index, arity));
+    }
+    let copy = copies::trace(function, arg, raw, false)?;
+    position(function, raw, &copy.name, boolean)?;
+    Some(copy)
+}
+
 pub(super) struct Inputs {
     arity: usize,
     fields: Vec<(usize, String, bool)>,
@@ -217,13 +226,9 @@ fn forwarded_origins(
     boolean: bool,
     hints: &[Value],
 ) -> Option<Vec<Value>> {
-    let (param, (i, n)) = paths.caller(target, via).and_then(|f| {
-        let (func, arg) = f.call(via, index, arity)?;
-        Some((
-            f.text[arg.byte_range()].to_owned(),
-            forwarded(func, arg, &f.text, boolean)?,
-        ))
-    })?;
+    let file = paths.caller(target, via)?;
+    let (func, arg) = file.call(via, index, arity)?;
+    let forward = resolve(func, arg, &file.text, boolean)?;
     let mut origins = BTreeMap::new();
     for from in hints
         .iter()
@@ -231,11 +236,12 @@ fn forwarded_origins(
     {
         let Some((key, mut row)) = paths
             .caller(via["path"].as_str()?, from)
-            .and_then(|f| origin(f, from, i, n, boolean))
+            .and_then(|f| origin(f, from, forward.index, forward.arity, boolean))
         else {
             continue;
         };
-        row["via"] = json!([via["caller"], via["line"], param]);
+        row["via"] = json!([via["caller"], via["line"], forward.name]);
+        forward.annotate(&mut row);
         row["via_path"] = via["path"].clone();
         origins.entry(key).or_insert(row);
     }

@@ -183,10 +183,10 @@ pub(in crate::code2book) fn check(
                     &claim[1]
                 ));
             }
-            if let Some(pos) =
-                values::forwarded(caller.syntax_node(&file.tree)?, arg, &file.text, true)
+            if let Some(forward) =
+                values::resolve(caller.syntax_node(&file.tree)?, arg, &file.text, true)
             {
-                pending.push((path, line, caller.name.clone(), actual.to_owned(), pos));
+                pending.push((path, line, caller.name.clone(), forward.name, (forward.index, forward.arity)));
             }
         }
         if [
