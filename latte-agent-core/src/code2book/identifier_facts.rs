@@ -3,7 +3,7 @@
 use super::*;
 mod calls;
 mod result_flow;
-pub(super) use calls::{check_advisory_sites, correct_call_number, line_conflict, note_call_conflict, position_conflict};
+pub(super) use calls::{check_polish_advice, verified_counts, correct_call_number, line_conflict, note_call_conflict, position_conflict};
 
 #[derive(Debug, Default)]
 pub(super) struct Index {

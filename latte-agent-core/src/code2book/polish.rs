@@ -184,9 +184,14 @@ pub(super) fn save(
     let source = vars
         .get("material")
         .and_then(|raw| decode::<Material>(raw).ok());
+    let current = json!(draft);
     for entry in &mut entries {
-        if let Some(m) = &source {
-            if let Err(reason) = identifier_facts::check_advisory_sites(m, &entry.suggestion) {
+        if let (Some(m), Some(key)) = (&source, &entry.target) {
+            let before = article_repair::field(&current, key)
+                .as_str()
+                .unwrap_or_default();
+            if let Err(reason) = identifier_facts::check_polish_advice(m, before, &entry.suggestion)
+            {
                 entry.manual_reason = Some(reason);
                 entry.target = None;
                 continue;
@@ -252,10 +257,14 @@ pub(super) fn selected(
     if item.id != id || row["target"] != json!(item.target) {
         return Err("润色建议或字段已变化".into());
     }
-    Ok((
-        item.target.ok_or("建议没有明确的单个字段，需人工核对")?,
-        item.suggestion,
-    ))
+    let key = item.target.ok_or("建议没有明确的单个字段，需人工核对")?;
+    let current = json!(draft);
+    let before = article_repair::field(&current, &key)
+        .as_str()
+        .ok_or("原文已变化")?;
+    let m = Material::deserialize(payload).map_err(|e| e.to_string())?;
+    identifier_facts::check_polish_advice(&m, before, &item.suggestion)?;
+    Ok((key, item.suggestion))
 }
 
 pub(crate) fn prepare(
@@ -277,7 +286,6 @@ pub(crate) fn prepare(
         &draft,
         &payload,
     )?;
-    identifier_facts::check_advisory_sites(&decode(material)?, &suggestion)?;
     let mut vars = vars.clone();
     vars.insert("article_draft".into(), compact(&draft)?);
     let scope = format!(
@@ -296,12 +304,30 @@ pub(crate) fn prepare(
 // Reconstruct the scope at check and publish, including after a retry
 // or checkpoint resume where the original patch object may be gone.
 pub(super) fn check_selected(
+    m: &Material,
     before: &Draft,
     after: &Draft,
     key: &str,
     suggestion: &str,
 ) -> Result<(), String> {
     check_change(before, after, key)?;
+    let facts = |draft: &Draft| {
+        let snapshot = json!(draft);
+        let text = article_repair::field(&snapshot, key)
+            .as_str()
+            .unwrap_or_default();
+        identifier_facts::verified_counts(m, text)
+    };
+    let original = facts(before);
+    if !original.is_empty() {
+        let revised = facts(after);
+        if original
+            .iter()
+            .any(|(name, count)| revised.get(name) != Some(count))
+        {
+            return Err("润色未保留原文已核实的调用点数量，已保留原稿".into());
+        }
+    }
     if key == "explanation" {
         if let Some(edit) = sentence::Edit::advisory(&before.explanation, suggestion) {
             let replacement = edit
@@ -344,6 +370,10 @@ mod tests {
     use super::*;
     const REF: &str = "book/ch/lesson";
 
+    fn payload() -> Value {
+        decode(&article_repair::tests::fixture()["material"]).unwrap()
+    }
+
     fn draft() -> Draft {
         decode(&article_repair::tests::fixture()["article_draft"]).unwrap()
     }
@@ -372,11 +402,7 @@ mod tests {
     #[test]
     fn explicit_field_label_still_requires_one_literal_key() {
         let d = draft();
-        let target = |s: &str| {
-            entry(REF, "base", &d, s.into(), &Value::Null)
-                .unwrap()
-                .target
-        };
+        let target = |s: &str| entry(REF, "base", &d, s.into(), &payload()).unwrap().target;
         assert_eq!(
             target("字段名 example_reason：补充断言条件").as_deref(),
             Some("example_reason")
@@ -418,19 +444,17 @@ mod tests {
         );
         assert_eq!(article_ref(&topic).unwrap(), ("book", "ch", "lesson"));
         assert_eq!(
-            selected(cwd, &topic, &base, &draft, &Value::Null)
-                .unwrap()
-                .0,
+            selected(cwd, &topic, &base, &draft, &payload()).unwrap().0,
             "notes.42"
         );
         assert!(saved["entries"][1]["target"].is_null());
-        assert!(selected(cwd, &topic, "another", &draft, &Value::Null).is_err());
+        assert!(selected(cwd, &topic, "another", &draft, &payload()).is_err());
         saved["entries"][0]["target"] = json!("explanation");
         atomic_write(cwd, &name, &compact(&saved).unwrap()).unwrap();
-        assert!(selected(cwd, &topic, &base, &draft, &Value::Null).is_err());
+        assert!(selected(cwd, &topic, &base, &draft, &payload()).is_err());
         vars.insert("article_review".into(), "VERDICT: PASS".into());
         save(cwd, REF, &draft, &vars, None).unwrap();
-        assert!(selected(cwd, &topic, &base, &draft, &Value::Null).is_err());
+        assert!(selected(cwd, &topic, &base, &draft, &payload()).is_err());
         assert_eq!(
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
@@ -512,7 +536,7 @@ mod tests {
             assert!(row["target"].is_null());
             assert!(row["manual_reason"].as_str().unwrap().contains("人工核对"));
             let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
-            assert!(selected(dir.path(), &topic, "absent", &draft(), &Value::Null).is_err());
+            assert!(selected(dir.path(), &topic, "absent", &draft(), &payload()).is_err());
         }
     }
 
@@ -531,11 +555,45 @@ mod tests {
         assert_eq!(row["suggestion"], "notes.2：补充解释");
         assert!(row["target"].is_null());
         let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
-        assert!(selected(dir.path(), &topic, "absent", &draft, &Value::Null).is_err());
+        assert!(selected(dir.path(), &topic, "absent", &draft, &payload()).is_err());
+    }
+
+    #[test]
+    fn polish_cannot_erase_or_reverse_an_accepted_call_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut raw = payload();
+        raw["code"] = json!(["inspect(a);", "inspect(b);"]);
+        let m = Material::deserialize(&raw).unwrap();
+        vars.insert("material".into(), raw.to_string());
+        let mut before = draft();
+        before.explanation = "两处 inspect 在调试时检查输入。".into();
+        vars.insert("article_draft".into(), compact(&before).unwrap());
+        let bad = "explanation：改为「三处检查在调试时执行」。";
+        let good = "explanation：改为「本段共有 2 处 inspect 调用」。";
+        let pass = attach("VERDICT: PASS".into(), &[bad.into(), good.into()]).unwrap();
+        vars.insert("article_review".into(), pass);
+        save(dir.path(), REF, &before, &vars, None).unwrap();
+        let saved: Value =
+            decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        assert!(saved["entries"][0]["target"].is_null());
+        assert_eq!(saved["entries"][1]["target"], "explanation");
+        let mut after = before.clone();
+        after.explanation = "本段共有 2 处 inspect 调用。".into();
+        assert!(check_selected(&m, &before, &after, "explanation", good).is_ok());
+        for changed in [
+            "三处检查在调试时执行。",
+            "两处 other 在调试时检查。",
+            "调试时执行检查。",
+        ] {
+            after.explanation = changed.into();
+            assert!(check_selected(&m, &before, &after, "explanation", good).is_err());
+        }
     }
 
     #[test]
     fn quoted_polish_is_bound_to_one_sentence_at_write_and_publish() {
+        let m = Material::deserialize(&payload()).unwrap();
         let mut before = draft();
         before.explanation = "先看输入。读取数据时出现重复文字。最后核对结果。".into();
         let advice = r#"explanation：建议把 "重复文字" 改成 "其他措辞"。"#;
@@ -548,11 +606,11 @@ mod tests {
         assert!(patch.prompt(&vars["material"]).contains("sentence_context"));
         let mut after = draft();
         after.explanation = "先看输入。读取数据时出现其他措辞。最后核对结果。".into();
-        assert!(check_selected(&before, &after, "explanation", advice).is_ok());
+        assert!(check_selected(&m, &before, &after, "explanation", advice).is_ok());
         after.explanation = "修改输入。读取数据时出现其他措辞。最后核对结果。".into();
-        assert!(check_selected(&before, &after, "explanation", advice).is_err());
+        assert!(check_selected(&m, &before, &after, "explanation", advice).is_err());
         after.explanation = "先看输入。改成两句。再添一句。最后核对结果。".into();
-        assert!(check_selected(&before, &after, "explanation", advice).is_err());
+        assert!(check_selected(&m, &before, &after, "explanation", advice).is_err());
         for ambiguous in [
             "“先看输入”和「最后核对结果」",
             "“先看输入。读取数据”",
@@ -631,7 +689,7 @@ mod tests {
             &topic,
             new["base"].as_str().unwrap(),
             &article,
-            &Value::Null
+            &payload()
         )
         .is_ok());
     }

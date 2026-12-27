@@ -174,7 +174,9 @@ fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<St
 mod numbers;
 mod site_counts;
 pub(in crate::code2book) use numbers::{correct_call_number, line_conflict};
-pub(in crate::code2book) use site_counts::check_advisory_sites;
+pub(in crate::code2book) use site_counts::{check_polish_advice, verified_counts};
+#[cfg(test)]
+use site_counts::check_advisory_sites;
 
 // Bind a positive assertion to a unique invocation. A note can disambiguate
 // repeated calls by its own line. Only a glossary key can imply the callee.

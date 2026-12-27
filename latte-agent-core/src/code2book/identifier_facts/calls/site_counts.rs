@@ -1,6 +1,6 @@
 use super::*;
 
-struct Mismatch {
+struct SiteClaim {
     range: std::ops::Range<usize>,
     name: String,
     lines: Vec<usize>,
@@ -12,7 +12,7 @@ struct Mismatch {
 // Count written sites, never dynamic invocations. An excerpt can start or
 // end inside a statement. Require every lexical occurrence of the name to
 // be accounted for by a complete direct call before claiming an exact total.
-fn mismatch(m: &Material, text: &str) -> Option<Mismatch> {
+fn site_claim(m: &Material, text: &str, verified: bool) -> Option<SiteClaim> {
     if !text.contains('处') {
         return None;
     }
@@ -98,7 +98,7 @@ fn mismatch(m: &Material, text: &str) -> Option<Mismatch> {
         // Bare references can designate a subset. Only an explicit total
         // for the excerpt may undercount the observed sites.
         if lines.is_empty()
-            || count == lines.len()
+            || (count == lines.len()) != verified
             || (count < lines.len() && !total)
             || m.code
                 .iter()
@@ -124,7 +124,7 @@ fn mismatch(m: &Material, text: &str) -> Option<Mismatch> {
                 .iter()
                 .any(|w| sentence.contains(w))
             && (actual > 1 || !sentence.contains(['都', '均', '各']));
-        return Some(Mismatch {
+        return Some(SiteClaim {
             range: start + number.start()..start + number.end(),
             name: name.to_owned(),
             lines,
@@ -137,13 +137,13 @@ fn mismatch(m: &Material, text: &str) -> Option<Mismatch> {
 }
 
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
-    let Mismatch {
+    let SiteClaim {
         name,
         lines,
         actual,
         count,
         ..
-    } = mismatch(m, text)?;
+    } = site_claim(m, text, false)?;
     let rows = lines
         .iter()
         .map(usize::to_string)
@@ -156,13 +156,53 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
 }
 
 pub(super) fn edit(m: &Material, text: &str) -> Option<super::numbers::Edit> {
-    let issue = mismatch(m, text).filter(|issue| issue.simple)?;
+    let issue = site_claim(m, text, false).filter(|issue| issue.simple)?;
     Some(super::numbers::Edit::new(
         text,
         issue.range,
         issue.actual,
         true,
     ))
+}
+
+// A wording-only edit cannot silently remove a previously checked fact.
+// Compare the callee and total, not the spelling or position of a numeral.
+pub(in crate::code2book) fn verified_counts(m: &Material, text: &str) -> BTreeMap<String, usize> {
+    text.split(['。', '；', ';', '\n'])
+        .filter_map(|s| site_claim(m, s, true))
+        .map(|claim| (claim.name, claim.actual))
+        .collect()
+}
+
+pub(in crate::code2book) fn check_polish_advice(
+    m: &Material,
+    before: &str,
+    advice: &str,
+) -> Result<(), String> {
+    check_advisory_sites(m, advice)?;
+    let Some((_, replacement)) = advice.rsplit_once("改为") else {
+        return Ok(());
+    };
+    if !replacement.contains('处') || !before.contains('处') {
+        return Ok(());
+    }
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([1-9][0-9]{0,3}|[一二两三四五六七八九十])\s*处").unwrap()
+    });
+    let facts = verified_counts(m, before);
+    if !facts.is_empty() {
+        for c in COUNT.captures_iter(replacement) {
+            let n = if &c[1] == "两" {
+                Some(2)
+            } else {
+                ordinal(&c[1])
+            };
+            if !facts.values().any(|&v| Some(v) == n) {
+                return Err("建议中的数量无法与原文已核实的调用点对应，请人工核对".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 // An advisory is optional, so keep an inconsistent claim visible for manual
