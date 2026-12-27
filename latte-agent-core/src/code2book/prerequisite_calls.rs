@@ -1,8 +1,14 @@
 //! A writing dependency selects a candidate, never proof of runtime dispatch.
-//! Expose only complete, unqualified call sites from the same pinned file.
+//! Prefer local call sites. Cross-file rows require a language-specific resolver.
 use super::*;
 
-pub(super) fn collect(outline: &Outline, item: &Article, raw: &str) -> Option<Value> {
+pub(super) fn collect(
+    cwd: &Path,
+    revision: &str,
+    outline: &Outline,
+    item: &Article,
+    raw: &str,
+) -> Option<Value> {
     let source = &item.source;
     let deps = item.writing_dependencies();
     if deps.is_empty() || !identifier(&source.symbol) {
@@ -26,49 +32,77 @@ pub(super) fn collect(outline: &Outline, item: &Article, raw: &str) -> Option<Va
     let mut budget = 2048usize;
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
-    for prior in outline_articles(outline)
+    let local = outline_articles(outline)
         .filter(|a| {
             deps.contains(&a.key)
                 && a.source.path == source.path
                 && a.source.symbol != source.symbol
         })
-        .take(4)
-    {
-        let Some(owner) = defining_site(&sites, &prior.source) else {
-            continue;
-        };
-        for call in sites
-            .iter()
-            .filter(|s| {
-                owner.contains_call(s)
-                    && !s.rust_receiver
-                    && s.name == source.symbol
-                    && prior.source.start <= s.start
-                    && s.end <= prior.source.end
-            })
-            .take(8)
-        {
-            let Some(expr) = call.call_expression(raw) else {
+        .take(4);
+    let external = outline_articles(outline)
+        .filter(|a| {
+            deps.contains(&a.key)
+                && a.source.path != source.path
+                && a.source.symbol != source.symbol
+        })
+        .take(4);
+    let ambiguous = lang == "c"
+        && outline_articles(outline)
+            .any(|a| a.source.symbol == source.symbol && a.source.path != source.path);
+    for prior in local.chain(external) {
+        let remote;
+        let (text, ranges) = if prior.source.path == source.path {
+            let Some(owner) = defining_site(&sites, &prior.source) else {
                 continue;
             };
-            if !expr
-                .strip_prefix(&source.symbol)
-                .is_some_and(|tail| tail.trim_start().starts_with('('))
-                || !seen.insert((call.start, call.end))
-            {
+            let ranges = sites
+                .iter()
+                .filter(|s| {
+                    owner.contains_call(s)
+                        && !s.rust_receiver
+                        && s.name == source.symbol
+                        && prior.source.start <= s.start
+                        && s.end <= prior.source.end
+                })
+                .take(8)
+                .filter(|s| {
+                    s.call_expression(raw)
+                        .and_then(|expr| expr.strip_prefix(&source.symbol))
+                        .is_some_and(|tail| tail.trim_start().starts_with('('))
+                })
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>();
+            (raw, ranges)
+        } else {
+            if ambiguous {
+                continue;
+            }
+            let Some((file, ranges)) =
+                argument_paths::scope::external_calls(cwd, revision, &prior.source, source)
+            else {
+                continue;
+            };
+            remote = file;
+            (remote.as_str(), ranges)
+        };
+        if ranges.is_empty() {
+            continue;
+        }
+        let Ok(Some(definition)) = covering_definition(text, &prior.source) else {
+            continue;
+        };
+        for (start, end) in ranges {
+            if !seen.insert((&prior.source.path, start, end)) {
                 continue;
             }
             let span = Source {
-                path: source.path.clone(),
+                path: prior.source.path.clone(),
                 symbol: prior.source.symbol.clone(),
-                start: call.start,
-                end: call.end,
-                definition: Some(Definition {
-                    start: owner.start,
-                    end: owner.end,
-                }),
+                start,
+                end,
+                definition: Some(definition.clone()),
             };
-            let Ok(code) = excerpt_from_text(raw, &span) else {
+            let Ok(code) = excerpt_from_text(text, &span) else {
                 continue;
             };
             let row = json!({"article":prior.key,"source":span,"code":code,"callee":source.symbol});
@@ -100,7 +134,88 @@ mod tests {
         ]}]}]})).unwrap()
     }
     fn calls(outline: &Outline, raw: &str) -> Option<Value> {
-        collect(outline, &outline.parts[0].chapters[0].articles[1], raw)
+        collect(
+            Path::new("."),
+            "",
+            outline,
+            &outline.parts[0].chapters[0].articles[1],
+            raw,
+        )
+    }
+
+    fn cross(caller: &str, body: &str, target: &str, definition: &str) -> Option<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        std::fs::write(cwd.join(caller), body).unwrap();
+        std::fs::write(cwd.join(target), definition).unwrap();
+        git(cwd, &["add", "."]).unwrap();
+        let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        std::fs::write(cwd.join(caller), "changed").unwrap();
+        std::fs::write(cwd.join(target), "changed").unwrap();
+        let mut outline = fixture();
+        let articles = &mut outline.parts[0].chapters[0].articles;
+        articles[0].source.path = caller.into();
+        articles[0].source.end = body.lines().count();
+        articles[1].source.path = target.into();
+        collect(
+            cwd,
+            rev.trim(),
+            &outline,
+            &outline.parts[0].chapters[0].articles[1],
+            definition,
+        )
+    }
+
+    #[test]
+    fn c_external_calls_require_visible_compatible_linkage_and_direct_calls() {
+        let check = |body: &str| cross("run.c", body, "gate.c", "int gate(int n) { return n>1; }");
+        let body = "extern int gate(int);\nint run(void){\n gate(1);\n return gate(2);\n}";
+        let rows = check(body).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[1]["source"]["path"], "run.c");
+        assert_eq!(rows[1]["code"], json!([" return gate(2);"]));
+        for other in [
+            body.replace("extern int gate(int);", ""),
+            body.replace("extern int gate(int);", "extern int gate(int *);"),
+            body.replace("extern int gate(int);", "static int gate(int);"),
+            body.replace("run(void)", "run(int (*gate)(int))"),
+            body.replace("gate(1);", "int (*gate)(int) = 0;"),
+            body.replace("gate(1);", "gate(1,2);")
+                .replace("gate(2);", "gate();"),
+            body.replace("extern int gate(int);", "#define gate(n) (n)"),
+        ] {
+            assert!(check(&other).is_none(), "{other}");
+        }
+        assert!(cross("run.c", body, "gate.c", "static int gate(int n){return n;}").is_none());
+    }
+
+    #[test]
+    fn rust_external_calls_require_the_pinned_child_not_a_receiver_or_bare_name() {
+        let check = |body: &str| {
+            cross(
+                "lib.rs",
+                body,
+                "checks.rs",
+                "pub fn gate(n:i32)->bool { n>1 }",
+            )
+        };
+        let body = "mod checks;\nfn run()->bool { checks::gate(2) }";
+        let rows = check(body).unwrap();
+        assert_eq!(rows[0]["source"]["path"], "lib.rs");
+        for bad in [
+            "gate(2)",
+            "other::gate(2)",
+            "checks.gate(2)",
+            "checks::gate(1,2)",
+        ] {
+            assert!(
+                check(&body.replace("checks::gate(2)", bad)).is_none(),
+                "{bad}"
+            );
+        }
+        assert!(check(&body.replace("mod checks;", "")).is_none());
+        assert!(cross("lib.rs", body, "checks.rs", "fn gate(n:i32)->bool { n>1 }").is_none());
     }
 
     #[test]

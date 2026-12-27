@@ -1,6 +1,8 @@
 //! A lower bound from pinned definitions, never a build or runtime inventory.
 use super::*;
 mod arity;
+mod prerequisite;
+pub(in crate::code2book) use prerequisite::external_calls;
 mod rust;
 mod signature;
 pub(in crate::code2book) use arity::signature_conflict;

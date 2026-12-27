@@ -7133,7 +7133,7 @@ fn prepare_article(
             MAX_TARGET_SOURCE_BYTES,
         )?;
         if item.coverage.is_some() {
-            if let Some(calls) = prerequisite_calls::collect(&book.outline, item, &raw) {
+            if let Some(calls) = prerequisite_calls::collect(cwd, &book.revision, &book.outline, item, &raw) {
                 facts.insert("prerequisite_calls", calls);
             }
             if let Some(gap) =
