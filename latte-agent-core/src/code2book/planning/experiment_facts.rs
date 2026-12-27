@@ -1,5 +1,6 @@
 //! Narrow contradictions in editable experiment prose. Never infer a
 //! control-flow edge from a word match or a partial lesson excerpt.
+mod delegation;
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -83,6 +84,13 @@ pub(super) fn check(
         (&coverage.condition, &coverage.observe)
     };
     let c = graph_language(&source.path).ok()? == "c";
+    if c && field.ends_with(".observe") {
+        if let Some(reason) = delegation::conflict(source, text, || {
+            lines.pinned(lines.cwd?, survey, &source.path).ok()
+        }) {
+            return Some(reason);
+        }
+    }
     if c {
         if let Some(reason) =
             shared_statements::guards::experiment(article, condition, observe, || {
