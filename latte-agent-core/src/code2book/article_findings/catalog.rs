@@ -260,6 +260,12 @@ fn entries(m: &Value) -> Vec<Entry> {
             }
         }
     }
+    // A changed statement retires only its own review handle.
+    for (line, exit) in m["shared_returns"].as_object().into_iter().flatten() {
+        if line.parse::<usize>().is_ok() && exit.is_object() {
+            add("shared_returns", format!("shared_returns:L{line}"), exit);
+        }
+    }
     list
 }
 
@@ -497,6 +503,21 @@ mod tests {
             }]
         }},{"function":"unrelated","steps":[]}]);
         m
+    }
+
+    #[test]
+    fn shared_return_handles_follow_the_pinned_line_and_field_scope() {
+        let mut m = output_material();
+        m["shared_returns"] = json!({"51":{"lesson":"failure","expression":"ENOMEM"},
+            "55":{"lesson":"bad-input","expression":"EINVAL"}});
+        m["article_contract"] = json!({"evidence":{"recap":["shared_returns"]}});
+        let id = entries(&m).into_iter().find(|e| e.label == "shared_returns:L51").unwrap().id();
+        let anchor = bind(&m, "recap", &id).unwrap();
+        assert!(bind(&m, "example_input", &id).is_none());
+        m["shared_returns"]["55"]["expression"] = json!("OTHER");
+        assert!(verify(&m, "recap", &anchor));
+        m["shared_returns"]["51"]["expression"] = json!("OTHER");
+        assert!(!verify(&m, "recap", &anchor));
     }
 
     #[test]

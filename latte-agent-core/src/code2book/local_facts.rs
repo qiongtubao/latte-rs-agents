@@ -289,7 +289,12 @@ fn signature(
     Some(facts)
 }
 
+#[cfg(test)]
 pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> {
+    with_definition(m, raw, |_| {})
+}
+
+pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node<'_>)) -> Option<BTreeMap<usize, Fact>> {
     if graph_language(&m.source_path).ok()? != "c" || m.code.is_empty() {
         return None;
     }
@@ -307,6 +312,7 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
     if function.kind() != "function_definition" {
         return None;
     }
+    inspect(function);
     let body = function.child_by_field_name("body")?;
     // A type macro may confuse the signature parser. In that case bind
     // only complete declarations in a separately valid body.
