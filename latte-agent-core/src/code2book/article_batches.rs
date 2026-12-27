@@ -61,7 +61,7 @@ pub(super) struct Example {
     pub(super) example_input: String,
     pub(super) example_result: String,
     #[serde(deserialize_with = "read_paragraph")]
-    example_reason: String,
+    pub(super) example_reason: String,
 }
 
 pub(super) enum ExampleBasis {
@@ -547,8 +547,19 @@ pub(super) fn review_seed(
     }
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
-    // A formerly authored guard now belongs to the engine. Restore the
-    // other blocks normally instead of asking the model to edit a fixed row.
+    // Restore unaffected blocks normally when a formerly authored field
+    // now belongs to the engine. A model repair cannot change a fixed field.
+    if let Some(proof @ worked_example::Proof::Forward { .. }) = &m.branch_prediction {
+        let (input, result, reason) = proof.fields();
+        if draft.example_input != input
+            || draft.example_result != result
+            || draft.example_reason != reason
+            || draft.recap != proof.recap()
+            || proof.exercise() != Some((draft.self_check.clone(), draft.answer.clone()))
+        {
+            return None;
+        }
+    }
     if stale_guard(&m, &draft).is_some() {
         return None;
     }

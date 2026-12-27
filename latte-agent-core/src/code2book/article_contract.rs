@@ -121,18 +121,20 @@ pub(super) struct ArticleContract<'a> {
 pub(super) struct ExampleOwnership {
     pub(super) input: Option<&'static str>,
     pub(super) result: Option<&'static str>,
+    reason: Option<&'static str>,
     pub(super) proof: Option<Value>,
 }
 
 impl ExampleOwnership {
     pub(super) fn input_route(&self) -> Option<&'static str> {
-        (self.input.is_some() && self.proof.is_some()).then_some("example_reason")
+        (self.input.is_some() && self.proof.is_some() && self.reason.is_none()).then_some("example_reason")
     }
 
     pub(super) fn source(&self, field: &str) -> Option<&'static str> {
         match field {
             "example_input" => self.input,
             "example_result" => self.result,
+            "example_reason" => self.reason,
             _ => None,
         }
     }
@@ -158,6 +160,7 @@ impl ArticleContract<'_> {
             return ExampleOwnership {
                 input: (draft["example_input"] == record.input).then_some("experiment.input"),
                 result: (draft["example_result"] == record.result).then_some("experiment.result"),
+                reason: None,
                 proof: None,
             };
         }
@@ -182,6 +185,9 @@ impl ArticleContract<'_> {
                 return ExampleOwnership {
                     input: Some("branch_prediction"),
                     result: Some("branch_prediction"),
+                    reason: (matches!(m.branch_prediction, Some(worked_example::Proof::Forward { .. }))
+                        && draft["example_reason"] == example.example_reason)
+                        .then_some("branch_prediction"),
                     proof: Some(proof),
                 };
             }
@@ -217,6 +223,7 @@ impl ArticleContract<'_> {
         ExampleOwnership {
             input,
             result: Some(source),
+            reason: None,
             proof: Some(proof),
         }
     }
@@ -254,7 +261,7 @@ impl ArticleContract<'_> {
         }
         if !fields
             .iter()
-            .any(|f| matches!(f.as_str(), "example_input" | "example_result"))
+            .any(|f| matches!(f.as_str(), "example_input" | "example_result" | "example_reason"))
         {
             return None;
         }

@@ -1,0 +1,216 @@
+//! Keep the old branch proof wire format. A call-site proof has no
+//! branch outcome, guard, or return value to feed to downstream checks.
+use super::*;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Proof {
+    Branch(planning::Prediction),
+    Forward {
+        condition: String,
+        call_line: usize,
+        callee: String,
+        argument: String,
+        callback: String,
+    },
+}
+
+impl Proof {
+    pub(super) fn forwarding(
+        m: &Material,
+        raw: &str,
+        function: tree_sitter::Node<'_>,
+        sites: &[symbols::Site],
+    ) -> Option<Self> {
+        let c = m.coverage.as_ref()?;
+        if !m.source_path.ends_with(".c")
+            || c.stages != ["entry"]
+            || c.expected.is_some()
+            || c.contrast.is_some()
+            || !c.observe.contains("回调")
+            || !c.observe.contains("传入")
+            || article_text_error(&c.condition).is_some()
+            || call_facts::check_input(m, &c.condition).is_err()
+        {
+            return None;
+        }
+        let body = function.child_by_field_name("body")?;
+        let [stmt]: [_; 1] = argument_paths::children(body)?.try_into().ok()?;
+        let [call]: [_; 1] = argument_paths::children(stmt)?.try_into().ok()?;
+        let line = stmt.start_position().row + 1;
+        if stmt.kind() != "return_statement"
+            || call.kind() != "call_expression"
+            || line < m.start_line
+            || stmt.end_position().row + 1
+                > m.start_line.checked_add(m.code.len().checked_sub(1)?)?
+        {
+            return None;
+        }
+        let ident =
+            |n: tree_sitter::Node<'_>| (n.kind() == "identifier").then(|| &raw[n.byte_range()]);
+        let callee = ident(call.child_by_field_name("function")?)?;
+        let args = argument_paths::children(call.child_by_field_name("arguments")?)?;
+        let [first, second] = args.as_slice() else {
+            return None;
+        };
+        let argument = ident(*first)?;
+        if second.kind() != "pointer_expression"
+            || &raw[second.child_by_field_name("operator")?.byte_range()] != "&"
+        {
+            return None;
+        }
+        let callback = ident(second.child_by_field_name("argument")?)?;
+        // An address can also designate data. Require a unique indexed
+        // function and reject shadowing in the wrapper's declaration.
+        let declaration = &raw[function.start_byte()..body.start_byte()];
+        if crate::learn_cite::contains_word(declaration, callback)
+            || crate::learn_cite::contains_word(declaration, callee)
+            || sites
+                .iter()
+                .filter(|s| s.kind == Kind::Definition && s.name == callback)
+                .count()
+                != 1
+            || !sites.iter().any(|s| {
+                s.kind == Kind::Call && s.name == callee && s.start == call.start_position().row + 1
+            })
+            || ![callee, argument, callback]
+                .iter()
+                .all(|name| crate::learn_cite::contains_word(&c.observe, name))
+        {
+            return None;
+        }
+        Some(Self::Forward {
+            condition: c.condition.clone(),
+            call_line: line,
+            callee: callee.into(),
+            argument: argument.into(),
+            callback: callback.into(),
+        })
+    }
+
+    pub(super) fn guard_note(&self, line: usize) -> Option<String> {
+        let Self::Branch(p) = self else { return None };
+        p.guard_note(line)
+    }
+
+    pub(super) fn return_sites(&self) -> Option<article_contract::return_sites::Sites> {
+        let Self::Branch(p) = self else { return None };
+        p.return_sites()
+    }
+
+    pub(super) fn fields(&self) -> (String, String, String) {
+        match self {
+            Self::Branch(p) => p.fields(),
+            Self::Forward { condition, call_line, callee, argument, callback } => (
+                condition.clone(),
+                format!("第 {call_line} 行调用 {callee}，第一个实参是 {argument}，第二个实参是 &{callback}。"),
+                format!("表达式 &{callback} 取得地址，求值时不会调用 {callback}。仅凭这里的传参，无法确定 {callee} 内部走哪条分支，也无法判断它是否会调用该回调。")
+            )
+        }
+    }
+
+    pub(super) fn recap(&self) -> String {
+        match self {
+            Self::Branch(p) => p.recap(),
+            Self::Forward { callee, argument, callback, .. } => format!("入口把 {argument} 和 &{callback} 传给 {callee}，并返回它的结果。要确认回调是否执行，还需检查 {callee} 内部的调用路径。")
+        }
+    }
+
+    pub(super) fn exercise(&self) -> Option<(String, String)> {
+        match self {
+            Self::Branch(p) => p.exercise(),
+            Self::Forward { call_line, callee, callback, .. } => Some((
+                format!("第 {call_line} 行出现了 {callback}，能据此断定它已经执行了吗？"),
+                format!("不能。&{callback} 是传给 {callee} 的第二个实参。要确认实际执行，还需要看到调用该回调的语句和到达该语句的证据。"),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material_for(statement: &str, parameters: &str, observation: &str) -> Material {
+        let raw = format!("int on_error(int n) {{ return n; }}\nint send({parameters}) {{\n /* pass through */\n {statement}\n}}");
+        let mut payload: Value = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        payload["symbol"] = json!("send");
+        payload["start_line"] = json!(4);
+        payload["code"] = json!([statement]);
+        payload["coverage"] = json!({"stages":["entry"],"condition":"以长度为 8 的消息进入发送函数","observe":observation});
+        let mut m: Material = serde_json::from_value(payload).unwrap();
+        let mut proof = None;
+        local_facts::with_definition(&m, &raw, |f, sites, _| {
+            proof = Proof::forwarding(&m, &raw, f, sites)
+        });
+        m.branch_prediction = proof;
+        m
+    }
+
+    const PASS: &str = "return dispatch(length, &on_error);";
+    const OBSERVE: &str = "核对 dispatch 的 length 实参和传入的 on_error 回调";
+
+    #[test]
+    fn address_is_not_a_trace_and_reason_is_not_a_repair_target() {
+        let m = material_for(PASS, "int length", OBSERVE);
+        let proof = m.branch_prediction.as_ref().unwrap();
+        let restored: Proof = serde_json::from_value(json!(proof)).unwrap();
+        assert!(restored.return_sites().is_none());
+        let (input, result, reason) = restored.fields();
+        assert!(result.contains("&on_error"));
+        assert!(reason.contains("无法判断"));
+        let mut issues = article_repair::Failure::default();
+        check_example(&m, &input, &result, &reason, &mut issues);
+        assert!(issues.finish().is_ok());
+        let mut issues = article_repair::Failure::default();
+        check_example(
+            &m,
+            &input,
+            &result,
+            "因此一定调用了 on_error。",
+            &mut issues,
+        );
+        assert!(issues.finish().is_err());
+        let draft = json!(article_batches::generated_example(&m).unwrap().example);
+        let ownership = article_contract::ArticleContract::example_ownership(&m, &draft);
+        assert!(ownership.input_route().is_none());
+        assert!(article_contract::ArticleContract::example_conflict(
+            &m,
+            &draft,
+            &["example_reason".into()]
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn reject_data_shadowing_side_effects_and_other_questions() {
+        for (stmt, params, observe) in [
+            (PASS, "int length, int on_error", OBSERVE),
+            (
+                "int on_error = 1; return dispatch(length, &on_error);",
+                "int length",
+                OBSERVE,
+            ),
+            (
+                "return dispatch(length++, &on_error);",
+                "int length",
+                OBSERVE,
+            ),
+            (
+                "return dispatch(length, on_error(length));",
+                "int length",
+                OBSERVE,
+            ),
+            (
+                "return dispatch(length, &status);",
+                "int length",
+                "核对 dispatch 的 length 和传入的 status 回调",
+            ),
+            (PASS, "int length", "检查 dispatch 的返回值"),
+        ] {
+            assert!(material_for(stmt, params, observe)
+                .branch_prediction
+                .is_none());
+        }
+    }
+}

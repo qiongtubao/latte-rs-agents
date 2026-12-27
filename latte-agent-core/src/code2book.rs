@@ -47,6 +47,7 @@ pub(crate) mod citation_choices;
 mod citation_repair;
 pub(crate) use citation_repair::citation_review;
 mod planning;
+mod worked_example;
 pub(crate) mod records;
 pub(crate) use planning::{gap_review, pending_gap_repair};
 
@@ -3691,7 +3692,7 @@ struct Material {
     #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
     #[serde(default, skip_serializing)]
-    branch_prediction: Option<planning::Prediction>,
+    branch_prediction: Option<worked_example::Proof>,
     // Rebuilt from pinned syntax and included in the write policy, not the
     // historical material digest.
     #[serde(default, skip_serializing)]
@@ -6302,7 +6303,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
     let mut shared = shared_statements::Index::default();
     let mut entry_writes = BTreeMap::new();
+    let mut forwarding = None;
     m.local_facts = local_facts::with_definition(&m, &raw, |function, sites, tree| {
+        forwarding = worked_example::Proof::forwarding(&m, &raw, function, sites);
         entry_writes = shared_statements::inputs::collect(&book.outline, article, &raw, sites, tree);
         if function.kind() == "function_definition" {
             shared = shared_statements::collect(&book.outline, article, function, &raw);
@@ -6317,7 +6320,8 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     if let Some(reason) = planning::Prediction::title_conflict(&article.source, &article.title, || Some(&raw)) {
         return Err(format!("文章 {} 的 title：{reason}", article.key));
     }
-    m.branch_prediction = planning::Prediction::derive(cwd, book, article, &m, &raw);
+    m.branch_prediction = planning::Prediction::derive(cwd, book, article, &m, &raw)
+        .map(worked_example::Proof::Branch).or(forwarding);
     m.upstream_sources = return_facts::calls::upstream(&m, &raw);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
     Ok(m)
@@ -6535,7 +6539,10 @@ fn check_example(
         }
     } else {
         if let Some(prediction) = &material.branch_prediction {
-            let (expected_input, expected_result, _) = prediction.fields();
+            let (expected_input, expected_result, expected_reason) = prediction.fields();
+            if matches!(prediction, worked_example::Proof::Forward { .. }) && reason != expected_reason {
+                failures.add("example_reason", "请保留固定源码可确认的传参范围");
+            }
             for (field, actual, expected) in [
                 ("example_input", input, expected_input),
                 ("example_result", result, expected_result),
