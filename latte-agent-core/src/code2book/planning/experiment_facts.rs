@@ -39,16 +39,21 @@ pub(super) fn check(
     } else {
         (&coverage.condition, &coverage.observe)
     };
-    if graph_language(&source.path).ok()? != "c" {
-        return None;
+    let c = graph_language(&source.path).ok()? == "c";
+    if c {
+        if let Some(reason) =
+            shared_statements::guards::experiment(article, condition, observe, || {
+                lines.pinned(lines.cwd?, survey, &source.path).ok()
+            })
+        {
+            return Some(reason);
+        }
     }
-    if let Some(reason) = shared_statements::guards::experiment(article, condition, observe, || {
-        lines.pinned(lines.cwd?, survey, &source.path).ok()
-    }) {
-        return Some(reason);
-    }
-    let assertion = claims_failure(observe) && ABOVE.is_match(condition);
-    if !assertion && !CHECK.is_match(text) && !(text.contains("返回") && text.contains('行')) {
+    let assertion = c && claims_failure(observe) && ABOVE.is_match(condition);
+    let local = !EXPERIMENT_FILE.is_match(text);
+    let branch_claim = local && text.contains("返回") && text.contains('行');
+    let check_lines = local && c && CHECK.is_match(text);
+    if !assertion && !check_lines && !branch_claim {
         return None;
     }
     let span = indexed_definition(survey, source)?;
@@ -59,10 +64,12 @@ pub(super) fn check(
         .take(span.end.checked_sub(span.start)? + 1)
         .collect::<Vec<_>>()
         .join("\n");
-    if !EXPERIMENT_FILE.is_match(text) {
+    if branch_claim {
         if let Some(reason) = return_facts::branches::conflict(&code, source, &span, text) {
             return Some(reason);
         }
+    }
+    if check_lines {
         for hit in CHECK.captures_iter(text) {
             let start = hit[1].parse::<usize>().ok()?;
             let end = hit

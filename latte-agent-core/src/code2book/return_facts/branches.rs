@@ -1,8 +1,8 @@
-//! Evidence for a contiguous suffix of guarded returns. These edges start
-//! at the indicated test. They imply nothing about reaching it from entry.
+//! Bounded local control flow, starting at an explicit test. No inference
+//! about entry reachability, build configuration or the value of a call.
 use super::*;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Exit {
     line: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -11,48 +11,193 @@ struct Exit {
     expression: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum Edge {
+    Return(Exit),
+    Test { test: usize },
+}
+
 #[derive(Serialize)]
-struct Guard {
+struct Decision {
     line: usize,
     condition: String,
-    when_true: Exit,
-    when_false_next: usize,
+    when_true: Edge,
+    when_false: Edge,
 }
 
-#[derive(Serialize)]
-struct Tail {
-    guards: Vec<Guard>,
-    fallthrough: Exit,
+struct Flow {
+    tests: BTreeMap<usize, Decision>,
+    end: usize,
 }
 
-fn returned(mut node: Node<'_>, code: &str, start: usize) -> Option<Exit> {
-    if node.kind() == "compound_statement" {
-        let statements = argument_paths::children(node)?;
-        let [stmt] = statements.as_slice() else {
-            return None;
-        };
-        node = *stmt;
+impl Flow {
+    // Preserve existing projections and prompt digests for linear tails.
+    fn evidence(&self) -> Value {
+        let mut guards = Vec::new();
+        let mut tests = self.tests.values().peekable();
+        while let Some(test) = tests.next() {
+            let Edge::Return(exit) = &test.when_true else {
+                break;
+            };
+            let next = match (&test.when_false, tests.peek()) {
+                (Edge::Test { test }, Some(next)) if *test == next.line => *test,
+                (Edge::Return(end), None) => end.line,
+                _ => break,
+            };
+            guards.push(json!({"line":test.line,"condition":test.condition,
+                "when_true":exit,"when_false_next":next}));
+            if let Edge::Return(last) = &test.when_false {
+                return json!({"guards":guards,"fallthrough":last});
+            }
+        }
+        json!({"entry_test":self.tests.keys().next(),"decisions":self.tests.values().collect::<Vec<_>>()})
     }
-    if node.kind() != "return_statement" || node.start_position().row != node.end_position().row {
-        return None;
+
+    // Follow every possible successor. An unknown return or a second
+    // site for the same result makes a line-level contradiction unprovable.
+    fn unique_exit(&self, line: usize, result: bool) -> Option<usize> {
+        let mut work = vec![Edge::Test { test: line }];
+        let mut visited = BTreeSet::new();
+        let mut exits = BTreeSet::new();
+        while let Some(edge) = work.pop() {
+            match edge {
+                Edge::Test { test } if visited.insert(test) => {
+                    let branch = self.tests.get(&test)?;
+                    work.extend([branch.when_true.clone(), branch.when_false.clone()]);
+                }
+                Edge::Test { .. } => {}
+                Edge::Return(exit) => {
+                    if exit.value? == result {
+                        exits.insert(exit.line);
+                    }
+                }
+            }
+        }
+        (exits.len() == 1).then(|| *exits.first().unwrap())
     }
+}
+
+struct Builder<'a> {
+    code: &'a str,
+    start: usize,
+    lang: &'a str,
+    graph: Flow,
+}
+
+fn single(node: Node<'_>) -> Option<Node<'_>> {
     let parts = argument_paths::children(node)?;
-    let [expr] = parts.as_slice() else {
-        return None;
-    };
-    let text = &code[unparen(*expr)?.byte_range()];
-    if text.len() > 256 {
-        return None;
-    }
-    let value = text.parse::<bool>().ok();
-    Some(Exit {
-        line: start + node.start_position().row,
-        value,
-        expression: value.is_none().then(|| text.to_owned()),
-    })
+    let [one] = parts.as_slice() else { return None };
+    Some(*one)
 }
 
-fn extract(code: &str, source: &Source, span: &Definition) -> Option<Tail> {
+fn statements(block: Node<'_>) -> Option<Vec<Node<'_>>> {
+    if !matches!(
+        block.kind(),
+        "compound_statement" | "block" | "statement_block"
+    ) {
+        return None;
+    }
+    let parts = argument_paths::children(block)?;
+    match parts.as_slice() {
+        [list] if list.kind() == "statement_list" => argument_paths::children(*list),
+        _ => Some(parts),
+    }
+}
+
+impl Builder<'_> {
+    fn returned(&self, node: Node<'_>) -> Option<Exit> {
+        if node.start_position().row != node.end_position().row {
+            return None;
+        }
+        let mut expr = single(node)?;
+        if expr.kind() == "expression_list" {
+            expr = single(expr)?;
+        }
+        while expr.kind() == "parenthesized_expression" {
+            expr = single(expr)?;
+        }
+        let text = &self.code[expr.byte_range()];
+        if text.len() > 256 {
+            return None;
+        }
+        let value = match (self.lang, text) {
+            ("python", "True") => Some(true),
+            ("python", "False") => Some(false),
+            ("python", _) => None,
+            _ => text.parse::<bool>().ok(),
+        };
+        Some(Exit {
+            line: self.start + node.start_position().row,
+            value,
+            expression: value.is_none().then(|| text.into()),
+        })
+    }
+
+    // Build backwards: a nested if without an else rejoins the next
+    // statement in its enclosing block. Never skip an unknown statement.
+    fn edge(&mut self, mut stmt: Node<'_>, next: Option<Edge>, depth: usize) -> Option<Edge> {
+        if depth > 8 || stmt.has_error() {
+            return None;
+        }
+        if stmt.kind() == "else_clause"
+            || (stmt.kind() == "expression_statement" && self.lang == "rust")
+        {
+            stmt = single(stmt)?;
+        }
+        if let Some(body) = statements(stmt) {
+            if body.is_empty() || body.len() > 5 {
+                return None;
+            }
+            let mut continuation = next;
+            for child in body.into_iter().rev() {
+                continuation = Some(self.edge(child, continuation, depth + 1)?);
+            }
+            return continuation;
+        }
+        if matches!(stmt.kind(), "return_statement" | "return_expression") {
+            return self.returned(stmt).map(Edge::Return);
+        }
+        if !matches!(stmt.kind(), "if_statement" | "if_expression")
+            || stmt.child_by_field_name("initializer").is_some()
+        {
+            return None;
+        }
+        let line = self.start + stmt.start_position().row;
+        let condition = &self.code[stmt.child_by_field_name("condition")?.byte_range()];
+        if condition.len() > 256 || self.graph.end.checked_sub(line)? >= MAX_EXCERPT {
+            return None;
+        }
+        let children = argument_paths::children(stmt)?;
+        if children.iter().any(|n| n.kind() == "elif_clause") {
+            return None;
+        }
+        let yes = self.edge(
+            stmt.child_by_field_name("consequence")?,
+            next.clone(),
+            depth + 1,
+        )?;
+        let no = match stmt.child_by_field_name("alternative") {
+            Some(other) => self.edge(other, next, depth + 1)?,
+            None => next?,
+        };
+        if self.graph.tests.len() >= 4 || self.graph.tests.contains_key(&line) {
+            return None;
+        }
+        self.graph.tests.insert(
+            line,
+            Decision {
+                line,
+                condition: condition.into(),
+                when_true: yes,
+                when_false: no,
+            },
+        );
+        Some(Edge::Test { test: line })
+    }
+}
+
+fn extract(code: &str, source: &Source, span: &Definition) -> Option<Flow> {
     if span.start == 0
         || span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES
         || code.len() > MAX_REPAIR_SOURCE_BYTES
@@ -60,9 +205,8 @@ fn extract(code: &str, source: &Source, span: &Definition) -> Option<Tail> {
     {
         return None;
     }
-    // A project attribute macro may confuse the signature parser. Require
-    // an exact Code Graph definition and a fully parsed compound body.
-    let sites = symbols::index("c", code).ok()?;
+    let lang = graph_language(&source.path).ok()?;
+    let sites = symbols::index(lang, code).ok()?;
     let mut defs = sites
         .iter()
         .filter(|s| s.kind == Kind::Definition && s.name == source.symbol);
@@ -70,51 +214,73 @@ fn extract(code: &str, source: &Source, span: &Definition) -> Option<Tail> {
     if defs.next().is_some() || site.start != 1 || site.end != span.end - span.start + 1 {
         return None;
     }
-    let tree = parse_c(code)?;
-    let body = site.syntax_node(&tree)?.child_by_field_name("body")?;
-    let statements = argument_paths::children(body)?;
-    let (last, prior) = statements.split_last()?;
-    let fallthrough = returned(*last, code, span.start)?;
-    // Restrict this table to Boolean tails. Earlier returns can be
-    // expressions: preserve the syntax without evaluating their values.
-    fallthrough.value?;
-    let mut next = fallthrough.line;
-    let mut guards = Vec::new();
+    let tree = symbols::parser_for(lang).ok()?.parse(code, None)?;
+    let function = site.syntax_node(&tree)?;
+    // A declaration macro can confuse the signature parser. The exact
+    // indexed definition above and an error-free body are sufficient.
+    let body = function.child_by_field_name("body")?;
+    let nodes = statements(body)?;
+    let (last, prior) = nodes.split_last()?;
+    let end = span.start + last.end_position().row;
+    let mut builder = Builder {
+        code,
+        start: span.start,
+        lang,
+        graph: Flow {
+            tests: BTreeMap::new(),
+            end,
+        },
+    };
+    let mut entry = builder.edge(*last, None, 0)?;
+    if matches!(&entry,Edge::Return(exit) if exit.value.is_none()) {
+        return None;
+    }
     for stmt in prior.iter().rev().take(4) {
-        if stmt.kind() != "if_statement" || stmt.child_by_field_name("alternative").is_some() {
+        if !matches!(
+            stmt.kind(),
+            "if_statement" | "if_expression" | "expression_statement"
+        ) {
             break;
         }
-        let line = span.start + stmt.start_position().row;
-        if span.start + stmt.end_position().row >= next || fallthrough.line - line >= MAX_EXCERPT {
-            break;
-        }
-        let Some(exit) = returned(stmt.child_by_field_name("consequence")?, code, span.start)
-        else {
+        let mark = builder.graph.tests.keys().copied().collect::<BTreeSet<_>>();
+        let Some(Edge::Test { test }) = builder.edge(*stmt, Some(entry.clone()), 0) else {
+            builder.graph.tests.retain(|line, _| mark.contains(line));
             break;
         };
-        let condition = &code[stmt.child_by_field_name("condition")?.byte_range()];
-        if condition.len() > 256 {
-            break;
-        }
-        guards.push(Guard {
-            line,
-            condition: condition.into(),
-            when_true: exit,
-            when_false_next: next,
-        });
-        next = line;
+        entry = Edge::Test { test };
     }
-    guards.reverse();
-    (!guards.is_empty()).then_some(Tail {
-        guards,
-        fallthrough,
-    })
+    let Edge::Test { test } = entry else {
+        return None;
+    };
+    // An if/else may terminate on both arms before the trailing return.
+    // Drop unreachable suffixes rather than claiming an edge to them.
+    let mut work = vec![test];
+    let mut reachable = BTreeSet::new();
+    let mut last_line = 0;
+    while let Some(line) = work.pop() {
+        if !reachable.insert(line) {
+            continue;
+        }
+        let decision = builder.graph.tests.get(&line)?;
+        for successor in [&decision.when_true, &decision.when_false] {
+            match successor {
+                Edge::Test { test } => work.push(*test),
+                Edge::Return(exit) => last_line = last_line.max(exit.line),
+            }
+        }
+    }
+    builder
+        .graph
+        .tests
+        .retain(|line, _| reachable.contains(line));
+    builder.graph.end = last_line;
+    Some(builder.graph)
 }
 
 pub(super) fn context(raw: &str, code: &str, source: &Source, span: &Definition) -> Option<Value> {
     let tail = extract(code, source, span)?;
-    let start = tail.guards.first()?.line;
-    let end = tail.fallthrough.line;
+    let start = *tail.tests.keys().next()?;
+    let end = tail.end;
     if end <= source.end || start > source.end + MAX_EXCERPT {
         return None;
     }
@@ -125,7 +291,8 @@ pub(super) fn context(raw: &str, code: &str, source: &Source, span: &Definition)
         ..source.clone()
     };
     let lines = excerpt_from_text(raw, &range).ok()?;
-    let value = json!({"source":range,"kind":"body_range","code":lines,"return_edges":tail});
+    let value =
+        json!({"source":range,"kind":"body_range","code":lines,"return_edges":tail.evidence()});
     (compact(&value).ok()?.len() <= MAX_REVIEW_TAIL_BYTES).then_some(value)
 }
 
@@ -150,26 +317,23 @@ pub(in crate::code2book) fn conflict(
     }
     let hit = CLAIM.captures(text)?;
     let tail = extract(code, source, span)?;
-    let guard = tail.guards.last()?;
-    let end = &tail.fallthrough;
-    let taken = guard.when_true.value?;
-    let otherwise = end.value?;
-    if hit[1].parse::<usize>().ok()? != guard.line || taken == otherwise {
-        return None;
-    }
+    let line = hit[1].parse::<usize>().ok()?;
     let result = hit[2].parse::<bool>().ok()?;
     let excluded = hit[3].parse::<usize>().ok()?;
-    let actual = if result == otherwise {
-        end
-    } else {
-        &guard.when_true
-    };
-    if excluded != actual.line {
+    if tail.unique_exit(line, result)? != excluded {
         return None;
     }
+    let branch = tail.tests.get(&line)?;
+    let detail = match (&branch.when_true, &branch.when_false) {
+        (Edge::Return(yes), Edge::Return(no)) => format!(
+            "条件 {} 成立时第 {} 行返回 {}，否则第 {} 行返回 {}。",
+            branch.condition, yes.line, yes.value?, no.line, no.value?
+        ),
+        _ => format!("从此判断返回 {result} 的路径均经过第 {excluded} 行。"),
+    };
     Some(format!(
-        "固定版本 {}:{} 的条件 {} 成立时第 {} 行返回 {}，否则第 {} 行返回 {}。从该判断返回 {result} 与排除第 {excluded} 行矛盾",
-        source.path, guard.line, guard.condition, guard.when_true.line, taken, end.line, otherwise
+        "固定版本 {}:{line}，{detail}从该判断返回 {result} 与排除第 {excluded} 行矛盾",
+        source.path
     ))
 }
 
@@ -197,12 +361,10 @@ mod tests {
         assert_eq!(evidence["return_edges"]["fallthrough"]["line"], 15);
         let conditional = code.replace("if (!a) return true;", "if (!a) return b != 0;");
         let table = extract(&conditional, &source, &span).unwrap();
-        assert_eq!(
-            table.guards[0].when_true.expression.as_deref(),
-            Some("b != 0")
-        );
-        assert!(table.guards[0].when_true.value.is_none());
-        assert_eq!(table.guards[0].when_false_next, 12);
+        let guard = &table.evidence()["guards"][0];
+        assert_eq!(guard["when_true"]["expression"], "b != 0");
+        assert!(guard["when_true"]["value"].is_null());
+        assert_eq!(guard["when_false_next"], 12);
         let bad = "输入非零，12 行的判断（若条件不成立则返回 true，观察不到 15 行的返回路径）";
         assert!(
             conflict(code, &source, &span, bad)
@@ -226,5 +388,104 @@ mod tests {
         ] {
             assert!(conflict(&other, &source, &span, bad).is_none());
         }
+    }
+    #[test]
+    fn nested_exits_and_shared_continuations_across_grammars() {
+        let c =
+            "bool run(bool a, bool b) {\n if (a) {\n  if (b) return true;\n }\n return false;\n}";
+        let js = "function run(a, b) {\n if (a) {\n  if (b) return true;\n }\n return false;\n}";
+        for (path, code) in [
+            ("lib.c", c),
+            (
+                "macro.c",
+                "PROJECT_INLINE bool run(bool a, bool b) {\n if (a) {\n  if (b) return true;\n }\n return false;\n}",
+            ),
+            ("lib.cpp", c),
+            ("lib.js", js),
+            ("lib.ts", js),
+            ("lib.tsx", js),
+            (
+                "lib.go",
+                "func run(a, b bool) bool {\n if a {\n  if b { return true }\n }\n return false\n}",
+            ),
+            (
+                "lib.rs",
+                "fn run(a: bool, b: bool) -> bool {\n if a {\n  if b { return true; }\n }\n return false;\n}",
+            ),
+            (
+                "lib.py",
+                "def run(a, b):\n    if a:\n        if b: return True\n\n    return False",
+            ),
+        ] {
+            let span = Definition {
+                start: 1,
+                end: code.lines().count(),
+            };
+            let source = Source {
+                path: path.into(),
+                symbol: "run".into(),
+                start: 1,
+                end: 2,
+                definition: None,
+            };
+            let flow = extract(code, &source, &span).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(flow.unique_exit(2, true), Some(3), "{path}");
+            assert_eq!(flow.unique_exit(2, false), Some(5), "{path}");
+            assert_eq!(flow.unique_exit(3, false), Some(5), "{path}");
+            let evidence = exit_context(code, &source, &span).unwrap();
+            assert_eq!(evidence["return_edges"]["entry_test"], 2, "{path}");
+            assert_eq!(
+                evidence["return_edges"]["decisions"][0]["when_true"]["test"],
+                3
+            );
+            assert!(
+                conflict(
+                    code,
+                    &source,
+                    &span,
+                    "第 2 行条件成立则返回 true，观察不到第 3 行的返回"
+                )
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn competing_exits_and_unanalysed_arms_never_prove_a_unique_result() {
+        let code = "bool run(int x) {\n if (x > 0) {\n  if (x > 1) return true;\n  return false;\n } else {\n  return true;\n }\n}";
+        let span = Definition { start: 1, end: 8 };
+        let source = Source {
+            path: "test.c".into(),
+            symbol: "run".into(),
+            start: 1,
+            end: 2,
+            definition: None,
+        };
+        let graph = extract(code, &source, &span).unwrap();
+        assert_eq!(graph.unique_exit(2, true), None);
+        assert_eq!(graph.unique_exit(3, true), Some(3));
+        assert_eq!(graph.unique_exit(2, false), Some(4));
+        for other in [
+            "while (x) return true;",
+            "mutate();",
+            "goto done;",
+            "if (x > ) return true;",
+        ] {
+            assert!(
+                extract(
+                    &code.replace("if (x > 1) return true;", other),
+                    &source,
+                    &span
+                )
+                .is_none()
+            );
+        }
+        let dynamic = code.replace("return false;", "return compute(x);");
+        assert_eq!(
+            extract(&dynamic, &source, &span)
+                .unwrap()
+                .unique_exit(3, true),
+            None
+        );
     }
 }

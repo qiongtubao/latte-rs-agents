@@ -1,4 +1,4 @@
-//! Conservative facts for short C functions. An unsupported expression is
+//! Conservative facts for short functions. An unsupported expression is
 //! unknown, never evidence that a heading is wrong.
 use super::*;
 pub(super) mod branches;
@@ -52,8 +52,8 @@ pub(super) fn definition<'a>(
 // final return. Keep whole top-level statements and their pinned line numbers.
 // This describes lexical order, not reachability or the outcome of a call.
 pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
-    if graph_language(&source.path).ok()? != "c"
-        || span.start == 0
+    let lang = graph_language(&source.path).ok()?;
+    if span.start == 0
         || span.start > source.start
         || source.end >= span.end
         || span.end - span.start >= MAX_REPAIR_FUNCTION_LINES
@@ -70,8 +70,12 @@ pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Opt
         return None;
     }
     // Keep established cleanup and accounting evidence when both views fit.
-    cleanup_context(raw, &body, source, span)
-        .or_else(|| branches::context(raw, &body, source, span))
+    if lang == "c" {
+        if let Some(value) = cleanup_context(raw, &body, source, span) {
+            return Some(value);
+        }
+    }
+    branches::context(raw, &body, source, span)
 }
 
 fn cleanup_context(raw: &str, body: &str, source: &Source, span: &Definition) -> Option<Value> {
