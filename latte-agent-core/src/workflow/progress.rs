@@ -22,6 +22,27 @@ impl Ledger {
         self.0.get(stream).map_or(&[], Vec::as_slice)
     }
 
+    // A replacement truncates the persisted suffix. The original resume
+    // snapshot can still supply the next independent prose edit, but only
+    // after its predecessors have been accepted and its current check passes.
+    // The final batch must go through the full merge, never a unit receipt.
+    pub(super) fn checked_prose<T>(
+        &self,
+        index: usize,
+        count: usize,
+        digest: &[u8],
+        validate: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Option<(&BatchReceipt, T)> {
+        if index >= count.saturating_sub(1) {
+            return None;
+        }
+        let saved = self.get(&Stream::Draft).get(index)?;
+        if saved.digest != digest {
+            return None;
+        }
+        Some((saved, validate(&saved.response).ok()?))
+    }
+
     pub(super) fn accept(&mut self, stream: Stream, index: usize, receipt: BatchReceipt) {
         let prefix = self.0.entry(stream).or_default();
         if index <= prefix.len() {
@@ -195,5 +216,31 @@ impl<'a> Speakers<'a> {
     ) -> std::io::Result<()> {
         let response = serde_json::to_string(&(annotations, response))?;
         log.accept_unit(&self.stream, index, BatchReceipt { digest, response })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_independent_prose_after_replacing_a_stale_middle_batch() {
+        let mut original = Ledger::default();
+        let mut restored = Ledger::default();
+        for index in 0..4 {
+            let receipt = BatchReceipt { digest: vec![index as u8], response: index.to_string() };
+            original.accept(Stream::Draft, index, receipt.clone());
+            restored.accept(Stream::Draft, index, receipt);
+        }
+        let check = |text: &str| text.parse::<usize>().map_err(|e| e.to_string());
+        assert!(original.checked_prose(1, 4, &[9], check).is_none());
+        restored.accept(Stream::Draft, 1, BatchReceipt { digest: vec![9], response: "new".into() });
+        assert_eq!(restored.get(&Stream::Draft).len(), 2);
+        assert!(original.checked_prose(2, 4, &[2], |_| Err::<(), _>("invalid".into())).is_none());
+        let (receipt, rows) = original.checked_prose(2, 4, &[2], check).unwrap();
+        assert_eq!(rows, 2);
+        restored.accept(Stream::Draft, 2, receipt.clone());
+        assert_eq!(restored.get(&Stream::Draft).len(), 3);
+        assert!(original.checked_prose(3, 4, &[3], check).is_none());
     }
 }

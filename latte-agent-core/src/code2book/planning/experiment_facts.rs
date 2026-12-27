@@ -399,19 +399,37 @@ mod tests {
                 .check(cwd, &draft, &changed, &edit, &inv, None)
                 .is_ok()
         );
-        let extra = r#"{"$supplemental":{}}"#;
+        let extra =
+            json!({"$supplemental":{"write":[]}, "$supplement_version":outline_version(&draft),
+            "write":{"note":"only the second article changed"}})
+            .to_string();
         let enriched = repair
-            .prose_batches(cwd, &draft, &raw, Some(extra), &inv)
+            .prose_batches(cwd, &draft, &raw, Some(&extra), &inv)
             .unwrap();
         assert_eq!(first.prompt, enriched[0].prompt);
-        assert_ne!(saved, digest(&enriched[0]));
+        assert_eq!(saved, digest(&enriched[0]));
+        assert_ne!(digest(&batches[1]), digest(&enriched[1]));
+        first
+            .check(cwd, &draft, &raw, &edit, &inv, Some(&extra))
+            .unwrap();
+        let local = r#"{"$supplemental":{"read":[]}}"#;
+        let scoped = repair
+            .prose_batches(cwd, &draft, &raw, Some(local), &inv)
+            .unwrap();
+        assert_eq!(first.prompt, scoped[0].prompt);
+        assert_ne!(saved, digest(&scoped[0]));
+        assert_eq!(digest(&batches[1]), digest(&scoped[1]));
         assert!(
             first
-                .check(cwd, &draft, &raw, &edit, &inv, Some(extra))
+                .check(cwd, &draft, &raw, &edit, &inv, Some(local))
                 .unwrap_err()
                 .contains("证据已变化")
         );
         let mut updated = inv.clone();
+        updated.0.insert("write".into(), vec![]);
+        first
+            .check(cwd, &draft, &raw, &edit, &updated, None)
+            .unwrap();
         updated.0.insert("read".into(), vec![]);
         assert!(
             first

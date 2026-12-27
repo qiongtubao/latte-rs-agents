@@ -19,7 +19,7 @@ pub(super) fn prose_slot(field: &str) -> Option<&'static str> {
 // different snapshots cannot authorize the same saved response.
 fn binding(parts: &[&[u8]]) -> Vec<u8> {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    hash.update(b"code2book/prose/v1");
+    hash.update(b"code2book/prose/v2");
     for part in parts {
         hash.update(&(part.len() as u64).to_be_bytes());
         hash.update(part);
@@ -27,17 +27,31 @@ fn binding(parts: &[&[u8]]) -> Vec<u8> {
     hash.finish().as_ref().to_vec()
 }
 
-fn evidence_binding(
-    survey: &str,
-    inventory: &EvidenceInventory,
-    evidence: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let inventory = compact(inventory)?;
-    let mut parts = vec![survey.as_bytes(), inventory.as_bytes()];
-    if let Some(raw) = evidence {
-        parts.push(raw.as_bytes());
+// Keep the full survey (including pinned revision and routing) global.
+// Article evidence and supplemental permissions are keyed by article. The
+// final apply still validates the entire current inventory and all siblings.
+struct EvidenceBasis {
+    survey: Vec<u8>,
+    entries: BTreeMap<String, Value>,
+}
+
+impl EvidenceBasis {
+    fn new(survey: &str, evidence: Option<&str>) -> Result<Self, String> {
+        Ok(Self {
+            survey: outline_version(survey),
+            entries: evidence.map(decode).transpose()?.unwrap_or_default(),
+        })
     }
-    Ok(binding(&parts))
+
+    fn for_keys(&self, inventory: &EvidenceInventory, keys: &[String]) -> Result<Vec<u8>, String> {
+        let scoped = keys.iter().map(|key| {
+            let extra = self.entries.get("$supplemental")
+                .and_then(|items| items.get(key.as_str()))
+                .map(|value| (value, self.entries.get("$supplement_version")));
+            (key, inventory.0.get(key), self.entries.get(key), extra)
+        }).collect::<Vec<_>>();
+        Ok(binding(&[&self.survey, compact(&scoped)?.as_bytes()]))
+    }
 }
 
 pub(crate) struct ProseBatch {
@@ -202,12 +216,13 @@ impl OutlineReview {
         if order.len() != keys.len() {
             return Err("审阅文章与原稿不一致".into());
         }
-        let evidence_id = evidence_binding(survey, inventory, evidence)?;
+        let basis = EvidenceBasis::new(survey, evidence)?;
         // Includes the exact draft base and findings deferred to sibling batches.
-        let review_id = outline_version(&compact(self)?);
+        let record = compact(self)?;
+        let review_id = outline_version(&record);
         let mut batches = vec![];
         for group in order.chunks(if nested { 1 } else { 3 }) {
-            let mut review: OutlineReview = decode(&compact(self)?)?;
+            let mut review: OutlineReview = decode(&record)?;
             review.articles = Some(group.to_vec());
             let (local, deferred) = review.issues.into_iter().partition(|i| {
                 group.iter().any(|key| i.target.starts_with(&format!("articles.{key}.")))
@@ -250,7 +265,7 @@ impl OutlineReview {
                 .map(|a| a.key.clone())
                 .collect();
             batches.push(ProseBatch {
-                evidence_id: evidence_id.clone(),
+                evidence_id: basis.for_keys(inventory, group)?,
                 review_id: review_id.clone(),
                 slots: slots.clone(),
                 can_add_contrast,
@@ -397,7 +412,7 @@ impl ProseBatch {
         inventory: &EvidenceInventory,
         evidence: Option<&str>,
     ) -> Result<Vec<Value>, String> {
-        if evidence_binding(survey, inventory, evidence)? != self.evidence_id {
+        if EvidenceBasis::new(survey, evidence)?.for_keys(inventory, &self.keys)? != self.evidence_id {
             return Err("修订任务的源码或审阅证据已变化，请重新生成本批任务".into());
         }
         let rows = self.rows(raw)?;

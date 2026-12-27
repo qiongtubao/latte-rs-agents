@@ -17406,10 +17406,10 @@ async fn run_workflow_serial(
                     let draft = prior_outline.unwrap();
                     draft_digest = prose[batch_index].receipt_digest(&clean_prompt);
                     if let Some(state) = batch_resume {
-                        for saved in state.units.get(&UnitStream::Draft) {
-                            if saved.digest != draft_digest || batch_index + 1 >= prose.len() { break; }
-                            let Ok(rows) = prose[batch_index].check(&ctx.cwd, draft, survey, &saved.response,
-                                &book_evidence, vars.get("outline_evidence").map(String::as_str)) else { break };
+                        while let Some((_, rows)) = state.units.checked_prose(batch_index, prose.len(), &draft_digest, |raw| {
+                            prose[batch_index].check(&ctx.cwd, draft, survey, raw, &book_evidence,
+                                vars.get("outline_evidence").map(String::as_str))
+                        }) {
                             prose_rows.extend(rows);
                             batch_index += 1;
                             clean_prompt = prose[batch_index].prompt.clone();
@@ -18496,16 +18496,30 @@ async fn run_workflow_serial(
                                 Ok(rows) => rows,
                                 Err(e) => return WfOutcome::speaker_failed(&step.id, &speaker, e),
                             };
-                            if let Some(next) = prose.get(batch_index + 1) {
+                            if batch_index + 1 < prose.len() {
                                 save_progress!(ckpt.accept_unit(&UnitStream::Draft, batch_index,
                                     BatchReceipt { digest: draft_digest, response }));
                                 prose_rows.extend(rows);
                                 batch_index += 1;
                                 clock.advance_batch();
                                 attempt = 0;
+                                // All prose edits target the same immutable draft. Rebuild
+                                // the prefix in order, even after a prior batch needed a retry.
+                                let next = loop {
+                                    let next = &prose[batch_index];
+                                    draft_digest = next.receipt_digest(&next.prompt);
+                                    let Some((saved, checked)) = batch_resume.and_then(|state| {
+                                        state.units.checked_prose(batch_index, prose.len(), &draft_digest, |raw| {
+                                            next.check(&ctx.cwd, draft, survey, raw, &book_evidence,
+                                                vars.get("outline_evidence").map(String::as_str))
+                                        })
+                                    }) else { break next };
+                                    save_progress!(ckpt.accept_unit(&UnitStream::Draft, batch_index, saved.clone()));
+                                    prose_rows.extend(checked);
+                                    batch_index += 1;
+                                };
                                 full_prompt = next.prompt.clone();
                                 prompt = full_prompt.clone();
-                                draft_digest = next.receipt_digest(&prompt);
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!("已核验 {} 篇修订，继续修订 {}", prose_rows.len(), next.keys.join(", ")),
                                 });
