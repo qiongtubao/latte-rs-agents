@@ -351,7 +351,7 @@ impl<'a> ArticleContract<'a> {
         } else if facts.contains_key("local_call_context") {
             evidence.insert("terms", vec!["local_call_context"]);
         }
-        for key in ["primary_request", "sample_selection", "branch_prediction"] {
+        for key in ["primary_request", "sample_selection", "branch_prediction", "prerequisite_calls", "boundary_cases"] {
             if facts.contains_key(key) {
                 for field in ["introduction", "explanation", "recap", "example_reason"] {
                     evidence.entry(field).or_default().push(key);
@@ -385,7 +385,7 @@ impl<'a> ArticleContract<'a> {
                 evidence.insert("example_result", result);
             }
             if boundary::primary(m).is_some() {
-                for field in ["example_input", "example_result", "example_reason"] {
+                for field in ["example_input", "example_result"] {
                     evidence.entry(field).or_default().push("boundary_cases");
                 }
             }

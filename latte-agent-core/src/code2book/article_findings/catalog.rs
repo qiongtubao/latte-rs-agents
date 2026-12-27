@@ -292,8 +292,10 @@ fn entries(m: &Value) -> Vec<Entry> {
             }
         }
     }
-    if m["branch_prediction"].is_object() {
-        add("branch_prediction", "branch_prediction".into(), &m["branch_prediction"]);
+    for key in ["branch_prediction", "boundary_cases"] {
+        if m[key].is_object() {
+            add(key, key.into(), &m[key]);
+        }
     }
     for key in ["boundary", "result_bound", "left", "right"] {
         let item = &m["calculation_evidence"][key];
@@ -310,6 +312,8 @@ fn entries(m: &Value) -> Vec<Entry> {
         "field_evidence",
         "calculation_steps",
         "supporting_evidence",
+        "prerequisite_calls",
+        "upstream_sources",
     ] {
         for (i, item) in m[key].as_array().into_iter().flatten().take(8).enumerate() {
             if item.is_object() {
