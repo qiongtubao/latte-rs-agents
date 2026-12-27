@@ -141,6 +141,17 @@ enum FrontierPolicy {
     WholeDefinitions,
     PointerStores,
     ForwardingPaths,
+    ResultPaths,
+}
+
+impl FrontierPolicy {
+    fn follows_calls(self) -> bool {
+        matches!(self, Self::ForwardingPaths | Self::ResultPaths)
+    }
+
+    fn includes_stores(self) -> bool {
+        matches!(self, Self::PointerStores) || self.follows_calls()
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -939,7 +950,7 @@ pub(super) fn history(cwd: &Path, revision: &str, parent: Option<&str>) -> Resul
             .ok_or_else(|| format!("大纲 {id} 缺少完整索引或没有待展开函数"))?;
         // Explicit continuation can also revisit old books that had no
         // remaining branch candidates before forwarding was supported.
-        let revisit = !matches!(scope.frontier_policy, Some(FrontierPolicy::ForwardingPaths))
+        let revisit = !scope.frontier_policy.is_some_and(FrontierPolicy::follows_calls)
             && scope.deferred_calls.iter().any(|d| d.reason == "non_branching");
         if !revisit && scope.pending_definitions.is_empty() {
             return Err(format!("大纲 {id} 没有待展开函数"));
@@ -1126,7 +1137,7 @@ pub(super) fn discover(
         route.groups.clear();
     }
     if !route.operation.is_empty() || route.volume.is_some() {
-        route.frontier_policy = Some(FrontierPolicy::ForwardingPaths);
+        route.frontier_policy = Some(FrontierPolicy::ResultPaths);
         let pinned = operation::expand(&mut route, &nodes, &by_name, &mut sources, &mut connections)?;
         if route.volume.is_some() && !route.operation.iter().any(|l| l.has_result()) {
             return Err("本轮未找到能完整容纳且覆盖返回路径的续卷，未生成新大纲".into());
@@ -4096,10 +4107,56 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines))
         let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
         let survey: Survey = decode(&raw).unwrap();
         let scope = SourceScope::from_survey(&survey).unwrap();
-        assert_eq!(scope.later_starts, [scope.followup_start.unwrap() + 7]);
+        // The returned value (choose) precedes the predicate (big), and
+        // all seven lessons of big remain together before the next wave.
+        let first = scope.followup_start.unwrap();
+        assert_eq!(scope.later_starts, [first + 8]);
         assert!(scope.pending_definitions.is_empty());
         let bp = blueprint::compile(cwd, &survey).unwrap();
-        assert_eq!(bp.rows.iter().filter(|r| r["source"]["symbol"] == "big").count(), 7);
+        let names = bp.rows.iter().filter(|r| r["record"] == "article").skip(first)
+            .map(|r| r["source"]["symbol"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names, ["choose", "big", "big", "big", "big", "big", "big", "big", "audit"]);
+    }
+
+    #[test]
+    fn result_behind_a_wrapper_survives_a_full_queue_of_setup_calls() {
+        let dir = fixture();
+        let cwd = dir.path();
+        let mut code = String::new();
+        let mut setup = String::new();
+        for n in 0..MAX_BOOK_ARTICLES {
+            code.push_str(&format!("void init{n}(int *p) {{ *p = {n}; }}\n"));
+            setup.push_str(&format!("init{n}(&x); "));
+        }
+        code.push_str(&format!(r#"
+int lookup(int x) {{ if (x > 0) return x; return -1; }}
+int relay(int x) {{ return lookup(x); }}
+int inner(int x) {{
+    if (x) {{ {setup} }}
+    int value = relay(x);
+    return value;
+}}
+int worker(int x) {{ if (x) return inner(x); return 0; }}
+int recover(int x) {{ return worker(x); }}
+int route(int x, int (*fallback)(int)) {{
+    if (x < 0) return fallback(x);
+    return x;
+}}
+int serve(int x) {{ return route(x, &recover); }}"#));
+        std::fs::write(cwd.join("lib.c"), code).unwrap();
+        git(cwd, &["add", "lib.c"]).unwrap();
+        git(cwd, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Pin result queue", "--", "lib.c"]).unwrap();
+        let raw = survey_pinned(cwd, "paths=lib.c").unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        assert_eq!(scope.frontier_stop, Some(FrontierStop::EditionFull));
+        let bp = blueprint::compile(cwd, &survey).unwrap();
+        let first = bp.rows.iter().filter(|r| r["record"] == "article")
+            .nth(scope.followup_start.unwrap()).unwrap();
+        assert_eq!(first["source"]["symbol"], "lookup");
+        assert_eq!(first["supporting_sources"][0]["symbol"], "relay");
+        assert!(scope.pending_definitions.iter().any(|d| d.symbol.starts_with("init")));
     }
 
     #[test]
@@ -4230,6 +4287,45 @@ int serve(int x) { return route(x, &recover); }"#;
         assert!(!scope.can_continue());
     }
 
+    // Exercise the real record decoder and fixed plan without model prose.
+    fn operation_fixture(cwd: &Path, raw: &str, survey: &Survey) -> Outline {
+        let bp = blueprint::compile(cwd, survey).unwrap();
+        let (_, decoder) = records::graph_planner(cwd, raw).unwrap();
+        let copy = bp.rows.iter().skip(1).enumerate()
+            .filter(|(_, row)| row.get("title").is_none())
+            .map(|(i, row)| {
+                let key = row.get("key").and_then(Value::as_str).unwrap_or("part");
+                json!({"record":key, "title":format!("检查第{i}步"), "text":format!("第{i}步观察什么？")})
+            }).collect::<Vec<_>>();
+        let value = decoder(&copy).unwrap();
+        let mut outline: Outline = decode(&value["_outline_plan"]["outline"].to_string()).unwrap();
+        for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
+            a.coverage = Some(serde_json::from_value(json!({
+                "stages":value["_outline_plan"]["stages"][&a.key],
+                "condition":"输入一个整数", "observe":"核对返回值"
+            })).unwrap());
+        }
+        operation::validate(survey, &outline).unwrap();
+        outline
+    }
+
+    #[test]
+    #[ignore = "requires a pinned Git checkout supplied in LATTE_SURVEY_REPO"]
+    fn inspect_pinned_operation() {
+        let cwd = std::path::PathBuf::from(std::env::var_os("LATTE_SURVEY_REPO").unwrap());
+        let topic = std::env::var("LATTE_SURVEY_TOPIC").unwrap_or_default();
+        let raw = survey_pinned(&cwd, &topic).unwrap();
+        let survey: Survey = decode(&raw).unwrap();
+        let scope = SourceScope::from_survey(&survey).unwrap();
+        let outline = operation_fixture(&cwd, &raw, &survey);
+        println!("scope: {} {:?}", outline_articles(&outline).count(), scope.frontier_stop);
+        for a in outline_articles(&outline) {
+            println!("{} {} {}..{}", a.key, a.source.symbol, a.source.start, a.source.end);
+        }
+        println!("pending: {:?}", scope.pending_definitions.iter().map(|p| &p.symbol).collect::<Vec<_>>());
+        assert_eq!(raw, survey_pinned(&cwd, &topic).unwrap());
+    }
+
     #[test]
     fn deep_chain_stops_at_edition_limit_and_preserves_the_next_call() {
         let dir = fixture();
@@ -4268,22 +4364,7 @@ int serve(int x) { return route(x, &recover); }"#);
 
         let save = |raw: &str, id: &str| {
             let survey: Survey = decode(raw).unwrap();
-            let bp = blueprint::compile(cwd, &survey).unwrap();
-            let (_, decoder) = records::graph_planner(cwd, raw).unwrap();
-            let copy = bp.rows.iter().skip(1).enumerate()
-                .filter(|(_, row)| row.get("title").is_none())
-                .map(|(i, row)| {
-                    let key = row.get("key").and_then(Value::as_str).unwrap_or("part");
-                    json!({"record":key, "title":format!("检查第{i}步"), "text":format!("第{i}步观察什么？")})
-                }).collect::<Vec<_>>();
-            let value = decoder(&copy).unwrap();
-            let mut outline: Outline = decode(&value["_outline_plan"]["outline"].to_string()).unwrap();
-            for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
-                a.coverage = Some(serde_json::from_value(json!({
-                    "stages":value["_outline_plan"]["stages"][&a.key],
-                    "condition":"输入一个整数", "observe":"核对返回值"
-                })).unwrap());
-            }
+            let outline = operation_fixture(cwd, raw, &survey);
             let book = Book {
                 source_scope: SourceScope::from_survey(&survey),
                 schema_version: SCHEMA, revision: survey.revision, format: survey.format,

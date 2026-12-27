@@ -355,10 +355,10 @@ pub(super) fn advance(
     }
     // Older policies discarded non-branching targets. Revisit only
     // replayed edges, never an edge supplied by the saved model output.
-    if !matches!(
-        route.frontier_policy,
-        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
-    ) {
+    if !route
+        .frontier_policy
+        .is_some_and(FrontierPolicy::includes_stores)
+    {
         route.legacy_calls.extend(
             route
                 .deferred_calls
@@ -367,7 +367,10 @@ pub(super) fn advance(
                 .cloned(),
         );
     }
-    if !matches!(route.frontier_policy, Some(FrontierPolicy::ForwardingPaths)) {
+    if !route
+        .frontier_policy
+        .is_some_and(FrontierPolicy::follows_calls)
+    {
         route.layouts.legacy.extend(
             route
                 .deferred_calls
@@ -429,10 +432,10 @@ fn pending(route: &Route, nodes: &[Node], by_name: &BTreeMap<&str, Vec<usize>>) 
                         .as_ref()
                         .map(|p| p.via.clone())
                         .unwrap_or_default(),
-                    state_only: matches!(
-                        route.frontier_policy,
-                        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
-                    ) && route.layouts.stores.contains_key(&index),
+                    state_only: route
+                        .frontier_policy
+                        .is_some_and(FrontierPolicy::includes_stores)
+                        && route.layouts.stores.contains_key(&index),
                 },
             )
         });
@@ -472,7 +475,7 @@ struct Frontier {
     inspected: BTreeSet<usize>,
     rejected: BTreeMap<usize, &'static str>,
     // Per pinned survey. Never reuse sites across revisions.
-    values: BTreeMap<String, BTreeSet<(usize, String)>>,
+    values: BTreeMap<String, ValueSites>,
 }
 
 const MAX_FRONTIER_PROBES: usize = 2 * MAX_PROBES;
@@ -528,12 +531,18 @@ fn append_definition(
 
 // Rank calls by how their result is used. A frequently called logging
 // helper must not displace a value that actually drives control flow.
+#[derive(Default)]
+struct ValueSites {
+    used: BTreeSet<(usize, String)>,
+    results: BTreeSet<(usize, String)>,
+}
+
 fn value_calls(
     frontier: &mut Frontier,
     route: &Route,
     sources: &mut index::Sources<'_>,
-) -> BTreeSet<String> {
-    let mut used = BTreeSet::new();
+) -> BTreeMap<String, bool> {
+    let mut used = BTreeMap::new();
     for call in &route.deferred_calls {
         if !matches!(call.reason.as_str(), "budget" | "depth") {
             continue;
@@ -546,21 +555,32 @@ fn value_calls(
             .values
             .entry(path.clone())
             .or_insert_with(|| value_sites(path, sources).unwrap_or_default());
-        if sites.contains(&(call.line, call.callee.clone())) {
-            used.insert(call.target().to_owned());
+        let key = (call.line, call.callee.clone());
+        if sites.used.contains(&key) {
+            let result = sites.results.contains(&key);
+            *used.entry(call.target().to_owned()).or_insert(false) |= result;
         }
     }
     used
 }
 
-fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<(usize, String)>> {
+fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<ValueSites> {
     let raw = sources.get(path)?;
     let lang = graph_language(path).ok()?;
     let tree = symbols::parser_for(lang).ok()?.parse(raw, None)?;
     let sites = symbols::index(lang, raw).ok()?;
-    let mut used = BTreeSet::new();
+    let outputs = sites
+        .iter()
+        .filter(|s| s.kind == Kind::Definition)
+        .filter_map(|s| s.syntax_node(&tree))
+        .flat_map(|function| result_sites(function, raw))
+        .collect::<BTreeSet<_>>();
+    let mut used = ValueSites::default();
     for site in sites.iter().filter(|s| s.kind == Kind::Call) {
-        let mut cursor = site.syntax_node(&tree).and_then(|n| n.parent());
+        let Some(call) = site.syntax_node(&tree) else {
+            continue;
+        };
+        let mut cursor = call.parent();
         while let Some(node) = cursor {
             match node.kind() {
                 "assignment_expression"
@@ -569,7 +589,11 @@ fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<
                 | "if_statement"
                 | "switch_statement"
                 | "conditional_expression" => {
-                    used.insert((site.start, site.name.clone()));
+                    let key = (site.start, site.name.clone());
+                    if outputs.contains(&call.start_byte()) {
+                        used.results.insert(key.clone());
+                    }
+                    used.used.insert(key);
                     break;
                 }
                 "expression_statement" | "compound_statement" | "function_definition" => break,
@@ -578,6 +602,64 @@ fn value_sites(path: &str, sources: &mut index::Sources<'_>) -> Option<BTreeSet<
         }
     }
     Some(used)
+}
+
+// Rank direct uses of a result before setup helpers. This is a syntactic
+// hint, not proof of data flow. Walk each function once in reverse source
+// order so repeated alternative assignments can share one output site.
+fn result_sites(function: tree_sitter::Node<'_>, raw: &str) -> BTreeSet<usize> {
+    let mut result = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+    let mut stack = vec![function];
+    while let Some(node) = stack.pop() {
+        let field = |key| node.child_by_field_name(key);
+        let mut cursor = node.walk();
+        match node.kind() {
+            "function_definition" if node != function => continue,
+            "return_statement" => {
+                if let Some(value) = node.named_children(&mut cursor).find(|n| !n.is_extra()) {
+                    match value.kind() {
+                        "call_expression" => {
+                            result.insert(value.start_byte());
+                        }
+                        "identifier" => {
+                            outputs.insert(&raw[value.byte_range()]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assignment_expression" | "init_declarator" => {
+                let (left, right) = if node.kind() == "assignment_expression" {
+                    (field("left"), field("right"))
+                } else {
+                    (field("declarator"), field("value"))
+                };
+                if let (Some(mut lhs), Some(rhs)) = (left, right) {
+                    while lhs.kind() == "pointer_declarator" {
+                        let Some(inner) = lhs.child_by_field_name("declarator") else {
+                            break;
+                        };
+                        lhs = inner;
+                    }
+                    let store = lhs.kind() == "pointer_expression";
+                    if store && rhs.kind() == "identifier" {
+                        outputs.insert(&raw[rhs.byte_range()]);
+                    }
+                    if rhs.kind() == "call_expression"
+                        && (store
+                            || (lhs.kind() == "identifier"
+                                && outputs.contains(&raw[lhs.byte_range()])))
+                    {
+                        result.insert(rhs.start_byte());
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    result
 }
 
 // A survey is pinned to one revision and one node table. Parse each
@@ -784,10 +866,9 @@ fn classify(
     by_name: &BTreeMap<&str, Vec<usize>>,
     sources: &mut index::Sources<'_>,
 ) -> Result<(), String> {
-    let include_stores = matches!(
-        route.frontier_policy,
-        Some(FrontierPolicy::PointerStores | FrontierPolicy::ForwardingPaths)
-    );
+    let include_stores = route
+        .frontier_policy
+        .is_some_and(FrontierPolicy::includes_stores);
     let current = route.deferred_calls.len();
     if include_stores {
         route.deferred_calls.append(&mut route.legacy_calls);
@@ -831,7 +912,9 @@ fn classify(
             }));
     }
     if route.skipped_files == 0
-        && matches!(route.frontier_policy, Some(FrontierPolicy::ForwardingPaths))
+        && route
+            .frontier_policy
+            .is_some_and(FrontierPolicy::follows_calls)
     {
         follow_paths(route, nodes, by_name, sources)?;
     }
@@ -861,18 +944,20 @@ fn schedule_followup(
         return Vec::new();
     }
     let used = value_calls(frontier, route, sources);
+    let result_policy = matches!(route.frontier_policy, Some(FrontierPolicy::ResultPaths));
     queue.sort_by_key(|target| {
         let local =
             owners(route).any(|l| target.callers.contains(&l.key) && l.source.path == target.path);
+        let result = used.get(&target.symbol) == Some(&true);
         (
-            // The first continuation chapter must establish a branch.
-            // Then give previously overlooked stores a bounded wave.
+            // Preserve the saved admission order when replaying old volumes.
+            result_policy && !result,
             if start == 0 {
                 target.state_only
             } else {
                 !target.state_only
             },
-            !used.contains(&target.symbol),
+            !used.contains_key(&target.symbol),
             !local,
             // Short adapters can already be cited at their call site.
             target.end - target.start < SHORT_BODY_LINES,
@@ -1478,6 +1563,24 @@ fn validate_lessons(lessons: &[Lesson], outline: &Outline) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_rank_tracks_direct_calls_but_not_nested_arguments_or_other_locals() {
+        let raw = r#"int f(int *out, int x) {
+            int aux = prepare(x);
+            int ret = pick(aux);
+            if (x) ret = alternate(x);
+            *out = ret;
+            if (x) return wrap(helper(x));
+            int last = final_value(x);
+            return last;
+        }"#;
+        let tree = symbols::parser_for("c").unwrap().parse(raw, None).unwrap();
+        let sites = result_sites(tree.root_node().named_child(0).unwrap(), raw);
+        let expected =
+            ["pick(", "alternate(", "wrap(", "final_value("].map(|name| raw.find(name).unwrap());
+        assert_eq!(sites, BTreeSet::from(expected));
+    }
 
     #[test]
     fn only_a_pinned_diagnostic_can_omit_its_escaped_line_ending() {
