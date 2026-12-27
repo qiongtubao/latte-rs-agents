@@ -323,6 +323,9 @@ pub(super) fn local_material(payload: &Value) -> Value {
     if let Some(fields) = local.as_object_mut() {
         fields.remove("_write_inputs");
         fields.remove("_article_base");
+        // Revalidated on every submission. A new lower bound alone must not
+        // invalidate unrelated examples, notes or body text.
+        fields.remove("reachable_functions");
         if let Some(contract) = fields
             .get_mut("article_contract")
             .and_then(Value::as_object_mut)
@@ -1621,6 +1624,20 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         }
         raw["supporting_evidence"] = json!([]);
         assert!(start(&raw).pending().contains(&42));
+    }
+
+    #[test]
+    fn function_scope_rechecks_old_text_without_invalidating_sibling_blocks() {
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        let local = local_material(&payload);
+        payload["reachable_functions"] = json!(["start", "parse", "read"]);
+        assert_eq!(local_material(&payload), local);
+        let m: Material = serde_json::from_value(payload).unwrap();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        assert!(article_contract::check_submission(&draft, &m).is_ok());
+        draft.introduction = "本篇以一份只有两个函数的程序为例。".into();
+        assert!(article_contract::check_submission(&draft, &m).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub(super) mod boolean;
 mod copies;
 use copies::Forward;
 mod linkage;
+pub(super) mod scope;
 mod values;
 pub(super) mod references;
 use tree_sitter::{Node, Tree};

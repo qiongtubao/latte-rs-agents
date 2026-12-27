@@ -3682,6 +3682,8 @@ struct Material {
     // Keep derived context out of the legacy material approval digest.
     #[serde(skip)]
     callers: Vec<call_facts::Caller>,
+    #[serde(default, skip_serializing)]
+    reachable_functions: Vec<String>,
     // Same-file ancestors are not direct callers. Rebuild before validation
     // and export, without changing historical material signatures.
     #[serde(default, skip_serializing)]
@@ -6316,6 +6318,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.shared_writes = shared.writes;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
+    m.reachable_functions = argument_paths::scope::reachable(
+        cwd, &book.revision, &article.source, &raw, outline_articles(&book.outline).map(|a| &a.source),
+    ).unwrap_or_default();
     // Rebuild for both authoring and export, never trust saved model text.
     if let Some(reason) = planning::Prediction::title_conflict(&article.source, &article.title, || Some(&raw)) {
         return Err(format!("文章 {} 的 title：{reason}", article.key));
@@ -6343,6 +6348,7 @@ fn article_material(
         .collect();
     Ok(Material {
         callers: Vec::new(),
+        reachable_functions: Vec::new(),
         argument_paths: None,
         branch_prediction: None,
         calculation_origins: None,
@@ -7113,6 +7119,10 @@ fn prepare_article(
         payload[key] = value;
     }
     payload["_write_inputs"] = json!(inputs);
+    // Validation-only evidence. Recheck old drafts without expiring unrelated approvals.
+    if !material.reachable_functions.is_empty() {
+        payload["reachable_functions"] = json!(material.reachable_functions);
+    }
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
     Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))
 }
