@@ -351,7 +351,7 @@ pub(in crate::code2book) fn include_returns(cwd: &Path, m: &mut Material) {
 mod outcome;
 use outcome::ReturnedOutput;
 pub(in crate::code2book) use outcome::{
-    failure_term, ordered_term, output_term, qualify_output, verified_output,
+    operation_terms, ordered_term, output_term, qualify_output, verified_output,
 };
 
 pub(super) fn note(chain: &[Hop]) -> Option<String> {

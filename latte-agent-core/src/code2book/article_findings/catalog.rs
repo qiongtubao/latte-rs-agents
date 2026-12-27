@@ -456,6 +456,54 @@ mod tests {
     }
 
     #[test]
+    fn qualified_operation_terms_require_corresponding_output_evidence() {
+        let mut raw = output_material();
+        raw["question"] = json!("load_cached 返回后，如何用 cached_ready 判断加载是否成功？");
+        raw["coverage"]["observe"] = json!("记录加载后的 cached_ready，失败时检查是否返回 NULL。");
+        raw["code"] = json!([
+            "value = load_cached(&cached_ready);",
+            "if (cached_ready == false) return NULL;"
+        ]);
+        let d = &mut raw["calculation_steps"][0]["definition"]["decisions"][0];
+        d["flag"] = json!("cached_ready");
+        d["callee"] = json!("load_cached");
+        let chain = &mut d["assignment"]["null_exit"];
+        chain[0]["symbol"] = json!("load_cached");
+        chain[1]["other_exits"] = json!([
+            {"line":8,"value":true,"returned":9,"result":"item"},
+            {"line":10,"value":false,"returned":10,"result":"NULL"},
+            {"line":11,"value":true,"returned":11,"result":"other"}
+        ]);
+        let m: Material = decode(&raw.to_string()).unwrap();
+        let generated = article_batches::GeneratedTerms::derive_for(&m).unwrap();
+        let flag = generated.definition("cached_ready").unwrap();
+        for part in [
+            "第 8 行写入 true 后返回 item",
+            "第 11 行写入 true 后返回 other",
+            "第 10、12 行写入 false 后返回 NULL",
+        ] {
+            assert!(flag.contains(part), "{flag}");
+        }
+        let label = "加载（cached 路径）";
+        let meaning = generated.definition(label).unwrap();
+        assert!(meaning.contains("read_data") && meaning.contains("反映后一次调用的结果"));
+        assert_eq!(generated.definition("加载（load_cached）"), Some(meaning));
+        assert!(generated_calculation(&raw, &format!("terms.{label}")).is_some());
+        for other in [
+            "加载",
+            "加载（cache 路径）",
+            "读取（cached 路径）",
+            "加载（other）",
+        ] {
+            assert!(generated.definition(other).is_none());
+        }
+        raw["question"] = json!("load_cached 返回后，如何用 ready 判断加载是否成功？");
+        raw["coverage"]["observe"] = json!("记录加载后的 ready，失败时检查是否返回 NULL。");
+        raw["calculation_steps"][0]["definition"]["decisions"][0]["flag"] = json!("ready");
+        assert!(generated_calculation(&raw, &format!("terms.{label}")).is_none());
+    }
+
+    #[test]
     fn failure_label_requires_both_observation_and_verified_false_exit() {
         let mut m = output_material();
         m["question"] = json!("load 返回后，如何用 ready 判断加载是否成功？");

@@ -403,8 +403,9 @@ impl GeneratedTerms {
         let outputs: BTreeMap<_, _> = [
             calculation_steps::context::output_term(m),
             calculation_steps::context::ordered_term(m),
-            calculation_steps::context::failure_term(m),
-        ].into_iter().flatten().collect();
+        ].into_iter().flatten()
+            .chain(calculation_steps::context::operation_terms(m).into_iter().flatten())
+            .collect();
         (shift.is_some() || !outputs.is_empty()).then_some(Self { shift, outputs })
     }
 

@@ -93,12 +93,33 @@ pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)
     let ReturnedOutput {
         decision: d,
         writer: last,
-        true_exit: alternate,
         ..
     } = ReturnedOutput::derive(selected(m)?)?;
+    // Group only identical write/return pairs. Multiple exits may store
+    // the same flag but return different values.
+    let mut groups = BTreeMap::<(bool, &str), BTreeSet<usize>>::new();
+    for exit in &last.other_exits {
+        groups
+            .entry((exit.value, &exit.result))
+            .or_default()
+            .insert(exit.line);
+    }
+    groups.entry((false, "NULL")).or_default().insert(last.line);
+    let writes = groups
+        .into_iter()
+        .map(|((flag, result), lines)| {
+            let rows = lines
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("第 {rows} 行写入 {flag} 后返回 {result}")
+        })
+        .collect::<Vec<_>>()
+        .join("，");
     let meaning = format!(
-        "布尔输出变量。{} 接收它的地址。沿已追踪的返回路径，{} 通过 *{} 写回结果。第 {} 行写入 true 后返回 {}，第 {} 行写入 false 后返回 NULL。",
-        d.callee, last.symbol, last.parameter, alternate.line, alternate.result, last.line
+        "布尔输出变量。{} 接收它的地址。沿已追踪的返回路径，{} 通过 *{} 写回结果。{writes}。",
+        d.callee, last.symbol, last.parameter
     );
     Some((d.flag.clone(), meaning))
 }
@@ -163,7 +184,7 @@ impl ReturnedOutput<'_> {
     }
 }
 
-pub(in crate::code2book) fn failure_term(m: &Material) -> Option<(String, String)> {
+pub(in crate::code2book) fn operation_terms(m: &Material) -> Option<BTreeMap<String, String>> {
     let output = ReturnedOutput::derive(selected(m)?)?;
     let operation = output.operation(m)?;
     let d = output.decision;
@@ -172,7 +193,23 @@ pub(in crate::code2book) fn failure_term(m: &Material) -> Option<(String, String
         "本节按 {} 返回后的 {} 判断。沿这条路径，{} 之后的 {} 返回 NULL，{} 为 false，调用方在第 {} 行返回 NULL。仅凭这个标志无法确定失败原因。",
         d.callee, d.flag, path.earlier.symbol, path.next.symbol, d.flag, d.return_line
     );
-    Some((format!("{operation}失败"), meaning))
+    let mut terms = BTreeMap::from([(format!("{operation}失败"), meaning)]);
+    // Do not infer aliases from a topic alone. Only a full callee or an
+    // exact trailing component independently present in the flag qualifies.
+    let definition = format!(
+        "在 {} 中，先调用 {}，再调用 {}。{} 反映后一次调用的结果。仅凭它无法判断前一次调用完成了多少工作。",
+        d.callee, path.earlier.symbol, path.next.symbol, d.flag
+    );
+    terms.insert(format!("{operation}（{}）", d.callee), definition.clone());
+    if let Some((_, suffix)) = d.callee.rsplit_once('_') {
+        if suffix.len() >= 4
+            && suffix.bytes().all(|c| c.is_ascii_alphabetic())
+            && d.flag.split('_').any(|part| part == suffix)
+        {
+            terms.insert(format!("{operation}（{suffix} 路径）"), definition);
+        }
+    }
+    Some(terms)
 }
 
 // Apply only to newly authored text. A scoped patch may replace a complete
