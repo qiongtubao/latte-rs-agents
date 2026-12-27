@@ -245,12 +245,62 @@ fn parameter_key(m: &Material, key: &str) -> Option<String> {
     Some(format!("{actual} {name}"))
 }
 
+// For compound labels, repair only one extra interior letter. The stem must
+// have its own entry, occur literally in the primary code, and be the prefix
+// of a second pinned identifier explicitly quoted in this definition.
+pub(super) fn family_label(
+    m: &Material,
+    terms: &BTreeMap<String, String>,
+    key: &str,
+    meaning: &str,
+) -> Option<String> {
+    let (stem, label) = key.split_once(' ')?;
+    if !(6..=64).contains(&stem.len())
+        || !stem.bytes().all(|c| c.is_ascii_lowercase())
+        || !label.starts_with(|c: char| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        || terms.contains_key(stem)
+    {
+        return None;
+    }
+    let index = m.identifiers.get_or_init(|| Index::build(m));
+    let belongs =
+        |name: &str| name == stem || name.strip_prefix(stem).is_some_and(|s| s.starts_with('_'));
+    if belongs(&m.symbol)
+        || index.names.keys().chain(&index.known).any(|s| belongs(s))
+        || m.local_call_context.iter().any(|entry| {
+            entry["definition"]["source"]["symbol"]
+                .as_str()
+                .is_some_and(belongs)
+        })
+        || words(meaning).any(belongs)
+    {
+        return None;
+    }
+    let mut candidates = words(meaning)
+        .filter(|token| index.names.contains_key(*token))
+        .filter_map(|token| token.split_once('_').map(|(base, _)| base))
+        .filter(|base| {
+            stem.len() == base.len() + 1
+                && base.is_ascii()
+                && stem.starts_with(&base[..2])
+                && stem.ends_with(&base[base.len() - 2..])
+                && terms.contains_key(*base)
+                && index.names.contains_key(*base)
+                && one_edit(stem.as_bytes(), base.as_bytes())
+        });
+    let base = candidates.next()?;
+    (!candidates.any(|other| other != base)).then(|| format!("{base} {label}"))
+}
+
 // Only normalize a newly generated glossary. Never overwrite another entry
 // or silently rename a field in a scoped repair.
 pub(super) fn bind_glossary(m: &Material, terms: &mut BTreeMap<String, String>) {
     let mut corrections = BTreeMap::new();
     for (key, meaning) in terms.iter() {
-        if let Some(actual) = parameter_key(m, key).or_else(|| calls::callee_key(m, key, meaning)) {
+        if let Some(actual) = parameter_key(m, key)
+            .or_else(|| calls::callee_key(m, key, meaning))
+            .or_else(|| family_label(m, terms, key, meaning))
+        {
             if !terms.contains_key(&actual) {
                 corrections.entry(actual).and_modify(|old| *old = None).or_insert(Some(key.clone()));
             }
@@ -396,6 +446,54 @@ mod tests {
             "    flush_buffer(buffer); }".into(),
         ];
         m
+    }
+
+    #[test]
+    fn compound_label_needs_an_independent_source_and_glossary_match() {
+        let mut m = fixture();
+        m.code = vec!["void alloc(void) { buffer_load(buffer); }".into()];
+        let key = "buftfer 加载（load）";
+        let target = "buffer 加载（load）";
+        let meaning = "调用 buffer_load 加载内容。";
+        let mut terms = BTreeMap::from([
+            ("buffer".to_string(), "保存内容的缓冲区。".to_string()),
+            (key.to_string(), meaning.to_string()),
+        ]);
+        assert_eq!(
+            family_label(&m, &terms, key, meaning).as_deref(),
+            Some(target)
+        );
+        for other in [
+            "使用 buffer 完成加载。",
+            "参考 buffer_other。",
+            "buftfer 是 buffer_load 的别名。",
+        ] {
+            assert!(family_label(&m, &terms, key, other).is_none());
+        }
+        let mut collision = terms.clone();
+        collision.insert(target.to_owned(), "已有定义。".into());
+        let before = collision.clone();
+        bind_glossary(&m, &mut collision);
+        assert_eq!(collision, before);
+        let mut issues = article_repair::Failure::default();
+        article_contract::check_body_prose(&m, &collision, "", "", "", &mut issues);
+        assert!(issues.only_field(&format!("terms.{key}")));
+        bind_glossary(&m, &mut terms);
+        assert_eq!(terms[target], meaning);
+        assert!(!terms.contains_key(key));
+        let once = terms.clone();
+        bind_glossary(&m, &mut terms);
+        assert_eq!(terms, once);
+        terms.remove("buffer");
+        assert!(family_label(&m, &terms, key, meaning).is_none());
+        let mut ambiguous = fixture();
+        ambiguous.code = vec!["void alloc(void) { buffer_load(buffer); butfer_load(butfer); }".into()];
+        let mut aliases = before.clone();
+        aliases.insert("butfer".into(), "另一种结构。".into());
+        assert!(family_label(&ambiguous, &aliases, key, "对照 buffer_load 和 butfer_load。").is_none());
+        let mut neighbor = fixture();
+        neighbor.code = vec!["void alloc(void) { buffer_load(buffer); buftfer_free(); }".into()];
+        assert!(family_label(&neighbor, &before, key, meaning).is_none());
     }
 
     #[test]

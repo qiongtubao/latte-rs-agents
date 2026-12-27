@@ -505,6 +505,11 @@ pub(super) fn check_body_prose(
             if fixed.as_ref().and_then(|t| t.definition(term)).is_some_and(|s| s != meaning) {
                 issues.add(&format!("terms.{term}"), "该术语的释义由源码生成，请保留原定义");
             }
+            if let Some(actual) = identifier_facts::family_label(material, terms, term, meaning) {
+                issues.add(&format!("terms.{term}"), format!(
+                    "术语键 {term} 与源码及释义中的标识符拼写不一致，请核对 {actual} 并保留已有定义。"
+                ));
+            }
             if let Some(error) = identifier_facts::glossary_key(material, term) {
                 issues.add(&format!("terms.{term}"), error);
             }
