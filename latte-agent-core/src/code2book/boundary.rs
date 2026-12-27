@@ -37,7 +37,7 @@ pub(super) struct Cases {
 #[derive(Debug, Serialize, Deserialize)]
 struct Prediction {
     arguments: Vec<Literal>,
-    expected: bool,
+    expected: Literal,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,42 +127,96 @@ pub(super) fn note(article: &Article, function: Node<'_>, raw: &str) -> Option<S
     Some(derive(article, function, raw)?.note())
 }
 
+// Portable minima only. Reject platform-dependent widths and implicit
+// conversions outside the guaranteed range of the declared parameter.
+fn c_bounds(ty: &str) -> Option<(i128, i128)> {
+    match ty {
+        "int" | "short" | "short int" | "signed" | "signed int" => Some((-32767, 32767)),
+        "unsigned" | "unsigned int" | "unsigned short" | "unsigned short int" => Some((0, 65535)),
+        "int8_t" => bounds("i8"),
+        "uint8_t" => bounds("u8"),
+        "int16_t" => bounds("i16"),
+        "uint16_t" => bounds("u16"),
+        "int32_t" => bounds("i32"),
+        "uint32_t" => bounds("u32"),
+        _ => None,
+    }
+}
+
 pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option<Cases> {
     let source = &article.source;
-    if function.kind() != "function_item"
-        || function.has_error()
+    if function.has_error()
         || !article
             .coverage
             .as_ref()?
             .stages
             .iter()
             .any(|s| s == "branch")
-        || function
-            .prev_named_sibling()
-            .is_some_and(|p| p.kind() == "attribute_item")
-        || function
-            .named_children(&mut function.walk())
-            .any(|n| matches!(n.kind(), "function_modifiers" | "type_parameters"))
     {
         return None;
     }
     let text = |n: Node<'_>| &raw[n.byte_range()];
-    if text(function.child_by_field_name("return_type")?) != "bool" {
-        return None;
-    }
+    let lang = graph_language(&source.path).ok()?;
+    let rust = lang == "rust";
+    let (params, boolean_result) = match (lang, function.kind()) {
+        ("rust", "function_item") => {
+            if function
+                .prev_named_sibling()
+                .is_some_and(|p| p.kind() == "attribute_item")
+                || function
+                    .named_children(&mut function.walk())
+                    .any(|n| matches!(n.kind(), "function_modifiers" | "type_parameters"))
+                || text(function.child_by_field_name("return_type")?) != "bool"
+            {
+                return None;
+            }
+            (
+                argument_paths::children(function.child_by_field_name("parameters")?)?,
+                true,
+            )
+        }
+        ("c" | "cpp", "function_definition") => {
+            let decl = function.child_by_field_name("declarator")?;
+            let name = decl.child_by_field_name("declarator")?;
+            if function.parent()?.kind() != "translation_unit"
+                || decl.kind() != "function_declarator"
+                || name.kind() != "identifier"
+                || text(name) != source.symbol
+                || text(decl).contains("...")
+            {
+                return None;
+            }
+            let ret = text(function.child_by_field_name("type")?);
+            if !matches!(ret, "int" | "bool" | "_Bool") {
+                return None;
+            }
+            (
+                argument_paths::parameters(function)?,
+                lang == "cpp" && ret == "bool",
+            )
+        }
+        _ => return None,
+    };
     let mut numeric = None;
     let mut flag = None;
     let mut names = Vec::new();
-    for p in argument_paths::children(function.child_by_field_name("parameters")?)? {
-        let id = p.child_by_field_name("pattern")?;
+    for p in params {
+        let id = p.child_by_field_name(if rust { "pattern" } else { "declarator" })?;
         if id.kind() != "identifier" {
             return None;
         }
         let name = text(id);
+        if names.contains(&name) {
+            return None;
+        }
         let ty = text(p.child_by_field_name("type")?);
         match ty {
-            "bool" if flag.is_none() => flag = Some(name),
-            _ if numeric.is_none() => numeric = Some((name, bounds(ty)?)),
+            "bool" | "_Bool" if flag.is_none() && (ty == "bool" || lang == "c") => {
+                flag = Some(name)
+            }
+            _ if numeric.is_none() => {
+                numeric = Some((name, if rust { bounds(ty)? } else { c_bounds(ty)? }))
+            }
             _ => return None,
         }
         names.push(name);
@@ -170,7 +224,18 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
     let (param, (min, max)) = numeric?;
     let body = argument_paths::children(function.child_by_field_name("body")?)?;
     let [tail] = body.as_slice() else { return None };
-    let mut expr = plain(*tail)?;
+    let mut expr = if rust {
+        plain(*tail)?
+    } else {
+        if tail.kind() != "return_statement" {
+            return None;
+        }
+        let values = argument_paths::children(*tail)?;
+        let [value] = values.as_slice() else {
+            return None;
+        };
+        plain(*value)?
+    };
     let op = |n: Node<'_>| n.child_by_field_name("operator").map(text);
     let mut enabled = false;
     if let Some(flag) = flag {
@@ -204,10 +269,24 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
     } else {
         return None;
     };
-    if !matches!(literal.kind(), "integer_literal" | "unary_expression") {
-        return None;
-    }
-    let k = text(literal).replace('_', "").parse::<i128>().ok()?;
+    let k = if rust {
+        if !matches!(literal.kind(), "integer_literal" | "unary_expression") {
+            return None;
+        }
+        text(literal).replace('_', "").parse::<i128>().ok()?
+    } else {
+        // Leading zero means octal in C/C++. Never strip type suffixes or
+        // rewrite an unsigned comparison as a signed one.
+        let token = text(literal);
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        if !matches!(literal.kind(), "number_literal" | "unary_expression")
+            || (digits.starts_with('0') && digits.len() > 1)
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        token.parse::<i128>().ok()?
+    };
     if !(min..=max).contains(&k) {
         return None;
     }
@@ -221,6 +300,13 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
     if hi <= min || hi > max {
         return None;
     }
+    let truth = |value: bool, boolean| {
+        if boolean {
+            Literal::Flag(value)
+        } else {
+            Literal::Integer(u8::from(value).into())
+        }
+    };
     let prediction = |value: i128, expected| {
         let number = serde_json::Number::from_i128(value)?;
         let arguments = names
@@ -229,13 +315,13 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
                 if *name == param {
                     Literal::Integer(number.clone())
                 } else {
-                    Literal::Flag(enabled)
+                    truth(enabled, lang != "c")
                 }
             })
             .collect();
         Some(Prediction {
             arguments,
-            expected,
+            expected: truth(expected, boolean_result),
         })
     };
     Some(Cases {
@@ -374,6 +460,69 @@ mod tests {
             result: "true".into(),
         });
         assert!(render_article(&m, &d).0.contains(&format!("输入：{named}")));
+    }
+
+    fn native(path: &str, raw: &str) -> Option<Cases> {
+        let mut a = article();
+        a.source.path = path.into();
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        m.source_path = path.into();
+        m.symbol = "gate".into();
+        m.start_line = 1;
+        m.code = vec![raw.into()];
+        let mut cases = None;
+        local_facts::with_definition(&m, raw, |f, _, _| cases = derive(&a, f, raw));
+        cases
+    }
+
+    #[test]
+    fn native_cases_preserve_language_and_parameter_order() {
+        for (path, raw, want) in [
+            (
+                "gate.c",
+                "int gate(unsigned int n){ return n >= 10; }",
+                "gate(9) 应返回 0，gate(10) 应返回 1",
+            ),
+            (
+                "gate.c",
+                "_Bool gate(int n, _Bool on){ return on && n > -2; }",
+                "gate(-2, 1) 应返回 0，gate(-1, 1) 应返回 1",
+            ),
+            (
+                "gate.cpp",
+                "bool gate(bool skip, int n){ return skip || (8 >= n); }",
+                "gate(false, 8) 应返回 true，gate(false, 9) 应返回 false",
+            ),
+            (
+                "gate.cpp",
+                "int gate(int n){return n < 0;}",
+                "gate(-1) 应返回 1，gate(0) 应返回 0",
+            ),
+        ] {
+            let cases = native(path, raw).unwrap_or_else(|| panic!("{raw}"));
+            assert!(cases.note().contains(want), "{}", cases.note());
+        }
+    }
+
+    #[test]
+    fn native_cases_decline_ambiguous_types_and_expressions() {
+        for raw in [
+            "int gate(int n){return n < 010;}",
+            "int gate(int n){return n < 10u;}",
+            "int gate(int n){return n > 32767;}",
+            "int gate(unsigned n){return n > -1;}",
+            "int gate(int *n){return n > 0;}",
+            "int gate(int n,...){return n > 0;}",
+            "int gate(int n){n++;return n > 0;}",
+            "int gate(int n){return n > 0 && n < 10;}",
+            "int gate(char n){return n > 1;}",
+            "int gate(int n){return (n > 1, n < 9);}",
+        ] {
+            for path in ["gate.c", "gate.cpp"] {
+                assert!(native(path, raw).is_none(), "{path}: {raw}");
+            }
+        }
     }
 
     fn predict(raw: &str) -> Option<String> {

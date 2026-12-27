@@ -8,11 +8,15 @@ use tree_sitter::Node;
 
 // Both outline guidance and article validation use the same grammar and
 // source offsets as Code Graph. Unsupported analyses are optional.
+pub(super) fn supports(path: &str) -> bool {
+    inputs::supports(path) || graph_language(path) == Ok("cpp")
+}
+
 pub(super) fn parse(
     path: &str,
     raw: &str,
 ) -> Option<(std::sync::Arc<Vec<symbols::Site>>, tree_sitter::Tree)> {
-    if !inputs::supports(path) {
+    if !supports(path) {
         return None;
     }
     let lang = graph_language(path).ok()?;

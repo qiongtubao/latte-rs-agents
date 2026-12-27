@@ -427,7 +427,7 @@ pub(super) fn with_definition(
         definition: None,
     };
     let lang = graph_language(&m.source_path).ok()?;
-    let shared = shared_statements::inputs::supports(&m.source_path);
+    let shared = shared_statements::supports(&m.source_path);
     let (sites, tree) = if shared {
         shared_statements::parse(&m.source_path, raw)?
     } else {

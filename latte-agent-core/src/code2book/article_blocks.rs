@@ -98,7 +98,8 @@ pub(super) fn published_sections(d: &Draft, m: &Material) -> Vec<(&'static str, 
     let mut result = sections(d, m.experiment.as_ref());
     for (_, paragraphs) in &mut result {
         for p in paragraphs {
-            if m.experiment.is_none() && p.id.is_some() {
+            // In C and C++ assignments inside an argument list may have side effects.
+            if m.experiment.is_none() && p.id.is_some() && m.source_path.ends_with(".rs") {
                 if let Some(cases) = &m.boundary_cases {
                     p.text = cases.positional(&p.text);
                 }

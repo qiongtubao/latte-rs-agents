@@ -259,7 +259,7 @@ impl Guard {
 pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, Vec<String>> {
     let mut files = BTreeMap::<&str, Vec<&Article>>::new();
     for a in outline_articles(&book.outline) {
-        if a.coverage.is_some() && inputs::supports(&a.source.path) {
+        if a.coverage.is_some() && super::supports(&a.source.path) {
             files.entry(&a.source.path).or_default().push(a);
         }
     }

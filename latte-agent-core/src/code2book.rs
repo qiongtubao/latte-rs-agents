@@ -6339,6 +6339,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let mut boundary_cases = None;
     m.local_facts = local_facts::with_definition(&m, &raw, |function, sites, tree| {
         boundary_cases = boundary::derive(article, function, &raw);
+        if !shared_statements::inputs::supports(&m.source_path) {
+            return;
+        }
         forwarding = worked_example::Proof::forwarding(&m, &raw, function, sites);
         entry_writes = shared_statements::inputs::collect(&book.outline, article, &raw, sites, tree);
         if function.kind() == "function_definition" {
