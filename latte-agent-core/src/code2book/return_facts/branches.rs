@@ -296,45 +296,107 @@ pub(super) fn context(raw: &str, code: &str, source: &Source, span: &Definition)
     (compact(&value).ok()?.len() <= MAX_REVIEW_TAIL_BYTES).then_some(value)
 }
 
-// Match only explicit statements in one clause about a named guard, its
-// returned literal and an excluded return line. Never infer a predicate
-// from natural language or assume uniqueness across the whole function.
+// The wording adapter only extracts explicit claims. Each claim must be
+// independently contradicted by the same pinned control-flow graph.
+enum Claim {
+    Literal {
+        line: usize,
+        value: bool,
+    },
+    Exclusion {
+        guard: usize,
+        value: bool,
+        excluded: usize,
+    },
+}
+
+fn claims(text: &str) -> impl Iterator<Item = Claim> + '_ {
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[，,\s])\s*(?:第\s*)?([0-9]+)\s*行",
+            r"(?:\s*(?:直接)?(?:返回\s*|return\s+)(true|false)\s*$",
+            r"|[^0-9]{0,64}?(?:则|就)(?:直接|会)?返回\s*(true|false)\s*[，,]\s*",
+            r"(?:观察不到|不会执行到|不会走到|无法到达)\s*(?:第\s*)?([0-9]+)\s*行\s*的?\s*(?:返回|return))"
+        )).unwrap()
+    });
+    text.split_inclusive(['。', '；', ';', '？', '?', '\n'])
+        .filter(|s| !s.ends_with(['？', '?']))
+        .flat_map(|s| CLAIM.captures_iter(s.trim_end_matches(['。', '；', ';', '\n'])))
+        .filter_map(|hit| {
+            let line = hit[1].parse().ok()?;
+            if let Some(value) = hit.get(2) {
+                // A comma can introduce a hypothetical or a quoted correction.
+                if hit.get(0)?.start() != 0 {
+                    return None;
+                }
+                return Some(Claim::Literal {
+                    line,
+                    value: value.as_str().parse().ok()?,
+                });
+            }
+            Some(Claim::Exclusion {
+                guard: line,
+                value: hit[3].parse().ok()?,
+                excluded: hit[4].parse().ok()?,
+            })
+        })
+}
+
+impl Flow {
+    fn contradicts(&self, claim: Claim, code: &str, span: &Definition) -> Option<(usize, String)> {
+        let (line, result, excluded) = match claim {
+            Claim::Literal { line, value } => {
+                // Two returns on a single line cannot be distinguished by a line citation.
+                let row = code.lines().nth(line.checked_sub(span.start)?)?;
+                if row.matches("return").count() != 1 {
+                    return None;
+                }
+                let actual = self
+                    .tests
+                    .values()
+                    .flat_map(|d| [&d.when_true, &d.when_false])
+                    .find_map(|edge| match edge {
+                        Edge::Return(exit) if exit.line == line => exit.value,
+                        _ => None,
+                    })?;
+                return (actual != value)
+                    .then(|| (line, format!("此处返回 {actual}，与所述返回 {value} 矛盾")));
+            }
+            Claim::Exclusion {
+                guard,
+                value,
+                excluded,
+            } => (guard, value, excluded),
+        };
+        if self.unique_exit(line, result)? != excluded {
+            return None;
+        }
+        let branch = self.tests.get(&line)?;
+        let detail = match (&branch.when_true, &branch.when_false) {
+            (Edge::Return(yes), Edge::Return(no)) => format!(
+                "条件 {} 成立时第 {} 行返回 {}，否则第 {} 行返回 {}。",
+                branch.condition, yes.line, yes.value?, no.line, no.value?
+            ),
+            _ => format!("从此判断返回 {result} 的路径均经过第 {excluded} 行。"),
+        };
+        Some((
+            line,
+            format!("{detail}从该判断返回 {result} 与排除第 {excluded} 行矛盾"),
+        ))
+    }
+}
+
 pub(in crate::code2book) fn conflict(
     code: &str,
     source: &Source,
     span: &Definition,
     text: &str,
 ) -> Option<String> {
-    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(concat!(
-        r"(?:^|[，,；;。\s])(?:第\s*)?([0-9]+)\s*行[^0-9。；;？?\n]{0,64}?",
-        r"(?:则|就)(?:直接|会)?返回\s*(true|false)\s*[，,]\s*",
-        r"(?:观察不到|不会执行到|不会走到|无法到达)\s*(?:第\s*)?([0-9]+)\s*行的?\s*(?:返回|return)"
-    )).unwrap()
-    });
-    if !text.contains("返回") || text.contains(['？', '?']) {
-        return None;
-    }
-    let hit = CLAIM.captures(text)?;
+    let mut candidates = claims(text).peekable();
+    candidates.peek()?;
     let tail = extract(code, source, span)?;
-    let line = hit[1].parse::<usize>().ok()?;
-    let result = hit[2].parse::<bool>().ok()?;
-    let excluded = hit[3].parse::<usize>().ok()?;
-    if tail.unique_exit(line, result)? != excluded {
-        return None;
-    }
-    let branch = tail.tests.get(&line)?;
-    let detail = match (&branch.when_true, &branch.when_false) {
-        (Edge::Return(yes), Edge::Return(no)) => format!(
-            "条件 {} 成立时第 {} 行返回 {}，否则第 {} 行返回 {}。",
-            branch.condition, yes.line, yes.value?, no.line, no.value?
-        ),
-        _ => format!("从此判断返回 {result} 的路径均经过第 {excluded} 行。"),
-    };
-    Some(format!(
-        "固定版本 {}:{line}，{detail}从该判断返回 {result} 与排除第 {excluded} 行矛盾",
-        source.path
-    ))
+    let (line, detail) = candidates.find_map(|claim| tail.contradicts(claim, code, span))?;
+    Some(format!("固定版本 {}:{line}，{detail}", source.path))
 }
 
 #[cfg(test)]

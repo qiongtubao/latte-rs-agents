@@ -1962,7 +1962,8 @@ pub(super) fn experiment_reference_error(
             return Some(format!("引用的 {path} 不在本篇引文或已索引的直接调用关系中，请依据 {} 的片段修订或补充引文", article.source.path));
         }
     }
-    argument_paths::boolean::check(lines.cwd?, survey, &article.source, text, &locations)
+    experiment_facts::located_returns(lines, survey, &article.source, text, &locations)
+        .or_else(|| argument_paths::boolean::check(lines.cwd?, survey, &article.source, text, &locations))
 }
 
 fn call_sites<'a>(

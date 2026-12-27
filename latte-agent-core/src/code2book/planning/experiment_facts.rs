@@ -24,6 +24,49 @@ fn claims_failure(observe: &str) -> bool {
     !prefix.contains(['不', '未', '无', '否', '没']) && !prefix.contains("避免")
 }
 
+// Use only positions already resolved by the citation checker. Never
+// reinterpret a foreign, unknown or multi-line citation as a local line.
+pub(super) fn located_returns(
+    lines: &mut ReferenceLines<'_>,
+    survey: &Survey,
+    source: &Source,
+    text: &str,
+    locations: &[(usize, &str, usize)],
+) -> Option<String> {
+    if locations.is_empty() || (!text.contains("true") && !text.contains("false")) {
+        return None;
+    }
+    let mut normalized = String::new();
+    let mut offset = 0;
+    for hit in EXPERIMENT_FILE.captures_iter(text) {
+        let range = hit.get(3)?;
+        let (_, _, line) = locations
+            .iter()
+            .find(|(pos, path, _)| *pos == range.start() && *path == source.path)?;
+        normalized.push_str(&text[offset..hit.get(0)?.start()]);
+        normalized.push_str(&format!("第 {line} 行"));
+        offset = range.end();
+    }
+    normalized.push_str(&text[offset..]);
+    let span = indexed_definition(survey, source)?;
+    if span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES {
+        return None;
+    }
+    let raw = lines.pinned(lines.cwd?, survey, &source.path).ok()?;
+    return_facts::branches::conflict(&function_text(raw, &span)?, source, &span, &normalized)
+}
+
+fn function_text(raw: &str, span: &Definition) -> Option<String> {
+    let count = span.end.checked_sub(span.start)?.checked_add(1)?;
+    Some(
+        raw.lines()
+            .skip(span.start.checked_sub(1)?)
+            .take(count)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 pub(super) fn check(
     lines: &mut ReferenceLines<'_>,
     survey: &Survey,
@@ -51,19 +94,15 @@ pub(super) fn check(
     }
     let assertion = c && claims_failure(observe) && ABOVE.is_match(condition);
     let local = !EXPERIMENT_FILE.is_match(text);
-    let branch_claim = local && text.contains("返回") && text.contains('行');
+    let branch_claim =
+        local && text.contains('行') && (text.contains("true") || text.contains("false"));
     let check_lines = local && c && CHECK.is_match(text);
     if !assertion && !check_lines && !branch_claim {
         return None;
     }
     let span = indexed_definition(survey, source)?;
     let raw = lines.pinned(lines.cwd?, survey, &source.path).ok()?;
-    let code = raw
-        .lines()
-        .skip(span.start.checked_sub(1)?)
-        .take(span.end.checked_sub(span.start)? + 1)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let code = function_text(raw, &span)?;
     if branch_claim {
         if let Some(reason) = return_facts::branches::conflict(&code, source, &span, text) {
             return Some(reason);
@@ -443,6 +482,54 @@ mod tests {
                 .is_err()
         );
         println!("revalidated {} batches, {} rows", batches.len(), rows.len());
+    }
+
+    #[test]
+    fn resolves_pinned_return_claims_before_checking_each_statement() {
+        let survey: Survey = serde_json::from_value(json!({"revision":"pinned","topic":"test","format":"md",
+            "files":{"src/lib.py":{"result":{"definitions":[{"path":"src/lib.py","symbol":"run","start":1,"end":4}]}}}
+        })).unwrap();
+        let article: Article =
+            serde_json::from_value(json!({"key":"run","title":"入口","question":"何时退出？",
+          "source":{"path":"src/lib.py","symbol":"run","start":1,"end":3},
+          "coverage":{"stages":["branch"],"condition":"普通输入","observe":"观察返回值"}}))
+            .unwrap();
+        let mut lines = ReferenceLines::new(Some(Path::new(".")));
+        lines.pinned_files.insert(
+            "src/lib.py".into(),
+            "def run(x):\n    if x:\n        return True\n    return False".into(),
+        );
+        let index = indexed_definitions(&survey);
+        let mut check = |text| {
+            experiment_reference_error(
+                &survey,
+                &index,
+                &article,
+                "coverage.observe",
+                text,
+                &mut lines,
+            )
+        };
+        for bad in [
+            "第 3 行返回 true。第 4 行返回 true",
+            "第 3 行返回 false？第 4 行返回 true。",
+            "src/lib.py:3 返回 false",
+            "lib.py:2 条件成立则返回 true，观察不到 src/lib.py:3 的返回",
+            "满足前提，并且 2 行的判断（若条件成立则返回 true，观察不到 3 行的返回路径）",
+            "第 2 行条件成立则返回 true，观察不到第 4 行的返回；第 2 行条件成立则返回 true，观察不到第 3 行的返回",
+        ] {
+            assert!(check(bad).is_some_and(|s| s.contains("矛盾")), "{bad}");
+        }
+        for ok in [
+            "第 3 行返回 true。第 4 行返回 false",
+            "第 3 行返回 false？",
+            "src/lib.py:3-4 返回 false",
+            "other.py:3 返回 false",
+            "第 3 行返回 false 的说法有误",
+            "假设输入改变，第 3 行返回 false",
+        ] {
+            assert!(check(ok).is_none(), "{ok}");
+        }
     }
 
     #[test]
