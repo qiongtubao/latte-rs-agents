@@ -17404,7 +17404,7 @@ async fn run_workflow_serial(
                 let mut draft_digest = Vec::new();
                 if !prose.is_empty() {
                     let draft = prior_outline.unwrap();
-                    draft_digest = nested_input_digest(&clean_prompt, draft);
+                    draft_digest = prose[batch_index].receipt_digest(&clean_prompt);
                     if let Some(state) = batch_resume {
                         for saved in state.units.get(&UnitStream::Draft) {
                             if saved.digest != draft_digest || batch_index + 1 >= prose.len() { break; }
@@ -17413,7 +17413,7 @@ async fn run_workflow_serial(
                             prose_rows.extend(rows);
                             batch_index += 1;
                             clean_prompt = prose[batch_index].prompt.clone();
-                            draft_digest = nested_input_digest(&clean_prompt, draft);
+                            draft_digest = prose[batch_index].receipt_digest(&clean_prompt);
                         }
                     }
                 }
@@ -18505,7 +18505,7 @@ async fn run_workflow_serial(
                                 attempt = 0;
                                 full_prompt = next.prompt.clone();
                                 prompt = full_prompt.clone();
-                                draft_digest = nested_input_digest(&prompt, draft);
+                                draft_digest = next.receipt_digest(&prompt);
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
                                     message: format!("已核验 {} 篇修订，继续修订 {}", prose_rows.len(), next.keys.join(", ")),
                                 });

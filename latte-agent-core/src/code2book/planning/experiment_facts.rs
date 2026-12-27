@@ -369,6 +369,56 @@ mod tests {
         let patch = |key: &str, line| {
             json!({"articles":[{"key":key,"coverage":{"observe":format!("检查第 {line} 行的返回")}}]}).to_string()
         };
+        // A new Git tree can leave every excerpt and the rendered prompt
+        // unchanged. A receipt must still belong to its own pinned inputs.
+        let digest = |batch: &prose::ProseBatch| batch.receipt_digest(&batch.prompt);
+        let first = &batches[0];
+        let saved = digest(first);
+        assert_ne!(saved, digest(&batches[1]));
+        assert_ne!(saved, first.receipt_digest("different task"));
+        let same = repair.prose_batches(cwd, &draft, &raw, None, &inv).unwrap();
+        assert_eq!(saved, digest(&same[0]));
+        std::fs::write(cwd.join("other.txt"), "new tree").unwrap();
+        git(cwd, &["add", "other.txt"]).unwrap();
+        let tree = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        let changed = raw.replace(rev.trim(), tree.trim());
+        let next = repair
+            .prose_batches(cwd, &draft, &changed, None, &inv)
+            .unwrap();
+        assert_eq!(first.prompt, next[0].prompt);
+        assert_ne!(saved, digest(&next[0]));
+        let edit = patch("read", 3);
+        assert!(
+            first
+                .check(cwd, &draft, &changed, &edit, &inv, None)
+                .unwrap_err()
+                .contains("证据已变化")
+        );
+        assert!(
+            next[0]
+                .check(cwd, &draft, &changed, &edit, &inv, None)
+                .is_ok()
+        );
+        let extra = r#"{"$supplemental":{}}"#;
+        let enriched = repair
+            .prose_batches(cwd, &draft, &raw, Some(extra), &inv)
+            .unwrap();
+        assert_eq!(first.prompt, enriched[0].prompt);
+        assert_ne!(saved, digest(&enriched[0]));
+        assert!(
+            first
+                .check(cwd, &draft, &raw, &edit, &inv, Some(extra))
+                .unwrap_err()
+                .contains("证据已变化")
+        );
+        let mut updated = inv.clone();
+        updated.0.insert("read".into(), vec![]);
+        assert!(
+            first
+                .check(cwd, &draft, &raw, &edit, &updated, None)
+                .unwrap_err()
+                .contains("证据已变化")
+        );
         let mut rows = vec![];
         for (i, key, wrong, right) in [(0, "read", 2, 3), (1, "write", 6, 7)] {
             let check = |line| batches[i].check(cwd, &draft, &raw, &patch(key, line), &inv, None);
@@ -394,6 +444,8 @@ mod tests {
         let mut stale = repair.clone();
         stale.issues[1].requirement = "早期版本的诊断".into();
         let other = stale.prose_batches(cwd, &draft, &raw, None, &inv).unwrap();
+        assert_eq!(first.prompt, other[0].prompt);
+        assert_ne!(saved, digest(&other[0]));
         assert!(
             other[0]
                 .check(cwd, &draft, &raw, &patch("read", 3), &inv, None)

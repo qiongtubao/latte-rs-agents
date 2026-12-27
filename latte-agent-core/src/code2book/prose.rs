@@ -14,7 +14,35 @@ pub(super) fn prose_slot(field: &str) -> Option<&'static str> {
     })
 }
 
+// A rendered prompt omits the revision, authorization inventory and some
+// validation inputs. Frame these separately so identical excerpts from
+// different snapshots cannot authorize the same saved response.
+fn binding(parts: &[&[u8]]) -> Vec<u8> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(b"code2book/prose/v1");
+    for part in parts {
+        hash.update(&(part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    hash.finish().as_ref().to_vec()
+}
+
+fn evidence_binding(
+    survey: &str,
+    inventory: &EvidenceInventory,
+    evidence: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let inventory = compact(inventory)?;
+    let mut parts = vec![survey.as_bytes(), inventory.as_bytes()];
+    if let Some(raw) = evidence {
+        parts.push(raw.as_bytes());
+    }
+    Ok(binding(&parts))
+}
+
 pub(crate) struct ProseBatch {
+    evidence_id: Vec<u8>,
+    review_id: Vec<u8>,
     slots: BTreeMap<&'static str, String>,
     pub(crate) prompt: String,
     pub(crate) keys: Vec<String>,
@@ -174,6 +202,9 @@ impl OutlineReview {
         if order.len() != keys.len() {
             return Err("审阅文章与原稿不一致".into());
         }
+        let evidence_id = evidence_binding(survey, inventory, evidence)?;
+        // Includes the exact draft base and findings deferred to sibling batches.
+        let review_id = outline_version(&compact(self)?);
         let mut batches = vec![];
         for group in order.chunks(if nested { 1 } else { 3 }) {
             let mut review: OutlineReview = decode(&compact(self)?)?;
@@ -219,6 +250,8 @@ impl OutlineReview {
                 .map(|a| a.key.clone())
                 .collect();
             batches.push(ProseBatch {
+                evidence_id: evidence_id.clone(),
+                review_id: review_id.clone(),
                 slots: slots.clone(),
                 can_add_contrast,
                 citations,
@@ -234,6 +267,10 @@ impl OutlineReview {
 }
 
 impl ProseBatch {
+    pub(crate) fn receipt_digest(&self, rendered_prompt: &str) -> Vec<u8> {
+        binding(&[&self.evidence_id, &self.review_id, rendered_prompt.as_bytes()])
+    }
+
     pub(crate) fn rows(&self, raw: &str) -> Result<Vec<Value>, String> {
         if !self.slots.is_empty() {
             // Some writers wrap a single edit in the full patch envelope.
@@ -360,6 +397,9 @@ impl ProseBatch {
         inventory: &EvidenceInventory,
         evidence: Option<&str>,
     ) -> Result<Vec<Value>, String> {
+        if evidence_binding(survey, inventory, evidence)? != self.evidence_id {
+            return Err("修订任务的源码或审阅证据已变化，请重新生成本批任务".into());
+        }
         let rows = self.rows(raw)?;
         self.review.apply_inner(
             cwd,
