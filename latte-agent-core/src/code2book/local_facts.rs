@@ -95,10 +95,17 @@ fn declaration(stmt: Node<'_>, raw: &str) -> Option<Fact> {
     let mut decl = stmt.child_by_field_name("declarator")?;
     let initializer = if decl.kind() == "init_declarator" {
         let value = decl.child_by_field_name("value")?;
-        if !matches!(
-            value.kind(),
-            "field_expression" | "identifier" | "number_literal" | "null"
-        ) {
+        let simple_call = value.kind() == "call_expression"
+            && value.child_by_field_name("function")?.kind() == "identifier"
+            && argument_paths::children(value.child_by_field_name("arguments")?)?
+                .iter()
+                .all(|arg| matches!(arg.kind(), "identifier" | "number_literal"));
+        if !simple_call
+            && !matches!(
+                value.kind(),
+                "field_expression" | "identifier" | "number_literal" | "null"
+            )
+        {
             return None;
         }
         decl = decl.child_by_field_name("declarator")?;
@@ -297,14 +304,44 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
     let site = defining_site(&sites, &source)?;
     let tree = return_facts::parse_c(raw)?;
     let function = site.syntax_node(&tree)?;
-    if function.kind() != "function_definition" || function.has_error() {
+    if function.kind() != "function_definition" {
         return None;
     }
     let body = function.child_by_field_name("body")?;
+    // A type macro may confuse the signature parser. In that case bind
+    // only complete declarations in a separately valid body.
+    if body.kind() != "compound_statement" || body.has_error() {
+        return None;
+    }
     let mut names = BTreeSet::new();
-    let mut facts = signature(m, raw, function, body).unwrap_or_default();
-    let mut cursor = body.walk();
-    for stmt in body.named_children(&mut cursor) {
+    let mut facts = if function.has_error() {
+        BTreeMap::new()
+    } else {
+        signature(m, raw, function, body).unwrap_or_default()
+    };
+    // A block-local declaration is self-contained. Never export its name
+    // to the function-level use-site analysis or infer a branch was taken.
+    let mut pending = argument_paths::children(body)?;
+    pending.reverse();
+    while let Some(stmt) = pending.pop() {
+        let direct = stmt.parent() == Some(body);
+        if matches!(
+            stmt.kind(),
+            "compound_statement"
+                | "if_statement"
+                | "else_clause"
+                | "while_statement"
+                | "do_statement"
+                | "for_statement"
+        ) {
+            pending.extend(argument_paths::children(stmt)?.into_iter().rev());
+            continue;
+        }
+        if (!direct || function.has_error())
+            && (stmt.kind() != "declaration" || stmt.parent()?.kind() != "compound_statement")
+        {
+            continue;
+        }
         let line = stmt.start_position().row + 1;
         if !(source.start..=source.end).contains(&line) || stmt.end_position().row + 1 != line {
             continue;
@@ -323,8 +360,10 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
             use_site(stmt, raw, &names)
         };
         if let Some(fact) = fact {
-            if let Fact::Declaration { name, .. } = &fact {
-                names.insert(name.clone());
+            if direct {
+                if let Fact::Declaration { name, .. } = &fact {
+                    names.insert(name.clone());
+                }
             }
             facts.insert(line, fact);
         }
@@ -335,6 +374,32 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_declarations_do_not_escape_or_infer_branch_execution() {
+        let raw = "void *alloc(int n) {
+ if (n) {
+ size_t bytes = capacity(n);
+ int skip = next(n++);
+ }
+ return bytes;
+}";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = 2;
+        m.code = raw.lines().skip(1).take(5).map(str::to_owned).collect();
+        let facts = collect(&m, raw).unwrap();
+        assert_eq!(facts.keys().copied().collect::<Vec<_>>(), [3]);
+        assert!(facts[&3]
+            .note()
+            .contains("bytes，用 capacity(n) 的值初始化"));
+        let decorated = format!("ALWAYS_INLINE {raw}");
+        let decorated_facts = collect(&m, &decorated).unwrap();
+        assert_eq!(decorated_facts[&3].note(), facts[&3].note());
+        let broken = raw.replace("return bytes;", "return (;");
+        assert!(collect(&m, &broken).is_none());
+        m.code[1] = "size_t bytes = capacity(0);".into();
+        assert!(collect(&m, raw).unwrap().is_empty());
+    }
 
     #[test]
     fn flag_stores_do_not_infer_the_outcome_of_a_preceding_call() {
