@@ -236,6 +236,7 @@ impl Origin {
 
 pub(crate) enum Seed {
     Draft(String),
+    Corrected(String),
     Repair(Box<(article_repair::Repair, String)>),
     Notes(Box<article_batches::Prior>),
 }

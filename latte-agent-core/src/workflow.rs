@@ -16481,16 +16481,21 @@ async fn run_workflow_serial(
                     Some(raw) => crate::code2book::migration_seed(&ctx.cwd, topic, raw, wf).await,
                     None => None,
                 };
+                let corrected = matches!(seed, Some(MigrationSeed::Corrected(_)));
                 match seed {
                     Some(MigrationSeed::Repair(patch)) => published_repair = Some(patch),
                     Some(MigrationSeed::Notes(prior)) => migrated_notes = Some(*prior),
                     None => {}
-                    Some(MigrationSeed::Draft(draft)) => {
+                    Some(MigrationSeed::Draft(draft) | MigrationSeed::Corrected(draft)) => {
                         save_progress!(ckpt.record_step(&step.id, Some("article_draft"), &draft));
                         vars.insert("article_draft".into(), draft.clone());
                         keyed.insert("article_draft".into(), draft);
                         let _ = ctx.event_tx.send(ChatEvent::Status {
-                            message: "已复用旧版正文草稿，继续新版校验和审阅".into(),
+                            message: if corrected {
+                                "已按固定源码修正调用点数量，继续校验和复审"
+                            } else {
+                                "已复用旧版正文草稿，继续新版校验和审阅"
+                            }.into(),
                         });
                         idx += 1;
                         continue;

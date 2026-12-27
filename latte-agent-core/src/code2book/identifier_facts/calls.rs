@@ -169,104 +169,8 @@ fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<St
     None
 }
 
-// Count written sites, never dynamic invocations. An excerpt can start or
-// end inside a statement. Require every lexical occurrence of the name to
-// be accounted for by a complete direct call before claiming an exact total.
-fn site_count_conflict(m: &Material, text: &str) -> Option<String> {
-    if !text.contains('处') {
-        return None;
-    }
-    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"^(?:(?:本段代码|本段|这段代码|本片段|主引文)(?:中|里)?(?:所列的|共计|共有|有|共)?\s*)?",
-            r"([1-9][0-9]{0,3}|[一二两三四五六七八九十])\s*处\s*",
-            r"([a-zA-Z_][a-zA-Z_0-9]*)(.*)$"
-        )).unwrap()
-    });
-    static REVERSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"^(?:本段代码|本段|这段代码|本片段|主引文)(?:中|里)?\s*",
-            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:的)?(?:直接)?调用(?:共计|共有|有|共)\s*",
-            r"([1-9][0-9]{0,3}|[一二两三四五六七八九十])\s*处(?:[，,].*)?$"
-        )).unwrap()
-    });
-    for sentence in text.split(['。', '；', ';', '\n']) {
-        let sentence = sentence.trim();
-        if sentence.contains(['？', '?', '“', '”', '「', '」', '"', '‘', '’'])
-            || [
-                "假设",
-                "可能",
-                "并非",
-                "并不",
-                "不是",
-                "是否",
-                "举例",
-                "例如",
-                "至少",
-                "至多",
-                "其他函数",
-                "整个函数",
-                "别处",
-                "文件",
-                "上游",
-                "下游",
-                "跨函数",
-            ]
-            .iter()
-            .any(|s| sentence.contains(s))
-        {
-            continue;
-        }
-        let normalized = REVERSE.replace(sentence, "本段共有$2处 $1");
-        let sentence = normalized.as_ref();
-        let Some(c) = COUNT.captures(sentence) else {
-            continue;
-        };
-        let name = &c[2];
-        let tail = c[3].trim_start();
-        if !tail.is_empty()
-            && !["调用", "在", "都", "均", "分别", "会", "若", "用于", "宏"]
-                .iter()
-                .any(|s| tail.starts_with(s))
-        {
-            continue;
-        }
-        let count = if &c[1] == "两" { 2 } else { ordinal(&c[1])? };
-        let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
-        let mut lines: Vec<_> = calls
-            .iter()
-            .filter(|call| call.name == name)
-            .map(|call| *call.span.start())
-            .collect();
-        // Bare references can designate a subset. Only an explicit total
-        // for the excerpt may undercount the observed sites.
-        if lines.is_empty()
-            || count == lines.len()
-            || (count < lines.len() && !sentence[..c.get(1)?.start()].contains(['共', '有']))
-            || m.code
-                .iter()
-                .flat_map(|s| tokens(s))
-                .filter(|&s| s == name)
-                .count()
-                != lines.len()
-        {
-            continue;
-        }
-        lines.sort_unstable();
-        let actual = lines.len();
-        lines.dedup();
-        let rows = lines
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join("、");
-        return Some(format!(
-            "{} 主引文中 {name} 的直接调用共 {actual} 处，见第 {rows} 行。请核对所写的 {count} 处，区分源码位置和运行次数。",
-            m.source_path
-        ));
-    }
-    None
-}
+mod site_counts;
+pub(in crate::code2book) use site_counts::correct_site_count;
 
 // Bind a positive assertion to a unique invocation. A note can disambiguate
 // repeated calls by its own line. Only a glossary key can imply the callee.
@@ -276,7 +180,7 @@ pub(in crate::code2book) fn position_conflict(
     line: Option<usize>,
     text: &str,
 ) -> Option<String> {
-    if let Some(reason) = site_count_conflict(m, text) {
+    if let Some(reason) = site_counts::conflict(m, text) {
         return Some(reason);
     }
     if !text.contains('第') || !(text.contains("实参") || text.contains("参数")) {
@@ -549,6 +453,41 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn exact_count_patch_preserves_utf8_offsets_and_declines_ambiguous_edits() {
+        let m = material(&["inspect(a);", "inspect(b);"]);
+        for (old, expected) in [
+            (
+                "第 42 行先检查输入。 三处 inspect 在调试时检查。",
+                "第 42 行先检查输入。 两处 inspect 在调试时检查。",
+            ),
+            (
+                "前文有 13 个对象；本段中 inspect 的直接调用共 13 处。",
+                "前文有 13 个对象；本段中 inspect 的直接调用共 2 处。",
+            ),
+            (
+                "本段代码共有一处 inspect 调用。",
+                "本段代码共有两处 inspect 调用。",
+            ),
+        ] {
+            let mut text = old.to_string();
+            assert!(correct_site_count(&m, &mut text), "{old}");
+            assert_eq!(text, expected);
+            assert!(!correct_site_count(&m, &mut text));
+        }
+        for old in [
+            "三处 inspect 在调试时检查。",
+            "本段共有三处 inspect 调用，分别位于第 42、43 和 44 行。",
+            "本段共有三处 inspect。主引文中 inspect 调用共 5 处。",
+            "本段共有三处 inspect 调用吗？",
+            "“本段共有三处 inspect”是旧说法。",
+        ] {
+            let mut text = old.to_string();
+            assert!(!correct_site_count(&m, &mut text), "{old}");
+            assert_eq!(text, old);
+        }
     }
 
     #[test]
