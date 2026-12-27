@@ -6,6 +6,7 @@ mod delegation;
 pub(super) mod dispatch;
 
 const LIMIT: usize = 4096;
+const FRESH_DEFINITIONS: usize = 2;
 
 struct Call {
     line: usize,
@@ -120,7 +121,7 @@ impl Supplement {
     }
 
     fn add(&mut self, item: Entry) {
-        if self.0.len() < 2 {
+        if self.0.len() < FRESH_DEFINITIONS {
             self.add_within_budget(item);
         }
     }
@@ -204,7 +205,7 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
     };
     for direct_call in direct.into_iter().filter_map(entry) {
         selected.add(direct_call);
-        if selected.0.len() == 2 {
+        if selected.0.len() == FRESH_DEFINITIONS {
             break;
         }
         if let Some(first) = selected.0.first() {
@@ -214,12 +215,12 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
                 .filter_map(entry)
             {
                 selected.add(helper);
-                if selected.0.len() == 2 {
+                if selected.0.len() == FRESH_DEFINITIONS {
                     break;
                 }
             }
         }
-        if selected.0.len() == 2 {
+        if selected.0.len() == FRESH_DEFINITIONS {
             break;
         }
     }
@@ -736,8 +737,9 @@ pub(super) async fn prefetch_named(
 // the same direct-call resolver and require the complete original set.
 pub(super) async fn restore(cwd: &Path, receipt: &Value, payload: &Value) -> Option<Supplement> {
     let rows = receipt["_blocks"].get("review_sources")?.as_array()?;
-    // A fresh supplement resolves at most two definitions. Never truncate.
-    if rows.is_empty() || rows.len() > 2
+    // The seal can cover definitions retained across several rounds. The
+    // serialized source list must fit inside the original evidence budget.
+    if rows.is_empty() || compact(rows).ok()?.len() > LIMIT
         || !payload["_write_inputs"].is_string()
         || payload["_write_inputs"] != receipt["_write_inputs"]
         || !publication::verified_blocks(receipt).ok()?
@@ -750,7 +752,7 @@ pub(super) async fn restore(cwd: &Path, receipt: &Value, payload: &Value) -> Opt
     }
     let material: Material = serde_json::from_value(payload.clone()).ok()?;
     let names = wanted.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>().join(" ");
-    let resolved = supplement(cwd, &material, &names, payload, None).await?;
+    let resolved = resolve_supplement(cwd, &material, &names, payload, None, wanted.len()).await?;
     (resolved.sources().cloned().collect::<BTreeSet<_>>() == wanted).then_some(resolved)
 }
 
@@ -760,6 +762,17 @@ pub(super) async fn supplement(
     feedback: &str,
     payload: &Value,
     previous: Option<&Supplement>,
+) -> Option<Supplement> {
+    resolve_supplement(cwd, m, feedback, payload, previous, FRESH_DEFINITIONS).await
+}
+
+async fn resolve_supplement(
+    cwd: &Path,
+    m: &Material,
+    feedback: &str,
+    payload: &Value,
+    previous: Option<&Supplement>,
+    max_definitions: usize,
 ) -> Option<Supplement> {
     let primary = Source {
         path: m.source_path.clone(),
@@ -822,10 +835,13 @@ pub(super) async fn supplement(
                             && item.call_line == call.line
                     })
                 }) {
-                    selected.add(existing.clone());
+                    selected.add_within_budget(existing.clone());
+                    if selected.0.len() == max_definitions {
+                        break;
+                    }
                     continue;
                 }
-                if searched.len() >= 2
+                if searched.len() >= max_definitions
                     || !searched.insert(call.name.clone())
                     || tokio::time::Instant::now() >= deadline
                 {
@@ -838,18 +854,18 @@ pub(super) async fn supplement(
                 };
                 def
             };
-            selected.add(Entry {
+            selected.add_within_budget(Entry {
                 via: source.symbol.clone(),
                 call_path: source.path.clone(),
                 call_line: call.line,
                 delegation: delegation::derive(source, code, call.line, &def),
                 definition: def,
             });
-            if selected.0.len() == 2 {
+            if selected.0.len() == max_definitions {
                 break;
             }
         }
-        if selected.0.len() == 2 {
+        if selected.0.len() == max_definitions {
             break;
         }
     }

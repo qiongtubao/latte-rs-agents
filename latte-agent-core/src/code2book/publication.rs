@@ -1257,7 +1257,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         git(root, &["init", "-q"]).unwrap();
-        let code = "void release(void) {}\nvoid other(void) {}\nvoid run(void) { release(); }";
+        let code = "void release(void) {}\nvoid other(void) {}\nvoid run(void) { release(); finish(); close_file(); }\nvoid finish(void) {}\nvoid close_file(void) {}";
         std::fs::write(root.join("demo.c"), code).unwrap();
         git(root, &["add", "demo.c"]).unwrap();
         git(root, &["-c", "user.name=test", "-c", "user.email=test@example.com",
@@ -1269,7 +1269,7 @@ mod tests {
         payload["symbol"] = json!("run");
         payload["source_path"] = json!("demo.c");
         payload["start_line"] = json!(3);
-        payload["code"] = json!(["void run(void) { release(); }"]);
+        payload["code"] = json!(["void run(void) { release(); finish(); close_file(); }"]);
         payload["_write_inputs"] = json!("same");
         let source = json!({"path":"demo.c","symbol":"release","start":1,"end":1});
         let other = json!({"path":"demo.c","symbol":"other","start":2,"end":2});
@@ -1286,6 +1286,18 @@ mod tests {
         for rows in [json!([]), json!([source, source]), json!([source, other]), json!([other])] {
             assert!(review_calls::restore(root, &signed(rows), &payload).await.is_none());
         }
+        // A later review may keep an earlier definition alongside two new ones.
+        let finish = json!({"path":"demo.c","symbol":"finish","start":4,"end":4});
+        let close = json!({"path":"demo.c","symbol":"close_file","start":5,"end":5});
+        let accumulated = signed(json!([close, finish, source]));
+        let complete = review_calls::restore(root, &accumulated, &payload).await.unwrap();
+        assert_eq!(complete.sources().count(), 3);
+        assert!(complete.prompt().unwrap().contains("void close_file(void) {}"));
+        let missing = signed(json!([source, finish, other]));
+        assert!(review_calls::restore(root, &missing, &payload).await.is_none());
+        let mut tampered = accumulated;
+        tampered["_blocks"]["review_sources"][2]["end"] = json!(2);
+        assert!(review_calls::restore(root, &tampered, &payload).await.is_none());
         prior["_blocks"]["review_sources"][0]["start"] = json!(2);
         assert!(review_calls::restore(root, &prior, &payload).await.is_none());
         payload["_write_inputs"] = json!("new");
