@@ -24,7 +24,7 @@ enum Cases {
     Legacy([LegacyCase; 2]),
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ExperimentCase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,7 +36,7 @@ struct ExperimentCase {
     expected: Expected,
 }
 
-#[derive(Clone, Deserialize, Serialize, Debug)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct FixedExperiment {
     startup: String,
@@ -310,8 +310,66 @@ impl SourceScope {
     }
 }
 
+// A case ID is local to a comparison. Never resolve the two sides
+// independently: an article can cite several comparisons with shared IDs.
+struct CasePair<'a> {
+    group: &'a Group,
+    main: &'a ExperimentCase,
+    contrast: &'a ExperimentCase,
+}
+
 impl Route {
-    // A unique uncited pair can explain a missing field, but cannot supply it.
+    // An uncited pair may explain a missing field, but cannot supply it.
+    fn resolve_pair(
+        &self, first: &str, second: &str, primary: &str, cited: impl Fn(&str) -> bool,
+    ) -> Result<Option<CasePair<'_>>, &str> {
+        if first.trim().is_empty() || second.trim().is_empty() || first == second {
+            return Ok(None);
+        }
+        let mut missing = Vec::new();
+        let mut found: Vec<CasePair<'_>> = Vec::new();
+        for group in &self.groups {
+            let (Some(name), Some(Cases::Structured([a, b]))) = (&group.compare, &group.cases) else {
+                continue;
+            };
+            let (main, contrast) = if first == a.case_id && second == b.case_id {
+                (a, b)
+            } else if first == b.case_id && second == a.case_id {
+                (b, a)
+            } else {
+                continue;
+            };
+            if !cited(name) {
+                if group.has_fixed_pair() {
+                    missing.push(name.as_str());
+                }
+                continue;
+            }
+            found.push(CasePair { group, main, contrast });
+        }
+        if let ([], [name]) = (found.as_slice(), missing.as_slice()) {
+            return Err(name);
+        }
+        // Supporting citations may expose the very same recipe. Only the
+        // unique primary comparison may break a tie, and only for equal facts.
+        if found.len() > 1 {
+            let first = &found[0];
+            if found.iter().any(|p| p.main != first.main || p.contrast != first.contrast) {
+                return Ok(None);
+            }
+            found.retain(|p| p.group.compare.as_deref() == Some(primary));
+        }
+        Ok(if found.len() == 1 { found.pop() } else { None })
+    }
+
+    fn selected_pair(&self, article: &Article) -> Option<CasePair<'_>> {
+        let c = article.coverage.as_ref()?;
+        let other = c.contrast.as_ref()?;
+        self.resolve_pair(c.case_id.as_deref()?, other.case_id.as_deref()?, &article.source.symbol, |name| {
+            sources(article).any(|s| s.symbol == name)
+        }).ok()?
+    }
+
     fn fixed_pair(&self, article: &Value) -> Result<Option<(&ExperimentCase, &ExperimentCase)>, &str> {
         let c = &article["coverage"];
         let (Some(first), Some(second)) =
@@ -319,43 +377,13 @@ impl Route {
         else {
             return Ok(None);
         };
-        let mut missing = Vec::new();
-        let mut pairs = self.groups.iter().filter_map(|group| {
-            let name = group.compare.as_ref()?;
-            let Some(Cases::Structured([a, b])) = &group.cases else {
-                return None;
-            };
-            let pair = if first == a.case_id && second == b.case_id {
-                (a, b)
-            } else if first == b.case_id && second == a.case_id {
-                (b, a)
-            } else {
-                return None;
-            };
-            let cited = std::iter::once(&article["source"])
-                .chain(
-                    article["supporting_sources"]
-                        .as_array()
-                        .into_iter()
-                        .flatten(),
-                )
-                .any(|source| source["symbol"].as_str() == Some(name.as_str()));
-            if a.fixed.is_none() || b.fixed.is_none() {
-                return None;
-            }
-            if !cited {
-                missing.push(name.as_str());
-            }
-            cited.then_some(pair)
-        });
-        let first = pairs.next();
-        if pairs.next().is_some() {
-            return Ok(None);
-        }
-        if let (None, [name]) = (first, missing.as_slice()) {
-            return Err(name);
-        }
-        Ok(first)
+        let primary = article["source"]["symbol"].as_str().unwrap_or_default();
+        let pair = self.resolve_pair(first, second, primary, |name| {
+            std::iter::once(&article["source"])
+                .chain(article["supporting_sources"].as_array().into_iter().flatten())
+                .any(|source| source["symbol"].as_str() == Some(name))
+        })?;
+        Ok(pair.filter(|p| p.group.has_fixed_pair()).map(|p| (p.main, p.contrast)))
     }
 
     pub(super) fn explain_missing_fields(&self, raw: &str, mut error: String) -> String {
@@ -428,25 +456,14 @@ impl Route {
     }
 
     pub(super) fn fixed_experiments(&self, article: &Article) -> [Option<(String, &str)>; 2] {
-        let mut fixed = [None, None];
-        let Some(c) = article.coverage.as_ref() else { return fixed };
-        let Some(other) = c.contrast.as_ref() else { return fixed };
-        for group in self.experiment_groups(article) {
-            let Some(Cases::Structured(cases)) = &group.cases else {
-                continue;
-            };
-            for (slot, (id, expected)) in fixed.iter_mut().zip([
-                (&c.case_id, &c.expected),
-                (&other.case_id, &other.expected),
-            ]) {
-                if let Some(recipe) = cases.iter().find(|case| {
-                    id.as_ref() == Some(&case.case_id) && expected.as_ref() == Some(&case.expected)
-                }).and_then(ExperimentCase::fixed_text) {
-                    *slot = Some(recipe);
-                }
-            }
+        let Some(pair) = self.selected_pair(article) else { return [None, None] };
+        let Some(c) = article.coverage.as_ref() else { return [None, None] };
+        if c.expected.as_ref() != Some(&pair.main.expected)
+            || c.contrast.as_ref().and_then(|other| other.expected.as_ref()) != Some(&pair.contrast.expected)
+        {
+            return [None, None];
         }
-        fixed
+        [pair.main.fixed_text(), pair.contrast.fixed_text()]
     }
 
     fn experiment_groups<'a>(&'a self, article: &Article) -> Vec<&'a Group> {
@@ -468,8 +485,9 @@ impl Route {
         article: &Article,
         definitions: &Definitions<'_>,
     ) -> BTreeSet<(String, String)> {
-        self.experiment_groups(article)
+        self.selected_pair(article)
             .into_iter()
+            .map(|pair| pair.group)
             .filter(|group| group.has_fixed_pair() && group.check_contrast(article).is_ok())
             .flat_map(|group| group.cited_targets(article, definitions))
             .collect()
@@ -479,26 +497,29 @@ impl Route {
         &self, cwd: &Path, survey: &Survey, article: &Article, remaining: &mut usize,
     ) -> Option<Value> {
         let definitions = indexed_definitions(survey);
-        self.experiment_groups(article).into_iter().find_map(|group| {
-            let target = group.compare.as_ref()?;
-            // Only reconstruct an unambiguous chain recorded in this survey.
-            let mut cursor = target;
-            let mut path = Vec::new();
-            while Some(cursor) != group.entry.as_ref() {
-                let mut parents = group.edges.iter().filter(|[_, to]| to == cursor);
-                let [parent, _] = parents.next()?;
-                if parents.next().is_some() || path.len() == 12 {
-                    return None;
-                }
-                let [(file, _)] = definitions.get(parent.as_str())?.as_slice() else {
-                    return None;
-                };
-                path.push([file.to_string(), parent.clone()]);
-                cursor = parent;
+        let group = self.selected_pair(article).map(|p| p.group).or_else(|| {
+            let groups = self.experiment_groups(article);
+            let [only] = groups.as_slice() else { return None };
+            Some(*only)
+        })?;
+        let target = group.compare.as_ref()?;
+        // Only reconstruct an unambiguous chain recorded in this survey.
+        let mut cursor = target;
+        let mut path = Vec::new();
+        while Some(cursor) != group.entry.as_ref() {
+            let mut parents = group.edges.iter().filter(|[_, to]| to == cursor);
+            let [parent, _] = parents.next()?;
+            if parents.next().is_some() || path.len() == 12 {
+                return None;
             }
-            path.reverse();
-            pinned_experiment_path(cwd, &survey.revision, &path, target, remaining)
-        })
+            let [(file, _)] = definitions.get(parent.as_str())?.as_slice() else {
+                return None;
+            };
+            path.push([file.to_string(), parent.clone()]);
+            cursor = parent;
+        }
+        path.reverse();
+        pinned_experiment_path(cwd, &survey.revision, &path, target, remaining)
     }
 
     // A branch with exactly one pinned pair needs no model-selected IDs,
@@ -524,6 +545,9 @@ impl Route {
         let Cases::Structured([first, second]) = group.cases.as_ref()? else {
             return None;
         };
+        self.resolve_pair(&first.case_id, &second.case_id, &article.source.symbol, |name| {
+            sources(article).any(|s| s.symbol == name)
+        }).ok()??;
         let side = |case: &ExperimentCase| {
             let (condition, observe) = case.fixed_text()?;
             Some(json!({"case_id":case.case_id,"expected":case.expected,
@@ -811,6 +835,9 @@ impl Route {
     }
 
     pub(super) fn review_cases(&self, article: &Article) -> Option<Value> {
+        if let Some(pair) = self.selected_pair(article) {
+            return Some(json!([[pair.main, pair.contrast]]));
+        }
         let cases = self
             .experiment_groups(article)
             .into_iter()
@@ -3668,13 +3695,13 @@ fn gaps_for(survey: &Survey, outline: &Outline, articles: Vec<&Article>) -> Resu
             continue;
         }
         let groups = route.experiment_groups(article);
-        if groups.iter().any(|g| g.check_contrast(article).is_ok()) {
+        let selected = route.selected_pair(article);
+        if selected.as_ref().is_some_and(|pair| pair.group.check_contrast(article).is_ok()) {
             continue;
         }
         // The required branch citations are already accounted for above.
         // An entry/result article may refer to a trial without owning its pair.
-        let issue = groups
-            .first()
+        let issue = selected.map(|pair| pair.group).or_else(|| groups.first().copied())
             .filter(|_| c.stages.iter().any(|stage| stage == "branch"))
             .and_then(|g| g.check_contrast(article).err().flatten())
             .unwrap_or_else(|| {
@@ -5879,6 +5906,63 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let uncited = json!({"parts":[{"chapters":[{"articles":[a]}]}]});
         let hint = s.route.as_ref().unwrap().explain_missing_fields(&uncited.to_string(), error);
         assert!(hint.contains("文章 cache 的固定实验缺少 imalloc_fastpath"), "{hint}");
+    }
+
+    #[test]
+    fn experiment_binding_never_splices_cited_pairs_or_chooses_by_order() {
+        let case = |id: &str, action: &str, executed: bool| json!({
+            "case_id":id,"action":action,"expected":{"symbol":"emit","executed":executed},
+            "fixed":{"startup":"demo","observe":action}
+        });
+        let group = |name: &str, first: &str, second: &str| json!({
+            "compare":name,"terms":[name],"edges":[[name,"emit"]],
+            "cases":[case(first, name, true),case(second, name, false)]
+        });
+        let mut route = Route {
+            groups: serde_json::from_value(json!([
+                group("step1","on","off"), group("helper","on","skip")
+            ])).unwrap(),
+            ..Default::default()
+        };
+        let build = |first: &str, second: &str| {
+            let mut raw = article("branch", 1, &["branch"]);
+            raw["supporting_sources"] = json!([{"path":"helper.rs","symbol":"helper","start":1,"end":2}]);
+            raw["coverage"] = json!({"stages":["branch"],"case_id":first,
+                "expected":{"symbol":"emit","executed":true},"condition":"original","observe":"primary",
+                "contrast":{"case_id":second,"expected":{"symbol":"emit","executed":false},
+                "condition":"other","observe":"secondary"}});
+            serde_json::from_value::<Article>(raw).unwrap()
+        };
+        let original = build("on","off");
+        for _ in 0..2 {
+            let mut bound = original.clone();
+            route.bind_experiment(&mut bound);
+            let coverage = bound.coverage.as_ref().unwrap();
+            assert_eq!(coverage.observe, "step1");
+            assert_eq!(coverage.contrast.as_ref().unwrap().observe, "step1");
+            assert_eq!(route.review_cases(&bound).unwrap().as_array().unwrap().len(), 1);
+            route.selected_pair(&bound).unwrap().group.check_contrast(&bound).unwrap();
+            route.groups.reverse();
+        }
+        let unchanged = |route: &Route, mut candidate: Article| {
+            let before = candidate.clone();
+            route.bind_experiment(&mut candidate);
+            assert_eq!(candidate, before);
+            assert!(route.fixed_experiments(&candidate).iter().all(Option::is_none));
+        };
+        let mut wrong = original.clone();
+        wrong.coverage.as_mut().unwrap().expected.as_mut().unwrap().executed = false;
+        unchanged(&route, wrong);
+        unchanged(&route, build("on","on"));
+        route.groups[1] = serde_json::from_value(group("helper","other","skip")).unwrap();
+        unchanged(&route, build("on","skip"));
+        route.groups[1] = serde_json::from_value(group("helper","on","off")).unwrap();
+        unchanged(&route, original.clone());
+        assert!(route.fixed_batch_pair(&original, "step1").is_none());
+        let mut compact = json!(original);
+        compact["coverage"].as_object_mut().unwrap().remove("observe");
+        route.expand_draft_experiment(&mut compact);
+        assert!(compact["coverage"].get("observe").is_none());
     }
 
     #[test]
