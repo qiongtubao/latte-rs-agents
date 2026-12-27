@@ -113,6 +113,40 @@ pub(super) fn previous_notes(
     serde_json::from_value(previous).ok()
 }
 
+// Only the new contrast may differ. Authenticate the old text against
+// its exact inputs and re-review the result without importing a verdict.
+pub(super) fn branch_exercise(
+    receipt: &Value,
+    payload: &Value,
+    step: &crate::workflow::WorkflowStepDef,
+    draft: &Draft,
+    m: &Material,
+) -> Option<migration::Seed> {
+    let (question, answer) = m.branch_prediction.as_ref()?.exercise()?;
+    let blocks = &receipt["_blocks"];
+    if m.experiment.is_some()
+        || blocks.get("review_sources").is_some()
+        || !blocks["paragraphs"]["entries"].is_object()
+        || !publication::verified_blocks(receipt).ok()?
+    {
+        return None;
+    }
+    let mut previous = payload.clone();
+    previous["branch_prediction"].as_object_mut()?.remove("contrast")?;
+    let old: Material = serde_json::from_value(previous.clone()).ok()?;
+    if signatures(&previous, draft, step).ok()?["framing"] != blocks["framing"]
+        || receipt["_approval_sha256"] != publication::approval(&old, draft).ok()?
+    {
+        return None;
+    }
+    article_blocks::check_receipts(receipt, draft, &old).ok()?;
+    let mut next = draft.clone();
+    next.self_check = question;
+    next.answer = answer;
+    article_contract::check_submission(&next, m).ok()?;
+    Some(migration::Seed::Draft(compact(&next).ok()?))
+}
+
 pub(super) fn candidate(
     receipt: &Value,
     payload: &Value,

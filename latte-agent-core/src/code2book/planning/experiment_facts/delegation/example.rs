@@ -81,6 +81,79 @@ pub(in crate::code2book) struct Prediction {
     taken: bool,
     return_line: usize,
     result: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contrast: Option<Contrast>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Contrast {
+    parameter: String,
+    from: i64,
+    to: i64,
+    arguments: Vec<i64>,
+    comparison: String,
+    taken: bool,
+    return_line: usize,
+    result: i32,
+}
+
+fn compare(a: i64, op: &str, b: i64) -> Option<bool> {
+    Some(match op {
+        "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        ">" => a > b,
+        "<=" => a <= b,
+        ">=" => a >= b,
+        _ => return None,
+    })
+}
+
+fn invocation(symbol: &str, args: &[i64]) -> String {
+    format!(
+        "{}({})",
+        symbol,
+        args.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+impl Shape {
+    // At a scalar comparison the only boundaries are equality and its
+    // neighbours. Try the left operand first, then the right at int limits.
+    fn contrast(&self, g: &Guard<'_>, args: &[i64], taken: bool) -> Option<Contrast> {
+        let left = self.names.iter().position(|name| name == &g.a)?;
+        let right = self.names.iter().position(|name| name == &g.b)?;
+        for (index, fixed) in [(left, right), (right, left)] {
+            let boundary = args[fixed];
+            for to in [boundary, boundary + 1, boundary - 1] {
+                if to == args[index] || !(-32767..=32767).contains(&to) {
+                    continue;
+                }
+                let mut arguments = args.to_vec();
+                arguments[index] = to;
+                let (a, b) = (arguments[left], arguments[right]);
+                let other = compare(a, &g.op, b)? ^ self.negated;
+                if other == taken {
+                    continue;
+                }
+                let (return_line, result) = self.exits[usize::from(other)];
+                return Some(Contrast {
+                    parameter: self.names[index].clone(),
+                    from: args[index],
+                    to,
+                    arguments,
+                    comparison: format!("{a} {} {b}", g.op),
+                    taken: other,
+                    return_line,
+                    result,
+                });
+            }
+        }
+        None
+    }
 }
 
 impl Prediction {
@@ -140,42 +213,32 @@ impl Prediction {
             owner.end = span.end;
         }
         let g = guard(&owner, raw, external)?;
-        let shape = g.shape?;
+        let shape = g.shape.as_ref()?;
         if g.conditional
             || args.len() != shape.names.len()
             || args.iter().any(|a| !(-32767..=32767).contains(a))
         {
             return None;
         }
-        let parameters: BTreeMap<_, _> =
-            shape.names.into_iter().zip(args.iter().copied()).collect();
+        let parameters: BTreeMap<_, _> = shape
+            .names
+            .iter()
+            .cloned()
+            .zip(args.iter().copied())
+            .collect();
         if parameters.len() != args.len() {
             return None;
         }
         let (a, b) = (*parameters.get(&g.a)?, *parameters.get(&g.b)?);
-        let comparison_value = match g.op.as_str() {
-            "==" => a == b,
-            "!=" => a != b,
-            "<" => a < b,
-            ">" => a > b,
-            "<=" => a <= b,
-            ">=" => a >= b,
-            _ => return None,
-        };
+        let comparison_value = compare(a, &g.op, b)?;
         let taken = comparison_value ^ shape.negated;
         let (return_line, result) = shape.exits[usize::from(taken)];
         if !(src.start..=src.end).contains(&return_line) {
             return None;
         }
         Some(Self {
-            call: format!(
-                "{}({})",
-                src.symbol,
-                args.iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            call: invocation(&src.symbol, args),
+            contrast: shape.contrast(&g, args, taken),
             parameters,
             comparison: format!("{a} {} {b}", g.op),
             comparison_site: format!("{}:{} 的 {}", g.path, g.at, g.name),
@@ -186,6 +249,30 @@ impl Prediction {
             return_line,
             result,
         })
+    }
+
+    pub(in crate::code2book) fn exercise(&self) -> Option<(String, String)> {
+        let c = self.contrast.as_ref()?;
+        let symbol = self.call.split_once('(')?.0;
+        let call = invocation(symbol, &c.arguments);
+        let truth = |b| if b { "真" } else { "假" };
+        let operation = if self.negated { "取反后的" } else { "" };
+        Some((
+            format!(
+                "从主例 {} 出发，只把 {} 从 {} 改为 {}，调用 {call} 时会执行哪条返回语句？返回值是多少？",
+                self.call, c.parameter, c.from, c.to
+            ),
+            format!(
+                "{} 比较 {}，结果为{}。第 {} 行{operation}条件为{}，因此执行第 {} 行的 return {}。",
+                self.comparison_site,
+                c.comparison,
+                truth(c.taken ^ self.negated),
+                self.guard_line,
+                truth(c.taken),
+                c.return_line,
+                c.result
+            ),
+        ))
     }
 
     pub(in crate::code2book) fn recap(&self) -> String {
@@ -260,6 +347,33 @@ mod tests {
     }
 
     #[test]
+    fn contrast_changes_one_forwarded_operand_and_flips_the_actual_branch() {
+        for op in ["<", "<=", ">", ">=", "==", "!="] {
+            for negation in ["!", ""] {
+                let raw = RAW
+                    .replace("a < b", &format!("a {op} b"))
+                    .replace("!lower", &format!("{negation}lower"));
+                for args in [[8, 7], [7, 8], [0, 0], [32767, 32767], [-32767, -32767]] {
+                    let p = predict(&raw, &args).unwrap();
+                    let c = p.contrast.as_ref().unwrap();
+                    assert_eq!(
+                        args.iter()
+                            .zip(&c.arguments)
+                            .filter(|(a, b)| a != b)
+                            .count(),
+                        1
+                    );
+                    let other = predict(&raw, &c.arguments).unwrap();
+                    assert_ne!(other.taken, p.taken);
+                    assert_eq!((other.return_line, other.result), (c.return_line, c.result));
+                    let (question, answer) = p.exercise().unwrap();
+                    assert!(question.contains(&other.call) && answer.contains(&other.comparison));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn incomplete_or_unsafe_paths_do_not_produce_a_prediction() {
         for raw in [
             RAW.replace("return a", "if (b == 0) return 1; return a"),
@@ -289,6 +403,29 @@ mod tests {
             "branch_prediction":predict(RAW,&[8,7]).unwrap()
         }))
         .unwrap();
+        let prediction = m.branch_prediction.as_ref().unwrap();
+        let (question, answer) = prediction.exercise().unwrap();
+        let pair = json!({"self_check":question, "answer":answer});
+        for field in ["self_check", "answer"] {
+            assert!(
+                article_contract::ArticleContract::example_conflict(&m, &pair, &[field.into()])
+                    .is_some()
+            );
+        }
+        let mut stale = json!(prediction);
+        stale.as_object_mut().unwrap().remove("contrast");
+        let prior: Prediction = serde_json::from_value(stale).unwrap();
+        assert!(prior.exercise().is_none());
+        let mut issues = article_repair::Failure::default();
+        check_body(
+            &m,
+            &BTreeMap::from([("比较".into(), "判断两个数的大小关系。".into())]),
+            "交换实参顺序后再比较。",
+            &question,
+            "旧答案与对照例不符。",
+            &mut issues,
+        );
+        assert!(issues.only_field("answer"), "{}", issues.reason());
         let generated = article_batches::generated_example(&m).unwrap();
         let mut draft = json!(generated.example);
         draft["example_reason"] = json!("先比较两个参数，再判断条件。");

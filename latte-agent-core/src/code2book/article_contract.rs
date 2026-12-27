@@ -237,6 +237,12 @@ impl ArticleContract<'_> {
             return Some("小结由主例实参与固定源码的返回路径生成，不能单独改写。".into());
         }
         if fields.iter().any(|f| matches!(f.as_str(), "self_check" | "answer")) {
+            if let Some((question, answer)) = m.branch_prediction.as_ref().and_then(|p| p.exercise()) {
+                if fields.iter().any(|f| (f == "self_check" && draft[f] == question)
+                    || (f == "answer" && draft[f] == answer)) {
+                    return Some("自测与答案由固定源码的对照输入共同生成，不能单独改写。".into());
+                }
+            }
             if let Some((question, answer)) = calculation_steps::context::exercise(
                 m, draft["example_input"].as_str()?, draft["example_result"].as_str()?,
             ) {

@@ -545,6 +545,11 @@ pub(super) fn review_seed(
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
     if signatures(payload, &draft, step).ok()?["framing"] != saved {
+        if restored.is_none() {
+            if let Some(seed) = refresh::branch_exercise(receipt, payload, step, &draft, &m) {
+                return Some(seed);
+            }
+        }
         return refresh::candidate(receipt, payload, step, &draft, loaded, &m);
     }
     if receipt["_approval_sha256"] != publication::approval(&m, &draft).ok()? {
@@ -873,6 +878,12 @@ impl Batch {
     fn example_check(&self) -> Option<(String, String)> {
         let example = self.example.as_ref()?;
         let coverage = self.material.coverage.as_ref()?;
+        if let Some(prediction) = &self.material.branch_prediction {
+            let (input, result, _) = prediction.fields();
+            if example.example_input == input && example.example_result == result {
+                return prediction.exercise();
+            }
+        }
         if let Some(facts) = address::derive(&self.material) {
             let (input, result, _) = facts.example(&coverage.condition);
             return (example.example_input == input && example.example_result == result)

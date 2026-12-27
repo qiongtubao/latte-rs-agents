@@ -6554,6 +6554,13 @@ fn check_body(
     answer: &str,
     failures: &mut article_repair::Failure,
 ) {
+    if let Some((question, solution)) = material.branch_prediction.as_ref().and_then(|p| p.exercise()) {
+        for (field, actual, expected) in [("self_check", self_check, question), ("answer", answer, solution)] {
+            if actual != expected {
+                failures.add(field, format!("请沿用固定源码推演的对照例「{expected}」"));
+            }
+        }
+    }
     for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
         check_paragraph(field, text, material, failures);
     }
