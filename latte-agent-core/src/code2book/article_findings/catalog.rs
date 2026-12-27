@@ -238,6 +238,9 @@ fn entries(m: &Value) -> Vec<Entry> {
             }
         }
     }
+    if m["branch_prediction"].is_object() {
+        add("branch_prediction", "branch_prediction".into(), &m["branch_prediction"]);
+    }
     for key in ["boundary", "result_bound", "left", "right"] {
         let item = &m["calculation_evidence"][key];
         if item.is_string() {

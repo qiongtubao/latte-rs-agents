@@ -176,6 +176,14 @@ impl ArticleContract<'_> {
             ExampleBasis::Address(facts) => {
                 ("address_calculation", "address_calculation", json!(facts))
             }
+            ExampleBasis::Branch(proof) => {
+                if !matching_input { return ExampleOwnership::default(); }
+                return ExampleOwnership {
+                    input: Some("branch_prediction"),
+                    result: Some("branch_prediction"),
+                    proof: Some(proof),
+                };
+            }
             ExampleBasis::Decision(proof) => {
                 if !matching_input { return ExampleOwnership::default(); }
                 ("calculation_steps", "coverage.condition", proof)
@@ -223,6 +231,11 @@ impl ArticleContract<'_> {
         draft: &Value,
         fields: &[String],
     ) -> Option<String> {
+        if fields.iter().any(|f| f == "recap")
+            && m.branch_prediction.as_ref().is_some_and(|p| draft["recap"] == p.recap())
+        {
+            return Some("小结由主例实参与固定源码的返回路径生成，不能单独改写。".into());
+        }
         if fields.iter().any(|f| matches!(f.as_str(), "self_check" | "answer")) {
             if let Some((question, answer)) = calculation_steps::context::exercise(
                 m, draft["example_input"].as_str()?, draft["example_result"].as_str()?,
@@ -315,7 +328,7 @@ impl<'a> ArticleContract<'a> {
         } else if facts.contains_key("local_call_context") {
             evidence.insert("terms", vec!["local_call_context"]);
         }
-        for key in ["primary_request", "sample_selection"] {
+        for key in ["primary_request", "sample_selection", "branch_prediction"] {
             if facts.contains_key(key) {
                 for field in ["introduction", "explanation", "recap", "example_reason"] {
                     evidence.entry(field).or_default().push(key);
@@ -328,6 +341,9 @@ impl<'a> ArticleContract<'a> {
         } else {
             if coverage.is_some() {
                 let mut input = vec!["coverage.condition"];
+                if facts.contains_key("branch_prediction") {
+                    input.push("branch_prediction");
+                }
                 if facts.contains_key("address_calculation") {
                     input.push("address_calculation");
                 }
@@ -338,7 +354,7 @@ impl<'a> ArticleContract<'a> {
                 if !m.calculation_steps.is_empty() {
                     result.extend(["calculation_steps", "coverage.condition"]);
                 }
-                for key in ["calculation_origins", "calculation_evidence", "address_calculation"] {
+                for key in ["calculation_origins", "calculation_evidence", "address_calculation", "branch_prediction"] {
                     if facts.contains_key(key) {
                         result.push(key);
                     }

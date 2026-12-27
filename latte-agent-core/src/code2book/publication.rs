@@ -652,6 +652,7 @@ fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, S
             serde_json::from_value(record.clone()).map_err(|e| e.to_string())?;
         record.check(input, &material.revision)?;
         material.experiment = Some(record);
+        material.branch_prediction = None;
     }
     let draft = validate_draft(raw, material).map_err(|e| format!("{input}：{e}"))?;
     let signature = approval(material, &draft)?;

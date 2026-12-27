@@ -3690,6 +3690,8 @@ struct Material {
     // Reconstructed from pinned calls, never supplied by a draft.
     #[serde(default, skip_serializing)]
     argument_paths: Option<Value>,
+    #[serde(default, skip_serializing)]
+    branch_prediction: Option<planning::Prediction>,
     // Rebuilt from pinned syntax and included in the write policy, not the
     // historical material digest.
     #[serde(default, skip_serializing)]
@@ -6304,6 +6306,8 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.shared_writes = shared.writes;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
+    // Rebuild for both authoring and export, never trust saved model text.
+    m.branch_prediction = planning::Prediction::derive(cwd, book, article, &m, &raw);
     m.upstream_sources = return_facts::calls::upstream(&m, &raw);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
     Ok(m)
@@ -6326,6 +6330,7 @@ fn article_material(
     Ok(Material {
         callers: Vec::new(),
         argument_paths: None,
+        branch_prediction: None,
         calculation_origins: None,
         article_contract: None,
         macro_candidates: Vec::new(),
@@ -6518,6 +6523,17 @@ fn check_example(
             }
         }
     } else {
+        if let Some(prediction) = &material.branch_prediction {
+            let (expected_input, expected_result, _) = prediction.fields();
+            for (field, actual, expected) in [
+                ("example_input", input, expected_input),
+                ("example_result", result, expected_result),
+            ] {
+                if actual != expected {
+                    failures.add(field, format!("请保留固定源码推演值「{expected}」"));
+                }
+            }
+        }
         check_paragraph("example_input", input, material, failures);
         check_paragraph("example_result", result, material, failures);
     }
@@ -6567,6 +6583,12 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
     check_paragraph("introduction", &d.introduction, material, &mut failures);
     check_paragraph("recap", &d.recap, material, &mut failures);
+    if let Some(prediction) = &material.branch_prediction {
+        let expected = prediction.recap();
+        if d.recap != expected {
+            failures.add("recap", format!("小结应沿用主例的分支推演：{expected}"));
+        }
+    }
     for (field, text) in [("introduction", &d.introduction), ("explanation", &d.explanation), ("recap", &d.recap), ("answer", &d.answer)] {
         if let Some(error) = calculation_steps::context::scope_conflict(material, &d.example_input, &d.example_result, text) {
             failures.add(field, error);
@@ -6912,6 +6934,11 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if material.experiment.is_some() {
+        material.branch_prediction = None;
+    } else if let Some(prediction) = &material.branch_prediction {
+        facts.insert("branch_prediction", json!(prediction));
+    }
     if !material.upstream_sources.is_empty() {
         facts.insert("upstream_sources", json!(material.upstream_sources));
     }

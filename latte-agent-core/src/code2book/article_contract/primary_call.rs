@@ -5,7 +5,7 @@ use super::*;
 #[derive(Debug, PartialEq, Serialize)]
 pub(in crate::code2book) struct Call<'a> {
     symbol: &'a str,
-    arguments: Vec<i64>,
+    pub(in crate::code2book) arguments: Vec<i64>,
 }
 
 // Do not match a suffix of a longer identifier or another receiver's method.

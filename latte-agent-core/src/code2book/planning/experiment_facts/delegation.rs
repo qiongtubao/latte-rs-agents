@@ -3,6 +3,8 @@
 use super::*;
 use argument_paths::{children, parameters};
 use tree_sitter::Node;
+mod example;
+pub(in crate::code2book) use example::Prediction;
 
 static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -100,6 +102,7 @@ fn check<'a, 'b>(
         b,
         at,
         conditional,
+        ..
     } = guard(source, raw, external)?;
     for hit in claims {
         // With early exits, only flag an explicit attribution to the same
@@ -147,6 +150,7 @@ struct Guard<'a> {
     b: String,
     at: usize,
     conditional: bool,
+    shape: Option<example::Shape>,
 }
 
 fn guard<'a, 'b>(
@@ -241,6 +245,7 @@ fn guard<'a, 'b>(
         return None;
     }
     (a != b).then(|| Guard {
+        shape: example::shape(raw, caller, code, callee),
         path: citation.as_ref().unwrap_or(source).path.clone(),
         name,
         line,
