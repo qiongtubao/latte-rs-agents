@@ -33,7 +33,7 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     }
     let paths = &guide.definition.as_ref()?.paths;
     let Some(call) = paths.get(&line) else {
-        return guard_note(m, paths, line);
+        return guard_note(m, paths, line).or_else(|| argument_note(m, paths, line));
     };
     let history = call
         .requires
@@ -57,6 +57,68 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
         "执行到本行之前，{history}。{site}调用 {}{args}{exit}。",
         call.callee
     ))
+}
+
+// The first line owns the call and its control-flow proof. A continuation
+// owns only the complete argument expressions written on that line. Check
+// the whole statement against the saved path before binding a read-only note.
+fn argument_note(m: &Material, paths: &BTreeMap<usize, Call>, line: usize) -> Option<String> {
+    let (&start, call) = paths.range(..line).next_back()?;
+    let end = call.end?;
+    let expected = call.arguments.as_deref()?;
+    if line > end || end <= start {
+        return None;
+    }
+    let rows = m
+        .code
+        .get(start.checked_sub(m.start_line)?..=end.checked_sub(m.start_line)?)?;
+    let raw = rows.join("\n");
+    let tree = return_facts::parse_c(&raw)?;
+    let statements = argument_paths::children(tree.root_node())?;
+    let [stmt] = statements.as_slice() else {
+        return None;
+    };
+    let kind = if call.returns {
+        "return_statement"
+    } else {
+        "expression_statement"
+    };
+    if stmt.kind() != kind || raw[stmt.byte_range()] != *raw.trim() {
+        return None;
+    }
+    let expr = stmt.named_child(0)?;
+    let name = expr.child_by_field_name("function")?;
+    if expr.kind() != "call_expression"
+        || name.kind() != "identifier"
+        || raw[name.byte_range()] != call.callee
+        || simple_arguments(&raw, expr)? != expected
+    {
+        return None;
+    }
+    let args = argument_paths::children(expr.child_by_field_name("arguments")?)?;
+    let row = line - start;
+    let mut parts = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if arg.start_position().row > row || arg.end_position().row < row {
+            continue;
+        }
+        if arg.start_position().row != row || arg.end_position().row != row {
+            return None;
+        }
+        parts.push(format!("第 {} 个实参为 {}", i + 1, &raw[arg.byte_range()]));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut note = format!(
+        "接续第 {start} 行对 {} 的调用，{}。",
+        call.callee,
+        parts.join("，")
+    );
+    if line == end && call.returns {
+        note.push_str("调用结束后，当前函数直接返回该调用的结果。");
+    }
+    Some(note)
 }
 
 // A row number alone cannot bind a condition. Match the displayed if to
@@ -479,31 +541,31 @@ impl Scan<'_> {
             return None;
         }
         let args = if n.end_position().row > n.start_position().row {
-            self.simple_arguments(*call)
+            simple_arguments(self.raw, *call)
         } else {
             None
         };
         Some((fragment(self.raw, name)?, args))
     }
+}
 
-    // Only copy complete, short argument lists. Ignore comments between
-    // arguments, but never split nested expressions at textual commas.
-    fn simple_arguments(&self, call: Node<'_>) -> Option<String> {
-        let list = call.child_by_field_name("arguments")?;
-        let mut args = Vec::new();
-        for arg in argument_paths::children(list)? {
-            let text = fragment(self.raw, arg)?;
-            if !text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_(), &*".contains(c))
-            {
-                return None;
-            }
-            args.push(text);
+// Only copy complete, short argument lists. Ignore comments between
+// arguments, but never split nested expressions at textual commas.
+fn simple_arguments(raw: &str, call: Node<'_>) -> Option<String> {
+    let list = call.child_by_field_name("arguments")?;
+    let mut args = Vec::new();
+    for arg in argument_paths::children(list)? {
+        let text = fragment(raw, arg)?;
+        if !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_(), &*".contains(c))
+        {
+            return None;
         }
-        let text = format!("({})", args.join(", "));
-        (text.len() <= 120).then_some(text)
+        args.push(text);
     }
+    let text = format!("({})", args.join(", "));
+    (text.len() <= 120).then_some(text)
 }
 
 #[cfg(test)]
@@ -718,7 +780,9 @@ mod tests {
             ));
             assert!(article_contract::note_error(&m, line, "这里是条件判断。").is_some());
         }
-        assert!(path_note(&m, 7).is_none());
+        let tail = path_note(&m, 7).unwrap();
+        assert!(tail.contains("第 1 个实参为 n") && tail.contains("直接返回"));
+        assert_eq!(article_contract::note_error(&m, 7, &tail), None);
         assert!(path_note(&m, 11).is_none());
     }
 
@@ -750,6 +814,15 @@ mod tests {
             "{note}"
         );
         assert_eq!(article_contract::note_error(&m, 3, &note), None);
+        let tail = path_note(&m, 4).unwrap();
+        assert!(tail.contains("第 3 个实参为 true") && !tail.contains("直接返回"));
+        assert_eq!(article_contract::note_error(&m, 4, &tail), None);
+        let multi = material(&raw.replace("/* enabled */ true", "n, /* enabled */ true"));
+        let multi_note = path_note(&multi, 4).unwrap();
+        assert!(multi_note.contains("第 3 个实参为 n，第 4 个实参为 true"));
+        assert_eq!(article_contract::note_error(&multi, 4, &multi_note), None);
+        m.code[1] = " false);".into();
+        assert!(path_note(&m, 4).is_none());
         let call = m.calculation_steps[0]
             .definition
             .as_mut()
@@ -760,6 +833,7 @@ mod tests {
         call.omit_details();
         let old: Material = decode(&compact(&m).unwrap()).unwrap();
         assert!(path_note(&old, 3).unwrap().ends_with("本行调用 clean。"));
+        assert!(path_note(&old, 4).is_none());
     }
 
     #[test]
