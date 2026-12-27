@@ -259,7 +259,7 @@ impl Guard {
 pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, Vec<String>> {
     let mut files = BTreeMap::<&str, Vec<&Article>>::new();
     for a in outline_articles(&book.outline) {
-        if a.coverage.is_some() && graph_language(&a.source.path).ok() == Some("c") {
+        if a.coverage.is_some() && inputs::supports(&a.source.path) {
             files.entry(&a.source.path).or_default().push(a);
         }
     }
@@ -268,10 +268,7 @@ pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, 
         let Ok(raw) = pinned_source_text(cwd, &book.revision, path, MAX_TARGET_SOURCE_BYTES) else {
             continue;
         };
-        let Ok(sites) = symbols::index("c", &raw) else {
-            continue;
-        };
-        let Some(tree) = return_facts::parse_c(&raw) else {
+        let Some((sites, tree)) = parse(path, &raw) else {
             continue;
         };
         let mut seen = BTreeSet::new();
@@ -285,7 +282,7 @@ pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, 
                     .or_default()
                     .push(input.note(line, &a.source.symbol));
             }
-            if !seen.insert(site.byte_end()) {
+            if graph_language(path) != Ok("c") || !seen.insert(site.byte_end()) {
                 continue;
             }
             let Some(function) = site.syntax_node(&tree) else {

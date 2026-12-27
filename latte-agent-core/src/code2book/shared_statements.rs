@@ -6,6 +6,21 @@ pub(super) mod inputs;
 use std::sync::LazyLock;
 use tree_sitter::Node;
 
+// Both outline guidance and article validation use the same grammar and
+// source offsets as Code Graph. Unsupported analyses are optional.
+pub(super) fn parse(
+    path: &str,
+    raw: &str,
+) -> Option<(std::sync::Arc<Vec<symbols::Site>>, tree_sitter::Tree)> {
+    if !inputs::supports(path) {
+        return None;
+    }
+    let lang = graph_language(path).ok()?;
+    let sites = symbols::index(lang, raw).ok()?;
+    let tree = symbols::parser_for(lang).ok()?.parse(raw, None)?;
+    Some((sites, tree))
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Exit {
     lesson: String,
@@ -399,7 +414,7 @@ mod tests {
         if survey
             .files
             .keys()
-            .all(|p| graph_language(p).unwrap() != "c")
+            .all(|p| !inputs::supports(p))
         {
             assert!(notes.is_empty());
         }

@@ -295,7 +295,7 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
 }
 
 pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node<'_>, &[symbols::Site], &tree_sitter::Tree)) -> Option<BTreeMap<usize, Fact>> {
-    if graph_language(&m.source_path).ok()? != "c" || m.code.is_empty() {
+    if m.code.is_empty() {
         return None;
     }
     let source = Source {
@@ -305,14 +305,13 @@ pub(super) fn with_definition(m: &Material, raw: &str, inspect: impl FnOnce(Node
         end: m.start_line.checked_add(m.code.len() - 1)?,
         definition: None,
     };
-    let sites = symbols::index("c", raw).ok()?;
+    let (sites, tree) = shared_statements::parse(&m.source_path, raw)?;
     let site = defining_site(&sites, &source)?;
-    let tree = return_facts::parse_c(raw)?;
     let function = site.syntax_node(&tree)?;
+    inspect(function, &sites, &tree);
     if function.kind() != "function_definition" {
         return None;
     }
-    inspect(function, &sites, &tree);
     let body = function.child_by_field_name("body")?;
     // A type macro may confuse the signature parser. In that case bind
     // only complete declarations in a separately valid body.

@@ -6149,7 +6149,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let mut entry_writes = BTreeMap::new();
     m.local_facts = local_facts::with_definition(&m, &raw, |function, sites, tree| {
         entry_writes = shared_statements::inputs::collect(&book.outline, article, &raw, sites, tree);
-        shared = shared_statements::collect(&book.outline, article, function, &raw);
+        if function.kind() == "function_definition" {
+            shared = shared_statements::collect(&book.outline, article, function, &raw);
+        }
     }).unwrap_or_default();
     m.entry_writes = entry_writes;
     m.shared_returns = shared.returns;
