@@ -105,7 +105,7 @@ fn statements(block: Node<'_>) -> Option<Vec<Node<'_>>> {
     }
 }
 
-fn returned(code: &str, lang: &str, start: usize, node: Node<'_>) -> Option<Exit> {
+fn operand<'a>(code: &'a str, node: Node<'_>) -> Option<&'a str> {
     if node.start_position().row != node.end_position().row {
         return None;
     }
@@ -120,6 +120,11 @@ fn returned(code: &str, lang: &str, start: usize, node: Node<'_>) -> Option<Exit
     if text.len() > 256 {
         return None;
     }
+    Some(text)
+}
+
+fn returned(code: &str, lang: &str, start: usize, node: Node<'_>) -> Option<Exit> {
+    let text = operand(code, node)?;
     let value = match (lang, text) {
         ("python", "True") => Some(true),
         ("python", "False") => Some(false),
@@ -135,11 +140,27 @@ fn returned(code: &str, lang: &str, start: usize, node: Node<'_>) -> Option<Exit
 
 // A literal belongs to its own statement, independently of whether a
 // complete suffix can be reconstructed or the statement is reachable.
-pub(in crate::code2book) fn literal_return(code: &str, lang: &str, node: Node<'_>) -> Option<bool> {
+pub(in crate::code2book) fn literal_return<'a>(
+    code: &'a str,
+    lang: &str,
+    node: Node<'_>,
+) -> Option<&'a str> {
     if !matches!(node.kind(), "return_statement" | "return_expression") {
         return None;
     }
-    returned(code, lang, 1, node)?.value
+    let text = operand(code, node)?;
+    // Source spelling only. Do not evaluate macros, implicit conversions,
+    // type suffixes, octal notation, or shadowable library constructors.
+    let known = match text {
+        "true" | "false" => lang != "python",
+        "True" | "False" | "None" => lang == "python",
+        "NULL" => matches!(lang, "c" | "cpp"),
+        "nullptr" => lang == "cpp",
+        "nil" => lang == "go",
+        "null" => matches!(lang, "javascript" | "typescript" | "tsx"),
+        _ => text.parse::<i64>().is_ok_and(|n| n.to_string() == text),
+    };
+    known.then_some(text)
 }
 
 impl Builder<'_> {
@@ -316,10 +337,11 @@ pub(super) fn context(
 
 // The wording adapter only extracts explicit claims. Each claim must be
 // independently contradicted by the same pinned control-flow graph.
-enum Claim {
+enum Claim<'a> {
     Literal {
         line: usize,
-        value: bool,
+        value: &'a str,
+        expression: bool,
     },
     Exclusion {
         guard: usize,
@@ -328,11 +350,11 @@ enum Claim {
     },
 }
 
-fn claims(text: &str) -> impl Iterator<Item = Claim> + '_ {
+fn claims(text: &str) -> impl Iterator<Item = Claim<'_>> + '_ {
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?:^|[，,\s])\s*(?:第\s*)?([0-9]+)\s*行",
-            r"(?:\s*(?:直接)?(?:返回\s*|return\s+)(true|false)\s*$",
+            r"(?:\s*(?:直接)?(返回表达式为|返回|return\s+)\s*(true|false|True|False|NULL|nullptr|nil|null|None|-?(?:0|[1-9][0-9]{0,18}))\s*$",
             r"|[^0-9]{0,64}?(?:则|就)(?:直接|会)?返回\s*(true|false)\s*[，,]\s*",
             r"(?:观察不到|不会执行到|不会走到|无法到达)\s*(?:第\s*)?([0-9]+)\s*行\s*的?\s*(?:返回|return))"
         )).unwrap()
@@ -342,20 +364,21 @@ fn claims(text: &str) -> impl Iterator<Item = Claim> + '_ {
         .flat_map(|s| CLAIM.captures_iter(s.trim_end_matches(['。', '；', ';', '\n'])))
         .filter_map(|hit| {
             let line = hit[1].parse().ok()?;
-            if let Some(value) = hit.get(2) {
+            if let Some(value) = hit.get(3) {
                 // A comma can introduce a hypothetical or a quoted correction.
                 if hit.get(0)?.start() != 0 {
                     return None;
                 }
                 return Some(Claim::Literal {
                     line,
-                    value: value.as_str().parse().ok()?,
+                    value: value.as_str(),
+                    expression: &hit[2] != "返回",
                 });
             }
             Some(Claim::Exclusion {
                 guard: line,
-                value: hit[3].parse().ok()?,
-                excluded: hit[4].parse().ok()?,
+                value: hit[4].parse().ok()?,
+                excluded: hit[5].parse().ok()?,
             })
         })
 }
@@ -366,13 +389,37 @@ pub(in crate::code2book) fn article_conflict(m: &Material, text: &str) -> Option
         return None;
     }
     claims(text).find_map(|claim| {
-        let Claim::Literal { line, value } = claim else {
+        let Claim::Literal {
+            line,
+            value,
+            expression,
+        } = claim
+        else {
             return None;
         };
-        let local_facts::Fact::BooleanReturn { value: actual } = m.local_facts.get(&line)? else {
-            return None;
+        let actual = match m.local_facts.get(&line)? {
+            local_facts::Fact::BooleanReturn { value } => {
+                if *value {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            local_facts::Fact::ReturnExpression { expression, .. } => expression.as_str(),
+            _ => return None,
         };
-        if *actual == value || article_contract::locations::overlaps_other_file(m, line) {
+        // A runtime result can differ from a source operand (e.g. return
+        // -1 in unsigned C). Only compare such operands in explicit code claims.
+        let boolean = |s: &str| match s {
+            "true" | "True" => Some(true),
+            "false" | "False" => Some(false),
+            _ => None,
+        };
+        let conflict = match (boolean(actual), boolean(value)) {
+            (Some(a), Some(b)) => a != b,
+            _ => expression && actual != value,
+        };
+        if !conflict || article_contract::locations::overlaps_other_file(m, line) {
             return None;
         }
         Some(format!(
@@ -383,9 +430,15 @@ pub(in crate::code2book) fn article_conflict(m: &Material, text: &str) -> Option
 }
 
 impl Flow {
-    fn contradicts(&self, claim: Claim, code: &str, span: &Definition) -> Option<(usize, String)> {
+    fn contradicts(
+        &self,
+        claim: Claim<'_>,
+        code: &str,
+        span: &Definition,
+    ) -> Option<(usize, String)> {
         let (line, result, excluded) = match claim {
-            Claim::Literal { line, value } => {
+            Claim::Literal { line, value, .. } => {
+                let value = value.parse::<bool>().ok()?;
                 // Two returns on a single line cannot be distinguished by a line citation.
                 let row = code.lines().nth(line.checked_sub(span.start)?)?;
                 if row.matches("return").count() != 1 {

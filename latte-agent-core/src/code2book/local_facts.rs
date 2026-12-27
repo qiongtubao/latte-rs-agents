@@ -31,9 +31,20 @@ pub(super) enum Fact {
     BooleanReturn {
         value: bool,
     },
+    ReturnExpression {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<ReturnBranch>,
+    },
     Return {
         name: String,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ReturnBranch {
+    line: usize,
+    when_true: bool,
 }
 
 impl Fact {
@@ -79,6 +90,16 @@ impl Fact {
             }
             Self::BooleanReturn { value } => {
                 format!("执行到本行时，return 语句的返回表达式为 {value}。")
+            }
+            Self::ReturnExpression { expression, branch } => {
+                let prefix = branch
+                    .as_ref()
+                    .map(|b| {
+                        let arm = if b.when_true { "成立" } else { "不成立" };
+                        format!("本行位于第 {} 行判断的{arm}分支。", b.line)
+                    })
+                    .unwrap_or_default();
+                format!("{prefix}执行到本行时，return 语句的返回表达式为 {expression}。")
             }
             Self::Return { name } => format!("将局部变量 {name} 的当前值作为函数结果返回。"),
         }
@@ -297,7 +318,7 @@ fn signature(
 
 // Match a complete primary row, including its byte columns. Do not follow
 // returns into nested functions, closures, macros or arbitrary expressions.
-fn boolean_rows(m: &Material, raw: &str, lang: &str, body: Node<'_>) -> BTreeMap<usize, Fact> {
+fn return_rows(m: &Material, raw: &str, lang: &str, body: Node<'_>) -> BTreeMap<usize, Fact> {
     let mut facts = BTreeMap::new();
     if body.has_error() || m.start_line == 0 {
         return facts;
@@ -327,10 +348,20 @@ fn boolean_rows(m: &Material, raw: &str, lang: &str, body: Node<'_>) -> BTreeMap
         let Some(value) = return_facts::branches::literal_return(raw, lang, stmt) else {
             continue;
         };
+        let mut child = stmt;
         let mut parent = stmt.parent();
+        let mut branch = None;
         while let Some(node) = parent {
             if node == body {
-                facts.insert(line, Fact::BooleanReturn { value });
+                let fact = match (value, branch) {
+                    ("true" | "True", None) => Fact::BooleanReturn { value: true },
+                    ("false" | "False", None) => Fact::BooleanReturn { value: false },
+                    (expression, branch) => Fact::ReturnExpression {
+                        expression: expression.into(),
+                        branch,
+                    },
+                };
+                facts.insert(line, fact);
                 break;
             }
             if !matches!(
@@ -347,6 +378,28 @@ fn boolean_rows(m: &Material, raw: &str, lang: &str, body: Node<'_>) -> BTreeMap
             ) {
                 break;
             }
+            if branch.is_none() && matches!(node.kind(), "if_statement" | "if_expression") {
+                let guard = node.start_position().row + 1;
+                // Record only the immediate arm, not a sufficient condition
+                // for reaching it. An elif chain is not a binary else.
+                if guard >= m.start_line
+                    && guard < line
+                    && node
+                        .child_by_field_name("condition")
+                        .is_some_and(|c| c.end_position().row + 1 < line)
+                    && !argument_paths::children(node)
+                        .is_some_and(|v| v.iter().any(|n| n.kind() == "elif_clause"))
+                {
+                    let yes = node.child_by_field_name("consequence") == Some(child);
+                    if yes || node.child_by_field_name("alternative") == Some(child) {
+                        branch = Some(ReturnBranch {
+                            line: guard,
+                            when_true: yes,
+                        });
+                    }
+                }
+            }
+            child = node;
             parent = node.parent();
         }
     }
@@ -396,7 +449,7 @@ pub(super) fn with_definition(
         inspect(function, &sites, &tree);
     }
     let body = function.child_by_field_name("body")?;
-    let returns = boolean_rows(m, raw, lang, body);
+    let returns = return_rows(m, raw, lang, body);
     if lang != "c" || function.kind() != "function_definition" {
         return (!returns.is_empty()).then_some(returns);
     }
@@ -531,6 +584,81 @@ mod tests {
             assert!(return_facts::branches::article_conflict(&m, "第 5 行返回 false").is_none());
             m.code[0] = "return false;".into();
             assert!(!collect(&m, &raw).unwrap_or_default().contains_key(&5));
+        }
+    }
+
+    #[test]
+    fn return_operands_bind_the_cited_arm_without_predicting_runtime_conversions() {
+        let raw = "unsigned run(int x) {\n if (x) {\n  return -1;\n } else {\n  return (0);\n }\n}";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.source_path = "unit.c".into();
+        m.symbol = "run".into();
+        m.start_line = 2;
+        m.code = raw.lines().skip(1).take(5).map(str::to_owned).collect();
+        m.local_facts = collect(&m, raw).unwrap();
+        for (line, literal, arm) in [(3, "-1", true), (5, "0", false)] {
+            let serialized = json!(&m.local_facts[&line]);
+            assert_eq!(serialized["expression"], literal);
+            assert_eq!(serialized["branch"], json!({"line":2,"when_true":arm}));
+            let note = article_batches::derived_note(&m, line).unwrap();
+            assert!(
+                article_contract::note_error(&m, line, &note).is_none(),
+                "{note}"
+            );
+            assert!(article_contract::note_error(&m, line, "返回某个值").is_some());
+        }
+        let conflict = |text| return_facts::branches::article_conflict(&m, text);
+        for bad in [
+            "第 3 行 return 1",
+            "第 5 行返回表达式为 -1",
+            "第 3 行 return -1。第 5 行 return NULL",
+        ] {
+            assert!(conflict(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "第 3 行 return -1",
+            "第 3 行返回 4294967295",
+            "第 5 行返回 NULL",
+            "第 3 行 return 0？",
+            "第 3 行 return -1 + n",
+        ] {
+            assert!(conflict(ok).is_none(), "{ok}");
+        }
+        for expr in ["0x10", "017", "1u", "x + 1", "next()", "-0"] {
+            let other = raw.replace("-1", expr);
+            m.code = other.lines().skip(1).take(5).map(str::to_owned).collect();
+            assert!(!collect(&m, &other).unwrap().contains_key(&3), "{expr}");
+        }
+    }
+
+    #[test]
+    fn return_operands_keep_language_specific_null_spelling() {
+        for (path, code, literal) in [
+            ("unit.c", "void *run(void) {\n return NULL;\n}", "NULL"),
+            ("unit.cpp", "int *run() {\n return nullptr;\n}", "nullptr"),
+            ("unit.go", "func run() *int {\n return nil\n}", "nil"),
+            ("unit.py", "def run():\n    return None", "None"),
+            ("unit.js", "function run() {\n return null;\n}", "null"),
+            ("unit.ts", "function run() {\n return null;\n}", "null"),
+            ("unit.tsx", "function run() {\n return null;\n}", "null"),
+            ("unit.rs", "fn run() -> i32 {\n return -7;\n}", "-7"),
+        ] {
+            let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+            m.source_path = path.into();
+            m.symbol = "run".into();
+            m.start_line = 2;
+            m.code = vec![code.lines().nth(1).unwrap().to_owned()];
+            m.local_facts = collect(&m, code).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(json!(&m.local_facts[&2])["expression"], literal, "{path}");
+            assert!(
+                article_contract::prose_error(&m, "第 2 行 return 42")
+                    .unwrap()
+                    .contains("矛盾")
+            );
+            assert!(
+                return_facts::branches::article_conflict(&m, &format!("第 2 行 return {literal}"))
+                    .is_none()
+            );
         }
     }
 
