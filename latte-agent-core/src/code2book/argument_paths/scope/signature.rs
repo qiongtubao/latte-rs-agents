@@ -16,7 +16,7 @@ pub(in crate::code2book) enum Signature {
 }
 
 impl Signature {
-    pub(super) fn from_rust(item: Node<'_>, params: &[Node<'_>], text: &str) -> Self {
+    pub(in crate::code2book) fn from_rust(item: Node<'_>, params: &[Node<'_>], text: &str) -> Self {
         let scalar = |n: Node<'_>| {
             let name = &text[n.byte_range()];
             matches!(

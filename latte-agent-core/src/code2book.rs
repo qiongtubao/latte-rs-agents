@@ -33,6 +33,7 @@ mod review_calls;
 pub(crate) mod bit_transition;
 mod argument_paths;
 mod run_context;
+mod goal_facts;
 mod article_contract;
 mod impact;
 mod migration;
@@ -5742,8 +5743,10 @@ fn validate_outline_structure_except(
             }
         }
     }
+    let article_count = article_keys.len();
+    goal_facts::check(cwd, &survey.revision, outline, &mut report);
     if issues.is_empty() {
-        if article_keys.len() < 2 {
+        if article_count < 2 {
             return Err(String::from("首版每本书需要 2–24 篇文章").into());
         }
         return Ok(());

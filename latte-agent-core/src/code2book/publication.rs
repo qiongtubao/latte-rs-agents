@@ -766,6 +766,7 @@ struct Edition {
 
 impl Edition {
     fn assemble(cwd: &Path, id: &str, book: &Book) -> Result<Self, String> {
+        goal_facts::validate_saved(cwd, book)?;
         let mut edition = Self::default();
         for chapter in chapters(book) {
             for article in &chapter.articles {
