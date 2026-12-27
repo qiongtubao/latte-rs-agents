@@ -169,6 +169,105 @@ fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<St
     None
 }
 
+// Count written sites, never dynamic invocations. An excerpt can start or
+// end inside a statement. Require every lexical occurrence of the name to
+// be accounted for by a complete direct call before claiming an exact total.
+fn site_count_conflict(m: &Material, text: &str) -> Option<String> {
+    if !text.contains('处') {
+        return None;
+    }
+    static COUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:(?:本段代码|本段|这段代码|本片段|主引文)(?:中|里)?(?:所列的|共计|共有|有|共)?\s*)?",
+            r"([1-9][0-9]{0,3}|[一二两三四五六七八九十])\s*处\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)(.*)$"
+        )).unwrap()
+    });
+    static REVERSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:本段代码|本段|这段代码|本片段|主引文)(?:中|里)?\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:的)?(?:直接)?调用(?:共计|共有|有|共)\s*",
+            r"([1-9][0-9]{0,3}|[一二两三四五六七八九十])\s*处(?:[，,].*)?$"
+        )).unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        let sentence = sentence.trim();
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"', '‘', '’'])
+            || [
+                "假设",
+                "可能",
+                "并非",
+                "并不",
+                "不是",
+                "是否",
+                "举例",
+                "例如",
+                "至少",
+                "至多",
+                "其他函数",
+                "整个函数",
+                "别处",
+                "文件",
+                "上游",
+                "下游",
+                "跨函数",
+            ]
+            .iter()
+            .any(|s| sentence.contains(s))
+        {
+            continue;
+        }
+        let normalized = REVERSE.replace(sentence, "本段共有$2处 $1");
+        let sentence = normalized.as_ref();
+        let Some(c) = COUNT.captures(sentence) else {
+            continue;
+        };
+        let name = &c[2];
+        let tail = c[3].trim_start();
+        if !tail.is_empty()
+            && !["调用", "在", "都", "均", "分别", "会", "若", "用于", "宏"]
+                .iter()
+                .any(|s| tail.starts_with(s))
+        {
+            continue;
+        }
+        let count = if &c[1] == "两" { 2 } else { ordinal(&c[1])? };
+        let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
+        let mut lines: Vec<_> = calls
+            .iter()
+            .filter(|call| call.name == name)
+            .map(|call| *call.span.start())
+            .collect();
+        // Bare references can designate a subset. Only an explicit total
+        // for the excerpt may undercount the observed sites.
+        if lines.is_empty()
+            || count == lines.len()
+            || (count < lines.len() && !sentence[..c.get(1)?.start()].contains(['共', '有']))
+            || m.code
+                .iter()
+                .flat_map(|s| tokens(s))
+                .filter(|&s| s == name)
+                .count()
+                != lines.len()
+        {
+            continue;
+        }
+        lines.sort_unstable();
+        let actual = lines.len();
+        lines.dedup();
+        let rows = lines
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        return Some(format!(
+            "{} 主引文中 {name} 的直接调用共 {actual} 处，见第 {rows} 行。请核对所写的 {count} 处，区分源码位置和运行次数。",
+            m.source_path
+        ));
+    }
+    None
+}
+
 // Bind a positive assertion to a unique invocation. A note can disambiguate
 // repeated calls by its own line. Only a glossary key can imply the callee.
 pub(in crate::code2book) fn position_conflict(
@@ -177,6 +276,9 @@ pub(in crate::code2book) fn position_conflict(
     line: Option<usize>,
     text: &str,
 ) -> Option<String> {
+    if let Some(reason) = site_count_conflict(m, text) {
+        return Some(reason);
+    }
     if !text.contains('第') || !(text.contains("实参") || text.contains("参数")) {
         return None;
     }
@@ -447,6 +549,67 @@ mod tests {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = code.iter().map(|s| s.to_string()).collect();
         m
+    }
+
+    #[test]
+    fn count_written_sites_across_nested_and_multiline_calls_not_executions() {
+        let m = material(&[
+            "if (flag) {",
+            "    inspect(",
+            "        next());",
+            "}",
+            "inspect(item);",
+        ]);
+        let claim = "三处 inspect 在调试构建中会检查输入。";
+        let reason = article_contract::prose_error(&m, claim).unwrap();
+        assert!(
+            reason.contains("共 2 处") && reason.contains("43、46"),
+            "{reason}"
+        );
+        for bad in [
+            "本段代码共有一处 inspect 调用。",
+            "主引文中 inspect 的直接调用共三处，分别见下文。",
+            "本段 inspect 调用共 1 处。",
+            "本段所列的3处 inspect 都做检查。",
+        ] {
+            assert!(article_contract::prose_error(&m, bad).is_some(), "{bad}");
+        }
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        draft.explanation = format!("先核对输入。{claim}最后返回。");
+        assert!(sentence::Edit::locate(&m, &draft.explanation, None).is_some());
+        draft.terms.insert("检查".into(), claim.into());
+        draft.example_reason = claim.into();
+        draft.recap = claim.into();
+        let fields = article_contract::check_submission(&draft, &m)
+            .unwrap_err()
+            .into_fields();
+        for field in ["explanation", "terms.检查", "example_reason", "recap"] {
+            assert!(fields.iter().any(|key| key == field), "{fields:?}");
+        }
+        for safe in [
+            "本段所列的两处 inspect 在调试构建中检查输入。",
+            "主引文中 inspect 的直接调用共两处，见第 43 和 46 行。",
+            "一处 inspect 调用在条件分支中。",
+            "inspect 在循环中执行了三次。",
+            "三处 inspect 都检查输入吗？",
+            "“三处 inspect”是旧版描述。",
+            "整个文件共有三处 inspect。",
+            "三处 inspect 分别在不同文件中。",
+            "三处 inspect_more 在调试时检查。",
+            "三处 inspect 的说法有误。",
+        ] {
+            assert!(article_contract::prose_error(&m, safe).is_none(), "{safe}");
+        }
+        let same = material(&["inspect(a); inspect(b);"]);
+        assert!(article_contract::prose_error(&same, "本段共有两处 inspect。").is_none());
+        for incomplete in [
+            "inspect(a); inspect(",
+            "inspect(a); obj.inspect(b);",
+            "inspect(a); /* inspect(b); */",
+            "inspect(a); log(\"inspect(b)\");",
+        ] {
+            assert!(article_contract::prose_error(&material(&[incomplete]), claim).is_none());
+        }
     }
 
     #[test]

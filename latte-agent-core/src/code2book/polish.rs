@@ -102,6 +102,18 @@ fn entry(reference: &str, base: &str, draft: &Draft, suggestion: String) -> Resu
     })
 }
 
+// A repair may be initiated by revalidation instead of --polish. The
+// previous receipt must already be verified. Only transfer suggestions
+// when the actual delta is exactly the failing set, with no sibling edits.
+pub(super) fn repaired_fields(before: &Draft, after: &Draft, m: &Material) -> Option<Vec<String>> {
+    let fields = article_contract::check_submission(before, m)
+        .err()?
+        .into_fields();
+    let keys = fields.iter().map(String::as_str).collect::<Vec<_>>();
+    check_changes(before, after, &keys).ok()?;
+    Some(fields)
+}
+
 // Called under the publication lock after the article is committed. A
 // missing sidecar cannot invalidate a published page or approve a revision.
 pub(super) fn save(
@@ -109,7 +121,7 @@ pub(super) fn save(
     reference: &str,
     draft: &Draft,
     vars: &HashMap<String, String>,
-    previous: Option<(&str, &str)>,
+    previous: Option<(&str, &[String])>,
 ) -> Result<String, String> {
     let (book, chapter, article) = article_ref(reference)?;
     let path = path(reference)?;
@@ -122,7 +134,10 @@ pub(super) fn save(
             .filter(|v| v["base"] == old_base && v["article"] == reference)
         {
             for row in saved["entries"].as_array().into_iter().flatten().take(16) {
-                let Some(key) = row["target"].as_str().filter(|s| *s != changed) else {
+                let Some(key) = row["target"]
+                    .as_str()
+                    .filter(|s| !changed.iter().any(|field| field == *s))
+                else {
                     continue;
                 };
                 let Some(text) = row["suggestion"].as_str().filter(|s| s.len() <= 2048) else {
@@ -426,6 +441,24 @@ mod tests {
     }
 
     #[test]
+    fn auto_repair_requires_the_exact_rejected_delta_before_reissuing_advice() {
+        let m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        let mut old = draft();
+        let mut new = draft();
+        assert!(repaired_fields(&old, &new, &m).is_none());
+        old.explanation = "本段共有三处 free 调用。".into();
+        new.explanation = "本段只有一处 free 调用。".into();
+        assert_eq!(repaired_fields(&old, &new, &m).unwrap(), ["explanation"]);
+        new.answer = "额外修改。".into();
+        assert!(repaired_fields(&old, &new, &m).is_none());
+        old.answer = "主引文中 free 的直接调用共三处。".into();
+        assert_eq!(
+            repaired_fields(&old, &new, &m).unwrap(),
+            ["answer", "explanation"]
+        );
+    }
+
+    #[test]
     fn local_review_reissues_only_unchanged_verified_suggestions() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -461,7 +494,7 @@ mod tests {
             REF,
             &article,
             &vars,
-            Some((old["base"].as_str().unwrap(), "explanation")),
+            Some((old["base"].as_str().unwrap(), &["explanation".into()])),
         )
         .unwrap();
         let new = read();

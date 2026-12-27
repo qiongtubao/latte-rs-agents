@@ -638,6 +638,16 @@ pub(crate) mod tests {
     const GAP: &str = "FIX: explanation | [GAP]「if (x) return;」缺少提前返回的条件";
 
     #[test]
+    fn only_a_proposed_site_count_can_conflict_with_the_excerpt() {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code = vec!["fetch(ctx);".into(), "fetch(other);".into()];
+        let check = |advice| proposal_conflict(&m, &Value::Null, "explanation", advice);
+        assert!(check("建议改为本段共有三处 fetch 调用。").is_some());
+        assert!(check("建议将三处 fetch 调用改为本段共有两处 fetch 调用。").is_none());
+        assert!(check("建议删除三处 fetch 调用。").is_none());
+    }
+
+    #[test]
     fn review_cannot_propose_a_contradictory_argument_position() {
         let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         m.code = vec!["fetch(ctx, &ready);".into()];
