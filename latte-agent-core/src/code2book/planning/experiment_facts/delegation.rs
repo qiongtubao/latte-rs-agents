@@ -235,7 +235,6 @@ fn guard<'a, 'b>(
     // A cited external definition only authorizes that one source span.
     // Locally, compose parameter maps across pure integer forwarding calls.
     let mut forwarding = Vec::new();
-    const MAX_FORWARDERS: usize = 4;
     let (comparison, conditional) = loop {
         if let Some(result) = result_comparison(callee, code) {
             break result;
@@ -315,6 +314,25 @@ fn guard<'a, 'b>(
         at,
         conditional,
     })
+}
+
+pub(in crate::code2book) const MAX_FORWARDERS: usize = 4;
+
+// Resolve only the source link for review. No numeric outcome is inferred.
+pub(in crate::code2book) fn forwards_at(
+    raw: &str,
+    owner: &str,
+    line: u64,
+    target: &str,
+) -> Option<()> {
+    let tree = return_facts::parse_c(raw)?;
+    let func = return_facts::definition(&tree, raw, owner)?;
+    let call = forwarding_call(func)?;
+    let name = call.child_by_field_name("function")?;
+    (name.kind() == "identifier"
+        && &raw[name.byte_range()] == target
+        && call.start_position().row as u64 == line)
+        .then_some(())
 }
 
 fn forwarding_call(function: Node<'_>) -> Option<Node<'_>> {

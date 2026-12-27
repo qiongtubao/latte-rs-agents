@@ -1,7 +1,7 @@
 //! Narrow contradictions in editable experiment prose. Never infer a
 //! control-flow edge from a word match or a partial lesson excerpt.
 mod delegation;
-pub(in crate::code2book) use delegation::Prediction;
+pub(in crate::code2book) use delegation::{Prediction, MAX_FORWARDERS, forwards_at};
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;

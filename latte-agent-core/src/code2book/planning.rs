@@ -6,7 +6,7 @@ pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
 mod experiment_facts;
-pub(super) use experiment_facts::Prediction;
+pub(super) use experiment_facts::{Prediction, MAX_FORWARDERS, forwards_at};
 pub(super) mod return_variants;
 mod index;
 pub(super) mod operation;

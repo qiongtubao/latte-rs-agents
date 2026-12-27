@@ -18,6 +18,56 @@ pub(in crate::code2book) fn call_lines(
     m: &Value,
     entry: &Value,
 ) -> Option<std::ops::RangeInclusive<u64>> {
+    direct_lines(m, entry).or_else(|| forwarded_lines(m, entry).map(|(line, _)| line..=line))
+}
+
+// Only an unbroken chain of pinned return calls may inherit the visible
+// caller's row. Include every intermediate definition in the replay receipt.
+fn forwarded_lines<'a>(m: &'a Value, mut child: &'a Value) -> Option<(u64, Vec<&'a Value>)> {
+    let path = m["source_path"].as_str()?;
+    if !path.ends_with(".c") {
+        return None;
+    }
+    let entries = m["local_call_context"].as_array()?;
+    let mut parents = Vec::new();
+    for _ in 0..planning::MAX_FORWARDERS {
+        let target = child["via"].as_str()?;
+        let source = &child["definition"]["source"];
+        if child["standalone"] == true || child["call_path"] != path
+            || source["path"] != path || source["symbol"] != target || !identifier(target)
+        {
+            return None;
+        }
+        let line = child["call_line"].as_u64()?;
+        let mut owners = entries.iter().filter(|parent| {
+            let def = &parent["definition"]["source"];
+            def["path"] == path && def["start"].as_u64().is_some_and(|s| s <= line)
+                && def["end"].as_u64().is_some_and(|e| line <= e)
+        });
+        let parent = owners.next()?;
+        if owners.next().is_some() || parent["standalone"] == true || parents.contains(&parent) {
+            return None;
+        }
+        let def = &parent["definition"];
+        let owner = parent["via"].as_str()?;
+        if owner == target || def["source"]["symbol"] != owner { return None; }
+        let start = def["source"]["start"].as_u64()?;
+        let code = def["code"].as_array()?;
+        if code.len() as u64 != def["source"]["end"].as_u64()?.checked_sub(start)?.checked_add(1)? {
+            return None;
+        }
+        let raw = code.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("\n");
+        planning::forwards_at(&raw, owner, line - start, target)?;
+        parents.push(parent);
+        if let Some(rows) = direct_lines(m, parent) {
+            return Some((*rows.start(), parents));
+        }
+        child = parent;
+    }
+    None
+}
+
+fn direct_lines(m: &Value, entry: &Value) -> Option<std::ops::RangeInclusive<u64>> {
     if entry["call_path"].as_str()? != m["source_path"].as_str()? {
         return None;
     }
@@ -155,7 +205,7 @@ fn entries(m: &Value) -> Vec<Entry> {
         {
             return;
         }
-        let input = json!([
+        let mut input = json!([
             rev,
             m["source_path"],
             m["symbol"],
@@ -164,6 +214,14 @@ fn entries(m: &Value) -> Vec<Entry> {
             label,
             value
         ]);
+        let mut call_lines = None;
+        if root == "local_call_context" {
+            call_lines = direct_lines(m, value).or_else(|| {
+                let (line, parents) = forwarded_lines(m, value)?;
+                input.as_array_mut()?.push(json!(parents));
+                Some(line..=line)
+            });
+        }
         list.push(Entry {
             generated_targets: if label == "calculation_steps[0]" {
                 calculation_targets(m)
@@ -173,11 +231,7 @@ fn entries(m: &Value) -> Vec<Entry> {
             root,
             label,
             digest: publication::sha256(input.to_string().as_bytes()),
-            call_lines: if root == "local_call_context" {
-                call_lines(m, value)
-            } else {
-                None
-            },
+            call_lines,
         });
     };
     if let Some(start) = m["start_line"].as_u64() {
@@ -1127,6 +1181,27 @@ mod tests {
         m["code"][0] = json!("if (ready(bin)) {");
         m["source_path"] = json!("other.c");
         assert!(call_lines(&m, &m["local_call_context"][0]).is_none());
+    }
+
+    #[test]
+    fn delegated_note_requires_the_exact_return_chain() {
+        let mut m = json!({"revision":"pinned","source_path":"a.c","start_line":8,
+            "code":["if (!fits(x,y)) {", " return 3;"],
+            "local_call_context":[{"call_path":"a.c","call_line":8,"via":"fits",
+                "definition":{"source":{"path":"a.c","symbol":"fits","start":4,"end":6},
+                  "code":["int fits(int x,int y) {","return lower(y,x);","}"]}},
+                {"call_path":"a.c","call_line":5,"via":"lower",
+                "definition":{"source":{"path":"a.c","symbol":"lower","start":1,"end":3}}}]});
+        let id = entries(&m).into_iter().find(|e| e.label == "local_call_context[1]").unwrap().id();
+        let anchor = bind(&m, "notes.8", &id).unwrap();
+        assert!(verify(&m, "notes.8", &anchor));
+        assert!(bind(&m, "notes.9", &id).is_none());
+        assert!(bind(&m, "notes.5", &id).is_none());
+        for stmt in ["return lower(x,y);", "return other(y,x);", "lower(y,x); return 0;"] {
+            m["local_call_context"][0]["definition"]["code"][1] = json!(stmt);
+            assert!(!verify(&m, "notes.8", &anchor));
+        }
+        assert!(call_lines(&m, &m["local_call_context"][1]).is_none());
     }
 
     #[test]
