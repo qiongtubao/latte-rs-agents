@@ -6,6 +6,7 @@ pub(super) mod checkpoints;
 pub(super) mod entry;
 mod inference;
 mod experiment_facts;
+pub(super) mod return_variants;
 mod index;
 pub(super) mod operation;
 pub(super) mod placement;
@@ -183,6 +184,9 @@ pub(super) struct Route {
     frontier_stop: Option<FrontierStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<operation::Preview>,
+    // Search hints only. These implementations need not be active in the same build.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    boolean_callees: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     inferred: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -990,6 +994,7 @@ pub(super) fn discover(
     let mut route = Route::default();
     let mut nodes: Vec<Node> = Vec::new();
     let mut callbacks = Vec::new();
+    let mut literal_calls = BTreeMap::<usize, BTreeSet<String>>::new();
     let mut sources = index::Sources::new(cwd, revision);
     for path in paths {
         let raw = match sources.read(path) {
@@ -1022,6 +1027,9 @@ pub(super) fn discover(
                 Kind::Call => {
                     if let Some(&(i, _)) = stack.last() {
                         nodes[i].calls.push((site.start, site.name.clone()));
+                        if language == "c" && return_variants::boolean_argument(site, raw).is_some() {
+                            literal_calls.entry(i).or_default().insert(site.name.clone());
+                        }
                         if goal == DEFAULT_TOPIC && language == "c" {
                             callbacks.extend(address_arguments(site, raw)
                                 .map(|name| (i, name.to_owned())));
@@ -1172,6 +1180,16 @@ pub(super) fn discover(
         let n = &nodes[i];
         if (files.len() >= MAX_ROUTE_FILES && !files.contains_key(&n.path)) || !seen.insert(i) {
             continue;
+        }
+        for name in literal_calls.remove(&i).into_iter().flatten() {
+            if let Some(targets) = by_name.get(name.as_str()) {
+                let paths = targets.iter().map(|&j| &nodes[j].path)
+                    .filter(|p| inference::production(p) && graph_language(p).ok() == Some("c"))
+                    .cloned().collect::<BTreeSet<_>>();
+                if !paths.is_empty() && paths.len() <= 8 {
+                    route.boolean_callees.insert(name, paths.into_iter().collect());
+                }
+            }
         }
         let file = files
             .entry(n.path.clone())
@@ -1873,6 +1891,9 @@ pub(super) fn experiment_reference_error(
     text: &str,
     lines: &mut ReferenceLines<'_>,
 ) -> Option<String> {
+    if field == "question" || field == "title" {
+        return return_variants::check(lines, survey, article, text);
+    }
     // Generated recipes are owned by the engine, not editable prose.
     let contrast = field.starts_with("coverage.contrast.");
     if (!contrast && checkpoints::pinned_experiments(survey).any(|key| key == article.key))
@@ -1883,7 +1904,8 @@ pub(super) fn experiment_reference_error(
     {
         return None;
     }
-    if let Some(reason) = experiment_facts::check(lines, survey, article, field, text) {
+    if let Some(reason) = return_variants::check(lines, survey, article, text)
+        .or_else(|| experiment_facts::check(lines, survey, article, field, text)) {
         return Some(reason);
     }
     if !EXPERIMENT_FILE.is_match(text) {

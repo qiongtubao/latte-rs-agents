@@ -252,6 +252,16 @@ mod tests {
         let survey: Survey = decode(&raw).unwrap();
         assert_eq!(book.revision, survey.revision);
         let mut errors = Vec::new();
+        let mut candidate: Outline = decode(&encode(&book.outline).unwrap()).unwrap();
+        if let Err(failure) = validate_outline_structure(
+            &cwd,
+            &survey,
+            &mut candidate,
+            &EvidenceInventory::default(),
+            &mut CheckedCitations::default(),
+        ) {
+            errors.push(failure.message);
+        }
         experiment_errors(
             Some(&cwd),
             outline_articles(&book.outline).enumerate(),

@@ -2481,7 +2481,7 @@ pub(crate) fn outline_repair_for(
     let mut lines = planning::ReferenceLines::new(Some(cwd));
     let mut findings = Vec::new();
     for article in outline_articles(&outline) {
-        for (field, text) in article.review_fields().filter(|(f, _)| f.starts_with("coverage.")) {
+        for (field, text) in article.review_fields() {
             if let Some(reason) = planning::experiment_reference_error(
                 &survey, &definitions, article, field, text, &mut lines,
             ) {
@@ -2489,6 +2489,9 @@ pub(crate) fn outline_repair_for(
             }
         }
     }
+    // Structure is validated before experiments, even when an earlier
+    // article has an invalid experiment. Match the first reported field.
+    findings.sort_by_key(|(_, field, _)| field.starts_with("coverage."));
     let Some((key, field, reason)) = findings.first() else { return prior };
     let mut review = if let Some(review) = prior {
         review
@@ -2501,7 +2504,7 @@ pub(crate) fn outline_repair_for(
             replaces_invalid: false, issues: vec![], resolutions: vec![], ledger: None,
             levels: None, base: outline_version(draft), approved: false, evidence_only: false,
             articles: Some(vec![]), requests: vec![], withdraw: vec![],
-            reason: "按固定版本引文修订实验文件引用".into(),
+            reason: "按固定版本证据修订大纲字段".into(),
             gap_repair: None, citation_repair: None,
         }
     };
@@ -5495,6 +5498,7 @@ fn validate_outline_structure(
     let mut chapter_keys = HashSet::new();
     let mut article_keys = HashSet::new();
     let mut questions = HashSet::new();
+    let mut lines = planning::ReferenceLines::new(Some(cwd));
     let mut row = 0;
     for part in &mut outline.parts {
         row += 1;
@@ -5539,6 +5543,9 @@ fn validate_outline_structure(
                             &format!("/{field}"),
                             format!("文章 {id} 的 {field} {reason}"),
                         );
+                    }
+                    if let Some(reason) = planning::return_variants::check(&mut lines, survey, article, text) {
+                        report(row, &format!("/{field}"), format!("文章 {id} 的 {field} {reason}"));
                     }
                     if let Some(error) = definition_claim_error(cwd, &survey.revision, &article.source, text) {
                         report(row, &format!("/{field}"), format!("文章 {id} 的 {field}：{error}"));
