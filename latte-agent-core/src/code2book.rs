@@ -6505,11 +6505,9 @@ fn check_paragraph(
     if let Some(reason) = article_contract::request::conflict(material, field, text) {
         failures.add(field, reason);
     }
-    if material.experiment.is_none() && field != "self_check" {
-        if let Some(mark) = measurement_claim(text) {
-            failures.add(field, format!(
-                "其中的“{mark}”缺少本篇固定版本的实验记录。请改写为源码推演的预期结果，运行状态由系统标注。"
-            ));
+    if field != "self_check" {
+        if let Some(error) = article_contract::claims::measurement(material, text) {
+            failures.add(field, error);
         }
     }
     if let Some(error) = article_text_error(text) {
@@ -6600,7 +6598,9 @@ fn check_body(
             {
                 failures.add("terms", reason);
             }
-            if let Some(reason) = article_contract::locations::conflict(material, meaning) {
+            if let Some(reason) = article_contract::claims::measurement(material, meaning)
+                .or_else(|| article_contract::locations::conflict(material, meaning))
+            {
                 failures.add(&format!("terms.{term}"), reason);
             }
             if let Some(reason) = argument_paths::boolean::conflict(material, meaning) {
@@ -6635,7 +6635,10 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
             failures.add("recap", format!("小结应沿用主例的分支推演：{expected}"));
         }
     }
-    for (field, text) in [("introduction", &d.introduction), ("explanation", &d.explanation), ("recap", &d.recap), ("answer", &d.answer)] {
+    article_contract::claims::body_scope(
+        material, &d.example_input, &d.example_result, &d.explanation, &d.answer, &d.terms, &mut failures,
+    );
+    for (field, text) in [("introduction", &d.introduction), ("recap", &d.recap)] {
         if let Some(error) = calculation_steps::context::scope_conflict(material, &d.example_input, &d.example_result, text) {
             failures.add(field, error);
         }

@@ -230,13 +230,10 @@ impl Body {
     fn validate(&self, material: &Material, example: Option<&Example>) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
         if let Some(e) = example {
-            for (field, text) in [("explanation", &self.explanation), ("answer", &self.answer)] {
-                if let Some(reason) = calculation_steps::context::scope_conflict(
-                    material, &e.example_input, &e.example_result, text,
-                ) {
-                    issues.add(field, reason);
-                }
-            }
+            article_contract::claims::body_scope(
+                material, &e.example_input, &e.example_result, &self.explanation, &self.answer,
+                &self.terms, &mut issues,
+            );
         }
         if let Some(formula) = Formula::derive_for(material) {
             formula.check_body(material, self, example.map_or("", |e| &e.example_result), &mut issues);

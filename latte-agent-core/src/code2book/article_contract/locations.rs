@@ -154,7 +154,8 @@ fn adjacent_call(m: &Material, text: &str) -> Option<String> {
 }
 
 pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
-    if let Some(reason) = return_facts::calls::conflict(m, text)
+    if let Some(reason) = claims::invocation(m, text)
+        .or_else(|| return_facts::calls::conflict(m, text))
         .or_else(|| calculation_steps::context::path_conflict(m, text))
     {
         return Some(reason);

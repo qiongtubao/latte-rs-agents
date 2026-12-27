@@ -385,12 +385,17 @@ fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) ->
     if reason.rsplit_once("建议").is_some_and(|(_, advice)| {
         REPLACEMENT_MARKERS.iter().any(|marker| advice.contains(marker))
     }) {
+        if target.starts_with("terms.") {
+            if let Some(error) = article_contract::claims::measurement(m, proposal) {
+                return Some(error);
+            }
+        }
         if let Some(error) = identifier_facts::References::new(m).proposed_call(proposal) {
             return Some(error);
         }
     }
     let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
-    if matches!(target, "example_reason" | "introduction" | "explanation" | "recap" | "answer") {
+    if target.starts_with("terms.") || matches!(target, "example_reason" | "introduction" | "explanation" | "recap" | "answer") {
         if let (Some(input), Some(result)) = (draft["example_input"].as_str(), draft["example_result"].as_str()) {
             if let Some(error) = calculation_steps::context::scope_conflict(m, input, result, replacement) {
                 return Some(error);

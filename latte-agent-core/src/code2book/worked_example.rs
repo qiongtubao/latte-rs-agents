@@ -183,6 +183,63 @@ mod tests {
     }
 
     #[test]
+    fn call_site_claims_are_local_to_the_proven_expression() {
+        let m = material_for(PASS, "int length", OBSERVE);
+        let check = |text| article_contract::locations::conflict(&m, text);
+        for bad in [
+            "第 4 行直接调用 on_error。",
+            "&on_error 会立即调用 on_error()。",
+        ] {
+            assert!(check(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "第 4 行调用 dispatch。",
+            "第 5 行直接调用 on_error。",
+            "第 4 行直接调用 on_error 吗？",
+            "第 4 行并未调用 on_error。",
+            "若发送失败，dispatch 可能调用 on_error。",
+            "第 4 行调用 on_error_extra。",
+            "不能说第 4 行直接调用 on_error。",
+        ] {
+            assert!(check(ok).is_none(), "{ok}");
+        }
+        let (question, answer) = m.branch_prediction.as_ref().unwrap().exercise().unwrap();
+        let check_terms = |meaning: &str| {
+            let mut issues = article_repair::Failure::default();
+            check_body(
+                &m,
+                &BTreeMap::from([("回调".into(), meaning.into())]),
+                "这里把回调地址交给发送函数。",
+                &question,
+                &answer,
+                &mut issues,
+            );
+            issues
+        };
+        assert!(check_terms("第 4 行直接调用 on_error。").only_field("terms.回调"));
+        assert!(check_terms("本次实测回调已经执行。").only_field("terms.回调"));
+        assert!(check_terms("未实测，不能据此确认回调执行。")
+            .finish()
+            .is_ok());
+        let proposal = |advice| {
+            format!("VERDICT: REJECT\nTARGETS: [\"terms.回调\"]\nterms.回调：[FACT]「传入地址」「on_error」影响：错误。建议{advice}")
+        };
+        let draft = json!({"terms":{"回调":"传入地址"}});
+        assert!(article_findings::evidence::repair_conflict(
+            &m,
+            &draft,
+            &proposal("改为本次实测回调已经执行。")
+        )
+        .is_some());
+        assert!(article_findings::evidence::repair_conflict(
+            &m,
+            &draft,
+            &proposal("将实测改为预期。")
+        )
+        .is_none());
+    }
+
+    #[test]
     fn reject_data_shadowing_side_effects_and_other_questions() {
         for (stmt, params, observe) in [
             (PASS, "int length, int on_error", OBSERVE),

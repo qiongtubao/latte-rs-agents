@@ -871,6 +871,28 @@ mod tests {
     }
 
     #[test]
+    fn glossary_scope_is_bound_to_the_same_example_as_prose_and_review() {
+        let m = material(RAW);
+        let e = json!(article_batches::generated_example(&m).unwrap().example);
+        let input = e["example_input"].as_str().unwrap();
+        let result = e["example_result"].as_str().unwrap();
+        let bad = "本例只包含一条路径。";
+        let terms = BTreeMap::from([
+            ("状态".into(), bad.into()),
+            ("成功".into(), "这里仅分析 ready 为 true 的分支。".into()),
+        ]);
+        let check = |value: &str| {
+            let mut issues = article_repair::Failure::default();
+            article_contract::claims::body_scope(&m, input, value, "", "", &terms, &mut issues);
+            issues
+        };
+        assert!(check(result).only_field("terms.状态"));
+        assert!(check("另一个示例的结果").finish().is_ok());
+        let advice = format!("VERDICT: REJECT\nTARGETS: [\"terms.状态\"]\nterms.状态：[FACT]「状态」「load(&ready)」影响：错误。建议改为：{bad}");
+        assert!(article_findings::evidence::repair_conflict(&m, &e, &advice).is_some());
+    }
+
+    #[test]
     fn only_a_bound_example_owns_the_two_paths_and_the_repair_is_local() {
         let m = material(RAW);
         let e = json!(article_batches::generated_example(&m).unwrap().example);
