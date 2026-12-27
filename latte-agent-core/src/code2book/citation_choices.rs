@@ -1,9 +1,9 @@
-//! Numbered excerpts exist only in the planner's prompt and rejected candidate.
+//! Named excerpts exist only in the planner's prompt and rejected candidate.
 //! Accepted plans and all downstream checks use ordinary pinned Sources.
 use super::*;
 
 pub(crate) const GUIDE: &str = r#"
-优先按图谱选择引用。每个定义的 cite_ranges 每项为 [编号,起始行,结束行]。对照 calls 和 call_context，选择能证明本篇问题的片段。source 和 supporting_sources 的每一项可只写 {"cite":编号}，编号只能取自本次调查，不能同时写其他字段。不要把定义的完整跨度当作片段。没有合适的候选时才按前述格式填写精确路径、符号与行号。"#;
+每个定义的 cite_ranges 列出可用片段。source 和 supporting_sources 的每一项可以只复制片段的 cite 字符串，例如 {"cite":"main"}。对照 calls 和 call_context 选择片段。没有合适的候选时才填写精确路径、符号与行号。"#;
 
 // In call order, cover the visible call sites with room for their guards.
 // Keep entry and return windows even for a long leaf without outgoing calls.
@@ -43,7 +43,21 @@ fn windows(start: usize, end: usize, calls: &Value) -> Vec<(usize, usize)> {
 
 // Always rebuild this view, including on resume. Do not trust a saved ID,
 // store aliases in published artifacts, or change the shared survey digest.
-pub(super) fn prepare(survey: &mut Survey) -> Vec<Source> {
+pub(super) fn prepare(survey: &mut Survey) -> Vec<(String, Source)> {
+    // Count before applying the prompt budget: a hidden overload must
+    // never make a bare symbol look unique.
+    let mut counts = BTreeMap::<String, usize>::new();
+    for file in survey.files.values() {
+        for def in file["result"]["definitions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = def["symbol"].as_str() {
+                *counts.entry(name.into()).or_default() += 1;
+            }
+        }
+    }
     let mut choices = Vec::new();
     let mut remaining = planning::MAX_ROUTE_DEFINITIONS;
     for (path, file) in &mut survey.files {
@@ -69,15 +83,26 @@ pub(super) fn prepare(survey: &mut Survey) -> Vec<Source> {
                 continue;
             };
             let mut ids = Vec::new();
-            for (start, end) in windows(first, last, &d["calls"]) {
-                choices.push(Source {
-                    path: path.clone(),
-                    symbol: name.into(),
-                    start,
-                    end,
-                    definition: None,
-                });
-                ids.push([choices.len(), start, end]);
+            let ranges = windows(first, last, &d["calls"]);
+            let unique = identifier(name) && counts.get(name) == Some(&1);
+            let whole = ranges.len() == 1;
+            for (start, end) in ranges {
+                let id = match (unique, whole) {
+                    (true, true) => name.to_owned(),
+                    (true, false) => format!("{name}@{start}-{end}"),
+                    _ => format!("{name}@{path}:{start}-{end}"),
+                };
+                ids.push(json!({"cite":id,"start":start,"end":end}));
+                choices.push((
+                    id,
+                    Source {
+                        path: path.clone(),
+                        symbol: name.into(),
+                        start,
+                        end,
+                        definition: None,
+                    },
+                ));
             }
             if !ids.is_empty() {
                 d["cite_ranges"] = json!(ids);
@@ -225,19 +250,22 @@ pub(super) fn range_hint(survey: &Survey, source: &Source) -> Option<String> {
     let ranges = def["cite_ranges"].as_array()?;
     let ids = ranges
         .iter()
-        .filter_map(|row| row[0].as_u64())
-        .map(|n| n.to_string())
+        .filter_map(|row| row["cite"].as_str())
         .collect::<Vec<_>>();
     if ids.is_empty() {
         return None;
     }
-    Some(format!("{} 提交 {length} 行，最多 {MAX_EXCERPT} 行。按分支选择 cite 编号 {}，只写 {{\"cite\":编号}}",source.symbol,ids.join(",")))
+    Some(format!(
+        "{} 提交 {length} 行，最多 {MAX_EXCERPT} 行。按分支选择 cite 标识 {}",
+        source.symbol,
+        ids.join(",")
+    ))
 }
 
 // A planner can supply an ordered list instead of spelling out the
 // primary and supporting excerpts. Resolve every ID against this survey
 // before publishing any change. Never split a path or a symbol across IDs.
-pub(super) fn expand_list(item: &mut Value, choices: &[Source]) -> Result<(), String> {
+pub(super) fn expand_list(item: &mut Value, choices: &[(String, Source)]) -> Result<(), String> {
     let Some(ids) = item.pointer("/source/cite").and_then(Value::as_array) else {
         return Ok(());
     };
@@ -252,7 +280,7 @@ pub(super) fn expand_list(item: &mut Value, choices: &[Source]) -> Result<(), St
         let mut source = json!({"cite":id});
         expand(&mut source, choices)?;
         if resolved.contains(&source) {
-            return Err("引用列表的编号重复".into());
+            return Err("引用列表的标识重复".into());
         }
         resolved.push(source);
     }
@@ -269,23 +297,21 @@ pub(super) fn expand_list(item: &mut Value, choices: &[Source]) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String> {
+pub(super) fn expand(value: &mut Value, choices: &[(String, Source)]) -> Result<(), String> {
     let Some(id) = value.get("cite") else {
         return Ok(());
     };
-    // A quoted canonical decimal names the same graph choice. Never
-    // coerce signs, leading zeroes, fractions or whitespace.
-    let source = id
-        .as_u64()
-        .or_else(|| {
-            let digits = id.as_str()?;
-            let n = digits.parse::<u64>().ok()?;
-            (n.to_string() == digits).then_some(n)
-        })
-        .and_then(|n| usize::try_from(n).ok())
-        .and_then(|n| n.checked_sub(1).and_then(|i| choices.get(i)));
-    let Some(source) = source else {
-        return Err("引用只能填写本次 cite_ranges 的有效整数编号".into());
+    // Numeric indexes and call-site line numbers are indistinguishable.
+    // Accept only an exact, unique label issued by this survey.
+    let mut matches = choices
+        .iter()
+        .filter(|(label, _)| id.as_str() == Some(label.as_str()));
+    let Some((_, source)) = matches.next().filter(|_| matches.next().is_none()) else {
+        let options: Vec<_> = choices.iter().take(8).map(|(label, _)| label).collect();
+        return Err(format!(
+            "cite {id} 未唯一匹配本次 cite_ranges，候选标识示例 {}",
+            json!(options)
+        ));
     };
     // Redundant metadata must agree exactly with the selected pinned range.
     // Never use it to override the graph or silently select a different site.
@@ -299,7 +325,9 @@ pub(super) fn expand(value: &mut Value, choices: &[Source]) -> Result<(), String
             _ => false,
         };
         if !matches {
-            return Err(format!("cite {id} 与 {field} 不匹配，请核对本次 cite_ranges"));
+            return Err(format!(
+                "cite {id} 与 {field} 不匹配，请核对本次 cite_ranges"
+            ));
         }
     }
     *value = json!(source);
@@ -440,6 +468,42 @@ mod tests {
     }
 
     #[test]
+    fn symbols_survive_reordering_and_never_resolve_an_ambiguous_line_number() {
+        let mut survey: Survey = serde_json::from_value(json!({
+            "revision":"abc","format":"md","topic":"test","files":{
+                "a.c":{"result":{"definitions":[
+                    {"path":"a.c","symbol":"start","start":1,"end":6,"calls":[[3,"check"]]},
+                    {"path":"a.c","symbol":"check","start":8,"end":13}
+                ]}},
+                "b.c":{"result":{"definitions":[
+                    {"path":"b.c","symbol":"check","start":8,"end":13}
+                ]}}
+            }
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            let choices = prepare(&mut survey);
+            for (id, path, start) in [
+                ("start", "a.c", 1),
+                ("check@a.c:8-13", "a.c", 8),
+                ("check@b.c:8-13", "b.c", 8),
+            ] {
+                let mut reference = json!({"cite":id});
+                expand(&mut reference, &choices).unwrap();
+                assert_eq!(reference["path"], path);
+                assert_eq!(reference["start"], start);
+            }
+            for id in [json!("check"), json!(3), json!("3"), json!(0), json!(18)] {
+                assert!(expand(&mut json!({"cite":id}), &choices).is_err());
+            }
+            survey.files.get_mut("a.c").unwrap()["result"]["definitions"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+    }
+
+    #[test]
     fn aliases_are_rebuilt_from_the_graph_and_resolved_before_checkpointing() {
         let mut survey=json!({"revision":"abc","format":"md","topic":"test","files":{
             "a.c":{"result":{"definitions":[
@@ -455,14 +519,14 @@ mod tests {
             json!({"record":"plan","title":"分配","promise":"跟踪请求"}),
             json!({"record":"part","title":"开始","goal":"验证过程"}),
             json!({"record":"chapter","key":"one","title":"入口","goal":"理解调用"}),
-            json!({"record":"article","key":"first","title":"入口","question":"调用谁","source":{"cite":2},"supporting_sources":[{"cite":4}],"stages":["entry","branch"]}),
+            json!({"record":"article","key":"first","title":"入口","question":"调用谁","source":{"cite":"entry@38-61"},"supporting_sources":[{"cite":"hit"}],"stages":["entry","branch"]}),
             json!({"record":"article","key":"second","title":"返回","question":"何时返回","source":{"path":"a.c","symbol":"entry","start":90,"end":99},"stages":["state","result"]}),
             json!({"record":"end"}),
         ];
         let plan = decode_plan(&rows).unwrap();
         assert_eq!(replay(&rows).unwrap(), plan);
         let mut listed = rows.clone();
-        listed[3]["source"] = json!({"cite":[2,"4"]});
+        listed[3]["source"] = json!({"cite":["entry@38-61","hit"]});
         listed[3]
             .as_object_mut()
             .unwrap()
@@ -470,9 +534,9 @@ mod tests {
         assert_eq!(decode_plan(&listed).unwrap(), plan);
         for bad in [
             json!({"cite":[]}),
-            json!({"cite":[2,99]}),
-            json!({"cite":[2,"2"]}),
-            json!({"cite":[2,4],"path":"a.c"}),
+            json!({"cite":["entry@38-61","missing"]}),
+            json!({"cite":["entry@38-61","entry@38-61"]}),
+            json!({"cite":["entry@38-61","hit"],"path":"a.c"}),
             json!({"cite":[1,2,3,4,5]}),
         ] {
             listed[3]["source"] = bad;
@@ -486,14 +550,18 @@ mod tests {
         assert_eq!(item["supporting_sources"][0]["symbol"], "hit");
         assert!(!plan.to_string().contains("cite"));
         assert!(records::decoder(&survey).unwrap()(&rows).is_err());
-        rows[3]["source"] = json!({"cite":2,"path":"a.c","symbol":"entry","start":38,"end":61});
+        rows[3]["source"] =
+            json!({"cite":"entry@38-61","path":"a.c","symbol":"entry","start":38,"end":61});
         assert_eq!(decode_plan(&rows).unwrap(), plan);
-        rows[3]["source"] = json!({"cite":"2"});
-        assert_eq!(decode_plan(&rows).unwrap(), plan);
+        assert!(view.contains(r#""cite":"entry@38-61""#));
         for invalid in [
-            json!({"cite":2,"path":"b.c"}),
-            json!({"cite":2,"symbol":"other"}),
-            json!({"cite":2,"definition":{}}),
+            json!({"cite":"entry@38-61","path":"b.c"}),
+            json!({"cite":"entry@38-61","symbol":"other"}),
+            json!({"cite":"entry@38-61","definition":{}}),
+            json!({"cite":"entry"}),
+            json!({"cite":2}),
+            json!({"cite":"2"}),
+            json!({"cite":50}),
             json!({"cite":99}),
             json!({"cite":0}),
             json!({"cite":"01"}),
@@ -504,10 +572,12 @@ mod tests {
             json!({"cite":1,"end":500}),
         ] {
             rows[3]["source"] = invalid;
-            assert!(decode_plan(&rows)
-                .unwrap_err()
-                .message
-                .contains("/records/3 source"));
+            assert!(
+                decode_plan(&rows)
+                    .unwrap_err()
+                    .message
+                    .contains("/records/3 source")
+            );
         }
     }
 }

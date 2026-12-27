@@ -194,7 +194,7 @@ enum Record {
 fn assemble(
     records: &[Value],
     route: Option<&planning::Route>,
-    choices: &[Source],
+    choices: &[(String, Source)],
 ) -> Result<Value, Rejection> {
     let mut outline = Outline {
         title: String::new(),
