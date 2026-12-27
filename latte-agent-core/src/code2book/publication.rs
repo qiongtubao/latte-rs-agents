@@ -64,7 +64,9 @@ pub(crate) fn bind_article_review(
         vars.get(key)
             .filter(|text| {
                 !text.trim().is_empty() && (prompt.contains(text.as_str())
-                    || (key == "material" && article_repair::presents_numbered_material(text, prompt))
+                    || (key == "material" && article_repair::presents_numbered_material(
+                        text, vars.get("article_draft").map(String::as_str), prompt,
+                    ))
                     || (key == "article_draft" && article_repair::presents_draft(vars, prompt)))
             })
             .ok_or_else(|| format!("正文审阅缺少完整的 {key}，不能批准"))

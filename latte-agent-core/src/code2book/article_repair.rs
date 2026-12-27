@@ -89,7 +89,15 @@ fn review_inventory(raw: &str, material: &str) -> Option<Value> {
         draft["read_only_calculation"] = proof;
     }
     if !fixed_terms.is_empty() {
-        draft["read_only_source_terms"] = json!(fixed_terms);
+        // Preserve the published meanings as reference material. Only
+        // verbatim matches to regenerated facts leave the writable map.
+        let terms = draft["terms"].as_object_mut()?;
+        let mut references = BTreeMap::new();
+        for (name, fact) in fixed_terms {
+            let meaning = terms.remove(&name)?;
+            references.insert(name, json!({"fact":fact, "meaning":meaning}));
+        }
+        draft["read_only_source_terms"] = json!(references);
     }
     draft["editable_targets"] = json!(editable);
     draft["read_only_source_notes"] = json!(fixed);
@@ -123,22 +131,36 @@ pub(super) fn presents_draft(vars: &HashMap<String, String>, prompt: &str) -> bo
         .is_some_and(|view| prompt.contains(&view))
 }
 
-pub(super) fn presents_numbered_material(raw: &str, prompt: &str) -> bool {
-    numbered_material(raw, None)
+// Use the very same field inventory as the structured submission tool.
+// Rebuild it from the original draft at approval time, never from the
+// model's copy of editable_targets.
+fn review_payload(raw: &str, draft: Option<&str>) -> Option<Value> {
+    let Some(targets) = draft.and_then(|draft| review_targets(draft, raw)) else {
+        return numbered_material(raw, None);
+    };
+    let fields = targets.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+    numbered_material(raw, Some(&fields))
+}
+
+pub(super) fn presents_numbered_material(raw: &str, draft: Option<&str>, prompt: &str) -> bool {
+    review_payload(raw, draft)
         .and_then(|view| compact(&view).ok())
         .is_some_and(|view| prompt.contains(&view))
 }
 
+pub(crate) fn number_review_source(raw: &str, draft: &str, prompt: &str) -> Option<String> {
+    render_numbered_source(raw, prompt, review_payload(raw, Some(draft))?)
+}
+
 pub(crate) fn number_prompt_source(raw: &str, prompt: &str) -> Option<String> {
-    render_numbered_source(raw, prompt, None)
+    render_numbered_source(raw, prompt, numbered_material(raw, None)?)
 }
 
 pub(super) fn local_review_source(raw: &str, targets: &[&str]) -> Option<String> {
-    render_numbered_source(raw, raw, Some(targets))
+    render_numbered_source(raw, raw, numbered_material(raw, Some(targets))?)
 }
 
-fn render_numbered_source(raw: &str, prompt: &str, scope: Option<&[&str]>) -> Option<String> {
-    let payload = numbered_material(raw, scope)?;
+fn render_numbered_source(raw: &str, prompt: &str, payload: Value) -> Option<String> {
     // Only rewrite an exact material expansion. Custom templates without
     // the full material still need the numbered excerpt as separate evidence.
     if prompt.contains(raw) {

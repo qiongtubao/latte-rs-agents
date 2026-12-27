@@ -776,9 +776,10 @@ mod tests {
         };
         let review = view(&draft).unwrap();
         assert_eq!(review["read_only_source_terms"], json!({
-            "load": "calculation_steps[0].call_order",
-            "ready": "calculation_steps[0].output_flag"
+            "load": {"fact":"calculation_steps[0].call_order","meaning":terms["load"]},
+            "ready": {"fact":"calculation_steps[0].output_flag","meaning":terms["ready"]}
         }));
+        assert_eq!(review["terms"], json!({"加载（fetch）":"从缓存读取"}));
         let editable = review["editable_targets"].as_array().unwrap();
         assert!(editable.contains(&json!("terms.加载（fetch）")));
         assert!(!editable.contains(&json!("terms.ready")));
@@ -788,6 +789,43 @@ mod tests {
         assert!(changed["editable_targets"].as_array().unwrap().contains(&json!("terms.ready")));
         draft["read_only_source_terms"] = review["read_only_source_terms"].clone();
         assert!(view(&draft).is_none());
+    }
+
+    #[test]
+    fn review_catalog_and_approval_share_the_current_writable_inventory() {
+        let m = output_material();
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let source = m.to_string();
+        let material: Material = decode(&source).unwrap();
+        let terms = article_batches::GeneratedTerms::derive_for(&material).unwrap();
+        draft["terms"] = json!({"ready":terms.definition("ready").unwrap(),"准备（prepare_data）":"执行准备"});
+        vars.insert("material".into(), source.clone());
+        vars.insert("article_draft".into(), draft.to_string());
+        let shown = article_repair::separate_source_notes(&vars, &draft.to_string()).unwrap();
+        let prompt = article_repair::number_review_source(&source, &draft.to_string(), &source).unwrap();
+        let payload: Value = decode(prompt.lines().last().unwrap()).unwrap();
+        let options = &payload["review_evidence_ids"]["by_target"];
+        let fields = article_repair::review_targets(&draft.to_string(), &source).unwrap();
+        for key in options.as_object().unwrap().keys() {
+            assert!(fields.as_array().unwrap().contains(&json!(key)));
+        }
+        let target = "terms.准备（prepare_data）";
+        assert_eq!(options[target], scoped_options(&m, target));
+        assert!(options[target].as_object().unwrap().values().any(|label| label == "calculation_steps[0]"));
+        assert!(options.get("terms.ready").is_none());
+        assert!(options.get("terms.read_data").is_none());
+        let full = format!("{prompt}\n{shown}");
+        let bind = |p: &str| publication::bind_article_review("VERDICT: PASS", p, &vars, None);
+        let receipt = bind(&full).unwrap();
+        assert!(publication::require_review(&receipt, &source, &draft.to_string()).is_ok());
+        assert!(bind(&full.replace("calculation_steps[0].output_flag", "changed")).is_err());
+        assert!(bind(&full.replace(&format!("\"{target}\""), "\"terms.ready\"")).is_err());
+        let mut changed = draft.clone();
+        changed["terms"]["ready"] = json!("手写定义");
+        let updated = article_repair::number_review_source(&source, &changed.to_string(), &source).unwrap();
+        let updated: Value = decode(updated.lines().last().unwrap()).unwrap();
+        assert!(updated["review_evidence_ids"]["by_target"]["terms.ready"].is_object());
     }
 
     #[test]
@@ -988,6 +1026,7 @@ mod tests {
         let full_prompt = article_repair::number_prompt_source(&raw, &raw).unwrap();
         assert!(article_repair::presents_numbered_material(
             &raw,
+            None,
             &full_prompt
         ));
         let payload: Value = decode(full_prompt.split_once('\n').unwrap().1).unwrap();

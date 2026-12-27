@@ -17381,7 +17381,14 @@ async fn run_workflow_serial(
                         }
                     }
                     if let Some(numbered_prompt) = step_vars.get("material")
-                        .and_then(|raw| crate::code2book::article_repair::number_prompt_source(raw, &clean_prompt))
+                        .and_then(|raw| {
+                            use crate::code2book::article_repair;
+                            match (step.output_key.as_deref(), step_vars.get("article_draft")) {
+                                (Some("article_review"), Some(draft)) =>
+                                    article_repair::number_review_source(raw, draft, &clean_prompt),
+                                _ => article_repair::number_prompt_source(raw, &clean_prompt),
+                            }
+                        })
                     {
                         clean_prompt = numbered_prompt;
                     }
