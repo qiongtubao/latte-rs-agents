@@ -6333,6 +6333,17 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.branch_prediction = planning::Prediction::derive(cwd, book, article, &m, &raw)
         .map(worked_example::Proof::Branch).or(forwarding);
     m.upstream_sources = return_facts::calls::upstream(&m, &raw);
+    // Authoring, recovery and export need the same pinned identifier evidence.
+    // Keep approval-bound callee locations separate from this derived context.
+    if article.coverage.is_some() {
+        let mut budget = MAX_REVIEW_TAIL_BYTES;
+        let mut calls = match review_calls::outline_context(&raw, article, &mut budget) {
+            Some(Value::Array(entries)) => entries,
+            _ => Vec::new(),
+        };
+        call_facts::effects::extend(cwd, &raw, &article.source, &m, &mut calls);
+        m.local_call_context = calls;
+    }
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
     Ok(m)
 }
@@ -7078,16 +7089,9 @@ fn prepare_article(
             }
             calculation_steps::include_primary(&mut material);
             calculation_steps::callers::include(cwd, book, item, &mut material);
-            let mut budget = MAX_REVIEW_TAIL_BYTES;
-            let mut calls = match review_calls::outline_context(&raw, item, &mut budget) {
-                Some(Value::Array(entries)) => entries,
-                _ => Vec::new(),
-            };
-            call_facts::effects::extend(cwd, &raw, &item.source, &material, &mut calls);
-            if !calls.is_empty() {
-                material.callee_locals = article_contract::locations::collect(&calls);
-                material.local_call_context = calls.clone();
-                facts.insert("local_call_context", Value::Array(calls));
+            if !material.local_call_context.is_empty() {
+                material.callee_locals = article_contract::locations::collect(&material.local_call_context);
+                facts.insert("local_call_context", json!(material.local_call_context));
             }
         }
         calculation_steps::context::include(&raw, &item.source, &mut material);

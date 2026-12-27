@@ -1067,6 +1067,33 @@ mod tests {
     }
 
     #[test]
+    fn export_rebuilds_the_same_local_callees_as_authoring() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let path = cwd.join("lib.rs");
+        std::fs::write(&path, "fn run(){decode();}\nfn decode(){let _ = Some(1).unwrap_or(0);}").unwrap();
+        git(cwd, &["add", "lib.rs"]).unwrap();
+        let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        let book: Book = serde_json::from_value(json!({
+            "schema_version":SCHEMA,"revision":rev.trim(),"format":"both","review_sources":{},
+            "outline":{"title":"流程","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行",
+            "chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[{
+                "key":"run","title":"启动","question":"调用 decode 做什么？",
+                "coverage":{"stages":["entry"],"condition":"启动程序","observe":"检查 decode 的调用"},
+                "source":{"path":"lib.rs","symbol":"run","start":1,"end":1}
+            }]}]}]}
+        })).unwrap();
+        let wf = toml::from_str(include_str!("../../../config/workflows/code2book_write_article.toml")).unwrap();
+        let topic = "book/sample/run";
+        let (_, payload, _) = article_inputs(cwd, topic, &book, &wf).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let restored = material(cwd, topic, &book).unwrap();
+        assert_eq!(json!(restored.local_call_context), payload["local_call_context"]);
+        assert!(payload["local_call_context"].to_string().contains("unwrap_or"));
+    }
+
+    #[test]
     fn article_preflight_and_interrupted_publication_are_recoverable() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();
