@@ -33,6 +33,7 @@ fn local_note(m: &Material, line: usize) -> Option<String> {
 }
 
 mod refresh;
+pub(super) use refresh::RetiredLines;
 mod windows;
 
 const NOTE_BATCH: usize = 8;
@@ -532,7 +533,7 @@ pub(super) fn review_seed(
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
     if signatures(payload, &draft, step).ok()?["framing"] != saved {
-        return refresh::candidate(receipt, payload, step, &draft, &m);
+        return refresh::candidate(receipt, payload, step, &draft, loaded, &m);
     }
     if receipt["_approval_sha256"] != publication::approval(&m, &draft).ok()? {
         return None;
@@ -618,6 +619,22 @@ pub(super) fn prior_receipt(cwd: &Path, topic: &str, material: &str) -> Result<O
     Ok(Some(receipt))
 }
 
+fn generated_notes(m: &Material, lines: &[usize]) -> BTreeMap<usize, String> {
+    let mut notes = lines
+        .iter()
+        .filter_map(|&line| review_calls::base_call_note(m, line).map(|note| (line, note)))
+        .collect();
+    if let Some(calc) = calculation::derive(m) {
+        calc.seed(lines, &mut notes);
+    }
+    for &line in lines {
+        if let Some(note) = local_note(m, line) {
+            notes.entry(line).or_insert(note);
+        }
+    }
+    notes
+}
+
 impl Batch {
     pub(crate) fn start(
         raw: &str,
@@ -632,18 +649,7 @@ impl Batch {
             m.callers = serde_json::from_value(callers.clone()).map_err(|e| e.to_string())?;
         }
         let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
-        let mut notes = lines
-            .iter()
-            .filter_map(|&line| review_calls::base_call_note(&m, line).map(|note| (line, note)))
-            .collect();
-        if let Some(calc) = calculation::derive(&m) {
-            calc.seed(&lines, &mut notes);
-        }
-        for &line in &lines {
-            if let Some(note) = local_note(&m, line) {
-                notes.entry(line).or_insert(note);
-            }
-        }
+        let notes = generated_notes(&m, &lines);
         let mut local = local_material(&payload);
         article_contract::guarded_returns::project(&m, &mut local);
         let prose_material = calculation_steps::prose_context(&local)
@@ -686,9 +692,29 @@ impl Batch {
     ) -> Result<(), String> {
         let draft = previous.draft;
         let current = signatures(payload, &draft, step)?;
-        if previous.signatures["notes"] != current["notes"]
-            || !draft.notes.keys().copied().eq(self.lines.iter().copied())
-        {
+        if !draft.notes.keys().copied().eq(self.lines.iter().copied()) {
+            return Ok(());
+        }
+        if previous.signatures["notes"] != current["notes"] {
+            let Some(old) = refresh::previous_notes(payload, step, &draft, &previous.signatures)
+            else {
+                return Ok(());
+            };
+            // Changed derived inputs may invalidate cross-file row
+            // references even when the visible excerpt did not move.
+            let generated = generated_notes(&old, &self.lines);
+            for (&line, note) in &draft.notes {
+                // A former generated line must not silently become authored.
+                // Keep current engine outputs and validate every sibling anew.
+                if !generated.contains_key(&line)
+                    && !self.notes.contains_key(&line)
+                    && !(note.contains('行') && note.bytes().any(|b| b.is_ascii_digit()))
+                    && self.note_error(line, note).is_none()
+                {
+                    self.notes.insert(line, note.clone());
+                    self.restored_notes += 1;
+                }
+            }
             return Ok(());
         }
         // Older reviews could edit generated notes. Keep the authenticated
@@ -1879,6 +1905,59 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert_eq!(next.pending(), [last]);
         let Output::Complete(result) = next.accept(&patch(last)).unwrap() else { panic!() };
         assert_eq!(decode::<Value>(&result).unwrap(), expected);
+    }
+
+    #[test]
+    fn changed_derived_evidence_keeps_only_independently_verified_notes() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow
+            .steps
+            .iter()
+            .find(|step| step.id == "write")
+            .unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut old: Value = decode(&vars["material"]).unwrap();
+        old["callee_locals"] =
+            json!([{"path":"helper.c","start":1,"end":10,"declarations":{"length":4}}]);
+        let draft: Draft = decode(&vars["article_draft"]).unwrap();
+        let mut blocks = signatures(&old, &draft, step).unwrap();
+        blocks["callee_locals"] = old["callee_locals"].clone();
+        blocks["paragraphs"] = article_blocks::receipts(
+            &json!({"_blocks":blocks}),
+            &draft,
+            &decode(&old.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut new = old.clone();
+        new["callee_locals"][0]["declarations"]["length"] = json!(5);
+        let restore = |payload: &Value, draft: &Draft, blocks: &Value| {
+            Batch::start(
+                &payload.to_string(),
+                step,
+                Some(Prior {
+                    draft: draft.clone(),
+                    signatures: blocks.clone(),
+                }),
+            )
+            .unwrap()
+        };
+        let batch = restore(&new, &draft, &blocks);
+        assert_eq!(batch.reused(), (2, false));
+        assert_eq!(batch.notes, draft.notes);
+        assert!(batch.body.is_none() && batch.note_repair.is_none());
+        let mut edited = draft.clone();
+        edited.notes.insert(42, "手动篡改了一行讲解".into());
+        assert_eq!(restore(&new, &edited, &blocks).reused(), (0, false));
+        for key in ["revision", "question", "enclosing_signature"] {
+            let mut changed = new.clone();
+            changed[key] = json!("changed");
+            assert_eq!(restore(&changed, &draft, &blocks).reused(), (0, false));
+        }
+        blocks["review_sources"] = json!([]);
+        assert_eq!(restore(&new, &draft, &blocks).reused(), (0, false));
     }
 
     #[test]

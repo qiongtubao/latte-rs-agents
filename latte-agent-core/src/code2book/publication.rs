@@ -1426,7 +1426,27 @@ mod tests {
         changed.pointer_mut(exits).unwrap()[0]["line"] = json!(85);
         changed["_write_inputs"] = json!(digest(&decode(&changed.to_string()).unwrap()));
         assert!(seed(&receipt, &changed).is_none());
-        draft.explanation = "第 80 行写回了一个标志。".into();
+        draft.explanation = "先检查输入。第 80 行写回了一个标志。最后核对结果。".into();
+        let Some(migration::Seed::Repair(patch)) = seed(&signed(&draft), &current) else {
+            panic!("expected repair only for the stale citation")
+        };
+        let (repair, feedback) = *patch;
+        assert_eq!(article_repair::targets(&feedback).unwrap(), ["explanation"]);
+        let edit =
+            |value: &str| {
+                repair.apply(&json!({
+            "base":repair.binding().base, "changes":[{"target":"explanation","value":value}]
+        }).to_string())
+            };
+        assert!(edit("第 79 至 82 行写回标志。").is_err());
+        assert!(edit("第 81 行写回标志。").is_err());
+        assert!(edit("改写开头。替换解释。").is_err());
+        let next: Draft = decode(&edit("根据当前分支判断是否提前返回。").unwrap()).unwrap();
+        assert_eq!(
+            next.explanation,
+            "先检查输入。根据当前分支判断是否提前返回。最后核对结果。"
+        );
+        draft.explanation = "这里分配 80 字节。".into();
         assert!(seed(&signed(&draft), &current).is_none());
     }
 

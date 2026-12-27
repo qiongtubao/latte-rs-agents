@@ -92,6 +92,24 @@ impl Edit {
         })
     }
 
+    pub fn unique_failure(text: &str, check: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let spans = ranges(text)?;
+        if spans.len() < 2 {
+            return None;
+        }
+        let mut failed = spans.into_iter().filter_map(|range| {
+            let sentence = &text[range.clone()];
+            let reason = check(sentence)?;
+            let start = range.end - sentence.trim_start().len();
+            Some(Self {
+                range: start..range.end,
+                reason,
+            })
+        });
+        let first = failed.next()?;
+        failed.next().is_none().then_some(first)
+    }
+
     pub fn locate(m: &Material, text: &str, feedback: Option<&str>) -> Option<Self> {
         let spans = ranges(text)?;
         if spans.len() < 2 {

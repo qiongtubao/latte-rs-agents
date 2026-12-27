@@ -573,6 +573,7 @@ impl PatchBinding {
 }
 
 pub(crate) struct Repair {
+    retired: article_batches::RetiredLines,
     pub(super) dispatches: Vec<review_calls::dispatch::Dispatch>,
     pub(super) restored_evidence: Option<String>,
     objections: article_findings::ledger::Ledger,
@@ -1000,6 +1001,27 @@ impl Repair {
         Self::prepare_snapshot(snapshot, raw, feedback)
     }
 
+    pub(super) fn bind_retired(&mut self, retired: article_batches::RetiredLines) {
+        if self.scope == ["explanation"] {
+            if let Some(edit) = self.before["explanation"].as_str().and_then(|text| {
+                sentence::Edit::unique_failure(text, |sentence| retired.reason(sentence))
+            }) {
+                self.sentence = Some(edit);
+            }
+        }
+        self.base = publication::sha256(
+            format!(
+                "retired-lines-v1:{}:{:?}:{}",
+                self.base,
+                retired,
+                self.sentence.is_some()
+            )
+            .as_bytes(),
+        )[..24]
+            .to_owned();
+        self.retired = retired;
+    }
+
     pub(super) fn anchor_polish(&mut self, original: &Draft, key: &str, suggestion: &str) -> Result<(), String> {
         if self.scope != [key] {
             return Err("复审要求修改其他字段，不能扩大本次润色范围".into());
@@ -1037,6 +1059,7 @@ impl Repair {
         let mut objections = article_findings::ledger::Ledger::default();
         objections.reject(&before, feedback);
         Ok(Some(Self {
+            retired: Default::default(),
             dispatches: Vec::new(),
             restored_evidence: None,
             objections,
@@ -1184,7 +1207,11 @@ impl Repair {
                 ) => {
                     let mut text = article_batches::paragraph(text);
                     identifier_facts::restore_citations(&self.material, &mut text);
-                    if self.before[&target].as_str() != Some(text.as_str()) {
+                    // A sentence replacement inherits the paragraph's existing
+                    // qualification. Adding it here turns one sentence into many.
+                    if !(target == "explanation" && self.sentence.is_some())
+                        && self.before[&target].as_str() != Some(text.as_str())
+                    {
                         calculation_steps::context::qualify_output(&self.material, &target, &mut text);
                     }
                     Value::String(text)
@@ -1388,7 +1415,9 @@ impl Repair {
             return Err("修订使全文回到了相同证据下已被拒绝的版本，请针对当前问题修订，避免重复提交旧稿".to_owned().into());
         }
         let draft: Draft = decode(&text)?;
-        article_contract::check_submission(&draft, &self.material).map_err(|failure| {
+        self.retired.check(&draft)
+            .ok_or_else(|| "无法确认失效源码行引用是否已经移除".to_owned())?
+            .and_then(|_| article_contract::check_submission(&draft, &self.material)).map_err(|failure| {
             let message = failure.reason();
             let issues = failure.0.into_iter().map(|(field, message)| {
                 let path = correction_path(&positions, &field).unwrap_or_default();

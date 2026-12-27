@@ -32,11 +32,120 @@ fn removed_lines(previous: &Value, current: &Value) -> Option<BTreeSet<u64>> {
     (!removed.is_empty() && projected == *current).then_some(removed)
 }
 
+// Keep the field identity. A receipt can contain the same citation in
+// several fields, and a patch must not move it to a different one.
+#[derive(Debug, Default)]
+pub(in crate::code2book) struct RetiredLines(BTreeSet<u64>);
+
+impl RetiredLines {
+    fn references(&self, text: &str) -> Option<BTreeSet<u64>> {
+        static ROWS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"第\s*([0-9]+)(?:\s*[-–—~至]\s*([0-9]+))?\s*行").unwrap()
+        });
+        let mut hits = BTreeSet::new();
+        let ambiguous = |part: &str| {
+            part.split(|c: char| !c.is_ascii_digit())
+                .any(|n| n.parse::<u64>().is_ok_and(|n| self.0.contains(&n)))
+        };
+        let mut offset = 0;
+        for c in ROWS.captures_iter(text) {
+            let span = c.get(0)?;
+            if ambiguous(&text[offset..span.start()]) {
+                return None;
+            }
+            let start = c[1].parse::<u64>().ok()?;
+            let end = c
+                .get(2)
+                .map(|v| v.as_str().parse::<u64>())
+                .transpose()
+                .ok()?
+                .unwrap_or(start);
+            if start > end {
+                return None;
+            }
+            hits.extend(self.0.range(start..=end).copied());
+            offset = span.end();
+        }
+        (!ambiguous(&text[offset..])).then_some(hits)
+    }
+
+    pub(in crate::code2book) fn reason(&self, text: &str) -> Option<String> {
+        let hits = self.references(text)?;
+        (!hits.is_empty()).then(|| Self::message(&hits))
+    }
+
+    fn message(hits: &BTreeSet<u64>) -> String {
+        format!(
+            "当前调用路径不再包含源码行 {}，请依据最新证据修正引用及对应结论",
+            json!(hits)
+        )
+    }
+
+    pub(in crate::code2book) fn check(
+        &self,
+        draft: &Draft,
+    ) -> Option<Result<(), article_repair::Failure>> {
+        if self.0.is_empty() {
+            return Some(Ok(()));
+        }
+        let mut failures = article_repair::Failure::default();
+        let mut inspect = |key: &str, text: &str| {
+            let hits = self.references(text)?;
+            if !hits.is_empty() {
+                failures.add(key, Self::message(&hits));
+            }
+            Some(())
+        };
+        let fields = json!(draft);
+        for (key, value) in fields.as_object()? {
+            if let Some(text) = value.as_str() {
+                inspect(key, text)?;
+            } else {
+                for (leaf, text) in value.as_object()? {
+                    inspect(&format!("{key}.{leaf}"), text.as_str()?)?;
+                }
+            }
+        }
+        Some(failures.finish())
+    }
+}
+
+// The handwritten-note prompt contains the pinned excerpt, declaration,
+// question and selected evidence. Derived traces and callee locals are
+// consumed by the engine, but not shown to this writer. Replay the old
+// notes digest with ONLY those sealed projections switched back.
+pub(super) fn previous_notes(
+    payload: &Value,
+    step: &crate::workflow::WorkflowStepDef,
+    draft: &Draft,
+    blocks: &Value,
+) -> Option<Material> {
+    if blocks.get("review_sources").is_some() || !blocks["paragraphs"]["entries"].is_object() {
+        return None;
+    }
+    let mut previous = payload.clone();
+    for key in ["calculation_steps", "callee_locals"] {
+        if let Some(value) = blocks.get(key) {
+            previous[key] = value.clone();
+        } else {
+            previous.as_object_mut()?.remove(key);
+        }
+    }
+    if previous == *payload
+        || note_evidence(&previous) != note_evidence(payload)
+        || signatures(&previous, draft, step).ok()?["notes"] != blocks["notes"]
+    {
+        return None;
+    }
+    serde_json::from_value(previous).ok()
+}
+
 pub(super) fn candidate(
     receipt: &Value,
     payload: &Value,
     step: &crate::workflow::WorkflowStepDef,
     draft: &Draft,
+    loaded: &str,
     m: &Material,
 ) -> Option<migration::Seed> {
     let blocks = &receipt["_blocks"];
@@ -48,6 +157,17 @@ pub(super) fn candidate(
     }
     let previous = blocks.get("calculation_steps")?;
     let removed = removed_lines(previous, payload.get("calculation_steps")?)?;
+    // A bare row number shared with the main excerpt or another
+    // supporting window does not identify a retired exit uniquely.
+    if removed.iter().any(|&row| {
+        let line = row as usize;
+        (m.start_line..m.start_line.saturating_add(m.code.len())).contains(&line)
+            || m.supporting_evidence
+                .iter()
+                .any(|e| (e.source.start..=e.source.end).contains(&line))
+    }) {
+        return None;
+    }
     let mut original = payload.clone();
     original["calculation_steps"] = previous.clone();
     let old: Material = serde_json::from_value(original.clone()).ok()?;
@@ -70,16 +190,13 @@ pub(super) fn candidate(
             *note = fresh?;
         }
     }
-    // A reference to a removed row in authored text needs a writer.
-    // Even an ambiguous number is a cache miss, not permission to erase it.
-    let text = compact(&next).ok()?;
-    if text
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|n| n.parse::<u64>().is_ok_and(|n| removed.contains(&n)))
-    {
-        return None;
-    }
     identifier_facts::correct_source_citations(m, &mut next.explanation);
+    let retired = RetiredLines(removed);
     article_contract::check_submission(&next, m).ok()?;
+    if let Err(failure) = retired.check(&next)? {
+        let mut patch = failure.published_repair(loaded, &next)?;
+        patch.0.bind_retired(retired);
+        return Some(migration::Seed::Repair(Box::new(patch)));
+    }
     Some(migration::Seed::Draft(compact(&next).ok()?))
 }

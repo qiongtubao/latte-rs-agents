@@ -436,6 +436,46 @@ mod tests {
     }
 
     #[test]
+    fn sentence_patch_does_not_prepend_a_second_output_qualification() {
+        let mut vars = article_repair::tests::fixture();
+        let raw = output_material();
+        let m: Material = decode(&raw.to_string()).unwrap();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        for (&line, note) in &mut draft.notes {
+            if let Some(fixed) = review_calls::call_note(&m, line) {
+                *note = fixed;
+            }
+        }
+        draft.explanation = "先检查输入。ready 的成败说明需要修订。最后核对结果。".into();
+        let mut replacement = "ready 为 false 时需要核对失败路径。".to_owned();
+        calculation_steps::context::qualify_output(&m, "explanation", &mut replacement);
+        let sentence = "ready 为 false 时需要核对失败路径。";
+        assert_ne!(replacement, sentence);
+        draft.explanation =
+            replacement.strip_suffix(sentence).unwrap().to_owned() + &draft.explanation;
+        vars.insert("material".into(), raw.to_string());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let mut repair = article_repair::Repair::prepare(&vars, r#"TARGETS: ["explanation"]"#)
+            .unwrap()
+            .unwrap();
+        repair
+            .anchor_polish(
+                &draft,
+                "explanation",
+                "explanation：修订「成败说明需要修订」。",
+            )
+            .unwrap();
+        let patch = json!({"base":repair.binding().base,"changes":[{"target":"explanation","value":sentence}]});
+        let next: Draft = decode(&repair.apply(&patch.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            next.explanation,
+            draft
+                .explanation
+                .replace("ready 的成败说明需要修订。", sentence)
+        );
+    }
+
+    #[test]
     fn guarded_return_does_not_prove_a_previous_operation_failed() {
         let mut raw = output_material();
         raw["code"][0] = json!("value = load(prepare, &ready);");
