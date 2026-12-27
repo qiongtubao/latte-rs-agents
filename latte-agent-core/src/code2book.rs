@@ -7142,13 +7142,13 @@ pub(crate) async fn execute(
                 let (_, before) = publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)?
                     .ok_or("当前验收稿已过期，请先更新文章")?;
                 let base = publication::article_base(cwd, id, chapter, article)?;
-                let (field, _) = polish::selected(cwd, topic, &base, &before)?;
+                let (field, suggestion) = polish::selected(cwd, topic, &base, &before)?;
                 if let Err(failure) = article_contract::check_submission(&before, &material) {
                     if !failure.only_field(&field) {
                         return Err("验收稿另有失效字段，请先更新文章".into());
                     }
                 }
-                Some((before, field))
+                Some((before, field, suggestion))
             } else { None };
             if matches!(action, Action::LoadArticle)
                 && polish_base.is_none()
@@ -7188,8 +7188,8 @@ pub(crate) async fn execute(
                 Err(error) if matches!(action, Action::CheckArticle) => return Ok(verdict(Err(error))),
                 Err(error) => return Err(error),
             };
-            if let Some((before, field)) = polish_base {
-                polish::check_change(&before, &draft, &field)?;
+            if let Some((before, field, suggestion)) = &polish_base {
+                polish::check_selected(before, &draft, field, suggestion)?;
             }
             let checked = article_contract::check_submission(&draft, &material);
             if matches!(action, Action::CheckArticle) {
@@ -7210,7 +7210,8 @@ pub(crate) async fn execute(
                 signatures["review_sources"] = json!(reviewed);
             }
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
-            let advice = polish::save(cwd, &reference, &draft, vars)
+            let previous = polish_base.as_ref().map(|(_, field, _)| (base, field.as_str()));
+            let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){advice}",

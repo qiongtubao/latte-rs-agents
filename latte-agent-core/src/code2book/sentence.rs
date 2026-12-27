@@ -52,6 +52,46 @@ impl Edit {
         conflicts.next().is_none().then_some(edit)
     }
 
+    // A suggestion can also quote proposed wording. Only verbatim anchors
+    // in the accepted explanation count, and they must agree on one span.
+    pub fn advisory(text: &str, suggestion: &str) -> Option<Self> {
+        let spans = ranges(text)?;
+        if spans.len() < 2 {
+            return None;
+        }
+        let mut selected = None;
+        let mut rest = suggestion;
+        while let Some((_, tail)) = rest.split_once(['"', '“', '「']) {
+            let open = rest[..rest.len() - tail.len()].chars().next_back()?;
+            let close = match open {
+                '“' => '”',
+                '「' => '」',
+                _ => '"',
+            };
+            let (quote, next) = tail.split_once(close)?;
+            rest = next;
+            if quote.trim().chars().filter(|c| c.is_alphanumeric()).count() < 4
+                || !text.contains(quote)
+            {
+                continue;
+            }
+            if text.find(quote) != text.rfind(quote) {
+                return None;
+            }
+            let span = spans.iter().find(|r| text[(*r).clone()].contains(quote))?;
+            if selected.is_some_and(|prior| prior != span) {
+                return None;
+            }
+            selected = Some(span);
+        }
+        let range = selected?;
+        let start = range.end - text[range.clone()].trim_start().len();
+        Some(Self {
+            range: start..range.end,
+            reason: suggestion.to_owned(),
+        })
+    }
+
     pub fn locate(m: &Material, text: &str, feedback: Option<&str>) -> Option<Self> {
         let spans = ranges(text)?;
         if spans.len() < 2 {

@@ -1000,6 +1000,19 @@ impl Repair {
         Self::prepare_snapshot(snapshot, raw, feedback)
     }
 
+    pub(super) fn anchor_polish(&mut self, suggestion: &str) {
+        if self.scope == ["explanation"] {
+            if let Some(edit) = self.before["explanation"].as_str()
+                .and_then(|text| sentence::Edit::advisory(text, suggestion))
+            {
+                self.base = publication::sha256(
+                    format!("polish-sentence-v1:{}:{suggestion}", self.base).as_bytes()
+                )[..24].to_owned();
+                self.sentence = Some(edit);
+            }
+        }
+    }
+
     fn prepare_snapshot(snapshot: &str, raw: &str, feedback: &str) -> Result<Option<Self>, String> {
         // A syntactically incomplete first response has no editable snapshot.
         let Ok(draft) = decode::<Draft>(raw) else {

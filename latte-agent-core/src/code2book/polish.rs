@@ -109,10 +109,35 @@ pub(super) fn save(
     reference: &str,
     draft: &Draft,
     vars: &HashMap<String, String>,
+    previous: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let (book, chapter, article) = article_ref(reference)?;
     let path = path(reference)?;
-    let suggestions = notes(vars.get("article_review").ok_or("缺少审阅记录")?);
+    let mut suggestions = notes(vars.get("article_review").ok_or("缺少审阅记录")?);
+    // A local review only saw the changed field. Carry forward verified
+    // siblings, never a global suggestion or an old authorization token.
+    if let Some((old_base, changed)) = previous {
+        if let Some(saved) = publication::read_regular(cwd, &path)?
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|v| v["base"] == old_base && v["article"] == reference)
+        {
+            for row in saved["entries"].as_array().into_iter().flatten().take(16) {
+                let Some(key) = row["target"].as_str().filter(|s| *s != changed) else {
+                    continue;
+                };
+                let Some(text) = row["suggestion"].as_str().filter(|s| s.len() <= 2048) else {
+                    continue;
+                };
+                let prior = entry(reference, old_base, draft, text.to_owned())?;
+                if prior.target.as_deref() == Some(key) && row["id"] == prior.id {
+                    suggestions.push(prior.suggestion);
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    suggestions.retain(|s| seen.insert(s.clone()));
+    suggestions.truncate(16);
     if suggestions.is_empty() && !cwd.join(&path).exists() {
         return Ok(String::new());
     }
@@ -210,11 +235,34 @@ pub(crate) fn prepare(
         json!([key]),
         selection(topic).ok_or("缺少润色编号")?.0
     );
-    let repair = article_repair::Repair::prepare(&vars, &scope)?.ok_or("无法定位待润色字段")?;
+    let mut repair = article_repair::Repair::prepare(&vars, &scope)?.ok_or("无法定位待润色字段")?;
+    repair.anchor_polish(&suggestion);
     Ok((
         repair,
         format!("用户选定的可选润色建议，仅供核对：{}", json!(suggestion)),
     ))
+}
+
+// Reconstruct the scope at check and publish, including after a retry
+// or checkpoint resume where the original patch object may be gone.
+pub(super) fn check_selected(
+    before: &Draft,
+    after: &Draft,
+    key: &str,
+    suggestion: &str,
+) -> Result<(), String> {
+    check_change(before, after, key)?;
+    if key == "explanation" {
+        if let Some(edit) = sentence::Edit::advisory(&before.explanation, suggestion) {
+            let replacement = edit
+                .replacement(&before.explanation, &after.explanation)
+                .ok_or("润色超出选定句子，已保留原稿")?;
+            if edit.apply(&before.explanation, replacement)? != after.explanation {
+                return Err("润色超出选定句子，已保留原稿".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_change(before: &Draft, after: &Draft, key: &str) -> Result<(), String> {
@@ -306,7 +354,7 @@ mod tests {
         .unwrap();
         let mut vars = article_repair::tests::fixture();
         vars.insert("article_review".into(), pass);
-        save(cwd, REF, &draft, &vars).unwrap();
+        save(cwd, REF, &draft, &vars, None).unwrap();
         let name = path(REF).unwrap();
         let mut saved: Value = decode(&std::fs::read_to_string(cwd.join(&name)).unwrap()).unwrap();
         let base = publication::article_base(cwd, "book", "ch", "lesson").unwrap();
@@ -322,7 +370,7 @@ mod tests {
         atomic_write(cwd, &name, &compact(&saved).unwrap()).unwrap();
         assert!(selected(cwd, &topic, &base, &draft).is_err());
         vars.insert("article_review".into(), "VERDICT: PASS".into());
-        save(cwd, REF, &draft, &vars).unwrap();
+        save(cwd, REF, &draft, &vars, None).unwrap();
         assert!(selected(cwd, &topic, &base, &draft).is_err());
         assert_eq!(
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
@@ -337,7 +385,7 @@ mod tests {
         let draft: Draft = decode(&vars["article_draft"]).unwrap();
         let pass = attach("VERDICT: PASS".into(), &["notes.2：补充解释".into()]).unwrap();
         vars.insert("article_review".into(), pass);
-        let status = save(dir.path(), REF, &draft, &vars).unwrap();
+        let status = save(dir.path(), REF, &draft, &vars, None).unwrap();
         assert!(!status.contains("--polish"));
         let saved: Value =
             decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
@@ -346,6 +394,83 @@ mod tests {
         assert!(row["target"].is_null());
         let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
         assert!(selected(dir.path(), &topic, "absent", &draft).is_err());
+    }
+
+    #[test]
+    fn quoted_polish_is_bound_to_one_sentence_at_write_and_publish() {
+        let mut before = draft();
+        before.explanation = "先看输入。读取数据时出现重复文字。最后核对结果。".into();
+        let advice = r#"explanation：建议把 "重复文字" 改成 "其他措辞"。"#;
+        let mut vars = article_repair::tests::fixture();
+        vars.insert("article_draft".into(), compact(&before).unwrap());
+        let mut patch = article_repair::Repair::prepare(&vars, r#"TARGETS: ["explanation"]"#)
+            .unwrap()
+            .unwrap();
+        patch.anchor_polish(advice);
+        assert!(patch.prompt(&vars["material"]).contains("sentence_context"));
+        let mut after = draft();
+        after.explanation = "先看输入。读取数据时出现其他措辞。最后核对结果。".into();
+        assert!(check_selected(&before, &after, "explanation", advice).is_ok());
+        after.explanation = "修改输入。读取数据时出现其他措辞。最后核对结果。".into();
+        assert!(check_selected(&before, &after, "explanation", advice).is_err());
+        after.explanation = "先看输入。改成两句。再添一句。最后核对结果。".into();
+        assert!(check_selected(&before, &after, "explanation", advice).is_err());
+        for ambiguous in [
+            "“先看输入”和「最后核对结果」",
+            "“先看输入。读取数据”",
+            "“不存在的字”",
+        ] {
+            assert!(sentence::Edit::advisory(&before.explanation, ambiguous).is_none());
+        }
+        assert!(sentence::Edit::advisory("重复文字。重复文字。", advice).is_none());
+    }
+
+    #[test]
+    fn local_review_reissues_only_unchanged_verified_suggestions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let mut article = draft();
+        let stamp = published_draft("book", "ch", "lesson");
+        let mut vars = article_repair::tests::fixture();
+        let read = || {
+            decode::<Value>(&std::fs::read_to_string(cwd.join(path(REF).unwrap())).unwrap())
+                .unwrap()
+        };
+        atomic_write(cwd, &stamp, &compact(&article).unwrap()).unwrap();
+        let pass = attach(
+            "VERDICT: PASS".into(),
+            &[
+                "explanation：改写".into(),
+                "notes.42：简化".into(),
+                "全文待查".into(),
+                "answer：说明".into(),
+            ],
+        )
+        .unwrap();
+        vars.insert("article_review".into(), pass);
+        save(cwd, REF, &article, &vars, None).unwrap();
+        let mut old = read();
+        old["entries"][3]["suggestion"] = json!("answer：变更");
+        atomic_write(cwd, &path(REF).unwrap(), &compact(&old).unwrap()).unwrap();
+        article.explanation = "修改过的内容。".into();
+        atomic_write(cwd, &stamp, &compact(&article).unwrap()).unwrap();
+        vars.insert("article_draft".into(), compact(&article).unwrap());
+        vars.insert("article_review".into(), "VERDICT: PASS".into());
+        save(
+            cwd,
+            REF,
+            &article,
+            &vars,
+            Some((old["base"].as_str().unwrap(), "explanation")),
+        )
+        .unwrap();
+        let new = read();
+        assert_eq!(new["entries"].as_array().unwrap().len(), 1);
+        let row = &new["entries"][0];
+        assert_eq!(row["target"], "notes.42");
+        assert_ne!(row["id"], old["entries"][1]["id"]);
+        let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+        assert!(selected(cwd, &topic, new["base"].as_str().unwrap(), &article).is_ok());
     }
 
     #[test]
