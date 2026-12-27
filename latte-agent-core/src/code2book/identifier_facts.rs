@@ -2,6 +2,8 @@
 //! can request a correction, but never substitutes for an exact reference.
 use super::*;
 mod calls;
+mod edges;
+pub(super) use edges::framing as framing_calls;
 mod result_flow;
 pub(super) fn restore_citations(m: &Material, text: &mut String) -> bool {
     let returns = article_contract::return_sites::correct(m, text);
@@ -94,6 +96,12 @@ impl<'a> References<'a> {
         let m = self.material;
         let mut names = HashSet::new();
         visit(&mut names, &json!(m));
+        // Article keys can contain English words unrelated to any symbol.
+        for row in m.prerequisite_calls.as_deref().and_then(Value::as_array).into_iter().flatten() {
+            visit(&mut names, &row["source"]["symbol"]);
+            visit(&mut names, &row["code"]);
+            visit(&mut names, &row["caller_signature"]);
+        }
         visit(&mut names, &json!([
             m.callers, m.upstream_sources, m.argument_paths, m.branch_prediction,
             m.calculation_origins, m.macro_candidates, m.field_evidence, m.local_call_context
@@ -102,7 +110,7 @@ impl<'a> References<'a> {
     }
 
     pub(super) fn conflict(&self, text: &str) -> Option<String> {
-        self.missing(text, false)
+        self.edge_conflict(text).or_else(|| self.missing(text, false))
     }
 
     // Review suggestions may discuss absent identifiers. Intervene before

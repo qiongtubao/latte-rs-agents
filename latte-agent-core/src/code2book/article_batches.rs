@@ -956,6 +956,9 @@ impl Batch {
             if let Some(body) = &self.body {
                 let m = &self.material;
                 let mut facts = json!({"title":m.title,"question":m.question,"example":example});
+                if let Some(calls) = identifier_facts::framing_calls(m) {
+                    facts["prerequisite_calls"] = calls;
+                }
                 let link = if m.previous.is_empty() {
                     ""
                 } else {
