@@ -59,6 +59,27 @@ pub(in crate::code2book) fn path_note(m: &Material, line: usize) -> Option<Strin
     ))
 }
 
+// A row number alone cannot bind a condition. Match the displayed if to
+// the innermost lexical predicate of its pinned return, including on replay.
+fn predicate(m: &Material, guard: usize, exit: usize) -> Option<&str> {
+    let guide = m.calculation_steps.first()?;
+    if guide.function != m.symbol || guard >= exit {
+        return None;
+    }
+    let row = m.code.get(guard.checked_sub(m.start_line)?)?.trim();
+    let condition = guide
+        .steps
+        .iter()
+        .find(|step| step.line == exit)?
+        .when
+        .last()?;
+    if row.strip_prefix("if")?.trim_end_matches('{').trim() != condition {
+        return None;
+    }
+    let inner = condition.strip_prefix('(')?.strip_suffix(')')?;
+    (inner.len() <= 120 && !inner.contains(['"', '\''])).then_some(inner)
+}
+
 fn guard_note(m: &Material, paths: &BTreeMap<usize, Call>, guard: usize) -> Option<String> {
     let (&line, exit) = paths
         .iter()
@@ -66,20 +87,7 @@ fn guard_note(m: &Material, paths: &BTreeMap<usize, Call>, guard: usize) -> Opti
     if !exit.returns || exit.requires.get(&guard) != Some(&true) || line <= guard {
         return None;
     }
-    let row = m.code.get(guard.checked_sub(m.start_line)?)?.trim();
-    let condition = m
-        .calculation_steps
-        .first()?
-        .steps
-        .iter()
-        .find(|step| step.line == line)?
-        .when
-        .last()?;
-    // The innermost predicate on the return must be this very guard.
-    if row.strip_prefix("if")?.trim_end_matches('{').trim() != condition {
-        return None;
-    }
-    let condition = condition.strip_prefix('(')?.strip_suffix(')')?;
+    let condition = predicate(m, guard, line)?;
     let span = match exit.end {
         Some(end) => format!("第 {line} 至 {end} 行"),
         None => format!("第 {line} 行"),
@@ -105,6 +113,11 @@ fn guard_note(m: &Material, paths: &BTreeMap<usize, Call>, guard: usize) -> Opti
 // reinterpret descriptions of callee behaviour as literal argument names.
 pub(super) fn argument_conflict(m: &Material, text: &str) -> Option<String> {
     let guide = m.calculation_steps.first()?;
+    if let Some((_, replacement)) = misplaced_sources(m, text).first() {
+        return Some(format!(
+            "括注把后续调用归给了前面的条件，请按源码核对{replacement}。"
+        ));
+    }
     let paths = &guide.definition.as_ref()?.paths;
     if guide.function != m.symbol || paths.is_empty() || !text.contains("行") {
         return None;
@@ -152,11 +165,99 @@ pub(super) fn argument_conflict(m: &Material, text: &str) -> Option<String> {
     None
 }
 
+// Replace only an explicit source attribution, never the surrounding claim.
+// The later call must be on a path that skipped the first return.
+fn misplaced_sources(m: &Material, text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    if !text.contains("调用行") {
+        return vec![];
+    }
+    let Some(scope) = m
+        .calculation_steps
+        .first()
+        .and_then(|g| g.definition.as_ref())
+    else {
+        return vec![];
+    };
+    static SOURCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"第\s*([0-9]+)\s*行的?(?:判空检查|条件判断|条件|判断|检查)\s*",
+            r"(（来自\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*的调用行\s*([0-9]+)\s*(?:不通过|通过|未成立|成立)?）)"
+        )).unwrap()
+    });
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    for sentence in text.split_inclusive(['。', '！', '？', '\n']) {
+        let start = offset;
+        offset += sentence.len();
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"', '`'])
+            || ["并非", "不是", "不能", "不应", "错误"]
+                .iter()
+                .any(|word| sentence.contains(word))
+        {
+            continue;
+        }
+        for cap in SOURCE.captures_iter(sentence) {
+            let (Ok(first), Ok(later)) = (cap[1].parse::<usize>(), cap[4].parse::<usize>()) else {
+                continue;
+            };
+            if first >= later
+                || [first, later]
+                    .into_iter()
+                    .any(|n| article_contract::locations::overlaps_other_file(m, n))
+            {
+                continue;
+            }
+            let mut guards = scope.exit_paths.iter().filter_map(|(&exit, path)| {
+                if exit >= later || path.get(&first) != Some(&true) {
+                    return None;
+                }
+                predicate(m, first, exit)
+            });
+            let Some(condition) = guards.next() else {
+                continue;
+            };
+            let name = &cap[3];
+            if guards.next().is_some() || crate::learn_cite::contains_word(condition, name) {
+                continue;
+            }
+            let verified = scope.exit_paths.iter().any(|(&exit, path)| {
+                path.get(&first) == Some(&false)
+                    && path.get(&later) == Some(&true)
+                    && predicate(m, later, exit).is_some_and(|expr| {
+                        expr.match_indices(name).any(|(i, _)| {
+                            !expr[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                                && expr[i + name.len()..].trim_start().starts_with('(')
+                        })
+                    })
+            });
+            if verified {
+                let span = cap.get(2).unwrap();
+                edits.push((
+                    start + span.start()..start + span.end(),
+                    format!("（条件为 {condition}）"),
+                ));
+            }
+        }
+    }
+    edits
+}
+
+pub(super) fn bind_sources(m: &Material, text: &mut String) {
+    for (range, replacement) in misplaced_sources(m, text).into_iter().rev() {
+        text.replace_range(range, &replacement);
+    }
+}
+
 // Parse only direct claims. A skipped branch, a question or a quotation
 // does not assert that the call ran under the stated condition.
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
     use std::sync::LazyLock;
     let guide = m.calculation_steps.first()?;
+    if let Some((_, replacement)) = misplaced_sources(m, text).first() {
+        return Some(format!(
+            "括注把后续调用归给了前面的条件，请按源码核对{replacement}。"
+        ));
+    }
     let paths = &guide.definition.as_ref()?.paths;
     if guide.function != m.symbol || paths.is_empty() || !text.contains("行") {
         return None;
@@ -423,6 +524,69 @@ mod tests {
         };
         include(raw, &src, &mut m);
         decode(&compact(&m).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guard_sources_follow_the_pinned_path_without_rewriting_other_claims() {
+        let raw = "int choose(int n) {
+ int value = n;
+ if (value == 0) {
+  return 0;
+ }
+ if (blocked(n)) {
+  return alternate(n);
+ }
+ if (failed) {
+  return 0;
+ }
+ return value;
+}";
+        let mut m = material(raw);
+        let bad = "先看第 3 行的条件（来自 blocked 的调用行 6 不通过），再看第 6 行。";
+        let fixed = "先看第 3 行的条件（条件为 value == 0），再看第 6 行。";
+        let (note, proof) = exits::excluded(&m, 10).unwrap();
+        assert_eq!(proof, json!({"4":3,"7":6}));
+        assert!(
+            note.contains("第 3 行的 value == 0、第 6 行的 blocked(n) 均不成立"),
+            "{note}"
+        );
+        assert!(article_contract::prose_error(&m, bad).is_some());
+        for field in ["explanation", "recap", "example_reason"] {
+            let mut text =
+                format!("说明。{bad}另一路径也要核对第 3 行的检查（来自 blocked 的调用行 6）。");
+            let expected =
+                format!("说明。{fixed}另一路径也要核对第 3 行的检查（条件为 value == 0）。");
+            super::super::qualify_output(&m, field, &mut text);
+            assert_eq!(text, expected);
+            super::super::qualify_output(&m, field, &mut text);
+            assert_eq!(text, expected);
+            assert!(article_contract::prose_error(&m, &text).is_none());
+        }
+        for safe in [
+            bad.replace("。", "？"),
+            format!("“{bad}”"),
+            bad.replace("blocked", "other"),
+            bad.replace("调用行 6", "调用行 3"),
+            bad.replace("来自", "并非来自"),
+            format!("不能写成{bad}"),
+        ] {
+            assert!(misplaced_sources(&m, &safe).is_empty(), "{safe}");
+        }
+        let mut legacy = json!(m);
+        legacy["calculation_steps"][0]["definition"]
+            .as_object_mut()
+            .unwrap()
+            .remove("exit_paths");
+        let legacy: Material = decode(&legacy.to_string()).unwrap();
+        assert!(misplaced_sources(&legacy, bad).is_empty());
+        m.code[0] = " if (other(n)) {".into();
+        assert!(misplaced_sources(&m, bad).is_empty());
+        let mut m = material(raw);
+        m.callee_locals = article_contract::locations::collect(&[json!({"definition":{
+            "source":{"path":"other.c","symbol":"load","start":4,"end":6},
+            "code":["int load(void) {"," int n = read();"," return n; }"]
+        }})]);
+        assert!(misplaced_sources(&m, bad).is_empty());
     }
 
     #[test]

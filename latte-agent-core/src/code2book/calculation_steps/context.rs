@@ -6,9 +6,16 @@ mod decision;
 mod paths;
 mod sites;
 pub(in crate::code2book) use decision::{
-    decision_note, exercise, include_returns, ordered_term, output_term, prediction, qualify_output, scope_conflict, verified_output,
+    decision_note, exercise, include_returns, ordered_term, output_term, prediction, scope_conflict, verified_output,
 };
 pub(in crate::code2book) use paths::path_note;
+
+pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut String) {
+    if matches!(field, "explanation" | "recap" | "example_reason") {
+        paths::bind_sources(m, text);
+    }
+    decision::qualify_output(m, field, text);
+}
 
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
     paths::exits::conflict(m, text)

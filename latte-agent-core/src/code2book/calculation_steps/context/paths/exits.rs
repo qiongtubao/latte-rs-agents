@@ -35,7 +35,29 @@ pub(in super::super) fn excluded(m: &Material, target: usize) -> Option<(String,
         .map(|n| format!("第 {n} 行"))
         .collect::<Vec<_>>()
         .join("、");
-    Some((format!("要执行到第 {target} 行，必须先跳过{lines}的提前返回。同一次调用中，这些出口与第 {target} 行互斥。"),json!(conflicts)))
+    let mut note = format!("要执行到第 {target} 行，必须先跳过{lines}的提前返回。");
+    // A previous exit can be excluded by an outer branch. Only describe
+    // tests actually required to be false on the target path.
+    let checks = conflicts
+        .iter()
+        .filter_map(|(&exit, &guard)| {
+            if required.get(&guard) != Some(&false)
+                || article_contract::locations::overlaps_other_file(m, guard)
+            {
+                return None;
+            }
+            let condition = predicate(m, guard, exit)?;
+            Some(format!("第 {guard} 行的 {condition}"))
+        })
+        .collect::<Vec<_>>();
+    if checks.len() >= 2
+        && checks.len() == conflicts.len()
+        && checks.iter().map(String::len).sum::<usize>() <= 240
+    {
+        note.push_str(&format!("在这条路径上，{} 均不成立。", checks.join("、")));
+    }
+    note.push_str(&format!("同一次调用中，这些出口与第 {target} 行互斥。"));
+    Some((note, json!(conflicts)))
 }
 
 // Bind only claims about two concrete returns. Separate tests, independent
