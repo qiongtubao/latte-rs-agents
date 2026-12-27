@@ -947,6 +947,20 @@ mod tests {
         let mut draft = validate_draft(&json!({"terms":{"术语":"解释"},"notes":{"42":text,"44":text},"introduction":text,"explanation":text,
             "example_input":text,"example_result":text,"example_reason":text,"recap":text,"self_check":text,"answer":text}).to_string(),&m).unwrap();
         check_submission(&draft, &m).unwrap();
+        draft.introduction = "从 foreign_worker 场景切入主例。".into();
+        draft.terms.insert("foreign_worker".into(), "额外的名字".into());
+        assert!(check_submission(&draft, &m).unwrap_err().reason().contains("foreign_worker"));
+        assert!(validate_draft(&compact(&draft).unwrap(), &m).is_err());
+        let mut linked = material();
+        linked.previous.push("先修篇 foreign_worker".into());
+        assert!(identifier_facts::opening_conflict(&linked, &draft.introduction).is_none());
+        linked.previous.clear();
+        linked.local_call_context.push(json!({"definition":{"code":["int foreign_worker(void);"]}}));
+        assert!(identifier_facts::opening_conflict(&linked, &draft.introduction).is_none());
+        assert!(identifier_facts::opening_conflict(&linked, "先看 source_path 的含义").is_some());
+        assert!(identifier_facts::opening_conflict(&linked, "只读 size_t 和普通中文").is_none());
+        draft.terms.remove("foreign_worker");
+        draft.introduction = text.into();
         draft.notes.insert(46, text.into());
         assert!(
             check_submission(&draft, &m)

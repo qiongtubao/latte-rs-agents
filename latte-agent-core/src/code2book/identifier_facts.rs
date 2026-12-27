@@ -691,3 +691,44 @@ mod tests {
         );
     }
 }
+
+// An opening may connect the approved plan and prior lessons to the example.
+// Do not let a draft's own glossary or explanation authenticate a new API.
+pub(super) fn opening_conflict(m: &Material, text: &str) -> Option<String> {
+    let mut names: BTreeSet<_> = words(text)
+        .filter(|s| {
+            s.len() >= 6 && s.split('_').filter(|part| {
+                part.len() >= 2 && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            }).count() >= 2
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    // Only string values can supply a name. Internal JSON field names
+    // (e.g. source_path) are not source evidence.
+    fn consume(names: &mut BTreeSet<&str>, value: &Value) {
+        if names.is_empty() {
+            return;
+        }
+        match value {
+            Value::String(s) => {
+                for word in words(s) {
+                    names.remove(word);
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|v| consume(names, v)),
+            Value::Object(map) => map.values().for_each(|v| consume(names, v)),
+            _ => {}
+        }
+    }
+    consume(&mut names, &json!(m));
+    if !names.is_empty() {
+        consume(&mut names, &json!([
+            m.callers, m.upstream_sources, m.argument_paths, m.branch_prediction,
+            m.calculation_origins, m.macro_candidates, m.field_evidence, m.local_call_context
+        ]));
+    }
+    let missing = names.first()?;
+    Some(format!("开场中的标识符 {missing} 在本篇源码、实验材料和先修篇标题中均无依据，请用已给出的名称说明。"))
+}

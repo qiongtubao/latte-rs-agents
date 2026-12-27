@@ -20,6 +20,9 @@ pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
 }
 
 fn local_note(m: &Material, line: usize) -> Option<String> {
+    if let Some(note) = m.branch_prediction.as_ref().and_then(|p| p.guard_note(line)) {
+        return Some(note);
+    }
     if let Some(note) = calculation_steps::context::decision_note(m, line) {
         return Some(note);
     }
@@ -544,6 +547,11 @@ pub(super) fn review_seed(
     }
     let m: Material = serde_json::from_value(payload.clone()).ok()?;
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
+    // A formerly authored guard now belongs to the engine. Restore the
+    // other blocks normally instead of asking the model to edit a fixed row.
+    if stale_guard(&m, &draft).is_some() {
+        return None;
+    }
     if signatures(payload, &draft, step).ok()?["framing"] != saved {
         if restored.is_none() {
             if let Some(seed) = refresh::branch_exercise(receipt, payload, step, &draft, &m) {
@@ -634,6 +642,15 @@ pub(super) fn prior_receipt(cwd: &Path, topic: &str, material: &str) -> Result<O
         return Ok(None);
     }
     Ok(Some(receipt))
+}
+
+pub(super) fn stale_guard(m: &Material, draft: &Draft) -> Option<(usize, String)> {
+    let prediction = m.branch_prediction.as_ref()?;
+    draft.notes.iter().find_map(|(&line, note)| {
+        let expected = prediction.guard_note(line)?;
+        (note != &expected && derived_note(m, line).as_ref() == Some(&expected))
+            .then_some((line, expected))
+    })
 }
 
 fn generated_notes(m: &Material, lines: &[usize]) -> BTreeMap<usize, String> {

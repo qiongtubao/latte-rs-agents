@@ -6599,6 +6599,12 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
     let mut failures = article_repair::Failure::default();
     check_example(material, &d.example_input, &d.example_result, &d.example_reason, &mut failures);
     check_paragraph("introduction", &d.introduction, material, &mut failures);
+    if let Some(reason) = identifier_facts::opening_conflict(material, &d.introduction) {
+        failures.add("introduction", reason);
+    }
+    if let Some((line, expected)) = article_batches::stale_guard(material, d) {
+        failures.add(&format!("notes.{line}"), format!("条件行应沿用主例推演。{expected}"));
+    }
     check_paragraph("recap", &d.recap, material, &mut failures);
     if let Some(prediction) = &material.branch_prediction {
         let expected = prediction.recap();

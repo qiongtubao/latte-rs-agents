@@ -347,6 +347,26 @@ impl Prediction {
         ))
     }
 
+    pub(in crate::code2book) fn guard_note(&self, line: usize) -> Option<String> {
+        if line != self.guard_line {
+            return None;
+        }
+        let truth = |v| if v { "真" } else { "假" };
+        let operation = if self.negated {
+            "用 ! 取反后，"
+        } else {
+            ""
+        };
+        Some(format!(
+            "主例中，{} 的结果为{}。{operation}if 条件为{}，因此执行第 {} 行的 return {}。",
+            self.comparison,
+            truth(self.comparison_value),
+            truth(self.taken),
+            self.return_line,
+            self.result
+        ))
+    }
+
     pub(in crate::code2book) fn recap(&self) -> String {
         let condition = if self.taken { "成立" } else { "不成立" };
         format!(
@@ -564,6 +584,15 @@ mod tests {
         }))
         .unwrap();
         let prediction = m.branch_prediction.as_ref().unwrap();
+        let note = article_batches::derived_note(&m, 3).unwrap();
+        assert!(note.contains("7 < 8 的结果为真。用 ! 取反后，if 条件为假"));
+        assert!(note.contains("第 6 行的 return 9"));
+        assert!(article_contract::note_error(&m, 3, &note).is_none());
+        assert!(prediction.guard_note(4).is_none());
+        let direct = predict(&RAW.replace("!lower", "lower"), &[8, 7]).unwrap();
+        let direct = direct.guard_note(3).unwrap();
+        assert!(!direct.contains("取反"));
+        assert!(direct.contains("if 条件为真，因此执行第 4 行的 return 3"));
         let mut claim = "先看函数。第 4 行和第 6 行各有一次提前返回，取决于条件。".to_owned();
         assert!(
             article_contract::prose_error(&m, &claim)
