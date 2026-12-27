@@ -132,7 +132,13 @@ struct OutputPath<'a> {
     next: &'a Hop,
 }
 
-pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String)> {
+pub(in crate::code2book) struct OrderedTerm<'a> {
+    pub(in crate::code2book) name: &'a str,
+    pub(in crate::code2book) meaning: String,
+    pub(in crate::code2book) calls: [&'a str; 2],
+}
+
+pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<OrderedTerm<'_>> {
     let output = ReturnedOutput::derive(selected(m)?)?;
     let decision = output.decision;
     let OutputPath {
@@ -140,11 +146,16 @@ pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String
         earlier,
         next,
     } = output.order?;
-    let meaning=format!(
-        "在 {} 的这条返回路径上，先调用 {}，末尾实参是 {}，再调用 {}。两次调用都传入 {}。后一次调用的返回值原样返回给调用方，输出标志通过指针 {} 写回。",
-        first.path,earlier.symbol,earlier.last_arg,next.symbol,earlier.shared,first.parameter
+    let meaning = format!(
+        "在 {} 的这条返回路径上，第 {} 行先调用 {}，末尾实参是 {}，第 {} 行再调用 {}。两次调用都传入 {}。后一次调用的返回值原样返回给调用方，输出标志通过指针 {} 写回。",
+        first.path, earlier.line, earlier.symbol, earlier.last_arg, first.line,
+        next.symbol, earlier.shared, first.parameter
     );
-    Some((decision.callee.clone(), meaning))
+    Some(OrderedTerm {
+        name: &decision.callee,
+        meaning,
+        calls: [&earlier.symbol, &next.symbol],
+    })
 }
 
 // The question supplies only the label. Require the observation plan to

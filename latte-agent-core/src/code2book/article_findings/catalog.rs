@@ -9,7 +9,7 @@ struct Entry {
     label: String,
     digest: String,
     call_lines: Option<std::ops::RangeInclusive<u64>>,
-    generated_targets: Vec<String>,
+    generated_targets: CalculationTargets,
 }
 
 // Keep legacy start-line bindings. Extend them only with a matching
@@ -59,30 +59,60 @@ pub(in crate::code2book) fn call_lines(
     Some(line..=end)
 }
 
+#[derive(Default)]
+struct CalculationTargets {
+    fields: Vec<String>,
+    calls: Vec<String>,
+}
+
 // Rebuild the dependency from the same material used by the generator.
 // Never trust projected review IDs or a target list supplied in the draft.
-fn calculation_targets(m: &Value) -> Vec<String> {
+fn calculation_targets(m: &Value) -> CalculationTargets {
     if m["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["null_exit"]
         .as_array()
         .is_none_or(Vec::is_empty)
     {
-        return Vec::new();
+        return CalculationTargets::default();
     }
     Material::deserialize(m)
         .map(|material| {
-            let mut targets = article_batches::GeneratedTerms::calculation_targets(&material);
-            if calculation_steps::context::ordered_term(&material).is_some() {
-                targets.push("recap".to_owned());
+            let mut targets = CalculationTargets {
+                fields: article_batches::GeneratedTerms::calculation_targets(&material),
+                calls: Vec::new(),
+            };
+            if let Some(order) = calculation_steps::context::ordered_term(&material) {
+                targets.calls.extend(order.calls.map(str::to_owned));
+                targets.fields.push("recap".to_owned());
             }
             targets
         })
         .unwrap_or_default()
 }
 
+// A glossary label may include an exact source symbol in parentheses.
+// Only resolve explicit call names from the verified order, never prose,
+// partial identifiers or a different calculation guide.
+impl CalculationTargets {
+    fn allows(&self, target: &str) -> bool {
+        if self.fields.iter().any(|key| key == target) {
+            return true;
+        }
+        let Some(label) = target.strip_prefix("terms.") else {
+            return false;
+        };
+        let symbol = [('（', '）'), ('(', ')')]
+            .into_iter()
+            .find_map(|(open, close)| label.strip_suffix(close)?.split_once(open))
+            .filter(|(title, _)| {
+                !title.trim().is_empty() && !title.contains(['（', '）', '(', ')', '.'])
+            })
+            .map_or(label, |(_, symbol)| symbol);
+        self.calls.iter().any(|name| name == symbol)
+    }
+}
+
 pub(super) fn generated_calculation<'a>(m: &'a Value, target: &str) -> Option<&'a Value> {
-    calculation_targets(m)
-        .iter()
-        .any(|key| key == target)
+    calculation_targets(m).allows(target)
         .then(|| &m["calculation_steps"][0])
 }
 
@@ -112,7 +142,7 @@ fn entries(m: &Value) -> Vec<Entry> {
             generated_targets: if label == "calculation_steps[0]" {
                 calculation_targets(m)
             } else {
-                Vec::new()
+                CalculationTargets::default()
             },
             root,
             label,
@@ -218,7 +248,7 @@ impl Entry {
     fn allows(&self, m: &Value, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or_default();
         self.global()
-            || self.generated_targets.iter().any(|key| key == target)
+            || self.generated_targets.allows(target)
             || self
                 .call_lines
                 .clone()
@@ -293,7 +323,12 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
             .flat_map(|fields| fields.keys().cloned())
             .chain(
                 list.iter()
-                    .flat_map(|e| e.generated_targets.iter().cloned()),
+                    .flat_map(|e| {
+                        let targets = &e.generated_targets;
+                        targets.fields.iter().cloned().chain(
+                            targets.calls.iter().map(|name| format!("terms.{name}"))
+                        )
+                    }),
             )
             .chain(
                 list.iter()
@@ -789,6 +824,19 @@ mod tests {
         partial["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]
             ["null_exit"][0]["prior_call"] = Value::Null;
         assert!(generated_calculation(&partial, "recap").is_none());
+        for target in ["terms.准备（prepare_data）", "terms.Read (read_data)", "terms.read_data"] {
+            let receipt = bind(&m, target, &id).unwrap();
+            assert!(verify(&m, target, &receipt));
+            assert!(bind(&partial, target, &id).is_none());
+            assert!(bind(&m, target, &unrelated).is_none());
+            assert_eq!(scoped_options(&m, target)[&id], "calculation_steps[0]");
+        }
+        for target in ["terms.准备（prepare）", "terms.准备（prepare_data）.extra", "terms.准备（other）", "terms.准备（ready）"] {
+            assert!(bind(&m, target, &id).is_none());
+        }
+        let order = terms.definition("load").unwrap();
+        assert!(order.contains("第 4 行先调用 prepare_data"));
+        assert!(order.contains("第 5 行再调用 read_data"));
         for key in ["ready", "load"] {
             let target = format!("terms.{key}");
             assert!(terms.definition(key).is_some());

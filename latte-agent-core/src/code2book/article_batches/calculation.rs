@@ -423,8 +423,8 @@ impl GeneratedTerms {
         if let Some((name, text)) = calculation_steps::context::output_term(m) {
             outputs.insert(name, (OutputFact::Flag, text));
         }
-        if let Some((name, text)) = calculation_steps::context::ordered_term(m) {
-            outputs.insert(name, (OutputFact::Order, text));
+        if let Some(order) = calculation_steps::context::ordered_term(m) {
+            outputs.insert(order.name.to_owned(), (OutputFact::Order, order.meaning));
         }
         if let Some((failure, aliases)) = calculation_steps::context::operation_terms(m) {
             outputs.insert(failure.0, (OutputFact::Failure, failure.1));
