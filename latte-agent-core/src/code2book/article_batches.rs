@@ -922,6 +922,7 @@ impl Batch {
             identifier_facts::bind_glossary(&self.material, &mut body.terms);
         }
         GeneratedTerms::bind(&self.material, &mut body.terms);
+        calculation_steps::context::qualify_output(&self.material, "explanation", &mut body.explanation);
         self.bind_check(&mut body.self_check, &mut body.answer);
         if let Err(rejection) = body.validate(&self.material, self.example.as_ref()) {
             if self.sentence.is_none() && rejection.issues.len() == 1 && rejection.issues[0].path == "/explanation" {
@@ -954,6 +955,7 @@ impl Batch {
                 let Some(frame) = &repair.framing else {
                     return self.finish_body(body);
                 };
+                calculation_steps::context::qualify_output(&self.material, "explanation", &mut body.explanation);
                 let draft = Draft {
                     explanation: body.explanation,
                     terms: body.terms,
@@ -1017,6 +1019,8 @@ impl Batch {
                 identifier_facts::bind_glossary(&self.material, &mut draft.terms);
             }
             GeneratedTerms::bind(&self.material, &mut draft.terms);
+            calculation_steps::context::qualify_output(&self.material, "explanation", &mut draft.explanation);
+            calculation_steps::context::qualify_output(&self.material, "recap", &mut draft.recap);
             self.bind_check(&mut draft.self_check, &mut draft.answer);
             if let Err(failure) = article_contract::check_submission(&draft, &self.material) {
                 if failure.only_explanation() {

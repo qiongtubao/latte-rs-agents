@@ -378,18 +378,109 @@ pub(in crate::code2book) fn output_term(m: &Material) -> Option<(String, String)
     Some((d.flag.clone(), meaning))
 }
 
-pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String)> {
-    let (d, _, _) = output_evidence(m)?;
-    let binding = d.assignment.as_ref()?;
-    let [first, next, ..] = binding.null_exit.as_slice() else {
+// Keep the directly observed operation distinct from the caller's higher-
+// level goal. The earlier call shares an operand, but not the output pointer.
+struct OutputPath<'a> {
+    decision: &'a Decision,
+    first: &'a Hop,
+    earlier: &'a PriorCall,
+    next: &'a Hop,
+}
+
+fn output_path(m: &Material) -> Option<OutputPath<'_>> {
+    let (decision, _, _) = output_evidence(m)?;
+    let [first, next, ..] = decision.assignment.as_ref()?.null_exit.as_slice() else {
         return None;
     };
     let earlier = first.prior_call.as_ref()?;
+    Some(OutputPath {
+        decision,
+        first,
+        earlier,
+        next,
+    })
+}
+
+pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String)> {
+    let OutputPath {
+        decision,
+        first,
+        earlier,
+        next,
+    } = output_path(m)?;
     let meaning=format!(
         "在 {} 的这条返回路径上，先调用 {}，末尾实参是 {}，再调用 {}。两次调用都传入 {}。后一次调用的返回值原样返回给调用方，输出标志通过指针 {} 写回。",
         first.path,earlier.symbol,earlier.last_arg,next.symbol,earlier.shared,first.parameter
     );
-    Some((d.callee.clone(), meaning))
+    Some((decision.callee.clone(), meaning))
+}
+
+// Apply only to newly authored text. A scoped patch may replace a complete
+// paragraph, so rebuilding the qualification must be idempotent.
+pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut String) {
+    if text.trim().is_empty() || !matches!(field, "explanation" | "recap" | "example_reason") {
+        return;
+    }
+    let Some(OutputPath {
+        decision,
+        earlier,
+        next,
+        ..
+    }) = output_path(m)
+    else {
+        return;
+    };
+    let flag = &decision.flag;
+    let before = &earlier.symbol;
+    let after = &next.symbol;
+    if field != "example_reason"
+        && (!(text.contains("成功") || text.contains("失败"))
+            || !crate::learn_cite::contains_word(text, flag))
+    {
+        return;
+    }
+    let scope=match field {
+        "explanation"=>format!("{before} 执行后，{after} 才接收输出指针。用 {flag} 判断成功或失败时，判断的是后一次调用的结果。仅凭这个标志无法单独确认 {before} 是否成功。"),
+        "recap"=>format!("这里的成功或失败以 {before} 之后那次 {after} 的结果为准。仅凭 {flag} 不能判定 {before} 失败。"),
+        _=>format!("沿这条路径，先执行 {before}，再执行 {after}。记录 {flag} 时，观察的是后一次调用写回的值。")
+    };
+    if text.contains(&scope) {
+        return;
+    }
+    if field == "recap" {
+        if !text.ends_with(['。', '！', '？', '.', '!', '?']) {
+            text.push('。');
+        }
+        text.push_str(&scope);
+    } else {
+        text.insert_str(0, &scope);
+    }
+}
+
+fn wrong_origin(d: &Decision, chain: &[Hop], clause: &str) -> Option<String> {
+    let [first, next, ..] = chain else {
+        return None;
+    };
+    let earlier = first.prior_call.as_ref()?;
+    if first.symbol != d.callee || !chain.last()?.other_exits.iter().any(|exit| exit.value) {
+        return None;
+    }
+    let name = &earlier.symbol;
+    let flag = &d.flag;
+    if !clause.contains(name) || !clause.contains(flag) {
+        return None;
+    }
+    if ["表示", "反映", "直接反映", "记录"]
+        .iter()
+        .any(|verb| clause == format!("{flag}{verb}{name}是否成功"))
+        || ["直接写回", "写回", "直接设置"]
+            .iter()
+            .any(|verb| clause == format!("{name}{verb}{flag}"))
+        || clause == format!("{flag}由{name}写回")
+    {
+        return Some(format!("{} 第 {} 行调用的 {} 没有接收输出指针 {}。第 {} 行把它传给 {}，请将 {} 的直接来源与前一步区分开。",first.path,earlier.line,name,first.parameter,first.line,next.symbol,flag));
+    }
+    None
 }
 
 pub(super) fn note(chain: &[Hop]) -> Option<String> {
@@ -448,6 +539,12 @@ pub(super) fn conflict(d: &Decision, chain: &[Hop], text: &str) -> Option<String
         let plain = sentence.replace([' ', '\t', '`'], "");
         if plain.contains(['？', '?', '“', '”', '「', '」', '"']) {
             continue;
+        }
+        if let Some(error) = plain
+            .split(['，', ',', '：', ':'])
+            .find_map(|clause| wrong_origin(d, chain, clause))
+        {
+            return Some(error);
         }
         if let Some(claim) = DIRECT.captures(&plain) {
             if let Some(pair) = chain

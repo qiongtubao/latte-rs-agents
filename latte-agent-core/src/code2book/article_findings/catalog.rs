@@ -69,11 +69,17 @@ fn calculation_targets(m: &Value) -> Vec<String> {
         return Vec::new();
     }
     Material::deserialize(m)
-        .map(|material| article_batches::GeneratedTerms::calculation_targets(&material))
+        .map(|material| {
+            let mut targets = article_batches::GeneratedTerms::calculation_targets(&material);
+            if calculation_steps::context::ordered_term(&material).is_some() {
+                targets.push("recap".to_owned());
+            }
+            targets
+        })
         .unwrap_or_default()
 }
 
-pub(super) fn term_calculation<'a>(m: &'a Value, target: &str) -> Option<&'a Value> {
+pub(super) fn generated_calculation<'a>(m: &'a Value, target: &str) -> Option<&'a Value> {
     calculation_targets(m)
         .iter()
         .any(|key| key == target)
@@ -462,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn only_generated_terms_can_cite_their_own_calculation() {
+    fn generated_terms_and_ordered_recap_can_cite_only_their_own_calculation() {
         let m = output_material();
         let material: Material = decode(&m.to_string()).unwrap();
         let terms = article_batches::GeneratedTerms::derive_for(&material).unwrap();
@@ -478,6 +484,14 @@ mod tests {
             .unwrap()
             .id();
         let full = review_view(&m, None);
+        assert_eq!(full["by_target"]["recap"][&id], "calculation_steps[0]");
+        let receipt = bind(&m, "recap", &id).unwrap();
+        assert!(verify(&m, "recap", &receipt));
+        assert!(bind(&m, "recap", &unrelated).is_none());
+        let mut partial = m.clone();
+        partial["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]
+            ["null_exit"][0]["prior_call"] = Value::Null;
+        assert!(generated_calculation(&partial, "recap").is_none());
         for key in ["ready", "load"] {
             let target = format!("terms.{key}");
             assert!(terms.definition(key).is_some());

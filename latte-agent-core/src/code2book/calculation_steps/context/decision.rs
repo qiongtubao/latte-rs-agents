@@ -3,7 +3,7 @@
 use super::*;
 mod basis;
 mod returns;
-pub(in crate::code2book) use returns::{include_returns, ordered_term, output_term, verified_output};
+pub(in crate::code2book) use returns::{include_returns, ordered_term, output_term, qualify_output, verified_output};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.
@@ -430,6 +430,8 @@ pub(in crate::code2book) fn prediction(m: &Material) -> Option<(String, String, 
     } else {
         reason
     };
+    let mut reason = reason;
+    qualify_output(m, "example_reason", &mut reason);
     let reason = if let Some(selection) = article_contract::selection::derive(m) {
         proof["sample_selection"] = json!(selection);
         format!(
@@ -665,6 +667,43 @@ mod tests {
         assert!(note.contains("返回 NULL"));
         assert!(note.contains("*ok 设为 true，再返回 item"), "{note}");
         assert_eq!(article_contract::note_error(&m, 4, &note), None);
+        let (_, reason, _) = prediction(&m).unwrap();
+        assert!(
+            reason.contains("prepare") && reason.contains("fetch"),
+            "{reason}"
+        );
+        for bad in ["ready 表示 prepare 是否成功。", "prepare 直接写回 ready。"] {
+            assert!(article_contract::prose_error(&m, bad).is_some(), "{bad}");
+            let feedback = format!(
+                "VERDICT: REJECT\nTARGETS: [\"recap\"]\nrecap: [FACT]「原文」「依据」建议改为{bad}"
+            );
+            assert!(article_findings::evidence::repair_conflict(&m, &Value::Null, &feedback).is_some());
+        }
+        for safe in [
+            "ready 表示 fetch 是否成功。",
+            "ready 并非表示 prepare 是否成功。",
+            "prepare 直接写回 ready 吗？",
+            "若 prepare 成功，下一步调用 fetch。",
+        ] {
+            assert!(article_contract::prose_error(&m, safe).is_none(), "{safe}");
+        }
+        for field in ["explanation", "recap", "example_reason"] {
+            let mut text = "ready 为 false 表示处理失败。".to_owned();
+            qualify_output(&m, field, &mut text);
+            assert!(text.contains("prepare") && text.contains("fetch"), "{text}");
+            if field != "example_reason" {
+                assert!(text.contains("仅凭"), "{text}");
+            }
+            let once = text.clone();
+            qualify_output(&m, field, &mut text);
+            assert_eq!(once, text);
+            assert!(article_contract::prose_error(&m, &text).is_none());
+        }
+        for original in ["", "already 为 true 表示成功。", "只记录 ready 的值。"] {
+            let mut text = original.to_owned();
+            qualify_output(&m, "explanation", &mut text);
+            assert_eq!(text, original);
+        }
         assert_eq!(verified_output(&m, "load", 4), Some("ready"));
         assert_eq!(verified_output(&m, "other", 4), None);
         assert_eq!(verified_output(&m, "load", 5), None);

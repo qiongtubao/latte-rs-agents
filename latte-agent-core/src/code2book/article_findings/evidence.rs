@@ -274,12 +274,17 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
                 .is_some_and(|items| items.iter().any(|entry| contains(&entry["code"], anchor))),
             _ => contains(key.split('.').fold(material, |v, part| &v[part]), anchor),
         };
+        if matches!(root, "terms" | "recap")
+            && catalog::generated_calculation(material, &f.target)
+                .is_some_and(|step| contains(step, anchor))
+        {
+            return true;
+        }
         // A scenario can mention an API without defining it. A glossary
         // correction needs code or a source-derived fact from the contract.
         if root == "terms" {
             return in_material("code")
                 || in_material("supporting_evidence")
-                || catalog::term_calculation(material, &f.target).is_some_and(|step| contains(step, anchor))
                 || declared
                     .as_array()
                     .into_iter()

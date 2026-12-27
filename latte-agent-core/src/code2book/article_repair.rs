@@ -1149,7 +1149,13 @@ impl Repair {
                     "introduction" | "explanation" | "recap" | "self_check" | "answer"
                     | "example_reason",
                     Value::String(text),
-                ) => Value::String(article_batches::paragraph(text)),
+                ) => {
+                    let mut text = article_batches::paragraph(text);
+                    if self.before[&target].as_str() != Some(text.as_str()) {
+                        calculation_steps::context::qualify_output(&self.material, &target, &mut text);
+                    }
+                    Value::String(text)
+                }
                 (field, Value::String(text))
                     if field.starts_with("terms.") || field.starts_with("notes.") =>
                 {
