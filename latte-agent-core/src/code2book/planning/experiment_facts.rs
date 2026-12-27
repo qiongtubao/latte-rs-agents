@@ -48,7 +48,7 @@ pub(super) fn check(
         return Some(reason);
     }
     let assertion = claims_failure(observe) && ABOVE.is_match(condition);
-    if !assertion && !CHECK.is_match(text) {
+    if !assertion && !CHECK.is_match(text) && !(text.contains("返回") && text.contains('行')) {
         return None;
     }
     let span = indexed_definition(survey, source)?;
@@ -60,6 +60,9 @@ pub(super) fn check(
         .collect::<Vec<_>>()
         .join("\n");
     if !EXPERIMENT_FILE.is_match(text) {
+        if let Some(reason) = return_facts::branches::conflict(&code, source, &span, text) {
+            return Some(reason);
+        }
         for hit in CHECK.captures_iter(text) {
             let start = hit[1].parse::<usize>().ok()?;
             let end = hit

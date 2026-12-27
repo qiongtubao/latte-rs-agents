@@ -1,6 +1,7 @@
 //! Conservative facts for short C functions. An unsupported expression is
 //! unknown, never evidence that a heading is wrong.
 use super::*;
+pub(super) mod branches;
 use std::sync::LazyLock;
 use tree_sitter::Node;
 
@@ -68,8 +69,14 @@ pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Opt
     if body.len() > MAX_REPAIR_SOURCE_BYTES {
         return None;
     }
-    let tree = parse_c(&body)?;
-    let function = definition(&tree, &body, &source.symbol)?;
+    // Keep established cleanup and accounting evidence when both views fit.
+    cleanup_context(raw, &body, source, span)
+        .or_else(|| branches::context(raw, &body, source, span))
+}
+
+fn cleanup_context(raw: &str, body: &str, source: &Source, span: &Definition) -> Option<Value> {
+    let tree = parse_c(body)?;
+    let function = definition(&tree, body, &source.symbol)?;
     let block = function.child_by_field_name("body")?;
     let mut cursor = block.walk();
     let nodes: Vec<_> = block

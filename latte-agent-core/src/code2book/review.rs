@@ -331,6 +331,32 @@ pub(super) fn check_shared_conditions(
     Ok(())
 }
 
+// Challenge only the claim that an explicit line reference disappeared.
+// A request to explain that line, or to change its meaning, remains valid.
+fn disputed_omission(issue: &Issue, current: &Value) -> Option<String> {
+    static ABSENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"^(?:(?:当前|修订后|新)?(?:字段|条件|文案|版本|文本|候选|补丁)?(?:中)?(?:未提及|未引用|漏掉了?|遗漏了?|删除了)|"#,
+            r#"(?:候选|补丁|修订稿)?(?:把|将)[^，,。；;？?\n0-9]{0,20}(?:行号|引用))"#,
+            r#"[“"「]?\s*(?:第\s*)?([0-9]+)\s*行[”"」]?\s*(?:删除|删掉|移除)?(?:[，,。；;]|$)"#
+        )).unwrap()
+    });
+    let text = current.as_str()?;
+    let request = issue.requirement.trim();
+    let hit = ABSENT.captures(request)?;
+    let claim = hit.get(0)?.as_str();
+    if claim.contains(['请', '应', '需', '勿', '别', '不']) ||
+        (claim.contains(['把', '将']) && !["删除", "删掉", "移除"].iter().any(|v| claim.contains(v)))
+    {
+        return None;
+    }
+    let line = &hit[1];
+    mentions_line(text, line).then(|| format!(
+        "{} 的当前文本已提及第 {line} 行。请重新核对该行含义，若仍有错误，请指出与源码矛盾的具体陈述。",
+        issue.target
+    ))
+}
+
 fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: bool) -> Result<(), String> {
     if review.approved || review.evidence_only {
         return Ok(());
@@ -352,6 +378,9 @@ fn validate_issues(review: &OutlineReview, draft: &str, structured_revision: boo
             || !seen.insert((&issue.target, issue.requirement.trim()))
         {
             return Err(format!("阻断字段 {} 无效、要求为空或重复", issue.target));
+        }
+        if let Some(reason) = disputed_omission(issue, &known[&issue.target]) {
+            return Err(reason);
         }
         if let Some(keys) = &review.articles {
             let Some((key, field)) = issue.target.strip_prefix("articles.").and_then(|s| s.split_once('.')) else {
@@ -2035,6 +2064,27 @@ mod tests {
         round.requested.insert(serde_json::from_value(receipt["requests"][0].clone()).unwrap());
         assert!(round.compile_decision(ask).is_err());
         assert!(round.compile_decision(&named).is_err());
+    }
+
+    #[test]
+    fn line_omission_is_checked_against_only_the_disputed_field() {
+        let mut outline = draft();
+        outline["parts"][0]["chapters"][0]["articles"][0]["question"] =
+            json!("第 17 行判断输入后，是否继续执行？");
+        let text = outline.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let bind = |key: &str, reason: &str| {
+            let receipt = json!({"status":"revise","reason":"核实引用","scope":[key],
+                "issues":[{"target":format!("articles.{key}.question"),"requirement":reason}]});
+            round.bind(&receipt.to_string(), &text)
+        };
+        for reason in ["当前文案未提及第 17 行。", "把原条件中可核对的语句引用\"17 行\"删除，需恢复"] {
+            assert!(bind("page-0", reason).unwrap_err().contains("已提及第 17 行"));
+            assert!(bind("page-1", reason).is_ok());
+        }
+        for reason in ["遗漏了第 7 行", "未提及第 17 行的返回值", "请删除第 17 行", "把第 17 行改成 19 行"] {
+            assert!(bind("page-0", reason).is_ok(), "{reason}");
+        }
     }
 
     #[test]
