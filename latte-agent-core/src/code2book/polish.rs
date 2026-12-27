@@ -148,6 +148,17 @@ impl Proposal {
         {
             return Err("建议未唯一定位到目标原文，请人工核对".into());
         }
+        // The field can contain several facts. An explicit “replace X with Y”
+        // must refer to the same span as the structured source quotation.
+        static FROM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?:将|把)\s*(?:“([^”]+)”|「([^」]+)」|"([^"]+)")\s*(?:改为|改成|替换为|写成)"#).unwrap()
+        });
+        for captures in FROM.captures_iter(&self.suggestion) {
+            let from = captures.iter().skip(1).flatten().next().unwrap().as_str().trim();
+            if from.is_empty() || !quote.contains(from) || quote.find(from) != quote.rfind(from) {
+                return Err("建议要替换的文字未唯一定位在所引用的原文中，请人工核对".into());
+            }
+        }
         if !self.evidence_ids.is_empty() {
             if self
                 .evidence_ids
@@ -222,6 +233,20 @@ fn entry(
         }
         (None, _) => Ok(None),
     };
+    // Recheck before granting a command and again when resolving a saved ID.
+    // A valid source handle alone does not establish the proposed claim.
+    let binding = binding.and_then(|anchor| {
+        if let Some(key) = target.as_deref() {
+            let advice = proposal.as_ref().map(|p| p.suggestion.as_str())
+                .or_else(|| suggestion.split_once(['：', ':']).map(|(_, text)| text.trim()))
+                .unwrap_or_default();
+            let m = Material::deserialize(payload).map_err(|_| "无法验证建议的源码材料".to_owned())?;
+            if let Some(reason) = article_findings::evidence::advice_conflict(&m, &json!(draft), key, advice) {
+                return Err(reason);
+            }
+        }
+        Ok(anchor)
+    });
     // Preserve IDs for suggestions without handles. A scoped suggestion
     // incorporates the full evidence digest, not only its displayed prefix.
     let identity = match &binding {
@@ -590,6 +615,71 @@ mod tests {
             std::fs::read_to_string(cwd.join(stamp)).unwrap(),
             compact(&draft).unwrap()
         );
+    }
+
+    #[test]
+    fn scoped_polish_and_rejection_share_argument_evidence_even_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut d = draft();
+        let mut m = payload();
+        m["code"] = json!(["return dispatch(length, &on_error);"]);
+        m["branch_prediction"] = json!({
+            "condition":"发送一条消息", "call_line":42, "callee":"dispatch",
+            "argument":"length", "callback":"on_error"
+        });
+        d.terms.insert("重试".into(), "只有配置允许时才重试".into());
+        let target = "terms.重试";
+        let view = article_findings::catalog::review_view(&m, Some(&[target]));
+        let code = view["common"].as_object().unwrap().keys().next().unwrap();
+        let note = |text: &str| Note::Scoped(Proposal {
+            target: target.into(), quote:"只有配置允许时才重试".into(),
+            evidence_ids:vec![code.clone()], suggestion:text.into(),
+        });
+        let invalid = "改为“最外层入口传入 retry 标志为真时才重试”，请核对源码。";
+        let valid = "改为“入口传入 length 参数”，原文没有说明。";
+        let notes = [note(invalid), note(valid)];
+        vars.insert("material".into(), compact(&m).unwrap());
+        vars.insert("article_draft".into(), compact(&d).unwrap());
+        vars.insert("article_review".into(), attach_notes("VERDICT: PASS".into(), &notes).unwrap());
+        save(dir.path(), REF, &d, &vars, None).unwrap();
+        let file = path(REF).unwrap();
+        let mut saved: Value = decode(&std::fs::read_to_string(dir.path().join(&file)).unwrap()).unwrap();
+        let bad = &saved["entries"][0];
+        assert!(bad["target"].is_null());
+        assert!(bad["manual_reason"].as_str().unwrap().contains("retry"));
+        assert_eq!(saved["entries"][1]["target"], target);
+        let feedback = format!("VERDICT: REJECT\nTARGETS: [\"{target}\"]\n{target}：[FACT]「只有配置允许时才重试」「dispatch」影响：错误。建议{invalid}");
+        let material = Material::deserialize(&m).unwrap();
+        assert!(article_findings::evidence::repair_conflict(&material, &json!(d), &feedback).is_some());
+        // A pre-upgrade sidecar may still list the suggestion as executable.
+        let topic = format!("--polish {} {REF}", bad["id"].as_str().unwrap());
+        saved["entries"][0]["target"] = json!(target);
+        saved["entries"][0].as_object_mut().unwrap().remove("manual_reason");
+        atomic_write(dir.path(), &file, &compact(&saved).unwrap()).unwrap();
+        assert!(selected(dir.path(), &topic, "absent", &d, &m).unwrap_err().contains("retry"));
+        for ok in ["入口传入 on_error 回调。", "入口传入 retry 标志吗？", "下游入口传入 retry 标志。", "入口没有传入 retry 标志。"] {
+            assert!(article_contract::claims::forwarded_argument(&material, ok).is_none());
+        }
+    }
+
+    #[test]
+    fn replacement_source_must_belong_to_the_quoted_span() {
+        let mut d = draft();
+        d.terms.insert("通知".into(), "发送事件通知。启动后开启。".into());
+        let check = |advice: &str| {
+            let note = Note::Scoped(Proposal {
+                target: "terms.通知".into(),
+                quote: "发送事件通知".into(),
+                evidence_ids: vec![],
+                suggestion: advice.into(),
+            });
+            entry(REF, "base", &d, note, &payload()).unwrap().target.is_some()
+        };
+        assert!(check("可将“事件通知”改为“事件提醒”。"));
+        assert!(!check("可将“启动后开启”改为“默认开启”。"));
+        assert!(!check("把“发送”改成“投递”，再把“开启”改成“打开”。"));
+        assert!(check("改为“通知接收方”。"));
     }
 
     #[test]

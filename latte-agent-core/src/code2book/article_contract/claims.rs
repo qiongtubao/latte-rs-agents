@@ -76,3 +76,43 @@ pub(in crate::code2book) fn invocation(m: &Material, text: &str) -> Option<Strin
     }
     None
 }
+
+// A wrapper with exactly one return call has a closed argument list.
+// Check only explicit names attributed to this entry. Do not infer the
+// origin of data inside an object or arguments of a downstream call.
+pub(in crate::code2book) fn forwarded_argument(m: &Material, text: &str) -> Option<String> {
+    let worked_example::Proof::Forward {
+        call_line,
+        callee,
+        argument,
+        callback,
+        ..
+    } = m.branch_prediction.as_ref()?
+    else {
+        return None;
+    };
+    if !text.contains("传入") {
+        return None;
+    }
+    static ENTRY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:由)?(?:最外层|本篇|当前)?入口\s*(?:直接)?传入(?:的)?\s*",
+            r"(?<name>[a-zA-Z_][a-zA-Z_0-9]*(?:(?:\.|->)[a-zA-Z_][a-zA-Z_0-9]*)*)",
+            r"\s*(?:选项|参数|标志|开关|实参|回调|字段)"
+        ))
+        .unwrap()
+    });
+    for sentence in text.split(['。', '；', ';', '\n']) {
+        if sentence.contains(['？', '?', '“', '”', '「', '」']) {
+            continue;
+        }
+        let Some(c) = ENTRY.captures(sentence.trim()) else {
+            continue;
+        };
+        let name = &c["name"];
+        if name != argument && name != callback {
+            return Some(format!("第 {call_line} 行入口调用 {callee} 时传入的是 {argument} 和 &{callback}，没有直接传入 {name}，请核对该值的来源。"));
+        }
+    }
+    None
+}

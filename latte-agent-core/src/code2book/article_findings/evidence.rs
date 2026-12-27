@@ -365,36 +365,50 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
 // should change. Never treat the criticized quotation as the replacement.
 const REPLACEMENT_MARKERS: [&str; 4] = ["改为", "改成", "替换为", "写成"];
 
-fn proposed_text(reason: &str) -> Option<&str> {
-    let (_, advice) = reason.rsplit_once("建议")?;
-    // In "建议将 X 改为 Y", X is precisely what the reviewer rejects.
-    REPLACEMENT_MARKERS
-        .iter()
+fn replacement_text(advice: &str) -> Option<(&str, bool)> {
+    let edit = REPLACEMENT_MARKERS.iter()
         .filter_map(|marker| advice.rsplit_once(marker).map(|(_, tail)| tail))
-        .min_by_key(|s| s.len())
-        .or_else(|| {
-            let text = advice.trim_start_matches(['：', ':', ' ']);
-            (!["删除", "移除", "去掉"].iter().any(|verb| text.starts_with(verb))).then_some(text)
+        .min_by_key(|s| s.len());
+    let proposal = edit.unwrap_or(advice).trim_start_matches(['：', ':', ' ']);
+    if edit.is_none() && ["删除", "移除", "去掉"].iter().any(|verb| proposal.starts_with(verb)) {
+        return None;
+    }
+    // Explanations after a quoted replacement can refer to the very error
+    // being removed. Keep unquoted continuations of a quoted identifier.
+    let replacement = [('“', '”'), ('「', '」'), ('"', '"')].into_iter()
+        .find_map(|(open, close)| {
+            let (literal, tail) = proposal.strip_prefix(open)?.split_once(close)?;
+            let tail = tail.trim_start();
+            (tail.is_empty() || tail.starts_with(['。', '，', '；', ',', ';'])).then_some(literal)
         })
+        .unwrap_or(proposal);
+    Some((replacement, edit.is_some()))
 }
 
 fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) -> Option<String> {
-    let proposal = proposed_text(reason)?;
-    // A reviewer may quote a fabricated name to ask for its removal.
-    // Only check the proposed literal replacement, not the quoted defect.
-    if reason.rsplit_once("建议").is_some_and(|(_, advice)| {
-        REPLACEMENT_MARKERS.iter().any(|marker| advice.contains(marker))
-    }) {
+    let (_, advice) = reason.rsplit_once("建议")?;
+    advice_conflict(m, draft, target, advice)
+}
+
+// Optional polish and mandatory repair must evaluate the same replacement.
+// A structured advisory already separates the original quote from the advice.
+pub(in crate::code2book) fn advice_conflict(
+    m: &Material,
+    draft: &Value,
+    target: &str,
+    advice: &str,
+) -> Option<String> {
+    let (replacement, literal) = replacement_text(advice)?;
+    if literal {
         if target.starts_with("terms.") {
-            if let Some(error) = article_contract::claims::measurement(m, proposal) {
+            if let Some(error) = article_contract::claims::measurement(m, replacement) {
                 return Some(error);
             }
         }
-        if let Some(error) = identifier_facts::References::new(m).proposed_call(proposal) {
+        if let Some(error) = identifier_facts::References::new(m).proposed_call(replacement) {
             return Some(error);
         }
     }
-    let replacement = proposal.trim_start_matches(['：', ':', ' ']).trim_matches(['「', '」', '“', '”']);
     if target.starts_with("terms.") || matches!(target, "example_reason" | "introduction" | "explanation" | "recap" | "answer") {
         if let (Some(input), Some(result)) = (draft["example_input"].as_str(), draft["example_result"].as_str()) {
             if let Some(error) = calculation_steps::context::scope_conflict(m, input, result, replacement) {
@@ -413,7 +427,7 @@ fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) ->
         .or_else(|| article_contract::locations::conflict(m, replacement))
         .or_else(|| {
             identifier_facts::result_conflict(m, replacement)
-                .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, proposal))
+                .or_else(|| calculation_steps::return_conflict(&m.calculation_steps, replacement))
                 .map(|reason| format!("审阅建议与返回路径冲突：{reason}"))
         })
 }
@@ -582,7 +596,8 @@ impl EvidenceReview {
             locate_prose(&mut f, &draft);
             if let Some(reason) = source.as_ref().and_then(|m| proposal_conflict(m, &draft, &f.target, &f.reason))
                 .or_else(|| {
-                    let advice = proposed_text(&f.reason)?;
+                    let (_, suggestion) = f.reason.rsplit_once("建议")?;
+                    let (advice, _) = replacement_text(suggestion)?;
                     self.dispatches.iter().find_map(|fact| fact.conflict(&f.target, advice))
                 })
             {
