@@ -251,6 +251,29 @@ impl Prediction {
         })
     }
 
+    // Shape accepts exactly an if without else followed by a literal
+    // return. Either the main call or its contrast can take that branch.
+    pub(in crate::code2book) fn return_sites(
+        &self,
+    ) -> Option<article_contract::return_sites::Sites> {
+        let other = self.contrast.as_ref()?;
+        if self.taken == other.taken {
+            return None;
+        }
+        let (early, terminal) = if self.taken {
+            (self.return_line, other.return_line)
+        } else {
+            (other.return_line, self.return_line)
+        };
+        (self.guard_line <= early && early < terminal).then_some(
+            article_contract::return_sites::Sites {
+                guard: self.guard_line,
+                early,
+                terminal,
+            },
+        )
+    }
+
     pub(in crate::code2book) fn exercise(&self) -> Option<(String, String)> {
         let c = self.contrast.as_ref()?;
         let symbol = self.call.split_once('(')?.0;
@@ -339,6 +362,8 @@ mod tests {
                 (prediction.taken, prediction.result, prediction.return_line),
                 (taken, result, line)
             );
+            let sites = prediction.return_sites().unwrap();
+            assert_eq!((sites.guard, sites.early, sites.terminal), (3, 4, 6));
             assert_eq!(prediction.comparison_value, !taken);
             assert_eq!(prediction.parameters["x"], args[0]);
         }
@@ -404,6 +429,23 @@ mod tests {
         }))
         .unwrap();
         let prediction = m.branch_prediction.as_ref().unwrap();
+        let mut claim = "先看函数。第 4 行和第 6 行各有一次提前返回，取决于条件。".to_owned();
+        assert!(
+            article_contract::prose_error(&m, &claim)
+                .unwrap()
+                .contains("末尾的第 6 行")
+        );
+        let finding = format!(
+            "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「原文」「return 9;」影响：出口角色不符。建议：改为：{claim}"
+        );
+        assert!(article_findings::evidence::repair_conflict(&m, &Value::Null, &finding).is_some());
+        assert!(identifier_facts::correct_source_citations(&m, &mut claim));
+        assert_eq!(
+            claim,
+            "先看函数。第 4 行提前返回，第 6 行在函数末尾返回，取决于条件。"
+        );
+        assert!(!identifier_facts::correct_source_citations(&m, &mut claim));
+        assert!(article_contract::prose_error(&m, &claim).is_none());
         let (question, answer) = prediction.exercise().unwrap();
         let pair = json!({"self_check":question, "answer":answer});
         for field in ["self_check", "answer"] {
@@ -416,6 +458,7 @@ mod tests {
         stale.as_object_mut().unwrap().remove("contrast");
         let prior: Prediction = serde_json::from_value(stale).unwrap();
         assert!(prior.exercise().is_none());
+        assert!(prior.return_sites().is_none());
         let mut issues = article_repair::Failure::default();
         check_body(
             &m,

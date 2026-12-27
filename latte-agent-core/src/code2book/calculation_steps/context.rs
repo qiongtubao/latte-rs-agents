@@ -18,7 +18,8 @@ pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut
 }
 
 pub(in crate::code2book) fn path_conflict(m: &Material, text: &str) -> Option<String> {
-    paths::exits::conflict(m, text)
+    article_contract::return_sites::conflict(m, text)
+        .or_else(|| paths::exits::conflict(m, text))
         .or_else(|| sites::conflict(m, text))
         .or_else(|| decision::address_conflict(m, text))
         .or_else(|| paths::argument_conflict(m, text))

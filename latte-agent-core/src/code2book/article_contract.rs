@@ -6,6 +6,7 @@ pub(super) mod locations;
 pub(super) mod primary_call;
 mod null_return;
 pub(super) mod request;
+pub(super) mod return_sites;
 pub(super) mod selection;
 
 // A result chapter can compare planned observations without waiting for

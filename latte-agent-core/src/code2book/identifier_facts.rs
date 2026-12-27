@@ -4,8 +4,9 @@ use super::*;
 mod calls;
 mod result_flow;
 pub(super) fn restore_citations(m: &Material, text: &mut String) -> bool {
+    let returns = article_contract::return_sites::correct(m, text);
     let restored = calls::restore_headers(m, text);
-    calculation_steps::context::trim_unproven_cause(m, text) || restored
+    calculation_steps::context::trim_unproven_cause(m, text) || restored || returns
 }
 
 pub(super) use calls::{

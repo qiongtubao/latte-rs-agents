@@ -449,6 +449,11 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
             let (first, last) = (scope.start, scope.end);
             intro = format!("{} 第 {first} 至 {last} 行是完整函数。以下按源码顺序列出控制语句。条件只表示语句所在的分支，先前的返回或跳转也会影响实际执行。", m.source_path);
         }
+        if guide.function == m.symbol && guide.definition.is_some() && guide.caller_path.is_none() {
+            if let Some(sites) = m.branch_prediction.as_ref().and_then(|p| p.return_sites()) {
+                intro.push_str(&sites.describe());
+            }
+        }
         if let Some(path) = &guide.caller_path {
             intro = if guide.binding.is_some() {
                 format!("沿 `{path}` 的调用路径阅读。以下条件按各自所在行的状态判断，最后一步列出调用结果和实参的对应关系。")
