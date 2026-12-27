@@ -284,7 +284,7 @@ impl<'a> ArticleContract<'a> {
         }
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "shared_returns", "shared_writes", "field_evidence",
+            "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "shared_returns", "shared_writes", "entry_writes", "field_evidence",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -351,7 +351,7 @@ impl<'a> ArticleContract<'a> {
                     .push("fixed_arguments");
             }
         }
-        for key in ["shared_returns", "shared_writes"] {
+        for key in ["shared_returns", "shared_writes", "entry_writes"] {
             if !facts.contains_key(key) { continue; }
             for field in ["introduction", "recap", "answer", "terms", "notes"] {
                 let allowed = evidence.entry(field).or_default();

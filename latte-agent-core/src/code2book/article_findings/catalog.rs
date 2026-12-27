@@ -261,7 +261,7 @@ fn entries(m: &Value) -> Vec<Entry> {
         }
     }
     // A changed statement retires only its own review handle.
-    for key in ["shared_returns", "shared_writes"] {
+    for key in ["shared_returns", "shared_writes", "entry_writes"] {
         for (line, statement) in m[key].as_object().into_iter().flatten() {
             if line.parse::<usize>().is_ok() && statement.is_object() {
                 add(key, format!("{key}:L{line}"), statement);

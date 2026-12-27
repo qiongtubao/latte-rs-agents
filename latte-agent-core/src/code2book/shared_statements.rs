@@ -2,6 +2,7 @@
 //! definition. No dependency on publication order or another writer's prose.
 use super::*;
 pub(super) mod guards;
+pub(super) mod inputs;
 use std::sync::LazyLock;
 use tree_sitter::Node;
 
@@ -167,6 +168,9 @@ fn literal(value: &str) -> bool {
 }
 
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = inputs::conflict(m, text) {
+        return Some(reason);
+    }
     if m.shared_returns.is_empty() && m.shared_writes.is_empty() {
         return None;
     }
@@ -366,6 +370,48 @@ mod tests {
         assert!(collect(&outline, &first, function, RAW).returns.is_empty());
     }
 
+    // Smoke-test language dispatch and pinned graph discovery without
+    // requiring an existing book or a particular planner strategy.
+    #[test]
+    #[ignore = "requires LATTE_SURVEY_REPO and LATTE_SURVEY_TOPIC"]
+    fn inspect_project_evidence() {
+        let cwd = std::path::PathBuf::from(std::env::var_os("LATTE_SURVEY_REPO").unwrap());
+        let topic = std::env::var("LATTE_SURVEY_TOPIC").unwrap();
+        let data = survey_pinned(&cwd, &topic).unwrap();
+        assert_eq!(data, survey_pinned(&cwd, &topic).unwrap());
+        let survey: Survey = decode(&data).unwrap();
+        let mut rows = Vec::new();
+        for path in survey.files.keys() {
+            let raw = source_text(&cwd, &survey.revision, path).unwrap();
+            let lang = graph_language(path).unwrap();
+            let sites = symbols::index(lang, &raw).unwrap();
+            for site in sites.iter().filter(|s| s.kind == Kind::Definition).take(8) {
+                rows.push(json!({"key":format!("entry-{}",rows.len()),"title":"调用","question":"何时调用？",
+                    "source":{"path":path,"symbol":site.name,"start":site.start,"end":site.end},
+                    "coverage":{"stages":["branch"],"condition":"给定输入","observe":"观察分支"}}));
+            }
+        }
+        assert!(!rows.is_empty());
+        let book: Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":survey.revision,
+            "format":"md","outline":{"title":"书","promise":"目标","parts":[{"title":"编","goal":"目标",
+            "chapters":[{"key":"sample","title":"章","goal":"目标","articles":rows}]}]}})).unwrap();
+        let notes = guards::guides(&cwd, &book);
+        if survey
+            .files
+            .keys()
+            .all(|p| graph_language(p).unwrap() != "c")
+        {
+            assert!(notes.is_empty());
+        }
+        println!(
+            "survey {} files {} definitions {} guides {}",
+            survey.revision,
+            survey.files.len(),
+            rows.len(),
+            notes.len()
+        );
+    }
+
     #[test]
     #[ignore = "requires LATTE_SURVEY_REPO and LATTE_SURVEY_BOOK"]
     fn inspect_shared_statements() {
@@ -388,6 +434,9 @@ mod tests {
             for a in &chapter.articles {
                 let topic = format!("{id}/{}/{}", chapter.key, a.key);
                 let m = material(&cwd, &topic, &book).unwrap();
+                for (line, input) in &m.entry_writes {
+                    println!("input {} {}", a.key, input.note(*line, &m.symbol));
+                }
                 for (line, write) in &m.shared_writes {
                     if write.lesson == a.key
                         || article_contract::locations::overlaps_other_file(&m, *line)

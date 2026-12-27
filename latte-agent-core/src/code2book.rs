@@ -3643,6 +3643,8 @@ struct Material {
     #[serde(default, skip_serializing)]
     shared_writes: BTreeMap<usize, shared_statements::Write>,
     #[serde(default, skip_serializing)]
+    entry_writes: BTreeMap<usize, shared_statements::inputs::Input>,
+    #[serde(default, skip_serializing)]
     field_evidence: Option<Value>,
     #[serde(skip)]
     identifiers: std::sync::OnceLock<identifier_facts::Index>,
@@ -6144,9 +6146,12 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
     m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
     let mut shared = shared_statements::Index::default();
-    m.local_facts = local_facts::with_definition(&m, &raw, |function| {
+    let mut entry_writes = BTreeMap::new();
+    m.local_facts = local_facts::with_definition(&m, &raw, |function, sites, tree| {
+        entry_writes = shared_statements::inputs::collect(&book.outline, article, &raw, sites, tree);
         shared = shared_statements::collect(&book.outline, article, function, &raw);
     }).unwrap_or_default();
+    m.entry_writes = entry_writes;
     m.shared_returns = shared.returns;
     m.shared_writes = shared.writes;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
@@ -6175,6 +6180,7 @@ fn article_material(
         local_facts: BTreeMap::new(),
         shared_returns: BTreeMap::new(),
         shared_writes: BTreeMap::new(),
+        entry_writes: BTreeMap::new(),
         field_evidence: None,
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
@@ -6760,6 +6766,9 @@ fn prepare_article(
     }
     if !material.shared_returns.is_empty() {
         facts.insert("shared_returns", json!(material.shared_returns));
+    }
+    if !material.entry_writes.is_empty() {
+        facts.insert("entry_writes", json!(material.entry_writes));
     }
     if !material.shared_writes.is_empty() {
         facts.insert("shared_writes", json!(material.shared_writes));
