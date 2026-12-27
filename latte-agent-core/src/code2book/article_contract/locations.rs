@@ -2,7 +2,7 @@
 //! A later use is not a declaration. Never guess which of two overlapping
 //! source ranges a bare line number refers to.
 use super::*;
-mod return_site;
+mod statements;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(in crate::code2book) struct Locals {
@@ -163,7 +163,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     if let Some(reason) = shared_statements::conflict(m, text) {
         return Some(reason);
     }
-    if let Some(reason) = return_site::conflict(m, text).or_else(|| adjacent_call(m, text)) {
+    if let Some(reason) = statements::conflict(m, text).or_else(|| adjacent_call(m, text)) {
         return Some(reason);
     }
     if m.callee_locals.is_empty() {
