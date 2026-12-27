@@ -415,6 +415,46 @@ pub(in crate::code2book) fn ordered_term(m: &Material) -> Option<(String, String
     Some((decision.callee.clone(), meaning))
 }
 
+// The question supplies only the label. Require the observation plan to
+// identify the same operation and failure exit, and the pinned chain to
+// prove the actual flag write. Never derive a cause from that label.
+pub(in crate::code2book) fn failure_term(m: &Material) -> Option<(String, String)> {
+    let path = output_path(m)?;
+    let d = path.decision;
+    let (subject, operation) = m
+        .question
+        .trim_end_matches(['？', '?'])
+        .strip_suffix("是否成功")?
+        .rsplit_once("判断")?;
+    let operation = operation.trim();
+    let observe = &m.coverage.as_ref()?.observe;
+    if d.returned != "NULL"
+        || d.predicate.return_when()
+        || !subject.trim_end().ends_with(&d.flag)
+        || !crate::learn_cite::contains_word(subject, &d.flag)
+        || d.assignment.as_ref()?.null_exit.iter().any(|hop| {
+            hop.other_exits
+                .iter()
+                .any(|exit| !exit.value && exit.result != "NULL")
+        })
+        || !crate::learn_cite::contains_word(subject, &d.callee)
+        || !(2..=12).contains(&operation.chars().count())
+        || !operation
+            .chars()
+            .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        || !observe.contains(operation)
+        || !observe.contains("失败")
+        || !crate::learn_cite::contains_word(observe, "NULL")
+    {
+        return None;
+    }
+    let meaning = format!(
+        "本节按 {} 返回后的 {} 判断。沿这条路径，{} 之后的 {} 返回 NULL，{} 为 false，调用方在第 {} 行返回 NULL。仅凭这个标志无法确定失败原因。",
+        d.callee, d.flag, path.earlier.symbol, path.next.symbol, d.flag, d.return_line
+    );
+    Some((format!("{operation}失败"), meaning))
+}
+
 // Apply only to newly authored text. A scoped patch may replace a complete
 // paragraph, so rebuilding the qualification must be idempotent.
 pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut String) {
@@ -444,6 +484,15 @@ pub(in crate::code2book) fn qualify_output(m: &Material, field: &str, text: &mut
         "recap"=>format!("这里的成功或失败以 {before} 之后那次 {after} 的结果为准。仅凭 {flag} 不能判定 {before} 失败。"),
         _=>format!("沿这条路径，先执行 {before}，再执行 {after}。记录 {flag} 时，观察的是后一次调用写回的值。")
     };
+    if field == "explanation" {
+        let context = format!("在 {} 的这条返回路径上，", decision.callee);
+        if text.starts_with(&scope) {
+            text.insert_str(0, &context);
+        } else if !text.contains(&scope) {
+            text.insert_str(0, &format!("{context}{scope}"));
+        }
+        return;
+    }
     if text.contains(&scope) {
         return;
     }

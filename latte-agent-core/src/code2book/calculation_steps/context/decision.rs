@@ -3,7 +3,7 @@
 use super::*;
 mod basis;
 mod returns;
-pub(in crate::code2book) use returns::{include_returns, ordered_term, output_term, qualify_output, verified_output};
+pub(in crate::code2book) use returns::{failure_term, include_returns, ordered_term, output_term, qualify_output, verified_output};
 
 // The old receipt stored only the flag value that caused the return.
 // Keep it round-trippable; it cannot tell us which operator was written.

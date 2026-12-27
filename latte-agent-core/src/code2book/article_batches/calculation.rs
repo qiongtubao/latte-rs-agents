@@ -389,7 +389,7 @@ pub(in crate::code2book) struct GeneratedTerms {
 }
 
 impl GeneratedTerms {
-    // Both output definitions come from the selected decision in guide zero.
+    // Output definitions come from the selected decision in guide zero.
     // Shift definitions have different provenance and must not inherit it.
     pub(in crate::code2book) fn calculation_targets(m: &Material) -> Vec<String> {
         Self::derive_for(m).into_iter()
@@ -403,6 +403,7 @@ impl GeneratedTerms {
         let outputs: BTreeMap<_, _> = [
             calculation_steps::context::output_term(m),
             calculation_steps::context::ordered_term(m),
+            calculation_steps::context::failure_term(m),
         ].into_iter().flatten().collect();
         (shift.is_some() || !outputs.is_empty()).then_some(Self { shift, outputs })
     }

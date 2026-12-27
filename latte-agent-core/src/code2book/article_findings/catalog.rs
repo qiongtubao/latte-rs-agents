@@ -411,6 +411,35 @@ mod tests {
     }
 
     #[test]
+    fn failure_label_requires_both_observation_and_verified_false_exit() {
+        let mut m = output_material();
+        m["question"] = json!("load 返回后，如何用 ready 判断加载是否成功？");
+        m["coverage"]["observe"] = json!("记录加载后的 ready，失败时检查是否返回 NULL。");
+        let material: Material = decode(&m.to_string()).unwrap();
+        let mut terms = BTreeMap::from([
+            ("加载失败".to_owned(), "猜测前一步失败".to_owned()),
+            ("连接失败".to_owned(), "保留其他定义".to_owned()),
+        ]);
+        article_batches::GeneratedTerms::bind(&material, &mut terms);
+        let meaning = &terms["加载失败"];
+        assert!(meaning.contains("read_data 返回 NULL") && meaning.contains("ready 为 false"));
+        assert!(meaning.contains("无法确定失败原因"));
+        assert_eq!(terms["连接失败"], "保留其他定义");
+        assert!(article_repair::generated_target("terms.加载失败", &material, &json!({"terms":terms})));
+        assert!(generated_calculation(&m, "terms.加载失败").is_some());
+        assert!(generated_calculation(&m, "terms.连接失败").is_none());
+        let mut incomplete = m.clone();
+        incomplete["coverage"]["observe"] = json!("观察 ready 和加载路径。");
+        assert!(generated_calculation(&incomplete, "terms.加载失败").is_none());
+        let mut opposite = m.clone();
+        opposite["calculation_steps"][0]["definition"]["decisions"][0]["equals"] = json!(true);
+        assert!(generated_calculation(&opposite, "terms.加载失败").is_none());
+        m["calculation_steps"][0]["definition"]["decisions"][0]["assignment"]["null_exit"][1]
+            ["other_exits"] = json!([]);
+        assert!(generated_calculation(&m, "terms.加载失败").is_none());
+    }
+
+    #[test]
     fn calculation_citation_never_unlocks_an_engine_definition() {
         let m = output_material();
         let material: Material = decode(&m.to_string()).unwrap();
