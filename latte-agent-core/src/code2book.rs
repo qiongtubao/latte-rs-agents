@@ -6844,6 +6844,9 @@ fn prepare_article(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    if let Some(comparison) = return_facts::calls::comparison::derive(&material) {
+        facts.insert("branch_comparison", json!(comparison));
+    }
     if !material.upstream_sources.is_empty() {
         facts.insert("upstream_sources", json!(material.upstream_sources));
     }

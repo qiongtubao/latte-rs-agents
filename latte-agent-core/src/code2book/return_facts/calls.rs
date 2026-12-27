@@ -2,6 +2,7 @@
 //! user code or infer that a particular input reaches a real entry point.
 use super::*;
 use argument_paths::children;
+pub(in crate::code2book) mod comparison;
 
 // Keep a named grandparent distinct from fixed arguments of the direct
 // caller. Both edges must be visible in the pinned file, and the middle
@@ -107,6 +108,7 @@ fn convert(ty: &str, value: i32) -> Option<i32> {
 struct Proof<'a> {
     material: &'a Material,
     remaining: u8,
+    trace: Option<comparison::Trace>,
     exits: Vec<(std::ops::RangeInclusive<usize>, String)>,
 }
 
@@ -153,6 +155,11 @@ impl Proof<'_> {
         for (param, &arg) in params.into_iter().zip(args) {
             let id = param.child_by_field_name("declarator")?;
             let ty = &raw[param.child_by_field_name("type")?.byte_range()];
+            let arg = if let Some(trace) = &mut self.trace {
+                trace.argument(name, &raw[id.byte_range()], arg)
+            } else {
+                arg
+            };
             if id.kind() != "identifier"
                 || locals
                     .insert(raw[id.byte_range()].into(), convert(ty, arg)?)
@@ -161,7 +168,11 @@ impl Proof<'_> {
                 return None;
             }
         }
+        if let Some(trace) = &mut self.trace {
+            trace.enter(name, &locals)?;
+        }
         let mut frame = Frame {
+            name,
             raw: &raw,
             file,
             locals,
@@ -192,7 +203,11 @@ impl Proof<'_> {
                     if stmt.child_by_field_name("alternative").is_some() {
                         return None;
                     }
-                    if frame.expr(self, stmt.child_by_field_name("condition")?, 12)? == 0 {
+                    let taken = frame.expr(self, stmt.child_by_field_name("condition")?, 12)? != 0;
+                    if let Some(trace) = &mut self.trace {
+                        trace.branch(name, start.checked_add(stmt.start_position().row)?, taken)?;
+                    }
+                    if !taken {
                         continue;
                     }
                     stmt = stmt.child_by_field_name("consequence")?;
@@ -214,6 +229,9 @@ impl Proof<'_> {
             let result = convert(ty, frame.expr(self, *value, 12)?)?;
             let line = start.checked_add(stmt.start_position().row)?;
             let end = start.checked_add(stmt.end_position().row)?;
+            if let Some(trace) = &mut self.trace {
+                trace.returns.insert(name.to_owned(), line);
+            }
             let shown = if ty == "int" {
                 result.to_string()
             } else {
@@ -235,6 +253,7 @@ impl Proof<'_> {
 }
 
 struct Frame<'a> {
+    name: &'a str,
     raw: &'a str,
     file: &'a str,
     locals: Locals,
@@ -256,7 +275,13 @@ impl Frame<'_> {
                 {
                     return None;
                 }
-                let args = children(field("arguments")?)?
+                let nodes = children(field("arguments")?)?;
+                if self.raw[name.byte_range()] == proof.material.symbol {
+                    if let Some(trace) = &mut proof.trace {
+                        trace.forward(self.name, &nodes, self.raw)?;
+                    }
+                }
+                let args = nodes
                     .into_iter()
                     .map(|arg| self.expr(proof, arg, next))
                     .collect::<Option<Vec<_>>>()?;
@@ -293,6 +318,9 @@ impl Frame<'_> {
 }
 
 pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = comparison::conflict(m, text) {
+        return Some(reason);
+    }
     if !text.contains("返回") || !text.contains('(') {
         return None;
     }
@@ -319,6 +347,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
             let mut proof = Proof {
                 material: m,
                 remaining: 6,
+                trace: None,
                 exits: Vec::new(),
             };
             let value = proof.call(&hit[1], &args, None)?;
@@ -470,5 +499,97 @@ mod tests {
         assert!(upstream(&m, &raw.replace("diff(12, 4)", "other(12, 4)")).is_empty());
         m.supporting_evidence[0].source.start = 22;
         assert!(upstream(&m, &raw).is_empty());
+    }
+
+    fn contrast_material() -> Material {
+        let mut m = material();
+        let leaf = m.supporting_evidence.pop().unwrap();
+        m.upstream_sources.push(SupportingEvidence {
+            source: Source {
+                path: m.source_path.clone(),
+                symbol: m.symbol.clone(),
+                start: 30,
+                end: 34,
+                definition: None,
+            },
+            code: std::mem::take(&mut m.code),
+        });
+        m.symbol = leaf.source.symbol;
+        m.start_line = 10;
+        m.code = leaf.code;
+        m.coverage=Some(serde_json::from_value(json!({
+            "stages":["branch"], "condition":"传入 max=12、n=4，正常", "observe":"返回",
+            "contrast":{"condition":"传入 max=12、n=0（或任一 n<=0 的值），拒绝","observe":"run 的退出码"}
+        })).unwrap());
+        m
+    }
+
+    #[test]
+    fn compares_reached_branches_and_distinct_returns_across_frames() {
+        let mut m = contrast_material();
+        let check = |m: &Material| {
+            let facts = json!(comparison::derive(m).unwrap());
+            assert_eq!(facts["changed_branches"], json!([11, 21, 32]));
+            assert_eq!(facts["original_only_returns"], json!([13, 24, 33]));
+            assert_eq!(facts["hypothetical_only_returns"], json!([12, 22, 32]));
+            let error=article_contract::locations::conflict(m,"两组输入只改变 valid 第 11 行和 diff 第 21 行的分支走向，其余行按上述顺序照常执行。").unwrap();
+            assert!(
+                error.contains("run 第 32 行") && error.contains("12、22、32"),
+                "{error}"
+            );
+            for ok in [
+                "两组输入只改变 valid 第 11 行、diff 第 21 行和 run 第 32 行的分支走向。",
+                "两组输入只改变 valid 第 11 行的分支走向？",
+                "在 valid 内，两组输入只改变 valid 第 11 行的分支走向。",
+            ] {
+                assert!(conflict(m, ok).is_none(), "{ok}");
+            }
+        };
+        check(&m);
+        // The middle function's argument order and names need not match the leaf.
+        m.upstream_sources[0].code[1] = " int n = diff(4, 12);".into();
+        m.supporting_evidence[0].code[1] = " if (!valid(b,a)) {".into();
+        // 4 - 12 and -1 are both negative. The caller takes the same arm.
+        let facts = json!(comparison::derive(&m).unwrap());
+        assert_eq!(facts["changed_branches"], json!([11, 21]));
+        assert!(
+            conflict(
+                &m,
+                "两组输入只改变 valid 第 11 行和 diff 第 21 行的分支走向。"
+            )
+            .is_none()
+        );
+        m.supporting_evidence[0].code[4] = " return b-a;".into();
+        check(&m);
+    }
+
+    #[test]
+    fn uncertain_or_unbound_contrasts_do_not_supply_evidence() {
+        for input in [
+            "max=12、n<=0",
+            "max=12、n=0+1",
+            "max=12、n=0、n=4",
+            "max=12",
+            "max=12、n=4",
+            "max=12、n=010",
+        ] {
+            let mut m = contrast_material();
+            m.coverage
+                .as_mut()
+                .unwrap()
+                .contrast
+                .as_mut()
+                .unwrap()
+                .condition = input.into();
+            assert!(comparison::derive(&m).is_none(), "{input}");
+        }
+        let mut m = contrast_material();
+        m.upstream_sources[0].code[1] = " int n = diff(12, 3);".into();
+        assert!(comparison::derive(&m).is_none());
+        m.upstream_sources[0].code[1] = " int n = diff(12, 4) + diff(12, 4);".into();
+        assert!(comparison::derive(&m).is_none());
+        m.upstream_sources[0].code[1] = " int n = diff(12, 4);".into();
+        m.supporting_evidence[0].code[1] = " if (!valid(a,b+0)) {".into();
+        assert!(comparison::derive(&m).is_none());
     }
 }
