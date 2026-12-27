@@ -156,6 +156,51 @@ pub(super) struct Resolution {
     reason: String,
 }
 
+// Keep the receipt and checkpoint format stable. Read the keyed wire
+// representation without going through Value, which collapses duplicate IDs.
+pub(super) fn read_resolutions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Resolution>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Decision {
+        finding: usize,
+        reason: String,
+    }
+
+    struct Rows;
+    impl<'de> serde::de::Visitor<'de> for Rows {
+        type Value = Vec<Resolution>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("以待复核编号为键的裁决对象")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, rows: A) -> Result<Self::Value, A::Error> {
+            // Old submissions used an array of {id, finding, reason}.
+            Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(rows))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some((id, Decision { finding, reason })) =
+                map.next_entry::<String, Decision>()?
+            {
+                rows.push(Resolution {
+                    id,
+                    finding,
+                    reason,
+                });
+            }
+            Ok(rows)
+        }
+    }
+    deserializer.deserialize_any(Rows).map(Some)
+}
+
 fn dispute_id(item: &Item, target: &str) -> String {
     let key = json!([
         target,
@@ -333,7 +378,7 @@ impl Ledger {
         } else {
             format!("只读或缺少可信目标的编号和字段 {} 仅可撤销（finding=0，说明理由），不能列入 findings。其他可编辑字段的问题另列。", json!(withdraw))
         };
-        format!("{reason}\n{restricted}可更正的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 逐项提交 id、finding、reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(editable),json!(options))
+        format!("{reason}\n{restricted}可更正的编号和字段 {}。除通用源码外，各字段可用的专属证据 {}。resolutions 对象以每个待复核编号为键，值包含 finding 和 reason。撤销填 0 并说明理由，改正证据填本次 findings 中同字段的问题序号（从 1 开始）。",json!(editable),json!(options))
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -375,8 +420,18 @@ fn validate(
     body: &str,
     read_only: &BTreeSet<String>,
 ) -> Result<(), String> {
-    if pending.is_empty() || pending.len() != decisions.len() {
-        return Err("裁决数量与待复核意见不一致".into());
+    if pending.is_empty() {
+        return Err("没有待复核意见".into());
+    }
+    if pending.len() != decisions.len() {
+        let missing: Vec<_> = pending
+            .keys()
+            .filter(|id| !decisions.iter().any(|d| &d.id == *id))
+            .collect();
+        return Err(format!(
+            "裁决数量与待复核意见不一致，缺少编号 {}",
+            json!(missing)
+        ));
     }
     let items = parse(body).unwrap_or_default();
     for item in &items {
@@ -423,31 +478,25 @@ pub(crate) fn parameters(material: Option<&Value>) -> Value {
             .expect("review schema required keys")
             .push(json!("resolutions"));
         let read_only = read_only_targets(material);
-        let (restricted, editable): (Vec<_>, Vec<_>) = pending.keys().partition(|id| {
-            pending[*id]
+        let mut properties = serde_json::Map::new();
+        for (id, target) in pending {
+            let finding = if target
                 .as_str()
-                .is_some_and(|target| withdrawal_only(target, &read_only))
-        });
-        let branch = |ids: Vec<&String>, finding: Value| {
-            json!({
-                "type":"object","additionalProperties":false,"required":["id","finding","reason"],
-                "properties":{"id":{"type":"string","enum":ids},"finding":finding,
-                    "reason":{"type":"string","description":"本条裁决的依据"}}
-            })
-        };
-        let normal =
-            json!({"type":"integer","description":"撤销填 0，否则填同字段问题序号，从 1 开始"});
-        let items = if restricted.is_empty() {
-            branch(editable, normal)
-        } else {
-            let only = branch(restricted, json!({"type":"integer","enum":[0]}));
-            if editable.is_empty() {
-                only
+                .is_some_and(|t| withdrawal_only(t, &read_only))
+            {
+                json!({"type":"integer","enum":[0]})
             } else {
-                json!({"anyOf":[only, branch(editable, normal)]})
-            }
-        };
-        schema["properties"]["resolutions"] = json!({"type":"array","items":items});
+                json!({"type":"integer","description":"撤销填 0，否则填同字段问题序号，从 1 开始"})
+            };
+            properties.insert(id.clone(), json!({
+                "type":"object","additionalProperties":false,"required":["finding","reason"],
+                "properties":{"finding":finding, "reason":{"type":"string","description":"本条裁决的依据"}}
+            }));
+        }
+        schema["properties"]["resolutions"] = json!({
+            "type":"object","additionalProperties":false,
+            "required":pending.keys().collect::<Vec<_>>(), "properties":properties
+        });
     }
     schema
 }
@@ -476,6 +525,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_review_requires_even_the_withdrawal_only_decision() {
+        let mut ledger = Ledger::default();
+        for (i, target) in [
+            "notes.5",
+            "example_reason",
+            "answer",
+            "example_input",
+            "notes.4",
+            "recap",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ledger.open.insert(format!("r{i}"), target.to_string());
+        }
+        ledger.read_only.insert("notes.5".into());
+        let material = ledger
+            .material(Some(std::sync::Arc::new(json!({}))))
+            .unwrap();
+        let schema = parameters(Some(&material));
+        assert_eq!(
+            schema["properties"]["resolutions"]["required"],
+            json!(["r0", "r1", "r2", "r3", "r4", "r5"])
+        );
+        let submit = |rows: &Value| {
+            decode_bound_review(
+                &json!({"summary":"依据","findings":[],"advisories":[],"resolutions":rows})
+                    .to_string(),
+                &material,
+            )
+        };
+        let mut rows = json!({});
+        for i in 1..6 {
+            rows[format!("r{i}")] = json!({"finding":0,"reason":"已核对"});
+        }
+        assert!(submit(&rows).unwrap_err().contains("r0"));
+        rows["r0"] = json!({"finding":0,"reason":"只读讲解"});
+        let receipt = submit(&rows).unwrap();
+        assert!(ledger.split(&receipt).unwrap().starts_with("VERDICT: PASS"));
+        let duplicate = json!({"summary":"依据","findings":[],"advisories":[],"resolutions":rows})
+            .to_string()
+            .replace(r#""r1""#, r#""r0""#);
+        assert!(
+            decode_bound_review(&duplicate, &material)
+                .unwrap_err()
+                .contains("重复")
+        );
+    }
+
+    #[test]
     fn read_only_resolution_is_restricted_on_submit_and_replay() {
         let mut ledger = Ledger::default();
         ledger.open.insert("p1".into(), "notes.2".into());
@@ -485,10 +584,18 @@ mod tests {
             .material(Some(std::sync::Arc::new(json!({}))))
             .unwrap();
         let schema = parameters(Some(&material));
-        let branches = &schema["properties"]["resolutions"]["items"]["anyOf"];
-        assert_eq!(branches[0]["properties"]["id"]["enum"], json!(["p1"]));
-        assert_eq!(branches[0]["properties"]["finding"]["enum"], json!([0]));
-        assert_eq!(branches[1]["properties"]["id"]["enum"], json!(["p2"]));
+        let decisions = &schema["properties"]["resolutions"];
+        assert_eq!(decisions["required"], json!(["p1", "p2"]));
+        assert_eq!(decisions["additionalProperties"], false);
+        assert_eq!(
+            decisions["properties"]["p1"]["properties"]["finding"]["enum"],
+            json!([0])
+        );
+        assert!(
+            decisions["properties"]["p2"]["properties"]["finding"]
+                .get("enum")
+                .is_none()
+        );
         let body = receipt(&[Finding {
             target: SCOPE_DISPUTE.into(),
             reason: format!(

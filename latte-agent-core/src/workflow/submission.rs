@@ -1154,8 +1154,8 @@ mod tests {
             s.review_material = gate.scope.material(s.review_material.take());
             assert!(s.submit(&raw.to_string(), native).is_err());
             let schema = s.tool(false).parameters;
-            let id = &schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"][0];
-            raw["resolutions"] = json!([{"id":id,"finding":1,"reason":"已核对释放条件"}]);
+            let id = &schema["properties"]["resolutions"]["required"][0];
+            raw["resolutions"] = json!({(id.as_str().unwrap()):{"finding":1,"reason":"已核对释放条件"}});
             raw["findings"][0]["suggestion"] = json!("修正释放条件");
             let corrected = s.submit(&raw.to_string(), native).unwrap();
             let body = gate.scope.split(&corrected).unwrap();
@@ -1394,7 +1394,7 @@ mod tests {
             ledger.observe(&s.submit(&input.to_string(), native).unwrap());
             s.review_material = ledger.material(s.review_material.take());
             let schema = s.tool(false).parameters;
-            let ids = schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"]
+            let ids = schema["properties"]["resolutions"]["required"]
                 .as_array()
                 .unwrap();
             assert_eq!(ids.len(), 2);
@@ -1422,7 +1422,7 @@ mod tests {
             ledger.observe(&retry);
             s.review_material = ledger.material(s.review_material.take());
             assert_eq!(
-                s.tool(false).parameters["properties"]["resolutions"]["items"]["properties"]["id"]["enum"],
+                s.tool(false).parameters["properties"]["resolutions"]["required"],
                 json!([ids[1]])
             );
             response["resolutions"] = json!([response["resolutions"][1]]);
@@ -1533,7 +1533,7 @@ mod tests {
             ledger.observe(&receipt);
             s.review_material = ledger.material(s.review_material.take());
             let schema = s.tool(false).parameters;
-            let ids = schema["properties"]["resolutions"]["items"]["properties"]["id"]["enum"]
+            let ids = schema["properties"]["resolutions"]["required"]
                 .as_array()
                 .unwrap();
             assert_eq!(ids.len(), 3);

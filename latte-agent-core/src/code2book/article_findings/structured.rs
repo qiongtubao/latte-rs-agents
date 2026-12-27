@@ -63,6 +63,7 @@ pub(crate) fn parameters() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review<'a> {
+    #[serde(default, deserialize_with = "scope::read_resolutions")]
     resolutions: Option<Vec<scope::Resolution>>,
     summary: String,
     // Optional on old transports. A present field must be an array, even
