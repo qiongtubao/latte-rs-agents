@@ -95,6 +95,16 @@ fn compact_evidence(raw: &str, key: &str) -> String {
     compact(&view).unwrap_or_else(|_| raw.to_owned())
 }
 
+// An independent rejection survives the separate history check. Only
+// verified resolutions can affect retry accounting, never the first verdict.
+#[derive(Debug)]
+pub(crate) struct IndependentReview {
+    base: Vec<u8>,
+    key: String,
+    reason: String,
+    issues: Vec<Issue>,
+}
+
 impl ReviewRound {
     pub(crate) fn schedule_items(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
         self.schedule_review(draft, evidence, true)
@@ -189,7 +199,7 @@ impl ReviewRound {
         }
         if !old.is_empty() {
             // Keep historical wording out of the independent source review.
-            // Only a valid provisional pass opens the local checklist.
+            // A disjoint new finding still needs an answer on the old edits.
             let mut recheck = format!(
                 r#"逐项核销本篇的历史问题，以当前稿和固定源码为准。待核销问题 {}
 本篇 {}
@@ -220,9 +230,10 @@ impl ReviewRound {
         &self,
         vars: &std::collections::HashMap<String, String>,
         raw: &str,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<(String, IndependentReview)>, String> {
         let Some(prompt) = vars.get(RECHECK) else { return Ok(None) };
-        match parse_item_decision(raw)? {
+        let key = &self.targets[0];
+        let (reason, issues) = match parse_item_decision(raw)? {
             Decision::Pass { reason, checks, withdraw, .. } => {
                 if reason.trim().is_empty() || !checks.is_empty() {
                     return Err("独立审阅须提供核验依据，不能预填历史核销编号".into());
@@ -232,12 +243,27 @@ impl ReviewRound {
                 {
                     return Err("仍有证据请求未核销".into());
                 }
-                Ok(Some((prompt.clone(), reason)))
+                (reason, Vec::new())
             }
-            Decision::Revise { checks, .. } if !checks.is_empty() =>
-                Err("独立审阅不能预填历史核销编号".into()),
-            _ => Ok(None),
-        }
+            Decision::Revise { changes, checks } => {
+                if !checks.is_empty() {
+                    return Err("独立审阅不能预填历史核销编号".into());
+                }
+                let issues = self.item_issues(key, changes)?;
+                // Repeated or mixed targets still block the previous patch.
+                // Don't spend a second call on them or on unresolved evidence.
+                if !self.unresolved(key).is_empty() || self.batch_issues().targets()
+                    .any(|old| issues.iter().any(|issue| issue.target == old))
+                {
+                    return Ok(None);
+                }
+                (String::new(), issues)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((prompt.clone(), IndependentReview {
+            base: self.base.clone(), key: key.clone(), reason, issues,
+        })))
     }
 
     pub(crate) fn item_retry(raw: &str) -> Option<ReviewRetry> {
@@ -257,16 +283,65 @@ impl ReviewRound {
         }
     }
 
+    fn item_issues(&self, key: &str, changes: Vec<ChangeRequest>) -> Result<Vec<Issue>, String> {
+        let allowed = self.slots(key);
+        let mut used = BTreeSet::new();
+        let mut issues = Vec::new();
+        for change in changes {
+            let (field, reason) = match change {
+                ChangeRequest::Slot { slot, reason } => {
+                    let field = allowed.get(slot.as_str()).ok_or("修改项不在本篇可写槽位中")?;
+                    (*field, reason)
+                }
+                ChangeRequest::Quote { quote, reason } => {
+                    // Route by the current editable text, never by a
+                    // prerequisite, a source excerpt or a past finding.
+                    let mut matches = allowed.values().copied().filter(|field| {
+                        !quote.trim().is_empty()
+                            && self.current[&format!("articles.{key}.{field}")]
+                                .as_str().is_some_and(|text| text.contains(&quote))
+                    });
+                    let field = matches.next().ok_or("quote 须逐字引用当前稿可修改槽位中的连续原文")?;
+                    if matches.next().is_some() {
+                        return Err("quote 命中多个槽位，请扩大引用范围以唯一定位".into());
+                    }
+                    (field, reason)
+                }
+            };
+            let reason = reason.trim();
+            if reason.is_empty() {
+                return Err("缺少修改依据".into());
+            }
+            // One writable field may have several independent defects.
+            // Give each distinct requirement its own resolution ID.
+            if used.insert((field, reason.to_owned())) {
+                issues.push(Issue {
+                    target: format!("articles.{key}.{field}"),
+                    requirement: reason.to_owned(),
+                    alternatives: Vec::new(),
+                });
+            }
+        }
+        if issues.is_empty() {
+            return Err("没有待修改项".into());
+        }
+        Ok(issues)
+    }
+
     #[cfg(test)]
     pub(crate) fn compile_decision(&self, raw: &str) -> Result<String, String> {
         self.finish_item(raw, None)
     }
 
-    pub(crate) fn finish_item(&self, raw: &str, independent: Option<&str>) -> Result<String, String> {
+    pub(crate) fn finish_item(&self, raw: &str, independent: Option<&IndependentReview>) -> Result<String, String> {
         if !self.by_item {
             return Ok(raw.to_owned());
         }
         let key = &self.targets[0];
+        if independent.is_some_and(|first| first.base != self.base || &first.key != key) {
+            return Err("独立审阅与当前稿或文章不匹配".into());
+        }
+        let fresh = independent.map_or(&[][..], |first| first.issues.as_slice());
         let mut decision = parse_item_decision(raw)?;
         let (local, ids) = self.batch_issues().local_checks();
         // Some reviewers append observations after the complete numbered
@@ -311,8 +386,8 @@ impl ReviewRound {
                     return Err("缺少通过依据".into());
                 }
                 let reason = match independent {
-                    Some(first) => format!("{first}\n历史核销：{reason}"),
-                    None => reason,
+                    Some(first) if fresh.is_empty() => format!("{}\n历史核销：{reason}", first.reason),
+                    _ => reason,
                 };
                 self.batch_issues().verify(&checks)?;
                 let pending = self.unresolved(key);
@@ -324,45 +399,18 @@ impl ReviewRound {
                     .zip(withdraw)
                     .map(|(r, why)| json!({"id":r.withdrawal_id(&json!(self.base)),"reason":why}))
                     .collect::<Vec<_>>();
-                json!({"status":"pass","approved_articles":[key],"reason":reason,"resolutions":checks,"withdraw":withdrawals})
+                if fresh.is_empty() {
+                    json!({"status":"pass","approved_articles":[key],"reason":reason,"resolutions":checks,"withdraw":withdrawals})
+                } else {
+                    json!({"status":"revise","scope":[key],"issues":fresh,"resolutions":checks})
+                }
             }
             Decision::Revise { changes, checks } => {
-                let allowed = self.slots(key);
-                let mut used = BTreeSet::new();
-                let mut issues = Vec::new();
-                for change in changes {
-                    let (field, reason) = match change {
-                        ChangeRequest::Slot { slot, reason } => {
-                            let field = allowed.get(slot.as_str()).ok_or("修改项不在本篇可写槽位中")?;
-                            (*field, reason)
-                        }
-                        ChangeRequest::Quote { quote, reason } => {
-                            // Route by the current editable text, never by a
-                            // prerequisite, a source excerpt or a past finding.
-                            let mut matches = allowed.values().copied().filter(|field| {
-                                !quote.trim().is_empty()
-                                    && self.current[&format!("articles.{key}.{field}")]
-                                        .as_str().is_some_and(|text| text.contains(&quote))
-                            });
-                            let field = matches.next().ok_or("quote 须逐字引用当前稿可修改槽位中的连续原文")?;
-                            if matches.next().is_some() {
-                                return Err("quote 命中多个槽位，请扩大引用范围以唯一定位".into());
-                            }
-                            (field, reason)
-                        }
-                    };
-                    let reason = reason.trim();
-                    if reason.is_empty() {
-                        return Err("缺少修改依据".into());
+                let mut issues = fresh.to_vec();
+                for issue in self.item_issues(key, changes)? {
+                    if !issues.iter().any(|i| i.target == issue.target && i.requirement == issue.requirement) {
+                        issues.push(issue);
                     }
-                    // One writable field may have several independent defects.
-                    // Give each distinct requirement its own resolution ID.
-                    if used.insert((field, reason.to_owned())) {
-                        issues.push(json!({"target":format!("articles.{key}.{field}"),"requirement":reason}));
-                    }
-                }
-                if issues.is_empty() {
-                    return Err("没有待修改项".into());
                 }
                 // Keep the rejection binding. The same issue ledger as bulk
                 // review checks IDs and reopens any field blocked again.
@@ -395,7 +443,11 @@ impl ReviewRound {
                     }
                     requests.push(json!({"article":key,"symbol":name}));
                 }
-                json!({"status":"need_evidence","reason":reason,"requests":requests})
+                if fresh.is_empty() {
+                    json!({"status":"need_evidence","reason":reason,"requests":requests})
+                } else {
+                    json!({"status":"revise","scope":[key],"issues":fresh,"reason":reason,"requests":requests})
+                }
             }
             Decision::Blocked { reason } => return Err(format!("固定约束阻塞：{reason}")),
         };

@@ -17620,7 +17620,7 @@ async fn run_workflow_serial(
                         Err(reason) => return WfOutcome::review_paused(reason),
                     }
                 }
-                let mut independent_review: Option<String> = None;
+                let mut independent_review = None;
                 let mut receipt_retry: Option<crate::code2book::ReviewRetry> = None;
                 let mut receipt_repair: Option<crate::code2book::ReviewRepair> = None;
                 let mut attempted_field_selection = false;
@@ -18583,14 +18583,14 @@ async fn run_workflow_serial(
                             } else {
                                 Ok(None)
                             };
-                            if let Ok(Some((task, reason))) = next {
+                            if let Ok(Some((task, first))) = next {
                                 // No checkpoint or clock reset until both verdicts bind.
-                                independent_review = Some(reason);
+                                independent_review = Some(first);
                                 full_prompt = task;
                                 prompt = full_prompt.clone();
                                 continue;
                             }
-                            response = match next.and_then(|_| round.finish_item(&response, independent_review.as_deref())) {
+                            response = match next.and_then(|_| round.finish_item(&response, independent_review.as_ref())) {
                                 Ok(receipt) => receipt,
                                 Err(e) if receipt_retry.is_none() => {
                                     let Some(retry) = crate::code2book::ReviewRound::item_retry(&response) else {

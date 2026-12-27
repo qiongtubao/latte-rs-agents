@@ -3627,6 +3627,62 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_item_rejection_requires_verified_history_before_streak_reset() {
+        let mut value = draft();
+        value[REVISED_ARTICLES] = json!(["page-0"]);
+        value[REVIEW_ISSUES] = json!([
+            {"id":1,"batch":1,"issue":{"target":"articles.page-0.question","requirement":"说明入口"},
+                "before":"旧问题","after":"中间问题"},
+            {"id":2,"batch":2,"issue":{"target":"articles.page-0.question","requirement":"说明条件"},
+                "before":"中间问题","after":"观察什么"}
+        ]);
+        let text = value.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.scope.symbols.insert("callee".into());
+        round.scope.articles.insert("page-0".into(), (String::new(), BTreeSet::from(["callee".into()])));
+        round.schedule_items(&text, "{}").unwrap();
+        let mut vars = Default::default();
+        round.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
+        let fresh = r#"{"decision":"revise","changes":[{"quote":"文章","reason":"标题遗漏条件"}]}"#;
+        let old = r#"{"decision":"revise","changes":[{"quote":"观察什么","reason":"问题仍有误"}]}"#;
+        let mixed = r#"{"decision":"revise","changes":[{"slot":"title","reason":"标题遗漏条件"},{"slot":"question","reason":"问题仍有误"}]}"#;
+        for repeated in [old, mixed] {
+            assert!(round.start_recheck(&vars, repeated).unwrap().is_none());
+        }
+        let (_, first) = round.start_recheck(&vars, fresh).unwrap().unwrap();
+        let partial = r#"{"decision":"pass","reason":"已核对","checks":[{"id":2,"evidence":"说明条件"}]}"#;
+        assert!(round.finish_item(partial, Some(&first)).is_err());
+        let again = round.finish_item(old, Some(&first)).unwrap();
+        let blocked = round.bind(&again, &text).unwrap();
+        assert_eq!(parse_record(&blocked).unwrap().issues.len(), 2);
+        assert!(!review_narrowed(&text, &blocked));
+        let ask = r#"{"decision":"evidence","ids":[1],"reason":"核实具体调用"}"#;
+        let evidence = round.finish_item(ask, Some(&first)).unwrap();
+        let pending = round.bind(&evidence, &text).unwrap();
+        let waiting = parse_record(&pending).unwrap();
+        assert!(waiting.needs_evidence());
+        assert_eq!(waiting.issues[0].target, "articles.page-0.title");
+        assert!(!review_narrowed(&text, &pending));
+        let duplicate: Value = decode(&round.finish_item(fresh, Some(&first)).unwrap()).unwrap();
+        assert_eq!(duplicate["issues"].as_array().unwrap().len(), 1);
+        let pass = r#"{"decision":"pass","reason":"已核对","checks":[{"id":1,"evidence":"入口明确"},{"id":2,"evidence":"说明条件"}]}"#;
+        let receipt = round.finish_item(pass, Some(&first)).unwrap();
+        assert!(!round.advance_batch(&receipt, &text, None).unwrap());
+        let bound = round.bind(&receipt, &text).unwrap();
+        let review = parse_record(&bound).unwrap();
+        assert!(!review.approved && !review.complete_for(&text));
+        assert_eq!(review.issues.len(), 1);
+        assert_eq!(review.issues[0].target, "articles.page-0.title");
+        assert_eq!(review.resolutions.len(), 2);
+        assert!(review_narrowed(&text, &bound));
+        assert_eq!(review_limit(&text, &bound), 10);
+        let history = vec![("draft".into(), None, text.clone()), ("review".into(), None, bound)];
+        assert_eq!(review_streak(&history, 3), 1);
+        round.next_batch();
+        assert!(round.finish_item(pass, Some(&first)).is_err());
+    }
+
+    #[test]
     fn item_retry_reports_only_local_missing_checks_before_binding() {
         let mut value = draft();
         value[REVIEW_ISSUES] = json!([{"id":1,"batch":1,

@@ -1046,7 +1046,7 @@ pub(super) async fn loop_decision_with_review(
         .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
     let round = if wf.name == "book_outline" && step.id == "review" {
         let detail = if narrowed {
-            "待修范围缩小，连续拒绝重新计数"
+            "已核实修订进展，连续拒绝重新计数"
         } else {
             "连续拒绝"
         };
