@@ -10,12 +10,55 @@ pub(super) struct Exit {
     expression: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Write {
+    lesson: String,
+    target: String,
+    value: String,
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Index {
+    pub(super) returns: BTreeMap<usize, Exit>,
+    pub(super) writes: BTreeMap<usize, Write>,
+}
+
+// Keep only side-effect-free lvalues. The RHS denotes source spelling,
+// not the runtime value of a variable or a macro expansion.
+fn assignment(stmt: Node<'_>, raw: &str, owner: &Article) -> Option<Write> {
+    let expr = stmt.named_child(0)?;
+    if expr.kind() != "assignment_expression"
+        || &raw[expr.child_by_field_name("operator")?.byte_range()] != "="
+    {
+        return None;
+    }
+    let lhs = expr.child_by_field_name("left")?;
+    let rhs = expr.child_by_field_name("right")?;
+    let value = &raw[rhs.byte_range()];
+    if !literal(value) && !(rhs.kind() == "identifier" && identifier(value)) {
+        return None;
+    }
+    let target = raw[lhs.byte_range()].split_whitespace().collect::<String>();
+    if target.len() > 100 || !TARGET.is_match(&target) {
+        return None;
+    }
+    Some(Write {
+        lesson: owner.key.clone(),
+        target,
+        value: value.into(),
+    })
+}
+
+static TARGET: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\*?[A-Za-z_][A-Za-z_0-9]*(?:(?:->|\.)[A-Za-z_][A-Za-z_0-9]*)*$").unwrap()
+});
+
 pub(super) fn collect(
     outline: &Outline,
     article: &Article,
     function: Node<'_>,
     raw: &str,
-) -> BTreeMap<usize, Exit> {
+) -> Index {
     let source = &article.source;
     let slices: Vec<_> = outline_articles(outline)
         .filter(|a| {
@@ -27,14 +70,14 @@ pub(super) fn collect(
         })
         .collect();
     if slices.len() < 2 {
-        return BTreeMap::new();
+        return Index::default();
     }
-    let mut exits = BTreeMap::new();
+    let mut index = Index::default();
     // Require a whole statement on its own line. A second return, a
     // comment, a nested definition or a macro expansion is not evidence.
     let mut pending = vec![function];
     while let Some(node) = pending.pop() {
-        if node.kind() == "return_statement" {
+        if matches!(node.kind(), "return_statement" | "expression_statement") {
             let line = node.start_position().row + 1;
             if node.has_error() || node.end_position().row + 1 != line {
                 continue;
@@ -44,13 +87,6 @@ pub(super) fn collect(
                 .filter(|a| (a.source.start..=a.source.end).contains(&line));
             let Some(owner) = owners.next() else { continue };
             if owners.next().is_some() {
-                continue;
-            }
-            let Some(expr) = node.named_child(0) else {
-                continue;
-            };
-            let value = &raw[expr.byte_range()];
-            if !literal(value) || node.named_child_count() != 1 {
                 continue;
             }
             let range = node.byte_range();
@@ -69,7 +105,20 @@ pub(super) fn collect(
             {
                 continue;
             }
-            exits.insert(
+            if node.kind() == "expression_statement" {
+                if let Some(write) = assignment(node, raw, owner) {
+                    index.writes.insert(line, write);
+                }
+                continue;
+            }
+            let Some(expr) = node.named_child(0) else {
+                continue;
+            };
+            let value = &raw[expr.byte_range()];
+            if !literal(value) || node.named_child_count() != 1 {
+                continue;
+            }
+            index.returns.insert(
                 line,
                 Exit {
                     lesson: owner.key.clone(),
@@ -96,7 +145,7 @@ pub(super) fn collect(
             );
         }
     }
-    exits
+    index
 }
 
 fn literal(value: &str) -> bool {
@@ -105,7 +154,7 @@ fn literal(value: &str) -> bool {
 }
 
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
-    if m.shared_returns.is_empty() {
+    if m.shared_returns.is_empty() && m.shared_writes.is_empty() {
         return None;
     }
     static EXIT: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -115,12 +164,23 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
         ))
         .unwrap()
     });
+    static WRITE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:([A-Za-z_][A-Za-z0-9_]*)\s*|本函数)?在?第\s*([0-9]+)\s*行\s*",
+            r"(?:直接|显式)?(?:将|把)?\s*[`「]?(?P<target>[*A-Za-z_0-9.>→\-]+)[`」]?\s*",
+            r"(?P<op>设为|置为|赋值为|写为|=)\s*[`「]?(?P<value>[A-Za-z_0-9]+)[`」]?$"
+        ))
+        .unwrap()
+    });
     for sentence in text.split(['。', '；', ';', '\n']) {
         if sentence.contains(['？', '?']) {
             continue;
         }
         let clause = sentence.split(['，', ',']).next().unwrap_or_default();
-        let Some(hit) = EXIT.captures(clause.trim()) else {
+        let Some(hit) = EXIT
+            .captures(clause.trim())
+            .or_else(|| WRITE.captures(clause.trim()))
+        else {
             continue;
         };
         if hit.get(1).is_some_and(|s| s.as_str() != m.symbol) {
@@ -129,14 +189,37 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
         let Ok(line) = hit[2].parse::<usize>() else {
             continue;
         };
+        if article_contract::locations::overlaps_other_file(m, line) {
+            continue;
+        }
+        if let Some(claimed) = hit.name("value") {
+            let Some(write) = m.shared_writes.get(&line) else {
+                continue;
+            };
+            let value = claimed.as_str();
+            if hit["target"].replace('→', "->") != write.target || value == write.value {
+                continue;
+            }
+            // Explicit code compares tokens. Natural-language claims can
+            // also describe an equivalent value, so require clear opposites.
+            if &hit["op"] != "="
+                && !matches!(
+                    (value, write.value.as_str()),
+                    ("true", "false") | ("false", "true") | ("0", "1") | ("1", "0")
+                )
+            {
+                continue;
+            }
+            return Some(format!(
+                "{} 的第 {line} 行（{}，{}）是 {} = {};，请核对该行的写入值。",
+                m.symbol, m.source_path, write.lesson, write.target, write.value
+            ));
+        }
         let Some(exit) = m.shared_returns.get(&line) else {
             continue;
         };
         let claimed = &hit[3];
-        if claimed == exit.expression
-            || !literal(claimed)
-            || article_contract::locations::overlaps_other_file(m, line)
-        {
+        if claimed == exit.expression || !literal(claimed) {
             continue;
         }
         // Values such as false and 0 can be equivalent after conversion.
@@ -171,10 +254,10 @@ mod tests {
         let tree = return_facts::parse_c(RAW).unwrap();
         let function = return_facts::definition(&tree, RAW, "finish").unwrap();
         let mut rows = outline_articles(&outline);
-        let exits = collect(&outline, rows.next().unwrap(), function, RAW);
+        let exits = collect(&outline, rows.next().unwrap(), function, RAW).returns;
         assert_eq!(
             exits,
-            collect(&outline, rows.next().unwrap(), function, RAW)
+            collect(&outline, rows.next().unwrap(), function, RAW).returns
         );
         assert_eq!(exits.len(), 2);
         assert_eq!(exits[&6].lesson, "fail");
@@ -203,20 +286,73 @@ mod tests {
     }
 
     #[test]
+    fn exact_writes_share_ownership_and_repair_only_the_bad_field() {
+        let raw="int finish(int err) {\n flag.ready = false;\n value += 1;\n update()->x = 0;\n *args->out = result;\n args->active = true;\n}";
+        let outline = plan();
+        let tree = return_facts::parse_c(raw).unwrap();
+        let function = return_facts::definition(&tree, raw, "finish").unwrap();
+        let mut rows = outline_articles(&outline);
+        let facts = collect(&outline, rows.next().unwrap(), function, raw);
+        assert_eq!(
+            facts,
+            collect(&outline, rows.next().unwrap(), function, raw)
+        );
+        assert_eq!(facts.writes.len(), 3);
+        assert_eq!(facts.writes[&2].lesson, "ok");
+        assert_eq!(facts.writes[&5].lesson, "fail");
+        let fixture = article_repair::tests::fixture();
+        let mut m: Material = decode(&fixture["material"]).unwrap();
+        m.shared_writes = facts.writes;
+        m.symbol = "finish".into();
+        let mut draft: Draft = decode(&fixture["article_draft"]).unwrap();
+        draft.recap = "finish 在第 5 行 *args->out = NULL。".into();
+        let error = check_fields(&draft, &m)
+            .finish()
+            .unwrap_err()
+            .batch_rejection();
+        assert_eq!(error.issues.len(), 1);
+        assert_eq!(error.issues[0].path, "/recap");
+        assert!(error.message.contains("*args->out = result;"));
+        draft.recap = "finish 在第 5 行 *args->out = result。".into();
+        assert!(check_fields(&draft, &m).finish().is_ok());
+        for text in [
+            "第 2 行将 flag.ready 置为 true。",
+            "第 6 行把 args->active 设为 false。",
+            "第 6 行把 args→active 设为 false。",
+        ] {
+            assert!(conflict(&m, text).is_some(), "{text}");
+        }
+        for text in [
+            "第 2 行将 flag.ready 置为 false。",
+            "第 2 行将 flag.ready 置为 0。",
+            "第 5 行将 *args->out 设为 NULL。",
+            "第 6 行将 args->other 置为 false。",
+            "第 6 行将 args->active 设为 false 吗？",
+            "第 6 行 args->active == false。",
+            "第 3 行 value = 0。",
+            "other 在第 6 行 args->active = false。",
+        ] {
+            assert!(conflict(&m, text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn never_merge_overlapping_lines_or_different_sources() {
         let mut outline = plan();
         let tree = return_facts::parse_c(RAW).unwrap();
         let function = return_facts::definition(&tree, RAW, "finish").unwrap();
         let first = outline_articles(&outline).next().unwrap().clone();
         outline.parts[0].chapters[0].articles[1].source.start = 3;
-        assert!(!collect(&outline, &first, function, RAW).contains_key(&3));
+        assert!(!collect(&outline, &first, function, RAW)
+            .returns
+            .contains_key(&3));
         outline.parts[0].chapters[0].articles[1].source.path = "other.c".into();
-        assert!(collect(&outline, &first, function, RAW).is_empty());
+        assert!(collect(&outline, &first, function, RAW).returns.is_empty());
     }
 
     #[test]
     #[ignore = "requires LATTE_SURVEY_REPO and LATTE_SURVEY_BOOK"]
-    fn inspect_shared_returns() {
+    fn inspect_shared_statements() {
         let cwd = std::path::PathBuf::from(std::env::var_os("LATTE_SURVEY_REPO").unwrap());
         let id = std::env::var("LATTE_SURVEY_BOOK").unwrap();
         let book: Book =
@@ -226,6 +362,27 @@ mod tests {
             for a in &chapter.articles {
                 let topic = format!("{id}/{}/{}", chapter.key, a.key);
                 let m = material(&cwd, &topic, &book).unwrap();
+                for (line, write) in &m.shared_writes {
+                    if write.lesson == a.key
+                        || article_contract::locations::overlaps_other_file(&m, *line)
+                    {
+                        continue;
+                    }
+                    let claim = |value: &str| format!("第 {line} 行 {} = {value}。", write.target);
+                    assert!(conflict(&m, &claim(&write.value)).is_none());
+                    let wrong = if write.value == "NULL" {
+                        "result"
+                    } else {
+                        "NULL"
+                    };
+                    let reason = article_contract::locations::conflict(&m, &claim(wrong)).unwrap();
+                    assert!(reason.contains(&format!("{} = {};", write.target, write.value)));
+                    println!(
+                        "write {} -> {} {}:{} {} = {}",
+                        a.key, write.lesson, m.source_path, line, write.target, write.value
+                    );
+                    count += 1;
+                }
                 for (line, exit) in &m.shared_returns {
                     if exit.lesson == a.key {
                         continue;

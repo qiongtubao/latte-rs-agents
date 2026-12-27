@@ -261,9 +261,11 @@ fn entries(m: &Value) -> Vec<Entry> {
         }
     }
     // A changed statement retires only its own review handle.
-    for (line, exit) in m["shared_returns"].as_object().into_iter().flatten() {
-        if line.parse::<usize>().is_ok() && exit.is_object() {
-            add("shared_returns", format!("shared_returns:L{line}"), exit);
+    for key in ["shared_returns", "shared_writes"] {
+        for (line, statement) in m[key].as_object().into_iter().flatten() {
+            if line.parse::<usize>().is_ok() && statement.is_object() {
+                add(key, format!("{key}:L{line}"), statement);
+            }
         }
     }
     list
@@ -518,6 +520,24 @@ mod tests {
         assert!(verify(&m, "recap", &anchor));
         m["shared_returns"]["51"]["expression"] = json!("OTHER");
         assert!(!verify(&m, "recap", &anchor));
+    }
+
+    #[test]
+    fn shared_write_review_requires_the_same_target_value_and_revision() {
+        let mut m = output_material();
+        m["shared_writes"] = json!({"51":{"lesson":"failure","target":"*out","value":"NULL"}});
+        m["article_contract"] = json!({"evidence":{"answer":["shared_writes"]}});
+        let id = entries(&m).into_iter().find(|e| e.label == "shared_writes:L51").unwrap().id();
+        let anchor = bind(&m, "answer", &id).unwrap();
+        assert!(verify(&m, "answer", &anchor));
+        assert!(bind(&m, "example_input", &id).is_none());
+        for key in ["target", "value", "lesson"] {
+            let mut changed = m.clone();
+            changed["shared_writes"]["51"][key] = json!("other");
+            assert!(!verify(&changed, "answer", &anchor));
+        }
+        m["revision"] = json!("next");
+        assert!(!verify(&m, "answer", &anchor));
     }
 
     #[test]

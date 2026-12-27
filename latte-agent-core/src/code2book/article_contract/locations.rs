@@ -159,7 +159,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     if !text.contains("行") {
         return None;
     }
-    if let Some(reason) = shared_returns::conflict(m, text) {
+    if let Some(reason) = shared_statements::conflict(m, text) {
         return Some(reason);
     }
     if let Some(reason) = adjacent_call(m, text) {

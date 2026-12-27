@@ -284,7 +284,7 @@ impl<'a> ArticleContract<'a> {
         }
         for key in [
             "forwarded_context", "local_call_context", "continuation", "address_calculation",
-            "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "shared_returns", "field_evidence",
+            "argument_refs", "calculation_evidence", "calculation_origins", "macro_candidates", "local_facts", "shared_returns", "shared_writes", "field_evidence",
         ] {
             if facts.contains_key(key) {
                 explanation.push(key);
@@ -351,15 +351,16 @@ impl<'a> ArticleContract<'a> {
                     .push("fixed_arguments");
             }
         }
-        if facts.contains_key("shared_returns") {
+        for key in ["shared_returns", "shared_writes"] {
+            if !facts.contains_key(key) { continue; }
             for field in ["introduction", "recap", "answer", "terms", "notes"] {
                 let allowed = evidence.entry(field).or_default();
-                if !allowed.contains(&"shared_returns") {
-                    allowed.push("shared_returns");
+                if !allowed.contains(&key) {
+                    allowed.push(key);
                 }
             }
             if m.experiment.is_none() {
-                evidence.entry("example_result").or_default().push("shared_returns");
+                evidence.entry("example_result").or_default().push(key);
             }
         }
         Self {

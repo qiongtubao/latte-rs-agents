@@ -21,7 +21,7 @@ mod prose;
 mod review_evidence;
 mod macro_evidence;
 mod local_facts;
-mod shared_returns;
+mod shared_statements;
 mod field_evidence;
 mod identifier_facts;
 mod calculation_steps;
@@ -3639,7 +3639,9 @@ struct Material {
     local_facts: BTreeMap<usize, local_facts::Fact>,
     // Pinned evidence shared by lessons splitting a single definition.
     #[serde(default, skip_serializing)]
-    shared_returns: BTreeMap<usize, shared_returns::Exit>,
+    shared_returns: BTreeMap<usize, shared_statements::Exit>,
+    #[serde(default, skip_serializing)]
+    shared_writes: BTreeMap<usize, shared_statements::Write>,
     #[serde(default, skip_serializing)]
     field_evidence: Option<Value>,
     #[serde(skip)]
@@ -6134,11 +6136,12 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     let mut m = article_material(cwd, book, chapter, article)?;
     let raw = pinned_source_text(cwd, &book.revision, &m.source_path, MAX_TARGET_SOURCE_BYTES)?;
     m.macro_candidates = macro_evidence::collect(cwd, &m, &raw);
-    let mut shared = BTreeMap::new();
+    let mut shared = shared_statements::Index::default();
     m.local_facts = local_facts::with_definition(&m, &raw, |function| {
-        shared = shared_returns::collect(&book.outline, article, function, &raw);
+        shared = shared_statements::collect(&book.outline, article, function, &raw);
     }).unwrap_or_default();
-    m.shared_returns = shared;
+    m.shared_returns = shared.returns;
+    m.shared_writes = shared.writes;
     m.comment_only_lines = article_contract::comment_only_lines(&m, &raw);
     m.callers = caller_context(cwd, book, &m);
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
@@ -6164,6 +6167,7 @@ fn article_material(
         macro_candidates: Vec::new(),
         local_facts: BTreeMap::new(),
         shared_returns: BTreeMap::new(),
+        shared_writes: BTreeMap::new(),
         field_evidence: None,
         identifiers: Default::default(),
         calculation_steps: Vec::new(),
@@ -6749,6 +6753,9 @@ fn prepare_article(
     }
     if !material.shared_returns.is_empty() {
         facts.insert("shared_returns", json!(material.shared_returns));
+    }
+    if !material.shared_writes.is_empty() {
+        facts.insert("shared_writes", json!(material.shared_writes));
     }
     if !material.local_facts.is_empty() {
         facts.insert("local_facts", json!(material.local_facts));
