@@ -71,6 +71,7 @@ fn function_text(raw: &str, span: &Definition) -> Option<String> {
 pub(super) fn check(
     lines: &mut ReferenceLines<'_>,
     survey: &Survey,
+    definitions: &Definitions<'_>,
     article: &Article,
     field: &str,
     text: &str,
@@ -85,9 +86,7 @@ pub(super) fn check(
     };
     let c = graph_language(&source.path).ok()? == "c";
     if c && field.ends_with(".observe") {
-        if let Some(reason) = delegation::conflict(source, text, || {
-            lines.pinned(lines.cwd?, survey, &source.path).ok()
-        }) {
+        if let Some(reason) = delegation::pinned(lines, survey, definitions, article, text) {
             return Some(reason);
         }
     }

@@ -1932,7 +1932,7 @@ pub(super) fn experiment_reference_error(
         return None;
     }
     if let Some(reason) = return_variants::check(lines, survey, article, text)
-        .or_else(|| experiment_facts::check(lines, survey, article, field, text)) {
+        .or_else(|| experiment_facts::check(lines, survey, definitions, article, field, text)) {
         return Some(reason);
     }
     if !EXPERIMENT_FILE.is_match(text) {

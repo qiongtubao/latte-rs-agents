@@ -12,7 +12,7 @@ impl File {
         Some(private)
     }
 
-    fn includes(&self, caller: &str, header: &str) -> bool {
+    fn includes(&self, caller: &str, header: &str, before: usize) -> bool {
         let Some(dir) = Path::new(caller).parent() else {
             return false;
         };
@@ -20,7 +20,7 @@ impl File {
         let mut cursor = root.walk();
         let included = root
             .named_children(&mut cursor)
-            .filter(|n| n.kind() == "preproc_include")
+            .filter(|n| n.kind() == "preproc_include" && n.start_position().row + 1 < before)
             .filter_map(|n| n.child_by_field_name("path"))
             .filter(|n| n.kind() == "string_literal")
             .any(|n| {
@@ -33,7 +33,75 @@ impl File {
     }
 }
 
+// A cross-file comparison needs stronger evidence than a navigation hint.
+// Restrict prototypes to plain scalar declarations with the same ordered types.
+fn signature(node: Node<'_>, raw: &str) -> Option<Vec<String>> {
+    if node.child_by_field_name("declarator")?.kind() != "function_declarator" {
+        return None;
+    }
+    let scalar = |n: Node<'_>| {
+        let ty = &raw[n.child_by_field_name("type")?.byte_range()];
+        matches!(ty, "int" | "bool" | "_Bool").then(|| ty.to_owned())
+    };
+    let mut types = vec![scalar(node)?];
+    for param in parameters(node)? {
+        if param
+            .child_by_field_name("declarator")
+            .is_some_and(|id| id.kind() != "identifier")
+        {
+            return None;
+        }
+        types.push(scalar(param)?);
+    }
+    Some(types)
+}
+
 impl Paths<'_> {
+    pub(in crate::code2book) fn cited_guard(
+        &mut self,
+        caller: &str,
+        call_line: usize,
+        target: &Source,
+    ) -> Option<(&str, Node<'_>)> {
+        let name = &target.symbol;
+        let file = self.linked(&target.path, name, caller)?;
+        let mut declarations = file
+            .sites
+            .iter()
+            .filter(|s| s.name == *name && s.kind == Kind::Declaration);
+        let declared = if target.path.ends_with(".h") {
+            if !file.includes(caller, &target.path, call_line) || declarations.next().is_some() {
+                return None;
+            }
+            None
+        } else {
+            let decl = declarations.next()?;
+            let node = decl.syntax_node(&file.tree)?;
+            if decl.end >= call_line
+                || declarations.next().is_some()
+                || node.parent()?.kind() != "translation_unit"
+            {
+                return None;
+            }
+            Some(signature(node, &file.text)?)
+        };
+        let file = self.by_path(&target.path)?;
+        if file
+            .sites
+            .iter()
+            .any(|s| s.name == *name && matches!(s.kind, Kind::Macro(_)))
+        {
+            return None;
+        }
+        let site = defining_site(&file.sites, target)?;
+        let node = site.syntax_node(&file.tree)?;
+        let actual = signature(node, &file.text)?;
+        if declared.is_some_and(|types| types != actual) {
+            return None;
+        }
+        Some((&file.text, node))
+    }
+
     pub(super) fn caller(&mut self, target: &str, hint: &Value) -> Option<&File> {
         self.linked(target, hint["callee"].as_str()?, hint["path"].as_str()?)
     }
@@ -63,7 +131,7 @@ impl Paths<'_> {
             private |= file.internal(decl)?;
         }
         let file = self.by_path(caller)?;
-        if private && !(target.ends_with(".h") && file.includes(caller, target)) {
+        if private && !(target.ends_with(".h") && file.includes(caller, target, usize::MAX)) {
             return None;
         }
         for site in file.sites.iter().filter(|s| s.name == name) {

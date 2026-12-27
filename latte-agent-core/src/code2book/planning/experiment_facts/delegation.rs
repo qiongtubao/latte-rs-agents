@@ -13,10 +13,74 @@ static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
     )).unwrap()
 });
 
-pub(super) fn conflict<'a>(
+type External<'a> = (Source, &'a str, Node<'a>);
+
+// Use an explicit citation as a hard boundary. If the writer supplied
+// none, the graph must identify both this exact call and one definition.
+// In either case linkage and both source ranges are checked in pinned Git.
+pub(super) fn pinned(
+    lines: &mut ReferenceLines<'_>,
+    survey: &Survey,
+    definitions: &Definitions<'_>,
+    article: &Article,
+    text: &str,
+) -> Option<String> {
+    let source = &article.source;
+    let cwd = lines.cwd?;
+    let mut paths = argument_paths::Paths::new(cwd, &survey.revision);
+    check(
+        source,
+        text,
+        || lines.pinned(cwd, survey, &source.path).ok(),
+        |name, line| {
+            let [(path, def)] = definitions.get(name)?.as_slice() else {
+                return None;
+            };
+            if *path == source.path {
+                return None;
+            }
+            let mut cited = article
+                .supporting_sources
+                .iter()
+                .filter(|s| s.symbol == name);
+            let target = match cited.next() {
+                Some(target) if target.path == *path && cited.next().is_none() => target.clone(),
+                Some(_) => return None,
+                None => {
+                    if !call_sites(definitions, &source.symbol, name)
+                        .contains(&(source.path.as_str(), line))
+                    {
+                        return None;
+                    }
+                    Source {
+                        path: (*path).to_owned(),
+                        symbol: name.to_owned(),
+                        start: usize::try_from(def["start"].as_u64()?).ok()?,
+                        end: usize::try_from(def["end"].as_u64()?).ok()?,
+                        definition: None,
+                    }
+                }
+            };
+            let span = indexed_definition(survey, &target)?;
+            if span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES {
+                return None;
+            }
+            let (raw, node) = paths.cited_guard(&source.path, line, &target)?;
+            if node.start_position().row + 1 != span.start
+                || node.end_position().row + 1 != span.end
+            {
+                return None;
+            }
+            Some((target, raw, node))
+        },
+    )
+}
+
+fn check<'a, 'b>(
     source: &Source,
     text: &str,
     load: impl FnOnce() -> Option<&'a str>,
+    external: impl FnOnce(&str, usize) -> Option<External<'b>>,
 ) -> Option<String> {
     if !text.contains("路径") {
         return None;
@@ -29,13 +93,14 @@ pub(super) fn conflict<'a>(
     let raw = load()?;
     let Guard {
         name,
+        path,
         line,
         a,
         op,
         b,
         at,
         conditional,
-    } = guard(source, raw)?;
+    } = guard(source, raw, external)?;
     for hit in claims {
         // With early exits, only flag an explicit attribution to the same
         // helper. The comparison may not run on a particular path.
@@ -54,7 +119,7 @@ pub(super) fn conflict<'a>(
             "不等于" => "!=",
             other => other,
         };
-        let reversed = match op {
+        let reversed = match op.as_str() {
             "<" => ">",
             ">" => "<",
             "<=" => ">=",
@@ -66,7 +131,7 @@ pub(super) fn conflict<'a>(
         {
             return Some(format!(
                 "固定版本 {}:{line} 的 {} 用 {name} 的结果决定分支，{name} 在 {}:{at} 包含对应比较 {a} {op} {b}。请区分函数体内未直接比较与整条路径未检查，说明判断由谁执行及适用条件",
-                source.path, source.symbol, source.path
+                source.path, source.symbol, path
             ));
         }
     }
@@ -75,15 +140,20 @@ pub(super) fn conflict<'a>(
 
 struct Guard<'a> {
     name: &'a str,
+    path: String,
     line: usize,
     a: String,
-    op: &'a str,
+    op: String,
     b: String,
     at: usize,
     conditional: bool,
 }
 
-fn guard<'a>(source: &Source, raw: &'a str) -> Option<Guard<'a>> {
+fn guard<'a, 'b>(
+    source: &Source,
+    raw: &'a str,
+    external: impl FnOnce(&str, usize) -> Option<External<'b>>,
+) -> Option<Guard<'a>> {
     let sites = symbols::index("c", raw).ok()?;
     let tree = return_facts::parse_c(raw)?;
     let owner = defining_site(&sites, source)?;
@@ -115,12 +185,17 @@ fn guard<'a>(source: &Source, raw: &'a str) -> Option<Guard<'a>> {
     let mut defs = sites
         .iter()
         .filter(|s| s.kind == Kind::Definition && s.name == name);
-    let helper = defs.next()?;
-    if defs.next().is_some() || helper.end - helper.start >= MAX_REPAIR_FUNCTION_LINES {
-        return None;
-    }
-    let callee = helper.syntax_node(&tree)?;
-    if caller.parent()?.kind() != "translation_unit"
+    let (citation, code, callee) = if let Some(helper) = defs.next() {
+        if defs.next().is_some() {
+            return None;
+        }
+        (None, raw, helper.syntax_node(&tree)?)
+    } else {
+        let (target, code, node) = external(name, line)?;
+        (Some(target), code, node)
+    };
+    if callee.end_position().row - callee.start_position().row >= MAX_REPAIR_FUNCTION_LINES
+        || caller.parent()?.kind() != "translation_unit"
         || callee.parent()?.kind() != "translation_unit"
     {
         return None;
@@ -140,29 +215,37 @@ fn guard<'a>(source: &Source, raw: &'a str) -> Option<Guard<'a>> {
     for (param, arg) in params.into_iter().zip(args) {
         let formal = param.child_by_field_name("declarator")?;
         let (pos, actual) = argument_paths::forwarded_parameter(caller, arg, raw)?;
-        let ty = |p: Node<'_>| Some(&raw[p.child_by_field_name("type")?.byte_range()]);
+        let caller_param = *caller_params.get(pos)?;
         if formal.kind() != "identifier"
             || arg.kind() != "identifier"
-            || ty(param)? != ty(*caller_params.get(pos)?)?
-            || origins.insert(&raw[formal.byte_range()], actual).is_some()
+            || code[param.child_by_field_name("type")?.byte_range()]
+                != raw[caller_param.child_by_field_name("type")?.byte_range()]
+            || origins.insert(&code[formal.byte_range()], actual).is_some()
         {
             return None;
         }
     }
-    let (comparison, conditional) = result_comparison(callee, raw)?;
+    let (comparison, conditional) = result_comparison(callee, code)?;
     let origin = |key| {
         origins
-            .get(&raw[comparison.child_by_field_name(key)?.byte_range()])
+            .get(&code[comparison.child_by_field_name(key)?.byte_range()])
             .map(String::as_str)
     };
     let (a, b) = (origin("left")?, origin("right")?);
-    let op = &raw[comparison.child_by_field_name("operator")?.byte_range()];
+    let op = &code[comparison.child_by_field_name("operator")?.byte_range()];
     let at = comparison.start_position().row + 1;
+    if citation
+        .as_ref()
+        .is_some_and(|s| at < s.start || comparison.end_position().row + 1 > s.end)
+    {
+        return None;
+    }
     (a != b).then(|| Guard {
+        path: citation.as_ref().unwrap_or(source).path.clone(),
         name,
         line,
         a: a.to_owned(),
-        op,
+        op: op.to_owned(),
         b: b.to_owned(),
         at,
         conditional,
@@ -210,6 +293,13 @@ fn result_comparison<'a>(function: Node<'a>, raw: &str) -> Option<(Node<'a>, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn conflict<'a>(
+        source: &Source,
+        text: &str,
+        load: impl FnOnce() -> Option<&'a str>,
+    ) -> Option<String> {
+        check(source, text, load, |_, _| None)
+    }
     const RAW: &str = "static int within(int x,int y) {\n if(x<0) return 0;\n return x<=y;\n}\nint admit(int cap,int size) {\n if (!within(size,cap)) return 0;\n return 1;\n}";
     const CLAIM: &str = "观察返回值；该路径未检查 size 是否小于等于 cap，该判断交由 within";
     fn source() -> Source {
@@ -297,5 +387,100 @@ mod tests {
             .map(|(field, _)| field)
             .collect::<Vec<_>>();
         assert_eq!(invalid, ["coverage.contrast.observe"]);
+    }
+    #[test]
+    fn cross_file_guard_requires_a_unique_compatible_pinned_and_cited_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let helper = "int within(int amount, int limit) {\n return amount <= limit;\n}";
+        let caller =
+            "int admit(int cap, int size) {\n if (!within(size,cap)) return 0;\n return 1;\n}";
+        let decl = "extern int within(int, int);";
+        for (path, code) in [
+            ("limits.c", helper.to_owned()),
+            ("local.h", format!("static inline {helper}")),
+            ("private.c", format!("static {helper}")),
+            ("wrong.c", helper.replace("int amount", "bool amount")),
+            ("caller.c", format!("{decl}\n{caller}")),
+            ("include.c", format!("#include \"local.h\"\n{caller}")),
+            ("late.c", format!("\n{caller}\n#include \"local.h\"")),
+            ("unknown.c", format!("\n{caller}")),
+            ("other.c", format!("{decl}\n{caller}\n{helper}")),
+            (
+                "swap.c",
+                format!("{decl}\n{}", caller.replace("size,cap", "cap,size")),
+            ),
+            ("bad.c", format!("extern int within(int);\n{caller}")),
+        ] {
+            std::fs::write(cwd.join(path), code).unwrap();
+        }
+        git(cwd, &["add", "."]).unwrap();
+        let revision = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        // Rechecking a stored outline must ignore both working tree changes.
+        std::fs::write(cwd.join("limits.c"), helper.replace("<=", ">")).unwrap();
+        std::fs::write(cwd.join("caller.c"), "").unwrap();
+        let verify = |from: &str,
+                      to: &str,
+                      end: Option<usize>,
+                      call_line: usize,
+                      duplicate: bool| {
+            let file = |path: &str| json!({"result":{"definitions":[{"path":path,"symbol":"within","start":1,"end":3}]}});
+            let mut survey:Survey = serde_json::from_value(json!({"revision":revision.trim(),"topic":"test","format":"md","files":{(to):file(to)}})).unwrap();
+            if duplicate {
+                survey.files.insert("other.c".into(), file("other.c"));
+            }
+            survey.files.insert(
+                from.to_owned(),
+                json!({"result":{"definitions":[
+                    {"path":from,"symbol":"admit","start":2,"end":5,"calls":[[call_line,"within"]]}
+                ]}}),
+            );
+            let article: Article = serde_json::from_value(
+                json!({"key":"entry","title":"入口","question":"何时允许？",
+                "source":{"path":from,"symbol":"admit","start":2,"end":5},
+                "supporting_sources":end.map(|n| vec![json!({"path":to,"symbol":"within","start":1,"end":n})]).unwrap_or_default(),
+                "coverage":{"stages":["state"],"condition":"给定参数","observe":CLAIM}}),
+            )
+            .unwrap();
+            experiment_reference_error(
+                &survey,
+                &indexed_definitions(&survey),
+                &article,
+                "coverage.observe",
+                CLAIM,
+                &mut ReferenceLines::new(Some(cwd)),
+            )
+        };
+        let reason = verify("caller.c", "limits.c", Some(3), 3, false).unwrap();
+        assert!(
+            reason.contains("caller.c:3")
+                && reason.contains("limits.c:2")
+                && reason.contains("size <= cap"),
+            "{reason}"
+        );
+        assert_eq!(
+            verify("caller.c", "limits.c", None, 3, false).as_deref(),
+            Some(reason.as_str())
+        );
+        assert!(verify("caller.c", "limits.c", None, 4, false).is_none());
+        assert!(verify("caller.c", "limits.c", None, 3, true).is_none());
+        assert!(verify("include.c", "local.h", Some(2), 3, false).is_some());
+        for (from, to) in [
+            ("caller.c", "private.c"),
+            ("caller.c", "wrong.c"),
+            ("caller.c", "local.h"),
+            ("unknown.c", "limits.c"),
+            ("late.c", "local.h"),
+            ("swap.c", "limits.c"),
+            ("bad.c", "limits.c"),
+        ] {
+            assert!(
+                verify(from, to, Some(3), 3, false).is_none(),
+                "{from} -> {to}"
+            );
+        }
+        assert!(verify("caller.c", "limits.c", Some(1), 3, false).is_none());
+        assert!(verify("caller.c", "limits.c", Some(3), 3, true).is_none());
     }
 }
