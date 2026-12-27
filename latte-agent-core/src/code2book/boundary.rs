@@ -32,6 +32,8 @@ pub(super) struct Cases {
     symbol: String,
     parameters: Vec<String>,
     predictions: [Prediction; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parameter_comparison: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +59,72 @@ impl std::fmt::Display for Literal {
 }
 
 impl Cases {
+    fn direct(&self, condition: &str) -> Option<&Prediction> {
+        let direct = condition
+            .strip_prefix("调用")
+            .unwrap_or(condition)
+            .trim_start();
+        let (call, tail) = direct.split_once(')')?;
+        if tail.contains(['(', ')'])
+            || !(tail.is_empty() || tail.trim_start().starts_with(['，', ',', '。', '；']))
+        {
+            return None;
+        }
+        let (name, args) = call.split_once('(')?;
+        if name.trim_end() != self.symbol {
+            return None;
+        }
+        self.predictions.iter().find(|p| {
+            args.split(',')
+                .map(str::trim)
+                .eq(p.arguments.iter().map(ToString::to_string))
+        })
+    }
+
+    // Only a closed relation can choose an invented teaching input.
+    // Extra constraints, negations, and explicit numbers stay with the author.
+    fn for_relation(&self, condition: &str) -> Option<&Prediction> {
+        self.parameter_comparison.as_ref()?;
+        let [first, second] = self.parameters.as_slice() else {
+            return None;
+        };
+        let condition = condition.trim_end_matches('。').trim_end();
+        let body = condition
+            .strip_suffix(&self.symbol)
+            .and_then(|s| s.trim_end().strip_suffix("调用"))
+            .unwrap_or(condition)
+            .trim_end();
+        let body = ["构造", "选择", "取", "令", "使"]
+            .iter()
+            .find_map(|p| body.strip_prefix(p))
+            .unwrap_or(body)
+            .trim_start();
+        let body = ["的两数组合", "的一组实参", "的实参", "的输入"]
+            .iter()
+            .find_map(|p| body.strip_suffix(p))
+            .unwrap_or(body)
+            .trim_end();
+        for (lhs, rhs, i, j) in [(first, second, 0, 1), (second, first, 1, 0)] {
+            let Some(op) = body.strip_prefix(lhs).and_then(|s| s.strip_suffix(rhs)) else {
+                continue;
+            };
+            let mut candidates = self.predictions.iter().filter(|p| {
+                let number = |index: usize| match p.arguments.get(index)? {
+                    Literal::Integer(n) => i32::try_from(n.as_i64()?).ok(),
+                    _ => None,
+                };
+                number(i)
+                    .zip(number(j))
+                    .and_then(|(a, b)| call_facts::relation(a, op.trim(), b))
+                    == Some(true)
+            });
+            if let Some(selected) = candidates.next() {
+                return candidates.next().is_none().then_some(selected);
+            }
+        }
+        None
+    }
+
     fn call(&self, prediction: &Prediction) -> String {
         let args = prediction
             .arguments
@@ -138,26 +206,19 @@ pub(super) fn primary(m: &Material) -> Option<Primary<'_>> {
     }
     let cases = m.boundary_cases.as_ref()?;
     let condition = c.condition.trim();
-    let direct = condition
-        .strip_prefix("调用")
-        .unwrap_or(condition)
-        .trim_start();
-    let (call, tail) = direct.split_once(')')?;
-    if tail.contains(['(', ')'])
-        || !(tail.is_empty() || tail.trim_start().starts_with(['，', ',', '。', '；']))
-    {
-        return None;
+    let selected = cases
+        .direct(condition)
+        .or_else(|| cases.for_relation(condition))?;
+    let mut input = format!("调用函数 {}", cases.call(selected));
+    if cases.parameter_comparison.is_some() {
+        let bindings = cases
+            .parameters
+            .iter()
+            .zip(&selected.arguments)
+            .map(|(name, value)| format!("{name} 为 {value}"))
+            .collect::<Vec<_>>();
+        input.push_str(&format!("，其中 {}", bindings.join("，")));
     }
-    let (name, args) = call.split_once('(')?;
-    if name.trim_end() != cases.symbol {
-        return None;
-    }
-    let selected = cases.predictions.iter().find(|p| {
-        args.split(',')
-            .map(str::trim)
-            .eq(p.arguments.iter().map(ToString::to_string))
-    })?;
-    let input = format!("调用函数 {}", cases.call(selected));
     call_facts::check_input(m, &input).ok()?;
     Some(Primary {
         input,
@@ -241,6 +302,7 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
         _ => return None,
     };
     let mut numeric = None;
+    let mut second = None;
     let mut flag = None;
     let mut names = Vec::new();
     for p in params {
@@ -258,13 +320,17 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
                 flag = Some(name)
             }
             _ if numeric.is_none() => {
-                numeric = Some((name, if rust { bounds(ty)? } else { c_bounds(ty)? }))
+                numeric = Some((name, if rust { bounds(ty)? } else { c_bounds(ty)? }, ty))
             }
+            _ if second.is_none() && numeric.as_ref()?.2 == ty => second = Some(name),
             _ => return None,
         }
         names.push(name);
     }
-    let (param, (min, max)) = numeric?;
+    let (param, (min, max), _) = numeric?;
+    if second.is_some() && flag.is_some() {
+        return None;
+    }
     let body = argument_paths::children(function.child_by_field_name("body")?)?;
     let [tail] = body.as_slice() else { return None };
     let mut expr = if rust {
@@ -312,7 +378,14 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
     } else {
         return None;
     };
-    let k = if rust {
+    // Keep the second argument at 1. Its neighbours 0 and 2 are
+    // representable in every supported integer type, including unsigned.
+    let k = if let Some(other) = second {
+        if literal.kind() != "identifier" || text(literal) != other {
+            return None;
+        }
+        1
+    } else if rust {
         if !matches!(literal.kind(), "integer_literal" | "unary_expression") {
             return None;
         }
@@ -333,7 +406,8 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
     if !(min..=max).contains(&k) {
         return None;
     }
-    let (hi, above) = match (op(expr)?, reverse) {
+    let operator = op(expr)?;
+    let (hi, above) = match (operator, reverse) {
         (">", false) | ("<", true) => (k + 1, true),
         (">=", false) | ("<=", true) => (k, true),
         ("<", false) | (">", true) => (k, false),
@@ -357,6 +431,8 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
             .map(|name| {
                 if *name == param {
                     Literal::Integer(number.clone())
+                } else if second.is_some() {
+                    Literal::Integer(1.into())
                 } else {
                     truth(enabled, lang != "c")
                 }
@@ -371,6 +447,7 @@ pub(super) fn derive(article: &Article, function: Node<'_>, raw: &str) -> Option
         line: expr.start_position().row + 1,
         symbol: source.symbol.clone(),
         predictions: [prediction(hi - 1, !above)?, prediction(hi, above)?],
+        parameter_comparison: second.map(|_| format!("{} {operator} {}", text(left), text(right))),
         parameters: names.into_iter().map(str::to_owned).collect(),
     })
 }
@@ -488,7 +565,7 @@ mod tests {
         m.source_path = "lib.rs".into();
         m.symbol = "gate".into();
         m.code = vec![raw.into()];
-        m.boundary_cases = Some(cases);
+        m.boundary_cases = Some(Box::new(cases));
         d.example_input = named.into();
         d.introduction = named.into();
         for out in [render_article(&m, &d).0, render_article(&m, &d).1] {
@@ -514,7 +591,7 @@ mod tests {
         m.start_line = 1;
         m.code = vec![raw.into()];
         m.coverage = article().coverage;
-        m.boundary_cases = native("gate.cpp", raw);
+        m.boundary_cases = native("gate.cpp", raw).map(Box::new);
         for condition in [
             "不要调用 gate(true,11)",
             "gate(false,11)",
@@ -568,6 +645,81 @@ mod tests {
         let mut cases = None;
         local_facts::with_definition(&m, raw, |f, _, _| cases = derive(&a, f, raw));
         cases
+    }
+
+    #[test]
+    fn integer_pairs_keep_signature_order_and_language_result_types() {
+        for (path, raw, want) in [
+            (
+                "gate.c",
+                "int gate(int used,int cap){return used<=cap;}",
+                "gate(1, 1) 应返回 1，gate(2, 1) 应返回 0",
+            ),
+            (
+                "gate.cpp",
+                "bool gate(unsigned n,unsigned min){return min <= n;}",
+                "gate(0, 1) 应返回 false，gate(1, 1) 应返回 true",
+            ),
+            (
+                "lib.rs",
+                "fn gate(x:u8,y:u8)->bool { y > x }",
+                "gate(0, 1) 应返回 true，gate(1, 1) 应返回 false",
+            ),
+            (
+                "gate.c",
+                "int gate(int x,int y){return x > y;}",
+                "gate(1, 1) 应返回 0，gate(2, 1) 应返回 1",
+            ),
+        ] {
+            let cases = native(path, raw).unwrap_or_else(|| panic!("{raw}"));
+            assert!(cases.note().contains(want), "{}", cases.note());
+        }
+        for raw in [
+            "int gate(int a,unsigned b){return a<b;}",
+            "int gate(int a,int b){return a<5;}",
+            "int gate(int a,int b){return a<a;}",
+            "int gate(int a,int b){return a+1<b;}",
+            "int gate(int a,int b,int c){return a<b;}",
+        ] {
+            assert!(native("gate.c", raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn closed_relation_selects_a_unique_positional_call_and_never_guesses_extra_constraints() {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.symbol = "gate".into();
+        m.coverage = article().coverage;
+        let cases = native("gate.c", "int gate(int size,int max){return size<=max;}").unwrap();
+        m.boundary_cases = Some(serde_json::from_value(json!(cases)).unwrap());
+        for (condition, call, result) in [
+            (
+                "构造 size 小于等于 max 的两数组合调用 gate",
+                "gate(1, 1)",
+                "1",
+            ),
+            ("max < size", "gate(2, 1)", "0"),
+            ("选择 size > max 的输入", "gate(2, 1)", "0"),
+            ("调用 gate(2,1)", "gate(2, 1)", "0"),
+        ] {
+            m.coverage.as_mut().unwrap().condition = condition.into();
+            let selected = primary(&m).unwrap();
+            assert!(selected.input.starts_with(&format!("调用函数 {call}，")));
+            assert!(!selected.input.contains('='));
+            assert_eq!(selected.result, format!("函数的预期返回值为 {result}"));
+        }
+        for condition in [
+            "不满足 size <= max",
+            "size <= max 且 max = 9",
+            "size < max",
+            "size >= max",
+            "size > max 调用 other",
+            "gate(size=2,max=1)",
+            "gate(8,9)",
+        ] {
+            m.coverage.as_mut().unwrap().condition = condition.into();
+            assert!(primary(&m).is_none(), "{condition}");
+        }
     }
 
     #[test]

@@ -3707,7 +3707,7 @@ struct Material {
     #[serde(default, skip_serializing)]
     branch_prediction: Option<worked_example::Proof>,
     #[serde(default, skip_serializing)]
-    boundary_cases: Option<boundary::Cases>,
+    boundary_cases: Option<Box<boundary::Cases>>,
     // Rebuilt from pinned syntax and included in the write policy, not the
     // historical material digest.
     #[serde(default, skip_serializing)]
@@ -6349,7 +6349,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
             shared = shared_statements::collect(&book.outline, article, function, &raw);
         }
     }).unwrap_or_default();
-    m.boundary_cases = boundary_cases;
+    m.boundary_cases = boundary_cases.map(Box::new);
     m.entry_writes = entry_writes;
     m.shared_returns = shared.returns;
     m.shared_writes = shared.writes;

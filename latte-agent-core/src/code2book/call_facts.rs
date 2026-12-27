@@ -221,7 +221,7 @@ pub(super) fn enclosing_signature(cwd: &Path, m: &Material) -> Option<Value> {
     signature(&raw, &m.symbol, m.start_line, m.code.len())
 }
 
-fn signature(raw: &str, symbol: &str, first: usize, count: usize) -> Option<Value> {
+pub(super) fn signature(raw: &str, symbol: &str, first: usize, count: usize) -> Option<Value> {
     let sites = symbols::index("c", raw).ok()?;
     let last = first.checked_add(count.checked_sub(1)?)?;
     let mut matching = sites.iter().filter(|s| {
@@ -318,6 +318,18 @@ pub(super) fn writer_context(m: &Material) -> BTreeMap<&'static str, Value> {
     facts
 }
 
+pub(super) fn relation(a: i32, op: &str, b: i32) -> Option<bool> {
+    Some(match op {
+        "大于" | ">" => a > b,
+        "小于" | "<" => a < b,
+        "大于等于" | ">=" | "≥" => a >= b,
+        "小于等于" | "<=" | "≤" => a <= b,
+        "等于" | "==" => a == b,
+        "不等于" | "!=" => a != b,
+        _ => return None,
+    })
+}
+
 // A named example can contradict its own literals even when a lesson
 // covers only a branch and has no fixed caller. Do not infer values from
 // source, other examples, arbitrary expressions or hypothetical questions.
@@ -351,14 +363,8 @@ fn check_literal_relation(symbol: &str, input: &str) -> Result<(), String> {
     let (Some(a), Some(b)) = (values.get(left), values.get(right)) else {
         return Ok(());
     };
-    let valid = match op {
-        "大于" | ">" => a > b,
-        "小于" | "<" => a < b,
-        "大于等于" | ">=" | "≥" => a >= b,
-        "小于等于" | "<=" | "≤" => a <= b,
-        "等于" | "==" => a == b,
-        "不等于" | "!=" => a != b,
-        _ => return Ok(()),
+    let Some(valid) = relation(*a, op, *b) else {
+        return Ok(());
     };
     if !valid {
         return Err(format!("example_input 中 {left}={a}、{right}={b} 与「{left} {op} {right}」矛盾，请按主例条件核对实参。"));
@@ -388,7 +394,11 @@ pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
     // part of a formula, a comparison or a nested call.
     for field in input.split(['，', '、', '：', ':', '；', ';', '。', '\n']) {
         let field = field.trim();
-        let invocation = field.strip_prefix("调用").unwrap_or(field).trim();
+        let invocation = field
+            .strip_prefix("调用函数")
+            .or_else(|| field.strip_prefix("调用"))
+            .unwrap_or(field)
+            .trim();
         if let Some(args) = invocation
             .strip_prefix(&m.symbol)
             .and_then(|s| s.trim().strip_prefix('('))
@@ -533,6 +543,7 @@ mod tests {
         for bad in [
             "手工教学推演输入：count=6、price=10。",
             "主例子：调用 total(6, 10)",
+            "调用函数 total(6, 10)，其中 count 为 6，price 为 10",
             "count=6, price = 10",
             "total(6,10)",
         ] {

@@ -105,7 +105,18 @@ pub(super) fn collect(
             let Ok(code) = excerpt_from_text(text, &span) else {
                 continue;
             };
-            let row = json!({"article":prior.key,"source":span,"code":code,"callee":source.symbol});
+            let mut row =
+                json!({"article":prior.key,"source":span,"code":code,"callee":source.symbol});
+            // Caller parameters and outgoing arguments may be in opposite orders.
+            // Keep the declaration only when it belongs to the cited window.
+            if lang == "c" && prior.source.start == definition.start {
+                if let Some(mut signature) =
+                    call_facts::signature(text, &prior.source.symbol, start, end - start + 1)
+                {
+                    signature.as_object_mut()?.remove("preceding_local");
+                    row["caller_signature"] = signature;
+                }
+            }
             let Some(left) = budget.checked_sub(compact(&row).ok()?.len() + 1) else {
                 continue;
             };
@@ -174,6 +185,7 @@ mod tests {
         let rows = check(body).unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 2);
         assert_eq!(rows[1]["source"]["path"], "run.c");
+        assert_eq!(rows[1]["caller_signature"]["declaration"], "int run(void)");
         assert_eq!(rows[1]["code"], json!([" return gate(2);"]));
         for other in [
             body.replace("extern int gate(int);", ""),
