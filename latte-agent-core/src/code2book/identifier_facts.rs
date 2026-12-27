@@ -3,7 +3,13 @@
 use super::*;
 mod calls;
 mod result_flow;
-pub(super) use calls::{check_polish_advice, verified_counts, correct_call_number, line_conflict, note_call_conflict, position_conflict};
+pub(super) use calls::restore_headers;
+pub(super) use calls::{check_polish_advice, verified_counts, line_conflict, note_call_conflict, position_conflict};
+
+pub(super) fn correct_source_citations(m: &Material, text: &mut String) -> bool {
+    let restored = restore_headers(m, text);
+    calls::correct_call_number(m, text) || restored
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Index {
@@ -70,8 +76,10 @@ impl Index {
         index
             .known
             .extend(tokens(&raw).filter(|s| !s.is_ascii()).map(str::to_owned));
+        index.calls.supporting_headers(m);
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
+            index.calls.record_header(node, &raw, m.start_line);
             if node.kind() == "call_expression" {
                 index.calls.record(node, &raw, m.start_line);
             }

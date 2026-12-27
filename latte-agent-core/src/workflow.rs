@@ -16492,7 +16492,7 @@ async fn run_workflow_serial(
                         keyed.insert("article_draft".into(), draft);
                         let _ = ctx.event_tx.send(ChatEvent::Status {
                             message: if corrected {
-                                "已按固定源码修正调用相关数字，继续校验和复审"
+                                "已按固定版本源码修正正文引用，继续校验和复审"
                             } else {
                                 "已复用旧版正文草稿，继续新版校验和审阅"
                             }.into(),

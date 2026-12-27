@@ -1183,6 +1183,7 @@ impl Repair {
                     Value::String(text),
                 ) => {
                     let mut text = article_batches::paragraph(text);
+                    identifier_facts::restore_headers(&self.material, &mut text);
                     if self.before[&target].as_str() != Some(text.as_str()) {
                         calculation_steps::context::qualify_output(&self.material, &target, &mut text);
                     }

@@ -237,7 +237,7 @@ fn advisory_count_conflict(m: &Material, text: &str) -> Option<String> {
 
 // Compare complete C tokens. Removing whitespace from raw source would
 // also change literals and merge operators such as "+ +" into "++".
-fn call_tokens(raw: &str) -> Option<Vec<&str>> {
+pub(super) fn call_tokens(raw: &str) -> Option<Vec<&str>> {
     let source = format!("{raw};");
     let tree = return_facts::parse_c(&source)?;
     let root = tree.root_node();
@@ -269,6 +269,9 @@ fn call_tokens(raw: &str) -> Option<Vec<&str>> {
 // location makes the entire suggestion unsuitable for automatic execution.
 // Out-of-window citations cannot authorize an edit to the main excerpt.
 pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Result<(), String> {
+    if let Some(reason) = conditions::conflict(m, text) {
+        return Err(reason);
+    }
     if let Some(reason) = advisory_count_conflict(m, text) {
         return Err(format!("{reason} 请人工核对建议。"));
     }
@@ -301,6 +304,14 @@ pub(in crate::code2book) fn check_advisory_sites(m: &Material, text: &str) -> Re
             return Err(format!(
                 "建议引用的第 {start} 至 {end} 行 {name} 调用不在主引文范围内，请人工核对"
             ));
+        }
+        // A control header is not a call. Require an actual indexed
+        // header before accepting it through the inline citation path.
+        if matches!(name, "if" | "while" | "switch") {
+            if start == end && conditions::confirmed(m, start, name, quoted) {
+                continue;
+            }
+            return Err(format!("无法确认第 {start} 行的 {name} 条件，请人工核对"));
         }
         let calls = &m.identifiers.get_or_init(|| Index::build(m)).calls.direct;
         let raw = source.get_or_init(|| m.code.join("\n"));

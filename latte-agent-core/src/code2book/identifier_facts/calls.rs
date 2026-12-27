@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct ByLine {
     single: BTreeMap<usize, BTreeMap<String, BTreeSet<String>>>,
     direct: Vec<DirectCall>,
+    headers: BTreeMap<usize, Vec<conditions::Header>>,
 }
 
 #[derive(Debug)]
@@ -171,6 +172,8 @@ fn output_conflict(m: &Material, call: &DirectCall, sentence: &str) -> Option<St
     None
 }
 
+mod conditions;
+pub(in crate::code2book) use conditions::restore_headers;
 mod numbers;
 mod site_counts;
 pub(in crate::code2book) use numbers::{correct_call_number, line_conflict};
@@ -186,7 +189,8 @@ pub(in crate::code2book) fn position_conflict(
     line: Option<usize>,
     text: &str,
 ) -> Option<String> {
-    site_counts::conflict(m, text)
+    conditions::conflict(m, text)
+        .or_else(|| site_counts::conflict(m, text))
         .or_else(|| argument_issue(m, term, line, text).map(|issue| issue.reason))
 }
 

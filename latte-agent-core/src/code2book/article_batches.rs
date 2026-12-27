@@ -498,7 +498,7 @@ fn signatures_for(
 
 // Keep the normal repair authorization checks. Only a single writable
 // prose field can skip the writer, and only after full revalidation.
-fn corrected_call_number(draft: &Draft, m: &Material, failure: &article_repair::Failure) -> Option<String> {
+fn corrected_source_citations(draft: &Draft, m: &Material, failure: &article_repair::Failure) -> Option<String> {
     let field = failure.single_field()?;
     let mut next = draft.clone();
     let text = match field {
@@ -508,7 +508,7 @@ fn corrected_call_number(draft: &Draft, m: &Material, failure: &article_repair::
         "example_reason" => &mut next.example_reason,
         _ => return None,
     };
-    identifier_facts::correct_call_number(m, text).then_some(())?;
+    identifier_facts::correct_source_citations(m, text).then_some(())?;
     polish::check_change(draft, &next, field).ok()?;
     article_contract::check_submission(&next, m).ok()?;
     compact(&next).ok()
@@ -550,7 +550,7 @@ pub(super) fn review_seed(
             }
             let mut patch = failure.published_repair(loaded, &draft)?;
             if restored.is_none() {
-                if let Some(raw) = corrected_call_number(&draft, &m, &failure) {
+                if let Some(raw) = corrected_source_citations(&draft, &m, &failure) {
                     return Some(migration::Seed::Corrected(raw));
                 }
             }
@@ -943,7 +943,7 @@ impl Batch {
     fn finish_body(&self, mut body: Body) -> Result<Output, Rejection> {
         if self.sentence.is_none() {
             identifier_facts::bind_glossary(&self.material, &mut body.terms);
-            identifier_facts::correct_call_number(&self.material, &mut body.explanation);
+            identifier_facts::correct_source_citations(&self.material, &mut body.explanation);
         }
         GeneratedTerms::bind(&self.material, &mut body.terms);
         calculation_steps::context::qualify_output(&self.material, "explanation", &mut body.explanation);
@@ -1042,10 +1042,10 @@ impl Batch {
             if self.sentence.is_none() {
                 identifier_facts::bind_glossary(&self.material, &mut draft.terms);
                 if self.body.is_none() {
-                    identifier_facts::correct_call_number(&self.material, &mut draft.explanation);
+                    identifier_facts::correct_source_citations(&self.material, &mut draft.explanation);
                 }
-                identifier_facts::correct_call_number(&self.material, &mut draft.introduction);
-                identifier_facts::correct_call_number(&self.material, &mut draft.recap);
+                identifier_facts::correct_source_citations(&self.material, &mut draft.introduction);
+                identifier_facts::correct_source_citations(&self.material, &mut draft.recap);
             }
             GeneratedTerms::bind(&self.material, &mut draft.terms);
             calculation_steps::context::qualify_output(&self.material, "explanation", &mut draft.explanation);
@@ -1075,7 +1075,7 @@ impl Batch {
         let mut next = self.clone();
         if self.pending().is_empty() {
             let mut example: Example = decode(raw)?;
-            identifier_facts::correct_call_number(&self.material, &mut example.example_reason);
+            identifier_facts::correct_source_citations(&self.material, &mut example.example_reason);
             self.validate_example(&example)?;
             next.example = Some(example);
         } else {
