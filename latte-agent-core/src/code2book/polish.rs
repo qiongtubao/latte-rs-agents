@@ -492,6 +492,58 @@ pub(crate) fn prepare(
     ))
 }
 
+// A structured glossary suggestion addresses a literal substring. Keep
+// its surroundings from the verified publication through retries and replay.
+pub(super) struct TermEdit {
+    prefix: String,
+    suffix: String,
+    inline: bool,
+}
+
+impl TermEdit {
+    pub(super) fn locate(original: &Draft, key: &str, suggestion: &str) -> Result<Option<Self>, String> {
+        let Some(term) = key.strip_prefix("terms.") else { return Ok(None) };
+        let Some(body) = suggestion.strip_prefix(key).and_then(|s| s.strip_prefix("：原文「")) else {
+            return Ok(None);
+        };
+        let (quote, _) = body.split_once('」').ok_or("词条引用缺少结束标记")?;
+        let text = original.terms.get(term).ok_or("找不到原词条")?;
+        if quote.is_empty() || text.find(quote) != text.rfind(quote) {
+            return Err("词条引用没有唯一位置".into());
+        }
+        let (prefix, suffix) = text.split_once(quote).ok_or("词条引用已失效")?;
+        let inline = (!prefix.is_empty() || !suffix.is_empty())
+            && !quote.contains(['；', ';', '。', '！', '？']);
+        Ok(Some(Self { prefix: prefix.into(), suffix: suffix.into(), inline }))
+    }
+
+    pub(super) fn fragment<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.strip_prefix(&self.prefix)?.strip_suffix(&self.suffix)
+    }
+
+    pub(super) fn instruction(&self) -> &'static str {
+        if self.inline {
+            "只提交选中短语的替换字符串，不另起分句，不附加句末标点。前后文由引擎保留。"
+        } else {
+            "本次词条润色只提交待修片段的替换字符串，前后文由引擎保留，不能删除或改名。"
+        }
+    }
+
+    pub(super) fn apply(&self, value: &Value) -> Result<String, String> {
+        let text = value.as_str().ok_or("词条润色只接受替换文本")?;
+        if self.inline && text.contains(['；', ';', '。', '！', '？']) {
+            return Err(self.instruction().into());
+        }
+        if text.trim().is_empty()
+            || (self.prefix.chars().count() >= 4 && text.starts_with(&self.prefix))
+            || (self.suffix.chars().count() >= 4 && text.ends_with(&self.suffix))
+        {
+            return Err("只提交选中片段的新文本，不要重复词条前后文".into());
+        }
+        Ok(format!("{}{text}{}", self.prefix, self.suffix))
+    }
+}
+
 // Reconstruct the scope at check and publish, including after a retry
 // or checkpoint resume where the original patch object may be gone.
 pub(super) fn check_selected(
@@ -502,6 +554,12 @@ pub(super) fn check_selected(
     suggestion: &str,
 ) -> Result<(), String> {
     check_change(before, after, key)?;
+    if let Some(edit) = TermEdit::locate(before, key, suggestion)? {
+        let current = json!(after);
+        let text = article_repair::field(&current, key).as_str().ok_or("词条缺失")?;
+        let value = edit.fragment(text).ok_or("润色超出选定词条片段，已保留原稿")?;
+        edit.apply(&json!(value))?;
+    }
     let facts = |draft: &Draft| {
         let snapshot = json!(draft);
         let text = article_repair::field(&snapshot, key)
@@ -907,6 +965,42 @@ mod tests {
             after.explanation = changed.into();
             assert!(check_selected(&m, &before, &after, "explanation", good).is_err());
         }
+    }
+
+    #[test]
+    fn glossary_polish_assembles_only_the_quoted_fragment_and_checks_rework() {
+        let mut original = draft();
+        let key = "terms.send.mode";
+        let advice = "terms.send.mode：原文「使用上面的队列」 说明队列用途";
+        let text = "入口处使用上面的队列，失败时返回错误。";
+        original.terms.insert("send.mode".into(), text.into());
+        let prepare = |d: &Draft| {
+            let mut vars = article_repair::tests::fixture();
+            vars.insert("article_draft".into(), compact(d).unwrap());
+            let mut repair = article_repair::Repair::prepare(
+                &vars, &format!("TARGETS: {}", json!([key])),
+            ).unwrap().unwrap();
+            repair.anchor_polish(&original, key, advice)?;
+            Ok::<_, String>(repair)
+        };
+        let repair = prepare(&original).unwrap();
+        let patch = |value: Value| json!({
+            "base":repair.binding().base,"changes":[{"target":key,"value":value}]
+        }).to_string();
+        let mut after: Draft = decode(&repair.apply(&patch(json!("使用消息队列"))).unwrap()).unwrap();
+        assert_eq!(after.terms["send.mode"], "入口处使用消息队列，失败时返回错误。");
+        let m = Material::deserialize(&payload()).unwrap();
+        assert!(check_selected(&m, &original, &after, key, advice).is_ok());
+        assert!(prepare(&after).is_ok());
+        for v in [
+            Value::Null, json!(""), json!(text), json!("使用消息队列；遇到失败返回错误"),
+            json!("使用消息队列。"), json!({"name":"改名","meaning":"更换名称"}),
+        ] {
+            assert!(repair.apply(&patch(v)).is_err());
+        }
+        after.terms.insert("send.mode".into(), "改了开头使用消息队列，失败时返回错误。".into());
+        assert!(prepare(&after).is_err());
+        assert!(check_selected(&m, &original, &after, key, advice).is_err());
     }
 
     #[test]

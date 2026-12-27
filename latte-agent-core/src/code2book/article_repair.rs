@@ -600,7 +600,9 @@ pub(crate) struct Repair {
     pub(super) dispatches: Vec<review_calls::dispatch::Dispatch>,
     pub(super) restored_evidence: Option<String>,
     objections: article_findings::ledger::Ledger,
-    sentence: Option<sentence::Edit>,
+    // Nested workflow futures carry Repair even without a scoped edit.
+    sentence: Option<Box<sentence::Edit>>,
+    term_edit: Option<Box<polish::TermEdit>>,
     // Exact rejected paragraphs in isolation are not enough: a sibling
     // change can resolve a contradiction. Compare the entire draft.
     rejected_drafts: BTreeSet<String>,
@@ -890,6 +892,10 @@ impl ReviewBaseline {
             )?),
             None => None,
         };
+        let term_fragment = match &repair.term_edit {
+            Some(edit) => Some(edit.fragment(field(&current, repair.scope.first()?).as_str()?)?),
+            None => None,
+        };
         let changes = repair
             .scope
             .iter()
@@ -898,6 +904,7 @@ impl ReviewBaseline {
                 value: match &rename {
                     Some((from, to)) if from == key => json!({"name":to,"meaning":new[*to]}),
                     _ if key == "explanation" && replacement.is_some() => json!(replacement),
+                    _ if term_fragment.is_some() => json!(term_fragment),
                     _ => field(&current, key).clone(),
                 },
             })
@@ -1029,7 +1036,7 @@ impl Repair {
             if let Some(edit) = self.before["explanation"].as_str().and_then(|text| {
                 sentence::Edit::unique_failure(text, |sentence| retired.reason(sentence))
             }) {
-                self.sentence = Some(edit);
+                self.sentence = Some(Box::new(edit));
             }
         }
         self.base = publication::sha256(
@@ -1049,6 +1056,14 @@ impl Repair {
         if self.scope != [key] {
             return Err("复审要求修改其他字段，不能扩大本次润色范围".into());
         }
+        if let Some(edit) = polish::TermEdit::locate(original, key, suggestion)? {
+            let current = field(&self.before, key).as_str().ok_or("缺少待润色的词条")?;
+            edit.fragment(current).ok_or("返工稿修改了词条所选范围以外的内容")?;
+            self.base = publication::sha256(
+                format!("polish-term-v1:{}:{suggestion}", self.base).as_bytes()
+            )[..24].to_owned();
+            self.term_edit = Some(Box::new(edit));
+        }
         if key == "explanation" {
             if let Some(edit) = sentence::Edit::advisory(&original.explanation, suggestion) {
                 let current = self.before[key].as_str().ok_or("缺少待润色的讲解")?;
@@ -1057,7 +1072,7 @@ impl Repair {
                 self.base = publication::sha256(
                     format!("polish-sentence-v1:{}:{suggestion}", self.base).as_bytes()
                 )[..24].to_owned();
-                self.sentence = Some(edit);
+                self.sentence = Some(Box::new(edit));
             }
         }
         Ok(())
@@ -1086,7 +1101,8 @@ impl Repair {
             dispatches: Vec::new(),
             restored_evidence: None,
             objections,
-            sentence,
+            sentence: sentence.map(Box::new),
+            term_edit: None,
             rejected_drafts: BTreeSet::new(),
             glossary_upsert: scope.iter().any(|key| key == "terms")
                 && article_findings::addressable(feedback),
@@ -1157,7 +1173,14 @@ impl Repair {
             })
             .collect();
         let context;
-        let mode = if let Some(edit) = &self.sentence {
+        let mode = if let Some(edit) = &self.term_edit {
+            let key = self.scope[0].as_str();
+            let text = field(&self.before, key);
+            context = json!(edit.fragment(text.as_str().unwrap()).unwrap());
+            selected.insert(key, &context);
+            related.insert("term_context".into(), text);
+            edit.instruction()
+        } else if let Some(edit) = &self.sentence {
             context = edit.context(self.before["explanation"].as_str().unwrap());
             selected.insert("explanation", &context["sentence"]);
             related.insert("sentence_context".into(), &context);
@@ -1172,8 +1195,13 @@ impl Repair {
             related.insert("occupied_term_names".to_owned(), &occupied);
         }
         let extra = self.restored_evidence.as_deref().unwrap_or_default();
+        let types = if self.term_edit.is_some() {
+            ""
+        } else {
+            "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，其他字段提交字符串，删除越界行讲解用 null。"
+        };
         format!(
-            "{extra}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {{\"name\":\"新词名\",\"meaning\":\"释义\"}}，其他字段提交字符串，删除越界行讲解用 null。仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{extra}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
@@ -1284,6 +1312,19 @@ impl Repair {
                 }
                 (_, value) => value,
             };
+            let value = if let Some(edit) = &self.term_edit {
+                match edit.apply(&value) {
+                    Ok(text) => Value::String(text),
+                    Err(message) => {
+                        conflicts.push(Issue {
+                            path: format!("/changes/{index}/value"),
+                            code: "term_fragment".into(),
+                            message,
+                        });
+                        continue;
+                    }
+                }
+            } else { value };
             let value = match (&self.sentence, target.as_str(), value) {
                 (Some(edit), "explanation", Value::String(replacement)) => {
                     let original = self.before["explanation"].as_str().unwrap();
