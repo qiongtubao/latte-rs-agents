@@ -8,7 +8,7 @@ pub(crate) mod evidence;
 mod source_span;
 pub(super) mod catalog;
 pub(crate) mod structured;
-pub(super) use revisions::{stale_targets, unsupported_reopens};
+pub(super) use revisions::{quotes, stale_targets, unsupported_reopens};
 use std::collections::HashMap;
 
 #[derive(Deserialize)]

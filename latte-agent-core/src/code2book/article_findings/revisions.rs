@@ -2,7 +2,7 @@
 //! Restrict this check to a verified patch chain on the same material.
 use super::*;
 
-pub(super) fn quotes(reason: &str) -> impl Iterator<Item = &str> {
+pub(in crate::code2book) fn quotes(reason: &str) -> impl Iterator<Item = &str> {
     static QUOTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"「([^」]+)」|“([^”]+)”|"([^"]+)"|`([^`]+)`"#).unwrap()
     });

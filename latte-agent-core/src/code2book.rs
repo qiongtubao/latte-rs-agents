@@ -7502,16 +7502,19 @@ pub(crate) async fn execute(
             }
             // Capture the verified predecessor under the book lock before replacing it.
             // Failure to recover optional suggestions must not prevent publication.
-            let changed = if let Some((_, field, _)) = &polish_base {
-                Some(vec![field.clone()])
+            let changed = if let Some((before, field, _)) = polish_base {
+                Some((before, vec![field]))
             } else if base != "absent" && !topic.trim().starts_with("--force ") {
                 publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)
-                    .ok().flatten().and_then(|(_, before)| polish::repaired_fields(&before, &draft, &material))
+                    .ok().flatten().and_then(|(_, before)| {
+                        let fields = polish::repaired_fields(&before, &draft, &material)?;
+                        Some((before, fields))
+                    })
             } else {
                 None
             };
             publication::publish(cwd, id, &book, chapter, article, &material, &draft, &inputs, blocks, base)?;
-            let previous = changed.as_deref().map(|fields| (base, fields));
+            let previous = changed.as_ref().map(|(before, fields)| (base, before, fields.as_slice()));
             let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             Ok(format!(

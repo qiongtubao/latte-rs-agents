@@ -159,6 +159,13 @@ impl Proposal {
                 return Err("建议要替换的文字未唯一定位在所引用的原文中，请人工核对".into());
             }
         }
+        // Old sidecars are checked again at selection. An explicit no-op
+        // does not authorize a patch, even when it also mentions an option.
+        if self.suggestion.split(['。', '；', '，', ';', ',', '\n'])
+            .any(|part| matches!(part.trim(), "无需修改" | "无需改动" | "不需要修改"))
+        {
+            return Err("审阅已明确无需修改，保留意见供人工核对".into());
+        }
         if !self.evidence_ids.is_empty() {
             if self
                 .evidence_ids
@@ -279,6 +286,26 @@ pub(super) fn repaired_fields(before: &Draft, after: &Draft, m: &Material) -> Op
     Some(fields)
 }
 
+// A local PASS closes the edited span. Another optional style edit may
+// target an untouched passage, but reopening accepted prose needs manual
+// review. Blocking findings are handled separately before publication.
+fn reopens_change(entry: &Entry, key: &str, before: &Value, current: &Value) -> bool {
+    let (Some(proposal), Some(old), Some(new)) = (
+        entry.proposal.as_ref(),
+        article_repair::field(before, key).as_str(),
+        article_repair::field(current, key).as_str(),
+    ) else {
+        return true;
+    };
+    let quote = proposal.quote.as_str();
+    // validate() already establishes a unique, literal occurrence in new.
+    // A formerly ambiguous quote cannot identify an unchanged passage.
+    !old.contains(quote)
+        || old.find(quote) != old.rfind(quote)
+        || article_findings::quotes(&proposal.suggestion)
+            .any(|text| old.contains(text) && !new.contains(text))
+}
+
 // Called under the publication lock after the article is committed. A
 // missing sidecar cannot invalidate a published page or approve a revision.
 pub(super) fn save(
@@ -286,7 +313,7 @@ pub(super) fn save(
     reference: &str,
     draft: &Draft,
     vars: &HashMap<String, String>,
-    previous: Option<(&str, &[String])>,
+    previous: Option<(&str, &Draft, &[String])>,
 ) -> Result<String, String> {
     let (book, chapter, article) = article_ref(reference)?;
     let path = path(reference)?;
@@ -294,7 +321,7 @@ pub(super) fn save(
     let mut suggestions = notes(vars.get("article_review").ok_or("缺少审阅记录")?);
     // A local review only saw the changed field. Carry forward verified
     // siblings, never a global suggestion or an old authorization token.
-    if let Some((old_base, changed)) = previous {
+    if let Some((old_base, _, changed)) = previous {
         if let Some(saved) = publication::read_regular(cwd, &path)?
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(|v| v["base"] == old_base && v["article"] == reference)
@@ -333,7 +360,15 @@ pub(super) fn save(
         .get("material")
         .and_then(|raw| decode::<Material>(raw).ok());
     let current = json!(draft);
+    let prior = previous.map(|(_, before, changed)| (json!(before), changed));
     for entry in &mut entries {
+        if let (Some((before, changed)), Some(key)) = (&prior, &entry.target) {
+            if changed.contains(key) && reopens_change(entry, key, before, &current) {
+                entry.manual_reason = Some("建议涉及刚通过复审的改动，已保留当前版本，请人工核对".into());
+                entry.target = None;
+                continue;
+            }
+        }
         if let (Some(m), Some(key)) = (&source, &entry.target) {
             let before = article_repair::field(&current, key)
                 .as_str()
@@ -956,6 +991,47 @@ mod tests {
     }
 
     #[test]
+    fn local_pass_keeps_reversals_manual_but_allows_an_untouched_passage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let mut vars = article_repair::tests::fixture();
+        let mut before = draft();
+        before.terms.insert("发送".into(), "这里发送上面的数据。请核对返回值。".into());
+        let mut after = before.clone();
+        after.terms.insert("发送".into(), "这里发送指定数据。请核对返回值。".into());
+        let key = "terms.发送";
+        let note = |quote: &str, suggestion: &str| Note::Scoped(Proposal {
+            target: key.into(),
+            quote: quote.into(),
+            evidence_ids: vec![],
+            suggestion: suggestion.into(),
+        });
+        let notes = [
+            note("发送指定数据", "可以换个说法。"),
+            note("这里发送", "建议恢复“上面的数据”。"),
+            note("请核对返回值", "建议简化这句。"),
+            note("请核对返回值", "现文正确，无需修改。也可以换个说法。"),
+        ];
+        vars.insert("article_draft".into(), compact(&after).unwrap());
+        vars.insert("article_review".into(), attach_notes("VERDICT: PASS".into(), &notes).unwrap());
+        atomic_write(cwd, &published_draft("book", "ch", "lesson"), &compact(&after).unwrap()).unwrap();
+        save(cwd, REF, &after, &vars, Some(("old", &before, &[key.to_owned()]))).unwrap();
+        let saved: Value = decode(&std::fs::read_to_string(cwd.join(path(REF).unwrap())).unwrap()).unwrap();
+        let rows = saved["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+            let pick = selected(cwd, &topic, saved["base"].as_str().unwrap(), &after, &payload());
+            assert_eq!(pick.is_ok(), i == 2, "{row}");
+            assert_eq!(row["target"].is_string(), i == 2);
+        }
+        for row in &rows[..2] {
+            assert!(row["manual_reason"].as_str().unwrap().contains("复审"));
+        }
+        assert!(rows[3]["manual_reason"].as_str().unwrap().contains("无需修改"));
+    }
+
+    #[test]
     fn local_review_reissues_only_unchanged_verified_suggestions() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -982,6 +1058,7 @@ mod tests {
         let mut old = read();
         old["entries"][3]["suggestion"] = json!("answer：变更");
         atomic_write(cwd, &path(REF).unwrap(), &compact(&old).unwrap()).unwrap();
+        let before = article.clone();
         article.explanation = "修改过的内容。".into();
         atomic_write(cwd, &stamp, &compact(&article).unwrap()).unwrap();
         vars.insert("article_draft".into(), compact(&article).unwrap());
@@ -991,7 +1068,7 @@ mod tests {
             REF,
             &article,
             &vars,
-            Some((old["base"].as_str().unwrap(), &["explanation".into()])),
+            Some((old["base"].as_str().unwrap(), &before, &["explanation".into()])),
         )
         .unwrap();
         let new = read();
