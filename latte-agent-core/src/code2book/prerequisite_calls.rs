@@ -114,6 +114,12 @@ pub(super) fn collect(
                     call_facts::signature(text, &prior.source.symbol, start, end - start + 1)
                 {
                     signature.as_object_mut()?.remove("preceding_local");
+                    if let Some(names) = signature["declaration"]
+                        .as_str()
+                        .and_then(|decl| call_claims::parameters(&prior.source.symbol, decl))
+                    {
+                        signature["parameters"] = json!(names);
+                    }
                     row["caller_signature"] = signature;
                 }
             }

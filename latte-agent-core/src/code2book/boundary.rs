@@ -135,6 +135,34 @@ impl Cases {
         format!("{}({args})", self.symbol)
     }
 
+    pub(super) fn declared_order(&self, name: &str) -> Option<Vec<&str>> {
+        (self.symbol == name).then(|| self.parameters.iter().map(String::as_str).collect())
+    }
+
+    pub(super) fn result_conflict(
+        &self,
+        name: &str,
+        args: &[&str],
+        stated: &str,
+    ) -> Option<String> {
+        if self.symbol != name {
+            return None;
+        }
+        let prediction = self.predictions.iter().find(|p| {
+            args.iter()
+                .copied()
+                .eq(p.arguments.iter().map(ToString::to_string))
+        })?;
+        let expected = prediction.expected.to_string();
+        (expected != stated).then(|| {
+            format!(
+                "按固定源码第 {} 行推导，{} 应返回 {expected}，请核对文中的 {stated}。",
+                self.line,
+                self.call(prediction)
+            )
+        })
+    }
+
     pub(super) fn note(&self) -> String {
         let [lo, hi] = &self.predictions;
         format!(

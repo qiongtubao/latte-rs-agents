@@ -36,6 +36,7 @@ mod run_context;
 mod goal_facts;
 mod boundary;
 mod prerequisite_calls;
+mod call_claims;
 mod article_contract;
 mod impact;
 mod migration;
@@ -3708,6 +3709,8 @@ struct Material {
     branch_prediction: Option<worked_example::Proof>,
     #[serde(default, skip_serializing)]
     boundary_cases: Option<Box<boundary::Cases>>,
+    #[serde(default, skip_serializing)]
+    prerequisite_calls: Option<Box<Value>>,
     // Rebuilt from pinned syntax and included in the write policy, not the
     // historical material digest.
     #[serde(default, skip_serializing)]
@@ -6350,6 +6353,9 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         }
     }).unwrap_or_default();
     m.boundary_cases = boundary_cases.map(Box::new);
+    if article.coverage.is_some() {
+        m.prerequisite_calls = prerequisite_calls::collect(cwd, &book.revision, &book.outline, article, &raw).map(Box::new);
+    }
     m.entry_writes = entry_writes;
     m.shared_returns = shared.returns;
     m.shared_writes = shared.writes;
@@ -6406,6 +6412,7 @@ fn article_material(
         argument_paths: None,
         branch_prediction: None,
         boundary_cases: None,
+        prerequisite_calls: None,
         calculation_origins: None,
         article_contract: None,
         macro_candidates: Vec::new(),
@@ -6556,7 +6563,10 @@ fn check_paragraph(
         failures.add(field, reason);
     }
     if field == "self_check" {
-        if let Some(reason) = material.run_root.conflict(text).or_else(|| argument_paths::scope::signature_conflict(material, text)) {
+        if let Some(reason) = material.run_root.conflict(text)
+            .or_else(|| argument_paths::scope::signature_conflict(material, text))
+            .or_else(|| call_claims::conflict(material, text))
+        {
             failures.add(field, reason);
         }
     } else {
@@ -7133,8 +7143,8 @@ fn prepare_article(
             MAX_TARGET_SOURCE_BYTES,
         )?;
         if item.coverage.is_some() {
-            if let Some(calls) = prerequisite_calls::collect(cwd, &book.revision, &book.outline, item, &raw) {
-                facts.insert("prerequisite_calls", calls);
+            if let Some(calls) = material.prerequisite_calls.as_deref() {
+                facts.insert("prerequisite_calls", calls.clone());
             }
             if let Some(gap) =
                 review_calls::continuation(&raw, &item.source, &material.supporting_evidence)

@@ -156,6 +156,7 @@ fn adjacent_call(m: &Material, text: &str) -> Option<String> {
 pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
     if let Some(reason) = m.run_root.conflict(text)
         .or_else(|| argument_paths::scope::signature_conflict(m, text))
+        .or_else(|| call_claims::conflict(m, text))
         .or_else(|| argument_paths::scope::conflict(&m.reachable_functions, text))
         .or_else(|| claims::forwarded_argument(m, text))
         .or_else(|| claims::invocation(m, text))
