@@ -60,11 +60,72 @@ pub(in super::super) fn excluded(m: &Material, target: usize) -> Option<(String,
     Some((note, json!(conflicts)))
 }
 
+// Each recorded outcome is necessary to reach its exit, even if the
+// article excerpt contains only that one return. It is not sufficient:
+// a matching condition alone never proves that the return is reached.
+fn outcome_conflict(m: &Material, exits: &Exits, sentence: &str) -> Option<String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"第([0-9]+)行的?(?:if)?(?:取反后?的?)?(?:条件判断|条件|判断)",
+            r"(为真|为假|成立|不成立)(?:时|后)?(?:，|,)?",
+            r"(?:为何|为什么)?(?:因此|所以)?(?:仍然|仍|就|会|可|可以)?",
+            r"(?:沿|从|在|走到|走|执行到|执行|进入|到达|到)",
+            r"第([0-9]+)行(?:的)?(?:返回|return\b|return[0-9])"
+        ))
+        .unwrap()
+    });
+    for hit in CLAIM.captures_iter(sentence) {
+        let (Ok(guard), Ok(exit)) = (hit[1].parse::<usize>(), hit[3].parse::<usize>()) else {
+            continue;
+        };
+        let Some(&required) = exits.get(&exit).and_then(|path| path.get(&guard)) else {
+            continue;
+        };
+        if required == matches!(&hit[2], "为真" | "成立")
+            || [guard, exit]
+                .iter()
+                .any(|&line| article_contract::locations::overlaps_other_file(m, line))
+        {
+            continue;
+        }
+        let prefix = &sentence[..hit.get(0)?.start()];
+        let suffix = &sentence[hit.get(0)?.end()..];
+        if [
+            "并非",
+            "不是",
+            "不能",
+            "不应",
+            "错误",
+            "否定",
+            "误以为",
+            "是否",
+            "能否",
+        ]
+        .iter()
+        .any(|word| prefix.contains(word))
+            || ["吗", "么", "不成立", "是错", "的说法", "的判断"]
+                .iter()
+                .any(|word| suffix.starts_with(word))
+        {
+            continue;
+        }
+        let truth = if required { "真" } else { "假" };
+        return Some(format!(
+            "固定源码 {} 中，到达第 {exit} 行的返回语句要求第 {guard} 行完整条件为{truth}。请核对条件真假与返回行。",
+            m.source_path
+        ));
+    }
+    None
+}
+
 // Bind only claims about two concrete returns. Separate tests, independent
 // data sources and outcomes across different calls are not exit claims.
 pub(in super::super) fn conflict(m: &Material, text: &str) -> Option<String> {
     let exits = paths(m)?;
-    if exits.len() < 2 || !text.contains("返回") {
+    if exits.is_empty()
+        || !text.contains("行")
+        || !(text.contains("返回") || text.contains("return"))
+    {
         return None;
     }
     static ROW: std::sync::LazyLock<regex::Regex> =
@@ -76,11 +137,16 @@ pub(in super::super) fn conflict(m: &Material, text: &str) -> Option<String> {
         .unwrap()
     });
     for sentence in text.split(['。', '；', ';', '\n']) {
-        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) || !sentence.contains("返回")
-        {
+        if sentence.contains(['？', '?', '“', '”', '「', '」', '"']) {
             continue;
         }
         let plain = sentence.replace([' ', '\t', '`'], "");
+        if let Some(reason) = outcome_conflict(m, exits, &plain) {
+            return Some(reason);
+        }
+        if exits.len() < 2 || !plain.contains("返回") {
+            continue;
+        }
         let independent = INDEPENDENT.is_match(&plain);
         let simultaneous = plain.contains("同一次调用")
             && ["同时执行", "先后执行", "都执行"]
@@ -123,7 +189,9 @@ pub(in super::super) fn conflict(m: &Material, text: &str) -> Option<String> {
             continue;
         };
         let (yes, no) = if left[&guard] { (a, b) } else { (b, a) };
-        return Some(format!("第 {yes} 行的返回要求第 {guard} 行条件成立，第 {no} 行的返回要求它不成立。同一次调用中这两个出口互斥。"));
+        return Some(format!(
+            "第 {yes} 行的返回要求第 {guard} 行条件成立，第 {no} 行的返回要求它不成立。同一次调用中这两个出口互斥。"
+        ));
     }
     None
 }

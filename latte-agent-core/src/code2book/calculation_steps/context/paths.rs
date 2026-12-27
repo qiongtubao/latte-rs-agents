@@ -589,6 +589,41 @@ mod tests {
     }
 
     #[test]
+    fn one_exit_keeps_its_required_branch_outcome_across_review_and_replay() {
+        let raw = "int choose(int n) {\n if (!valid(n)) {\n  return 0;\n }\n return 1;\n}";
+        let mut m = material(raw);
+        let scope = m.calculation_steps[0].definition.as_mut().unwrap();
+        scope.exit_paths.retain(|&line, _| line == 5);
+        let m: Material = decode(&compact(&m).unwrap()).unwrap();
+        let bad = "看第 2 行的取反判断为真时为何仍沿第 5 行返回，以及调用方看到的是不是 1。";
+        for claim in [bad, "第2行条件成立，执行第5行的 return 1。"] {
+            let error = article_contract::prose_error(&m, claim).unwrap();
+            assert!(error.contains("第 2 行完整条件为假") && error.contains("第 5 行"));
+        }
+        let mut issues = article_repair::Failure::default();
+        check_paragraph("introduction", bad, &m, &mut issues);
+        assert!(issues.only_field("introduction"));
+        let finding = format!(
+            "VERDICT: REJECT\nTARGETS: [\"introduction\"]\nintroduction：[FACT]「原文」「return 1;」影响：条件错误。建议：改为：{bad}"
+        );
+        assert!(article_findings::evidence::repair_conflict(&m, &Value::Null, &finding).is_some());
+        for safe in [
+            bad.replace("为真", "为假"),
+            bad.replace("第 2", "第 4"),
+            bad.replace("第 5", "第 3"),
+            "第2行条件为真时不会沿第5行返回。".into(),
+            "第2行判断为真时沿第5行返回吗？".into(),
+            "不能说第2行判断为真时沿第5行返回。".into(),
+            "第2行条件为真。下一次调用从第5行返回。".into(),
+        ] {
+            assert!(exits::conflict(&m, &safe).is_none(), "{safe}");
+        }
+        let other = material(raw);
+        assert!(exits::conflict(&other, "第2行判断为假时从第3行返回。").is_some());
+        assert!(exits::conflict(&other, "第2行判断为真时从第3行返回。").is_none());
+    }
+
+    #[test]
     fn guard_sources_follow_the_pinned_path_without_rewriting_other_claims() {
         let raw = "int choose(int n) {
  int value = n;
