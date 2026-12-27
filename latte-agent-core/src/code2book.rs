@@ -2738,23 +2738,39 @@ impl OutlineReview {
             // origins from the pinned calls before the writer sees them.
             entry.remove("argument_paths");
             entry.remove("local_call_context");
-            let hints = entry.get("caller_hints").and_then(Value::as_array);
-            if (call_bytes > 0 || exit_bytes > 0 || hints.is_some()) && article.coverage.is_some() {
+            // Repair never inherits derived return facts from a prior citation.
+            entry.remove("exit_context");
+            entry.remove("return_edges");
+            let refresh_direct = entry.remove("direct_return").is_some();
+            let rebuild = article.coverage.is_some()
+                && (call_bytes > 0 || exit_bytes > 0 || entry.contains_key("caller_hints"));
+            if refresh_direct || rebuild {
                 if let Ok(raw) = source_text(cwd, &survey.revision, &article.source.path) {
-                    if let Some(facts) = hints.and_then(|h| paths.for_source(&article.source, &raw, h)) {
-                        entry.insert("argument_paths".into(), facts);
+                    if refresh_direct {
+                        if let Some(fact) = excerpt_from_text(&raw, &article.source).ok()
+                            .and_then(|code| return_facts::extract(&article.source, &code))
+                        {
+                            entry.insert("direct_return".into(), json!(fact));
+                        }
                     }
-                    if let Some(calls) =
-                        review_calls::outline_context(&raw, article, &mut call_bytes)
-                    {
-                        entry.insert("local_call_context".into(), calls);
-                    }
-                    if let Some(exit) = indexed_definition(&survey, &article.source)
-                        .and_then(|span| return_facts::exit_context(&raw, &article.source, &span))
-                    {
-                        if let Some(left) = exit_bytes.checked_sub(compact(&exit)?.len()) {
-                            exit_bytes = left;
-                            entry.insert("exit_context".into(), exit);
+                    if rebuild {
+                        let hints = entry.get("caller_hints").and_then(Value::as_array);
+                        if let Some(facts) = hints.and_then(|h| paths.for_source(&article.source, &raw, h)) {
+                            entry.insert("argument_paths".into(), facts);
+                        }
+                        if let Some(calls) =
+                            review_calls::outline_context(&raw, article, &mut call_bytes)
+                        {
+                            entry.insert("local_call_context".into(), calls);
+                        }
+                        if let Some(exit) = indexed_definition(&survey, &article.source)
+                            .and_then(|span| return_facts::project(&raw, &article.source, &span))
+                            .and_then(|projection| projection.attach(&mut entry, &mut exit_bytes))
+                        {
+                            if let Some(left) = exit_bytes.checked_sub(compact(&exit)?.len()) {
+                                exit_bytes = left;
+                                entry.insert("exit_context".into(), exit);
+                            }
                         }
                     }
                 }
@@ -7058,7 +7074,10 @@ pub(crate) async fn execute(
                     if let Some(exit) = source
                         .definition
                         .as_ref()
-                        .and_then(|span| return_facts::exit_context(&raw, &source, span))
+                        .cloned()
+                        .or_else(|| indexed_definition(&survey, &source))
+                        .and_then(|span| return_facts::project(&raw, &source, &span))
+                        .and_then(|projection| projection.attach(entry.as_object_mut()?, &mut context_remaining))
                     {
                         exits.push((article.key.clone(), exit));
                     }

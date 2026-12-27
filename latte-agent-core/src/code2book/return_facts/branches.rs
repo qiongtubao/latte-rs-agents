@@ -277,11 +277,19 @@ fn extract(code: &str, source: &Source, span: &Definition) -> Option<Flow> {
     Some(builder.graph)
 }
 
-pub(super) fn context(raw: &str, code: &str, source: &Source, span: &Definition) -> Option<Value> {
+pub(super) fn context(
+    raw: &str,
+    code: &str,
+    source: &Source,
+    span: &Definition,
+) -> Option<ExitEvidence> {
     let tail = extract(code, source, span)?;
     let start = *tail.tests.keys().next()?;
     let end = tail.end;
-    if end <= source.end || start > source.end + MAX_EXCERPT {
+    if end <= source.end {
+        return (source.start <= start).then(|| ExitEvidence::Inline(tail.evidence()));
+    }
+    if start > source.end.saturating_add(MAX_EXCERPT) {
         return None;
     }
     let range = Source {
@@ -293,7 +301,8 @@ pub(super) fn context(raw: &str, code: &str, source: &Source, span: &Definition)
     let lines = excerpt_from_text(raw, &range).ok()?;
     let value =
         json!({"source":range,"kind":"body_range","code":lines,"return_edges":tail.evidence()});
-    (compact(&value).ok()?.len() <= MAX_REVIEW_TAIL_BYTES).then_some(value)
+    (compact(&value).ok()?.len() <= MAX_REVIEW_TAIL_BYTES)
+        .then_some(ExitEvidence::Supplement(value))
 }
 
 // The wording adapter only extracts explicit claims. Each claim must be

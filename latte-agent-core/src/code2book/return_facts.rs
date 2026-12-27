@@ -48,14 +48,47 @@ pub(super) fn definition<'a>(
     Some(function)
 }
 
-// A branch excerpt may stop before cleanup, guarded accounting and the
-// final return. Keep whole top-level statements and their pinned line numbers.
-// This describes lexical order, not reachability or the outcome of a call.
-pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
+// A decision table already covered by the primary citation needs no
+// supplemental excerpt. Only the latter can authorize a new line range.
+pub(super) enum ExitEvidence {
+    Inline(Value),
+    Supplement(Value),
+}
+
+impl ExitEvidence {
+    pub(super) fn attach(
+        self,
+        entry: &mut serde_json::Map<String, Value>,
+        budget: &mut usize,
+    ) -> Option<Value> {
+        match self {
+            Self::Inline(edges) => {
+                let cost = compact(&edges).ok()?.len() + r#","return_edges":"#.len();
+                *budget = budget.checked_sub(cost)?;
+                entry.insert("return_edges".into(), edges);
+                None
+            }
+            Self::Supplement(value) => Some(value),
+        }
+    }
+}
+
+fn exit_context(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
+    if source.end >= span.end {
+        return None;
+    }
+    match project(raw, source, span)? {
+        ExitEvidence::Supplement(value) => Some(value),
+        ExitEvidence::Inline(_) => None,
+    }
+}
+
+pub(super) fn project(raw: &str, source: &Source, span: &Definition) -> Option<ExitEvidence> {
     let lang = graph_language(&source.path).ok()?;
     if span.start == 0
         || span.start > source.start
-        || source.end >= span.end
+        || source.end > span.end
+        || source.end < source.start
         || span.end - span.start >= MAX_REPAIR_FUNCTION_LINES
     {
         return None;
@@ -70,9 +103,9 @@ pub(super) fn exit_context(raw: &str, source: &Source, span: &Definition) -> Opt
         return None;
     }
     // Keep established cleanup and accounting evidence when both views fit.
-    if lang == "c" {
+    if lang == "c" && source.end < span.end {
         if let Some(value) = cleanup_context(raw, &body, source, span) {
-            return Some(value);
+            return Some(ExitEvidence::Supplement(value));
         }
     }
     branches::context(raw, &body, source, span)

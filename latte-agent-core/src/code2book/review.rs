@@ -2313,6 +2313,41 @@ mod tests {
     }
 
     #[test]
+    fn repair_rebuilds_inline_return_edges_from_the_pinned_definition() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let code = "def check(x):\n    if x:\n        return True\n    return False\n";
+        std::fs::write(cwd.join("lib.py"), code).unwrap();
+        git(cwd, &["add", "lib.py"]).unwrap();
+        let revision = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        std::fs::write(cwd.join("lib.py"), code.replace("True", "False")).unwrap();
+        let survey = json!({"revision":revision.trim(),"topic":"test","format":"md",
+            "files":{"lib.py":{"result":{"definitions":[
+                {"path":"lib.py","symbol":"check","start":1,"end":4}
+            ]}}}}).to_string();
+        let mut book = draft();
+        let page = &mut book["parts"][0]["chapters"][0]["articles"][0];
+        page["source"] = json!({"path":"lib.py","symbol":"check","start":1,"end":4});
+        page["coverage"] = json!({"stages":["result"],"condition":"传入参数","observe":"记录结果"});
+        let text = book.to_string();
+        let round = ReviewRound::new(&text, None).unwrap();
+        let raw = round.bind(&json!({"status":"revise","reason":"核实原文","scope":"all",
+            "issues":[{"target":"articles.page-0.coverage.observe","requirement":"核对结果"}]
+        }).to_string(), &text).unwrap();
+        let review = parse_record(&raw).unwrap();
+        let stale = json!({"page-0":{"exit_context":"obsolete","return_edges":"obsolete",
+            "direct_return":"obsolete"}}).to_string();
+        let prompt = |evidence| review.prose_batches(cwd, &text, &survey, evidence, &Default::default())
+            .unwrap().remove(0).prompt;
+        let fresh = prompt(None);
+        assert_eq!(prompt(Some(&stale)), fresh);
+        assert!(fresh.contains(r#""return_edges":{"guards":[{"line":2"#), "{fresh}");
+        assert!(fresh.contains(r#""when_true":{"line":3,"value":true}"#));
+        assert!(!fresh.contains("exit_context"));
+    }
+
+    #[test]
     fn prose_batches_keep_review_scope_and_ignore_unrequested_source_rewrites() {
         let text = draft().to_string();
         let round = ReviewRound::new(&text, None).unwrap();
