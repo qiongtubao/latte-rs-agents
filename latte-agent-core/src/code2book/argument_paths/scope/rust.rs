@@ -140,6 +140,7 @@ impl<'a> Modules<'a> {
         caller: &str,
         def: &symbols::Site,
         call: &symbols::Site,
+        arities: Option<&mut BTreeMap<String, usize>>,
     ) -> Option<(String, Arc<Vec<symbols::Site>>)> {
         let file = self.files.get(caller)?.as_ref()?;
         let owner = def.syntax_node(&file.tree)?;
@@ -158,6 +159,7 @@ impl<'a> Modules<'a> {
             parent = parent.parent()?;
         }
         let callee = node.child_by_field_name("function")?;
+        let spelling = file.text[callee.byte_range()].to_owned();
         let path = match callee.kind() {
             "identifier" if !shadowed(owner, &call.name, &file.text) => caller.to_owned(),
             "scoped_identifier" => {
@@ -193,6 +195,14 @@ impl<'a> Modules<'a> {
         if path != caller && item.named_child(0)?.kind() != "visibility_modifier" {
             return None;
         }
+        if let Some(arities) = arities {
+            if let Some(params) = item.child_by_field_name("parameters").and_then(children) {
+                // A cfg-gated or variadic signature has no fixed argument count.
+                if params.iter().all(|p| p.kind() == "parameter") {
+                    arities.insert(spelling, params.len());
+                }
+            }
+        }
         Some((path, target.sites.clone()))
     }
 }
@@ -221,7 +231,15 @@ mod tests {
         git(cwd, &["add", "."]).unwrap();
         let tree = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
         std::fs::remove_dir_all(cwd.join("src")).unwrap();
-        reachable(cwd, tree.trim(), &root, raw, std::iter::empty()).unwrap_or_default()
+        reachable(
+            cwd,
+            tree.trim(),
+            &root,
+            raw,
+            std::iter::empty(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap_or_default()
     }
 
     #[test]

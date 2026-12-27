@@ -3684,6 +3684,9 @@ struct Material {
     callers: Vec<call_facts::Caller>,
     #[serde(default, skip_serializing)]
     reachable_functions: Vec<String>,
+    // Rebuilt from pinned definitions at publication and export.
+    #[serde(default, skip_serializing)]
+    rust_call_arities: BTreeMap<String, usize>,
     // Same-file ancestors are not direct callers. Rebuild before validation
     // and export, without changing historical material signatures.
     #[serde(default, skip_serializing)]
@@ -6321,6 +6324,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
     m.callers = caller_context(cwd, book, &m);
     m.reachable_functions = argument_paths::scope::reachable(
         cwd, &book.revision, &article.source, &raw, outline_articles(&book.outline).map(|a| &a.source),
+        &mut m.rust_call_arities,
     ).unwrap_or_default();
     // Rebuild for both authoring and export, never trust saved model text.
     if let Some(reason) = planning::Prediction::title_conflict(&article.source, &article.title, || Some(&raw)) {
@@ -6350,6 +6354,7 @@ fn article_material(
     Ok(Material {
         callers: Vec::new(),
         reachable_functions: Vec::new(),
+        rust_call_arities: BTreeMap::new(),
         argument_paths: None,
         branch_prediction: None,
         calculation_origins: None,
@@ -6501,7 +6506,11 @@ fn check_paragraph(
     if let Some(reason) = argument_paths::boolean::conflict(material, text) {
         failures.add(field, reason);
     }
-    if field != "self_check" {
+    if field == "self_check" {
+        if let Some(reason) = argument_paths::scope::arity_conflict(material, text) {
+            failures.add(field, reason);
+        }
+    } else {
         if let Some(reason) = article_contract::locations::conflict(material, text) {
             failures.add(field, reason);
         }
@@ -7123,6 +7132,9 @@ fn prepare_article(
     // Validation-only evidence. Recheck old drafts without expiring unrelated approvals.
     if !material.reachable_functions.is_empty() {
         payload["reachable_functions"] = json!(material.reachable_functions);
+    }
+    if !material.rust_call_arities.is_empty() {
+        payload["rust_call_arities"] = json!(material.rust_call_arities);
     }
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
     Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))

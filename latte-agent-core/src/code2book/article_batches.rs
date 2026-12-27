@@ -326,6 +326,7 @@ pub(super) fn local_material(payload: &Value) -> Value {
         // Revalidated on every submission. A new lower bound alone must not
         // invalidate unrelated examples, notes or body text.
         fields.remove("reachable_functions");
+        fields.remove("rust_call_arities");
         if let Some(contract) = fields
             .get_mut("article_contract")
             .and_then(Value::as_object_mut)

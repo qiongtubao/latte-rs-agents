@@ -1,6 +1,8 @@
 //! A lower bound from pinned definitions, never a build or runtime inventory.
 use super::*;
+mod arity;
 mod rust;
+pub(in crate::code2book) use arity::arity_conflict;
 
 pub(in crate::code2book) fn reachable<'a>(
     cwd: &Path,
@@ -8,6 +10,7 @@ pub(in crate::code2book) fn reachable<'a>(
     root: &Source,
     raw: &str,
     sources: impl Iterator<Item = &'a Source>,
+    arities: &mut BTreeMap<String, usize>,
 ) -> Option<Vec<String>> {
     let lang = graph_language(&root.path).ok()?;
     let sites = symbols::index(lang, raw).ok()?;
@@ -48,7 +51,9 @@ pub(in crate::code2book) fn reachable<'a>(
             }
             budget -= 1;
             if let Some(modules) = &mut modules {
-                if let Some((target, sites)) = modules.target(&path, def, call) {
+                if let Some((target, sites)) =
+                    modules.target(&path, def, call, (cursor == 1).then_some(&mut *arities))
+                {
                     if !queue
                         .iter()
                         .any(|(name, file, _)| name == &call.name && file == &target)
@@ -208,7 +213,15 @@ mod tests {
         let codec = source("codec.c", "decode", 1);
         let private = source("private.c", "decode", 1);
         let check = |sources: Vec<&Source>| {
-            reachable(cwd, rev.trim(), &root, raw, sources.into_iter()).unwrap()
+            reachable(
+                cwd,
+                rev.trim(),
+                &root,
+                raw,
+                sources.into_iter(),
+                &mut BTreeMap::new(),
+            )
+            .unwrap()
         };
         assert_eq!(check(vec![&codec, &codec]), ["run", "parse", "decode"]);
         assert_eq!(check(vec![&private]), ["run", "parse"]);
@@ -225,6 +238,7 @@ mod tests {
             &source("lib.rs", "collect", 2),
             raw,
             std::iter::empty(),
+            &mut BTreeMap::new(),
         )
         .unwrap();
         assert_eq!(names, ["collect", "visit"]);
