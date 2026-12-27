@@ -23,6 +23,8 @@ pub(crate) struct Site {
     pub start: usize,
     pub end: usize,
     pub kind: Kind,
+    // Preserve receiver syntax before reducing a target to its terminal name.
+    pub rust_receiver: bool,
     bytes: std::ops::Range<usize>,
     head_end: usize,
 }
@@ -160,7 +162,15 @@ fn site(n: Node<'_>, text: &str, lang: &str) -> Option<Site> {
     if name.is_empty() || name.len() > 256 {
         return None;
     }
+    let rust_receiver = lang == "rust" && match kind {
+        Kind::Call => id.kind() == "field_identifier",
+        Kind::Definition => field("parameters").is_some_and(|params| {
+            params.named_children(&mut params.walk()).any(|p| p.kind() == "self_parameter")
+        }),
+        _ => false,
+    };
     Some(Site {
+        rust_receiver,
         name: name.into(),
         kind,
         start: n.start_position().row + 1,

@@ -51,7 +51,103 @@ fn claims(text: &str) -> impl Iterator<Item = &str> {
         .flatten()
 }
 
-fn unit_lines(raw: &str) -> BTreeMap<&str, Option<(usize, usize)>> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Fact {
+    Unit,
+    WholeNumber,
+}
+
+// Only a complete expression on the original &str parameter proves this.
+// A similarly named free call, custom FromStr, or transformed receiver does not.
+fn whole_number(
+    item: tree_sitter::Node<'_>,
+    params: &[tree_sitter::Node<'_>],
+    raw: &str,
+    ty: &str,
+) -> Option<()> {
+    let [param] = params else { return None };
+    if !matches!(
+        ty,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+    ) {
+        return None;
+    }
+    let id = param.child_by_field_name("pattern")?;
+    if id.kind() != "identifier" {
+        return None;
+    }
+    let body = item.child_by_field_name("body")?;
+    let mut nodes = body
+        .named_children(&mut body.walk())
+        .filter(|n| !n.is_extra())
+        .collect::<Vec<_>>();
+    if nodes.len() != 1 {
+        return None;
+    }
+    let expr = nodes.pop()?;
+    let outer = expr.child_by_field_name("function")?;
+    let args = expr.child_by_field_name("arguments")?;
+    if expr.kind() != "call_expression"
+        || outer.kind() != "field_expression"
+        || &raw[outer.child_by_field_name("field")?.byte_range()] != "unwrap_or"
+        || args.named_child_count() != 1
+        || args.named_child(0)?.kind() != "integer_literal"
+    {
+        return None;
+    }
+    let inner = outer.child_by_field_name("value")?;
+    if inner.kind() != "call_expression"
+        || inner.child_by_field_name("arguments")?.named_child_count() != 0
+    {
+        return None;
+    }
+    let mut method = inner.child_by_field_name("function")?;
+    if method.kind() == "generic_function" {
+        let types = method.child_by_field_name("type_arguments")?;
+        if types.named_child_count() != 1 || &raw[types.named_child(0)?.byte_range()] != ty {
+            return None;
+        }
+        method = method.child_by_field_name("function")?;
+    }
+    (method.kind() == "field_expression"
+        && &raw[method.child_by_field_name("field")?.byte_range()] == "parse"
+        && raw[method.child_by_field_name("value")?.byte_range()] == raw[id.byte_range()])
+    .then_some(())
+}
+
+// A delimited input can be a valid failure case. Only flag claims that
+// the function itself splits, counts or recurses.
+fn number_claims(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['，', '。', '；', '、', '！', '？', '\n'])
+        .filter(|clause| {
+            let counting = clause.contains("分隔文本")
+                && ["条目数", "计数", "统计"]
+                    .iter()
+                    .any(|w| clause.contains(w));
+            (counting
+                || ["递归", "循环计数", "按分隔符切分", "按分隔符分割"]
+                    .iter()
+                    .any(|w| clause.contains(w)))
+                && ![
+                    "不", "无", "没有", "是否", "并非", "假设", "如果", "还是", "而非", "避免",
+                    "吗", "未",
+                ]
+                .iter()
+                .any(|w| clause.contains(w))
+        })
+}
+
+fn definitions(raw: &str) -> BTreeMap<&str, Option<(usize, usize, Fact)>> {
     let mut defs = BTreeMap::new();
     let Some(tree) = symbols::parser_for("rust")
         .ok()
@@ -97,15 +193,28 @@ fn unit_lines(raw: &str) -> BTreeMap<&str, Option<(usize, usize)>> {
         };
         let params: Vec<_> = params.named_children(&mut params.walk()).collect();
         if let Signature::Fixed {
-            result: Some(ty), ..
+            parameters,
+            result: Some(ty),
+            ..
         } = Signature::from_rust(item, &params, raw)
         {
-            if ty == "()" {
-                defs.insert(
-                    name,
-                    Some((item.start_position().row + 1, item.end_position().row + 1)),
-                );
-            }
+            let fact = if ty == "()" {
+                Fact::Unit
+            } else if matches!(parameters.as_slice(), [Some(t)] if t == "&str")
+                && whole_number(item, &params, raw, &ty).is_some()
+            {
+                Fact::WholeNumber
+            } else {
+                continue;
+            };
+            defs.insert(
+                name,
+                Some((
+                    item.start_position().row + 1,
+                    item.end_position().row + 1,
+                    fact,
+                )),
+            );
         }
     }
     defs
@@ -117,6 +226,7 @@ pub(super) fn check(
     outline: &Outline,
     mut report: impl FnMut(usize, &str, String),
 ) {
+    let mut owners = BTreeMap::new();
     let mut fields = vec![
         (0, "/title", &outline.title),
         (0, "/promise", &outline.promise),
@@ -127,12 +237,16 @@ pub(super) fn check(
         fields.extend([(row, "/title", &part.title), (row, "/goal", &part.goal)]);
         for chapter in &part.chapters {
             row += 1;
+            if let [article] = chapter.articles.as_slice() {
+                owners.insert(row, article.source.symbol.as_str());
+            }
             fields.extend([
                 (row, "/title", &chapter.title),
                 (row, "/goal", &chapter.goal),
             ]);
             for article in &chapter.articles {
                 row += 1;
+                owners.insert(row, article.source.symbol.as_str());
                 fields.extend([
                     (row, "/title", &article.title),
                     (row, "/question", &article.question),
@@ -140,13 +254,41 @@ pub(super) fn check(
             }
         }
     }
+    let names = outline_articles(outline)
+        .map(|a| a.source.symbol.as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
     let mut requests = BTreeMap::new();
     for (row, field, text) in fields {
         for name in claims(text) {
             requests
                 .entry(name)
                 .or_insert_with(BTreeSet::new)
-                .insert((row, field));
+                .insert((row, field, Fact::Unit));
+        }
+        for clause in number_claims(text) {
+            let mut cited = names
+                .iter()
+                .copied()
+                .filter(|name| crate::learn_cite::contains_word(clause, name));
+            let name = match (cited.next(), cited.next()) {
+                (Some(name), None) => Some(name),
+                (None, None) => owners.get(&row).copied(),
+                // With several names, bind only an explicit subject.
+                _ => clause.split_once("如何").and_then(|(left, _)| {
+                    let subject = left
+                        .trim_end()
+                        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()?;
+                    names.get(subject).copied()
+                }),
+            };
+            if let Some(name) = name {
+                requests
+                    .entry(name)
+                    .or_default()
+                    .insert((row, field, Fact::WholeNumber));
+            }
         }
     }
     if requests.is_empty() {
@@ -172,29 +314,40 @@ pub(super) fn check(
             .ends_with(".rs")
             .then(|| source_text(cwd, revision, path).ok())
             .flatten();
-        let lines = defs.as_deref().map(unit_lines).unwrap_or_default();
+        let lines = defs.as_deref().map(definitions).unwrap_or_default();
         for s in sources {
             let name = s.symbol.as_str();
-            let Some(&Some((start, end))) = lines.get(name) else {
+            let Some(&Some((start, end, fact))) = lines.get(name) else {
                 ambiguous.insert(name);
                 continue;
             };
             if s.start < start
                 || s.end > end
                 || facts
-                    .insert(name, (path, start))
-                    .is_some_and(|prev| prev != (path, start))
+                    .insert(name, (path, start, fact))
+                    .is_some_and(|prev| prev != (path, start, fact))
             {
                 ambiguous.insert(name);
             }
         }
     }
-    for (name, (path, line)) in facts {
+    for (name, (path, line, fact)) in facts {
         if ambiguous.contains(name) {
             continue;
         }
-        for &(row, field) in &requests[name] {
-            report(row,field,format!("记录 {row} 的 {field} 与 {path}:{line} 冲突。{name} 返回单元类型 ()，请区分它自身的返回值与它观察的其他函数的结果"));
+        for &(row, field, expected) in &requests[name] {
+            if fact != expected {
+                continue;
+            }
+            let why = match fact {
+                Fact::Unit => "返回单元类型 ()，请区分它自身的返回值与它观察的其他函数的结果",
+                Fact::WholeNumber => "仅对整段字符串调用整数解析方法并在失败时使用默认值，函数体中没有自调用、循环或分隔计数。请同步核对标题和学习目标",
+            };
+            report(
+                row,
+                field,
+                format!("记录 {row} 的 {field} 与 {path}:{line} 冲突。{name} {why}"),
+            );
         }
     }
 }
@@ -216,12 +369,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_direct_integer_conversion_proves_whole_input() {
+        let defs = definitions(
+            r#"
+fn parse(s: &str) -> i16 { s.parse().unwrap_or(7) }
+fn convert(s: &str) -> u64 { s.parse::<u64>().unwrap_or(1) }
+fn nested(s: &str) -> u32 { nested(s.trim()) }
+fn changed(s: &str) -> u32 { s.trim().parse().unwrap_or(0) }
+fn custom(s: Input) -> u32 { s.parse().unwrap_or(0) }
+fn indirect(s: &str) -> u32 { s.parse().unwrap_or(indirect(s)) }
+fn mixed(s: &str) -> u32 { for _ in s.lines() {} s.parse().unwrap_or(0) }
+"#,
+        );
+        for name in ["parse", "convert"] {
+            assert_eq!(defs[name].unwrap().2, Fact::WholeNumber);
+        }
+        for name in ["nested", "changed", "custom", "indirect", "mixed"] {
+            assert_eq!(defs[name], None, "{name}");
+        }
+    }
+
+    #[test]
+    fn check_the_entire_ancestry_against_a_pinned_method_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let path = cwd.join("lib.rs");
+        std::fs::write(
+            &path,
+            "fn run() {}\nfn decode(t: &str) -> usize { t.parse().unwrap_or(3) }",
+        )
+        .unwrap();
+        git(cwd, &["add", "lib.rs"]).unwrap();
+        let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        std::fs::write(&path, "fn decode(t: &str) -> usize { decode(t) }").unwrap();
+        let mut outline: Outline = serde_json::from_value(json!({
+            "title":"数据流","promise":"从 run 跟到 decode 如何递归统计条目","parts":[{
+            "title":"入口","goal":"说明 decode 如何循环计数","chapters":[
+                {"key":"first","title":"入口","goal":"调用 run","articles":[{"key":"start","title":"入口函数","question":"调用谁","source":{"path":"lib.rs","symbol":"run","start":1,"end":1}}]},
+                {"key":"read","title":"decode：循环与递归计数","goal":"理解逗号分隔文本如何被解析成条目数",
+                "articles":[{"key":"convert","title":"分隔文本如何变成计数","question":"如何解析整数",
+                "source":{"path":"lib.rs","symbol":"decode","start":2,"end":2}}]}
+            ]}]
+        })).unwrap();
+        let errors = |outline: &Outline| {
+            let mut rows = vec![];
+            check(cwd, rev.trim(), outline, |row, field, msg| {
+                assert!(msg.contains("lib.rs:2"), "{msg}");
+                rows.push(format!("{row}{field}"));
+            });
+            rows
+        };
+        assert_eq!(
+            errors(&outline),
+            ["0/promise", "1/goal", "4/goal", "4/title", "5/title"]
+        );
+        outline.promise = "递归调用 run，随后用 decode 解析整数".into();
+        outline.parts[0].goal = "比较解码成功与失败".into();
+        let chapter = &mut outline.parts[0].chapters[1];
+        chapter.title = "为何不是自递归".into();
+        chapter.goal = "输入逗号分隔文本时观察解析失败".into();
+        chapter.articles[0].title = "decode 是否递归调用自己".into();
+        assert!(errors(&outline).is_empty());
+    }
+
+    #[test]
     fn only_a_unique_synchronous_definition_proves_unit() {
-        let defs = unit_lines("fn duplicate() -> bool { true }\nfn duplicate() {}\nasync fn task() {}\n#[macro_attr]\nfn generated() {}\nfn explicit() -> () {}");
+        let defs = definitions("fn duplicate() -> bool { true }\nfn duplicate() {}\nasync fn task() {}\n#[macro_attr]\nfn generated() {}\nfn explicit() -> () {}");
         for name in ["duplicate", "task", "generated"] {
             assert_eq!(defs[name], None);
         }
-        assert_eq!(defs["explicit"], Some((6, 6)));
+        assert_eq!(defs["explicit"], Some((6, 6, Fact::Unit)));
     }
 
     #[test]

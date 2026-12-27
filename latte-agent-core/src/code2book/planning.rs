@@ -1024,6 +1024,8 @@ pub(super) fn discover(
     let mut nodes: Vec<Node> = Vec::new();
     let mut callbacks = Vec::new();
     let mut literal_calls = BTreeMap::<usize, BTreeSet<String>>::new();
+    let mut methods = BTreeSet::new();
+    let mut receiver_sites = BTreeMap::<usize, Vec<usize>>::new();
     let mut sources = index::Sources::new(cwd, revision);
     for path in paths {
         let raw = match sources.read(path) {
@@ -1044,6 +1046,9 @@ pub(super) fn discover(
             }
             match site.kind {
                 Kind::Definition => {
+                    if site.rust_receiver {
+                        methods.insert(site.name.clone());
+                    }
                     stack.push((nodes.len(), site.byte_end()));
                     nodes.push(Node {
                         path: path.clone(),
@@ -1055,6 +1060,9 @@ pub(super) fn discover(
                 }
                 Kind::Call => {
                     if let Some(&(i, _)) = stack.last() {
+                        if site.rust_receiver {
+                            receiver_sites.entry(i).or_default().push(nodes[i].calls.len());
+                        }
                         nodes[i].calls.push((site.start, site.name.clone()));
                         if language == "c" && return_variants::boolean_argument(site, raw).is_some() {
                             literal_calls.entry(i).or_default().insert(site.name.clone());
@@ -1070,6 +1078,23 @@ pub(super) fn discover(
         }
     }
     route.skipped_files = paths.len() - route.scanned;
+    // Dispatch by receiver cannot resolve to a free function, even if both
+    // have the same spelling. Filter before inferring routes and dependencies.
+    // Keep the original site for bounded evidence, not as a traversal edge.
+    let mut receiver_lines = BTreeMap::<usize, Vec<usize>>::new();
+    for (i, positions) in receiver_sites {
+        let mut positions = positions.into_iter().peekable();
+        let mut index = 0;
+        nodes[i].calls.retain(|(line, name)| {
+            let receiver = positions.next_if_eq(&index).is_some();
+            index += 1;
+            if receiver && !methods.contains(name) {
+                receiver_lines.entry(i).or_default().push(*line);
+                return false;
+            }
+            true
+        });
+    }
     let mut by_name = BTreeMap::<&str, Vec<usize>>::new();
     for (i, n) in nodes.iter().enumerate() {
         by_name.entry(&n.name).or_default().push(i);
@@ -1194,6 +1219,7 @@ pub(super) fn discover(
             queue.push_front(i);
         }
     }
+    let mut context_candidates = Vec::new();
     let mut seen = BTreeSet::new();
     let mut fallback = 0;
     while seen.len() < MAX_ROUTE_DEFINITIONS {
@@ -1245,7 +1271,8 @@ pub(super) fn discover(
         rest.sort_by_key(|(_, name)| !important(name));
         calls.extend(rest);
         calls.truncate(MAX_CALLS_PER_DEFINITION);
-        let omitted = n.calls.len() - calls.len();
+        let receivers = receiver_lines.get(&i).map(Vec::as_slice).unwrap_or_default();
+        let omitted = n.calls.len() - calls.len() + receivers.len();
         let definitions = file["result"]["definitions"]
             .as_array_mut()
             .expect("graph definitions");
@@ -1274,10 +1301,28 @@ pub(super) fn discover(
                 }
             }
         }
+        if route.groups.is_empty() && definition.get("call_context").is_none()
+            && ((!receivers.is_empty() && n.end.saturating_sub(n.start) < 24)
+                || (calls.is_empty() && n.end.saturating_sub(n.start) < 8))
+        {
+            context_candidates.push((receivers.is_empty(), i, definitions.len()));
+        }
         definitions.push(definition);
         for &next in links[i].iter().chain(&reverse[i]) {
             if goal != DEFAULT_TOPIC || inference::production(&nodes[next].path) {
                 queue.push_back(next);
+            }
+        }
+    }
+    // Give requested definitions and required edges first use of the shared
+    // budget. Then show complete short bodies, prioritizing receiver calls
+    // whose bare name would otherwise suggest a spurious dependency.
+    context_candidates.sort_by_key(|&(leaf, _, _)| leaf);
+    for (_, i, index) in context_candidates {
+        let n = &nodes[i];
+        if let Some(raw) = sources.get(&n.path) {
+            if let Some(lines) = call_context(raw, n, n.start..=n.end, &mut context_budget) {
+                files.get_mut(&n.path).unwrap()["result"]["definitions"][index]["call_context"] = lines;
             }
         }
     }
@@ -4103,6 +4148,28 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join("f8.rs"), "fn changed() {}").unwrap();
         dir
+    }
+
+    #[test]
+    fn receiver_calls_do_not_create_free_function_cycles_or_hide_real_edges() {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let raw = "fn parse(s: &str) -> u32 { s.parse().unwrap_or(0) }\nfn relay(s: &str) { let _ = s.parse().unwrap_or(0u32); parse(s); }\nfn nested() { nested(); }\nstruct Boxed;\nimpl Boxed { fn check(&self) {} fn invoke(&self) { self.check(); } }\nfn positive(x: i32) -> bool { x > 0 }";
+        std::fs::write(cwd.join("lib.rs"), raw).unwrap();
+        git(cwd, &["add", "lib.rs"]).unwrap();
+        let tree = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        let mut files = BTreeMap::new();
+        discover(cwd, tree.trim(), &["lib.rs".into()], "阅读源码", &mut files, vec![]).unwrap();
+        let defs = files["lib.rs"]["result"]["definitions"].as_array().unwrap();
+        let get = |name: &str| defs.iter().find(|d| d["symbol"] == name).unwrap();
+        assert_eq!(get("parse")["calls"], json!([]));
+        assert_eq!(get("parse")["omitted_calls"], 2);
+        assert!(get("parse")["call_context"].to_string().contains("s.parse()"));
+        assert_eq!(get("relay")["calls"], json!([[2, "parse"]]));
+        assert!(get("positive")["call_context"].to_string().contains("x > 0"));
+        assert_eq!(get("nested")["calls"], json!([[3, "nested"]]));
+        assert_eq!(get("invoke")["calls"], json!([[5, "check"]]));
     }
 
     #[test]
