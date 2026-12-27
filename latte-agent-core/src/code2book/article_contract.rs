@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod guarded_returns;
 pub(super) mod locations;
+pub(super) mod primary_call;
 mod null_return;
 pub(super) mod request;
 pub(super) mod selection;

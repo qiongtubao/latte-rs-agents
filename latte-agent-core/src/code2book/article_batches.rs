@@ -651,6 +651,9 @@ impl Batch {
         let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
         let notes = generated_notes(&m, &lines);
         let mut local = local_material(&payload);
+        if let Some(call) = article_contract::primary_call::derive(&m) {
+            local["primary_call"] = json!(call);
+        }
         article_contract::guarded_returns::project(&m, &mut local);
         let prose_material = calculation_steps::prose_context(&local)
             .map(|view| compact(&view).map(Arc::from))

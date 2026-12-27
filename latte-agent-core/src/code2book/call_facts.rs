@@ -203,6 +203,14 @@ fn fixed_arguments(m: &Material) -> Option<Arguments> {
     })
 }
 
+// A title is an example, never authority to override pinned call arguments.
+pub(super) fn compatible_example(m: &Material, args: &[i64]) -> bool {
+    fixed_arguments(m).is_none_or(|fixed| {
+        fixed.count == args.len()
+            && fixed.literals.values().all(|&(i, n)| args[i] == i64::from(n))
+    })
+}
+
 // An excerpt can start inside a function. Give the writer its pinned
 // declaration, not a guess about runtime argument values from the example.
 pub(super) fn enclosing_signature(cwd: &Path, m: &Material) -> Option<Value> {
@@ -480,6 +488,15 @@ mod tests {
             condition: None,
         });
         m
+    }
+
+    #[test]
+    fn title_cannot_override_a_pinned_argument() {
+        let mut m = fixture();
+        m.title = "total(6, 10)".into();
+        assert!(article_contract::primary_call::derive(&m).is_none());
+        m.title = "total(12, 5)".into();
+        assert!(article_contract::primary_call::derive(&m).is_some());
     }
 
     #[test]

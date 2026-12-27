@@ -392,6 +392,7 @@ fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) ->
         .or_else(|| review_calls::dispatch::material_facts(m, Some(term?)).iter()
             .find_map(|fact| fact.conflict(target, replacement)))
         .or_else(|| article_contract::selection::conflict(m, replacement))
+        .or_else(|| article_contract::primary_call::conflict(m, target, replacement))
         .or_else(|| article_contract::request::conflict(m, target, replacement))
         .or_else(|| article_contract::locations::conflict(m, replacement))
         .or_else(|| {

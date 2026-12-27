@@ -6480,6 +6480,9 @@ fn check_paragraph(
             failures.add(field, reason);
         }
     }
+    if let Some(reason) = article_contract::primary_call::conflict(material, field, text) {
+        failures.add(field, reason);
+    }
     if let Some(reason) = article_contract::request::conflict(material, field, text) {
         failures.add(field, reason);
     }
