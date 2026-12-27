@@ -2,7 +2,11 @@
 //! A comma inside a string, tuple or nested expression is not an argument separator.
 use super::*;
 
-fn count(parser: &mut tree_sitter::Parser, tail: &str) -> Option<(usize, usize)> {
+fn arguments(
+    parser: &mut tree_sitter::Parser,
+    tail: &str,
+    m: &Material,
+) -> Option<(Vec<Option<String>>, usize)> {
     // Limit parsing of malformed examples embedded in prose. Only accept
     // a single complete call, not a prefix recovered by the parser.
     for (end, _) in tail.match_indices(')').take(12) {
@@ -31,7 +35,12 @@ fn count(parser: &mut tree_sitter::Parser, tail: &str) -> Option<(usize, usize)>
         if args.iter().any(|a| a.kind() == "attribute_item") {
             return None;
         }
-        return Some((args.len(), end + 1));
+        return Some((
+            args.into_iter()
+                .map(|n| signature::rust_value(n, &code, &m.call_signatures))
+                .collect(),
+            end + 1,
+        ));
     }
     None
 }
@@ -39,7 +48,7 @@ fn count(parser: &mut tree_sitter::Parser, tail: &str) -> Option<(usize, usize)>
 fn counterexample(context: &str) -> bool {
     static ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:无法|不能|未能|能否)(?:通过)?编译|通不过编译|编译(?:不(?:通过|过|成功)|失败|报错|错误)|能通过编译吗|E0061",
+            r"(?:无法|不能|未能|能否)(?:通过)?编译|通不过编译|编译(?:不(?:通过|过|成功)|失败|报错|错误)|能通过编译吗|E0061|E0308",
         )
         .unwrap()
     });
@@ -61,8 +70,8 @@ fn counterexample(context: &str) -> bool {
     })
 }
 
-pub(in crate::code2book) fn arity_conflict(m: &Material, text: &str) -> Option<String> {
-    if m.rust_call_arities.is_empty() || !text.contains('(') {
+pub(in crate::code2book) fn signature_conflict(m: &Material, text: &str) -> Option<String> {
+    if m.call_signatures.is_empty() || !text.contains('(') {
         return None;
     }
     static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -72,7 +81,7 @@ pub(in crate::code2book) fn arity_conflict(m: &Material, text: &str) -> Option<S
     for sentence in text.split(['。', '！', '？', '\n', '；']) {
         for hit in CALL.find_iter(sentence) {
             let name = hit.as_str().trim_end_matches('(').trim_end();
-            let Some(&expected) = m.rust_call_arities.get(name) else {
+            let Some(signature) = m.call_signatures.get(name) else {
                 continue;
             };
             let before = sentence[..hit.start()].trim_end();
@@ -80,12 +89,12 @@ pub(in crate::code2book) fn arity_conflict(m: &Material, text: &str) -> Option<S
                 continue;
             }
             let tail = &sentence[hit.end() - 1..];
-            let Some((actual, len)) = count(&mut parser, tail) else {
+            let Some((actual, len)) = arguments(&mut parser, tail, m) else {
                 continue;
             };
-            if actual == expected {
+            let Some(reason) = signature.mismatch(name, &actual) else {
                 continue;
-            }
+            };
             // Look outside the argument list. A quoted string or another
             // example in the same sentence cannot excuse this call.
             let after = &tail[len..];
@@ -98,7 +107,7 @@ pub(in crate::code2book) fn arity_conflict(m: &Material, text: &str) -> Option<S
                 continue;
             }
             return Some(format!(
-                "固定版本中 {name} 接受 {expected} 个实参，这里传入了 {actual} 个。请按定义修正调用，或明确说明该反例无法编译"
+                "{reason}。请按定义修正调用，或明确说明该反例无法编译"
             ));
         }
     }
@@ -111,7 +120,10 @@ mod tests {
     fn material() -> Material {
         let vars = article_repair::tests::fixture();
         let mut m: Material = decode(&vars["material"]).unwrap();
-        m.rust_call_arities = BTreeMap::from([("store::open".into(), 0), ("parse".into(), 2)]);
+        m.call_signatures = BTreeMap::from([
+            ("store::open".into(), Signature::Arity(0)),
+            ("parse".into(), Signature::Arity(2)),
+        ]);
         m
     }
 
@@ -128,7 +140,7 @@ mod tests {
             "store::open(1) 能否编译？",
             "parse(...)",
         ] {
-            assert_eq!(arity_conflict(&m, ok), None, "{ok}");
+            assert_eq!(signature_conflict(&m, ok), None, "{ok}");
         }
         for bad in [
             "把调用改成 store::open(1)，入口不变。",
@@ -140,7 +152,7 @@ mod tests {
             "store::open(1) 正常，通过 parse(1) 则会编译失败。",
             r#"store::open("编译错误")"#,
         ] {
-            assert!(arity_conflict(&m, bad).is_some(), "{bad}");
+            assert!(signature_conflict(&m, bad).is_some(), "{bad}");
         }
     }
 
@@ -188,6 +200,99 @@ mod tests {
             &mut arities,
         )
         .unwrap();
-        assert_eq!(arities, BTreeMap::from([("send".into(), 2)]));
+        assert_eq!(
+            json!(arities),
+            json!({"send":{"parameters":["i32","i32"],"result":"()"}})
+        );
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+
+    fn fixture() -> Material {
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        let raw = r#"fn run(){let n=parse("42");show(allowed(n,true)); send('a',1.0); wrap(n); later();}
+fn parse(text: &str) -> u32 { 42 }
+fn allowed(count: u32, enabled: bool) -> bool { enabled && count>10 }
+fn show(ready: bool) {}
+fn send(c: char, value: f32) {}
+fn wrap<T>(value: T) {}
+async fn later() -> bool { true }"#;
+        let root = Source {
+            path: "lib.rs".into(),
+            symbol: "run".into(),
+            start: 1,
+            end: 1,
+            definition: None,
+        };
+        reachable(
+            Path::new("."),
+            "",
+            &root,
+            raw,
+            std::iter::empty(),
+            &mut m.call_signatures,
+        )
+        .unwrap();
+        m
+    }
+
+    #[test]
+    fn only_diagnose_proven_type_mismatches() {
+        let m = fixture();
+        for ok in [
+            r#"allowed(parse("42"), true)"#,
+            "allowed(0xff32, false)",
+            "allowed(n, ready)",
+            "allowed(n as u32, !ready)",
+            "show(allowed(42,true))",
+            "send('a', 1.0)",
+            "wrap(false)",
+            "show(later())",
+            "show(1) 会导致 E0308。",
+        ] {
+            assert_eq!(signature_conflict(&m, ok), None, "{ok}");
+        }
+        for (bad, expected) in [
+            ("allowed(1, 0)", "第 2 个参数要求 bool"),
+            ("allowed(1i32, true)", "要求 u32"),
+            ("parse(42)", "要求 &str"),
+            (r#"show(parse("42"))"#, "这里传入的是 u32"),
+            ("show(send('x', 1.0))", "这里传入的是 ()"),
+            ("send(1, 2.0)", "要求 char"),
+            ("send('a', 2.0f64)", "要求 f32"),
+            ("allowed(1.0, true)", "要求 u32"),
+            (r#"show("false")"#, "要求 bool"),
+        ] {
+            let reason = signature_conflict(&m, bad).unwrap_or_else(|| panic!("{bad}"));
+            assert!(reason.contains(expected), "{bad} {reason}");
+        }
+    }
+
+    #[test]
+    fn check_typed_calls_in_drafts_and_keep_legacy_checkpoints_readable() {
+        let m = fixture();
+        let vars = article_repair::tests::fixture();
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.self_check = "将调用改成 allowed(42, 1) 能得到什么结果？".into();
+        assert!(
+            article_contract::check_submission(&draft, &m)
+                .unwrap_err()
+                .only_field("self_check")
+        );
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        let local = article_batches::local_material(&payload);
+        payload["call_signatures"] = json!(m.call_signatures);
+        assert_eq!(article_batches::local_material(&payload), local);
+        let fresh: Material = serde_json::from_value(payload.clone()).unwrap();
+        assert!(signature_conflict(&fresh, "allowed(42, 1)").is_some());
+        payload.as_object_mut().unwrap().remove("call_signatures");
+        payload["rust_call_arities"] = json!({"allowed":2});
+        let old: Material = serde_json::from_value(payload).unwrap();
+        assert!(signature_conflict(&old, "allowed(42, 1)").is_none());
+        assert!(signature_conflict(&old, "allowed(42)").is_some());
     }
 }

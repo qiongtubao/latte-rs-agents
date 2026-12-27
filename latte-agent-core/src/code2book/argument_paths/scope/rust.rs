@@ -140,7 +140,7 @@ impl<'a> Modules<'a> {
         caller: &str,
         def: &symbols::Site,
         call: &symbols::Site,
-        arities: Option<&mut BTreeMap<String, usize>>,
+        signatures: Option<&mut BTreeMap<String, Signature>>,
     ) -> Option<(String, Arc<Vec<symbols::Site>>)> {
         let file = self.files.get(caller)?.as_ref()?;
         let owner = def.syntax_node(&file.tree)?;
@@ -195,11 +195,11 @@ impl<'a> Modules<'a> {
         if path != caller && item.named_child(0)?.kind() != "visibility_modifier" {
             return None;
         }
-        if let Some(arities) = arities {
+        if let Some(signatures) = signatures {
             if let Some(params) = item.child_by_field_name("parameters").and_then(children) {
                 // A cfg-gated or variadic signature has no fixed argument count.
                 if params.iter().all(|p| p.kind() == "parameter") {
-                    arities.insert(spelling, params.len());
+                    signatures.insert(spelling, Signature::from_rust(item, &params, &target.text));
                 }
             }
         }

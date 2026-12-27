@@ -2,7 +2,9 @@
 use super::*;
 mod arity;
 mod rust;
-pub(in crate::code2book) use arity::arity_conflict;
+mod signature;
+pub(in crate::code2book) use arity::signature_conflict;
+pub(in crate::code2book) use signature::Signature;
 
 pub(in crate::code2book) fn reachable<'a>(
     cwd: &Path,
@@ -10,7 +12,7 @@ pub(in crate::code2book) fn reachable<'a>(
     root: &Source,
     raw: &str,
     sources: impl Iterator<Item = &'a Source>,
-    arities: &mut BTreeMap<String, usize>,
+    signatures: &mut BTreeMap<String, Signature>,
 ) -> Option<Vec<String>> {
     let lang = graph_language(&root.path).ok()?;
     let sites = symbols::index(lang, raw).ok()?;
@@ -52,7 +54,7 @@ pub(in crate::code2book) fn reachable<'a>(
             budget -= 1;
             if let Some(modules) = &mut modules {
                 if let Some((target, sites)) =
-                    modules.target(&path, def, call, (cursor == 1).then_some(&mut *arities))
+                    modules.target(&path, def, call, (cursor == 1).then_some(&mut *signatures))
                 {
                     if !queue
                         .iter()
