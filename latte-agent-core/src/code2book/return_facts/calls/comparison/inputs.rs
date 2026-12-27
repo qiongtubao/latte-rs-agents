@@ -256,7 +256,17 @@ fn bindings(condition: &str, symbol: &str, names: &[String]) -> Option<Locals> {
                 .collect(),
         );
     }
-    let head = head.strip_prefix("传入").unwrap_or(head).trim();
+    // A named input list may be qualified by its callee. Consume the
+    // entire clause so a caller's arguments cannot be assigned to a helper.
+    let head = if let Some(clause) = head.strip_prefix('以') {
+        let (args, callee) = clause.split_once("调用")?;
+        if callee.trim() != symbol {
+            return None;
+        }
+        args.trim()
+    } else {
+        head.strip_prefix("传入").unwrap_or(head).trim()
+    };
     let mut args = Locals::new();
     for pair in head.split(['、', ',']) {
         let (key, value) = pair.split_once('=')?;
@@ -271,4 +281,22 @@ fn bindings(condition: &str, symbol: &str, names: &[String]) -> Option<Locals> {
         }
     }
     (args.len() == names.len()).then_some(args)
+}
+
+#[test]
+fn qualified_assignments_require_the_exact_callee_and_complete_inputs() {
+    let names = ["width".to_owned(), "height".to_owned()];
+    let parse = |s| bindings(s, "area", &names);
+    let args = parse("以 height=13、width=12 调用 area，观察结果").unwrap();
+    assert_eq!(args["width"], 12);
+    assert_eq!(args["height"], 13);
+    for invalid in [
+        "以 width=12、height=13 调用 area_checked",
+        "以 width=12、height=13 调用 area(1,2)",
+        "以 width=12、height=13 调用 area 或其他函数",
+        "以 width=12 调用 area",
+        "以 width=12、height>13 调用 area",
+    ] {
+        assert!(parse(invalid).is_none(), "{invalid}");
+    }
 }

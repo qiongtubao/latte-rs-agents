@@ -595,6 +595,27 @@ mod tests {
     }
 
     #[test]
+    fn qualified_calls_preserve_the_reviewed_values_in_branch_examples() {
+        let mut m = material();
+        let middle = m.supporting_evidence.remove(0);
+        m.code = middle.code;
+        m.symbol = middle.source.symbol;
+        m.start_line = middle.source.start;
+        m.coverage = Some(
+            serde_json::from_value(json!({
+                "stages":["branch","result"],
+                "condition":"以 a=12、b=13 调用 diff，检查失败路径", "observe":"拒绝",
+                "contrast":{"condition":"以 b=4、a=12 调用 diff，检查成功路径", "observe":"放行"}
+            }))
+            .unwrap(),
+        );
+        let data = ComparisonInputs::examples_for(&m).unwrap();
+        assert_eq!(data["source"], "reviewed_inputs");
+        assert_eq!(data["examples"][0]["return"], -1);
+        assert_eq!(data["examples"][1]["return"], 8);
+    }
+
+    #[test]
     fn independent_branch_examples_require_a_proven_flip_and_stay_out_of_coverage() {
         let mut m = material();
         let middle = m.supporting_evidence.remove(0);
