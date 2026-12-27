@@ -310,10 +310,59 @@ pub(super) fn writer_context(m: &Material) -> BTreeMap<&'static str, Value> {
     facts
 }
 
+// A named example can contradict its own literals even when a lesson
+// covers only a branch and has no fixed caller. Do not infer values from
+// source, other examples, arbitrary expressions or hypothetical questions.
+fn check_literal_relation(symbol: &str, input: &str) -> Result<(), String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:输入[：:]\s*)?(?:调用\s*)?([a-zA-Z_]\w*)\s*\(([^()]+)\)\s*[,，]\s*即\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(大于等于|小于等于|大于|小于|等于|不等于|>=|<=|==|!=|>|<|≥|≤)\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:的一组实参|的实参|的输入)?[。.]?$"
+        )).unwrap()
+    });
+    let Some(c) = CLAIM.captures(input.trim()) else {
+        return Ok(());
+    };
+    if &c[1] != symbol {
+        return Ok(());
+    }
+    let mut values = BTreeMap::new();
+    for arg in c[2].split(',') {
+        let Some((name, value)) = arg.split_once('=') else {
+            return Ok(());
+        };
+        let Some(n) = decimal(value.trim()) else {
+            return Ok(());
+        };
+        if values.insert(name.trim(), n).is_some() {
+            return Ok(());
+        }
+    }
+    let (left, op, right) = (&c[3], &c[4], &c[5]);
+    let (Some(a), Some(b)) = (values.get(left), values.get(right)) else {
+        return Ok(());
+    };
+    let valid = match op {
+        "大于" | ">" => a > b,
+        "小于" | "<" => a < b,
+        "大于等于" | ">=" | "≥" => a >= b,
+        "小于等于" | "<=" | "≤" => a <= b,
+        "等于" | "==" => a == b,
+        "不等于" | "!=" => a != b,
+        _ => return Ok(()),
+    };
+    if !valid {
+        return Err(format!("example_input 中 {left}={a}、{right}={b} 与「{left} {op} {right}」矛盾，请按主例条件核对实参。"));
+    }
+    Ok(())
+}
+
 pub(super) fn check_input(m: &Material, input: &str) -> Result<(), String> {
     if m.experiment.is_some() || !input.contains(['=', '(']) {
         return Ok(());
     }
+    check_literal_relation(&m.symbol, input)?;
     let Some(fixed) = fixed_arguments(m) else {
         return Ok(());
     };
@@ -431,6 +480,30 @@ mod tests {
             condition: None,
         });
         m
+    }
+
+    #[test]
+    fn named_example_claims_must_agree_with_their_own_numbers_without_a_caller() {
+        let mut m = fixture();
+        m.callers.clear();
+        for bad in [
+            "调用 total(price=9, count=8)，即 count 大于 price 的一组实参",
+            "total(count=8,price=8), 即 count != price",
+            "输入：total(count=3,price=4)，即 count>=price。",
+        ] {
+            assert!(check_input(&m, bad).unwrap_err().contains("矛盾"));
+        }
+        for good in [
+            "调用 total(price=8, count=9)，即 count 大于 price 的一组实参",
+            "total(count=8,price=8), 即 count 小于等于 price",
+            "total(count=3,price=4)，即 count > price - 2",
+            "total(count=3,price=4)，即 count > price 吗？",
+            "total(count=3,price=4)，即 count > other",
+            "total(count=3,price=4,price=2)，即 count > price",
+            "total(count=3,price=f())，即 count > price",
+        ] {
+            check_input(&m, good).unwrap();
+        }
     }
 
     #[test]
