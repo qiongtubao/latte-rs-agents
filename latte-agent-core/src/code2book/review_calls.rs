@@ -203,7 +203,9 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
             delegation: None,
         })
     };
-    for direct_call in direct.into_iter().filter_map(entry) {
+    let named_count = direct.len();
+    let mut pending = direct.into_iter().filter_map(entry);
+    for direct_call in pending.by_ref() {
         selected.add(direct_call);
         if selected.0.len() == FRESH_DEFINITIONS {
             break;
@@ -241,6 +243,13 @@ fn local_context(raw: &str, source: &Source, claims: &str, remaining: &mut usize
                     }
                 }
             }
+        }
+    }
+    // A named pipeline can end beyond the two preferred slots. These
+    // definitions are already pinned locally, so spend only unused bytes.
+    if named_count > FRESH_DEFINITIONS {
+        for call in pending {
+            selected.add_within_budget(call);
         }
     }
     while !selected.0.is_empty() {
@@ -1027,6 +1036,21 @@ mod tests {
         let mut bytes = LIMIT;
         let short = local_context(&changed, &src, "pick", &mut bytes).unwrap();
         assert_eq!(short.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn named_pipeline_retains_its_last_direct_call_within_budget() {
+        let raw = "fn read() {}\nfn convert() {}\nfn emit() {}\nfn run(){read();convert();emit();}";
+        let source = Source {
+            path: "lib.rs".into(), symbol: "run".into(), start: 4, end: 4, definition: None,
+        };
+        let mut budget = LIMIT;
+        let calls = local_context(raw, &source, "read convert emit", &mut budget).unwrap();
+        assert_eq!(calls[2]["via"], "emit");
+        assert_eq!(budget + compact(&calls).unwrap().len(), LIMIT);
+        let mut small = LIMIT - budget - 1;
+        let limited = local_context(raw, &source, "read convert emit", &mut small).unwrap();
+        assert_eq!(limited.as_array().unwrap().len(), 2);
     }
 
     #[test]

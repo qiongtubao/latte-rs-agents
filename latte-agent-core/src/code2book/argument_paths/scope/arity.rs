@@ -71,6 +71,9 @@ fn counterexample(context: &str) -> bool {
 }
 
 pub(in crate::code2book) fn signature_conflict(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = signature::output_conflict(m, text) {
+        return Some(reason);
+    }
     if m.call_signatures.is_empty() || !text.contains('(') {
         return None;
     }
@@ -217,7 +220,7 @@ mod typed_tests {
         let raw = r#"fn run(){let n=parse("42");show(allowed(n,true)); send('a',1.0); wrap(n); later();}
 fn parse(text: &str) -> u32 { 42 }
 fn allowed(count: u32, enabled: bool) -> bool { enabled && count>10 }
-fn show(ready: bool) {}
+fn show(ready: bool) { println!("{ready}"); }
 fn send(c: char, value: f32) {}
 fn wrap<T>(value: T) {}
 async fn later() -> bool { true }"#;
@@ -238,6 +241,26 @@ async fn later() -> bool { true }"#;
         )
         .unwrap();
         m
+    }
+
+    #[test]
+    fn reject_numeric_output_only_for_direct_boolean_display() {
+        let m = fixture();
+        for bad in [
+            "show 打印 42。",
+            "show 打印 ready 的值 1 并换行。",
+            "终端打印一行 42，由 show 产生。",
+        ] {
+            assert!(signature_conflict(&m, bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "show 不会打印 42。",
+            "show 打印 true。",
+            "parse 输出 42，show 打印布尔值。",
+            "另一个函数输出 42。",
+        ] {
+            assert_eq!(signature_conflict(&m, ok), None, "{ok}");
+        }
     }
 
     #[test]
