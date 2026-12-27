@@ -1000,17 +1000,22 @@ impl Repair {
         Self::prepare_snapshot(snapshot, raw, feedback)
     }
 
-    pub(super) fn anchor_polish(&mut self, suggestion: &str) {
-        if self.scope == ["explanation"] {
-            if let Some(edit) = self.before["explanation"].as_str()
-                .and_then(|text| sentence::Edit::advisory(text, suggestion))
-            {
+    pub(super) fn anchor_polish(&mut self, original: &Draft, key: &str, suggestion: &str) -> Result<(), String> {
+        if self.scope != [key] {
+            return Err("复审要求修改其他字段，不能扩大本次润色范围".into());
+        }
+        if key == "explanation" {
+            if let Some(edit) = sentence::Edit::advisory(&original.explanation, suggestion) {
+                let current = self.before[key].as_str().ok_or("缺少待润色的讲解")?;
+                let edit = edit.rebase(&original.explanation, current)
+                    .ok_or("返工稿与选定句子以外的原文不一致")?;
                 self.base = publication::sha256(
                     format!("polish-sentence-v1:{}:{suggestion}", self.base).as_bytes()
                 )[..24].to_owned();
                 self.sentence = Some(edit);
             }
         }
+        Ok(())
     }
 
     fn prepare_snapshot(snapshot: &str, raw: &str, feedback: &str) -> Result<Option<Self>, String> {

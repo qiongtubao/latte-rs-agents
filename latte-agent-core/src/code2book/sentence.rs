@@ -151,6 +151,17 @@ impl Edit {
             .strip_suffix(&before[self.range.end..])
     }
 
+    // On rework the original quote may be gone. The unchanged prefix and
+    // suffix still delimit the only sentence the user chose to edit.
+    pub fn rebase(mut self, before: &str, current: &str) -> Option<Self> {
+        let replacement = self.replacement(before, current)?;
+        if before != current && self.apply(before, replacement).ok()? != current {
+            return None;
+        }
+        self.range.end = self.range.start + replacement.len();
+        Some(self)
+    }
+
     pub fn apply(&self, text: &str, replacement: &str) -> Result<String, String> {
         let replacement = replacement.trim();
         if replacement == text[self.range.clone()].trim()

@@ -17259,21 +17259,25 @@ async fn run_workflow_serial(
                         && step.output_key.as_deref() == Some("article_draft")
                 }) {
                     match crate::code2book::article_repair::Repair::prepare(&step_vars, feedback) {
-                        Ok(patch) => patch.map(|p| Arc::new(p.bind_review(article_baseline.as_ref()))),
+                        Ok(patch) => patch.map(|p| p.bind_review(article_baseline.as_ref())),
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     }
                 } else { None };
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
-                    && article_patch.is_none() && crate::code2book::polish::selection(topic).is_some()
+                    && crate::code2book::polish::selection(topic).is_some()
                 {
-                    match crate::code2book::polish::prepare(&ctx.cwd, topic, &step_vars) {
+                    let retry = article_patch.is_some();
+                    match crate::code2book::polish::prepare(&ctx.cwd, topic, &step_vars, article_patch) {
                         Ok((repair, advice)) => {
-                            article_patch = Some(Arc::new(repair));
-                            step_feedback = Some(advice);
+                            article_patch = Some(repair);
+                            if !retry {
+                                step_feedback = Some(advice);
+                            }
                         }
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     }
                 }
+                let mut article_patch = article_patch.map(Arc::new);
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW && step.id == "write"
                     && article_patch.is_none() && step.task_text().contains("{{article_batch}}")
                 {

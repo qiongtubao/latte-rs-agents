@@ -271,6 +271,7 @@ pub(crate) fn prepare(
     cwd: &Path,
     topic: &str,
     vars: &HashMap<String, String>,
+    retry: Option<article_repair::Repair>,
 ) -> Result<(article_repair::Repair, String), String> {
     let material = vars.get("material").ok_or("润色缺少材料")?;
     let receipt =
@@ -286,15 +287,19 @@ pub(crate) fn prepare(
         &draft,
         &payload,
     )?;
-    let mut vars = vars.clone();
-    vars.insert("article_draft".into(), compact(&draft)?);
-    let scope = format!(
-        "TARGETS: {}\n润色编号 {}",
-        json!([key]),
-        selection(topic).ok_or("缺少润色编号")?.0
-    );
-    let mut repair = article_repair::Repair::prepare(&vars, &scope)?.ok_or("无法定位待润色字段")?;
-    repair.anchor_polish(&suggestion);
+    let mut repair = if let Some(repair) = retry {
+        repair
+    } else {
+        let mut vars = vars.clone();
+        vars.insert("article_draft".into(), compact(&draft)?);
+        let scope = format!(
+            "TARGETS: {}\n润色编号 {}",
+            json!([key]),
+            selection(topic).ok_or("缺少润色编号")?.0
+        );
+        article_repair::Repair::prepare(&vars, &scope)?.ok_or("无法定位待润色字段")?
+    };
+    repair.anchor_polish(&draft, &key, &suggestion)?;
     Ok((
         repair,
         format!("用户选定的可选润色建议，仅供核对：{}", json!(suggestion)),
@@ -592,6 +597,39 @@ mod tests {
     }
 
     #[test]
+    fn rework_reanchors_the_rewritten_sentence_without_widening_the_patch() {
+        let mut original = draft();
+        original.explanation = "先看输入。读取数据时出现重复文字。最后核对结果。".into();
+        let advice = "explanation：建议改掉「重复文字」。";
+        let prepare = |text: &str, key: &str| {
+            let mut vars = article_repair::tests::fixture();
+            let mut current = original.clone();
+            current.explanation = text.into();
+            vars.insert("article_draft".into(), compact(&current).unwrap());
+            let mut repair =
+                article_repair::Repair::prepare(&vars, &format!("TARGETS: {}", json!([key])))
+                    .unwrap()
+                    .unwrap();
+            repair.anchor_polish(&original, "explanation", advice)?;
+            Ok::<_, String>(repair)
+        };
+        let current = "先看输入。改成新句。最后核对结果。";
+        let repair = prepare(current, "explanation").unwrap();
+        let patch = |value| {
+            json!({"base":repair.binding().base, "changes":[{"target":"explanation","value":value}]}).to_string()
+        };
+        let next: Draft = decode(&repair.apply(&patch("进一步说明读取条件。")).unwrap()).unwrap();
+        assert_eq!(
+            next.explanation,
+            "先看输入。进一步说明读取条件。最后核对结果。"
+        );
+        assert!(repair.apply(&patch("全文重写。改动其他句。")).is_err());
+        assert!(prepare(&next.explanation, "explanation").is_ok());
+        assert!(prepare("改了输入。改成新句。最后核对结果。", "explanation").is_err());
+        assert!(prepare(current, "recap").is_err());
+    }
+
+    #[test]
     fn quoted_polish_is_bound_to_one_sentence_at_write_and_publish() {
         let m = Material::deserialize(&payload()).unwrap();
         let mut before = draft();
@@ -602,7 +640,7 @@ mod tests {
         let mut patch = article_repair::Repair::prepare(&vars, r#"TARGETS: ["explanation"]"#)
             .unwrap()
             .unwrap();
-        patch.anchor_polish(advice);
+        patch.anchor_polish(&before, "explanation", advice).unwrap();
         assert!(patch.prompt(&vars["material"]).contains("sentence_context"));
         let mut after = draft();
         after.explanation = "先看输入。读取数据时出现其他措辞。最后核对结果。".into();
