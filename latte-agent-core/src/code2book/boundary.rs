@@ -1,0 +1,306 @@
+//! Derive a pair of adjacent, representable inputs for a complete predicate.
+//! These are predictions from the pinned source, never execution receipts.
+use super::*;
+use tree_sitter::Node;
+
+fn plain(mut n: Node<'_>) -> Option<Node<'_>> {
+    while n.kind() == "parenthesized_expression" {
+        n = n.named_child(0)?;
+    }
+    Some(n)
+}
+
+fn bounds(ty: &str) -> Option<(i128, i128)> {
+    let bits = match ty {
+        "i8" | "u8" => 8,
+        "i16" | "u16" => 16,
+        "i32" | "u32" => 32,
+        "i64" | "u64" => 64,
+        _ => return None, // no host assumptions for pointer-sized integers
+    };
+    Some(if ty.starts_with('u') {
+        (0, (1i128 << bits) - 1)
+    } else {
+        let half = 1i128 << (bits - 1);
+        (-half, half - 1)
+    })
+}
+
+pub(super) fn note(article: &Article, function: Node<'_>, raw: &str) -> Option<String> {
+    let source = &article.source;
+    if function.kind() != "function_item"
+        || function.has_error()
+        || !article
+            .coverage
+            .as_ref()?
+            .stages
+            .iter()
+            .any(|s| s == "branch")
+        || function
+            .prev_named_sibling()
+            .is_some_and(|p| p.kind() == "attribute_item")
+        || function
+            .named_children(&mut function.walk())
+            .any(|n| matches!(n.kind(), "function_modifiers" | "type_parameters"))
+    {
+        return None;
+    }
+    let text = |n: Node<'_>| &raw[n.byte_range()];
+    if text(function.child_by_field_name("return_type")?) != "bool" {
+        return None;
+    }
+    let mut numeric = None;
+    let mut flag = None;
+    let mut names = Vec::new();
+    for p in argument_paths::children(function.child_by_field_name("parameters")?)? {
+        let id = p.child_by_field_name("pattern")?;
+        if id.kind() != "identifier" {
+            return None;
+        }
+        let name = text(id);
+        let ty = text(p.child_by_field_name("type")?);
+        match ty {
+            "bool" if flag.is_none() => flag = Some(name),
+            _ if numeric.is_none() => numeric = Some((name, bounds(ty)?)),
+            _ => return None,
+        }
+        names.push(name);
+    }
+    let (param, (min, max)) = numeric?;
+    let body = argument_paths::children(function.child_by_field_name("body")?)?;
+    let [tail] = body.as_slice() else { return None };
+    let mut expr = plain(*tail)?;
+    let op = |n: Node<'_>| n.child_by_field_name("operator").map(text);
+    let mut enabled = false;
+    if let Some(flag) = flag {
+        enabled = match op(expr)? {
+            "&&" => true,
+            "||" => false,
+            _ => return None,
+        };
+        let left = plain(expr.child_by_field_name("left")?)?;
+        let right = plain(expr.child_by_field_name("right")?)?;
+        expr = if text(left) == flag {
+            right
+        } else if text(right) == flag {
+            left
+        } else {
+            return None;
+        };
+    }
+    if expr.kind() != "binary_expression"
+        || expr.start_position().row + 1 < source.start
+        || expr.end_position().row + 1 > source.end
+    {
+        return None;
+    }
+    let left = plain(expr.child_by_field_name("left")?)?;
+    let right = plain(expr.child_by_field_name("right")?)?;
+    let (literal, reverse) = if text(left) == param {
+        (right, false)
+    } else if text(right) == param {
+        (left, true)
+    } else {
+        return None;
+    };
+    if !matches!(literal.kind(), "integer_literal" | "unary_expression") {
+        return None;
+    }
+    let k = text(literal).replace('_', "").parse::<i128>().ok()?;
+    if !(min..=max).contains(&k) {
+        return None;
+    }
+    let (hi, above) = match (op(expr)?, reverse) {
+        (">", false) | ("<", true) => (k + 1, true),
+        (">=", false) | ("<=", true) => (k, true),
+        ("<", false) | (">", true) => (k, false),
+        ("<=", false) | (">=", true) => (k + 1, false),
+        _ => return None,
+    };
+    if hi <= min || hi > max {
+        return None;
+    }
+    let call = |value: i128| {
+        let args = names
+            .iter()
+            .map(|name| {
+                if *name == param {
+                    value.to_string()
+                } else {
+                    enabled.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}({args})", source.symbol)
+    };
+    Some(format!(
+        "按第 {} 行推导，{} 应返回 {}，{} 应返回 {}。",
+        expr.start_position().row + 1,
+        call(hi - 1),
+        !above,
+        call(hi),
+        above
+    ))
+}
+
+// Count distinct text inputs, not invocations (the same text may be tested
+// with several flags). Only evaluate explicit, closed, quoted examples.
+pub(super) fn missing_inputs(article: &Article) -> Option<String> {
+    use std::sync::LazyLock;
+    static COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[^0-9一二三四五六七八九十])([两二三四五六七八九2-9])\s*(?:个|种|组)\s*整数(?:文本|字符串)"
+        ).unwrap()
+    });
+    static QUOTED: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""([^"\n]*)"|“([^”\n]*)”"#).unwrap());
+    let c = article.coverage.as_ref()?;
+    if c.case_id.is_some() || c.expected.is_some() {
+        return None;
+    }
+    let question = [&article.question, &article.title]
+        .into_iter()
+        .find(|text| COUNT.is_match(text))?;
+    let count = COUNT.captures(question)?;
+    if ["不需要", "无需", "至多", "最多", "任选", "例如", "假设"]
+        .iter()
+        .any(|s| question.contains(s))
+    {
+        return None;
+    }
+    let required = match &count[1] {
+        "两" => 2,
+        n => n.parse().ok().or_else(|| {
+            "一二三四五六七八九"
+                .chars()
+                .position(|ch| n.starts_with(ch))
+                .map(|i| i + 1)
+        })?,
+    };
+    let mut ints = BTreeSet::new();
+    for input in std::iter::once(&c.condition).chain(c.contrast.iter().map(|x| &x.condition)) {
+        if ["例如", "如 ", "比如", "等", "任意", "其他", "…", "..."]
+            .iter()
+            .any(|s| input.contains(s))
+        {
+            return None;
+        }
+        if !QUOTED.is_match(input)
+            || QUOTED
+                .replace_all(input, "")
+                .bytes()
+                .any(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        for hit in QUOTED.captures_iter(input) {
+            let text = hit.get(1).or_else(|| hit.get(2))?.as_str();
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                ints.insert(text);
+            }
+        }
+    }
+    (ints.len() < required).then(|| {
+        format!(
+            "问题要求 {required} 个不同的整数文本，实验条件只列出 {} 个。请补齐输入并核对观察结果",
+            ints.len()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn article() -> Article {
+        serde_json::from_value(json!({"key":"branch","title":"判断","question":"以两个整数文本和非法文本作为输入",
+            "source":{"path":"lib.rs","symbol":"gate","start":1,"end":1},
+            "coverage":{"stages":["branch"],"condition":"分别以 \"42\" 和 \"invalid\" 为输入","observe":"观察结果"}})).unwrap()
+    }
+
+    fn predict(raw: &str) -> Option<String> {
+        let (sites, tree) = shared_statements::parse("lib.rs", raw)?;
+        let a = article();
+        let site = defining_site(&sites, &a.source)?;
+        note(&a, site.syntax_node(&tree)?, raw)
+    }
+
+    #[test]
+    fn threshold_uses_adjacent_values_and_preserves_argument_order() {
+        for (src, want) in [
+            (
+                "fn gate(n:u32,on:bool)->bool {on && n > 10}",
+                "gate(10, true) 应返回 false，gate(11, true) 应返回 true",
+            ),
+            (
+                "fn gate(skip:bool,n:i16)->bool {(20 <= n) || skip}",
+                "gate(false, 19) 应返回 false，gate(false, 20) 应返回 true",
+            ),
+            (
+                "fn gate(x:i8)->bool { x < -2 }",
+                "gate(-3) 应返回 true，gate(-2) 应返回 false",
+            ),
+            (
+                "fn gate(x:u64)->bool { 9_000 >= x }",
+                "gate(9000) 应返回 true，gate(9001) 应返回 false",
+            ),
+        ] {
+            assert!(predict(src).unwrap().contains(want), "{src}");
+        }
+    }
+
+    #[test]
+    fn never_predict_out_of_range_or_partial_expressions() {
+        for src in [
+            "fn gate(n:u8)->bool{n>255}",
+            "fn gate(n:u32)->bool{n>=0}",
+            "fn gate(n:i8)->bool{n < -128}",
+            "fn gate(n:i32)->bool{let n=n+1; n>2}",
+            "fn gate(n:u8)->bool{n>2 && n<5}",
+            "fn gate(n:usize)->bool{n>42}",
+            "async fn gate(n:i64)->bool{n>1}",
+        ] {
+            assert_eq!(predict(src), None, "{src}");
+        }
+    }
+
+    #[test]
+    fn repeated_cases_do_not_supply_another_integer_text() {
+        let mut a = article();
+        assert!(missing_inputs(&a).unwrap().contains("只列出 1 个"));
+        for (input, missing) in [
+            ("“5”和“5”", true),
+            ("“5”和“-7”", false),
+            ("例如 \"5\"", false),
+            ("任意两种输入", false),
+        ] {
+            a.coverage.as_mut().unwrap().condition = input.into();
+            assert_eq!(missing_inputs(&a).is_some(), missing, "{input}");
+        }
+    }
+
+    #[test]
+    fn outline_and_tasks_share_the_pinned_threshold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        git(cwd, &["init", "-q"]).unwrap();
+        let path = cwd.join("lib.rs");
+        std::fs::write(&path, "fn gate(n: u16) -> bool { n >= 128 }").unwrap();
+        git(cwd, &["add", "lib.rs"]).unwrap();
+        let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
+        std::fs::write(&path, "fn gate(n: u16) -> bool { n > 99 }").unwrap();
+        let mut a = article();
+        a.question = "比较边界两侧的结果".into();
+        let book: Book=serde_json::from_value(json!({"schema_version":SCHEMA,"revision":rev.trim(),"format":"md",
+            "outline":{"title":"比较","promise":"观察结果","parts":[{"title":"条件","goal":"验证边界",
+            "chapters":[{"key":"cases","title":"比较","goal":"比较边界","articles":[a]}]}]}})).unwrap();
+        let guides = shared_statements::guards::guides(cwd, &book);
+        let note = &guides["branch"][0];
+        assert!(note.contains("gate(127) 应返回 false，gate(128) 应返回 true"));
+        assert!(outline_markdown(cwd, &book).contains(note));
+        assert!(plan_tasks("sample", &book, true, &guides)
+            .unwrap()
+            .contains(note));
+    }
+}

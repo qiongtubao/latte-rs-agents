@@ -276,6 +276,9 @@ pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, 
             let Some(site) = defining_site(&sites, &a.source) else {
                 continue;
             };
+            if let Some(note) = site.syntax_node(&tree).and_then(|f| boundary::note(a, f, &raw)) {
+                notes.entry(a.key.clone()).or_default().push(note);
+            }
             for (line, input) in inputs::collect(&book.outline, a, &raw, &sites, &tree) {
                 notes
                     .entry(a.key.clone())
