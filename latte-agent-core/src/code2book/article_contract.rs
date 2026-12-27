@@ -165,6 +165,14 @@ impl ArticleContract<'_> {
                 proof: None,
             };
         }
+        if let Some(primary) = boundary::primary(m) {
+            return ExampleOwnership {
+                input: (draft["example_input"] == primary.input).then_some("boundary_cases"),
+                result: (draft["example_result"] == primary.result).then_some("boundary_cases"),
+                reason: None,
+                proof: Some(json!(primary.proof)),
+            };
+        }
         use article_batches::{ExampleBasis, GeneratedExample};
         let Some(GeneratedExample { example, basis }) = article_batches::generated_example(m)
         else {
@@ -375,6 +383,11 @@ impl<'a> ArticleContract<'a> {
                     }
                 }
                 evidence.insert("example_result", result);
+            }
+            if boundary::primary(m).is_some() {
+                for field in ["example_input", "example_result", "example_reason"] {
+                    evidence.entry(field).or_default().push("boundary_cases");
+                }
             }
             if facts.contains_key("fixed_arguments") {
                 evidence

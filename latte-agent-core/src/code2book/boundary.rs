@@ -123,6 +123,49 @@ impl Cases {
     }
 }
 
+// Bind only a direct primary invocation. An adjacent contrast, a negated
+// call or a prose mention does not select a primary example.
+pub(super) struct Primary<'a> {
+    pub(super) input: String,
+    pub(super) result: String,
+    pub(super) proof: &'a Cases,
+}
+
+pub(super) fn primary(m: &Material) -> Option<Primary<'_>> {
+    let c = m.coverage.as_ref()?;
+    if m.experiment.is_some() || m.branch_prediction.is_some() || c.expected.is_some() {
+        return None;
+    }
+    let cases = m.boundary_cases.as_ref()?;
+    let condition = c.condition.trim();
+    let direct = condition
+        .strip_prefix("调用")
+        .unwrap_or(condition)
+        .trim_start();
+    let (call, tail) = direct.split_once(')')?;
+    if tail.contains(['(', ')'])
+        || !(tail.is_empty() || tail.trim_start().starts_with(['，', ',', '。', '；']))
+    {
+        return None;
+    }
+    let (name, args) = call.split_once('(')?;
+    if name.trim_end() != cases.symbol {
+        return None;
+    }
+    let selected = cases.predictions.iter().find(|p| {
+        args.split(',')
+            .map(str::trim)
+            .eq(p.arguments.iter().map(ToString::to_string))
+    })?;
+    let input = format!("调用函数 {}", cases.call(selected));
+    call_facts::check_input(m, &input).ok()?;
+    Some(Primary {
+        input,
+        result: format!("函数的预期返回值为 {}", selected.expected),
+        proof: cases,
+    })
+}
+
 pub(super) fn note(article: &Article, function: Node<'_>, raw: &str) -> Option<String> {
     Some(derive(article, function, raw)?.note())
 }
@@ -460,6 +503,57 @@ mod tests {
             result: "true".into(),
         });
         assert!(render_article(&m, &d).0.contains(&format!("输入：{named}")));
+    }
+
+    #[test]
+    fn primary_binds_only_the_selected_call_and_preserves_measured_values() {
+        let raw = "bool gate(bool on, int n){ return on && n > 10; }";
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.source_path = "gate.cpp".into();
+        m.symbol = "gate".into();
+        m.start_line = 1;
+        m.code = vec![raw.into()];
+        m.coverage = article().coverage;
+        m.boundary_cases = native("gate.cpp", raw);
+        for condition in [
+            "不要调用 gate(true,11)",
+            "gate(false,11)",
+            "gate(true,11) && other",
+            "gate(true,11)，再调用 gate(true,10)",
+            "gate(true, 12)",
+            "obj.gate(true,11)",
+            "gate(true,1 1)",
+        ] {
+            m.coverage.as_mut().unwrap().condition = condition.into();
+            assert!(primary(&m).is_none(), "{condition}");
+        }
+        for (condition, call, result) in [
+            ("调用 gate(true,11)，观察条件", "gate(true, 11)", "true"),
+            ("gate( true , 10 )", "gate(true, 10)", "false"),
+        ] {
+            m.coverage.as_mut().unwrap().condition = condition.into();
+            let p = primary(&m).unwrap();
+            assert_eq!(p.input, format!("调用函数 {call}"));
+            assert_eq!(p.result, format!("函数的预期返回值为 {result}"));
+            let reason = "先检查开关，再比较数量是否超过十";
+            let draft =
+                json!({"example_input":p.input,"example_result":p.result,"example_reason":reason});
+            let owner = article_contract::ArticleContract::example_ownership(&m, &draft);
+            assert_eq!(owner.source("example_input"), Some("boundary_cases"));
+            assert_eq!(owner.source("example_result"), Some("boundary_cases"));
+            assert_eq!(owner.source("example_reason"), None);
+            let mut issues = article_repair::Failure::default();
+            check_example(&m, &p.input, "函数的预期返回值为未知", reason, &mut issues);
+            assert!(issues.only_field("example_result"));
+        }
+        m.experiment = Some(Experiment {
+            article: "test".into(),
+            revision: m.revision.clone(),
+            probe_sha256: "a".repeat(64),
+            input: "input".into(),
+            result: "out".into(),
+        });
+        assert!(primary(&m).is_none());
     }
 
     fn native(path: &str, raw: &str) -> Option<Cases> {

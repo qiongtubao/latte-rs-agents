@@ -6614,6 +6614,16 @@ fn check_example(
                 }
             }
         }
+        if let Some(primary) = boundary::primary(material) {
+            for (field, actual, expected) in [
+                ("example_input", input, primary.input),
+                ("example_result", result, primary.result),
+            ] {
+                if actual != expected {
+                    failures.add(field, format!("请保留固定源码的边界推演值「{expected}」"));
+                }
+            }
+        }
         references.check("example_input", input, failures);
         references.check("example_result", result, failures);
         check_paragraph("example_input", input, material, failures);
