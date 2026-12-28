@@ -1,6 +1,7 @@
 //! Evaluate integer comparisons feeding two literal returns through pure calls.
 //! These are predictions for an approved call, never measurements.
 use super::*;
+mod entry;
 
 pub(super) struct Shape {
     names: Vec<String>,
@@ -72,6 +73,8 @@ pub(super) fn shape(raw: &str, caller: Node<'_>, code: &str, callee: Node<'_>) -
 #[derive(Debug, Serialize, Deserialize)]
 pub(in crate::code2book) struct Prediction {
     call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::code2book) entry_line: Option<usize>,
     parameters: BTreeMap<String, i64>,
     comparison: String,
     comparison_site: String,
@@ -205,13 +208,19 @@ impl Prediction {
         m: &Material,
         raw: &str,
     ) -> Option<Self> {
-        let args = article_contract::primary_call::derive(m)?.arguments;
+        let (args, entry_line) = match article_contract::primary_call::derive(m) {
+            Some(call) => (call.arguments, None),
+            None => {
+                let (args, line) = entry::select(m, raw)?;
+                (args, Some(line))
+            }
+        };
         let src = &article.source;
         if !src.path.ends_with(".c") || m.coverage.is_none() {
             return None;
         }
         let mut paths = argument_paths::Paths::new(cwd, &book.revision);
-        Self::evaluate(src, raw, &args, |name, line| {
+        let mut prediction = Self::evaluate(src, raw, &args, |name, line| {
             let mut target: Option<&Source> = None;
             let mut path = None;
             for candidate in outline_articles(&book.outline)
@@ -239,7 +248,9 @@ impl Prediction {
                 return None;
             }
             Some((target.clone(), code, node))
-        })
+        })?;
+        prediction.entry_line = entry_line;
+        Some(prediction)
     }
 
     fn evaluate<'a>(
@@ -279,6 +290,7 @@ impl Prediction {
         }
         Some(Self {
             call: invocation(&src.symbol, args),
+            entry_line: None,
             contrast: shape.contrast(&g, args, taken),
             parameters,
             comparison: format!("{a} {} {b}", g.op),
@@ -386,7 +398,11 @@ impl Prediction {
         let operation = if self.negated { "取反后的" } else { "" };
         (
             format!("调用 {}，其中 {bindings}", self.call),
-            format!("{} 返回 {}", self.call, self.result),
+            if self.entry_line.is_some() {
+                format!("{} 返回 {}，main 直接返回同一个值。", self.call, self.result)
+            } else {
+                format!("{} 返回 {}", self.call, self.result)
+            },
             format!(
                 "{} 比较 {}，结果为{}。第 {} 行{operation}条件为{}，因此执行第 {} 行的 return {}。",
                 self.comparison_site,

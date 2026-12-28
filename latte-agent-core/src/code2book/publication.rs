@@ -575,6 +575,11 @@ pub(super) fn publish(
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
     let deps = dependencies(cwd, id, book, article)?;
     receipt["_blocks"] = blocks.unwrap_or_else(|| json!({}));
+    if let Some(worked_example::Proof::Branch(proof)) = &material.branch_prediction {
+        if let Some(line) = proof.entry_line {
+            receipt["_blocks"]["entry_call_line"] = json!(line);
+        }
+    }
     if !material.callee_locals.is_empty() {
         receipt["_blocks"]["callee_locals"] = json!(material.callee_locals);
     }
@@ -833,6 +838,24 @@ fn read_review(
         return Err(format!("{input} 的材料或正文与验收版本不符，请重新审阅"));
     }
     article_blocks::check_receipts(saved, &draft, material)?;
+    // Bind new generated fields to the pinned entry call. Historical prose
+    // needs a factual check, but has no obligation to match a later template.
+    let entry = match &material.branch_prediction {
+        Some(worked_example::Proof::Branch(p)) if p.entry_line.is_some() => Some(p),
+        _ => None,
+    };
+    if let Some(line) = saved["_blocks"].get("entry_call_line") {
+        if line.as_u64().is_none() || *line != json!(entry.and_then(|p| p.entry_line)) || !verified_blocks(saved)? {
+            return Err(format!("{input} 的入口调用与验收版本不符，请重新审阅"));
+        }
+    } else if let Some(proof) = entry {
+        if matches!(purpose, Purpose::Current) {
+            if let Some(reason) = proof.legacy_entry_conflict(&draft) {
+                return Err(format!("{input}：example_result {reason}。请运行 /book-write {input}"));
+            }
+        }
+        material.branch_prediction = None;
+    }
     match purpose {
         Purpose::Current => article_contract::check_submission(&draft, material),
         Purpose::RecoverJournal => check_fields(&draft, material).finish(),
