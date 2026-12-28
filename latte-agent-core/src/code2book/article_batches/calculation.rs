@@ -832,8 +832,22 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let (question, answer) = batch.example_check().unwrap();
         assert!(question.ends_with('？') && !question.contains("= 3"));
         assert!(answer.contains("13 >> 2 = 3"));
+        let mut draft = json!(batch.example.as_ref().unwrap());
+        draft["self_check"] = json!(question);
+        draft["answer"] = json!(answer);
+        let locked = |value: &Value| article_contract::ArticleContract::example_conflict(
+            &m, value, &["answer".into()]
+        ).is_some();
+        assert!(locked(&draft));
+        draft["example_reason"] = json!("另一种推演");
+        assert!(!locked(&draft));
         batch.example.as_mut().unwrap().example_reason = "另一种推演".into();
         assert!(batch.example_check().is_none());
+        let mut question = "换一种推演核实结果".to_owned();
+        let mut answer = "按新假设计算。".to_owned();
+        batch.bind_check(&mut question, &mut answer);
+        assert_eq!(question, "换一种推演核实结果");
+        assert_eq!(answer, "按新假设计算。");
     }
 
     #[test]

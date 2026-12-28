@@ -105,13 +105,14 @@ pub(super) enum ExampleBasis {
 pub(super) struct GeneratedExample {
     pub(super) example: Example,
     pub(super) basis: ExampleBasis,
+    exercise: Option<(String, String)>,
 }
 
 // Use the same generator and precedence at write time and on replay.
 pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
     let coverage = m.coverage.as_ref()?;
     // The writer supplies only the explanation for a selected boundary case.
-    if boundary::primary(m).is_some() { return None; }
+    if m.experiment.is_some() || boundary::primary(m).is_some() { return None; }
     if let Some(plan) = worked_example::plan(m) {
         return Some(GeneratedExample {
             example: Example {
@@ -120,6 +121,7 @@ pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
                 example_reason: plan.reason.clone(),
             },
             basis: ExampleBasis::Branch(json!(m.branch_prediction)),
+            exercise: plan.exercise.clone(),
         });
     }
     if let Some(address) = address::derive(m) {
@@ -130,11 +132,13 @@ pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
                 example_result,
                 example_reason,
             },
+            exercise: Some(address.boundary()),
             basis: ExampleBasis::Address(address),
         });
     }
     if let Some((example_result, example_reason, proof)) = calculation_steps::context::prediction(m) {
         return Some(GeneratedExample {
+            exercise: calculation_steps::context::exercise(m, &coverage.condition, &example_result),
             example: Example { example_input: coverage.condition.clone(), example_result, example_reason },
             basis: ExampleBasis::Decision(proof),
         });
@@ -143,7 +147,41 @@ pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
     Some(GeneratedExample {
         example: calc.example(coverage)?,
         basis: ExampleBasis::Calculation(calc.evidence()?),
+        exercise: Some(calc.exercise()),
     })
+}
+
+// The same selected example owns the exercise in writing, review and
+// replay. Arithmetic also depends on the assumptions in the explanation.
+pub(super) fn exercise_for(
+    m: &Material,
+    input: &str,
+    result: &str,
+    reason: Option<&str>,
+) -> Option<(String, String)> {
+    let generated = generated_example(m)?;
+    let example = generated.example;
+    if input != example.example_input || result != example.example_result {
+        return None;
+    }
+    let fixed_reason = matches!(generated.basis, ExampleBasis::Calculation(_))
+        || worked_example::plan(m).is_some_and(|p| p.fixed_reason);
+    if fixed_reason && reason != Some(example.example_reason.as_str()) {
+        return None;
+    }
+    generated.exercise
+}
+
+// Authored exercises are independent. Require a regenerated answer only
+// when the question and its source-derived example are both unchanged.
+pub(super) fn stale_answer(m: &Material, draft: &Draft) -> Option<String> {
+    if worked_example::plan(m).is_some() {
+        return None; // The branch plan already validates and refreshes both fields.
+    }
+    let (question, answer) = exercise_for(
+        m, &draft.example_input, &draft.example_result, Some(&draft.example_reason),
+    )?;
+    (draft.self_check == question && draft.answer != answer).then_some(answer)
 }
 
 // Only normalize newly generated narrative fields. Experiment inputs,
@@ -238,10 +276,6 @@ struct Body {
 // contrast arm before validation. Never change an existing question.
 fn bind_self_check(m: &Material, question: &mut String, answer: &mut String) {
     if question.contains(['？', '?']) || question.trim().is_empty() || answer.trim().is_empty() {
-        return;
-    }
-    if let Some(calc) = calculation::derive(m) {
-        (*question, *answer) = calc.exercise();
         return;
     }
     let Some(c) = m
@@ -634,6 +668,15 @@ pub(super) fn review_seed(
                     return Some(migration::Seed::Draft(compact(&next).ok()?));
                 }
             }
+            if let Some(answer) = stale_answer(&m, &draft) {
+                if restored.is_some() || !failure.only_field("answer") {
+                    return None;
+                }
+                let mut next = draft;
+                next.answer = answer;
+                article_contract::check_submission(&next, &m).ok()?;
+                return Some(migration::Seed::Draft(compact(&next).ok()?));
+            }
             let mut patch = failure.published_repair(loaded, &draft)?;
             if restored.is_none() {
                 if let Some(raw) = corrected_prose(&draft, &m, &failure) {
@@ -940,29 +983,12 @@ impl Batch {
     // manually revised examples may use different symbols or assumptions.
     fn example_check(&self) -> Option<(String, String)> {
         let example = self.example.as_ref()?;
-        let coverage = self.material.coverage.as_ref()?;
-        if let Some(plan) = worked_example::plan(&self.material) {
-            if plan.matches_example(&example.example_input, &example.example_result, &example.example_reason) {
-                return plan.exercise.clone();
-            }
-            return None;
-        }
-        if let Some(facts) = address::derive(&self.material) {
-            let (input, result, _) = facts.example(&coverage.condition);
-            return (example.example_input == input && example.example_result == result)
-                .then(|| facts.boundary());
-        }
-        if let Some(check) = calculation_steps::context::exercise(
-            &self.material, &example.example_input, &example.example_result,
-        ) {
-            return Some(check);
-        }
-        let calc = calculation::derive(&self.material)?;
-        let generated = calc.example(coverage)?;
-        (example.example_input == generated.example_input
-            && example.example_result == generated.example_result
-            && example.example_reason == generated.example_reason)
-            .then(|| calc.exercise())
+        exercise_for(
+            &self.material,
+            &example.example_input,
+            &example.example_result,
+            Some(&example.example_reason),
+        )
     }
 
     fn bind_check(&self, question: &mut String, answer: &mut String) {
@@ -1394,6 +1420,7 @@ mod tests {
             let example = next.example.as_ref().unwrap();
             assert_eq!(example.example_input, "调用函数 gate(11)");
             assert_eq!(example.example_result, "函数的预期返回值为 1");
+            assert!(next.example_check().is_none());
             assert_eq!(example.example_reason, reason);
         }
     }

@@ -832,6 +832,13 @@ mod tests {
             assert!(locked(&draft).is_some());
             draft["answer"] = json!("手工修改的答案");
             assert!(locked(&draft).is_none());
+            let mut candidate: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+            candidate.example_input.clone_from(input);
+            candidate.example_result.clone_from(&result);
+            candidate.self_check.clone_from(&question);
+            assert_eq!(article_batches::stale_answer(&m, &candidate).as_ref(), Some(&answer));
+            candidate.example_input = "切换到另一个输入。".into();
+            assert!(article_batches::stale_answer(&m, &candidate).is_none());
             assert!(scope_conflict(&m, input, &result, &answer).is_none());
             assert!(question.contains("跳过了第 6 行"));
             assert!(answer.contains(expr));

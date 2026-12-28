@@ -394,10 +394,40 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         assert!(!task.contains("换个输入以后会怎样"));
         let Output::Next(b)=b.accept(&json!({"terms":{"下标":"从零开始给每个位置编号"},"explanation":"将下标乘以步长，再加上基址得到返回地址。"}).to_string()).unwrap() else {panic!()};
         let Output::Complete(draft)=b.accept(&json!({"introduction":"从第二个位置的地址出发。","recap":"地址等于基址加上下标与步长的乘积。"}).to_string()).unwrap() else {panic!()};
-        let draft: Draft = decode(&draft).unwrap();
-        assert_eq!(
-            (draft.self_check, draft.answer),
-            derive(&m).unwrap().boundary()
+        let mut draft: Draft = decode(&draft).unwrap();
+        let (question, answer) = derive(&m).unwrap().boundary();
+        assert_eq!(draft.self_check, question);
+        assert_eq!(draft.answer, answer);
+        for field in ["self_check", "answer"] {
+            assert!(article_contract::ArticleContract::example_conflict(
+                &m, &json!(draft), &[field.into()]
+            ).is_some(), "{field}");
+        }
+        draft.answer = "下标为零时地址发生变化。".into();
+        assert!(article_contract::check_submission(&draft, &m).unwrap_err().only_field("answer"));
+        let mut payload = json!(m);
+        payload["_write_inputs"] = json!("pinned");
+        let mut receipt = json!(draft);
+        receipt["_write_inputs"] = payload["_write_inputs"].clone();
+        receipt["_approval_sha256"] = json!(publication::approval(&m, &draft).unwrap());
+        receipt["_blocks"] = article_batches::signatures(&payload, &draft, &wf.steps[0]).unwrap();
+        receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, &draft, &m).unwrap();
+        let seed = |r: &Value| article_batches::review_seed(
+            r, &payload, &wf.steps[0], &payload.to_string(), None,
         );
+        let Some(migration::Seed::Draft(raw)) = seed(&receipt) else {
+            panic!("expected only the answer to be regenerated");
+        };
+        let mut expected = json!(draft);
+        expected["answer"] = json!(answer);
+        assert_eq!(decode::<Value>(&raw).unwrap(), expected);
+        receipt["_write_inputs"] = json!("different");
+        assert!(seed(&receipt).is_none());
+        draft.self_check = "这里的下标表示什么？".into();
+        draft.answer = "它表示当前位置的编号。".into();
+        article_contract::check_submission(&draft, &m).unwrap();
+        assert!(article_contract::ArticleContract::example_conflict(
+            &m, &json!(draft), &["answer".into()]
+        ).is_none());
     }
 }

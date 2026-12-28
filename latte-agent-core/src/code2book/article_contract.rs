@@ -174,7 +174,7 @@ impl ArticleContract<'_> {
             };
         }
         use article_batches::{ExampleBasis, GeneratedExample};
-        let Some(GeneratedExample { example, basis }) = article_batches::generated_example(m)
+        let Some(GeneratedExample { example, basis, .. }) = article_batches::generated_example(m)
         else {
             return ExampleOwnership::default();
         };
@@ -260,11 +260,12 @@ impl ArticleContract<'_> {
                     return Some("自测与答案由固定源码的对照输入共同生成，不能单独改写。".into());
                 }
             }
-            if let Some((question, answer)) = calculation_steps::context::exercise(
+            if let Some((question, answer)) = article_batches::exercise_for(
                 m, draft["example_input"].as_str()?, draft["example_result"].as_str()?,
+                draft["example_reason"].as_str(),
             ) {
                 if draft["self_check"] == question && draft["answer"] == answer {
-                    return Some("自测与答案由固定源码的布尔条件共同生成，请核对条件与动作，解释性修订请定位到正文。".into());
+                    return Some("自测与答案由固定源码和主例共同生成，解释性修订请定位到正文。".into());
                 }
             }
         }
@@ -676,6 +677,9 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    if let Some(answer) = article_batches::stale_answer(m, draft) {
+        failures.add("answer", format!("请沿用主例自测的推演结果「{answer}」"));
+    }
     if let Some(formula) = article_batches::Formula::derive_for(m) {
         formula.check(m, draft, &mut failures);
     }
