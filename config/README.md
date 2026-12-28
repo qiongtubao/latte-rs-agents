@@ -35,6 +35,17 @@
 - `scripts/sync-config.sh [目标项目路径]` —— 把 `config/agents` + `prompts/`
   推到**另一个项目**的 `.latte/`。
 
+## 离线检查角色模型链
+
+在目标项目目录运行 `latte-agent config check`，检查合并全局和项目配置后的全部角色。要限制检查范围，可以指定工作流或角色。
+
+```sh
+latte-agent config check --workflow code2book --workflow code2book_write_article
+latte-agent config check --workflow outline_split --role tester_blackbox
+```
+
+检查会递归收集工作流声明的角色，包括可选角色，并按实际解析顺序列出候选模型。未找到工作流、角色或没有可用候选模型时返回非零退出码。检查只读取配置，不请求模型服务，无法验证远端鉴权、额度和延迟。若角色只引用了停用的模型，请在该角色的 `model_chain` 中显式添加允许使用的备用模型。
+
 ## 运行时分层
 
 > **What this directory is**: `config/` is a **reference / template**

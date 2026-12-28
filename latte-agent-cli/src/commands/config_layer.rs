@@ -149,6 +149,18 @@ pub fn load_discussion_config(project_dir: &std::path::Path) -> DiscussionConfig
 pub fn load(
     project_agents: Option<&str>,
     project_models: Option<&str>,
+    cli: CliOverrides,
+) -> AgentResult<Resolved> {
+    let resolved = load_for_check(project_agents, project_models, cli)?;
+    warn_unresolvable_roles(&resolved.resolver);
+    Ok(resolved)
+}
+
+// A scoped audit reports only its own roles. Use the same layers and
+// resolver as normal startup, without the unrelated all-role warning.
+pub(super) fn load_for_check(
+    project_agents: Option<&str>,
+    project_models: Option<&str>,
     _cli: CliOverrides,
 ) -> AgentResult<Resolved> {
     // Layer 3 (lowest): global ~/.latte/models.{yaml,toml} + ~/.latte/models.d/
@@ -261,7 +273,6 @@ pub fn load(
     let merged = global.merge_into_project(&project_cfg);
 
     let resolver = ModelResolver::from_layered_config(&merged, &project_cfg)?;
-    warn_unresolvable_roles(&resolver);
 
     // Load project discussion config
     let discussion = load_discussion_config(

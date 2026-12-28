@@ -377,7 +377,10 @@ impl ChatCmd {
             io::stdin().read_line(&mut input)?;
             let input = input.trim_end_matches(['\n', '\r']);
             let command = input.split_whitespace().next().unwrap_or_default();
-            if matches!(command, "/wf" | "/wf-resume") || book_workflow_command(command).is_some() {
+            // Exit commands must not consume a model turn when stdin is piped.
+            if matches!(command, "/quit" | "/exit" | "/wf" | "/wf-resume")
+                || book_workflow_command(command).is_some()
+            {
                 session.handle_command(input).await?;
                 return Ok(());
             }

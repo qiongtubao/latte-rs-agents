@@ -1,6 +1,9 @@
 //! `latte-agent config` — show or modify configuration.
 
+use std::collections::BTreeSet;
+
 use clap::{Args, Subcommand};
+use latte_agent_core::{model_resolver::ModelTier, workflow::load_workflow};
 
 use super::config_layer::CliOverrides;
 
@@ -16,6 +19,8 @@ pub struct ConfigCmd {
 enum ConfigAction {
     /// Show current configuration.
     Show(ConfigShow),
+    /// Check configured role model chains offline. Defaults to all roles.
+    Check(ConfigCheck),
 }
 
 #[derive(Args, Debug)]
@@ -37,9 +42,87 @@ impl ConfigCmd {
     pub async fn run(&self) -> AnyResult {
         match &self.action {
             ConfigAction::Show(show) => show.run().await,
+            ConfigAction::Check(check) => check.run(),
         }
     }
 }
+#[derive(Args, Debug)]
+struct ConfigCheck {
+    /// Include declared speakers of this workflow and its nested workflows.
+    #[arg(long = "workflow", value_name = "NAME")]
+    workflows: Vec<String>,
+    /// Include a role by ID. Repeat or separate IDs with commas.
+    #[arg(long = "role", value_name = "ID", value_delimiter = ',')]
+    roles: Vec<String>,
+    #[arg(long, default_value = ".latte/agents.d")]
+    agents_config: String,
+    #[arg(long, default_value = ".latte/models.d")]
+    models_config: String,
+}
+
+impl ConfigCheck {
+    fn run(&self) -> AnyResult {
+        let cwd = std::env::current_dir()?;
+        let mut roles: BTreeSet<_> = self.roles.iter().cloned().collect();
+        let mut pending = self.workflows.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let workflow = load_workflow(&name, &cwd)?;
+            roles.extend(workflow.speaker_roles());
+            pending.extend(workflow.steps.into_iter().filter_map(|step| step.workflow));
+        }
+
+        let resolved = super::config_layer::load_for_check(
+            Some(&self.agents_config),
+            Some(&self.models_config),
+            CliOverrides::default(),
+        )?;
+        if self.workflows.is_empty() && self.roles.is_empty() {
+            roles.extend(resolved.config.roles.keys().cloned());
+            if roles.is_empty() {
+                return Err("no configured roles found".into());
+            }
+        }
+
+        let mut failed = 0;
+        for id in &roles {
+            let Some((chain, tier)) = resolved.resolver.role_model_assignment(id) else {
+                eprintln!("{id}: unknown role");
+                failed += 1;
+                continue;
+            };
+            match resolved
+                .resolver
+                .resolve_chain(id, tier.unwrap_or(ModelTier::Standard), &chain)
+            {
+                Ok(models) => {
+                    let ids = models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+                    println!("{id} -> {}", ids.join(" -> "));
+                }
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("{id}: {error}");
+                    if let Some(paths) = resolved.sources.role_files.get(id) {
+                        eprintln!("  {}", paths.join(", "));
+                    }
+                }
+            }
+        }
+        if failed > 0 {
+            return Err(format!(
+                "{failed} of {} roles could not resolve a model",
+                roles.len()
+            )
+            .into());
+        }
+        println!("{} roles resolved (offline)", roles.len());
+        Ok(())
+    }
+}
+
 impl ConfigShow {
     async fn run(&self) -> AnyResult {
         println!("=== Configuration ===\n");
