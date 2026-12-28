@@ -578,6 +578,9 @@ pub(super) fn publish(
     if let Some(worked_example::Proof::Branch(proof)) = &material.branch_prediction {
         if let Some(line) = proof.entry_line {
             receipt["_blocks"]["entry_call_line"] = json!(line);
+            if !proof.entry_sites.is_empty() {
+                receipt["_blocks"]["entry_call_sites"] = json!(proof.entry_sites);
+            }
         }
     }
     if !material.callee_locals.is_empty() {
@@ -844,7 +847,13 @@ fn read_review(
         Some(worked_example::Proof::Branch(p)) if p.entry_line.is_some() => Some(p),
         _ => None,
     };
-    if let Some(line) = saved["_blocks"].get("entry_call_line") {
+    let blocks = &saved["_blocks"];
+    if blocks.get("entry_call_line").is_some() || blocks.get("entry_call_sites").is_some() {
+        let sites = entry.filter(|p| !p.entry_sites.is_empty()).map(|p| json!(p.entry_sites));
+        if blocks.get("entry_call_sites") != sites.as_ref() {
+            return Err(format!("{input} 的入口调用链与验收版本不符，请重新审阅"));
+        }
+        let line = &blocks["entry_call_line"];
         if line.as_u64().is_none() || *line != json!(entry.and_then(|p| p.entry_line)) || !verified_blocks(saved)? {
             return Err(format!("{input} 的入口调用与验收版本不符，请重新审阅"));
         }

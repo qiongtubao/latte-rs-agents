@@ -3,11 +3,21 @@
 //! prove the selected path and output independently.
 use super::*;
 
+pub(super) struct Trace {
+    pub line: usize,
+    pub via: Vec<String>,
+    // From the lesson back to main. Local-only receipts predate this field.
+    pub sites: Vec<Source>,
+}
+
 pub(super) fn select(
+    cwd: &Path,
     book: &Book,
+    lesson: &Source,
     m: &Material,
-    raw: &str,
-) -> Option<(Vec<i64>, usize, Vec<String>)> {
+    local: &str,
+    paths: &mut argument_paths::Paths,
+) -> Option<(Vec<i64>, Trace)> {
     let plan = m.coverage.as_ref()?;
     if m.experiment.is_some()
         || plan.stages != ["state"]
@@ -27,32 +37,45 @@ pub(super) fn select(
         return None;
     };
     let source: Source = serde_json::from_value(row["source"].clone()).ok()?;
-    if source.path != m.source_path || row["callee"] != m.symbol {
+    if row["callee"] != m.symbol {
         return None;
     }
-    let tree = return_facts::parse_c(raw)?;
-    let sites = symbols::index("c", raw).ok()?;
     let mut key = row["article"].as_str()?;
-    let mut target = m.symbol.as_str();
+    let mut target = lesson;
+    let mut trace = Vec::new();
     let mut via = Vec::new();
     let mut maps: Vec<Vec<usize>> = Vec::new();
-    let mut seen = BTreeSet::from([target]);
+    let mut seen = BTreeSet::from([target.symbol.as_str()]);
     loop {
         let mut matches = outline_articles(&book.outline).filter(|a| a.key == key);
         let article = matches.next()?;
         let src = &article.source;
         let name = src.symbol.as_str();
         if matches.next().is_some()
-            || src.path != source.path
             || !seen.insert(name)
-            || sites
-                .iter()
-                .any(|s| matches!(s.kind, Kind::Macro(_)) && (s.name == name || s.name == target))
-            || sites
-                .iter()
-                .filter(|s| s.kind == Kind::Definition && s.name == name)
-                .count()
-                != 1
+            || (via.is_empty() && src.path != source.path)
+        {
+            return None;
+        }
+        let remote;
+        let raw = if src.path == lesson.path {
+            local
+        } else {
+            if graph_language(&src.path).ok()? != "c" {
+                return None;
+            }
+            remote = source_text(cwd, &book.revision, &src.path).ok()?;
+            &remote
+        };
+        let tree = return_facts::parse_c(raw)?;
+        let sites = symbols::index("c", raw).ok()?;
+        if sites.iter().any(|s| {
+            matches!(s.kind, Kind::Macro(_)) && (s.name == name || s.name == target.symbol)
+        }) || sites
+            .iter()
+            .filter(|s| s.kind == Kind::Definition && s.name == name)
+            .count()
+            != 1
         {
             return None;
         }
@@ -69,7 +92,7 @@ pub(super) fn select(
         let start = call.start_position().row + 1;
         let end = call.end_position().row + 1;
         if callee.kind() != "identifier"
-            || &raw[callee.byte_range()] != target
+            || &raw[callee.byte_range()] != target.symbol
             || start < src.start
             || end > src.end
             || (via.is_empty()
@@ -77,6 +100,23 @@ pub(super) fn select(
         {
             return None;
         }
+        // A writing dependency alone cannot prove external C linkage.
+        if src.path != target.path {
+            if outline_articles(&book.outline)
+                .flat_map(|a| std::iter::once(&a.source).chain(&a.supporting_sources))
+                .any(|s| s.symbol == target.symbol && s.path != target.path)
+            {
+                return None;
+            }
+            paths.cited_guard(&src.path, start, target)?;
+        }
+        trace.push(Source {
+            path: src.path.clone(),
+            symbol: name.into(),
+            start,
+            end,
+            definition: None,
+        });
         let args = call.child_by_field_name("arguments")?;
         if name == "main" {
             let params = func
@@ -100,7 +140,17 @@ pub(super) fn select(
                 }
                 values = map.iter().map(|&i| values[i]).collect();
             }
-            return call_facts::compatible_example(m, &values).then_some((values, start, via));
+            if trace.iter().all(|s| s.path == lesson.path) {
+                trace.clear();
+            }
+            return call_facts::compatible_example(m, &values).then_some((
+                values,
+                Trace {
+                    line: start,
+                    via,
+                    sites: trace,
+                },
+            ));
         }
         let [prior] = article.writing_dependencies() else {
             return None;
@@ -131,7 +181,7 @@ pub(super) fn select(
         }
         maps.push(map);
         via.push(name.to_owned());
-        target = name;
+        target = src;
         key = prior;
     }
 }
@@ -186,6 +236,23 @@ impl Prediction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn local_select(
+        book: &Book,
+        m: &Material,
+        raw: &str,
+    ) -> Option<(Vec<i64>, usize, Vec<String>)> {
+        let cwd = Path::new(".");
+        let lesson = outline_articles(&book.outline).find(|a| a.key == "route")?;
+        let (args, trace) = select(
+            cwd,
+            book,
+            &lesson.source,
+            m,
+            raw,
+            &mut argument_paths::Paths::new(cwd, &book.revision),
+        )?;
+        Some((args, trace.line, trace.via))
+    }
     const RAW:&str="extern int fits(int,int);\nint route(int cap, int n) {\n if (!fits(n, cap)) {\n  return 3;\n }\n return 9;\n}\nint main(void) {\n return route(5, 6);\n}";
     fn fixture() -> (tempfile::TempDir, Book) {
         let dir = tempfile::tempdir().unwrap();
@@ -208,6 +275,64 @@ mod tests {
             {"key":"test","title":"比较","question":"如何比较","source":{"path":"test.c","symbol":"fits","start":1,"end":1}}
         ]}]}]}})).unwrap();
         (dir, book)
+    }
+
+    #[test]
+    fn external_relays_require_visible_compatible_prototypes_at_every_hop() {
+        let (dir, mut book) = fixture();
+        let cwd = dir.path();
+        let raw = RAW.split_once("int main").unwrap().0;
+        let relay =
+            "extern int route(int,int);\nint relay(int n,int cap) {\n return route(cap, n);\n}";
+        let main = "extern int relay(int,int);\nint main(void) {\n return relay(6,5);\n}";
+        let pin = |book: &mut Book, entry: &str, wrapper: &str| {
+            for (file, text) in [("app.c", raw), ("entry.c", entry), ("relay.c", wrapper)] {
+                std::fs::write(cwd.join(file), text).unwrap();
+            }
+            git(cwd, &["add", "."]).unwrap();
+            book.revision = String::from_utf8(git(cwd, &["write-tree"]).unwrap())
+                .unwrap()
+                .trim()
+                .into();
+        };
+        let articles = &mut book.outline.parts[0].chapters[0].articles;
+        articles[0].source.path = "entry.c".into();
+        articles[0].source.start = 2;
+        articles[0].source.end = 4;
+        articles[1].write_after = Some(vec!["relay".into()]);
+        articles.insert(1,serde_json::from_value(json!({"key":"relay","title":"转交请求","question":"如何传参","source":{"path":"relay.c","symbol":"relay","start":2,"end":4},"write_after":["entry"]})).unwrap());
+        pin(&mut book, main, relay);
+        std::fs::write(cwd.join("entry.c"), main.replace("6,5", "5,6")).unwrap();
+        let m = material(cwd, "book/sample/route", &book).unwrap();
+        let worked_example::Proof::Branch(proof) = m.branch_prediction.as_ref().unwrap() else {
+            panic!()
+        };
+        assert_eq!(proof.call, "route(5, 6)");
+        assert_eq!(proof.result, 3);
+        assert_eq!(
+            proof
+                .entry_sites
+                .iter()
+                .map(|s| (s.path.as_str(), s.start))
+                .collect::<Vec<_>>(),
+            [("relay.c", 3), ("entry.c", 3)]
+        );
+        let (input, result, reason) = m.branch_prediction.as_ref().unwrap().fields();
+        let mut valid = article_repair::Failure::default();
+        check_example(&m, &input, &result, &reason, &mut valid);
+        assert!(valid.finish().is_ok());
+        for (entry, wrapper) in [
+            (main.replace("int,int", "int,long"), relay.into()),
+            (main.replace("extern", "static"), relay.into()),
+            (main.into(), relay.replace("int,int", "long,int")),
+            (main.into(), relay.replace("extern int route(int,int);", "")),
+        ] {
+            pin(&mut book, &entry, &wrapper);
+            assert!(material(cwd, "book/sample/route", &book)
+                .unwrap()
+                .branch_prediction
+                .is_none());
+        }
     }
 
     #[test]
@@ -244,7 +369,7 @@ mod tests {
         check_example(&m, &input, &result, &reason, &mut valid);
         assert!(valid.finish().is_ok());
         assert_eq!(
-            select(&book, &m, &raw.replace("6, 5", "5, 6")),
+            local_select(&book, &m, &raw.replace("6, 5", "5, 6")),
             Some((vec![6, 5], 12, vec!["relay".into()]))
         );
         for changed in [
@@ -253,10 +378,10 @@ mod tests {
             "!route(cap,n)",
             "route(cap,n)+1",
         ] {
-            assert!(select(&book, &m, &raw.replace("route(cap, n)", changed)).is_none());
+            assert!(local_select(&book, &m, &raw.replace("route(cap, n)", changed)).is_none());
         }
         book.outline.parts[0].chapters[0].articles[1].write_after = Some(vec!["relay".into()]);
-        assert!(select(&book, &m, &raw).is_none());
+        assert!(local_select(&book, &m, &raw).is_none());
     }
 
     #[test]
@@ -306,7 +431,7 @@ mod tests {
     fn never_guess_a_call_or_override_competing_inputs() {
         let (dir, book) = fixture();
         let mut m = material(dir.path(), "book/sample/route", &book).unwrap();
-        assert_eq!(select(&book, &m, RAW), Some((vec![5, 6], 9, vec![])));
+        assert_eq!(local_select(&book, &m, RAW), Some((vec![5, 6], 9, vec![])));
         for replacement in [
             "return route(05, 6);",
             "return route(5+1, 6);",
@@ -315,17 +440,17 @@ mod tests {
             "return route(5,6)+1;",
         ] {
             assert_eq!(
-                select(&book, &m, &RAW.replace("return route(5, 6);", replacement)),
+                local_select(&book, &m, &RAW.replace("return route(5, 6);", replacement)),
                 None
             );
         }
         m.title = "另看 route(1,2)".into();
-        assert!(select(&book, &m, RAW).is_none());
+        assert!(local_select(&book, &m, RAW).is_none());
         m.title = "条件".into();
         m.coverage.as_mut().unwrap().condition = "n > cap".into();
-        assert!(select(&book, &m, RAW).is_none());
+        assert!(local_select(&book, &m, RAW).is_none());
         m.coverage.as_mut().unwrap().condition = "选择 n 小于 cap 的输入".into();
-        assert!(select(&book, &m, RAW).is_none());
+        assert!(local_select(&book, &m, RAW).is_none());
         m.coverage.as_mut().unwrap().condition = "进入函数".into();
         let rows = m
             .prerequisite_calls
@@ -334,6 +459,6 @@ mod tests {
             .as_array_mut()
             .unwrap();
         rows.push(rows[0].clone());
-        assert!(select(&book, &m, RAW).is_none());
+        assert!(local_select(&book, &m, RAW).is_none());
     }
 }

@@ -77,6 +77,8 @@ pub(in crate::code2book) struct Prediction {
     pub(in crate::code2book) entry_line: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     entry_via: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::code2book) entry_sites: Vec<Source>,
     parameters: BTreeMap<String, i64>,
     comparison: String,
     comparison_site: String,
@@ -210,18 +212,18 @@ impl Prediction {
         m: &Material,
         raw: &str,
     ) -> Option<Self> {
-        let (args, entry_line, entry_via) = match article_contract::primary_call::derive(m) {
-            Some(call) => (call.arguments, None, Vec::new()),
-            None => {
-                let (args, line, via) = entry::select(book, m, raw)?;
-                (args, Some(line), via)
-            }
-        };
         let src = &article.source;
         if !src.path.ends_with(".c") || m.coverage.is_none() {
             return None;
         }
         let mut paths = argument_paths::Paths::new(cwd, &book.revision);
+        let (args, entry) = match article_contract::primary_call::derive(m) {
+            Some(call) => (call.arguments, None),
+            None => {
+                let (args, trace) = entry::select(cwd, book, src, m, raw, &mut paths)?;
+                (args, Some(trace))
+            }
+        };
         let mut prediction = Self::evaluate(src, raw, &args, |name, line| {
             let mut target: Option<&Source> = None;
             let mut path = None;
@@ -251,8 +253,11 @@ impl Prediction {
             }
             Some((target.clone(), code, node))
         })?;
-        prediction.entry_line = entry_line;
-        prediction.entry_via = entry_via;
+        if let Some(trace) = entry {
+            prediction.entry_line = Some(trace.line);
+            prediction.entry_via = trace.via;
+            prediction.entry_sites = trace.sites;
+        }
         Some(prediction)
     }
 
@@ -295,6 +300,7 @@ impl Prediction {
             call: invocation(&src.symbol, args),
             entry_line: None,
             entry_via: Vec::new(),
+            entry_sites: Vec::new(),
             contrast: shape.contrast(&g, args, taken),
             parameters,
             comparison: format!("{a} {} {b}", g.op),
