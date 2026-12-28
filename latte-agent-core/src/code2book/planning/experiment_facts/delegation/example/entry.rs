@@ -13,7 +13,7 @@ pub(super) struct Trace {
 pub(super) fn select(
     cwd: &Path,
     book: &Book,
-    lesson: &Source,
+    lesson: &Article,
     m: &Material,
     local: &str,
     paths: &mut argument_paths::Paths,
@@ -33,28 +33,111 @@ pub(super) fn select(
     {
         return None;
     }
-    let [row] = m.prerequisite_calls.as_deref()?.as_array()?.as_slice() else {
-        return None;
-    };
-    let source: Source = serde_json::from_value(row["source"].clone()).ok()?;
-    if row["callee"] != m.symbol {
-        return None;
+    let rows = m.prerequisite_calls.as_deref()?.as_array()?;
+    // The prompt contains only a bounded sample. Check the approved graph for
+    // competing entry points before trying any of the sampled call sites.
+    let routes = entry_routes(&book.outline, lesson)?;
+    // Check the proven path independently of dependency order even when the
+    // pinned file cache is close to its limit.
+    let mut selected = None;
+    for route in routes {
+        let first = route.first()?;
+        let mut candidates = rows
+            .iter()
+            .filter(|row| row["article"] == first.key && row["callee"] == m.symbol);
+        let Some(row) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_some() {
+            return None;
+        }
+        let source: Source = serde_json::from_value(row["source"].clone()).ok()?;
+        let Some(proof) = verify_route(cwd, book, &lesson.source, m, local, paths, &source, &route)
+        else {
+            continue;
+        };
+        if selected.replace(proof).is_some() {
+            return None;
+        }
     }
-    let mut key = row["article"].as_str()?;
+    let proof = selected?;
+    // Never substitute main's input for a lesson explicitly about a different caller.
+    for caller in
+        outline_articles(&book.outline).filter(|a| lesson.writing_dependencies().contains(&a.key))
+    {
+        let name = &caller.source.symbol;
+        if name != "main"
+            && !proof.1.via.contains(name)
+            && [&m.title, &m.question, &plan.condition]
+                .iter()
+                .any(|text| crate::learn_cite::contains_word(text, name))
+        {
+            return None;
+        }
+    }
+    Some(proof)
+}
+
+fn entry_routes<'a>(outline: &'a Outline, lesson: &'a Article) -> Option<Vec<Vec<&'a Article>>> {
+    let mut lookup = BTreeMap::new();
+    for a in outline_articles(outline) {
+        if lookup.insert(&a.key, a).is_some() {
+            return None;
+        }
+    }
+    let mut pending = vec![(lesson, Vec::<&Article>::new())];
+    let mut routes = Vec::new();
+    let mut entry = None;
+    // Bound the entire search, not just each branch. Exhaustion cannot prove uniqueness.
+    let mut budget = 64usize;
+    while let Some((current, path)) = pending.pop() {
+        for key in current.writing_dependencies() {
+            budget = budget.checked_sub(1)?;
+            let prior = *lookup.get(key)?;
+            if prior.key == lesson.key || path.iter().any(|a| a.key == prior.key) {
+                return None;
+            }
+            let mut next = path.clone();
+            next.push(prior);
+            if prior.source.symbol == "main" {
+                if entry
+                    .replace(&prior.source.path)
+                    .is_some_and(|p| p != &prior.source.path)
+                {
+                    return None;
+                }
+                routes.push(next);
+            } else if !prior.writing_dependencies().is_empty() {
+                if next.len() > MAX_FORWARDERS {
+                    return None;
+                }
+                pending.push((prior, next));
+            }
+        }
+    }
+    routes.sort_by(|a, b| a.iter().map(|x| &x.key).cmp(b.iter().map(|x| &x.key)));
+    Some(routes)
+}
+
+fn verify_route(
+    cwd: &Path,
+    book: &Book,
+    lesson: &Source,
+    m: &Material,
+    local: &str,
+    paths: &mut argument_paths::Paths,
+    source: &Source,
+    route: &[&Article],
+) -> Option<(Vec<i64>, Trace)> {
     let mut target = lesson;
     let mut trace = Vec::new();
     let mut via = Vec::new();
     let mut maps: Vec<Vec<usize>> = Vec::new();
     let mut seen = BTreeSet::from([target.symbol.as_str()]);
-    loop {
-        let mut matches = outline_articles(&book.outline).filter(|a| a.key == key);
-        let article = matches.next()?;
+    for article in route {
         let src = &article.source;
         let name = src.symbol.as_str();
-        if matches.next().is_some()
-            || !seen.insert(name)
-            || (via.is_empty() && src.path != source.path)
-        {
+        if !seen.insert(name) || (via.is_empty() && src.path != source.path) {
             return None;
         }
         let remote;
@@ -152,12 +235,6 @@ pub(super) fn select(
                 },
             ));
         }
-        let [prior] = article.writing_dependencies() else {
-            return None;
-        };
-        if via.len() >= MAX_FORWARDERS {
-            return None;
-        }
         let names = integer_function(raw, func)?;
         let mut map = Vec::new();
         for arg in children(args)? {
@@ -182,8 +259,8 @@ pub(super) fn select(
         maps.push(map);
         via.push(name.to_owned());
         target = src;
-        key = prior;
     }
+    None
 }
 
 // Old approvals contain free-form examples. Do not compare their wording to
@@ -246,7 +323,7 @@ mod tests {
         let (args, trace) = select(
             cwd,
             book,
-            &lesson.source,
+            lesson,
             m,
             raw,
             &mut argument_paths::Paths::new(cwd, &book.revision),
@@ -275,6 +352,59 @@ mod tests {
             {"key":"test","title":"比较","question":"如何比较","source":{"path":"test.c","symbol":"fits","start":1,"end":1}}
         ]}]}]}})).unwrap();
         (dir, book)
+    }
+
+    #[test]
+    fn unrelated_callers_do_not_choose_the_example_or_hide_another_entry() {
+        let (dir, mut book) = fixture();
+        let cwd = dir.path();
+        let raw = format!("{RAW}\nint probe(void) {{ return route(6,5); }}\n");
+        std::fs::write(cwd.join("app.c"), &raw).unwrap();
+        git(cwd, &["add", "app.c"]).unwrap();
+        book.revision = String::from_utf8(git(cwd, &["write-tree"]).unwrap())
+            .unwrap()
+            .trim()
+            .into();
+        let articles = &mut book.outline.parts[0].chapters[0].articles;
+        articles.insert(0,serde_json::from_value(json!({"key":"probe","title":"探测","question":"如何探测","source":{"path":"app.c","symbol":"probe","start":11,"end":11}})).unwrap());
+        articles[2].write_after = Some(vec!["probe".into(), "entry".into()]);
+        let mut m = material(cwd, "book/sample/route", &book).unwrap();
+        assert_eq!(
+            m.prerequisite_calls
+                .as_deref()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let worked_example::Proof::Branch(proof) = m.branch_prediction.as_ref().unwrap() else {
+            panic!()
+        };
+        assert_eq!(proof.call, "route(5, 6)");
+        assert_eq!(proof.result, 3);
+        m.prerequisite_calls
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        assert_eq!(local_select(&book, &m, &raw), Some((vec![5, 6], 9, vec![])));
+        m.question = "从 probe 进入会发生什么".into();
+        assert!(local_select(&book, &m, &raw).is_none());
+        m.question = "如何决定返回值".into();
+        // Simulate prompt truncation. One visible row is not a uniqueness proof.
+        m.prerequisite_calls
+            .as_mut()
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["article"] == "entry");
+        assert!(local_select(&book, &m, &raw).is_some());
+        let other = &mut book.outline.parts[0].chapters[0].articles[0].source;
+        other.symbol = "main".into();
+        other.path = "other.c".into();
+        assert!(local_select(&book, &m, &raw).is_none());
     }
 
     #[test]

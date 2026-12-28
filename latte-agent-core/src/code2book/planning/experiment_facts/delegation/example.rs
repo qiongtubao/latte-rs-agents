@@ -220,7 +220,7 @@ impl Prediction {
         let (args, entry) = match article_contract::primary_call::derive(m) {
             Some(call) => (call.arguments, None),
             None => {
-                let (args, trace) = entry::select(cwd, book, src, m, raw, &mut paths)?;
+                let (args, trace) = entry::select(cwd, book, article, m, raw, &mut paths)?;
                 (args, Some(trace))
             }
         };
