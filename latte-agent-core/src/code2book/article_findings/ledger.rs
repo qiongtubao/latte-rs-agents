@@ -78,7 +78,7 @@ const MISSING: &str = "与此前被拒的内容相同，请按证据补充缺失
 
 // Protect only an existing, exactly reproducible derivation. Older authored
 // examples and experimental results have their own acceptance rules.
-fn generated_trace(material: &Value, draft: &Value) -> Option<String> {
+fn generated_trace<'a>(material: &Value, draft: &'a Value) -> Option<(String, &'a str)> {
     if !material["experiment"].is_null() {
         return None;
     }
@@ -88,21 +88,18 @@ fn generated_trace(material: &Value, draft: &Value) -> Option<String> {
         return None;
     };
     let (input, result, trace) = proof.fields();
-    (draft["example_input"] == input
-        && draft["example_result"] == result
-        && draft["example_reason"].as_str()?.starts_with(&trace))
-    .then_some(trace)
+    let extra = draft["example_reason"].as_str()?.strip_prefix(&trace)?;
+    (draft["example_input"] == input && draft["example_result"] == result).then_some((trace, extra))
 }
 
 fn missing_trace(trace: Option<&str>, entry: &Entry, value: &Value) -> bool {
     entry.target == "example_reason"
-        && entry.gap()
         && trace.is_some_and(|fixed| {
             value
                 .as_str()
                 .and_then(|text| text.strip_prefix(fixed))
                 .is_none_or(|extra| {
-                    extra.trim().is_empty() || extra.trim_start().starts_with(fixed)
+                    (entry.gap() && extra.trim().is_empty()) || extra.contains(fixed)
                 })
         })
 }
@@ -168,7 +165,11 @@ impl Ledger {
                 let reason = if entry.target == "explanation" && outside {
                     "请按定位逐句修订，保留其余正文，不要重复旧句"
                 } else if missing_trace(self.branch_trace(), entry, value) {
-                    "请保留一次固定源码推演并补充缺失的解释"
+                    if entry.gap() {
+                        "请保留一次固定源码推演并补充缺失的解释"
+                    } else {
+                        "请保留一次固定源码推演，只修正补充说明"
+                    }
                 } else if entry.gap() && value.is_string() && entry.rejected(value) {
                     MISSING
                 } else if let Some(missing) =
@@ -238,6 +239,27 @@ impl Ledger {
                 sentence::Plan::verified(text, explanation.map(|(item, _)| item.reason.as_str()))
             });
         }
+        // A verified FACT key proves the quote is unique. Narrow factual
+        // edits only when every quote belongs to the authored suffix.
+        let mut reasons = items
+            .iter()
+            .zip(&keys)
+            .filter(|(item, key)| item.target == "example_reason" && key.is_some());
+        if self.branch_trace.is_none() && reasons.clone().next().is_some() {
+            if let Some((trace, extra)) = generated_trace(material, draft) {
+                if reasons
+                    .clone()
+                    .any(|(item, _)| item.reason.starts_with("[GAP]"))
+                    || reasons.all(|(item, _)| {
+                        revisions::quotes(&item.reason)
+                            .next()
+                            .is_some_and(|quote| extra.contains(quote))
+                    })
+                {
+                    self.branch_trace = Some(trace);
+                }
+            }
+        }
         // Simultaneous objections to the same excerpt may be distinct errors.
         // Match only one-to-one across rounds, never by a truncated display ID.
         let mut counts = BTreeMap::new();
@@ -248,9 +270,6 @@ impl Ledger {
             // A repeated quote can occur in a different surrounding sentence.
             // Keep the earlier evidence without duplicating the prompt entry.
             let gap = key.is_some() && finding.reason.starts_with("[GAP]");
-            if gap && finding.target == "example_reason" && self.branch_trace.is_none() {
-                self.branch_trace = generated_trace(material, draft);
-            }
             let value = fingerprint(article_repair::field(draft, &finding.target), gap);
             let sentence = linked::sentence(draft, &finding);
             let unique = key.as_ref().filter(|k| {

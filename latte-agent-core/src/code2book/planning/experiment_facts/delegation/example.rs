@@ -872,28 +872,68 @@ mod tests {
                 assert_eq!(failure.issues[0].code, "incomplete_article_patch");
             }
         }
-        let original = vars["article_draft"].clone();
-        for (text, valid) in [(full.as_str(), true), (extra, false), (&reason, false)] {
-            draft["example_reason"] = json!(text);
-            let body = draft.to_string();
-            vars.insert("article_draft".into(), body.clone());
-            assert_eq!(baseline.focus(&vars, "").is_some(), valid);
-            let material = &vars["material"];
-            let prompt = format!("{material} {body}");
-            let pass =
-                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, Some(&baseline));
-            assert_eq!(pass.is_ok(), valid, "{pass:?}");
-            let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
-            let step =
-                |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
-            let state = article_findings::ledger::replay(&[
-                step("material", material),
-                step("article_draft", &original),
-                step("article_review", &review),
-                step("article_draft", &body),
-                step("article_review", &signed),
-            ]);
-            assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
+        // A factual correction in authored prose must not replace the proof.
+        let mut fact_vars = vars.clone();
+        let mut annotated = draft.clone();
+        let wrong = "这里按原顺序传参。";
+        annotated["example_reason"] = json!(format!("{reason}{wrong}"));
+        fact_vars.insert("article_draft".into(), annotated.to_string());
+        let fact = format!("VERDICT: REJECT\nTARGETS: [\"example_reason\"]\nexample_reason：[FACT]「{wrong}」「{anchor}」影响：参数顺序错误。建议：修正参数顺序。");
+        let fact_baseline = ReviewBaseline::capture(cwd.path(), &fact_vars, &fact, None)
+            .await
+            .unwrap();
+        let correction = Repair::prepare(&fact_vars, &fact)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&fact_baseline));
+        let replace = |text: &str| {
+            json!({"base":correction.binding().base,"changes":[{"target":"example_reason","value":text}]}).to_string()
+        };
+        let corrected: Value = decode(&correction.apply(&replace(extra)).unwrap()).unwrap();
+        assert_eq!(corrected["example_reason"], full);
+        assert_eq!(
+            correction.apply(&replace(&full)).unwrap(),
+            correction.apply(&replace(extra)).unwrap()
+        );
+        let removed: Value = decode(&correction.apply(&replace(&reason)).unwrap()).unwrap();
+        assert_eq!(removed["example_reason"], reason);
+        let duplicate = format!("{full}{reason}");
+        for (mut vars, baseline, review, can_remove) in [
+            (vars, baseline, review, false),
+            (fact_vars, fact_baseline, fact, true),
+        ] {
+            let original = vars["article_draft"].clone();
+            for (text, valid) in [
+                (full.as_str(), true),
+                (extra, false),
+                (&reason, can_remove),
+                (&duplicate, false),
+            ] {
+                draft["example_reason"] = json!(text);
+                let body = draft.to_string();
+                vars.insert("article_draft".into(), body.clone());
+                assert_eq!(baseline.focus(&vars, "").is_some(), valid);
+                let material = &vars["material"];
+                let prompt = format!("{material} {body}");
+                let pass = publication::bind_article_review(
+                    "VERDICT: PASS",
+                    &prompt,
+                    &vars,
+                    Some(&baseline),
+                );
+                assert_eq!(pass.is_ok(), valid, "{pass:?}");
+                let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
+                let step =
+                    |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
+                let state = article_findings::ledger::replay(&[
+                    step("material", material),
+                    step("article_draft", &original),
+                    step("article_review", &review),
+                    step("article_draft", &body),
+                    step("article_review", &signed),
+                ]);
+                assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
+            }
         }
     }
 
