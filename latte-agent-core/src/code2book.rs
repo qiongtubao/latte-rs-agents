@@ -6384,6 +6384,12 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
         m.local_call_context = calls;
     }
     m.argument_paths = argument_paths::for_writer(cwd, book, article_key);
+    // Reconstruct source-only evidence for all consumers, including offline
+    // export and upstream validation. These projections are not approval data.
+    if article.coverage.is_some() {
+        m.calculation_origins = article_batches::calculation_origins(cwd, &raw, &m);
+    }
+    m.field_evidence = field_evidence::collect(cwd, &m, &raw);
     Ok(m)
 }
 
@@ -7076,6 +7082,7 @@ fn prepare_article(
     let mut facts = call_facts::writer_context(&material);
     if material.experiment.is_some() {
         material.branch_prediction = None;
+        material.calculation_origins = None;
     } else if let Some(prediction) = &material.branch_prediction {
         facts.insert("branch_prediction", json!(prediction));
     }
@@ -7151,10 +7158,9 @@ fn prepare_article(
             {
                 facts.insert("continuation", gap);
             }
-            if let Some(origins) = article_batches::calculation_origins(cwd, &raw, &material) {
-                material.calculation_steps = calculation_steps::collect(&origins);
-                material.calculation_origins = Some(origins.clone());
-                facts.insert("calculation_origins", origins);
+            if let Some(origins) = &material.calculation_origins {
+                material.calculation_steps = calculation_steps::collect(origins);
+                facts.insert("calculation_origins", origins.clone());
             }
             calculation_steps::include_primary(&mut material);
             calculation_steps::callers::include(cwd, book, item, &mut material);
@@ -7165,9 +7171,8 @@ fn prepare_article(
         }
         calculation_steps::context::include(&raw, &item.source, &mut material);
         calculation_steps::context::include_returns(cwd, &mut material);
-        if let Some(fields) = field_evidence::collect(cwd, &material, &raw) {
-            material.field_evidence = Some(fields.clone());
-            facts.insert("field_evidence", fields);
+        if let Some(fields) = &material.field_evidence {
+            facts.insert("field_evidence", fields.clone());
         }
     }
     if let Some(inputs) = &material.comparison_inputs {
