@@ -1270,27 +1270,18 @@ mod tests {
     /// LRU（而不是 FIFO）：反复使用的条目不该被后来者挤掉。
     #[test]
     fn hot_entries_survive_eviction_under_lru() {
-        let scope = Scope::new("sess-lru", "programmer");
-        let hot = "/tmp/lru-hot.rs";
-        let record = |path: &str| {
-            record_tool_result(
-                &scope,
-                "read",
-                &json!({"path": path, "content": "x\n", "tag": "AAAA"}).to_string(),
-            )
-        };
-        record(hot);
-        // 灌入超过容量上限的冷条目，期间不断"使用" hot。
-        for i in 0..(MAX_ENTRIES + 20) {
-            record(&format!("/tmp/lru-cold-{i}.rs"));
-            if i % 4 == 0 {
-                record(hot); // 触碰一次 → LRU 里挪到队尾
-            }
+        // 容量按整个台账计算。使用独立台账，避免淘汰并行测试的快照。
+        let mut ledger = Ledger::default();
+        ledger.upsert("hot".into(), |_| {});
+        for i in 1..MAX_ENTRIES {
+            ledger.upsert(format!("cold-{i}"), |_| {});
         }
-        assert!(
-            observed_lines(&scope, hot).is_some(),
-            "被反复使用的条目在 LRU 下必须存活（FIFO 下会被挤掉）"
-        );
+        // 满载时刷新最早的条目，再插入一条。FIFO 会错误地淘汰 hot。
+        ledger.upsert("hot".into(), |_| {});
+        ledger.upsert("new".into(), |_| {});
+        assert_eq!(ledger.map.len(), MAX_ENTRIES);
+        assert!(ledger.map.contains_key("hot"));
+        assert!(!ledger.map.contains_key("cold-1"));
     }
 
     /// 超大内容不进台账，避免一次吃光字节预算。
