@@ -14,9 +14,16 @@ enum Status {
 #[derive(Clone, Serialize)]
 struct Entry {
     id: String,
+    // Linked findings refer to the exact receipt, not the cross-round key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_id: Option<String>,
     target: String,
     reason: String,
     status: Status,
+    #[serde(skip)]
+    key: Option<String>,
+    #[serde(skip)]
+    previous_reasons: BTreeSet<String>,
     #[serde(skip)]
     rejected_values: BTreeSet<String>,
     #[serde(skip)]
@@ -46,7 +53,10 @@ impl Ledger {
         self.entries
             .iter()
             .filter(move |e| e.target == field)
-            .map(|e| e.reason.as_str())
+            .flat_map(|e| {
+                std::iter::once(e.reason.as_str())
+                    .chain(e.previous_reasons.iter().map(String::as_str))
+            })
     }
 
     // Match only the same field on the verified predecessor chain. A new
@@ -85,27 +95,76 @@ impl Ledger {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::code2book) fn reject(&mut self, draft: &Value, response: &str) {
+        self.reject_with_material(&Value::Null, draft, response);
+    }
+
+    pub(in crate::code2book) fn reject_with_material(
+        &mut self,
+        material: &Value,
+        draft: &Value,
+        response: &str,
+    ) {
         self.observe(draft, true);
         let parsed = parse(crate::controller::unannotated_output(response));
         self.legacy = parsed.is_none();
         let Some(items) = parsed else { return };
-        for finding in items {
+        let keys: Vec<_> = items
+            .iter()
+            .map(|f| revisions::fact_key(material, draft, f))
+            .collect();
+        // Simultaneous objections to the same excerpt may be distinct errors.
+        // Match only one-to-one across rounds, never by a truncated display ID.
+        let mut counts = BTreeMap::new();
+        for key in keys.iter().flatten() {
+            *counts.entry(key.clone()).or_insert(0usize) += 1;
+        }
+        for (finding, key) in items.into_iter().zip(keys) {
             // A repeated quote can occur in a different surrounding sentence.
             // Keep the earlier evidence without duplicating the prompt entry.
             let value = fingerprint(draft, &finding.target);
             let sentence = linked::sentence(draft, &finding);
-            if let Some(old) = self
+            let unique = key.as_ref().filter(|k| {
+                counts[*k] == 1
+                    && self
+                        .entries
+                        .iter()
+                        .filter(|e| e.key.as_ref() == Some(*k))
+                        .count()
+                        <= 1
+            });
+            // Historical wording may belong to a second, now simultaneous
+            // objection. Only the current receipt is an exact match.
+            let matched = self
                 .entries
-                .iter_mut()
-                .find(|old| old.target == finding.target && old.reason == finding.reason)
-            {
+                .iter()
+                .position(|old| old.target == finding.target && old.reason == finding.reason)
+                .or_else(|| {
+                    let key = unique?;
+                    self.entries
+                        .iter()
+                        .position(|old| old.key.as_ref() == Some(key))
+                });
+            if let Some(index) = matched {
+                let old = &mut self.entries[index];
+                if old.reason != finding.reason {
+                    old.receipt_id = Some(finding.id());
+                    old.previous_reasons.remove(&finding.reason);
+                    old.previous_reasons
+                        .insert(std::mem::replace(&mut old.reason, finding.reason));
+                }
                 old.rejected_values.insert(value);
                 old.sentences.extend(sentence);
                 old.status = Status::Open;
             } else {
                 self.entries.push(Entry {
-                    id: finding.id(),
+                    id: unique
+                        .map(|k| publication::sha256(k.as_bytes())[..16].to_owned())
+                        .unwrap_or_else(|| finding.id()),
+                    receipt_id: unique.map(|_| finding.id()),
+                    key,
+                    previous_reasons: BTreeSet::new(),
                     rejected_values: BTreeSet::from([value]),
                     sentences: sentence.into_iter().collect(),
                     target: finding.target,
@@ -142,12 +201,14 @@ impl Ledger {
 pub(crate) fn replay(steps: &[(String, Option<String>, String)]) -> Value {
     let mut state = Ledger::default();
     let mut material = None;
+    let mut snapshot = Value::Null;
     let mut draft: Option<(&str, Value)> = None;
     for (_, key, raw) in steps {
         let text = crate::controller::unannotated_output(raw);
         match key.as_deref() {
             Some("material") if material != Some(text) => {
                 material = Some(text);
+                snapshot = decode(text).unwrap_or(Value::Null);
                 draft = None;
                 state = Ledger::default();
             }
@@ -173,7 +234,7 @@ pub(crate) fn replay(steps: &[(String, Option<String>, String)]) -> Value {
                     }
                 } else if crate::workflow::parse_verdict_field(text, "VERDICT", &["REJECT"]).is_ok()
                 {
-                    state.reject(value, text);
+                    state.reject_with_material(&snapshot, value, text);
                 }
             }
             _ => {}
@@ -185,6 +246,95 @@ pub(crate) fn replay(steps: &[(String, Option<String>, String)]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_facts_survive_rewording_and_replay_but_not_ambiguous_matches() {
+        let vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let draft: Value = decode(&vars["article_draft"]).unwrap();
+        let handles = catalog::view(&m);
+        let id = |label: &str| {
+            handles
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, v)| *v == label)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let a = id("code:L42");
+        let b = id("code:L43");
+        let bind = |ids: &str| catalog::bind(&m, "answer", ids).unwrap();
+        let fact = |quote: &str, reference: &str, impact: &str| {
+            format!("answer：[FACT]「{quote}」「{reference}」影响：{impact}。建议：核实{impact}")
+        };
+        let quote = "根据当前分支判断是否提前返回";
+        let review = |row: &str| format!("VERDICT: REJECT\nTARGETS: [\"answer\"]\n{row}");
+        let first = fact(quote, &bind(&format!("{a},{b}")), "遗漏条件");
+        let second = fact(quote, &bind(&format!("{b},{a}")), "没有说明何时返回");
+        let mut history = Ledger::default();
+        history.reject_with_material(&m, &draft, &review(&first));
+        let original = history.context(&draft, "")["findings"][0]["id"].clone();
+        history.reject_with_material(&m, &draft, &review(&second));
+        let rows = history.context(&draft, "")["findings"].clone();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], original);
+        assert!(rows[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("没有说明何时返回"));
+        assert!(history.cited("answer", "遗漏条件"));
+        let steps = [
+            (
+                "evidence".into(),
+                Some("material".into()),
+                vars["material"].clone(),
+            ),
+            (
+                "write".into(),
+                Some("article_draft".into()),
+                vars["article_draft"].clone(),
+            ),
+            (
+                "review".into(),
+                Some("article_review".into()),
+                review(&first),
+            ),
+            (
+                "review".into(),
+                Some("article_review".into()),
+                review(&second),
+            ),
+        ];
+        assert_eq!(replay(&steps), rows);
+        let mut fresh = Ledger::default();
+        fresh.reject_with_material(&m, &draft, &review(&second));
+        assert_eq!(fresh.entries[0].id, original);
+        for separate in [
+            fact(quote, &bind(&a), "另一行"),
+            fact(
+                "当前分支判断是否提前返回",
+                &bind(&format!("{a},{b}")),
+                "另一段原文",
+            ),
+            fact(
+                quote,
+                &format!("{}x", bind(&format!("{a},{b}"))),
+                "过期证据",
+            ),
+        ] {
+            let mut other = history.clone();
+            other.reject_with_material(&m, &draft, &review(&separate));
+            assert_eq!(other.entries.len(), 2);
+        }
+        history.reject_with_material(&m, &draft, &review(&format!("{first}\n{second}")));
+        assert_eq!(history.entries.len(), 2);
+        let mut ambiguous = Ledger::default();
+        ambiguous.reject_with_material(&m, &draft, &review(&format!("{first}\n{second}")));
+        assert_eq!(ambiguous.entries.len(), 2);
+        assert_ne!(ambiguous.entries[0].id, ambiguous.entries[1].id);
+    }
 
     #[test]
     fn repeated_finding_keeps_each_rejected_sentence_on_replay() {

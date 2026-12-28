@@ -733,7 +733,7 @@ impl ReviewBaseline {
         // history. A fresh/unrelated draft keeps only its current objections.
         if let Some(old) = prior {
             repair.objections.clone_from(&old.repair.objections);
-            repair.objections.reject(&repair.before, response);
+            repair.objections.reject_with_material(&payload, &repair.before, response);
         }
         Some(Self {
             prior_targets,
@@ -1095,7 +1095,7 @@ impl Repair {
             publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes())
         };
         let mut objections = article_findings::ledger::Ledger::default();
-        objections.reject(&before, feedback);
+        objections.reject_with_material(&decode(snapshot)?, &before, feedback);
         Ok(Some(Self {
             retired: Default::default(),
             dispatches: Vec::new(),

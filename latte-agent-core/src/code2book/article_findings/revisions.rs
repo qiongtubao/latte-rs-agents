@@ -58,7 +58,7 @@ fn anchor(reason: &str) -> Option<&str> {
         .map(|(s, _)| s)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 enum Proof {
     Line(String, u64),
     Handle(String),
@@ -113,6 +113,22 @@ fn proofs(m: &Value, target: &str, citation: &str) -> Option<BTreeSet<Proof>> {
             }
         })
         .collect()
+}
+
+// A reviewer can rewrite the impact and suggestion or reorder citations.
+// Only a uniquely located FACT with verifiable evidence has a durable key.
+// Gaps and free-form objections have no unique claim to match across rounds.
+pub(super) fn fact_key(m: &Value, draft: &Value, item: &Finding) -> Option<String> {
+    let (quote, tail) = item.reason.strip_prefix("[FACT]「")?.split_once("」「")?;
+    let (citation, _) = tail.split_once("」影响：")?;
+    if quote.chars().count() < 8
+        || article_repair::field(draft, &item.target).as_str()?.matches(quote).count() != 1
+        || !(citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX))
+    {
+        return None;
+    }
+    let locations = proofs(m, &item.target, citation)?;
+    Some(json!(["fact-v1", m["revision"], item.target, quote, locations]).to_string())
 }
 
 fn new_evidence(ledger: &ledger::Ledger, m: &Value, current: &Value, item: &Finding) -> bool {
