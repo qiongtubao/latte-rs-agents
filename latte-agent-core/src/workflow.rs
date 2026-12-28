@@ -15,6 +15,7 @@ pub(crate) mod submission;
 mod draft_batches;
 mod article_batches;
 mod article_review;
+mod wave;
 mod rework;
 mod recovery;
 mod progress;
@@ -14474,6 +14475,7 @@ async fn build_role_runner(
 /// 运行中可取消。字段均为 `Send + 'static` clone，DAG 引擎可直接
 /// move 进 spawned task。
 struct SpeakerDispatch {
+    wave_stop: Option<tokio_util::sync::CancellationToken>,
     speaker: String,
     step_id: String,
     prompt: String,
@@ -14592,6 +14594,7 @@ impl SpeakerDispatch {
         main_topic: String,
     ) -> Self {
         Self {
+            wave_stop: None,
             speaker,
             step_id: step_id.to_string(),
             prompt,
@@ -15142,6 +15145,9 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         && inp.step_tools.iter().all(|tool| tool == "write" || crate::tool_effects::write_batch_read(tool));
     let dispatch_clock = inp.clock.clone();
     let result: Result<SpeakerOut, StepFail> = loop {
+        if inp.wave_stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
+            break Err(StepFail::Cancelled);
+        }
         // 2. Runner：patch 续作复用 held_runner；首发与 restart 重建
         //    （全新 subagent，无跨次记忆）+ sink + gate。
         let mut runner = match held_runner.take() {
@@ -15343,6 +15349,10 @@ async fn run_step_speaker(inp: SpeakerDispatch) -> Result<SpeakerOut, StepFail> 
         runner.set_max_tool_calls(inp.max_tool_calls);
         let transport = latte_ai::stream_probe::StreamProbe::default();
         let scoped = transport.clone();
+        // A final poll may collect a completed turn, never dispatch a retry.
+        if inp.wave_stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
+            break Err(StepFail::Cancelled);
+        }
         let mut run_handle = inp.answer_log.running_speakers.spawn(async move {
             let result = scoped.scope(runner.run_turn_gated(&[Message::user(prompt)], None)).await;
             let tool_count = runner.last_turn_tool_count;
@@ -19453,6 +19463,7 @@ struct DagStepInput {
 /// on success — `step_idx` 供调度器做 loop_until 返工判定。
 async fn run_dag_step(
     inp: DagStepInput,
+    wave_stop: tokio_util::sync::CancellationToken,
 ) -> Result<
     (
         usize,
@@ -19628,6 +19639,7 @@ async fn run_dag_step(
             let (read_path_allowlist, write_path_allowlist) =
                 step_path_scopes(step, &step_vars).map_err(StepFail::Failed)?;
             let dispatch = SpeakerDispatch {
+                wave_stop: Some(wave_stop.clone()),
                 speaker: speaker.clone(),
                 step_id: step.id.clone(),
                 prompt: prompt.clone(),
@@ -20260,6 +20272,7 @@ async fn run_workflow_dag(
                 String,
                 bool, // tolerated item failure
             );
+            let wave_stop = tokio_util::sync::CancellationToken::new();
             let mut set: JoinSet<Result<DagStepOk, (String, String, StepFail)>> = JoinSet::new();
             let mut wave_results = Vec::new();
             // fan_out step 下标 → 派发的元素个数；全部完成才记一次 checkpoint。
@@ -20571,17 +20584,13 @@ async fn run_workflow_dag(
                         answer_log: answer_log.clone(),
                     };
                     let sem = sem.clone();
+                    let stop = wave_stop.clone();
                     set.spawn(async move {
-                        // Hold a permit for the whole step so a wide wave
-                        // can't launch more than `workflow_concurrency()`
-                        // specialists at once. Semaphore is never closed,
-                        // so `acquire_owned` only errors on shutdown — treat
-                        // that as "run anyway" rather than fail the step.
-                        let _permit = sem.acquire_owned().await.ok();
                         let step_id = inp.wf.steps[inp.step_idx].id.clone();
                         let output_key = inp.wf.steps[inp.step_idx].output_key.clone();
                         let step_idx = inp.step_idx;
-                        match run_dag_step(inp).await {
+                        let drain_ready = parallel_branch_shape(&inp.wf.steps[step_idx]);
+                        match wave::run(sem, &stop, drain_ready, run_dag_step(inp, stop.clone())).await {
                             // 容忍模式：单元素失败降级为失败标记，其余元素照常。
                             Err(StepFail::Failed(msg)) if tolerate => Ok((
                                 step_idx,
@@ -20673,7 +20682,9 @@ async fn run_workflow_dag(
                         let reason = match error {
                             StepFail::Failed(msg) => msg,
                             StepFail::ContextOverflow(detail) => format!("context overflow: {detail}"),
-                            StepFail::Cancelled if stopping => continue,
+                            // A queued branch can observe the stop before the timing-out
+                            // worker itself has been joined.
+                            StepFail::Cancelled if stopping || wave_stop.is_cancelled() => continue,
                             StepFail::Cancelled => {
                                 restore_wave_feedback(&feedback_guards, &ctx.event_tx, &wf.name);
                                 set.abort_all();
@@ -20681,9 +20692,8 @@ async fn run_workflow_dag(
                             }
                             StepFail::TimedOut(timeout) if wave_failure.is_some() => timeout.reason,
                             StepFail::TimedOut(timeout) => {
-                                if !stopping {
-                                    set.abort_all();
-                                }
+                                // The worker has stopped admission. Drain ready outputs
+                                // through the normal durable checkpoint path.
                                 collect_wave_timeout(&mut wave_timeout, step_id, &item_id, timeout);
                                 continue;
                             }
