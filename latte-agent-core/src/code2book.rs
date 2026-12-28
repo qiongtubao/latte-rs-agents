@@ -3735,6 +3735,8 @@ struct Material {
     field_evidence: Option<Value>,
     #[serde(skip)]
     identifiers: std::sync::OnceLock<identifier_facts::Index>,
+    #[serde(skip)]
+    note_sites: std::sync::OnceLock<article_findings::NoteSites>,
     // Visible to review and bound to the approval digest. Legacy articles
     // have no generated walkthrough and keep their original serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6427,6 +6429,7 @@ fn article_material(
         upstream_sources: Vec::new(),
         comparison_inputs: book.comparison_inputs.get(&article.key).cloned(),
         identifiers: Default::default(),
+        note_sites: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
         local_call_context: Vec::new(),

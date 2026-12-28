@@ -1530,6 +1530,81 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn source_quotes_are_checked_before_review_and_only_bad_rows_retry() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow.steps.iter().find(|s| s.id == "write").unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["code"] = json!([
+            "int alloc(int x, int y) {",
+            "if (x <= y) emit(x, y);",
+            "return wrap(pick(x, y));",
+            "}"
+        ]);
+        let batch = Batch::start(&payload.to_string(), step, None).unwrap();
+        let m = &batch.material;
+        for (line, wrong, fixed) in [
+            (43, "本行条件为 if(x<y)。", "if (x <= y)"),
+            (43, "本行调用 emit(y,x)。", "emit(x, y)"),
+            (
+                44,
+                "本行执行 return wrap(pick(y,x))。",
+                "return wrap(pick(x, y))",
+            ),
+        ] {
+            let error = article_contract::note_error(m, line, wrong).unwrap();
+            assert!(error.contains(fixed), "{error}");
+        }
+        for note in [
+            "本行调用 emit(8,7)，举例说明实参。",
+            "本行源码为 if(x<=y) emit(x,y);。",
+            "下一行调用 emit(y,x)。",
+        ] {
+            assert!(article_findings::note_literal_conflict(m, 43, note).is_none(), "{note}");
+        }
+        payload["code"][1] = json!("emit(x, y); emit(y, x);");
+        let ambiguous: Material = serde_json::from_value(payload).unwrap();
+        assert!(article_findings::note_literal_conflict(&ambiguous, 43, "本行源码为 emit(x,x)。").is_none());
+        let good = "本行执行 return wrap (pick(x,y));，返回计算结果。";
+        for note in [
+            good,
+            "此处返回嵌套调用的结果。",
+            "本行并非执行 return wrap(pick(y,x))。",
+            "本行执行 return wrap(pick(y,x)) 吗？",
+        ] {
+            assert!(
+                article_contract::note_error(m, 44, note).is_none(),
+                "{note}"
+            );
+        }
+        let wrong = "本行执行 return wrap(pick(y,x))。";
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.notes = BTreeMap::from([
+            (42, "函数接收两个整数。".into()),
+            (43, "本行条件为 if(x<=y)。".into()),
+            (44, wrong.into()),
+        ]);
+        assert!(article_contract::check_submission(&draft, m)
+            .unwrap_err()
+            .only_field("notes.44"));
+        let rows: Vec<_> = draft
+            .notes
+            .iter()
+            .map(|(line, text)| json!({"line":line,"text":text}))
+            .collect();
+        let Output::Next(next) = batch.accept(&json!({"notes":rows}).to_string()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(next.pending(), [44]);
+        assert!(next.note_retry[&44].contains("return wrap(pick(x, y))"));
+        draft.notes.insert(44, good.into());
+        article_contract::check_submission(&draft, m).unwrap();
+    }
+
+    #[test]
     fn conflicting_call_argument_keeps_the_other_valid_note() {
         let workflow: WorkflowDef = toml::from_str(
             r#"

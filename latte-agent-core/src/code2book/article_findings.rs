@@ -4,6 +4,7 @@ use super::*;
 pub(crate) mod ledger;
 mod revisions;
 mod literal;
+pub(super) use literal::{note_literal_conflict, NoteSites};
 mod linked;
 pub(crate) mod evidence;
 mod source_span;

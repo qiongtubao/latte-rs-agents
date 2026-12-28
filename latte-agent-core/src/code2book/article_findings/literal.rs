@@ -1,5 +1,5 @@
-//! Literal source examples are opt-in. The model selects a kind and a pinned
-//! row, never the expression to accept. Do not infer runtime results here.
+//! Check direct source quotations and opt-in review requests against the
+//! same pinned syntax. Neither path establishes a runtime result.
 use super::*;
 use std::sync::LazyLock;
 
@@ -14,7 +14,7 @@ pub(super) fn tag(impact: &str) -> Option<&'static str> {
     KINDS.into_iter().find(|&k| k == kind)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum Literal {
     Call(String),
     Return(String),
@@ -162,6 +162,89 @@ pub(super) type Sites = BTreeMap<(u64, &'static str), Literal>;
 
 pub(super) fn sites(m: &Value) -> Sites {
     extract(m).unwrap_or_default()
+}
+
+// Only a direct assertion about the annotated line is a source quotation.
+// Free prose, hypothetical inputs and statements about other lines have no
+// such obligation. Share the review catalog's uniqueness and syntax rules.
+#[derive(Debug)]
+pub(in crate::code2book) struct NoteSites(Sites);
+
+pub(in crate::code2book) fn note_literal_conflict(
+    m: &Material,
+    line: usize,
+    note: &str,
+) -> Option<String> {
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:本行|这一行)(?:的)?(源码为|代码为|执行|调用|条件为)\s*(.+)$")
+            .unwrap()
+    });
+    let head = note.trim().split(['。', '；']).next()?;
+    if head.contains(['？', '?']) {
+        return None;
+    }
+    let claim = CLAIM.captures(head)?;
+    let code = claim[2]
+        .split('，')
+        .next()?
+        .trim()
+        .trim_end_matches(';')
+        .trim_end();
+    if !code.is_ascii() || code.contains("...") {
+        return None;
+    }
+    let kind = if code
+        .strip_prefix("return")
+        .is_some_and(|s| s.starts_with(char::is_whitespace))
+    {
+        RETURN
+    } else if code
+        .strip_prefix("if")
+        .is_some_and(|s| s.starts_with('(') || s.starts_with(char::is_whitespace))
+    {
+        CONDITION
+    } else if CALL_SITE.find(code).is_some_and(|hit| hit.as_str() == code) {
+        CALL
+    } else {
+        return None;
+    };
+    let index = m.note_sites.get_or_init(|| {
+        NoteSites(sites(&json!({
+            "source_path":m.source_path, "start_line":m.start_line, "code":m.code
+        })))
+    });
+    let expected = index.0.get(&(line as u64, kind))?;
+    // A quoted if statement may include its body on the same row.
+    let row = m
+        .code
+        .get(line.checked_sub(m.start_line)?)?
+        .trim()
+        .trim_end_matches(';')
+        .trim_end();
+    if code == row || strip_tokens(code, row) == Some("") || expected.present(&json!(code)) {
+        return None;
+    }
+    // A concrete example can substitute values for formal parameters.
+    // For ordinary call descriptions only a permutation proves a mismatch.
+    if kind == CALL && !matches!(&claim[1], "源码为" | "代码为") {
+        let arguments = |s: &str| {
+            let (name, args) = s.split_once('(')?;
+            let mut args = args
+                .trim_end_matches(')')
+                .split(',')
+                .map(|s| s.split_ascii_whitespace().collect::<String>())
+                .collect::<Vec<_>>();
+            args.sort();
+            Some((name.trim().to_owned(), args))
+        };
+        if arguments(code) != arguments(expected.text()) {
+            return None;
+        }
+    }
+    Some(format!(
+        "第 {line} 行的源码是 {}，请核对本行引用。",
+        expected.text()
+    ))
 }
 
 fn extract(m: &Value) -> Option<Sites> {
