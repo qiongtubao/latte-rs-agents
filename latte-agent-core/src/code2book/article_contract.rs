@@ -450,9 +450,11 @@ fn repetition_error(text: &str) -> Option<&'static str> {
     None
 }
 
-// A prose citation is actionable only if we can show the quoted expression
-// on an adjacent line of the same excerpt. Skip overlaps and partial quotes.
+// Use the same evidence checks for full paragraphs and sentence repairs.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = article_findings::prose_literal_conflict(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = return_facts::branches::article_conflict(m, text) {
         return Some(reason);
     }

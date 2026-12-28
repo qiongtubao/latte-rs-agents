@@ -166,12 +166,10 @@ static CALL_SITE: LazyLock<regex::Regex> = LazyLock::new(|| {
 static RETURN_SITE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^return\s+(?:[A-Za-z_][A-Za-z_0-9]*|-?[0-9]+)$").unwrap());
 
-pub(super) type Sites = BTreeMap<(u64, &'static str), Literal>;
-
 type Ranges = BTreeMap<(u64, &'static str), (u64, Literal)>;
 
-// A note about one row must never inherit a requirement from another row.
-fn sites(m: &Value) -> Sites {
+#[cfg(test)]
+fn sites(m: &Value) -> BTreeMap<(u64, &'static str), Literal> {
     ranges(m)
         .into_iter()
         .filter_map(|(key, (end, site))| (key.0 == end).then_some((key, site)))
@@ -183,18 +181,99 @@ pub(super) fn ranges(m: &Value) -> Ranges {
 }
 
 #[derive(Debug)]
-pub(in crate::code2book) struct NoteSites(Sites);
+pub(in crate::code2book) struct NoteSites(Ranges);
 
 impl NoteSites {
-    fn for_material(m: &Material) -> &Sites {
-        &m.note_sites
-            .get_or_init(|| {
-                Self(sites(&json!({
-                    "source_path":m.source_path, "start_line":m.start_line, "code":m.code
-                })))
-            })
-            .0
+    // A single-row note must not inherit a multi-row obligation.
+    fn at<'a>(m: &'a Material, start: usize, end: usize, kind: &'static str) -> Option<&'a Literal> {
+        let index = m.note_sites.get_or_init(|| {
+            Self(ranges(&json!({
+                "source_path":m.source_path, "start_line":m.start_line, "code":m.code
+            })))
+        });
+        let (last, site) = index.0.get(&(start as u64, kind))?;
+        (*last == end as u64).then_some(site)
     }
+}
+
+// Only compare direct quotations. A changed operator or operand at the same
+// token position is actionable. A different structure might be a partial
+// explanation, so leave it to review.
+fn changed_tokens(mut source: &str, mut quote: &str) -> Option<bool> {
+    let mut changed = false;
+    while !source.is_empty() || !quote.is_empty() {
+        let (a, next) = token(source)?;
+        let (b, tail) = token(quote)?;
+        if a != b {
+            if [a, b]
+                .iter()
+                .any(|t| matches!(*t, "(" | ")" | "," | "." | "!" | "if" | "return"))
+                || a.starts_with(word) != b.starts_with(word)
+            {
+                return None;
+            }
+            changed = true;
+        }
+        source = next;
+        quote = tail;
+    }
+    Some(changed)
+}
+
+pub(in crate::code2book) fn prose_literal_conflict(m: &Material, text: &str) -> Option<String> {
+    if !text.contains('第') || !text.contains('行') {
+        return None;
+    }
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^第 *([0-9]+) *(?:[-–—~至] *([0-9]+) *)?行 *的? *(源码|代码|条件|调用|返回语句)为 *(.+)$",
+        ).unwrap()
+    });
+    text.split_inclusive(['。', '！', '？'])
+        .find_map(|sentence| {
+            let claim = CLAIM.captures(sentence.trim().trim_end_matches(['。', '！']))?;
+            let start = claim[1].parse::<usize>().ok()?;
+            let end = claim
+                .get(2)
+                .map_or(Some(start), |n| n.as_str().parse().ok())?;
+            let raw = claim[4].trim();
+            let code = raw
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .unwrap_or(raw)
+                .trim()
+                .trim_end_matches(';')
+                .trim_end();
+            let kind = match token(code)?.0 {
+                "if" => CONDITION,
+                "return" => RETURN,
+                _ if CALL_SITE.find(code).is_some_and(|hit| hit.as_str() == code) => CALL,
+                _ => return None,
+            };
+            if !matches!(&claim[3], "源码" | "代码")
+                && !matches!(
+                    (&claim[3], kind),
+                    ("条件", CONDITION) | ("调用", CALL) | ("返回语句", RETURN)
+                )
+            {
+                return None;
+            }
+            let site = NoteSites::at(m, start, end, kind)?;
+            if (start..=end).any(|line| article_contract::locations::overlaps_other_file(m, line))
+                || !changed_tokens(site.text(), code)?
+            {
+                return None;
+            }
+            let location = if start == end {
+                start.to_string()
+            } else {
+                format!("{start}–{end}")
+            };
+            Some(format!(
+                "第 {location} 行的源码是 {}，请核对正文引用。",
+                site.text()
+            ))
+        })
 }
 
 // Both syntax nodes must cover the entire row together. Merely sharing a
@@ -204,9 +283,8 @@ pub(in crate::code2book) fn inline_guard_note(m: &Material, line: usize) -> Opti
     if !row.starts_with("if") || !row.contains("return") {
         return None;
     }
-    let index = NoteSites::for_material(m);
-    let guard = index.get(&(line as u64, CONDITION))?.text();
-    let exit = index.get(&(line as u64, RETURN))?.text();
+    let guard = NoteSites::at(m, line, line, CONDITION)?.text();
+    let exit = NoteSites::at(m, line, line, RETURN)?.text();
     let body = row.strip_prefix(guard)?.trim();
     let body = if let Some(block) = body.strip_prefix('{') {
         block.strip_suffix('}')?.trim()
@@ -262,7 +340,7 @@ pub(in crate::code2book) fn note_literal_conflict(
     } else {
         return None;
     };
-    let expected = NoteSites::for_material(m).get(&(line as u64, kind))?;
+    let expected = NoteSites::at(m, line, line, kind)?;
     // A quoted if statement may include its body on the same row.
     let row = m
         .code
@@ -364,6 +442,64 @@ fn extract(m: &Value) -> Option<Ranges> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_checks_exact_source_ranges_and_scopes_the_sentence_repair() {
+        let vars = article_repair::tests::fixture();
+        let mut payload: Value = decode(&vars["material"]).unwrap();
+        payload["code"] = json!([
+            "int alloc(int left, int right) {",
+            "    if (left <= right &&",
+            "        right != 0) {",
+            "        return combine(left,",
+            "                       right);",
+            "    }",
+            "    return 0;",
+            "}"
+        ]);
+        let m: Material = serde_json::from_value(payload.clone()).unwrap();
+        for (claim, expected) in [
+            (
+                "第 43–44 行的条件为 `if(left<right && right!=0)`。",
+                "if (left <= right && right != 0)",
+            ),
+            (
+                "第45至46行调用为 combine(right,left)。",
+                "combine(left, right)",
+            ),
+            (
+                "第45-46行代码为 return combine(right,left);。",
+                "return combine(left, right)",
+            ),
+            ("第 48 行源码为 return 1。", "return 0"),
+        ] {
+            let paragraph = format!("先比较两个参数。{claim}最后阅读返回路径。");
+            let error = article_contract::prose_error(&m, &paragraph).unwrap();
+            assert!(error.contains(expected), "{error}");
+            let edit = sentence::Edit::locate(&m, &paragraph, None).unwrap();
+            assert_eq!(edit.context(&paragraph)["sentence"], claim);
+        }
+        for safe in [
+            "第43-44行条件为 if(left<=right && right!=0)。",
+            "第45至46行调用为 combine( left , right )。",
+            "第45-46行源码为 return combine(left,right);。",
+            "第48行代码为 return 0。",
+            "第43行条件为 if(left<right)。",
+            "第45-47行调用为 combine(right,left)。",
+            "假设第48行代码为 return 1。",
+            "第48行代码为 return 1？",
+            "在 other.c 中，第48行代码为 return 1。",
+            "第45至46行调用 combine(8,7)，举例说明实参。",
+        ] {
+            assert!(article_contract::prose_error(&m, safe).is_none(), "{safe}");
+        }
+        payload["supporting_evidence"] = json!([{"source":{"path":"other.c","symbol":"other","start":46,"end":46},"code":["combine(right,left);"]}]);
+        let ambiguous: Material = serde_json::from_value(payload).unwrap();
+        assert!(
+            article_contract::prose_error(&ambiguous, "第45-46行调用为 combine(right,left)。")
+                .is_none()
+        );
+    }
 
     #[test]
     fn multiline_calls_do_not_become_single_row_claims() {
