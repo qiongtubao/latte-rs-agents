@@ -51,6 +51,7 @@ impl Entry {
 pub(in crate::code2book) struct Ledger {
     entries: Vec<Entry>,
     legacy: bool,
+    branch_trace: Option<String>,
 }
 
 // Formatting alone cannot supply missing information. Keep the distinction
@@ -66,7 +67,42 @@ fn fingerprint(value: &Value, gap: bool) -> String {
 const RETAINED: &str = "仍保留被拒绝的原句，请修正该句并保留其他已核实的内容";
 const MISSING: &str = "与此前被拒的内容相同，请按证据补充缺失信息，不能只改格式";
 
+// Protect only an existing, exactly reproducible derivation. Older authored
+// examples and experimental results have their own acceptance rules.
+fn generated_trace(material: &Value, draft: &Value) -> Option<String> {
+    if !material["experiment"].is_null() {
+        return None;
+    }
+    let proof @ worked_example::Proof::Branch(_) =
+        serde_json::from_value(material["branch_prediction"].clone()).ok()?
+    else {
+        return None;
+    };
+    let (input, result, trace) = proof.fields();
+    (draft["example_input"] == input
+        && draft["example_result"] == result
+        && draft["example_reason"].as_str()?.starts_with(&trace))
+    .then_some(trace)
+}
+
+fn missing_trace(trace: Option<&str>, entry: &Entry, value: &Value) -> bool {
+    entry.target == "example_reason"
+        && entry.gap()
+        && trace.is_some_and(|fixed| {
+            value
+                .as_str()
+                .and_then(|text| text.strip_prefix(fixed))
+                .is_none_or(|extra| {
+                    extra.trim().is_empty() || extra.trim_start().starts_with(fixed)
+                })
+        })
+}
+
 impl Ledger {
+    pub(in crate::code2book) fn branch_trace(&self) -> Option<&str> {
+        self.branch_trace.as_deref()
+    }
+
     pub(super) fn reasons<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
         self.entries
             .iter()
@@ -91,7 +127,9 @@ impl Ledger {
             .iter()
             .filter_map(|entry| {
                 let value = lookup(&entry.target);
-                let reason = if entry.gap() && value.is_string() && entry.rejected(value) {
+                let reason = if missing_trace(self.branch_trace(), entry, value) {
+                    "请保留一次固定源码推演并补充缺失的解释"
+                } else if entry.gap() && value.is_string() && entry.rejected(value) {
                     MISSING
                 } else if entry.retained_sentence(value) {
                     RETAINED
@@ -106,7 +144,10 @@ impl Ledger {
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
             let value = article_repair::field(draft, &entry.target);
-            entry.status = if entry.rejected(value) || entry.retained_sentence(value) {
+            entry.status = if missing_trace(self.branch_trace.as_deref(), entry, value)
+                || entry.rejected(value)
+                || entry.retained_sentence(value)
+            {
                 Status::Open
             } else if reviewing {
                 Status::AwaitingReview
@@ -144,10 +185,11 @@ impl Ledger {
         for (finding, key) in items.into_iter().zip(keys) {
             // A repeated quote can occur in a different surrounding sentence.
             // Keep the earlier evidence without duplicating the prompt entry.
-            let value = fingerprint(
-                article_repair::field(draft, &finding.target),
-                key.is_some() && finding.reason.starts_with("[GAP]"),
-            );
+            let gap = key.is_some() && finding.reason.starts_with("[GAP]");
+            if gap && finding.target == "example_reason" && self.branch_trace.is_none() {
+                self.branch_trace = generated_trace(material, draft);
+            }
+            let value = fingerprint(article_repair::field(draft, &finding.target), gap);
             let sentence = linked::sentence(draft, &finding);
             let unique = key.as_ref().filter(|k| {
                 counts[*k] == 1

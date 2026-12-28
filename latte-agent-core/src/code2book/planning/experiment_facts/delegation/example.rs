@@ -723,6 +723,92 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn verified_gap_preserves_branch_trace() {
+        use article_repair::{Repair, ReviewBaseline};
+        let cwd = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let payload = json!({
+            "revision":"abc","source_path":"sample.c","start_line":2,"symbol":"pick",
+            "title":"选择输入","question":"返回多少","chapter_goal":"比较","previous":[],
+            "code": RAW.lines().skip(1).collect::<Vec<_>>(),
+            "coverage":{"condition":"进入函数","observe":"返回值","stages":["state"]},
+            "branch_prediction":predict(RAW,&[8,7]).unwrap()
+        });
+        let m: Material = serde_json::from_value(payload.clone()).unwrap();
+        let proof = m.branch_prediction.as_ref().unwrap();
+        let (input, result, reason) = proof.fields();
+        let (question, answer) = proof.exercise().unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["example_input"] = json!(input);
+        draft["example_result"] = json!(result);
+        draft["example_reason"] = json!(reason);
+        draft["self_check"] = json!(question);
+        draft["answer"] = json!(answer);
+        draft["recap"] = json!(proof.recap());
+        draft["notes"] = json!({});
+        for line in article_contract::required_note_lines(&m) {
+            draft["notes"][line.to_string()] = json!(article_batches::derived_note(&m, line)
+                .unwrap_or_else(|| "这里继续执行当前函数中的语句。".to_owned()));
+        }
+        let catalog = article_findings::catalog::view(&payload);
+        let id = catalog
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, label)| **label == "code:L3")
+            .unwrap()
+            .0;
+        let anchor = article_findings::catalog::bind(&payload, "example_reason", id).unwrap();
+        let review = format!("VERDICT: REJECT\nTARGETS: [\"example_reason\"]\nexample_reason：[GAP]「{anchor}」影响：缺少参数顺序。建议：解释参数顺序。");
+        vars.insert("material".into(), payload.to_string());
+        vars.insert("article_draft".into(), draft.to_string());
+        let baseline = ReviewBaseline::capture(cwd.path(), &vars, &review, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, &review)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&baseline));
+        let patch = |text: &str| {
+            json!({"base":repair.binding().base,"changes":[{"target":"example_reason","value":text}]}).to_string()
+        };
+        let extra = "这里先传入第二个参数，再传入第一个参数。";
+        let full = format!("{reason}{extra}");
+        let next = repair.apply(&patch(extra)).unwrap();
+        let changed: Value = decode(&next).unwrap();
+        assert_eq!(changed["example_reason"], full);
+        assert_eq!(repair.apply(&patch(&full)).unwrap(), next);
+        assert!(repair.apply(&patch(&reason)).is_err());
+        assert!(repair.apply(&patch("pick(8,7) 返回 3。")).is_err());
+        assert!(repair
+            .prompt(&vars["material"])
+            .contains("fixed_example_reason"));
+        let original = vars["article_draft"].clone();
+        for (text, valid) in [(full.as_str(), true), (extra, false), (&reason, false)] {
+            draft["example_reason"] = json!(text);
+            let body = draft.to_string();
+            vars.insert("article_draft".into(), body.clone());
+            assert_eq!(baseline.focus(&vars, "").is_some(), valid);
+            let material = &vars["material"];
+            let prompt = format!("{material} {body}");
+            let pass =
+                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, Some(&baseline));
+            assert_eq!(pass.is_ok(), valid, "{pass:?}");
+            let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
+            let step =
+                |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
+            let state = article_findings::ledger::replay(&[
+                step("material", material),
+                step("article_draft", &original),
+                step("article_review", &review),
+                step("article_draft", &body),
+                step("article_review", &signed),
+            ]);
+            assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
+        }
+    }
+
     #[test]
     fn replay_binds_inputs_and_results_but_allows_explanation_edits() {
         let m: Material = serde_json::from_value(json!({

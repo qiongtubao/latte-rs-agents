@@ -1173,7 +1173,17 @@ impl Repair {
             })
             .collect();
         let context;
-        let mode = if let Some(edit) = &self.term_edit {
+        let mode = if let Some(trace) = self.objections.branch_trace()
+            .filter(|_| selected.contains_key("example_reason"))
+        {
+            let extra = self.before["example_reason"].as_str()
+                .and_then(|s| s.strip_prefix(trace))
+                .unwrap_or("");
+            context = json!({"fixed": trace, "extra": extra});
+            selected.insert("example_reason", &context["extra"]);
+            related.insert("fixed_example_reason".into(), &context["fixed"]);
+            "example_reason 只提交补充说明，固定推演由引擎保留。"
+        } else if let Some(edit) = &self.term_edit {
             let key = self.scope[0].as_str();
             let text = field(&self.before, key);
             context = json!(edit.fragment(text.as_str().unwrap()).unwrap());
@@ -1256,6 +1266,13 @@ impl Repair {
                     | "example_reason",
                     Value::String(text),
                 ) => {
+                    // Replay receives the assembled paragraph. Normalize only
+                    // the editable part, never the source-derived prefix.
+                    let trace = self.objections.branch_trace().filter(|_| target == "example_reason");
+                    let text = match trace {
+                        Some(fixed) => text.trim().trim_start_matches(fixed).trim().to_owned(),
+                        None => text,
+                    };
                     let mut text = article_batches::paragraph(text);
                     identifier_facts::restore_citations(&self.material, &mut text);
                     // A sentence replacement inherits the paragraph's existing
@@ -1264,6 +1281,9 @@ impl Repair {
                         && self.before[&target].as_str() != Some(text.as_str())
                     {
                         calculation_steps::context::qualify_output(&self.material, &target, &mut text);
+                    }
+                    if let Some(fixed) = trace {
+                        text.insert_str(0, fixed);
                     }
                     Value::String(text)
                 }
