@@ -438,6 +438,9 @@ mod tests {
             panic!()
         };
         assert_eq!(proof.call, "route(5, 6)");
+        let wrong = return_facts::calls::conflict(&m, "route(5,6) 的返回值是 9。").unwrap();
+        assert!(wrong.contains("app.c:4 返回 3"), "{wrong}");
+        assert!(return_facts::calls::conflict(&m, "route(5,6) 返回 3。").is_none());
         assert_eq!(proof.result, 3);
         assert_eq!(
             proof

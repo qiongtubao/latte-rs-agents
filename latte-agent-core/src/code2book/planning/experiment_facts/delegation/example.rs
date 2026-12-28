@@ -322,6 +322,30 @@ impl Prediction {
         })
     }
 
+    // A paragraph may cite either verified example. Never extrapolate the
+    // result to other calls, even if they differ by just one argument.
+    pub(in crate::code2book) fn known_exit(
+        &self,
+        symbol: &str,
+        args: &[i32],
+    ) -> Option<(usize, i32)> {
+        let (name, tail) = self.call.split_once('(')?;
+        if symbol != name {
+            return None;
+        }
+        let matches = |values: &[i64]| {
+            args.iter()
+                .copied()
+                .map(i64::from)
+                .eq(values.iter().copied())
+        };
+        if matches(&article_contract::primary_call::arguments(tail)?) {
+            return Some((self.return_line, self.result));
+        }
+        let other = self.contrast.as_ref()?;
+        matches(&other.arguments).then_some((other.return_line, other.result))
+    }
+
     // Shape accepts exactly an if without else followed by a literal
     // return. Either the main call or its contrast can take that branch.
     pub(in crate::code2book) fn return_sites(
@@ -602,6 +626,54 @@ mod tests {
         src.definition = Some(Definition { start: 2, end: 7 });
         src.end = 4;
         assert!(Prediction::evaluate(&src, RAW, &[8, 7], |_, _| None).is_none());
+    }
+
+    #[test]
+    fn pinned_examples_check_reworded_claims_without_requiring_the_helper_excerpt() {
+        let m: Material = serde_json::from_value(json!({
+            "revision":"abc","source_path":"sample.c","start_line":2,"symbol":"pick",
+            "title":"选择输入","question":"返回多少","chapter_goal":"比较","previous":[],
+            "code": RAW.lines().skip(1).collect::<Vec<_>>(),
+            "coverage":{"condition":"进入函数","observe":"返回值","stages":["state"]},
+            "branch_prediction":predict(RAW,&[8,7]).unwrap()
+        }))
+        .unwrap();
+        for (claim, expected) in [
+            ("pick(8,7) 返回 3。", "9"),
+            ("调用 `pick(8,7)` 会返回 3。", "9"),
+            ("调用 pick(8, 7) 的返回值是 3。", "9"),
+            ("pick(8,7) 在第 4 行返回 9。", "9"),
+            ("对照调用 pick(8,8) 应返回 9。", "3"),
+        ] {
+            let reason = return_facts::calls::conflict(&m, claim)
+                .unwrap_or_else(|| panic!("missed {claim}"));
+            assert!(reason.contains(&format!("返回 {expected}")), "{reason}");
+            let mut failed = article_repair::Failure::default();
+            check_paragraph("explanation", claim, &m, &mut failed);
+            assert!(failed.only_field("explanation"));
+            assert!(article_contract::note_error(&m, 3, claim).is_some());
+            let suggestion = format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「原文」「return 9;」影响：返回值。建议：改为：{claim}");
+            assert!(
+                article_findings::evidence::repair_conflict(&m, &Value::Null, &suggestion)
+                    .is_some()
+            );
+        }
+        for ok in [
+            "pick(8,7) 返回 9。",
+            "pick(8,8) 返回 3。",
+            "pick(7,8) 返回 9。",
+            "other(8,7) 返回 3。",
+            "pick(08,7) 返回 3。",
+            "pick(8,x) 返回 3。",
+            "pick(8,7) 返回 3？",
+            "`pick(8,7) 返回 3`是错误的。",
+            "调用 `pick(8,7) 返回 3。",
+            "假设输入改变，pick(8,7) 返回 3。",
+            "「pick(8,7) 返回 3」是错误的。",
+            "pick(8,7) 返回 3 + 6。",
+        ] {
+            assert!(return_facts::calls::conflict(&m, ok).is_none(), "{ok}");
+        }
     }
 
     #[test]

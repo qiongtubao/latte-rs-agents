@@ -328,15 +328,29 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     }
     static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"^(?:调用\s*)?([a-zA-Z_][a-zA-Z_0-9]*)\(([^()]{0,96})\)\s*",
-            r"(?:在第\s*([1-9][0-9]{0,8})\s*行\s*)?(?:会|直接)?返回(?:值为)?\s*(-?[0-9]+|true|false)$"
-        )).unwrap()
+            r"^(?:对照调用|调用函数|调用)?\s*`?([a-zA-Z_][a-zA-Z_0-9]*)\s*\(([^()]{0,96})\)`?\s*",
+            r"(?:在第\s*([1-9][0-9]{0,8})\s*行\s*)?",
+            r"(?:(?:会|直接|应当|应该|应|将)?返回(?:值为|值是)?|的返回值(?:为|是))\s*(-?[0-9]+|true|false)$"
+        ))
+        .unwrap()
     });
     text.split(['。', '；', ';', '\n'])
-        .filter(|s| !s.contains(['？', '?', '“', '”']))
-        .flat_map(|s| s.split('，'))
-        .find_map(|clause| {
+        .filter(|s| {
+            !s.contains(['？', '?', '“', '”', '「', '」', '"'])
+                && !["假设", "假如", "如果", "若把", "若将"]
+                    .iter()
+                    .any(|word| s.contains(word))
+        })
+        .flat_map(|s| s.split('，').map(move |clause| (s, clause)))
+        .find_map(|(sentence, clause)| {
             let hit = CLAIM.captures(clause.trim())?;
+            // Only a complete inline call may be marked as code. Do not
+            // interpret a quoted assertion or a fragment of a code block.
+            if sentence.contains('`')
+                && (clause.matches('`').count() != 2 || sentence.matches('`').count() != 2)
+            {
+                return None;
+            }
             let args = if hit[2].trim().is_empty() {
                 Vec::new()
             } else {
@@ -353,16 +367,42 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
                 trace: None,
                 exits: Vec::new(),
             };
-            let value = proof.call(&hit[1], &args, None)?;
-            let wrong_line = hit
-                .get(3)
-                .and_then(|n| n.as_str().parse::<usize>().ok())
-                .is_some_and(|line| {
-                    proof
-                        .exits
-                        .last()
-                        .is_some_and(|(span, _)| !span.contains(&line))
+            let stated_line = hit.get(3).and_then(|n| n.as_str().parse::<usize>().ok());
+            let Some(value) = proof.call(&hit[1], &args, None) else {
+                // A helper outside the excerpt can prevent local evaluation.
+                // The pinned branch proof already resolved its linkage.
+                let Some(worked_example::Proof::Branch(prediction)) = &m.branch_prediction else {
+                    return None;
+                };
+                if m.experiment.is_some()
+                    || hit[1] != m.symbol
+                    || hit[2].contains("true")
+                    || hit[2].contains("false")
+                {
+                    return None;
+                }
+                let (line, result) = prediction.known_exit(&hit[1], &args)?;
+                // A literal return can span multiple lines. Only contradict a
+                // position when it identifies the other proven exit.
+                let opposite = stated_line.is_some_and(|n| {
+                    n != line
+                        && prediction
+                            .return_sites()
+                            .is_some_and(|sites| n == sites.early || n == sites.terminal)
                 });
+                return (opposite || claimed != result).then(|| {
+                    format!(
+                        "按固定源码推演，{}({}) 在 {}:{line} 返回 {result}。请核对“{}”的返回值和位置。",
+                        &hit[1], hit[2].trim(), m.source_path, clause.trim()
+                    )
+                });
+            };
+            let wrong_line = stated_line.is_some_and(|line| {
+                proof
+                    .exits
+                    .last()
+                    .is_some_and(|(span, _)| !span.contains(&line))
+            });
             if !wrong_line && value == claimed {
                 return None;
             }
