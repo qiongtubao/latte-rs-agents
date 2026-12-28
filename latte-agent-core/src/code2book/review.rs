@@ -1961,7 +1961,7 @@ mod tests {
         let mut vars = Default::default();
         round.project_item(&text, &mut vars);
         let prompt = round.item_prompt(&vars).unwrap();
-        assert!(prompt.contains(r#""contrast_observe":"coverage.contrast.observe""#));
+        assert!(prompt.contains(r#""contrast_observe""#));
         assert!(!prompt.contains(r#""quote":"#));
         let reject = |change: Value| round.compile_decision(&json!({"decision":"revise","changes":[
             {"quote":"开启快速路径","reason":"需先检查初始化"},change
@@ -1969,6 +1969,11 @@ mod tests {
         let slot = reject(json!({"slot":"contrast_observe","reason":"补充初始化失败"})).unwrap();
         let legacy = reject(json!({"quote":"observe slow 为 true","reason":"补充初始化失败"})).unwrap();
         assert_eq!(legacy, slot);
+        let path = reject(json!({"slot":"coverage.contrast.observe","reason":"补充初始化失败"})).unwrap();
+        assert_eq!(path, slot);
+        for bad in ["articles.page-0.coverage.observe", "coverage", "coverage.contrast.stages"] {
+            assert!(reject(json!({"slot":bad,"reason":"越权"})).is_err());
+        }
         let bound = round.bind(&slot, &text).unwrap();
         let issues = parse_record(&bound).unwrap().issues;
         assert_eq!(issues.len(), 2);

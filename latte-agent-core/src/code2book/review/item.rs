@@ -189,8 +189,8 @@ impl ReviewRound {
             .collect::<Vec<_>>();
         let context = json!({"prerequisites":prior,"article":article});
         let slots = self.slots(key);
-        let menu_fields = json!(slots);
-        let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位表中的键","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写表中的键。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。逐项报告，禁止用引文或字段路径代替键"#;
+        let menu_fields = json!(slots.keys().collect::<Vec<_>>());
+        let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位名","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写列表中出现的名称。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。逐项报告，禁止用引文或字段路径代替槽位名"#;
         let evidence = compact_evidence(
             vars.get("outline_evidence").map_or("{}", String::as_str),
             key,
@@ -328,8 +328,12 @@ impl ReviewRound {
         for change in changes {
             let (field, reason) = match change {
                 ChangeRequest::Slot { slot, reason } => {
-                    let field = allowed.get(slot.as_str()).ok_or("修改项不在本篇可写槽位中")?;
-                    (*field, reason)
+                    // Older prompts displayed local field paths beside each slot.
+                    // Accept only exact aliases from this article's writable menu.
+                    let field = allowed.get(slot.as_str()).copied()
+                        .or_else(|| allowed.values().copied().find(|field| *field == slot))
+                        .ok_or("修改项不在本篇可写槽位中")?;
+                    (field, reason)
                 }
                 ChangeRequest::Quote { quote, reason } => {
                     // Route by the current editable text, never by a
@@ -360,10 +364,10 @@ impl ReviewRound {
                         if self.quoted_metadata(key, &quote) {
                             continue;
                         }
-                        return Err("quote 未匹配当前稿，请保留全部修改意见并改用可修改槽位表中的 slot 键".into());
+                        return Err("quote 未匹配当前稿，请保留全部修改意见并改用列表中的 slot 名称".into());
                     };
                     if matches.next().is_some() {
-                        return Err("quote 命中多个槽位，请改用可修改槽位表中的 slot 键".into());
+                        return Err("quote 命中多个槽位，请改用列表中的 slot 名称".into());
                     }
                     (field, reason)
                 }
