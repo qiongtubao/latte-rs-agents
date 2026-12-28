@@ -2775,6 +2775,7 @@ impl OutlineReview {
             // Repair never inherits derived return facts from a prior citation.
             entry.remove("exit_context");
             entry.remove("return_edges");
+            entry.remove("prior_returns");
             let refresh_direct = entry.remove("direct_return").is_some();
             let rebuild = article.coverage.is_some()
                 && (call_bytes > 0 || exit_bytes > 0 || entry.contains_key("caller_hints"));
@@ -2796,6 +2797,15 @@ impl OutlineReview {
                             review_calls::outline_context(&raw, article, &mut call_bytes)
                         {
                             entry.insert("local_call_context".into(), calls);
+                        }
+                        if let Some(facts) = article.source.definition.clone()
+                            .or_else(|| indexed_definition(&survey, &article.source))
+                            .and_then(|span| return_facts::branches::prior_returns(&raw, &article.source, &span))
+                        {
+                            if let Some(left) = exit_bytes.checked_sub(compact(&facts)?.len()) {
+                                entry.insert("prior_returns".into(), facts);
+                                exit_bytes = left;
+                            }
                         }
                         if let Some(exit) = indexed_definition(&survey, &article.source)
                             .and_then(|span| return_facts::project(&raw, &article.source, &span))
@@ -2837,9 +2847,27 @@ impl OutlineReview {
         } else { "" };
         if let Some(template) = template {
             let identity = if template.get("articles").is_some() { "保持 key。" } else { "" };
+            // A legacy reviewer could see a guard but not its return. Retain
+            // the edit scope and original ledger for recheck, without feeding
+            // its unverified path advice back to the writer as a requirement.
+            let mut issues = self.issues.clone();
+            if evidence.get("$review_projection").and_then(|v| v["version"].as_u64()).unwrap_or(0) < 2 {
+                for issue in &mut issues {
+                    let Some((key, _)) = issue.target.strip_prefix("articles.")
+                        .and_then(|target| target.split_once(".coverage.")) else { continue };
+                    let Some(entry) = evidence.get(key) else { continue };
+                    let Some(end) = entry["definition_context"]["source"]["end"].as_u64() else { continue };
+                    let Some(guards) = snippets.get(&key.to_string())
+                        .and_then(|s| s["prior_returns"]["顺序执行到引文前以下判断均须为假"].as_array()) else { continue };
+                    if guards.iter().any(|g| g["true_returns_at"].as_u64().is_some_and(|line| line > end)
+                        && g["if_line"].as_u64().is_some_and(|n| mentions_line(&issue.requirement, &n.to_string()))) {
+                        issue.requirement = "旧审阅缺少提前返回的源码。依据 prior_returns 重新推导到达引文所需条件，保证本字段与实际执行路径相符。".into();
+                    }
+                }
+            }
             return Ok(Some(format!(
-                "修订本批文章。只按模板填写有变化的单行中文文字。按固定源码逐步核对主例和对照例，确认前置分支不会提前返回，条件与观察一致。审阅建议与源码冲突时，以源码为准。{identity}返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
-                compact(&self.issues)?, compact(&selected)?, compact(&snippets)?, compact(&bodies)?,
+                "修订本批文章。只按模板填写有变化的单行中文文字。按固定源码逐步核对主例和对照例，确认前置分支不会提前返回，条件与观察一致。审阅建议与源码冲突时，以源码为准。若有 prior_returns，逐个将提前返回的条件取反后写出到达引文所需的取值，勿照抄意见中的改法。{identity}返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
+                compact(&issues)?, compact(&selected)?, compact(&snippets)?, compact(&bodies)?,
                 inventory.prompt(cwd, &survey.revision, keys)?
             )));
         }
@@ -7317,7 +7345,7 @@ pub(crate) async fn execute(
             )
             .await;
             evidence.insert("$graph".into(), report);
-            evidence.insert("$review_projection".into(), json!({"revision":survey.revision,"version":1}));
+            evidence.insert("$review_projection".into(), json!({"revision":survey.revision,"version":2}));
             let mut exits = Vec::new();
             let mut deferred_headers = Vec::new();
             let mut context_remaining = MAX_REPAIR_SOURCE_BYTES;
@@ -9859,6 +9887,12 @@ mod outline_repair_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn legacy_guard_advice_requires_an_exact_line_reference() {
+        assert!(mentions_line("第 369 行的分支", "369"));
+        assert!(!mentions_line("在 1369 行分配 369 字节", "369"));
     }
 
     #[test]

@@ -227,6 +227,81 @@ impl Builder<'_> {
     }
 }
 
+// Simplify only exact C negations. A branch hint is transparent only
+// under the stated assumption, never a proof of a macro definition.
+fn false_edge(code: &str, test: Node<'_>) -> Option<String> {
+    let mut node = unparen(test)?;
+    let mut assumption = String::new();
+    if node.kind() == "call_expression" {
+        let name = node.child_by_field_name("function")?.utf8_text(code.as_bytes()).ok()?;
+        if !matches!(name, "likely" | "unlikely") {
+            return None;
+        }
+        assumption = format!("若 {name} 保持参数真假值，则 ");
+        node = unparen(single(node.child_by_field_name("arguments")?)?)?;
+    }
+    let text = |field| node.child_by_field_name(field)?.utf8_text(code.as_bytes()).ok();
+    match (node.kind(), text("operator")?) {
+        ("binary_expression", op @ ("==" | "!=")) => {
+            let inverse = if op == "==" { "!=" } else { "==" };
+            Some(format!("{assumption}{} {inverse} {}", text("left")?, text("right")?))
+        }
+        ("unary_expression", "!") => Some(format!("{assumption}{} 为真", text("argument")?)),
+        _ => None,
+    }
+}
+
+// A top-level if ending in return rules out its true edge on sequential
+// paths to a later citation. Keep the original test, including macros.
+pub(in crate::code2book) fn prior_returns(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
+    if span.start == 0 || source.start <= span.start || source.end > span.end
+        || span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES
+        || graph_language(&source.path).ok()? != "c"
+    {
+        return None;
+    }
+    let code = raw.lines().take(span.end).skip(span.start - 1).collect::<Vec<_>>().join("\n");
+    if code.len() > MAX_REPAIR_SOURCE_BYTES || !code.contains("return") {
+        return None;
+    }
+    let sites = symbols::index("c", &code).ok()?;
+    let mut defs = sites.iter().filter(|s| s.kind == Kind::Definition && s.name == source.symbol);
+    let site = defs.next()?;
+    if defs.next().is_some() || site.start != 1 || site.end != span.end - span.start + 1 {
+        return None;
+    }
+    let tree = symbols::parser_for("c").ok()?.parse(&code, None)?;
+    let body = site.syntax_node(&tree)?.child_by_field_name("body")?;
+    let mut guards = Vec::new();
+    for stmt in statements(body)? {
+        if span.start + stmt.end_position().row >= source.start {
+            break;
+        }
+        if stmt.kind() != "if_statement" || stmt.child_by_field_name("alternative").is_some() {
+            continue;
+        }
+        let arm = stmt.child_by_field_name("consequence")?;
+        let exit = if arm.kind() == "compound_statement" {
+            let parts = statements(arm)?;
+            let Some((last, prefix)) = parts.split_last() else { continue };
+            if !prefix.iter().all(|n| matches!(n.kind(), "expression_statement" | "declaration")) {
+                continue;
+            }
+            *last
+        } else {
+            arm
+        };
+        if exit.kind() == "return_statement" {
+            let test = stmt.child_by_field_name("condition")?;
+            let condition = test.utf8_text(code.as_bytes()).ok()?;
+            guards.push(json!({"if_line":span.start + stmt.start_position().row,
+                "condition":condition,"到达引文所需条件":false_edge(&code, test),"true_returns_at":span.start + exit.start_position().row}));
+        }
+    }
+    let facts = json!({"顺序执行到引文前以下判断均须为假":guards});
+    (!guards.is_empty() && facts.to_string().len() <= 1024).then_some(facts)
+}
+
 fn extract(code: &str, source: &Source, span: &Definition) -> Option<Flow> {
     if span.start == 0
         || span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES
@@ -495,6 +570,34 @@ pub(in crate::code2book) fn conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_direct_return_guards_before_the_citation_are_required_false() {
+        let code = "
+INLINE void *
+alloc(int x, int adjust) {
+ if (likely(x != 0)) {
+  x++;
+  return ptr;
+ }
+ if (!adjust) return NULL;
+ if (x) { if (adjust) return NULL; }
+ if (x != 1) return ptr;
+ return NULL;
+}";
+        let span = Definition { start: 2, end: 12 };
+        let mut source = Source {
+            path: "cache.h".into(), symbol: "alloc".into(), start: 10, end: 12,
+            definition: Some(span.clone()),
+        };
+        let facts = prior_returns(code, &source, &span).unwrap();
+        assert_eq!(facts, json!({"顺序执行到引文前以下判断均须为假":[
+            {"if_line":4, "condition":"(likely(x != 0))", "到达引文所需条件":"若 likely 保持参数真假值，则 x == 0", "true_returns_at":6},
+            {"if_line":8, "condition":"(!adjust)", "到达引文所需条件":"adjust 为真", "true_returns_at":8}
+        ]}));
+        source.symbol = "other".into();
+        assert!(prior_returns(code, &source, &span).is_none());
+    }
+
     #[test]
     fn distinguishes_local_return_edges_from_entry_reachability() {
         let code = "bool select(int a, int b) {\n if (!a) return true;\n if (b) {\n  return false;\n }\n return true;\n}";

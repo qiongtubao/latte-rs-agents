@@ -1450,33 +1450,64 @@ fn macro_context(cwd: &Path, revision: &str, name: &str) -> Option<Value> {
         "code":code,"kind":"macro_definition"}))
 }
 
-// A truncated signature window can show a branch but hide its early return.
-// Show up to one more window immediately before the citation, only in review.
+// Rebuild the gap from the pinned file, including for old checkpoints.
+// Keep the nearest whole lines and report any omitted range explicitly.
 fn preceding_context(
     fields: &serde_json::Map<String, Value>,
     files: &BTreeMap<String, Option<(String, String)>>,
+    budget: usize,
 ) -> Option<Value> {
     let source: Source = serde_json::from_value(fields.get("source")?.clone()).ok()?;
     let span = source.definition.as_ref()?;
-    let header = &fields.get("definition_context")?["source"];
-    if header["path"] != source.path || header["symbol"] != source.symbol
-        || header["start"] != span.start || header["end"] != span.start.checked_add(MAX_EXCERPT - 1)?
-    {
-        return None;
-    }
-    let start = span.start.checked_add(MAX_EXCERPT)?.max(source.start.saturating_sub(MAX_EXCERPT));
-    if start >= source.start {
-        return None;
-    }
     let (raw, code) = files.get(&source.path)?.as_ref()?;
-    if covering_definition(raw, &source).ok()? != source.definition {
+    let mut start = span.start;
+    if let Some(header) = fields.get("definition_context") {
+        let loc = &header["source"];
+        if loc["path"] == source.path && loc["symbol"] == source.symbol && loc["start"] == start {
+            start = usize::try_from(loc["end"].as_u64()?).ok()?.checked_add(1)?;
+        }
+    }
+    if start == 0 || start >= source.start || covering_definition(raw, &source).ok()? != source.definition {
         return None;
     }
-    let lines: Vec<_> = code.lines().enumerate().take(source.start - 1).skip(start - 1)
+    let first = start.max(source.start.saturating_sub(MAX_REPAIR_FUNCTION_LINES));
+    let mut lines: Vec<_> = code.lines().enumerate().take(source.start - 1).skip(first - 1)
         .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(i, line)| format!("{} {}", i + 1, line.trim_end()))
+        .map(|(i, line)| (i + 1, format!("{} {}", i + 1, line.trim_end())))
         .collect();
-    (!lines.is_empty()).then(|| json!({"path":source.path, "lines":lines}))
+    if lines.is_empty() && first == start {
+        return None;
+    }
+    let mut context = json!({"path":source.path, "lines":[]});
+    let mut available = budget.checked_sub(context.to_string().len())?;
+    let mut omitted_end = first - 1;
+    let mut keep = lines.len();
+    for (number, line) in lines.iter().rev() {
+        let cost = json!(line).to_string().len() + usize::from(keep < lines.len());
+        let Some(left) = available.checked_sub(cost) else {
+            omitted_end = *number;
+            break;
+        };
+        available = left;
+        keep -= 1;
+    }
+    if omitted_end >= start {
+        // Reserve space for the marker by dropping more lines from the front.
+        loop {
+            let marker = json!({"start":start,"end":omitted_end});
+            let cost = r#","omitted_lines":"#.len() + marker.to_string().len();
+            if cost <= available {
+                context["omitted_lines"] = marker;
+                break;
+            }
+            let (number, line) = lines.get(keep)?;
+            omitted_end = *number;
+            keep += 1;
+            available += json!(line).to_string().len() + usize::from(keep < lines.len());
+        }
+    }
+    context["lines"] = Value::Array(lines.drain(keep..).map(|(_, line)| Value::String(line)).collect());
+    Some(context)
 }
 
 pub(super) fn project_code(
@@ -1547,11 +1578,26 @@ pub(super) fn project_code(
     // a persisted suggestion cannot supply executable lines or grant edits.
     let mut remaining = MAX_REVIEW_TAIL_BYTES;
     let mut preceding_bytes = MAX_REVIEW_TAIL_BYTES;
+    let mut guard_bytes = MAX_REVIEW_TAIL_BYTES;
     for (key, value) in evidence {
         let Some(fields) = value.as_object_mut() else { continue };
         fields.remove("preceding_context");
+        fields.remove("prior_returns");
+        if !key.starts_with('$') && guard_bytes > 0 {
+            let facts = fields.get("source").and_then(|v| serde_json::from_value::<Source>(v.clone()).ok())
+                .and_then(|source| {
+                    let (raw, _) = files.get(&source.path)?.as_ref()?;
+                    return_facts::branches::prior_returns(raw, &source, source.definition.as_ref()?)
+                });
+            if let Some(value) = facts {
+                if let Some(left) = guard_bytes.checked_sub(value.to_string().len()) {
+                    fields.insert("prior_returns".into(), value);
+                    guard_bytes = left;
+                }
+            }
+        }
         if !key.starts_with('$') && preceding_bytes > 0 {
-            if let Some(context) = preceding_context(fields, &files) {
+            if let Some(context) = preceding_context(fields, &files, preceding_bytes) {
                 if let Some(left) = preceding_bytes.checked_sub(context.to_string().len()) {
                     fields.insert("preceding_context".into(), context);
                     preceding_bytes = left;
@@ -1677,4 +1723,32 @@ fn tail_review_keeps_early_returns_between_header_and_citation() {
         format!("{}  if (!x) return 2;", MAX_EXCERPT + 3)
     ]));
     assert_eq!(view["a"]["source"], json!(source));
+}
+
+#[test]
+fn preceding_gap_shows_more_than_one_window_and_marks_budget_cuts() {
+    let raw = format!("int f(int x) {{\n{} return x;\n}}\n", " if (x) return 1;\n".repeat(60));
+    let files = BTreeMap::from([("a.c".into(), Some((raw.clone(), raw)))]);
+    let item = json!({
+        "source":{"path":"a.c","symbol":"f","start":62,"end":63,"definition":{"start":1,"end":63}},
+        "definition_context":{"source":{"path":"a.c","symbol":"f","start":1,"end":24}}
+    });
+    let fields = item.as_object().unwrap();
+    let full = preceding_context(fields, &files, MAX_REVIEW_TAIL_BYTES).unwrap();
+    assert_eq!(full["lines"].as_array().unwrap().len(), 37);
+    assert!(full.get("omitted_lines").is_none());
+    for budget in [1, 80, 120, 256, 512] {
+        let Some(view) = preceding_context(fields, &files, budget) else {
+            assert_eq!(budget, 1);
+            continue;
+        };
+        assert!(view.to_string().len() <= budget);
+        assert_eq!(view["omitted_lines"]["start"], 25);
+        let last = view["omitted_lines"]["end"].as_u64().unwrap();
+        let lines = view["lines"].as_array().unwrap();
+        assert_eq!(lines.len() as u64 + last, 61);
+        if let Some(first) = lines.first() {
+            assert_eq!(first, &format!("{}  if (x) return 1;", last + 1));
+        }
+    }
 }
