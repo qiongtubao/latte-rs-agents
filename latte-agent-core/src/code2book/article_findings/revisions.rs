@@ -115,10 +115,23 @@ fn proofs(m: &Value, target: &str, citation: &str) -> Option<BTreeSet<Proof>> {
         .collect()
 }
 
-// A reviewer can rewrite the impact and suggestion or reorder citations.
-// Only a uniquely located FACT with verifiable evidence has a durable key.
-// Gaps and free-form objections have no unique claim to match across rounds.
-pub(super) fn fact_key(m: &Value, draft: &Value, item: &Finding) -> Option<String> {
+// A GAP has no rejected quotation. The impact identifies the omission;
+// the suggested wording does not. Do not equate different omissions just
+// because they refer to the same source line.
+pub(super) fn finding_key(m: &Value, draft: &Value, item: &Finding) -> Option<String> {
+    if let Some(tail) = item.reason.strip_prefix("[GAP]「") {
+        let (citation, detail) = tail.split_once("」影响：")?;
+        let (impact, suggestion) = detail.split_once("。建议：")?;
+        if impact.trim().is_empty()
+            || suggestion.trim().is_empty()
+            || !(citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX))
+        {
+            return None;
+        }
+        let locations = proofs(m, &item.target, citation)?;
+        let impact = impact.split_whitespace().collect::<Vec<_>>().join(" ");
+        return Some(json!(["gap-v1", m["revision"], item.target, impact, locations]).to_string());
+    }
     let (quote, tail) = item.reason.strip_prefix("[FACT]「")?.split_once("」「")?;
     let (citation, _) = tail.split_once("」影响：")?;
     if quote.chars().count() < 8

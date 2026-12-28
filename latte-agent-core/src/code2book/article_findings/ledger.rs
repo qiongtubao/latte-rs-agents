@@ -31,10 +31,19 @@ struct Entry {
 }
 
 impl Entry {
-    fn retained(&self, value: &Value) -> bool {
+    fn gap(&self) -> bool {
+        self.key.is_some() && self.reason.starts_with("[GAP]")
+    }
+
+    fn retained_sentence(&self, value: &Value) -> bool {
         self.sentences
             .iter()
             .any(|key| linked::retained(value, key))
+    }
+
+    fn rejected(&self, value: &Value) -> bool {
+        self.rejected_values
+            .contains(&fingerprint(value, self.gap()))
     }
 }
 
@@ -44,9 +53,18 @@ pub(in crate::code2book) struct Ledger {
     legacy: bool,
 }
 
-fn fingerprint(draft: &Value, target: &str) -> String {
-    publication::sha256(article_repair::field(draft, target).to_string().as_bytes())
+// Formatting alone cannot supply missing information. Keep the distinction
+// between separate identifiers and preserve exact keys for non-prose fields.
+fn fingerprint(value: &Value, gap: bool) -> String {
+    if let (true, Some(text)) = (gap, value.as_str()) {
+        let key = linked::sentence_key(text);
+        return publication::sha256(key.trim_end_matches(['。', '！', '!']).as_bytes());
+    }
+    publication::sha256(value.to_string().as_bytes())
 }
+
+const RETAINED: &str = "仍保留被拒绝的原句，请修正该句并保留其他已核实的内容";
+const MISSING: &str = "与此前被拒的内容相同，请按证据补充缺失信息，不能只改格式";
 
 impl Ledger {
     pub(super) fn reasons<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
@@ -68,24 +86,27 @@ impl Ledger {
     pub(in crate::code2book) fn retained<'a>(
         &self,
         lookup: impl Fn(&str) -> &'a Value,
-    ) -> BTreeSet<&str> {
+    ) -> BTreeMap<&str, &'static str> {
         self.entries
             .iter()
             .filter_map(|entry| {
-                entry
-                    .retained(lookup(&entry.target))
-                    .then_some(entry.target.as_str())
+                let value = lookup(&entry.target);
+                let reason = if entry.gap() && value.is_string() && entry.rejected(value) {
+                    MISSING
+                } else if entry.retained_sentence(value) {
+                    RETAINED
+                } else {
+                    return None;
+                };
+                Some((entry.target.as_str(), reason))
             })
             .collect()
     }
 
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
-            entry.status = if entry
-                .rejected_values
-                .contains(&fingerprint(draft, &entry.target))
-                || entry.retained(article_repair::field(draft, &entry.target))
-            {
+            let value = article_repair::field(draft, &entry.target);
+            entry.status = if entry.rejected(value) || entry.retained_sentence(value) {
                 Status::Open
             } else if reviewing {
                 Status::AwaitingReview
@@ -112,7 +133,7 @@ impl Ledger {
         let Some(items) = parsed else { return };
         let keys: Vec<_> = items
             .iter()
-            .map(|f| revisions::fact_key(material, draft, f))
+            .map(|f| revisions::finding_key(material, draft, f))
             .collect();
         // Simultaneous objections to the same excerpt may be distinct errors.
         // Match only one-to-one across rounds, never by a truncated display ID.
@@ -123,7 +144,10 @@ impl Ledger {
         for (finding, key) in items.into_iter().zip(keys) {
             // A repeated quote can occur in a different surrounding sentence.
             // Keep the earlier evidence without duplicating the prompt entry.
-            let value = fingerprint(draft, &finding.target);
+            let value = fingerprint(
+                article_repair::field(draft, &finding.target),
+                key.is_some() && finding.reason.starts_with("[GAP]"),
+            );
             let sentence = linked::sentence(draft, &finding);
             let unique = key.as_ref().filter(|k| {
                 counts[*k] == 1
@@ -246,6 +270,139 @@ pub(crate) fn replay(steps: &[(String, Option<String>, String)]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gap_rejects_formatting_only_patches_and_pass_receipts() {
+        use article_repair::{Repair, ReviewBaseline};
+        let cwd = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let id = catalog::view(&m)
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, label)| **label == "code:L42")
+            .unwrap()
+            .0
+            .clone();
+        let anchor = catalog::bind(&m, "answer", &id).unwrap();
+        let review = format!("VERDICT: REJECT\nTARGETS: [\"answer\"]\nanswer：[GAP]「{anchor}」影响：缺少提前返回的条件。建议：解释条件。");
+        let baseline = ReviewBaseline::capture(cwd.path(), &vars, &review, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, &review)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&baseline));
+        for (text, valid) in [
+            ("根据 当前分支判断是否提前返回。", false),
+            ("根据 `当前分支` 判断是否提前返回", false),
+            ("当 x 非零时提前返回，否则继续释放对象。", true),
+        ] {
+            let edit =
+                json!({"base":repair.binding().base,"changes":[{"target":"answer","value":text}]});
+            let result = repair.apply_checked(&edit.to_string());
+            assert_eq!(result.is_ok(), valid, "{text}");
+            if let Err(failure) = result {
+                assert_eq!(failure.issues[0].code, "unresolved_finding");
+                assert!(failure.issues[0].message.contains("缺失"));
+            }
+            draft["answer"] = json!(text);
+            vars.insert("article_draft".into(), draft.to_string());
+            let prompt = format!("{} {}", vars["material"], vars["article_draft"]);
+            let pass =
+                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, Some(&baseline));
+            assert_eq!(pass.is_ok(), valid, "{pass:?}");
+        }
+    }
+
+    #[test]
+    fn gap_identity_tracks_verified_evidence_and_omission_not_suggestion() {
+        let vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let handles = catalog::view(&m);
+        let id = |label: &str| {
+            handles
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, v)| *v == label)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let a = id("code:L42");
+        let b = id("code:L43");
+        let bind = |ids: &str| catalog::bind(&m, "answer", ids).unwrap();
+        let review = |citation: &str, impact: &str, advice: &str| {
+            format!("VERDICT: REJECT\nTARGETS: [\"answer\"]\nanswer：[GAP]「{citation}」影响：{impact}。建议：{advice}")
+        };
+        let first = review(&bind(&format!("{a},{b}")), "缺少提前返回条件", "解释条件");
+        let second = review(
+            &bind(&format!("{b},{a}")),
+            "缺少提前返回条件",
+            "补充 x 的取值",
+        );
+        let mut history = Ledger::default();
+        history.reject_with_material(&m, &draft, &first);
+        let original = history.entries[0].id.clone();
+        draft["answer"] = json!("提前返回后不会释放对象。");
+        history.reject_with_material(&m, &draft, &second);
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].id, original);
+        assert!(history.cited("answer", "解释条件"));
+        for other in [
+            review(&bind(&format!("{a},{b}")), "缺少释放对象的说明", "解释条件"),
+            review(&bind(&a), "缺少提前返回条件", "解释条件"),
+            review(&format!("{}x", bind(&a)), "缺少提前返回条件", "解释条件"),
+        ] {
+            let mut separate = history.clone();
+            separate.reject_with_material(&m, &draft, &other);
+            assert_eq!(separate.entries.len(), 2);
+        }
+        let mut reverted = draft.clone();
+        reverted["answer"] = json!("根据 当前分支判断是否提前返回。");
+        let steps = [
+            (
+                "evidence".into(),
+                Some("material".into()),
+                vars["material"].clone(),
+            ),
+            (
+                "write".into(),
+                Some("article_draft".into()),
+                vars["article_draft"].clone(),
+            ),
+            ("review".into(), Some("article_review".into()), first),
+            (
+                "write".into(),
+                Some("article_draft".into()),
+                draft.to_string(),
+            ),
+            ("review".into(), Some("article_review".into()), second),
+            (
+                "write".into(),
+                Some("article_draft".into()),
+                reverted.to_string(),
+            ),
+            (
+                "review".into(),
+                Some("article_review".into()),
+                publication::review_pass(
+                    &vars["material"],
+                    &reverted.to_string(),
+                    &BTreeSet::new(),
+                )
+                .unwrap(),
+            ),
+        ];
+        let rows = replay(&steps);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], original);
+        assert_eq!(rows[0]["status"], "open");
+    }
 
     #[test]
     fn stable_facts_survive_rewording_and_replay_but_not_ambiguous_matches() {
@@ -370,7 +527,7 @@ mod tests {
         ));
         assert_eq!(
             ledger.retained(|key| &draft[key]),
-            BTreeSet::from(["explanation"])
+            BTreeMap::from([("explanation", RETAINED)])
         );
         let context = ledger.context(&draft, "");
         assert_eq!(context["findings"].as_array().unwrap().len(), 1);

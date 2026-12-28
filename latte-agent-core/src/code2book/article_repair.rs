@@ -822,7 +822,7 @@ impl ReviewBaseline {
             }
             let open = self.repair.retained(&draft);
             if !open.is_empty() {
-                return Err(format!("以下字段仍有被拒绝的原句，不能批准：{}", json!(open)));
+                return Err(format!("以下字段仍有未解决的审阅问题，不能批准：{}", json!(open)));
             }
         }
         let Some(focus) = self.focus(vars, prompt) else { return Ok(BTreeSet::new()) };
@@ -991,7 +991,7 @@ impl Repair {
         Ok(Some((format!("terms.{from}"), to)))
     }
 
-    fn retained(&self, draft: &Value) -> BTreeSet<&str> {
+    fn retained(&self, draft: &Value) -> BTreeMap<&str, &'static str> {
         let rename = self.term_rename(draft).ok().flatten();
         self.objections.retained(|target| match &rename {
             Some((from, to)) if from == target => &draft["terms"][*to],
@@ -1434,12 +1434,12 @@ impl Repair {
                 positions.get(key).is_some_and(|index| issue.path == format!("/changes/{index}/value"))
             }));
         }
-        for target in self.retained(&next) {
+        for (target, reason) in self.retained(&next) {
             if let Some(path) = correction_path(&positions, target) {
                 if !unchanged.iter().any(|issue| issue.path == path) {
                     conflicts.push(Issue {
                         path, code: "unresolved_finding".into(),
-                        message: format!("{target} 仍保留被拒绝的原句，请修正该句并保留其他已核实的内容"),
+                        message: format!("{target} {reason}"),
                     });
                 }
             }

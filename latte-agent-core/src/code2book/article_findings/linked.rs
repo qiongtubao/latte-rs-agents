@@ -176,7 +176,7 @@ fn normalize(s: &str) -> String {
 
 // Formatting around code may change without correcting a claim. A separator
 // between identifier characters, however, distinguishes two tokens from one.
-fn sentence_key(text: &str) -> String {
+pub(super) fn sentence_key(text: &str) -> String {
     let mut key = String::new();
     let mut word = false;
     let mut gap = false;
