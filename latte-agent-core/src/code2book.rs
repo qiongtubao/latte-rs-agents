@@ -2838,7 +2838,7 @@ impl OutlineReview {
         if let Some(template) = template {
             let identity = if template.get("articles").is_some() { "保持 key。" } else { "" };
             return Ok(Some(format!(
-                "修订本批文章。只按模板填写有变化的单行中文文字。{identity}返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
+                "修订本批文章。只按模板填写有变化的单行中文文字。按固定源码逐步核对主例和对照例，确认前置分支不会提前返回，条件与观察一致。审阅建议与源码冲突时，以源码为准。{identity}返回 JSON。引文、实验编号和文章顺序由引擎保留。{path_guide}\n模板 {template}\n阻断要求 {}\n原篇 {}\n固定版本片段 {}\n函数体 {}\n补充证据 {}",
                 compact(&self.issues)?, compact(&selected)?, compact(&snippets)?, compact(&bodies)?,
                 inventory.prompt(cwd, &survey.revision, keys)?
             )));

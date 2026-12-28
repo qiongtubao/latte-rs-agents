@@ -1450,6 +1450,35 @@ fn macro_context(cwd: &Path, revision: &str, name: &str) -> Option<Value> {
         "code":code,"kind":"macro_definition"}))
 }
 
+// A truncated signature window can show a branch but hide its early return.
+// Show up to one more window immediately before the citation, only in review.
+fn preceding_context(
+    fields: &serde_json::Map<String, Value>,
+    files: &BTreeMap<String, Option<(String, String)>>,
+) -> Option<Value> {
+    let source: Source = serde_json::from_value(fields.get("source")?.clone()).ok()?;
+    let span = source.definition.as_ref()?;
+    let header = &fields.get("definition_context")?["source"];
+    if header["path"] != source.path || header["symbol"] != source.symbol
+        || header["start"] != span.start || header["end"] != span.start.checked_add(MAX_EXCERPT - 1)?
+    {
+        return None;
+    }
+    let start = span.start.checked_add(MAX_EXCERPT)?.max(source.start.saturating_sub(MAX_EXCERPT));
+    if start >= source.start {
+        return None;
+    }
+    let (raw, code) = files.get(&source.path)?.as_ref()?;
+    if covering_definition(raw, &source).ok()? != source.definition {
+        return None;
+    }
+    let lines: Vec<_> = code.lines().enumerate().take(source.start - 1).skip(start - 1)
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(i, line)| format!("{} {}", i + 1, line.trim_end()))
+        .collect();
+    (!lines.is_empty()).then(|| json!({"path":source.path, "lines":lines}))
+}
+
 pub(super) fn project_code(
     cwd: &Path, revision: &str, evidence: &mut BTreeMap<String, Value>,
     scope: Option<&review::ReviewScope>,
@@ -1517,8 +1546,18 @@ pub(super) fn project_code(
     // Reuse only already verified Git blobs. Rebuild on every projection;
     // a persisted suggestion cannot supply executable lines or grant edits.
     let mut remaining = MAX_REVIEW_TAIL_BYTES;
+    let mut preceding_bytes = MAX_REVIEW_TAIL_BYTES;
     for (key, value) in evidence {
         let Some(fields) = value.as_object_mut() else { continue };
+        fields.remove("preceding_context");
+        if !key.starts_with('$') && preceding_bytes > 0 {
+            if let Some(context) = preceding_context(fields, &files) {
+                if let Some(left) = preceding_bytes.checked_sub(context.to_string().len()) {
+                    fields.insert("preceding_context".into(), context);
+                    preceding_bytes = left;
+                }
+            }
+        }
         fields.remove("experiment_line_context");
         let Some((path, requested)) = scope.and_then(|s| s.experiment_context(key, revision)) else { continue };
         let Some(Some((_, code))) = files.get(path) else { continue };
@@ -1606,4 +1645,36 @@ fn review_projects_only_matching_pinned_code_and_keeps_absolute_lines() {
     assert_eq!(view["a"]["code"], json!(["2 ", "3  puts(\"/* literal */\");"]));
     assert_eq!(view["b"]["code"][1], format!("3 {}", code[1]));
     assert_eq!(view["$supplemental"]["a"][0]["code"][0], format!("2 {}", code[0]));
+}
+
+#[test]
+fn tail_review_keeps_early_returns_between_header_and_citation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    git(cwd, &["init", "-q"]).unwrap();
+    let raw = format!("int f(int x) {{\n{} if (x != 0) {{\n  return 1;\n }}\n if (!x) return 2;\n return 0;\n}}\n",
+        "\n".repeat(MAX_EXCERPT - 2));
+    std::fs::write(cwd.join("a.c"), &raw).unwrap();
+    git(cwd, &["add", "a.c"]).unwrap();
+    git(cwd, &["-c", "user.name=Book", "-c", "user.email=book@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "-qm", "pin"]).unwrap();
+    let revision = String::from_utf8(git(cwd, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+    std::fs::write(cwd.join("a.c"), "dirty").unwrap();
+    let source = Source {
+        path: "a.c".into(), symbol: "f".into(), start: MAX_EXCERPT + 4, end: MAX_EXCERPT + 5,
+        definition: Some(Definition { start: 1, end: MAX_EXCERPT + 5 }),
+    };
+    let mut budget = MAX_REPAIR_SOURCE_BYTES;
+    let header = experiment_header(cwd, revision.trim(), &source, &mut budget).unwrap();
+    let evidence = json!({
+        "$graph":{"key":{"revision":revision.trim()}},
+        "a":{"source":source, "code":excerpt_from_text(&raw, &source).unwrap(),
+            "definition_context":header, "preceding_context":{"lines":["stale"]}}
+    });
+    let view: Value = decode(&review_view(&evidence.to_string(), None, Some(cwd), None)).unwrap();
+    assert_eq!(view["a"]["preceding_context"]["lines"], json!([
+        format!("{}   return 1;", MAX_EXCERPT + 1), format!("{}  }}", MAX_EXCERPT + 2),
+        format!("{}  if (!x) return 2;", MAX_EXCERPT + 3)
+    ]));
+    assert_eq!(view["a"]["source"], json!(source));
 }
