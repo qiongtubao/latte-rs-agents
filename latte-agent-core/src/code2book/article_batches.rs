@@ -112,11 +112,14 @@ pub(super) fn generated_example(m: &Material) -> Option<GeneratedExample> {
     let coverage = m.coverage.as_ref()?;
     // The writer supplies only the explanation for a selected boundary case.
     if boundary::primary(m).is_some() { return None; }
-    if let Some(prediction) = m.branch_prediction.as_ref().filter(|_| m.experiment.is_none()) {
-        let (example_input, example_result, example_reason) = prediction.fields();
+    if let Some(plan) = worked_example::plan(m) {
         return Some(GeneratedExample {
-            example: Example { example_input, example_result, example_reason },
-            basis: ExampleBasis::Branch(json!(prediction)),
+            example: Example {
+                example_input: plan.input.clone(),
+                example_result: plan.result.clone(),
+                example_reason: plan.reason.clone(),
+            },
+            basis: ExampleBasis::Branch(json!(m.branch_prediction)),
         });
     }
     if let Some(address) = address::derive(m) {
@@ -557,11 +560,7 @@ fn corrected_prose(draft: &Draft, m: &Material, failure: &article_repair::Failur
         "example_reason" => &mut next.example_reason,
         _ => return None,
     };
-    if let Some(prediction) = m.branch_prediction.as_ref().filter(|_| field == "recap") {
-        *text = prediction.recap();
-    } else {
-        identifier_facts::correct_source_citations(m, text).then_some(())?;
-    }
+    identifier_facts::correct_source_citations(m, text).then_some(())?;
     polish::check_change(draft, &next, field).ok()?;
     article_contract::check_submission(&next, m).ok()?;
     compact(&next).ok()
@@ -585,16 +584,10 @@ pub(super) fn review_seed(
     let draft: Draft = serde_json::from_value(receipt.clone()).ok()?;
     // Restore unaffected blocks normally when a formerly authored field
     // now belongs to the engine. A model repair cannot change a fixed field.
-    if let Some(proof @ worked_example::Proof::Forward { .. }) = &m.branch_prediction {
-        let (input, result, reason) = proof.fields();
-        if draft.example_input != input
-            || draft.example_result != result
-            || draft.example_reason != reason
-            || draft.recap != proof.recap()
-            || proof.exercise() != Some((draft.self_check.clone(), draft.answer.clone()))
-        {
-            return None;
-        }
+    if worked_example::plan(&m).is_some_and(|plan| {
+        !plan.matches_example(&draft.example_input, &draft.example_result, &draft.example_reason)
+    }) {
+        return None;
     }
     // Use the writer's exact precedence. A stale engine-owned note cannot
     // be fixed by a prose patch, even when other fields also need repair.
@@ -627,6 +620,19 @@ pub(super) fn review_seed(
                 || !blocks["paragraphs"]["entries"].is_object()
             {
                 return None;
+            }
+            // Only refresh a verified draft with unchanged inputs. A new
+            // question, answer and recap enter review together, never with
+            // the previous verdict or with unrelated unresolved failures.
+            if let Some(plan) = worked_example::plan(&m) {
+                let mut next = draft.clone();
+                if plan.refresh_dependents(&mut next) {
+                    if restored.is_some() {
+                        return None;
+                    }
+                    article_contract::check_submission(&next, &m).ok()?;
+                    return Some(migration::Seed::Draft(compact(&next).ok()?));
+                }
             }
             let mut patch = failure.published_repair(loaded, &draft)?;
             if restored.is_none() {
@@ -935,11 +941,11 @@ impl Batch {
     fn example_check(&self) -> Option<(String, String)> {
         let example = self.example.as_ref()?;
         let coverage = self.material.coverage.as_ref()?;
-        if let Some(prediction) = &self.material.branch_prediction {
-            let (input, result, _) = prediction.fields();
-            if example.example_input == input && example.example_result == result {
-                return prediction.exercise();
+        if let Some(plan) = worked_example::plan(&self.material) {
+            if plan.matches_example(&example.example_input, &example.example_result, &example.example_reason) {
+                return plan.exercise.clone();
             }
+            return None;
         }
         if let Some(facts) = address::derive(&self.material) {
             let (input, result, _) = facts.example(&coverage.condition);
@@ -988,8 +994,8 @@ impl Batch {
                     facts["previous"] = json!(m.previous);
                     "可用先修篇标题衔接，不推断章节相邻。"
                 };
-                if let Some(prediction) = &m.branch_prediction {
-                    facts["recap"] = json!(prediction.recap());
+                if let Some(plan) = worked_example::plan(m) {
+                    facts["recap"] = json!(plan.recap);
                     return format!(
                         "只写开场，从本篇示例切入。{link}小结由引擎生成。\n材料：{facts}\n本批 JSON 格式：{}",
                         json!({"introduction":"开场"})
@@ -1139,7 +1145,7 @@ impl Batch {
                     .map_err(article_repair::Failure::batch_rejection)?;
                 return compact(&draft).map(Output::Complete).map_err(Into::into);
             } else if let Some(body) = &self.body {
-                let framing: Framing = if let Some(prediction) = &self.material.branch_prediction {
+                let framing: Framing = if let Some(plan) = worked_example::plan(&self.material) {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
                     struct Opening {
@@ -1148,7 +1154,7 @@ impl Batch {
                     }
                     Framing {
                         introduction: decode::<Opening>(raw)?.introduction,
-                        recap: prediction.recap(),
+                        recap: plan.recap.clone(),
                     }
                 } else {
                     decode(raw)?
@@ -1206,8 +1212,8 @@ impl Batch {
             GeneratedTerms::bind(&self.material, &mut draft.terms);
             calculation_steps::context::qualify_output(&self.material, "explanation", &mut draft.explanation);
             calculation_steps::context::qualify_output(&self.material, "recap", &mut draft.recap);
-            if let Some(prediction) = &self.material.branch_prediction {
-                draft.recap = prediction.recap();
+            if let Some(plan) = worked_example::plan(&self.material) {
+                draft.recap.clone_from(&plan.recap);
             }
             self.bind_check(&mut draft.self_check, &mut draft.answer);
             if let Err(failure) = article_contract::check_submission(&draft, &self.material) {

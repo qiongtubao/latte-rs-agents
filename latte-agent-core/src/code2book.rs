@@ -3739,6 +3739,8 @@ struct Material {
     note_sites: std::sync::OnceLock<article_findings::NoteSites>,
     #[serde(skip)]
     note_plan: std::sync::OnceLock<article_batches::NotePlan>,
+    #[serde(skip)]
+    example_plan: std::sync::OnceLock<worked_example::Plan>,
     // Visible to review and bound to the approval digest. Legacy articles
     // have no generated walkthrough and keep their original serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6433,6 +6435,7 @@ fn article_material(
         identifiers: Default::default(),
         note_sites: Default::default(),
         note_plan: Default::default(),
+        example_plan: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
         local_call_context: Vec::new(),
@@ -6620,14 +6623,13 @@ fn check_example(
             }
         }
     } else {
-        if let Some(prediction) = &material.branch_prediction {
-            let (expected_input, expected_result, expected_reason) = prediction.fields();
-            if matches!(prediction, worked_example::Proof::Forward { .. }) && reason != expected_reason {
+        if let Some(plan) = worked_example::plan(material) {
+            if plan.fixed_reason && reason != plan.reason {
                 failures.add("example_reason", "请保留固定源码可确认的传参范围");
             }
             for (field, actual, expected) in [
-                ("example_input", input, expected_input),
-                ("example_result", result, expected_result),
+                ("example_input", input, &plan.input),
+                ("example_result", result, &plan.result),
             ] {
                 if actual != expected {
                     failures.add(field, format!("请保留固定源码推演值「{expected}」"));
@@ -6667,7 +6669,7 @@ fn check_body(
     answer: &str,
     failures: &mut article_repair::Failure,
 ) {
-    if let Some((question, solution)) = material.branch_prediction.as_ref().and_then(|p| p.exercise()) {
+    if let Some((question, solution)) = worked_example::plan(material).and_then(|p| p.exercise.as_ref()) {
         for (field, actual, expected) in [("self_check", self_check, question), ("answer", answer, solution)] {
             if actual != expected {
                 failures.add(field, format!("请沿用固定源码推演的对照例「{expected}」"));
@@ -6723,9 +6725,9 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
         failures.add(&format!("notes.{line}"), format!("条件行应沿用主例推演。{expected}"));
     }
     check_paragraph("recap", &d.recap, material, &mut failures);
-    if let Some(prediction) = &material.branch_prediction {
-        let expected = prediction.recap();
-        if d.recap != expected {
+    if let Some(plan) = worked_example::plan(material) {
+        let expected = &plan.recap;
+        if &d.recap != expected {
             failures.add("recap", format!("小结应沿用主例的分支推演：{expected}"));
         }
     }

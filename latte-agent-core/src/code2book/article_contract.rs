@@ -194,7 +194,7 @@ impl ArticleContract<'_> {
                 return ExampleOwnership {
                     input: Some("branch_prediction"),
                     result: Some("branch_prediction"),
-                    reason: (matches!(m.branch_prediction, Some(worked_example::Proof::Forward { .. }))
+                    reason: (worked_example::plan(m).is_some_and(|p| p.fixed_reason)
                         && draft["example_reason"] == example.example_reason)
                         .then_some("branch_prediction"),
                     proof: Some(proof),
@@ -249,14 +249,14 @@ impl ArticleContract<'_> {
         fields: &[String],
     ) -> Option<String> {
         if fields.iter().any(|f| f == "recap")
-            && m.branch_prediction.as_ref().is_some_and(|p| draft["recap"] == p.recap())
+            && worked_example::plan(m).is_some_and(|p| draft["recap"] == p.recap)
         {
             return Some("小结由主例实参与固定源码的返回路径生成，不能单独改写。".into());
         }
         if fields.iter().any(|f| matches!(f.as_str(), "self_check" | "answer")) {
-            if let Some((question, answer)) = m.branch_prediction.as_ref().and_then(|p| p.exercise()) {
-                if fields.iter().any(|f| (f == "self_check" && draft[f] == question)
-                    || (f == "answer" && draft[f] == answer)) {
+            if let Some((question, answer)) = worked_example::plan(m).and_then(|p| p.exercise.as_ref()) {
+                if fields.iter().any(|f| (f == "self_check" && draft[f] == question.as_str())
+                    || (f == "answer" && draft[f] == answer.as_str())) {
                     return Some("自测与答案由固定源码的对照输入共同生成，不能单独改写。".into());
                 }
             }

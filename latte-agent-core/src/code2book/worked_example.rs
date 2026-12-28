@@ -15,6 +15,59 @@ pub(super) enum Proof {
     },
 }
 
+// One pinned proof owns the example and its dependent fields. Branch
+// explanations may be authored, but a forwarding proof also fixes the
+// limits of what a caller can establish about a callback.
+#[derive(Debug)]
+pub(super) struct Plan {
+    pub input: String,
+    pub result: String,
+    pub reason: String,
+    pub fixed_reason: bool,
+    pub recap: String,
+    pub exercise: Option<(String, String)>,
+}
+
+pub(super) fn plan(m: &Material) -> Option<&Plan> {
+    if m.experiment.is_some() {
+        return None;
+    }
+    let proof = m.branch_prediction.as_ref()?;
+    Some(m.example_plan.get_or_init(|| {
+        let (input, result, reason) = proof.fields();
+        Plan {
+            input,
+            result,
+            reason,
+            fixed_reason: matches!(proof, Proof::Forward { .. }),
+            recap: proof.recap(),
+            exercise: proof.exercise(),
+        }
+    }))
+}
+
+impl Plan {
+    pub(super) fn matches_example(&self, input: &str, result: &str, reason: &str) -> bool {
+        self.input == input && self.result == result && (!self.fixed_reason || self.reason == reason)
+    }
+
+    pub(super) fn refresh_dependents(&self, draft: &mut Draft) -> bool {
+        let mut changed = false;
+        if draft.recap != self.recap {
+            draft.recap.clone_from(&self.recap);
+            changed = true;
+        }
+        if let Some((question, answer)) = &self.exercise {
+            if draft.self_check != *question || draft.answer != *answer {
+                draft.self_check.clone_from(question);
+                draft.answer.clone_from(answer);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 impl Proof {
     pub(super) fn forwarding(
         m: &Material,
@@ -149,6 +202,58 @@ mod tests {
 
     const PASS: &str = "return dispatch(length, &on_error);";
     const OBSERVE: &str = "核对 dispatch 的 length 实参和传入的 on_error 回调";
+
+    #[test]
+    fn verified_example_refreshes_dependent_fields_together_before_review() {
+        let workflow: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow.steps.iter().find(|s| s.id == "write").unwrap();
+        let m = material_for(PASS, "int length", OBSERVE);
+        let proof = m.branch_prediction.as_ref().unwrap();
+        let mut payload = json!(m);
+        payload["branch_prediction"] = json!(proof);
+        payload["_write_inputs"] = json!("pinned");
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        (
+            draft.example_input,
+            draft.example_result,
+            draft.example_reason,
+        ) = proof.fields();
+        draft.notes = BTreeMap::from([(4, "把消息长度和回调地址交给发送函数。".into())]);
+        (draft.self_check, draft.answer) = proof.exercise().unwrap();
+        draft.recap = proof.recap();
+        article_contract::check_submission(&draft, &m).unwrap();
+        let signed = |draft: &Draft| {
+            let mut receipt = json!(draft);
+            receipt["_write_inputs"] = payload["_write_inputs"].clone();
+            receipt["_approval_sha256"] = json!(publication::approval(&m, draft).unwrap());
+            receipt["_blocks"] = article_batches::signatures(&payload, draft, step).unwrap();
+            receipt["_blocks"]["paragraphs"] =
+                article_blocks::receipts(&receipt, draft, &m).unwrap();
+            receipt
+        };
+        let seed = |receipt: &Value| {
+            article_batches::review_seed(receipt, &payload, step, &payload.to_string(), None)
+        };
+        let mut old = draft.clone();
+        old.self_check = "原问题？".into();
+        old.answer = "旧答案。".into();
+        old.recap = "旧总结。".into();
+        let receipt = signed(&old);
+        let Some(migration::Seed::Draft(raw)) = seed(&receipt) else {
+            panic!("refresh proof-owned fields only")
+        };
+        assert_eq!(decode::<Value>(&raw).unwrap(), json!(draft));
+        for key in ["_approval_sha256", "_write_inputs", "explanation"] {
+            let mut changed = receipt.clone();
+            changed[key] = json!("changed");
+            assert!(seed(&changed).is_none(), "{key}");
+        }
+        old.example_reason = "因此回调一定执行。".into();
+        assert!(seed(&signed(&old)).is_none());
+    }
 
     #[test]
     fn address_is_not_a_trace_and_reason_is_not_a_repair_target() {
