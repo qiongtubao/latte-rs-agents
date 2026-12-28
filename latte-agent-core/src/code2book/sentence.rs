@@ -9,7 +9,7 @@ pub(super) struct Edit {
     pub reason: String,
 }
 
-fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
+pub(super) fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
     let mut result = Vec::new();
     let mut start = 0;
     let mut closing = Vec::new();
@@ -34,6 +34,40 @@ fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
 }
 
 impl Edit {
+    // The ledger has verified the evidence and uniqueness of the quote.
+    // Missing information has no rejected sentence, so use an empty range.
+    pub fn verified(text: &str, reason: &str) -> Option<Self> {
+        let spans = ranges(text)?;
+        let range = if reason.starts_with("[GAP]") {
+            if spans.is_empty() || spans.len() >= 64 {
+                return None;
+            }
+            text.len()..text.len()
+        } else {
+            let (quote, _) = reason.strip_prefix("[FACT]「")?.split_once("」「")?;
+            if spans.len() < 2 || text.find(quote) != text.rfind(quote) {
+                return None;
+            }
+            let r = spans
+                .into_iter()
+                .find(|r| text[r.clone()].contains(quote))?;
+            let start = r.end - text[r.clone()].trim_start().len();
+            start..r.end
+        };
+        Some(Self {
+            range,
+            reason: reason.into(),
+        })
+    }
+
+    pub fn instruction(&self) -> &'static str {
+        if self.range.is_empty() {
+            "explanation 的 value 只提交补充的一句中文，包含句末标点。原段由引擎保留。"
+        } else {
+            "explanation 的 value 只提交替换原句的一句中文，包含句末标点。前后文由引擎保留。"
+        }
+    }
+
     pub fn example_scope(m: &Material, input: &str, result: &str, text: &str) -> Option<Self> {
         let spans = ranges(text)?;
         if spans.len() < 2 {
@@ -201,6 +235,86 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_explanation_repairs_keep_uncontested_sentences() {
+        use article_repair::{Repair, ReviewBaseline};
+        let root = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let catalog = article_findings::catalog::view(&m);
+        let id = catalog
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, v)| **v == "code:L42")
+            .unwrap()
+            .0;
+        let anchor = article_findings::catalog::bind(&m, "explanation", id).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let extra = "当 x 非零时直接返回。";
+        for (finding, before, expected) in [
+            (
+                format!("[FACT]「这里一定会继续执行」「{anchor}」"),
+                "先读取输入。这里一定会继续执行。最后核对结果。",
+                "先读取输入。当 x 非零时直接返回。最后核对结果。",
+            ),
+            (
+                format!("[GAP]「{anchor}」"),
+                "先读取输入。随后检查分支。",
+                "先读取输入。随后检查分支。当 x 非零时直接返回。",
+            ),
+        ] {
+            let review = format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：{finding}影响：返回条件不明确。建议：说明条件。");
+            draft["explanation"] = json!(before);
+            let original = draft.to_string();
+            vars.insert("article_draft".into(), original.clone());
+            let baseline = ReviewBaseline::capture(root.path(), &vars, &review, None)
+                .await
+                .unwrap();
+            let repair = Repair::prepare(&vars, &review)
+                .unwrap()
+                .unwrap()
+                .bind_review(Some(&baseline));
+            let patch = |text: &str| {
+                json!({"base":repair.binding().base,"changes":[{"target":"explanation","value":text}]}).to_string()
+            };
+            let next: Value = decode(&repair.apply(&patch(extra)).unwrap()).unwrap();
+            assert_eq!(next["explanation"], expected);
+            assert!(repair.apply(&patch("先读取输入。")).is_err());
+            assert!(repair.apply(&patch("先 读取输入！")).is_err());
+            assert!(repair.apply(&patch("先说明一项。再改另一项。")).is_err());
+            let mut unbound = article_findings::ledger::Ledger::default();
+            unbound.reject_with_material(&m, &draft, &review.replace(&anchor, "过期证据"));
+            assert!(unbound.explanation_edit().is_none());
+            for (text, valid) in [(expected, true), (extra, false)] {
+                draft["explanation"] = json!(text);
+                let body = draft.to_string();
+                vars.insert("article_draft".into(), body.clone());
+                assert_eq!(baseline.focus(&vars, "").is_some(), valid);
+                let material = &vars["material"];
+                let prompt = format!("{material} {body}");
+                let pass = publication::bind_article_review(
+                    "VERDICT: PASS",
+                    &prompt,
+                    &vars,
+                    Some(&baseline),
+                );
+                assert_eq!(pass.is_ok(), valid, "{pass:?}");
+                let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
+                let step =
+                    |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
+                let state = article_findings::ledger::replay(&[
+                    step("material", material),
+                    step("article_draft", &original),
+                    step("article_review", &review),
+                    step("article_draft", &body),
+                    step("article_review", &signed),
+                ]);
+                assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
+            }
+        }
+    }
 
     #[tokio::test]
     async fn review_replays_only_the_anchored_sentence_and_blocks_exact_cycles() {

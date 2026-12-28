@@ -52,6 +52,7 @@ pub(in crate::code2book) struct Ledger {
     entries: Vec<Entry>,
     legacy: bool,
     branch_trace: Option<String>,
+    explanation: Option<(String, sentence::Edit)>,
 }
 
 // Formatting alone cannot supply missing information. Keep the distinction
@@ -98,7 +99,31 @@ fn missing_trace(trace: Option<&str>, entry: &Entry, value: &Value) -> bool {
         })
 }
 
+fn outside_edit(scope: &Option<(String, sentence::Edit)>, value: &Value) -> bool {
+    let Some((before, edit)) = scope else {
+        return false;
+    };
+    let Some(current) = value.as_str() else {
+        return true;
+    };
+    let Some(replacement) = edit.replacement(before, current) else {
+        return true;
+    };
+    if edit.apply(before, replacement).as_deref() != Ok(current) {
+        return true;
+    }
+    // A re-punctuated copy of a neighbouring sentence adds no evidence.
+    let key = |s: &str| linked::sentence_key(s.trim_end_matches(['。', '！', '？']));
+    let candidate = key(replacement);
+    sentence::ranges(before)
+        .is_some_and(|spans| spans.into_iter().any(|r| key(&before[r]) == candidate))
+}
+
 impl Ledger {
+    pub(in crate::code2book) fn explanation_edit(&self) -> Option<sentence::Edit> {
+        self.explanation.as_ref().map(|(_, edit)| edit.clone())
+    }
+
     pub(in crate::code2book) fn branch_trace(&self) -> Option<&str> {
         self.branch_trace.as_deref()
     }
@@ -127,15 +152,18 @@ impl Ledger {
             .iter()
             .filter_map(|entry| {
                 let value = lookup(&entry.target);
-                let reason = if missing_trace(self.branch_trace(), entry, value) {
-                    "请保留一次固定源码推演并补充缺失的解释"
-                } else if entry.gap() && value.is_string() && entry.rejected(value) {
-                    MISSING
-                } else if entry.retained_sentence(value) {
-                    RETAINED
-                } else {
-                    return None;
-                };
+                let reason =
+                    if entry.target == "explanation" && outside_edit(&self.explanation, value) {
+                        "请只提交一条新句子，保留其余正文，不要重复旧句"
+                    } else if missing_trace(self.branch_trace(), entry, value) {
+                        "请保留一次固定源码推演并补充缺失的解释"
+                    } else if entry.gap() && value.is_string() && entry.rejected(value) {
+                        MISSING
+                    } else if entry.retained_sentence(value) {
+                        RETAINED
+                    } else {
+                        return None;
+                    };
                 Some((entry.target.as_str(), reason))
             })
             .collect()
@@ -144,7 +172,9 @@ impl Ledger {
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
             let value = article_repair::field(draft, &entry.target);
-            entry.status = if missing_trace(self.branch_trace.as_deref(), entry, value)
+            entry.status = if (entry.target == "explanation"
+                && outside_edit(&self.explanation, value))
+                || missing_trace(self.branch_trace.as_deref(), entry, value)
                 || entry.rejected(value)
                 || entry.retained_sentence(value)
             {
@@ -170,12 +200,23 @@ impl Ledger {
     ) {
         self.observe(draft, true);
         let parsed = parse(crate::controller::unannotated_output(response));
+        // Sentence ownership is local to this rejection. A later correction
+        // may legitimately change another sentence in the same paragraph.
+        self.explanation = None;
         self.legacy = parsed.is_none();
         let Some(items) = parsed else { return };
         let keys: Vec<_> = items
             .iter()
             .map(|f| revisions::finding_key(material, draft, f))
             .collect();
+        if let ([item], [Some(_)]) = (items.as_slice(), keys.as_slice()) {
+            if item.target == "explanation" {
+                self.explanation = draft["explanation"].as_str().and_then(|text| {
+                    let edit = sentence::Edit::verified(text, &item.reason)?;
+                    Some((text.to_owned(), edit))
+                });
+            }
+        }
         // Simultaneous objections to the same excerpt may be distinct errors.
         // Match only one-to-one across rounds, never by a truncated display ID.
         let mut counts = BTreeMap::new();

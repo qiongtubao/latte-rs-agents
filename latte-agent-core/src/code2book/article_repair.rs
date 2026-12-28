@@ -1087,15 +1087,17 @@ impl Repair {
         let before = json!(draft);
         let scope = writable_targets(feedback, &material, &before)?;
         check_targets(&scope, &material, &before)?;
+        let mut objections = article_findings::ledger::Ledger::default();
+        objections.reject_with_material(&decode(snapshot)?, &before, feedback);
         let sentence = scope.iter().any(|key| key == "explanation")
-            .then(|| sentence::Edit::locate(&material, &draft.explanation, Some(feedback))).flatten();
+            .then(|| objections.explanation_edit().or_else(|| {
+                sentence::Edit::locate(&material, &draft.explanation, Some(feedback))
+            })).flatten();
         let hash = if sentence.is_some() {
             publication::sha256(compact(&("sentence-v1", snapshot, raw, feedback))?.as_bytes())
         } else {
             publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes())
         };
-        let mut objections = article_findings::ledger::Ledger::default();
-        objections.reject_with_material(&decode(snapshot)?, &before, feedback);
         Ok(Some(Self {
             retired: Default::default(),
             dispatches: Vec::new(),
@@ -1194,7 +1196,7 @@ impl Repair {
             context = edit.context(self.before["explanation"].as_str().unwrap());
             selected.insert("explanation", &context["sentence"]);
             related.insert("sentence_context".into(), &context);
-            "explanation 的 value 只提交替换原句的一句中文，包含句末标点。前后文由引擎保留。"
+            edit.instruction()
         } else {
             ""
         };
