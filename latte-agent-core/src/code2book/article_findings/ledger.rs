@@ -446,12 +446,14 @@ mod tests {
         m["code"] = json!([
             "int alloc(int x, int y) {",
             "    if (x <= y) emit(x, y);",
+            "    if (y) return wrap(pick(x, y));",
             "    return x;",
             "}"
         ]);
         vars.insert("material".into(), m.to_string());
         let mut draft: Value = decode(&vars["article_draft"]).unwrap();
-        draft["notes"]["44"] = json!("这里返回第一个参数。");
+        draft["notes"]["44"] = json!("条件成立时返回嵌套调用的结果。");
+        draft["notes"]["45"] = json!("这里返回第一个参数。");
         let original = draft.to_string();
         vars.insert("article_draft".into(), original.clone());
         let catalog = catalog::view(&m);
@@ -473,7 +475,7 @@ mod tests {
             )
         };
         let call = id("code:L43");
-        let exit = id("code:L44");
+        let exit = id("code:L45");
         for (kind, evidence, good, wrong) in [
             (
                 "GAP_CONDITION",
@@ -486,6 +488,12 @@ mod tests {
                 call,
                 "这里调用 emit(x,y)。",
                 "这里调用 emit(y, x)。",
+            ),
+            (
+                "GAP_RETURN",
+                id("code:L44"),
+                "最后执行 return wrap(pick(x,y))。",
+                "最后执行 return wrap(pick(y,x))。",
             ),
             (
                 "GAP_RETURN",

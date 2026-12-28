@@ -50,14 +50,23 @@ impl Literal {
             }
             Self::Return(source) => {
                 let operand = source.strip_prefix("return").unwrap().trim();
+                let call = operand.ends_with(')');
+                let remainder = |text| {
+                    if call {
+                        strip_tokens(text, operand)
+                    } else {
+                        str::strip_prefix(text, operand)
+                    }
+                };
                 text.match_indices("return").any(|(start, _)| {
                     let rest = &text[start + "return".len()..];
                     !text[..start].ends_with(word)
                         && rest.starts_with(char::is_whitespace)
-                        && rest.trim_start().strip_prefix(operand).is_some_and(|tail| {
+                        && remainder(rest.trim_start()).is_some_and(|tail| {
                             let tail = tail.trim_start();
                             tail.is_empty()
-                                || tail.starts_with(|c: char| !c.is_ascii() || ";`)".contains(c))
+                                || tail.starts_with(|c: char| !c.is_ascii() || ";`".contains(c))
+                                || (!call && tail.starts_with(')'))
                         })
                 })
             }
@@ -77,26 +86,43 @@ fn token(text: &str) -> Option<(&str, &str)> {
     Some((hit.as_str(), &text[hit.end()..]))
 }
 
+fn strip_tokens<'a>(mut text: &'a str, mut expected: &str) -> Option<&'a str> {
+    while !expected.is_empty() {
+        let (a, next) = token(expected)?;
+        let (b, tail) = token(text)?;
+        if a != b {
+            return None;
+        }
+        expected = next;
+        text = tail;
+    }
+    Some(text)
+}
+
 fn contains_header(text: &str, header: &str) -> bool {
     text.match_indices("if").any(|(start, _)| {
-        if text[..start].ends_with(word) {
-            return false;
-        }
-        let mut rest = &text[start..];
-        let mut expected = header;
-        while !expected.is_empty() {
-            let (Some((a, next)), Some((b, tail))) = (token(expected), token(rest)) else {
-                return false;
-            };
-            if a != b {
-                return false;
-            }
-            expected = next;
-            rest = tail;
-        }
-        let tail = rest.trim_start();
-        tail.is_empty() || tail.starts_with(|c: char| !c.is_ascii() || "{:`".contains(c))
+        !text[..start].ends_with(word)
+            && strip_tokens(&text[start..], header).is_some_and(|rest| {
+                let tail = rest.trim_start();
+                tail.is_empty() || tail.starts_with(|c: char| !c.is_ascii() || "{:`".contains(c))
+            })
     })
+}
+
+// A line can have several calls but only one complete return expression.
+// Bind that expression as a unit without choosing a callee or predicting
+// its result. Limit matching to tokens whose boundaries we can preserve.
+fn returns_call(node: tree_sitter::Node<'_>, raw: &str, text: &str) -> bool {
+    let Some(call) = node.named_child(0) else {
+        return false;
+    };
+    matches!(call.kind(), "call_expression" | "call")
+        && !call.is_missing()
+        && text.strip_prefix("return").is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && rest.trim_start() == &raw[call.byte_range()]
+                && rest.chars().all(|c| word(c) || "(), \t".contains(c))
+        })
 }
 
 // A multi-line body is fine. Bind only the complete header on its own
@@ -184,7 +210,9 @@ fn extract(m: &Value) -> Option<Sites> {
                     && CALL_SITE.find(text).is_some_and(|hit| hit.as_str() == text)
                 {
                     sites.insert(key, Literal::Call(text.into()));
-                } else if kind == RETURN && RETURN_SITE.is_match(text) {
+                } else if kind == RETURN
+                    && (RETURN_SITE.is_match(text) || returns_call(n, &raw, text))
+                {
                     sites.insert(key, Literal::Return(text.into()));
                 }
             }
@@ -254,6 +282,51 @@ mod tests {
         ] {
             let m = json!({"source_path":"a.c","start_line":1,"code":["int f(int x) {",line,"}"]});
             assert!(!sites(&m).contains_key(&(2, CONDITION)));
+        }
+    }
+
+    #[test]
+    fn nested_return_binds_the_whole_expression_across_languages() {
+        for (path, code) in [
+            ("app.c", "int f(int x) {\n return wrap(pick(x, 2));\n}"),
+            (
+                "app.rs",
+                "fn f(x:i32) -> i32 {\n return wrap(pick(x, 2));\n}",
+            ),
+            ("app.py", "def f(x):\n    return wrap(pick(x, 2))"),
+            (
+                "app.ts",
+                "function f(x:number){\n return wrap(pick(x, 2));\n}",
+            ),
+        ] {
+            let m =
+                json!({"source_path":path,"start_line":7,"code":code.lines().collect::<Vec<_>>()});
+            let available = sites(&m);
+            assert!(!available.contains_key(&(8, CALL)));
+            let exit = &available[&(8, RETURN)];
+            assert!(exit.present(&json!("最后 return wrap (pick(x,2) );")));
+            for wrong in [
+                "return wrap",
+                "return pick(x, 2)",
+                "return wrap(pick(2, x))",
+                "return wrap(pick(x, 2)) + 1",
+                "return wrap(pick(x, 2)).value",
+                "return wrap(pi ck(x, 2))",
+                "return wrap(pick(x, 2)",
+                "return wrap(pick(x, 2))) + 1",
+            ] {
+                assert!(!exit.present(&json!(wrong)), "{path}: {wrong}");
+            }
+        }
+        for row in [
+            "return wrap(x) + other(x);",
+            r#"return wrap("other(x)");"#,
+            "return wrap(x); return wrap(y);",
+            "return wrap(/*x*/ y);",
+            "return wrap(x",
+        ] {
+            let m = json!({"source_path":"a.c","start_line":1,"code":["int f(int x) {",row,"}"]});
+            assert!(!sites(&m).contains_key(&(2, RETURN)), "{row}");
         }
     }
 
