@@ -165,7 +165,7 @@ pub(super) fn sentence(draft: &Value, f: &Finding) -> Option<String> {
         .split(['。', '！', '？', '\n'])
         .filter(|s| s.contains(quote));
     let full = matches.next()?;
-    matches.next().is_none().then(|| normalize(full))
+    matches.next().is_none().then(|| sentence_key(full))
 }
 
 fn normalize(s: &str) -> String {
@@ -174,10 +174,32 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 
+// Formatting around code may change without correcting a claim. A separator
+// between identifier characters, however, distinguishes two tokens from one.
+fn sentence_key(text: &str) -> String {
+    let mut key = String::new();
+    let mut word = false;
+    let mut gap = false;
+    for ch in text.chars().filter(|&ch| ch != '`') {
+        if ch.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        let ident = ch.is_ascii_alphanumeric() || ch == '_';
+        if gap && word && ident {
+            key.push(' ');
+        }
+        key.push(ch);
+        word = ident;
+        gap = false;
+    }
+    key
+}
+
 pub(super) fn retained(text: &Value, sentence: &str) -> bool {
     text.as_str().is_some_and(|s| {
         s.split(['。', '！', '？', '\n'])
-            .any(|s| normalize(s) == sentence)
+            .any(|s| sentence_key(s) == sentence)
     })
 }
 
@@ -205,6 +227,30 @@ mod tests {
         "suggestion":"核对释放条件"}]});
         let response = structured::decode_review(&review.to_string(), Some(&m)).unwrap();
         (vars, m, response)
+    }
+
+    #[test]
+    fn correcting_a_split_identifier_reopens_review_but_reformatting_does_not() {
+        let quote = "read _bytes 这个名字";
+        let finding = Finding {
+            target: "introduction".into(),
+            reason: format!(
+                "[FACT]「{quote}」「{}id」影响：标识符拼写错误",
+                catalog::PREFIX
+            ),
+        };
+        let draft = json!({"introduction":format!("先看调用。{quote}对应读取操作。")});
+        let key = sentence(&draft, &finding).unwrap();
+        assert!(retained(
+            &json!(" `read  \t_bytes`这个名字对应读取操作。"),
+            &key
+        ));
+        assert!(!retained(&json!("read_bytes 这个名字对应读取操作。"), &key));
+        assert_ne!(sentence_key("load data"), sentence_key("loaddata"));
+        assert_eq!(
+            sentence_key("读取 `data` ( n )"),
+            sentence_key("读取data(n)")
+        );
     }
 
     #[test]
