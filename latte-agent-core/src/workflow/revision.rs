@@ -188,6 +188,13 @@ impl Candidate {
             });
             if field == "value" {
                 edit["value"] = Value::from("按原字段类型填写修订值");
+            } else if target == "explanation" && issue.code == "sentence" {
+                let key = field.strip_prefix("value/")?;
+                let ordinal = key.strip_prefix('s')?.parse::<usize>().ok()?;
+                if ordinal == 0 || key != format!("s{ordinal}") {
+                    return None;
+                }
+                edit["value"][key] = Value::from("修订后的一句。");
             } else if target == "terms" {
                 let key = field.strip_prefix("value/")?.replace("~1", "/").replace("~0", "~");
                 edit["value"][key] = Value::from("修订后的释义");
@@ -635,4 +642,25 @@ fn record_patch_cannot_replace_a_different_article() {
         candidate.replace(&patch("first")).unwrap()["records"][0]["title"],
         "修订"
     );
+}
+
+#[test]
+fn sentence_retry_only_replaces_the_rejected_slot() {
+    use serde_json::json;
+    let mut candidate = Candidate::default();
+    let patch = |values: Value| json!({"base":"draft","changes":[{"target":"explanation","value":values}]});
+    candidate.stage(patch(json!({"s1":"原句。","s3":"错误。"})), None).unwrap();
+    candidate.reject(Rejection {
+        message: "修订句子".into(),
+        issues: vec![Issue {
+            path: "/changes/0/value/s3".into(),
+            code: "sentence".into(),
+            message: "重复".into(),
+        }],
+    });
+    let (example, _) = candidate.article_changes().unwrap();
+    assert_eq!(example["changes"][0]["value"], json!({"s3":"修订后的一句。"}));
+    let retry = patch(json!({"s1":"越权。","s3":"修正。"}));
+    assert_eq!(candidate.article_retry(&retry).unwrap().unwrap(),
+        patch(json!({"s1":"原句。","s3":"修正。"})));
 }

@@ -885,6 +885,10 @@ impl ReviewBaseline {
         // A sentence patch consumes one replacement, not the assembled
         // paragraph. Replay it through the same validator and compare the
         // complete result below before carrying any review history forward.
+        let batch = match repair.objections.batch() {
+            Some(plan) => Some(plan.recover(current["explanation"].as_str()?)?),
+            None => None,
+        };
         let replacement = match &repair.sentence {
             Some(edit) => Some(edit.replacement(
                 repair.before["explanation"].as_str()?,
@@ -903,6 +907,7 @@ impl ReviewBaseline {
                 target: key.clone(),
                 value: match &rename {
                     Some((from, to)) if from == key => json!({"name":to,"meaning":new[*to]}),
+                    _ if key == "explanation" && batch.is_some() => json!(batch),
                     _ if key == "explanation" && replacement.is_some() => json!(replacement),
                     _ if term_fragment.is_some() => json!(term_fragment),
                     _ => field(&current, key).clone(),
@@ -1089,11 +1094,13 @@ impl Repair {
         check_targets(&scope, &material, &before)?;
         let mut objections = article_findings::ledger::Ledger::default();
         objections.reject_with_material(&decode(snapshot)?, &before, feedback);
-        let sentence = scope.iter().any(|key| key == "explanation")
+        let sentence = (objections.batch().is_none() && scope.iter().any(|key| key == "explanation"))
             .then(|| objections.explanation_edit().or_else(|| {
                 sentence::Edit::locate(&material, &draft.explanation, Some(feedback))
             })).flatten();
-        let hash = if sentence.is_some() {
+        let hash = if objections.batch().is_some() {
+            publication::sha256(compact(&("sentences-v1", snapshot, raw, feedback))?.as_bytes())
+        } else if sentence.is_some() {
             publication::sha256(compact(&("sentence-v1", snapshot, raw, feedback))?.as_bytes())
         } else {
             publication::sha256(compact(&(snapshot, raw, feedback))?.as_bytes())
@@ -1175,7 +1182,12 @@ impl Repair {
             })
             .collect();
         let context;
-        let mode = if let Some(trace) = self.objections.branch_trace()
+        let batch = self.objections.batch();
+        let mode = if let Some(plan) = batch {
+            context = plan.context();
+            selected.insert("explanation", &context);
+            "explanation 的 value 按编号提交，每个编号一句完整中文。空句表示补充，其余为替换。"
+        } else if let Some(trace) = self.objections.branch_trace()
             .filter(|_| selected.contains_key("example_reason"))
         {
             let extra = self.before["example_reason"].as_str()
@@ -1207,7 +1219,7 @@ impl Repair {
             related.insert("occupied_term_names".to_owned(), &occupied);
         }
         let extra = self.restored_evidence.as_deref().unwrap_or_default();
-        let types = if self.term_edit.is_some() {
+        let types = if batch.is_some() || self.term_edit.is_some() {
             ""
         } else {
             "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，其他字段提交字符串，删除越界行讲解用 null。"
@@ -1216,7 +1228,7 @@ impl Repair {
             "{extra}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
-            json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":"修订后的内容"})).collect::<Vec<_>>()})
+            json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":batch.map_or_else(|| json!("修订后的内容"), sentence::Plan::template)})).collect::<Vec<_>>()})
         )
     }
 
@@ -1344,6 +1356,32 @@ impl Repair {
                             message,
                         });
                         continue;
+                    }
+                }
+            } else { value };
+            let value = if let Some(plan) = self.objections.batch().filter(|_| target == "explanation") {
+                let mut values = value;
+                if let Some(rows) = values.as_object_mut() {
+                    for row in rows.values_mut() {
+                        if let Value::String(text) = row {
+                            *text = article_batches::paragraph(std::mem::take(text));
+                            identifier_facts::restore_citations(&self.material, text);
+                        }
+                    }
+                }
+                match plan.apply(&values) {
+                    Ok(text) => Value::String(text),
+                    Err((slot, message)) => {
+                        // This plan is the only target. A parent-level finding
+                        // would let a retry overwrite the other validated slots.
+                        let mut path = format!("/changes/{index}/value");
+                        if let Some(slot) = slot {
+                            path.push_str(&format!("/s{slot}"));
+                        }
+                        return Err(Rejection {
+                            issues: vec![Issue { path, code: "sentence".into(), message: message.clone() }],
+                            message,
+                        });
                     }
                 }
             } else { value };

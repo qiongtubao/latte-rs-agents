@@ -33,11 +33,122 @@ pub(super) fn ranges(text: &str) -> Option<Vec<Range<usize>>> {
     Some(result)
 }
 
+// A verified review owns positions in one immutable paragraph. Findings
+// about the same sentence share a slot. Gaps follow in receipt order.
+#[derive(Clone)]
+pub(super) struct Plan {
+    before: String,
+    edits: BTreeMap<usize, Edit>,
+}
+
+impl Plan {
+    pub fn verified<'a>(text: &str, reasons: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let spans = ranges(text)?;
+        let mut edits = BTreeMap::<usize, Edit>::new();
+        let mut next = spans.len();
+        for reason in reasons {
+            let edit = Edit::verified(text, reason, &spans)?;
+            let index = if edit.range.is_empty() {
+                next += 1;
+                if next > 64 {
+                    return None;
+                }
+                next
+            } else {
+                spans.iter().position(|r| r.end == edit.range.end)? + 1
+            };
+            edits
+                .entry(index)
+                .and_modify(|old| {
+                    old.reason.push('\n');
+                    old.reason.push_str(reason);
+                })
+                .or_insert(edit);
+        }
+        (!edits.is_empty()).then(|| Self {
+            before: text.into(),
+            edits,
+        })
+    }
+
+    pub fn single(&self) -> Option<Edit> {
+        (self.edits.len() == 1).then(|| self.edits.values().next().unwrap().clone())
+    }
+
+    pub fn multiple(&self) -> bool {
+        self.edits.len() > 1
+    }
+
+    pub fn context(&self) -> Value {
+        let mut value = json!({});
+        for (index, edit) in &self.edits {
+            value[format!("s{index}")] = edit.context(&self.before);
+        }
+        value
+    }
+
+    pub fn template(&self) -> Value {
+        let mut value = json!({});
+        for index in self.edits.keys() {
+            value[format!("s{index}")] = json!("修订后的一句。");
+        }
+        value
+    }
+
+    pub fn apply(&self, values: &Value) -> Result<String, (Option<usize>, String)> {
+        let Some(map) = values.as_object().filter(|v| v.len() == self.edits.len()) else {
+            return Err((
+                None,
+                "请按给定的句子编号逐项提交，不要遗漏或增加编号".into(),
+            ));
+        };
+        if self
+            .edits
+            .keys()
+            .any(|i| !map.contains_key(&format!("s{i}")))
+        {
+            return Err((None, "句子编号与本次修订范围不匹配".into()));
+        }
+        let key = article_findings::ledger::sentence_key;
+        let mut seen: BTreeSet<_> = ranges(&self.before)
+            .unwrap()
+            .into_iter()
+            .map(|r| key(&self.before[r]))
+            .collect();
+        let mut result = self.before.clone();
+        // Reverse order keeps every original byte offset valid, including
+        // repeated insertions at the end of the paragraph.
+        for (index, edit) in self.edits.iter().rev() {
+            let text = map
+                .get(&format!("s{index}"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| (Some(*index), format!("缺少 s{index} 的修订句")))?;
+            edit.validate(&self.before, text.trim())
+                .map_err(|why| (Some(*index), format!("s{index}：{why}")))?;
+            if !seen.insert(key(text.trim())) {
+                return Err((Some(*index), format!("s{index} 重复已有句子")));
+            }
+            result.replace_range(edit.range.clone(), text.trim());
+        }
+        Ok(result)
+    }
+
+    // Extract by ordinal, then reconstruct exactly. Searching for neighbouring
+    // text would silently accept edits when two sentences are identical.
+    pub fn recover(&self, current: &str) -> Option<Value> {
+        let spans = ranges(current)?;
+        let mut values = json!({});
+        for index in self.edits.keys() {
+            values[format!("s{index}")] = json!(current[spans.get(index - 1)?.clone()].trim());
+        }
+        (self.apply(&values).ok()? == current).then_some(values)
+    }
+}
+
 impl Edit {
     // The ledger has verified the evidence and uniqueness of the quote.
     // Missing information has no rejected sentence, so use an empty range.
-    pub fn verified(text: &str, reason: &str) -> Option<Self> {
-        let spans = ranges(text)?;
+    fn verified(text: &str, reason: &str, spans: &[Range<usize>]) -> Option<Self> {
         let range = if reason.starts_with("[GAP]") {
             if spans.is_empty() || spans.len() >= 64 {
                 return None;
@@ -48,9 +159,7 @@ impl Edit {
             if spans.len() < 2 || text.find(quote) != text.rfind(quote) {
                 return None;
             }
-            let r = spans
-                .into_iter()
-                .find(|r| text[r.clone()].contains(quote))?;
+            let r = spans.iter().find(|r| text[(*r).clone()].contains(quote))?;
             let start = r.end - text[r.clone()].trim_start().len();
             start..r.end
         };
@@ -214,8 +323,7 @@ impl Edit {
         Some(self)
     }
 
-    pub fn apply(&self, text: &str, replacement: &str) -> Result<String, String> {
-        let replacement = replacement.trim();
+    fn validate(&self, text: &str, replacement: &str) -> Result<(), String> {
         if replacement == text[self.range.clone()].trim()
             || !replacement.chars().any(char::is_alphanumeric)
             || !ranges(replacement).is_some_and(|r| r.len() == 1)
@@ -226,6 +334,12 @@ impl Edit {
                 "仅提交一条修改后的完整中文句子，包含句末标点，不能重复原句或其他句子".into(),
             );
         }
+        Ok(())
+    }
+
+    pub fn apply(&self, text: &str, replacement: &str) -> Result<String, String> {
+        let replacement = replacement.trim();
+        self.validate(text, replacement)?;
         let mut result = text.to_owned();
         result.replace_range(self.range.clone(), replacement);
         Ok(result)
@@ -235,6 +349,92 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_batch_edits_are_atomic_and_replay_by_sentence_position() {
+        use article_repair::{Repair, ReviewBaseline};
+        let root = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["explanation"] =
+            json!("这里一定会继续执行。检查输入。这里总是会释放对象。检查输入。");
+        let original = draft.to_string();
+        vars.insert("article_draft".into(), original.clone());
+        let catalog = article_findings::catalog::view(&m);
+        let id = catalog
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, v)| **v == "code:L42")
+            .unwrap()
+            .0;
+        let anchor = article_findings::catalog::bind(&m, "explanation", id).unwrap();
+        let feedback = article_findings::normalize(&format!("VERDICT: REJECT\nFIX: explanation | [FACT]「这里总是会释放对象」「{anchor}」影响：释放条件错误。建议：补充条件。\nFIX: explanation | [GAP]「{anchor}」影响：遗漏返回位置。建议：指出行号。\nFIX: explanation | [FACT]「这里一定会继续执行」「{anchor}」影响：没有考虑提前返回。建议：修正条件。")).unwrap();
+        let baseline = ReviewBaseline::capture(root.path(), &vars, &feedback, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, &feedback)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&baseline));
+        let patch = |value: Value| {
+            let mut raw = json!({"changes":[{"target":"explanation","value":value}]});
+            repair.binding().bind(&mut raw).unwrap();
+            repair.apply(&raw.to_string())
+        };
+        let a = "当 x 非零时直接返回。";
+        let b = "只有继续执行才会释放对象。";
+        let c = "提前返回发生在第 42 行。";
+        assert!(patch(json!(a)).is_err());
+        let bad = json!({"base":repair.binding().base, "changes":[{"target":"explanation","value":{"s1":a,"s3":"两句。错误。","s5":c}}]});
+        let err = repair.apply_checked(&bad.to_string()).unwrap_err();
+        assert_eq!(err.issues.len(), 1);
+        assert_eq!(err.issues[0].path, "/changes/0/value/s3");
+        assert!(repair.prompt(&vars["material"]).contains("s3"));
+        for bad in [
+            json!({"s1":a,"s3":b}),
+            json!({"s1":a,"s2":b,"s5":c}),
+            json!({"s1":a,"s3":b,"s5":"检查 输入！"}),
+            json!({"s1":a,"s3":b,"s5":a}),
+            json!({"s1":a,"s3":b,"s5":"多一句。又一句。"}),
+        ] {
+            assert!(patch(bad).is_err());
+        }
+        let next: Value = decode(&patch(json!({"s5":c,"s3":b,"s1":a})).unwrap()).unwrap();
+        let expected = format!("{a}检查输入。{b}检查输入。{c}");
+        assert_eq!(next["explanation"], expected);
+        for (text, valid) in [
+            (expected.clone(), true),
+            (expected.replacen("检查输入。", "删改旁句。", 1), false),
+        ] {
+            draft["explanation"] = json!(text);
+            let body = draft.to_string();
+            vars.insert("article_draft".into(), body.clone());
+            assert_eq!(baseline.focus(&vars, "").is_some(), valid);
+            let material = &vars["material"];
+            let prompt = format!("{material} {body}");
+            assert_eq!(
+                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, Some(&baseline))
+                    .is_ok(),
+                valid
+            );
+            let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
+            let step =
+                |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
+            let state = article_findings::ledger::replay(&[
+                step("material", material),
+                step("article_draft", &original),
+                step("article_review", &feedback),
+                step("article_draft", &body),
+                step("article_review", &signed),
+            ]);
+            assert_eq!(state.as_array().unwrap().len(), 3);
+            for item in state.as_array().unwrap() {
+                assert_eq!(item["status"], if valid { "resolved" } else { "open" });
+            }
+        }
+    }
 
     #[tokio::test]
     async fn verified_explanation_repairs_keep_uncontested_sentences() {
