@@ -76,43 +76,47 @@ fn proofs(m: &Value, target: &str, citation: &str) -> Option<BTreeSet<Proof>> {
         );
     }
     if !citation.starts_with(catalog::PREFIX) {
-        let line = if let Some((line, _)) = evidence::numbered_row(citation, m) {
-            line
+        let (path, line) = if let Some((line, _)) = evidence::numbered_row(citation, m) {
+            (m["source_path"].as_str()?, line)
         } else {
-            if citation.chars().count() < 8 {
-                return None;
-            }
-            let mut rows = m["code"]
-                .as_array()?
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| row.as_str().is_some_and(|s| s.contains(citation)));
-            let (index, _) = rows.next()?;
-            if rows.next().is_some() {
-                return None;
-            }
-            m["start_line"].as_u64()?.checked_add(index as u64)?
+            source_span::unique_fragment(m, target, citation)?
         };
-        return Some(BTreeSet::from([Proof::Line(
-            m["source_path"].as_str()?.into(),
-            line,
-        )]));
+        return Some(BTreeSet::from([Proof::Line(path.into(), line)]));
     }
+    catalog_proofs(m, target, citation, false)
+}
+
+// Expand verified supporting excerpts only for novelty comparisons. A whole
+// excerpt must never authorize a line-specific repair or change a ledger key.
+fn catalog_proofs(
+    m: &Value,
+    target: &str,
+    citation: &str,
+    expand_supporting: bool,
+) -> Option<BTreeSet<Proof>> {
     catalog::verified_ids(m, target, citation)?;
     let (refs, _) = citation.strip_prefix(catalog::PREFIX)?.split_once(' ')?;
-    refs.split(',')
-        .map(|item| {
-            let (id, label) = item.split_once('=')?;
-            if let Some(line) = label.strip_prefix("code:L") {
-                Some(Proof::Line(
-                    m["source_path"].as_str()?.into(),
-                    line.parse().ok()?,
-                ))
-            } else {
-                Some(Proof::Handle(id.into()))
+    let mut result = BTreeSet::new();
+    for item in refs.split(',') {
+        let (id, label) = item.split_once('=')?;
+        if let Some(line) = label.strip_prefix("code:L") {
+            result.insert(Proof::Line(m["source_path"].as_str()?.into(), line.parse().ok()?));
+            continue;
+        }
+        if expand_supporting {
+            let span = label.strip_prefix("supporting_evidence[")
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| m["supporting_evidence"].get(i))
+                .and_then(source_span::supporting_range);
+            if let Some((path, lines)) = span {
+                result.extend(lines.map(|n| Proof::Line(path.into(), n)));
+                continue;
             }
-        })
-        .collect()
+        }
+        result.insert(Proof::Handle(id.into()));
+    }
+    Some(result)
 }
 
 #[derive(Clone)]
@@ -267,7 +271,6 @@ fn standalone_line(impact: &str) -> Option<&str> {
 
 fn review_proofs(m: &Value, target: &str, reason: &str) -> Option<BTreeSet<Proof>> {
     let citation = anchor(reason)?;
-    let locations = proofs(m, target, citation)?;
     if reason.starts_with("[GAP]「")
         && (citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX))
     {
@@ -276,10 +279,15 @@ fn review_proofs(m: &Value, target: &str, reason: &str) -> Option<BTreeSet<Proof
             .and_then(|(_, detail)| detail.split_once("。建议："))
             .and_then(|(impact, _)| standalone_line(impact))
         {
+            let locations = proofs(m, target, citation)?;
             return Some(BTreeSet::from([select_line(locations, number)?]));
         }
     }
-    Some(locations)
+    if citation.starts_with(catalog::PREFIX) {
+        catalog_proofs(m, target, citation, true)
+    } else {
+        proofs(m, target, citation)
+    }
 }
 
 // A GAP has no rejected quotation. The impact identifies the omission;
@@ -322,25 +330,24 @@ pub(super) fn finding_key(m: &Value, draft: &Value, item: &Finding) -> Option<St
 }
 
 fn new_evidence(ledger: &ledger::Ledger, m: &Value, current: &Value, item: &Finding) -> bool {
-    if let Some(citation) = anchor(&item.reason) {
-        if let Some(mut new) = review_proofs(m, &item.target, &item.reason) {
-            if !evidence::supported(item, m, current) {
-                return false;
-            }
-            for old in ledger.reasons(&item.target) {
-                if let Some(prior) = review_proofs(m, &item.target, old) {
-                    new.retain(|key| !prior.contains(key));
-                    if new.is_empty() {
-                        return false;
-                    }
-                }
-            }
-            return !new.is_empty();
-        }
-        // Never reinterpret a stale or out-of-scope binding as free text.
-        if citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX) {
+    if anchor(&item.reason).is_some() {
+        // Never reinterpret an ambiguous fragment or stale binding as free
+        // text. Only legacy findings without an evidence column fall through.
+        let Some(mut new) = review_proofs(m, &item.target, &item.reason) else {
+            return false;
+        };
+        if !evidence::supported(item, m, current) {
             return false;
         }
+        for old in ledger.reasons(&item.target) {
+            if let Some(prior) = review_proofs(m, &item.target, old) {
+                new.retain(|key| !prior.contains(key));
+                if new.is_empty() {
+                    return false;
+                }
+            }
+        }
+        return !new.is_empty();
     }
     let value = article_repair::field(current, &item.target);
     let columns = item
@@ -411,6 +418,53 @@ mod tests {
 
     fn reject(field: &str, reason: &str) -> String {
         normalize(&format!("VERDICT: REJECT\nFIX: {field} | {reason}")).unwrap()
+    }
+
+    #[test]
+    fn reopens_compare_supporting_rows_across_handles_spans_and_raw_quotes() {
+        let vars = article_repair::tests::fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        let draft: Value = decode(&vars["article_draft"]).unwrap();
+        m["supporting_evidence"] = json!([{
+            "source":{"path":"other.c","start":42,"end":44,"symbol":"worker"},
+            "code":["if (x) return;", "release_resource(x);", "finish_operation(x);"]
+        }]);
+        let view = catalog::view(&m);
+        let id = view
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, label)| **label == "supporting_evidence[0]")
+            .unwrap()
+            .0;
+        let handle = catalog::bind(&m, "answer", id).unwrap();
+        let span = |code: &str| source_span::bind(&m, "answer", code).unwrap();
+        let partial = span("if (x) return;\nrelease_resource(x);");
+        let all = span("if (x) return;\nrelease_resource(x);\nfinish_operation(x);");
+        let gap = |citation: &str| {
+            reject(
+                "answer",
+                &format!("[GAP]「{citation}」影响：遗漏处理过程。建议：补充说明。"),
+            )
+        };
+        let disputed = BTreeMap::from([("answer".to_string(), 1)]);
+        let blocked = |history: &[&str], citation: &str| {
+            let mut ledger = ledger::Ledger::default();
+            for old in history {
+                ledger.reject_with_material(&m, &draft, &gap(old));
+            }
+            unsupported_reopens(&ledger, &m, &draft, &gap(citation), &disputed).contains("answer")
+        };
+        assert!(blocked(&[&partial], "release_resource"));
+        assert!(blocked(&["release_resource"], "release_resource(x);"));
+        assert!(blocked(&[&handle], &partial));
+        assert!(blocked(&[&all], &handle));
+        assert!(blocked(&[&partial, "finish_operation(x);"], &handle));
+        assert!(!blocked(&[&partial], &handle));
+        assert!(!blocked(&[&partial], "finish_operation(x);"));
+        assert!(blocked(&[], "if (x) return;"));
+        assert!(!blocked(&[&handle], "a.c:42:if (x) return;"));
+        assert!(blocked(&[&handle], "if (x) return;"));
     }
 
     #[test]

@@ -79,6 +79,43 @@ fn blocks<'a>(m: &'a Value, target: &str) -> Vec<Block<'a>> {
     out
 }
 
+// A fragment can identify a row, never an arbitrary first occurrence.
+// Overlapping excerpts of the same pinned row count only once.
+pub(super) fn unique_fragment<'a>(
+    m: &'a Value,
+    target: &str,
+    text: &str,
+) -> Option<(&'a str, u64)> {
+    if text.chars().count() < 8 {
+        return None;
+    }
+    let mut found = None;
+    for src in blocks(m, target) {
+        for (index, row) in src.lines.iter().enumerate() {
+            if !row.contains(text) {
+                continue;
+            }
+            if src.start == 0 || src.path.is_empty() {
+                return None;
+            }
+            let site = (src.path, src.start.checked_add(index as u64)?);
+            if found.replace(site).is_some_and(|old| old != site) {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+pub(super) fn supporting_range(entry: &Value) -> Option<(&str, std::ops::RangeInclusive<u64>)> {
+    let source = &entry["source"];
+    let src = block(source, &entry["code"], source["path"].as_str()?)?;
+    if src.start == 0 || src.path.is_empty() {
+        return None;
+    }
+    Some((src.path, src.start..=source["end"].as_u64()?))
+}
+
 pub(super) fn unique_path_at(m: &Value, target: &str, path: &str, line: u64) -> bool {
     !blocks(m, target).iter().any(|block| {
         block.path != path && line.checked_sub(block.start)
