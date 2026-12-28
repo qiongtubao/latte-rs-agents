@@ -269,6 +269,20 @@ fn standalone_line(impact: &str) -> Option<&str> {
     review::omitted_line(impact)
 }
 
+// A compound impact may include a missing line and a separate explanation.
+pub(super) fn satisfied_key(m: &Value, draft: &Value, item: &Finding) -> Option<String> {
+    let (_, detail) = item.reason.strip_prefix("[GAP]「")?.split_once("」影响：")?;
+    let (impact, _) = detail.split_once("。建议：")?;
+    if literal::tag(impact).is_none() && standalone_line(impact).is_none() {
+        return None;
+    }
+    let obligation = requirement(m, item).ok()??;
+    if !obligation.present(article_repair::field(draft, &item.target)) {
+        return None;
+    }
+    finding_key(m, draft, item)
+}
+
 fn review_proofs(m: &Value, target: &str, reason: &str) -> Option<BTreeSet<Proof>> {
     let citation = anchor(reason)?;
     if reason.starts_with("[GAP]「")

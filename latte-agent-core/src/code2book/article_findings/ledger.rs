@@ -137,6 +137,20 @@ impl Ledger {
         self.branch_trace.as_deref()
     }
 
+    pub(in crate::code2book) fn requirement_keys(&self) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for entry in &self.entries {
+            if let (Some(key), Some(_)) = (&entry.key, &entry.requirement) {
+                if !keys.insert(key.clone()) {
+                    ambiguous.insert(key.clone());
+                }
+            }
+        }
+        keys.retain(|key| !ambiguous.contains(key));
+        keys
+    }
+
     pub(super) fn reasons<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
         self.entries
             .iter()

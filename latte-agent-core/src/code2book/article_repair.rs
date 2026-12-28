@@ -675,8 +675,10 @@ impl Recheck {
 
 impl ReviewBaseline {
     pub(crate) fn bind_evidence(&self, vars: &HashMap<String, String>, gate: &mut article_findings::evidence::EvidenceReview) {
-        if !self.repair.dispatches.is_empty() && self.focus(vars, "").is_some() {
+        let keys = self.repair.objections.requirement_keys();
+        if (!self.repair.dispatches.is_empty() || !keys.is_empty()) && self.focus(vars, "").is_some() {
             gate.dispatches.clone_from(&self.repair.dispatches);
+            gate.bind_requirements(vars, keys);
         }
     }
 

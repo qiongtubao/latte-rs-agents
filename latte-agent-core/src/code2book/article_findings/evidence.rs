@@ -451,6 +451,7 @@ pub(in crate::code2book) fn repair_conflict(m: &Material, draft: &Value, raw: &s
 
 #[derive(Default)]
 pub(crate) struct EvidenceReview {
+    requirements: Option<VerifiedRequirements>,
     pub(in crate::code2book) dispatches: Vec<review_calls::dispatch::Dispatch>,
     retained: Vec<Finding>,
     rechecking: bool,
@@ -460,7 +461,64 @@ pub(crate) struct EvidenceReview {
     pub(crate) track_disputes: bool,
 }
 
+struct VerifiedRequirements {
+    material: String,
+    draft: String,
+    keys: BTreeSet<String>,
+}
+
 impl EvidenceReview {
+    pub(in crate::code2book) fn bind_requirements(
+        &mut self,
+        vars: &HashMap<String, String>,
+        keys: BTreeSet<String>,
+    ) {
+        self.requirements = (!keys.is_empty()).then(|| VerifiedRequirements {
+            material: publication::sha256(vars["material"].as_bytes()),
+            draft: publication::sha256(vars["article_draft"].as_bytes()),
+            keys,
+        });
+    }
+
+    // Only a nonempty, independently verified rejection may replace a mixed
+    // batch. Probe in isolation so a failed attempt cannot leak permissions
+    // or create a dispute that did not occur in the original review.
+    fn remaining_rejection(&self, vars: &HashMap<String, String>, raw: &str) -> Option<String> {
+        let prior = self.requirements.as_ref()?;
+        if self.rechecking || self.scope.pending() || !self.retained.is_empty() {
+            return None;
+        }
+        let mut items = parse(raw)?;
+        let count = items.len();
+        if count < 2 || !items.iter().any(|f| f.reason.starts_with("[GAP]「")) {
+            return None;
+        }
+        let material = vars.get("material")?;
+        let draft = vars.get("article_draft")?;
+        if prior.material != publication::sha256(material.as_bytes())
+            || prior.draft != publication::sha256(draft.as_bytes())
+        {
+            return None;
+        }
+        let material: Value = decode(material).ok()?;
+        let draft: Value = decode(draft).ok()?;
+        items.retain(|item| {
+            !revisions::satisfied_key(&material, &draft, item)
+                .is_some_and(|key| prior.keys.contains(&key))
+        });
+        if items.len() == count {
+            return None;
+        }
+        let remaining = receipt(&items)?;
+        let mut probe = Self {
+            dispatches: self.dispatches.clone(),
+            typed: self.typed,
+            track_disputes: self.track_disputes,
+            ..Self::default()
+        };
+        probe.assess_original(vars, &remaining).ok()?
+    }
+
     pub(crate) fn needs_scope_recheck(&self) -> bool {
         self.scope_dispute
     }
@@ -505,7 +563,7 @@ impl EvidenceReview {
         vars: &HashMap<String, String>,
         response: &str,
     ) -> Result<(), String> {
-        if let Some(checked) = self.assess(vars, response)? {
+        if let Some(checked) = self.assess_original(vars, response)? {
             if let Some(kept) = parse(&checked) {
                 self.retain_writable(vars, kept, &mut Vec::new());
                 self.rechecking = true;
@@ -549,9 +607,20 @@ impl EvidenceReview {
         }
     }
 
+    pub(crate) fn assess(
+        &mut self,
+        vars: &HashMap<String, String>,
+        response: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(kept) = self.remaining_rejection(vars, response) {
+            return Ok(Some(kept));
+        }
+        self.assess_original(vars, response)
+    }
+
     // Older templates use untyped findings. Keep their original checks.
     // Once a typed dispute starts, losing the tags cannot bypass the check.
-    pub(crate) fn assess(
+    pub(crate) fn assess_original(
         &mut self,
         vars: &HashMap<String, String>,
         response: &str,
@@ -915,6 +984,60 @@ pub(crate) mod tests {
         assert!(state.assess(&vars, &fix(STYLE)).is_err());
         assert!(state.assess(&vars, &fix("FIX: recap | 改词")).is_err());
         assert_eq!(state.assess(&vars, "VERDICT: PASS").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mixed_review_skips_only_proven_repeats_on_the_verified_draft() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let m: Value = decode(&vars["material"]).unwrap();
+        let handles = catalog::view(&m);
+        let id = handles
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, label)| **label == "code:L42")
+            .unwrap()
+            .0;
+        let anchor = catalog::bind(&m, "answer", id).unwrap();
+        let gap = |impact: &str| {
+            format!("FIX: answer | [GAP]「{anchor}」影响：{impact}。建议：标明位置。")
+        };
+        let first = fix(&gap("未引用第 42 行"));
+        let base = article_repair::ReviewBaseline::capture(cwd.path(), &vars, &first, None)
+            .await
+            .unwrap();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["answer"] = json!("第42行在条件成立时提前返回。");
+        vars.insert("article_draft".into(), draft.to_string());
+        let again = gap("遗漏了第42行");
+        let mixed = fix(&format!("{again}\n{FACT}"));
+        let mut gate = EvidenceReview::for_template(FORMAT, false);
+        assert!(gate.assess(&vars, &mixed).is_err());
+        let mut gate = EvidenceReview::for_template(FORMAT, false);
+        base.bind_evidence(&vars, &mut gate);
+        assert_eq!(gate.assess(&vars, &mixed).unwrap(), Some(fix(FACT)));
+        let sibling = "FIX: answer | [GAP]「free(x);」缺少释放说明";
+        assert_eq!(
+            gate.assess(&vars, &fix(&format!("{again}\n{sibling}")))
+                .unwrap(),
+            Some(fix(sibling))
+        );
+        for other in [
+            fix(&again),
+            fix(&format!("{}\n{FACT}", gap("遗漏了第42行，也未解释条件"))),
+        ] {
+            let mut gate = EvidenceReview::for_template(FORMAT, false);
+            base.bind_evidence(&vars, &mut gate);
+            assert!(gate.assess(&vars, &other).is_err());
+        }
+        for field in ["material", "article_draft"] {
+            let mut changed = vars.clone();
+            changed.get_mut(field).unwrap().push(' ');
+            let mut gate = EvidenceReview::for_template(FORMAT, false);
+            base.bind_evidence(&vars, &mut gate);
+            assert!(gate.assess(&changed, &mixed).is_err());
+        }
     }
 
     #[test]

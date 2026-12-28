@@ -153,8 +153,10 @@ pub(super) fn replay(
                 Err(reason) => reason,
             }
         } else {
+            // Restore the actual disputed batch even if a fresh review
+            // could now skip some of its already satisfied obligations.
             review
-                .assess(vars, body)
+                .assess_original(vars, body)
                 .err()
                 .ok_or("审阅断点未能还原待复核意见，已暂停")?
         };
