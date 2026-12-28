@@ -1149,12 +1149,29 @@ mod session_workspace_tests {
         .success()
     }
 
-    /// LATTE_HOME 是进程级环境变量，非 git 与 git 两种情形放在同一个用例里
-    /// 顺序跑，避免并发用例互相改掉对方的 home。
+    // Both creation and removal derive the worktree root from LATTE_HOME.
+    // Other parallel tests may change it between these calls.
     #[test]
     fn session_workspace_lifecycle_keeps_project_and_unmerged_work() {
-        let home = tempfile::tempdir().unwrap();
-        std::env::set_var("LATTE_HOME", home.path());
+        const CHILD: &str = "LATTE_TEST_SESSION_WORKSPACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::session_workspace_lifecycle_keeps_project_and_unmerged_work");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(CHILD, "1")
+                .env("LATTE_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
 
         // 非 git：直接用项目目录，删会话不动它。
         let proj = tempfile::tempdir().unwrap();
