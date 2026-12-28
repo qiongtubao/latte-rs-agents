@@ -437,6 +437,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn multiline_literal_reviews_require_the_exact_syntax_range() {
+        let vars = article_repair::tests::fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        m["code"] = json!([
+            "int alloc(int left, int right) {",
+            "    if (left <= right &&",
+            "        right != 0) {",
+            "        return combine(left,",
+            "                       right);",
+            "    }",
+            "}"
+        ]);
+        let view = catalog::review_view(&m, None);
+        let id = |line: u64| {
+            view["common"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, label)| **label == format!("code:L{line}"))
+                .unwrap()
+                .0
+        };
+        let finding = |kind: &str, evidence: &str| {
+            structured::decode_review(
+                &json!({"summary":"核对代码","findings":[{"target":"answer","kind":kind,
+                    "quote":"","evidence":evidence,"impact":"缺少源码示例","suggestion":"补足说明"}]})
+                    .to_string(),
+                Some(&m),
+            )
+        };
+        for (start, kind, good, wrong) in [
+            (
+                43,
+                "GAP_CONDITION",
+                "if(left<=right && right!=0)",
+                "if(left<right && right!=0)",
+            ),
+            (45, "GAP_CALL", "combine(left,right)", "combine(right,left)"),
+            (
+                45,
+                "GAP_RETURN",
+                "return combine(left,right)",
+                "return combine(right,left)",
+            ),
+        ] {
+            let ids = format!("{},{}", id(start), id(start + 1));
+            let text = view["literal_gaps"][&ids][kind].as_str().unwrap();
+            assert!(!text.contains('\n'));
+            let review = finding(kind, &ids).unwrap();
+            let item = parse(&review).unwrap().remove(0);
+            let offset = (start - 42) as usize;
+            let raw = format!("{}\n{}", m["code"][offset].as_str().unwrap(), m["code"][offset + 1].as_str().unwrap());
+            let span = parse(&finding(kind, &raw).unwrap()).unwrap().remove(0);
+            let key = revisions::finding_key(&m, &Value::Null, &item).unwrap();
+            assert_eq!(revisions::finding_key(&m, &Value::Null, &span), Some(key));
+            let req = revisions::requirement(&m, &item).unwrap().unwrap();
+            assert!(req.present(&json!(good)));
+            assert!(!req.present(&json!(wrong)));
+            assert!(finding(kind, id(start)).is_err());
+            assert!(finding(kind, &format!("{ids},{}", id(42))).is_err());
+            let mut changed = m.clone();
+            changed["code"][(start - 41) as usize] = json!(" changed);");
+            assert!(revisions::requirement(&changed, &item).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn literal_gaps_bind_only_the_selected_condition_call_and_return() {
         use article_repair::{Repair, ReviewBaseline};

@@ -5,7 +5,7 @@ pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 每项给出 target、原文唯一片段 quote、证据编号数组 evidence_ids 和 suggestion。纯文字润色可用空数组，事实建议须引用对应编号。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，缺失项的 quote 为空。需要引用源码或实参路径时，可选 review_evidence_ids.literal_gaps 中列出的类型和对应单个编号。evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 每项给出 target、原文唯一片段 quote、证据编号数组 evidence_ids 和 suggestion。纯文字润色可用空数组，事实建议须引用对应编号。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，缺失项的 quote 为空。需要引用源码或实参路径时，可选 review_evidence_ids.literal_gaps 中列出的类型和对应的完整编号组合。evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -205,7 +205,7 @@ fn decode_item(
     if literal::KINDS.contains(&f.kind.as_str()) {
         let site = material.zip(bound.as_deref()).and_then(|(m, anchor)| {
             revisions::bound_literal(m, target, anchor, &f.kind)
-        }).ok_or_else(|| format!("findings[{i}] 请从 literal_gaps 选择对应类型的单一证据编号"))?;
+        }).ok_or_else(|| format!("findings[{i}] 请从 literal_gaps 选择对应类型的完整证据编号组合"))?;
         let impact = line(&format!("findings[{i}].impact"), &f.impact)?;
         f.impact = format!("[{}] 需引用 {}。{impact}", f.kind, site.text());
     } else if literal::tag(f.impact.trim_start()).is_some() {

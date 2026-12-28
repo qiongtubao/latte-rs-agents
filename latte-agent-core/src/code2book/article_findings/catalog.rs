@@ -456,13 +456,19 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
     }
     let mut result = json!({});
     if !common.is_empty() {
-        let sites = literal::sites(m);
-        for (id, label) in &common {
-            let Some(line) = label.strip_prefix("code:L").and_then(|s| s.parse().ok()) else { continue };
-            for kind in literal::KINDS {
-                if let Some(site) = sites.get(&(line, kind)) {
-                    result["literal_gaps"][id][kind] = json!(site.text());
-                }
+        let rows: BTreeMap<u64, _> = common
+            .iter()
+            .filter_map(|(id, label)| Some((label.strip_prefix("code:L")?.parse().ok()?, id.as_str())))
+            .collect();
+        for ((start, kind), (end, site)) in literal::ranges(m) {
+            if end - start >= 6 {
+                continue;
+            }
+            // Never advertise a partial expression when a row is absent
+            // from the bounded evidence catalog.
+            let ids = (start..=end).map(|n| rows.get(&n).copied()).collect::<Option<Vec<_>>>();
+            if let Some(ids) = ids {
+                result["literal_gaps"][ids.join(",")][kind] = json!(site.text());
             }
         }
         result["common"] = json!(common);

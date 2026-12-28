@@ -172,17 +172,38 @@ impl Requirement {
 }
 
 pub(super) fn bound_literal(m: &Value, target: &str, citation: &str, kind: &str) -> Option<literal::Literal> {
-    if !citation.starts_with(catalog::PREFIX) { return None; }
+    if !citation.starts_with(catalog::PREFIX) && !citation.starts_with(source_span::PREFIX) {
+        return None;
+    }
     let locations = proofs(m, target, citation)?;
-    if locations.len() != 1 { return None; }
     if kind == literal::ARGUMENT {
-        // proofs() has already verified the full digest and target scope.
+        if locations.len() != 1 {
+            return None;
+        }
         let (entry, _) = citation.strip_prefix(catalog::PREFIX)?.split_once(' ')?;
         let (_, marker) = entry.split_once("=argument_refs:")?;
         return Some(literal::Literal::Argument(marker.to_owned()));
     }
-    let Proof::Line(_, line) = locations.into_iter().next()? else { return None };
-    literal::sites(m).remove(&(line,kind))
+    let Proof::Line(path, start) = locations.first()? else { return None };
+    if path != m["source_path"].as_str()? {
+        return None;
+    }
+    let (end, site) = literal::ranges(m).remove(&(*start, kind))?;
+    // A supporting excerpt may have the same coordinates. Require the
+    // exact primary rows, including indentation, for a raw span receipt.
+    if citation.starts_with(source_span::PREFIX) {
+        let offset = usize::try_from(start.checked_sub(m["start_line"].as_u64()?)?).ok()?;
+        let rows = m["code"].as_array()?.get(offset..offset.checked_add(locations.len())?)?;
+        let raw = rows.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("\n");
+        if source_span::bind(m, target, &raw)? != citation {
+            return None;
+        }
+    }
+    let exact = locations.iter().map(|proof| match proof {
+        Proof::Line(file, n) if file == path => Some(*n),
+        _ => None,
+    }).eq((*start..=end).map(Some));
+    exact.then_some(site)
 }
 
 pub(super) fn requirement(m: &Value, item: &Finding) -> Result<Option<Requirement>, ()> {

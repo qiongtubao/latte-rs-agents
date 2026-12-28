@@ -121,17 +121,25 @@ fn returns_call(node: tree_sitter::Node<'_>, raw: &str, text: &str) -> bool {
         && text.strip_prefix("return").is_some_and(|rest| {
             rest.starts_with(char::is_whitespace)
                 && rest.trim_start() == &raw[call.byte_range()]
-                && rest.chars().all(|c| word(c) || "(), \t".contains(c))
+                && rest.chars().all(|c| word(c) || "(), \t\r\n".contains(c))
         })
 }
 
-// A multi-line body is fine. Bind only the complete header on its own
-// source row, without copying a branch body or accepting a partial test.
+// Keep persisted receipts on one line. Only fold whitespace after syntax
+// validation has ruled out comments, strings and unsupported operators.
+fn receipt_text(text: &str) -> String {
+    if text.contains(['\n', '\r']) {
+        text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        text.to_owned()
+    }
+}
+
+// Stop at the condition, even if the body starts on the same row.
 fn header(node: tree_sitter::Node<'_>, raw: &str) -> Option<Literal> {
     let condition = node.child_by_field_name("condition")?;
     if condition.has_error()
         || condition.is_missing()
-        || condition.end_position().row != node.start_position().row
     {
         return None;
     }
@@ -143,7 +151,7 @@ fn header(node: tree_sitter::Node<'_>, raw: &str) -> Option<Literal> {
     while !rest.is_empty() {
         (_, rest) = token(rest)?;
     }
-    Some(Literal::Condition(text.into()))
+    Some(Literal::Condition(receipt_text(text)))
 }
 
 fn word(c: char) -> bool {
@@ -160,7 +168,17 @@ static RETURN_SITE: LazyLock<regex::Regex> =
 
 pub(super) type Sites = BTreeMap<(u64, &'static str), Literal>;
 
-pub(super) fn sites(m: &Value) -> Sites {
+type Ranges = BTreeMap<(u64, &'static str), (u64, Literal)>;
+
+// A note about one row must never inherit a requirement from another row.
+fn sites(m: &Value) -> Sites {
+    ranges(m)
+        .into_iter()
+        .filter_map(|(key, (end, site))| (key.0 == end).then_some((key, site)))
+        .collect()
+}
+
+pub(super) fn ranges(m: &Value) -> Ranges {
     extract(m).unwrap_or_default()
 }
 
@@ -278,7 +296,7 @@ pub(in crate::code2book) fn note_literal_conflict(
     ))
 }
 
-fn extract(m: &Value) -> Option<Sites> {
+fn extract(m: &Value) -> Option<Ranges> {
     let lang = graph_language(m["source_path"].as_str()?).ok()?;
     let first = m["start_line"].as_u64()?;
     let rows = m["code"].as_array()?;
@@ -312,22 +330,23 @@ fn extract(m: &Value) -> Option<Sites> {
                 sites.remove(&key);
             } else if kind == CONDITION {
                 if let Some(guard) = header(n, &raw) {
-                    sites.insert(key, guard);
+                    let last = n.child_by_field_name("condition")?.end_position().row;
+                    sites.insert(key, (first.checked_add(last as u64)?, guard));
                 }
             } else if !n.has_error()
-                && n.start_position().row == n.end_position().row
                 && text.len() <= 160
             {
+                let end = first.checked_add(n.end_position().row as u64)?;
                 if kind == CALL
                     && n.child_by_field_name("function")
                         .is_some_and(|f| f.kind() == "identifier")
                     && CALL_SITE.find(text).is_some_and(|hit| hit.as_str() == text)
                 {
-                    sites.insert(key, Literal::Call(text.into()));
+                    sites.insert(key, (end, Literal::Call(receipt_text(text))));
                 } else if kind == RETURN
                     && (RETURN_SITE.is_match(text) || returns_call(n, &raw, text))
                 {
-                    sites.insert(key, Literal::Return(text.into()));
+                    sites.insert(key, (end, Literal::Return(receipt_text(text))));
                 }
             }
         }
@@ -345,6 +364,22 @@ fn extract(m: &Value) -> Option<Sites> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_calls_do_not_become_single_row_claims() {
+        for (path, code) in [
+            ("app.c", "int f() {\n return emit(\n x, y);\n}"),
+            ("app.rs", "fn f() {\n return emit(\n x, y);\n}"),
+            ("app.py", "def f():\n    return emit(\n        x, y)"),
+            ("app.ts", "function f(){\n return emit(\n x, y);\n}"),
+        ] {
+            let m = json!({"source_path":path, "start_line":7, "code":code.lines().collect::<Vec<_>>()});
+            for kind in [CALL, RETURN] {
+                assert_eq!(ranges(&m)[&(8, kind)].0, 9, "{path}");
+                assert!(!sites(&m).contains_key(&(8, kind)), "{path}");
+            }
+        }
+    }
 
     #[test]
     fn inline_guard_never_claims_an_unrelated_return() {
