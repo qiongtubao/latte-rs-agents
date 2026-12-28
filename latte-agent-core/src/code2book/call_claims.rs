@@ -46,6 +46,48 @@ fn declared_order<'a>(m: &'a Material, name: &str) -> Option<Vec<&'a str>> {
         .collect()
 }
 
+// Keep quoted examples (including nested titles and multi-sentence quotes)
+// out of both signature checks and call-direction checks. The patterns here
+// only match code names, arguments and connective words, never delimiters.
+pub(super) fn assertions<'a>(
+    text: &'a str,
+    pattern: &'a regex::Regex,
+) -> impl Iterator<Item = (&'a str, regex::Captures<'a>, &'a str)> {
+    let mut closing = Vec::new();
+    let mut checked = 0;
+    pattern.captures_iter(text).filter_map(move |hit| {
+        let span = hit.get(0)?;
+        for ch in text[checked..span.start()].chars() {
+            if closing.last() == Some(&ch) {
+                closing.pop();
+            } else {
+                match ch {
+                    '“' => closing.push('”'),
+                    '「' => closing.push('」'),
+                    '《' => closing.push('》'),
+                    '"' | '`' => closing.push(ch),
+                    _ => {}
+                }
+            }
+        }
+        checked = span.end();
+        if !closing.is_empty() {
+            return None;
+        }
+        let stops = ['。', '！', '？', '?', '；', '\n'];
+        let before = text[..span.start()].rsplit(stops).next()?.trim_end();
+        let after = text[span.end()..]
+            .split_inclusive(stops)
+            .next()
+            .unwrap_or("")
+            .trim_start();
+        if before.ends_with(['.', ':', '>', '!', '#']) || after.ends_with(['？', '?']) {
+            return None;
+        }
+        Some((before, hit, after))
+    })
+}
+
 pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     if !text.contains('(') || (m.prerequisite_calls.is_none() && m.boundary_cases.is_none()) {
         return None;
@@ -56,76 +98,51 @@ pub(super) fn conflict(m: &Material, text: &str) -> Option<String> {
     static RESULT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^\s*(?:应当|应该|将|会|应)?(?:返回值(?:为|是)|返回)\s*(true|false|[01])\s*(?:$|[，,。；！])").unwrap()
     });
-    for sentence in text.split_inclusive(['。', '！', '？', '?', '；', '\n']) {
-        if sentence.ends_with(['？', '?']) {
+    for (prefix, hit, after) in assertions(text, &CALL) {
+        let context = prefix.rsplit(['，', ',', '：']).next()?.trim();
+        let name = &hit[1];
+        let args = hit[2].split(',').map(str::trim).collect::<Vec<_>>();
+        if let Some(result) = RESULT.captures(after) {
+            if matches!(
+                context,
+                "" | "调用"
+                    | "调用函数"
+                    | "例如"
+                    | "例如调用"
+                    | "而"
+                    | "因此"
+                    | "所以"
+                    | "此时"
+                    | "对照"
+                    | "对照调用"
+            ) {
+                if let Some(reason) = m
+                    .boundary_cases
+                    .as_ref()
+                    .and_then(|c| c.result_conflict(name, &args, &result[1]))
+                {
+                    return Some(reason);
+                }
+            }
+        }
+        if !(matches!(
+            context,
+            "函数签名为" | "函数签名是" | "函数定义为" | "函数定义是" | "形参顺序为"
+        ) || (matches!(context, "" | "从" | "在" | "函数" | "进入" | "先看")
+            && ["里", "中", "的函数体", "的定义", "的形参"]
+                .iter()
+                .any(|p| after.starts_with(p))))
+        {
             continue;
         }
-        let mut quoted = false;
-        let mut checked = 0;
-        for hit in CALL.captures_iter(sentence) {
-            let span = hit.get(0)?;
-            for ch in sentence[checked..span.start()].chars() {
-                match ch {
-                    '“' | '「' | '《' => quoted = true,
-                    '”' | '」' | '》' => quoted = false,
-                    '"' | '`' => quoted = !quoted,
-                    _ => {}
-                }
-            }
-            checked = span.end();
-            if quoted {
-                continue;
-            }
-            let prefix = sentence[..span.start()].trim_end();
-            let after = sentence[span.end()..].trim_start();
-            if prefix.ends_with(['.', ':', '>', '!', '#']) {
-                continue;
-            }
-            let context = prefix.rsplit(['，', ',', '：']).next()?.trim();
-            let name = &hit[1];
-            let args = hit[2].split(',').map(str::trim).collect::<Vec<_>>();
-            if let Some(result) = RESULT.captures(after) {
-                if matches!(
-                    context,
-                    "" | "调用"
-                        | "调用函数"
-                        | "例如"
-                        | "例如调用"
-                        | "而"
-                        | "因此"
-                        | "所以"
-                        | "此时"
-                        | "对照"
-                        | "对照调用"
-                ) {
-                    if let Some(reason) = m
-                        .boundary_cases
-                        .as_ref()
-                        .and_then(|c| c.result_conflict(name, &args, &result[1]))
-                    {
-                        return Some(reason);
-                    }
-                }
-            }
-            if !(matches!(
-                context,
-                "函数签名为" | "函数签名是" | "函数定义为" | "函数定义是" | "形参顺序为"
-            ) || (matches!(context, "" | "从" | "在" | "函数" | "进入" | "先看")
-                && ["里", "中", "的函数体", "的定义", "的形参"]
-                    .iter()
-                    .any(|p| after.starts_with(p))))
-            {
-                continue;
-            }
-            let Some(expected) = declared_order(m, name) else {
-                continue;
-            };
-            if expected != args
-                && expected.len() == args.len()
-                && expected.iter().all(|arg| args.contains(arg))
-            {
-                return Some(format!("固定源码中 {name} 的形参顺序为 {name}({})，请区分调用方的函数定义与传给下游的实参。",expected.join(", ")));
-            }
+        let Some(expected) = declared_order(m, name) else {
+            continue;
+        };
+        if expected != args
+            && expected.len() == args.len()
+            && expected.iter().all(|arg| args.contains(arg))
+        {
+            return Some(format!("固定源码中 {name} 的形参顺序为 {name}({})，请区分调用方的函数定义与传给下游的实参。",expected.join(", ")));
         }
     }
     None
@@ -215,6 +232,7 @@ mod tests {
             "accept(1,2) 返回 1。",
             "obj.accept(2,1) 返回 1。",
             "“accept(2,1) 返回 1”是错误的。",
+            "“看《比较》。accept(2,1) 返回 1。”是错误的。",
         ] {
             assert!(conflict(&m, ok).is_none(), "{ok}");
         }

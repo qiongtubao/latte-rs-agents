@@ -72,6 +72,46 @@ fn known(m: &Material, name: &str) -> bool {
             })
 }
 
+// An incoming edge alone cannot exclude mutual recursion. Require the
+// complete definition and inspect even indirect calls omitted from named sites.
+fn complete_leaf(m: &Material) -> Option<bool> {
+    let raw = m.code.join("\n");
+    let lang = graph_language(&m.source_path).ok()?;
+    let tree = symbols::parser_for(lang).ok()?.parse(&raw, None)?;
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
+        return None;
+    }
+    let sites = symbols::index(lang, &raw).ok()?;
+    let site = sites
+        .iter()
+        .find(|s| s.kind == Kind::Definition && s.name == m.symbol)?;
+    let function = site.syntax_node(&tree)?;
+    if function != root.named_child(0)? {
+        return None;
+    }
+    let body = function.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    loop {
+        let kind = cursor.node().kind();
+        if kind.contains("call")
+            || kind.contains("macro")
+            || kind.starts_with("preproc_")
+            || matches!(kind, "asm_statement" | "new_expression" | "attribute_item")
+        {
+            return Some(false);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(true);
+            }
+        }
+    }
+}
+
 impl References<'_> {
     pub(super) fn edge_conflict(&self, text: &str) -> Option<String> {
         if self.material.prerequisite_calls.is_none() || !text.contains("调用") {
@@ -82,53 +122,52 @@ impl References<'_> {
             r"([a-zA-Z_][a-zA-Z_0-9]*)[ \t]*(?:会|将)?(?:先|直接|再)?调用[ \t]*(?:函数[ \t]*)?([a-zA-Z_][a-zA-Z_0-9]*)"
         ).unwrap()
         });
-        for clause in text.split_inclusive(['。', '？', '?', '！', '；', '\n']) {
-            if clause.ends_with(['？', '?']) {
+        for (before, hit, after) in call_claims::assertions(text, &RELATION) {
+            if after.starts_with(['.', ':'])
+                || [
+                    "假设", "假如", "如果", "若", "不是", "并非", "反例", "错误", "不会", "不要",
+                    "不应",
+                ]
+                .iter()
+                .any(|p| before.ends_with(p))
+            {
                 continue;
             }
-            for hit in RELATION.captures_iter(clause) {
-                let whole = hit.get(0)?;
-                let before = clause[..whole.start()].trim_end();
-                let after = clause[whole.end()..].trim_start();
-                if before.ends_with(['.', ':', '>', '#'])
-                    || after.starts_with(['.', ':'])
-                    || [
-                        "假设", "假如", "如果", "若", "不是", "并非", "反例", "错误", "不会",
-                        "不要", "不应",
-                    ]
-                    .iter()
-                    .any(|p| before.ends_with(p))
-                    || before.ends_with(['“', '「', '"', '《'])
-                {
-                    continue;
+            let (caller, callee) = (&hit[1], &hit[2]);
+            if let Some(edge) =
+                edges(self.material).find(|e| e.callee == caller && e.caller == callee)
+            {
+                if complete_leaf(self.material) == Some(true) {
+                    return Some(format!(
+                            "{} 第 {} 行是 {} 调用 {}，{} 第 {} 行起的完整函数体没有显式调用，请核对调用方向",
+                            edge.path, edge.line, edge.caller, edge.callee, self.material.source_path, self.material.start_line
+                        ));
                 }
-                let (caller, callee) = (&hit[1], &hit[2]);
-                let mut candidates = edges(self.material).filter_map(|edge| {
-                    let (found, want) = if callee == edge.callee {
-                        (caller, edge.caller)
-                    } else if caller == edge.caller {
-                        (callee, edge.callee)
-                    } else {
-                        return None;
-                    };
-                    if found.len().min(want.len()) < 4
-                        || !one_edit(found.as_bytes(), want.as_bytes())
-                    {
-                        return None;
-                    }
-                    Some((found, want, edge))
-                });
-                let Some((found, want, edge)) = candidates.next() else {
-                    continue;
-                };
-                if known(self.material, found) || candidates.any(|(_, other, _)| other != want) {
-                    continue;
-                }
-                return Some(format!(
-                    "{} 第 {} 行的调用关系是 {} 调用 {}，请核对「{}」的拼写。",
-                    edge.path, edge.line, edge.caller, edge.callee, found
-                ));
+                continue;
             }
+            let mut candidates = edges(self.material).filter_map(|edge| {
+                let (found, want) = if callee == edge.callee {
+                    (caller, edge.caller)
+                } else if caller == edge.caller {
+                    (callee, edge.callee)
+                } else {
+                    return None;
+                };
+                if found.len().min(want.len()) < 4 || !one_edit(found.as_bytes(), want.as_bytes()) {
+                    return None;
+                }
+                Some((found, want, edge))
+            });
+            let Some((found, want, edge)) = candidates.next() else {
+                continue;
+            };
+            if known(self.material, found) || candidates.any(|(_, other, _)| other != want) {
+                continue;
+            }
+            return Some(format!(
+                "{} 第 {} 行的调用关系是 {} 调用 {}，请核对「{}」的拼写。",
+                edge.path, edge.line, edge.caller, edge.callee, found
+            ));
         }
         None
     }
@@ -210,5 +249,60 @@ mod tests {
         m.prerequisite_calls = None;
         assert_eq!(framing(&m), None);
         assert_eq!(References::new(&m).conflict(text), None);
+    }
+
+    #[test]
+    fn reversed_relation_requires_a_complete_call_free_definition() {
+        let mut m = fixture();
+        for (file, code) in [
+            ("run.c", "int decide(int n) { return n; }"),
+            ("run.cpp", "bool decide(int n) { return n > 0; }"),
+            ("lib.rs", "fn decide(n: i32) -> bool { n > 0 }"),
+            ("run.go", "func decide(n int) bool { return n > 0 }"),
+        ] {
+            m.source_path = file.into();
+            m.code = vec![code.into()];
+            let error = References::new(&m)
+                .conflict("先看 decide 直接调用 route。")
+                .unwrap();
+            assert!(
+                error.contains("route 调用 decide") && error.contains(file),
+                "{error}"
+            );
+        }
+        m.source_path = "run.c".into();
+        for code in [
+            "return n;",
+            "int decide(int n) { return n;",
+            "int decide(int n) {return route(n);}",
+            "int decide(int n) {return (*cb)(n);}",
+            "int other(int n) {return n;}",
+        ] {
+            m.code = vec![code.into()];
+            assert_eq!(
+                References::new(&m).conflict("decide 调用 route。"),
+                None,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn reported_or_qualified_relations_are_not_claims() {
+        let m = fixture();
+        for text in [
+            "“举例说 routes 调用 decide”是错误的。",
+            "《为何 routes 调用 decide》",
+            "假设 decide 调用 route。",
+            "decide 调用 route 吗？",
+            "obj.decide 调用 route。",
+            "decide 调用 route::handler。",
+            "decide 调用 route.method。",
+        ] {
+            assert_eq!(References::new(&m).conflict(text), None, "{text}");
+        }
+        assert!(References::new(&m)
+            .conflict("“route 调用 decide”之后，decide 调用 route。")
+            .is_some());
     }
 }

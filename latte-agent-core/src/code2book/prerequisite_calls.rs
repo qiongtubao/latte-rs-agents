@@ -185,6 +185,26 @@ mod tests {
     }
 
     #[test]
+    fn pinned_cross_file_direction_rejects_only_the_reversed_claim() {
+        let body = "extern int gate(int);\nint run(void){\n return gate(2);\n}";
+        let definition = "int gate(int n) { return n>1; }";
+        let rows = cross("run.c", body, "gate.c", definition).unwrap();
+        let vars = article_repair::tests::fixture();
+        let mut m: Material = decode(&vars["material"]).unwrap();
+        m.source_path = "gate.c".into();
+        m.start_line = 1;
+        m.symbol = "gate".into();
+        m.code = vec![definition.into()];
+        m.prerequisite_calls = Some(Box::new(rows));
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.notes = BTreeMap::from([(1, "比较参数，判断是否超过阈值".into())]);
+        draft.recap = "现在可以看出，gate 调用 run 完成比较。".into();
+        assert!(check_fields(&draft, &m).only_field("recap"));
+        draft.recap = "现在可以看出，run 调用 gate 完成比较。".into();
+        assert!(check_fields(&draft, &m).finish().is_ok());
+    }
+
+    #[test]
     fn c_external_calls_require_visible_compatible_linkage_and_direct_calls() {
         let check = |body: &str| cross("run.c", body, "gate.c", "int gate(int n) { return n>1; }");
         let body = "extern int gate(int);\nint run(void){\n gate(1);\n return gate(2);\n}";
