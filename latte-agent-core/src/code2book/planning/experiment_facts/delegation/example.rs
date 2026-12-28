@@ -104,6 +104,27 @@ struct Contrast {
     result: i32,
 }
 
+// A read-only view over the exact call selected by the claim. The contrast
+// changes one binding and has its own branch and exit, never the main result.
+pub(in crate::code2book) struct VerifiedCase<'a> {
+    bindings: &'a BTreeMap<String, i64>,
+    changed: Option<&'a Contrast>,
+    pub guard_line: usize,
+    pub taken: bool,
+    pub return_line: usize,
+    pub result: i32,
+}
+
+impl VerifiedCase<'_> {
+    pub(in crate::code2book) fn binding(&self, name: &str) -> Option<i64> {
+        let original = *self.bindings.get(name)?;
+        match self.changed.filter(|c| c.parameter == name) {
+            Some(c) => (original == c.from).then_some(c.to),
+            None => Some(original),
+        }
+    }
+}
+
 fn compare(a: i64, op: &str, b: i64) -> Option<bool> {
     Some(match op {
         "==" => a == b,
@@ -324,11 +345,11 @@ impl Prediction {
 
     // A paragraph may cite either verified example. Never extrapolate the
     // result to other calls, even if they differ by just one argument.
-    pub(in crate::code2book) fn known_exit(
+    pub(in crate::code2book) fn known_case(
         &self,
         symbol: &str,
         args: &[i32],
-    ) -> Option<(usize, i32)> {
+    ) -> Option<VerifiedCase<'_>> {
         let (name, tail) = self.call.split_once('(')?;
         if symbol != name {
             return None;
@@ -339,11 +360,19 @@ impl Prediction {
                 .map(i64::from)
                 .eq(values.iter().copied())
         };
-        if matches(&article_contract::primary_call::arguments(tail)?) {
-            return Some((self.return_line, self.result));
-        }
-        let other = self.contrast.as_ref()?;
-        matches(&other.arguments).then_some((other.return_line, other.result))
+        let changed = if matches(&article_contract::primary_call::arguments(tail)?) {
+            None
+        } else {
+            Some(self.contrast.as_ref().filter(|c| matches(&c.arguments))?)
+        };
+        Some(VerifiedCase {
+            bindings: &self.parameters,
+            changed,
+            guard_line: self.guard_line,
+            taken: changed.map_or(self.taken, |c| c.taken),
+            return_line: changed.map_or(self.return_line, |c| c.return_line),
+            result: changed.map_or(self.result, |c| c.result),
+        })
     }
 
     // Shape accepts exactly an if without else followed by a literal
@@ -639,15 +668,20 @@ mod tests {
         }))
         .unwrap();
         for (claim, expected) in [
-            ("pick(8,7) 返回 3。", "9"),
-            ("调用 `pick(8,7)` 会返回 3。", "9"),
-            ("调用 pick(8, 7) 的返回值是 3。", "9"),
-            ("pick(8,7) 在第 4 行返回 9。", "9"),
-            ("对照调用 pick(8,8) 应返回 9。", "3"),
+            ("pick(8,7) 返回 3。", "返回 9"),
+            ("调用 `pick(8,7)` 会返回 3。", "返回 9"),
+            ("调用 pick(8, 7) 的返回值是 3。", "返回 9"),
+            ("pick(8,7) 在第 4 行返回 9。", "返回 9"),
+            ("对照调用 pick(8,8) 应返回 9。", "返回 3"),
+            ("pick(8,7) 的形参 x 为 7。", "x=8"),
+            ("调用 pick(8,7) 时，形参 y=8。", "y=7"),
+            ("对照调用 pick(8,8) 的参数 y 是 7。", "y=8"),
+            ("pick(8,7) 的 if 条件为真。", "条件为假"),
+            ("pick(8,8) 在第 3 行的 if 条件为 false。", "条件为真"),
         ] {
             let reason = return_facts::calls::conflict(&m, claim)
                 .unwrap_or_else(|| panic!("missed {claim}"));
-            assert!(reason.contains(&format!("返回 {expected}")), "{reason}");
+            assert!(reason.contains(expected), "{reason}");
             let mut failed = article_repair::Failure::default();
             check_paragraph("explanation", claim, &m, &mut failed);
             assert!(failed.only_field("explanation"));
@@ -671,6 +705,19 @@ mod tests {
             "假设输入改变，pick(8,7) 返回 3。",
             "「pick(8,7) 返回 3」是错误的。",
             "pick(8,7) 返回 3 + 6。",
+            "pick(8,7) 的形参 x 为 8。",
+            "pick(8,8) 的形参 y 为 8。",
+            "pick(8,7) 的 if 条件为假。",
+            "pick(8,8) 的 if 条件为真。",
+            "pick(8,7) 的形参 z 为 7。",
+            "pick(8,7) 的形参 x 为 7 + 1。",
+            "pick(8,7) 的 if 条件为真？",
+            "pick(8,7) 在第 5 行的 if 条件为真。",
+            "pick(7,8) 的形参 x 为 8。",
+            "假设改变实现，pick(8,7) 的 if 条件为真。",
+            "pick(8,7) 的比较结果为真。",
+            "pick(8,7) 的形参 x 为 08。",
+            "other(8,7) 的形参 x 为 7。",
         ] {
             assert!(return_facts::calls::conflict(&m, ok).is_none(), "{ok}");
         }
