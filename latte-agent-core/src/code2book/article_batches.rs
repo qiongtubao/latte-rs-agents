@@ -1241,6 +1241,7 @@ impl Batch {
                         .notes
                         .iter()
                         .all(|row| self.lines.binary_search(&row.line).is_ok()));
+            let mut echoed = false;
             let mut seen = BTreeSet::new();
             for (index, Note { line, text }) in rows.notes.into_iter().enumerate() {
                 let m = &self.material;
@@ -1254,6 +1255,7 @@ impl Batch {
                         || self.notes.contains_key(&line)
                         || self.lines.binary_search(&line).is_err()
                     {
+                        echoed = true;
                         continue;
                     }
                     return Err(format!("第 {line} 行不在本批范围内").into());
@@ -1270,10 +1272,16 @@ impl Batch {
                 }
                 next.notes.insert(line, text);
             }
+            // Only accept omissions in a strict subset of the requested
+            // window. Mixed echoes could be a response to a different batch.
             if !pending.is_empty() {
-                return Err(format!("本批缺少行号 {}", json!(pending)).into());
+                if echoed || next.notes.len() == self.notes.len() {
+                    return Err(format!("本批缺少行号 {}", json!(pending)).into());
+                }
+                for line in pending {
+                    next.note_retry.insert(line, "缺少该行讲解".into());
+                }
             }
-            // Only a complete, unambiguous window can make partial progress.
             // Every continuation must freeze at least one new valid line.
             if !issues.is_empty() && next.notes.len() == self.notes.len() {
                 let message = issues.iter().map(|e| format!("{} {}", e.path, e.message))
@@ -1573,6 +1581,27 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let submit = |batch: &Batch, lines: Vec<usize>, text: &str| {
             batch.accept(&json!({"notes":lines.iter().map(|line| json!({"line":line,"text":text})).collect::<Vec<_>>()}).to_string())
         };
+        // A sparse response entirely inside the current window can make
+        // progress without opening the next window or losing accepted lines.
+        let Output::Next(sparse) = submit(&first, vec![46, 40, 42], "已通过的解释").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(first.pending(), (40..48).collect::<Vec<_>>());
+        assert_eq!(sparse.pending(), [41, 43, 44, 45, 47]);
+        assert!(sparse.retrying_notes());
+        assert_eq!(sparse.note_retry.keys().copied().collect::<Vec<_>>(), sparse.pending());
+        for invalid in [vec![], vec![40], vec![41, 41], vec![41, 48], vec![40, 41]] {
+            assert!(submit(&sparse, invalid, "不得覆盖").is_err());
+        }
+        let Output::Next(filled) = submit(&sparse, sparse.pending(), "补齐解释").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(filled.pending(), [48, 49]);
+        assert!(!filled.retrying_notes());
+        assert_eq!(filled.notes[&40], "已通过的解释");
+        assert_eq!(filled.notes[&41], "补齐解释");
         let mut seeded = (*first).clone();
         seeded.notes.insert(47, "由固定源码生成的讲解".into());
         assert_eq!(seeded.pending(), (40..47).collect::<Vec<_>>());

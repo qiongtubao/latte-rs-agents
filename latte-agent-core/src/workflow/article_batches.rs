@@ -446,13 +446,48 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn omitted_notes_resume_with_only_the_unverified_lines() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let vars = vars(10);
+        let start = |saved: &[BatchReceipt]| Writing::start(step, &vars, "writer", saved).unwrap();
+        let (mut writing, first) = start(&[]);
+        let mixed = notes(40..47).replacen("释放当前对象", "invalid", 1);
+        let Progress::Continue(0, mut receipt, retry) =
+            writing.advance(&mixed, step, &vars, "writer").unwrap()
+        else {
+            panic!()
+        };
+        let request = retry.split_once("本批 JSON 格式：").unwrap().1;
+        let rows: serde_json::Value = serde_json::from_str(request).unwrap();
+        let lines: Vec<_> = rows["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [40, 47]);
+        let (mut resumed, prompt) = start(std::slice::from_ref(&receipt));
+        assert_eq!(prompt, retry);
+        assert!(resumed.advance(&notes([41]), step, &vars, "writer").is_err());
+        let Progress::Continue(1, next, prompt) =
+            resumed.advance(&notes([40, 47]), step, &vars, "writer").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(start(&[receipt.clone(), next]).1, prompt);
+        receipt.response = notes(40..46);
+        assert_eq!(start(&[receipt]).1, first);
+    }
+
+    #[test]
     fn only_a_valid_matching_prefix_is_restored() {
         let wf = workflow();
         let step = &wf.steps[0];
         let vars = vars(10);
         let (mut writing, first) = Writing::start(step, &vars, "writer", &[]).unwrap();
         assert!(!first.contains("_write_inputs"));
-        for bad in [notes(40..47), notes(40..49), notes((40..48).chain([40]))] {
+        for bad in [notes([]), notes(40..49), notes((40..48).chain([40]))] {
             assert!(writing.batch.accept(&bad).is_err());
         }
         let mut saved = Vec::new();
