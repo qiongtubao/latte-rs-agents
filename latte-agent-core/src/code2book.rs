@@ -7073,7 +7073,7 @@ fn prepare_article(
 ) -> Result<(Material, Value, String, ArticlePolicy), String> {
     let (id, chapter, article) = article_ref(topic)?;
     let reference = format!("{id}/{chapter}/{article}");
-    let upstream = publication::check_upstream(cwd, id, book, article)?;
+    let (upstream, dependencies) = publication::check_upstream(cwd, id, book, article)?;
     let mut material = material(cwd, topic, book)?;
     if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
         material.experiment =
@@ -7198,7 +7198,7 @@ fn prepare_article(
     }
     let steps = format!("{:?}", workflow.steps);
     let policy = ARTICLE_RULES.full_policy(&steps, &facts)?;
-    let inputs = publication::write_inputs(cwd, id, book, article, &material, &policy)?;
+    let inputs = publication::input_digest(id, article, &material, &policy, &dependencies)?;
     let mut payload = json!(material);
     if let Some(coverage) = legacy {
         payload["coverage"] = json!(coverage);

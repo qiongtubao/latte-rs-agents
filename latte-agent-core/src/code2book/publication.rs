@@ -144,13 +144,21 @@ pub(super) fn verified_blocks(receipt: &Value) -> Result<bool, String> {
 }
 
 pub(super) fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: &Value) -> Result<(), String> {
-    let deps = dependencies(cwd, id, book, key)?;
+    check_dependency_seal(id, key, receipt, &dependencies(cwd, id, book, key)?)
+}
+
+fn check_dependency_seal(
+    id: &str,
+    key: &str,
+    receipt: &Value,
+    deps: &Dependencies,
+) -> Result<(), String> {
     // Block receipts were introduced after dependency seals. A missing seal
     // must not turn a damaged block receipt into an independent legacy page.
     if receipt.get("_review_seal").is_none() && deps.is_empty() && receipt.get("_blocks").is_none() {
         return Ok(());
     }
-    if receipt["_review_seal"] != seal(receipt, &deps)? {
+    if receipt["_review_seal"] != seal(receipt, deps)? {
         return Err(format!(
             "文章 {key} 的验收记录或上游版本已变化，请运行 /book-write --incremental {id}"
         ));
@@ -158,14 +166,51 @@ pub(super) fn check_seal(cwd: &Path, id: &str, book: &Book, key: &str, receipt: 
     Ok(())
 }
 
-// A single-article command can skip intermediate chapters. Walk just its
-// upstream closure under the same book lock. Export already visits every page.
+// Scoped to one read under the book lock. Hash the exact bytes that passed
+// validation. Never cache drafts or share results between publication attempts.
+#[derive(Default)]
+struct VerifiedPages(Dependencies);
+
+impl VerifiedPages {
+    fn dependencies(&self, article: &Article) -> Result<Dependencies, String> {
+        if legacy_check(article).is_some() {
+            return Ok(Dependencies::new());
+        }
+        article.writing_dependencies().iter().map(|key| {
+            let hash = self.0.get(key).ok_or_else(|| {
+                format!("文章 {} 的写作依赖 {key} 缺失或未排在本篇之前", article.key)
+            })?;
+            Ok((key.clone(), hash.clone()))
+        }).collect()
+    }
+
+    fn verify(
+        &mut self,
+        id: &str,
+        article: &Article,
+        input: &str,
+        material: &mut Material,
+        raw: &str,
+        purpose: Purpose,
+    ) -> Result<(Draft, String, bool), String> {
+        if self.0.contains_key(&article.key) {
+            return Err(format!("大纲中存在重复文章 {}", article.key));
+        }
+        let receipt: Value = decode(raw)?;
+        check_dependency_seal(id, &article.key, &receipt, &self.dependencies(article)?)?;
+        let (draft, digest) = read_review(input, material, raw, &receipt, purpose)?;
+        let signed = receipt["_approval_sha256"] == digest;
+        self.0.insert(article.key.clone(), sha256(raw.as_bytes()));
+        Ok((draft, digest, signed))
+    }
+}
+
 pub(super) fn check_upstream(
     cwd: &Path,
     id: &str,
     book: &Book,
     key: &str,
-) -> Result<article_contract::Upstream, String> {
+) -> Result<(article_contract::Upstream, Dependencies), String> {
     read_upstream(cwd, id, book, key, Purpose::Current)
 }
 
@@ -184,51 +229,67 @@ fn read_upstream(
     book: &Book,
     key: &str,
     purpose: Purpose,
-) -> Result<article_contract::Upstream, String> {
-    let index: BTreeMap<_, _> = chapters(book)
-        .flat_map(|chapter| {
-            chapter
-                .articles
-                .iter()
-                .map(move |a| (a.key.as_str(), (chapter.key.as_str(), a)))
-        })
-        .collect();
-    let mut upstream = article_contract::Upstream::default();
-    let direct = index.get(key).ok_or("找不到文章")?.1.writing_dependencies();
+) -> Result<(article_contract::Upstream, Dependencies), String> {
+    let mut index = BTreeMap::new();
+    for article in outline_articles(&book.outline) {
+        if index.insert(article.key.as_str(), article).is_some() {
+            return Err(format!("大纲中存在重复文章 {}", article.key));
+        }
+    }
+    let target = *index.get(key).ok_or("找不到文章")?;
+    let direct = target.writing_dependencies();
+    if direct.is_empty() || legacy_check(target).is_some() {
+        return Ok(Default::default());
+    }
     let mut pending = vec![key];
     let mut visited = HashSet::new();
+    let mut recap_order = Vec::new();
     while let Some(current) = pending.pop() {
         if !visited.insert(current) {
             continue;
         }
-        let &(chapter, article) = index
-            .get(current)
-            .ok_or_else(|| format!("缺少写作依赖 {current}"))?;
-        if current != key {
-            let topic = format!("{id}/{chapter}/{current}");
-            let raw = std::fs::read_to_string(cwd.join(published_draft(id, chapter, current)))
-                .map_err(|e| format!("文章 {key} 缺少上游验收稿 {current}：{e}，请运行 /book-write --incremental {id}"))?;
-            let receipt = decode::<Value>(&raw)?;
-            check_seal(cwd, id, book, current, &receipt)?;
-            let mut m = material(cwd, &topic, book)?;
-            let (draft, digest) = read_review(&topic, &mut m, &raw, purpose)?;
-            if direct.iter().any(|id| id == current) {
-                upstream.add(
-                    current,
-                    (receipt["_approval_sha256"] == digest).then_some(draft.recap),
-                )?;
-            }
+        let article = index.get(current).ok_or_else(|| format!("缺少写作依赖 {current}"))?;
+        if current != key && direct.iter().any(|id| id == current) {
+            recap_order.push(current);
         }
         if legacy_check(article).is_none() {
             pending.extend(article.writing_dependencies().iter().map(String::as_str));
         }
     }
-    Ok(upstream)
+
+    // The outline is topologically ordered. Visit only the requested closure,
+    // but allocate the bounded recap budget in the original traversal order.
+    let mut pages = VerifiedPages::default();
+    let mut recaps = BTreeMap::new();
+    'outline: for chapter in chapters(book) {
+        for article in &chapter.articles {
+            let current = article.key.as_str();
+            if current == key {
+                break 'outline;
+            }
+            if !visited.contains(current) {
+                continue;
+            }
+            let topic = format!("{id}/{}/{current}", chapter.key);
+            let raw = std::fs::read_to_string(cwd.join(published_draft(id, &chapter.key, current)))
+                .map_err(|e| format!("文章 {key} 缺少上游验收稿 {current}：{e}，请运行 /book-write --incremental {id}"))?;
+            let mut m = material(cwd, &topic, book)?;
+            let (draft, _, signed) = pages.verify(id, article, &topic, &mut m, &raw, purpose)?;
+            if signed && direct.iter().any(|id| id == current) {
+                recaps.insert(current, draft.recap);
+            }
+        }
+    }
+    let mut upstream = article_contract::Upstream::default();
+    for dep in recap_order {
+        upstream.add(dep, recaps.remove(dep))?;
+    }
+    Ok((upstream, pages.dependencies(target)?))
 }
 
-// Bind reuse to the writer/reviewer policy and the actual upstream receipts.
-// Reading prerequisites only supply titles (already captured in Material).
-pub(super) fn write_inputs(
+// Independent disk-based reference for verifying the single-pass digest.
+#[cfg(test)]
+fn write_inputs(
     cwd: &Path,
     id: &str,
     book: &Book,
@@ -240,7 +301,7 @@ pub(super) fn write_inputs(
     input_digest(id, key, m, policy, &dependencies)
 }
 
-fn input_digest(
+pub(super) fn input_digest(
     id: &str,
     key: &str,
     m: &Material,
@@ -476,11 +537,11 @@ pub(super) fn recover(cwd: &Path, id: &str, book: &Book) -> Result<(), String> {
     let pending: Pending =
         serde_json::from_slice(&raw).map_err(|e| format!("读取未完成发布失败：{e}"))?;
     let (_, _, key) = article_ref(&pending.topic)?;
-    read_upstream(cwd, id, book, key, Purpose::RecoverJournal)?;
-    check_seal(cwd, id, book, key, &pending.receipt)?;
+    let (_, deps) = read_upstream(cwd, id, book, key, Purpose::RecoverJournal)?;
+    check_dependency_seal(id, key, &pending.receipt, &deps)?;
     let mut m = material(cwd, &pending.topic, book)?;
     let (draft, signature) = read_review(
-        &pending.topic, &mut m, &encode(&pending.receipt)?, Purpose::RecoverJournal,
+        &pending.topic, &mut m, &encode(&pending.receipt)?, &pending.receipt, Purpose::RecoverJournal,
     )?;
     if pending.receipt["_approval_sha256"] != signature {
         return Err("未完成发布缺少验收摘要".into());
@@ -654,26 +715,27 @@ pub(super) fn approval(material: &Material, draft: &Draft) -> Result<String, Str
     Ok(sha256(compact(&(material, draft))?.as_bytes()))
 }
 
+#[cfg(test)]
 fn approved(input: &str, material: &mut Material, raw: &str) -> Result<(Draft, String), String> {
-    read_review(input, material, raw, Purpose::Current)
+    read_review(input, material, raw, &decode(raw)?, Purpose::Current)
 }
 
 fn read_review(
     input: &str,
     material: &mut Material,
     raw: &str,
+    saved: &Value,
     purpose: Purpose,
 ) -> Result<(Draft, String), String> {
-    let saved: Value = decode(raw)?;
     if let Some(locals) = saved["_blocks"].get("callee_locals") {
-        if saved.get("_approval_sha256").is_none() || !verified_blocks(&saved)? {
+        if saved.get("_approval_sha256").is_none() || !verified_blocks(saved)? {
             return Err(format!("{input} 的调用位置缺少有效验收记录"));
         }
         material.callee_locals = serde_json::from_value(locals.clone())
             .map_err(|e| format!("{input} 的调用位置格式错误：{e}"))?;
     }
     if let Some(steps) = saved["_blocks"].get("calculation_steps") {
-        if saved.get("_approval_sha256").is_none() || !verified_blocks(&saved)? {
+        if saved.get("_approval_sha256").is_none() || !verified_blocks(saved)? {
             return Err(format!("{input} 的计算步骤缺少有效验收记录"));
         }
         material.calculation_steps = serde_json::from_value(steps.clone())
@@ -696,7 +758,7 @@ fn read_review(
     {
         return Err(format!("{input} 的材料或正文与验收版本不符，请重新审阅"));
     }
-    article_blocks::check_receipts(&saved, &draft, material)?;
+    article_blocks::check_receipts(saved, &draft, material)?;
     match purpose {
         Purpose::Current => article_contract::check_submission(&draft, material),
         Purpose::RecoverJournal => check_fields(&draft, material).finish(),
@@ -806,6 +868,7 @@ impl Edition {
     fn assemble(cwd: &Path, id: &str, book: &Book) -> Result<Self, String> {
         goal_facts::validate_saved(cwd, book)?;
         let mut edition = Self::default();
+        let mut pages = VerifiedPages::default();
         for chapter in chapters(book) {
             for article in &chapter.articles {
                 let input = format!("{id}/{}/{}", chapter.key, article.key);
@@ -816,8 +879,9 @@ impl Edition {
                     &article.key,
                 )))
                 .map_err(|e| format!("文章 {input} 还没有可导出的审核稿：{e}"))?;
-                check_seal(cwd, id, book, &article.key, &decode(&raw)?)?;
-                let (draft, signature) = approved(&input, &mut material, &raw)?;
+                let (draft, signature, _) = pages.verify(
+                    id, article, &input, &mut material, &raw, Purpose::Current,
+                )?;
                 edition.articles.insert(input.clone(), signature);
                 let mut sources = Vec::new();
                 let mut source = |path: &str, start: usize, code: &[String]| {
@@ -1132,27 +1196,68 @@ mod tests {
         assert!(payload["local_call_context"].to_string().contains("unwrap_or"));
     }
 
-    #[test]
-    fn historical_review_can_recover_but_cannot_feed_a_new_edition() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path();
+    fn review_fixture(cwd: &Path, plan: &[(&str, &[&str])]) -> (Book, Draft) {
         git(cwd, &["init", "-q"]).unwrap();
         std::fs::write(cwd.join("a.c"), "int alloc(void) { return 64; }\n").unwrap();
         git(cwd, &["add", "a.c"]).unwrap();
         let rev = String::from_utf8(git(cwd, &["write-tree"]).unwrap()).unwrap();
-        let page = |key: &str, deps: Vec<&str>| json!({
+        let articles: Vec<_> = plan.iter().map(|(key, deps)| json!({
             "key":key, "title":"分配", "question":"返回多少？", "write_after":deps,
             "source":{"path":"a.c","symbol":"alloc","start":1,"end":1}
-        });
-        let mut book: Book = serde_json::from_value(json!({
+        })).collect();
+        let book: Book = serde_json::from_value(json!({
             "schema_version":SCHEMA,"revision":rev.trim(),"format":"both","review_sources":{},
             "outline":{"title":"分配","promise":"跟踪请求","parts":[{"title":"开始","goal":"运行",
-            "chapters":[{"key":"sample","title":"示例","goal":"复现","articles":[page("first",vec![])]}]}]}
+            "chapters":[{"key":"sample","title":"示例","goal":"复现","articles":articles}]}]}
         })).unwrap();
-        let topic = "book/sample/first";
-        let m = material(cwd, topic, &book).unwrap();
         let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
         draft.notes = BTreeMap::from([(1, "核对源码与返回的结果是否一致".into())]);
+        (book, draft)
+    }
+
+    #[test]
+    fn diamond_dependencies_use_only_current_verified_bytes_and_direct_recaps() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (mut book, draft) = review_fixture(cwd, &[
+            ("root", &[]), ("unrelated", &[]), ("left", &["root"]),
+            ("right", &["root"]), ("leaf", &["left","right"]),
+        ]);
+        let path = |key| published_draft("book", "sample", key);
+        for key in ["root", "left", "right"] {
+            let topic = format!("book/sample/{key}");
+            let m = material(cwd, &topic, &book).unwrap();
+            publish(cwd, "book", &book, "sample", key, &m, &draft, "test", None, "absent").unwrap();
+        }
+        let (upstream, hashes) = check_upstream(cwd, "book", &book, "leaf").unwrap();
+        assert_eq!(json!(upstream)["recaps"], json!({"left":draft.recap,"right":draft.recap}));
+        assert_eq!(hashes, dependencies(cwd, "book", &book, "leaf").unwrap());
+        assert_eq!(hashes.len(), 2);
+        // The root still decodes to the same draft, but the reviewed bytes
+        // changed. A subsequent pass must invalidate both direct consumers.
+        let root = cwd.join(path("root"));
+        let original = std::fs::read_to_string(&root).unwrap();
+        std::fs::write(&root, format!("{original}\n")).unwrap();
+        let error = check_upstream(cwd, "book", &book, "leaf").unwrap_err();
+        assert!(error.contains("left"), "{error}");
+        book.outline.parts[0].chapters[0].articles.swap(2, 3);
+        let error = check_upstream(cwd, "book", &book, "leaf").unwrap_err();
+        assert!(error.contains("right"), "{error}");
+        std::fs::write(&root, original).unwrap();
+        book.outline.parts[0].chapters[0].articles.swap(3, 4);
+        assert!(check_upstream(cwd, "book", &book, "leaf").is_err());
+    }
+
+    #[test]
+    fn historical_review_can_recover_but_cannot_feed_a_new_edition() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (mut book, mut draft) = review_fixture(cwd, &[("first", &[])]);
+        let mut child = book.outline.parts[0].chapters[0].articles[0].clone();
+        child.key = "child".into();
+        child.write_after = Some(vec!["first".into()]);
+        let topic = "book/sample/first";
+        let m = material(cwd, topic, &book).unwrap();
         draft.introduction = "上一章介绍了如何跟踪分配请求。".into();
         assert!(check_fields(&draft, &m).finish().is_ok());
         assert!(article_contract::check_submission(&draft, &m).unwrap_err().only_field("introduction"));
@@ -1169,7 +1274,7 @@ mod tests {
         recover(cwd, "book", &book).unwrap();
         assert!(!cwd.join(journal("book")).exists());
         let export = Edition::assemble(cwd, "book", &book).err().unwrap_or_default();
-        book.outline.parts[0].chapters[0].articles.push(serde_json::from_value(page("child", vec!["first"])).unwrap());
+        book.outline.parts[0].chapters[0].articles.push(child);
         let upstream = check_upstream(cwd, "book", &book, "child").err().unwrap_or_default();
         for error in [export, upstream] {
             assert!(error.contains(topic) && error.contains("introduction"), "{error}");
@@ -1273,7 +1378,7 @@ mod tests {
         leaf.key = "leaf".into();
         leaf.write_after = Some(vec!["child".into()]);
         book.outline.parts[0].chapters[0].articles.push(leaf);
-        let upstream = json!(check_upstream(cwd, "book", &book, "leaf").unwrap());
+        let upstream = json!(check_upstream(cwd, "book", &book, "leaf").unwrap().0);
         assert_eq!(upstream["recaps"], json!({"child":draft.recap}));
         assert_eq!(upstream["omitted"], json!([]));
         let base = article_base(cwd, "book", "sample", "alloc").unwrap();
@@ -1309,7 +1414,7 @@ mod tests {
                 .unwrap_err()
                 .contains("child")
         );
-        let updated = json!(check_upstream(cwd, "book", &book, "child").unwrap());
+        let updated = json!(check_upstream(cwd, "book", &book, "child").unwrap().0);
         assert_eq!(updated["recaps"]["alloc"], changed.recap);
         book.outline.parts[0].chapters[0].articles.pop();
         assert!(
