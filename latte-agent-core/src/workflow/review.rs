@@ -573,5 +573,12 @@ pub(crate) enum Decision {
 pub(crate) enum ChangeRequest {
     // Compatibility with earlier reviewers that quoted editable prose.
     Quote { quote: String, reason: String },
-    Slot { slot: String, reason: String },
+    Slot {
+        slot: String,
+        reason: String,
+        // Some providers append a null placeholder. Never discard a
+        // substantive note, an unknown field, or a second target.
+        #[serde(default, rename = "reason_note")]
+        _empty_note: (),
+    },
 }

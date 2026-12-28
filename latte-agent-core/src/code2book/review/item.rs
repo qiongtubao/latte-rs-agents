@@ -190,7 +190,7 @@ impl ReviewRound {
         let context = json!({"prerequisites":prior,"article":article});
         let slots = self.slots(key);
         let menu_fields = json!(slots.keys().collect::<Vec<_>>());
-        let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位名","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写列表中出现的名称。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。逐项报告，禁止用引文或字段路径代替槽位名"#;
+        let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位名","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写列表中出现的名称。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。每项只填 slot 和 reason。若上次 revise 格式有误，保留修订决定与全部问题，仅修复格式，不得改判 pass"#;
         let evidence = compact_evidence(
             vars.get("outline_evidence").map_or("{}", String::as_str),
             key,
@@ -327,7 +327,7 @@ impl ReviewRound {
         let mut issues = Vec::new();
         for change in changes {
             let (field, reason) = match change {
-                ChangeRequest::Slot { slot, reason } => {
+                ChangeRequest::Slot { slot, reason, .. } => {
                     // Older prompts displayed local field paths beside each slot.
                     // Accept only exact aliases from this article's writable menu.
                     let field = allowed.get(slot.as_str()).copied()
@@ -552,6 +552,16 @@ mod tests {
         assert_eq!(prior[0]["same_file_lines_shown_elsewhere"], json!([5]));
         assert_eq!(prior[1]["code"], json!(["5 run();"]));
         assert_eq!(prior[2]["code"], json!(["5 stop();", "6 run();"]));
+    }
+
+    #[test]
+    fn null_note_keeps_every_rejection_but_cannot_hide_new_fields() {
+        let wire = r#"{"decision":"revise","changes":[{"slot":"condition","reason":"主例","reason_note":null},{"slot":"contrast_observe","reason":"对照例","reason_note":null}]}"#;
+        let Decision::Revise { changes, .. } = parse_item_decision(wire).unwrap() else { panic!() };
+        assert_eq!(changes.len(), 2);
+        for bad in [r#""reason_note":"补充要求""#, r#""quote":null"#, r#""source":null"#] {
+            assert!(parse_item_decision(&wire.replace(r#""reason_note":null"#, bad)).is_err());
+        }
     }
 
     #[test]
