@@ -1,9 +1,13 @@
-//! Select a concrete input only when the approved prerequisite is a direct
-//! return from the C entry point. The comparison evaluator still has to
+//! Select a concrete input only when the approved prerequisite is a proven
+//! return chain from the C entry point. The comparison evaluator still has to
 //! prove the selected path and output independently.
 use super::*;
 
-pub(super) fn select(m: &Material, raw: &str) -> Option<(Vec<i64>, usize)> {
+pub(super) fn select(
+    book: &Book,
+    m: &Material,
+    raw: &str,
+) -> Option<(Vec<i64>, usize, Vec<String>)> {
     let plan = m.coverage.as_ref()?;
     if m.experiment.is_some()
         || plan.stages != ["state"]
@@ -23,63 +27,113 @@ pub(super) fn select(m: &Material, raw: &str) -> Option<(Vec<i64>, usize)> {
         return None;
     };
     let source: Source = serde_json::from_value(row["source"].clone()).ok()?;
-    if source.path != m.source_path || source.symbol != "main" || row["callee"] != m.symbol {
+    if source.path != m.source_path || row["callee"] != m.symbol {
         return None;
     }
     let tree = return_facts::parse_c(raw)?;
     let sites = symbols::index("c", raw).ok()?;
-    let owner = defining_site(&sites, &source)?;
-    if sites
-        .iter()
-        .any(|s| matches!(s.kind, Kind::Macro(_)) && (s.name == "main" || s.name == m.symbol))
-    {
-        return None;
+    let mut key = row["article"].as_str()?;
+    let mut target = m.symbol.as_str();
+    let mut via = Vec::new();
+    let mut maps: Vec<Vec<usize>> = Vec::new();
+    let mut seen = BTreeSet::from([target]);
+    loop {
+        let mut matches = outline_articles(&book.outline).filter(|a| a.key == key);
+        let article = matches.next()?;
+        let src = &article.source;
+        let name = src.symbol.as_str();
+        if matches.next().is_some()
+            || src.path != source.path
+            || !seen.insert(name)
+            || sites
+                .iter()
+                .any(|s| matches!(s.kind, Kind::Macro(_)) && (s.name == name || s.name == target))
+            || sites
+                .iter()
+                .filter(|s| s.kind == Kind::Definition && s.name == name)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let func = defining_site(&sites, src)?.syntax_node(&tree)?;
+        if func.parent()?.kind() != "translation_unit"
+            || func.has_error()
+            || &raw[func.child_by_field_name("type")?.byte_range()] != "int"
+            || func.child_by_field_name("declarator")?.kind() != "function_declarator"
+        {
+            return None;
+        }
+        let call = forwarding_call(func)?;
+        let callee = call.child_by_field_name("function")?;
+        let start = call.start_position().row + 1;
+        let end = call.end_position().row + 1;
+        if callee.kind() != "identifier"
+            || &raw[callee.byte_range()] != target
+            || start < src.start
+            || end > src.end
+            || (via.is_empty()
+                && (name != source.symbol || start != source.start || end != source.end))
+        {
+            return None;
+        }
+        let args = call.child_by_field_name("arguments")?;
+        if name == "main" {
+            let params = func
+                .child_by_field_name("declarator")?
+                .child_by_field_name("parameters")?;
+            if !matches!(
+                raw[params.byte_range()].trim_matches(['(', ')']).trim(),
+                "" | "void"
+            ) {
+                return None;
+            }
+            let args = &raw[args.byte_range()];
+            let mut values = article_contract::primary_call::arguments(args.strip_prefix('(')?)?;
+            if !args.ends_with(')') || args.matches(')').count() != 1 {
+                return None;
+            }
+            // Walk from main back down to the lesson, inverting traversal order.
+            for map in maps.iter().rev() {
+                if values.len() != map.len() {
+                    return None;
+                }
+                values = map.iter().map(|&i| values[i]).collect();
+            }
+            return call_facts::compatible_example(m, &values).then_some((values, start, via));
+        }
+        let [prior] = article.writing_dependencies() else {
+            return None;
+        };
+        if via.len() >= MAX_FORWARDERS {
+            return None;
+        }
+        let names = integer_function(raw, func)?;
+        let mut map = Vec::new();
+        for arg in children(args)? {
+            let id = plain(arg)?;
+            if id.kind() != "identifier" {
+                return None;
+            }
+            let param = &raw[id.byte_range()];
+            let i = names.iter().position(|n| n == param)?;
+            if map.contains(&i)
+                || sites
+                    .iter()
+                    .any(|s| matches!(s.kind, Kind::Macro(_)) && s.name == param)
+            {
+                return None;
+            }
+            map.push(i);
+        }
+        if map.len() != names.len() {
+            return None;
+        }
+        maps.push(map);
+        via.push(name.to_owned());
+        target = name;
+        key = prior;
     }
-    let main = owner.syntax_node(&tree)?;
-    if main.parent()?.kind() != "translation_unit"
-        || main.has_error()
-        || &raw[main.child_by_field_name("type")?.byte_range()] != "int"
-        || main.child_by_field_name("declarator")?.kind() != "function_declarator"
-    {
-        return None;
-    }
-    let params = main
-        .child_by_field_name("declarator")?
-        .child_by_field_name("parameters")?;
-    if !matches!(
-        raw[params.byte_range()].trim_matches(['(', ')']).trim(),
-        "" | "void"
-    ) {
-        return None;
-    }
-    let statements = children(main.child_by_field_name("body")?)?;
-    let [stmt] = statements.as_slice() else {
-        return None;
-    };
-    if stmt.kind() != "return_statement" {
-        return None;
-    }
-    let expressions = children(*stmt)?;
-    let [expr] = expressions.as_slice() else {
-        return None;
-    };
-    let call = plain(*expr)?;
-    if call.kind() != "call_expression"
-        || call.start_position().row + 1 != source.start
-        || call.end_position().row + 1 != source.end
-        || &raw[call.child_by_field_name("function")?.byte_range()] != m.symbol
-    {
-        return None;
-    }
-    let args = &raw[call.child_by_field_name("arguments")?.byte_range()];
-    let values = article_contract::primary_call::arguments(args.strip_prefix('(')?)?;
-    if !args.ends_with(')')
-        || args.matches(')').count() != 1
-        || !call_facts::compatible_example(m, &values)
-    {
-        return None;
-    }
-    Some((values, source.start))
 }
 
 // Old approvals contain free-form examples. Do not compare their wording to
@@ -120,7 +174,7 @@ impl Prediction {
             }
             if claimed != self.result {
                 return Some(format!(
-                    "第 {line} 行直接返回 {} 的结果，按第 {} 行应返回 {}",
+                    "第 {line} 行的入口调用最终返回 {} 的结果，按第 {} 行应返回 {}",
                     self.call, self.return_line, self.result
                 ));
             }
@@ -154,6 +208,55 @@ mod tests {
             {"key":"test","title":"比较","question":"如何比较","source":{"path":"test.c","symbol":"fits","start":1,"end":1}}
         ]}]}]}})).unwrap();
         (dir, book)
+    }
+
+    #[test]
+    fn permutes_arguments_only_through_approved_transparent_returns() {
+        let (dir, mut book) = fixture();
+        let raw = RAW
+            .replace(
+                "int main",
+                "int relay(int n,int cap) {\n return route(cap, n);\n}\nint main",
+            )
+            .replace("route(5, 6)", "relay(6, 5)");
+        let cwd = dir.path();
+        std::fs::write(cwd.join("app.c"), &raw).unwrap();
+        git(cwd, &["add", "app.c"]).unwrap();
+        book.revision = String::from_utf8(git(cwd, &["write-tree"]).unwrap())
+            .unwrap()
+            .trim()
+            .into();
+        let articles = &mut book.outline.parts[0].chapters[0].articles;
+        articles[0].source.start = 11;
+        articles[0].source.end = 13;
+        articles[1].write_after = Some(vec!["relay".into()]);
+        articles.insert(1,serde_json::from_value(json!({"key":"relay","title":"转交请求","question":"如何传参","source":{"path":"app.c","symbol":"relay","start":8,"end":10},"write_after":["entry"]})).unwrap());
+        std::fs::write(cwd.join("app.c"), raw.replace("6, 5", "5, 6")).unwrap();
+        let m = material(cwd, "book/sample/route", &book).unwrap();
+        let proof = m.branch_prediction.as_ref().unwrap();
+        let (input, result, reason) = proof.fields();
+        assert!(
+            input.contains("route(5, 6)")
+                && result.contains("返回 3")
+                && result.contains("经 relay")
+        );
+        let mut valid = article_repair::Failure::default();
+        check_example(&m, &input, &result, &reason, &mut valid);
+        assert!(valid.finish().is_ok());
+        assert_eq!(
+            select(&book, &m, &raw.replace("6, 5", "5, 6")),
+            Some((vec![6, 5], 12, vec!["relay".into()]))
+        );
+        for changed in [
+            "route(n,n)",
+            "route(cap+1,n)",
+            "!route(cap,n)",
+            "route(cap,n)+1",
+        ] {
+            assert!(select(&book, &m, &raw.replace("route(cap, n)", changed)).is_none());
+        }
+        book.outline.parts[0].chapters[0].articles[1].write_after = Some(vec!["relay".into()]);
+        assert!(select(&book, &m, &raw).is_none());
     }
 
     #[test]
@@ -203,7 +306,7 @@ mod tests {
     fn never_guess_a_call_or_override_competing_inputs() {
         let (dir, book) = fixture();
         let mut m = material(dir.path(), "book/sample/route", &book).unwrap();
-        assert_eq!(select(&m, RAW), Some((vec![5, 6], 9)));
+        assert_eq!(select(&book, &m, RAW), Some((vec![5, 6], 9, vec![])));
         for replacement in [
             "return route(05, 6);",
             "return route(5+1, 6);",
@@ -212,17 +315,17 @@ mod tests {
             "return route(5,6)+1;",
         ] {
             assert_eq!(
-                select(&m, &RAW.replace("return route(5, 6);", replacement)),
+                select(&book, &m, &RAW.replace("return route(5, 6);", replacement)),
                 None
             );
         }
         m.title = "另看 route(1,2)".into();
-        assert!(select(&m, RAW).is_none());
+        assert!(select(&book, &m, RAW).is_none());
         m.title = "条件".into();
         m.coverage.as_mut().unwrap().condition = "n > cap".into();
-        assert!(select(&m, RAW).is_none());
+        assert!(select(&book, &m, RAW).is_none());
         m.coverage.as_mut().unwrap().condition = "选择 n 小于 cap 的输入".into();
-        assert!(select(&m, RAW).is_none());
+        assert!(select(&book, &m, RAW).is_none());
         m.coverage.as_mut().unwrap().condition = "进入函数".into();
         let rows = m
             .prerequisite_calls
@@ -231,6 +334,6 @@ mod tests {
             .as_array_mut()
             .unwrap();
         rows.push(rows[0].clone());
-        assert!(select(&m, RAW).is_none());
+        assert!(select(&book, &m, RAW).is_none());
     }
 }

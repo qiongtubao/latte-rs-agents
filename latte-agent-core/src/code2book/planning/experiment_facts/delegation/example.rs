@@ -75,6 +75,8 @@ pub(in crate::code2book) struct Prediction {
     call: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::code2book) entry_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entry_via: Vec<String>,
     parameters: BTreeMap<String, i64>,
     comparison: String,
     comparison_site: String,
@@ -208,11 +210,11 @@ impl Prediction {
         m: &Material,
         raw: &str,
     ) -> Option<Self> {
-        let (args, entry_line) = match article_contract::primary_call::derive(m) {
-            Some(call) => (call.arguments, None),
+        let (args, entry_line, entry_via) = match article_contract::primary_call::derive(m) {
+            Some(call) => (call.arguments, None, Vec::new()),
             None => {
-                let (args, line) = entry::select(m, raw)?;
-                (args, Some(line))
+                let (args, line, via) = entry::select(book, m, raw)?;
+                (args, Some(line), via)
             }
         };
         let src = &article.source;
@@ -250,6 +252,7 @@ impl Prediction {
             Some((target.clone(), code, node))
         })?;
         prediction.entry_line = entry_line;
+        prediction.entry_via = entry_via;
         Some(prediction)
     }
 
@@ -291,6 +294,7 @@ impl Prediction {
         Some(Self {
             call: invocation(&src.symbol, args),
             entry_line: None,
+            entry_via: Vec::new(),
             contrast: shape.contrast(&g, args, taken),
             parameters,
             comparison: format!("{a} {} {b}", g.op),
@@ -398,7 +402,12 @@ impl Prediction {
         let operation = if self.negated { "取反后的" } else { "" };
         (
             format!("调用 {}，其中 {bindings}", self.call),
-            if self.entry_line.is_some() {
+            if !self.entry_via.is_empty() {
+                format!(
+                    "{} 返回 {}，该值经 {} 原样返回给 main。",
+                    self.call, self.result, self.entry_via.join(" → ")
+                )
+            } else if self.entry_line.is_some() {
                 format!("{} 返回 {}，main 直接返回同一个值。", self.call, self.result)
             } else {
                 format!("{} 返回 {}", self.call, self.result)
