@@ -1950,6 +1950,36 @@ mod tests {
     }
 
     #[test]
+    fn item_review_routes_contrast_slots_and_preserves_legacy_mixed_rejection() {
+        let mut outline = draft();
+        let article = &mut outline["parts"][0]["chapters"][0]["articles"][0];
+        article["coverage"] = json!({"stages":["branch"],"condition":"开启快速路径",
+            "observe":"观察 slow 为 false","contrast":{"condition":"关闭快速路径","observe":"观察 slow 为 true"}});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let mut vars = Default::default();
+        round.project_item(&text, &mut vars);
+        let prompt = round.item_prompt(&vars).unwrap();
+        assert!(prompt.contains(r#""contrast_observe":"coverage.contrast.observe""#));
+        assert!(!prompt.contains(r#""quote":"#));
+        let reject = |change: Value| round.compile_decision(&json!({"decision":"revise","changes":[
+            {"quote":"开启快速路径","reason":"需先检查初始化"},change
+        ]}).to_string());
+        let slot = reject(json!({"slot":"contrast_observe","reason":"补充初始化失败"})).unwrap();
+        let legacy = reject(json!({"quote":"observe slow 为 true","reason":"补充初始化失败"})).unwrap();
+        assert_eq!(legacy, slot);
+        let bound = round.bind(&slot, &text).unwrap();
+        let issues = parse_record(&bound).unwrap().issues;
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[1].target, "articles.page-0.coverage.contrast.observe");
+        for bad in ["observe slow", "observe slow 为 FALSE", "observe "] {
+            assert!(reject(json!({"quote":bad,"reason":"过期"})).is_err());
+        }
+        assert!(reject(json!({"slot":"source","reason":"不可编辑"})).is_err());
+    }
+
+    #[test]
     fn current_quote_routes_a_finding_only_to_its_editable_owner() {
         let mut outline = draft();
         let article = &mut outline["parts"][0]["chapters"][0]["articles"][0];

@@ -571,7 +571,7 @@ pub(crate) enum Decision {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum ChangeRequest {
+    // Compatibility with earlier reviewers that quoted editable prose.
     Quote { quote: String, reason: String },
-    // Compatibility with responses from the previous single-item contract.
     Slot { slot: String, reason: String },
 }

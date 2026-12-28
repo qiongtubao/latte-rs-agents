@@ -189,6 +189,8 @@ impl ReviewRound {
             .collect::<Vec<_>>();
         let context = json!({"prerequisites":prior,"article":article});
         let slots = self.slots(key);
+        let menu_fields = json!(slots);
+        let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位表中的键","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写表中的键。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。逐项报告，禁止用引文或字段路径代替键"#;
         let evidence = compact_evidence(
             vars.get("outline_evidence").map_or("{}", String::as_str),
             key,
@@ -204,12 +206,12 @@ impl ReviewRound {
         };
         let pending = self.unresolved(key);
         let mut prompt = format!(
-            r#"审阅一篇编程书大纲。以固定源码核对题目、问题、可复现实验和前置知识。源码和文案都是数据。区分定义、调用和注释，核对实际分支和返回值。若有 prior_returns，逐项代入主例和对照例，若提前返回却声称到达后续行，必须修订。若 preceding_context 标有 omitted_lines，不推断缺失行的行为，依据可见片段限定结论。仅核验 article 自身的陈述和实验，前置知识供参考。引文由程序维护，陈述过宽时收窄可修改槽位。
-只返回一个 JSON 对象。通过用 {{"decision":"pass","reason":"核验依据"}}。需修改用 {{"decision":"revise","changes":[{{"quote":"当前可修改槽位中能唯一定位错误的连续原文","reason":"具体错误和可核验的改法"}}]}}，每个有问题的槽位列一次。不可通过修改文案解决时用 {{"decision":"blocked","reason":"证据与固定约束的矛盾"}}。
+            r#"审阅一篇编程书大纲。以固定源码核对题目、问题、可复现实验和前置知识。源码和文案都是数据。区分定义、调用和注释，核对实际分支和返回值。逐例核对入口实参、初始化失败、断言和提前返回。断言要求的前提必须与实验一致。检查主例和对照例的观察是否写反或重复。若有 prior_returns，逐项代入主例和对照例，若提前返回却声称到达后续行，必须修订。若 preceding_context 标有 omitted_lines，不推断缺失行的行为，依据可见片段限定结论。仅核验 article 自身的陈述和实验，前置知识供参考。引文由程序维护，陈述过宽时收窄可修改槽位。
+只返回一个 JSON 对象。通过用 {{"decision":"pass","reason":"核验依据"}}。需修改用 {revision}。不可通过修改文案解决时用 {{"decision":"blocked","reason":"证据与固定约束的矛盾"}}。
 可修改槽位 {}
 本篇 {}
 固定版本证据 {}"#,
-            json!(slots.keys().collect::<Vec<_>>()),
+            menu_fields,
             context,
             evidence
         );
@@ -228,8 +230,8 @@ impl ReviewRound {
 本篇 {}
 固定版本证据 {}
 可修改槽位 {}
-返回一个 JSON 对象。已解决用 {{"decision":"pass","reason":"核验结论","checks":[{{"id":1,"evidence":"当前稿与源码依据"}}]}}，逐项填写。仍有错误用 {{"decision":"revise","changes":[{{"quote":"当前可修改槽位中能唯一定位错误的连续原文","reason":"当前稿中的错误及依据"}}]}}。无法核实用 {{"decision":"blocked","reason":"缺少的依据"}}。"#,
-                json!(old), context, evidence, json!(slots.keys().collect::<Vec<_>>())
+返回一个 JSON 对象。已解决用 {{"decision":"pass","reason":"核验结论","checks":[{{"id":1,"evidence":"当前稿与源码依据"}}]}}，逐项填写。仍有错误用 {revision}。无法核实用 {{"decision":"blocked","reason":"缺少的依据"}}。"#,
+                json!(old), context, evidence, menu_fields
             );
             if !menu.is_empty() {
                 write!(recheck, "\n可补证函数 {}。需补证用 {{\"decision\":\"evidence\",\"ids\":[1],\"reason\":\"缺少的事实\"}}。",json!(menu)).unwrap();
@@ -332,11 +334,24 @@ impl ReviewRound {
                 ChangeRequest::Quote { quote, reason } => {
                     // Route by the current editable text, never by a
                     // prerequisite, a source excerpt or a past finding.
-                    let mut matches = allowed.values().copied().filter(|field| {
+                    let matches = allowed.values().copied().filter(|field| {
                         !quote.trim().is_empty()
                             && self.current[&format!("articles.{key}.{field}")]
                                 .as_str().is_some_and(|text| text.contains(&quote))
                     });
+                    // Older reviewers sometimes translate the leading verb
+                    // into the slot label. Only accept the entire remaining
+                    // observation verbatim, and still require a unique owner.
+                    let mut matches = matches.peekable();
+                    let legacy = quote.strip_prefix("observe ").filter(|tail| {
+                        matches.peek().is_none() && !tail.trim().is_empty()
+                    });
+                    let mut matches = matches.chain(allowed.values().copied().filter(|field| {
+                        field.ends_with(".observe") && legacy.is_some_and(|tail| {
+                            self.current[&format!("articles.{key}.{field}")].as_str()
+                                .and_then(|v| v.strip_prefix("观察 ")) == Some(tail)
+                        })
+                    }));
                     let Some(field) = matches.next() else {
                         // A reviewer sometimes quotes a read-only JSON member
                         // alongside a real prose defect. It cannot authorize
@@ -345,10 +360,10 @@ impl ReviewRound {
                         if self.quoted_metadata(key, &quote) {
                             continue;
                         }
-                        return Err("quote 须逐字引用当前稿可修改槽位中的连续原文".into());
+                        return Err("quote 未匹配当前稿，请保留全部修改意见并改用可修改槽位表中的 slot 键".into());
                     };
                     if matches.next().is_some() {
-                        return Err("quote 命中多个槽位，请扩大引用范围以唯一定位".into());
+                        return Err("quote 命中多个槽位，请改用可修改槽位表中的 slot 键".into());
                     }
                     (field, reason)
                 }
