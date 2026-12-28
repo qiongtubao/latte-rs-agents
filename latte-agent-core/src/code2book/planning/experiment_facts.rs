@@ -1,5 +1,6 @@
 //! Narrow contradictions in editable experiment prose. Never infer a
 //! control-flow edge from a word match or a partial lesson excerpt.
+mod assert_inputs;
 mod delegation;
 pub(in crate::code2book) use delegation::{Prediction, MAX_FORWARDERS, forwards_at};
 use super::*;
@@ -69,6 +70,19 @@ fn function_text(raw: &str, span: &Definition) -> Option<String> {
     )
 }
 
+// A copied control experiment can differ only by a leading line locator.
+// Do not discard numbers inside the actual result or infer semantic similarity.
+fn repeats_control(observe: &str, other: &Contrast) -> bool {
+    static LOCATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(核对|观察|验证)\s*第\s*[0-9]+\s*行(?:[与和、]第\s*[0-9]+\s*行)*").unwrap()
+    });
+    let Some(rest) = observe.trim().strip_prefix(other.condition.trim()) else { return false };
+    let result = rest.trim_start_matches(['，', ',', '。', '；', ';', ' ']);
+    let expected = other.observe.trim();
+    !other.condition.trim().is_empty() && !expected.is_empty() && rest != result
+        && (result == expected || LOCATOR.replace(result, "$1") == expected)
+}
+
 pub(super) fn check(
     lines: &mut ReferenceLines<'_>,
     survey: &Survey,
@@ -85,7 +99,19 @@ pub(super) fn check(
     } else {
         (&coverage.condition, &coverage.observe)
     };
+    if field == "coverage.observe" {
+        if let Some(other) = coverage.contrast.as_ref() {
+            if condition.trim() != other.condition.trim() && repeats_control(observe, other) {
+                return Some("主例的观察完整复述了对照条件和对照结果，请只写主例条件下实际执行的操作与返回值".into());
+            }
+        }
+    }
     let c = graph_language(&source.path).ok()? == "c";
+    if c && field.ends_with(".condition") {
+        if let Some(reason) = assert_inputs::check(lines, survey, source, condition, observe) {
+            return Some(reason);
+        }
+    }
     if c && field.ends_with(".observe") {
         if let Some(reason) = delegation::pinned(lines, survey, definitions, article, text) {
             return Some(reason);
@@ -303,6 +329,21 @@ fn may_change_input(n: tree_sitter::Node<'_>, code: &str, var: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copied_control_must_include_both_setup_and_outcome() {
+        let other: Contrast = serde_json::from_value(json!({
+            "condition":"已初始化后调用入口", "observe":"核对两个分支均不成立"
+        })).unwrap();
+        for duplicate in ["已初始化后调用入口，核对两个分支均不成立",
+            "已初始化后调用入口，核对第 260 行与第 265 行两个分支均不成立"] {
+            assert!(repeats_control(duplicate, &other));
+        }
+        for distinct in ["核对两个分支均不成立", "已初始化后调用入口，核对第 260 行返回 1",
+            "已初始化后调用入口，核对两个分支均不成立，随后返回 0"] {
+            assert!(!repeats_control(distinct, &other));
+        }
+    }
+
     #[test]
     #[ignore = "requires LATTE_SURVEY_REPO and LATTE_SURVEY_BOOK"]
     fn inspect_saved_experiments() {
