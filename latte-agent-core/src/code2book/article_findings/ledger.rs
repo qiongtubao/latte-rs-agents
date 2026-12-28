@@ -693,6 +693,18 @@ mod tests {
         let review = |citation: &str, impact: &str, advice: &str| {
             format!("VERDICT: REJECT\nTARGETS: [\"answer\"]\nanswer：[GAP]「{citation}」影响：{impact}。建议：{advice}")
         };
+        let mut lines = Ledger::default();
+        let both = bind(&format!("{a},{b}"));
+        lines.reject_with_material(&m, &draft, &review(&bind(&a), "未引用第 42 行", "标明位置"));
+        let line_id = lines.entries[0].id.clone();
+        lines.reject_with_material(&m, &draft, &review(&both, "遗漏了第42行", "补行号"));
+        assert_eq!(lines.entries.len(), 1);
+        assert_eq!(lines.entries[0].id, line_id);
+        for impact in ["未引用第 43 行", "未引用第 42 行，也未解释条件"] {
+            lines.reject_with_material(&m, &draft, &review(&both, impact, "补充说明"));
+        }
+        assert_eq!(lines.entries.len(), 3);
+
         let first = review(&bind(&format!("{a},{b}")), "缺少提前返回条件", "解释条件");
         let second = review(
             &bind(&format!("{b},{a}")),

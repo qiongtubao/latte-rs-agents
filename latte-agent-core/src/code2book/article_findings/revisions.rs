@@ -215,21 +215,50 @@ pub(super) fn required_line(m: &Value, item: &Finding) -> Result<Option<LineRefe
     if !(citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX)) {
         return Ok(None);
     }
-    let line = number.parse::<u64>().map_err(|_| ())?;
     let locations = proofs(m, &item.target, citation).ok_or(())?;
-    let mut matching = locations.into_iter().filter_map(|proof| match proof {
-        Proof::Line(path, n) if n == line => Some(path),
-        _ => None,
-    });
-    let path = matching.next().ok_or(())?;
-    if matching.next().is_some() {
+    let Proof::Line(path, line) = select_line(locations, number).ok_or(())? else {
         return Err(());
-    }
+    };
     Ok(Some(LineReference {
         unambiguous: source_span::unique_path_at(m, &item.target, &path, line),
         path,
         number: line.to_string(),
     }))
+}
+
+fn select_line(locations: BTreeSet<Proof>, number: &str) -> Option<Proof> {
+    let line = number.parse::<u64>().ok()?;
+    let mut matching = locations
+        .into_iter()
+        .filter(|proof| matches!(proof, Proof::Line(_, n) if *n == line));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+// Only a standalone location request has a single deterministic obligation.
+// Preserve the full evidence and wording for compound objections.
+fn standalone_line(impact: &str) -> Option<&str> {
+    if impact.contains(['，', ',', '。', '；', ';']) {
+        return None;
+    }
+    review::omitted_line(impact)
+}
+
+fn review_proofs(m: &Value, target: &str, reason: &str) -> Option<BTreeSet<Proof>> {
+    let citation = anchor(reason)?;
+    let locations = proofs(m, target, citation)?;
+    if reason.starts_with("[GAP]「")
+        && (citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX))
+    {
+        if let Some(number) = reason
+            .split_once("」影响：")
+            .and_then(|(_, detail)| detail.split_once("。建议："))
+            .and_then(|(impact, _)| standalone_line(impact))
+        {
+            return Some(BTreeSet::from([select_line(locations, number)?]));
+        }
+    }
+    Some(locations)
 }
 
 // A GAP has no rejected quotation. The impact identifies the omission;
@@ -252,6 +281,10 @@ pub(super) fn finding_key(m: &Value, draft: &Value, item: &Finding) -> Option<St
             let site = bound_literal(m, &item.target, citation, kind)?;
             return Some(json!(["literal-v1", m["revision"], item.target, kind, site.text(), locations]).to_string());
         }
+        if let Some(number) = standalone_line(impact) {
+            let line = select_line(locations, number)?;
+            return Some(json!(["line-v1", m["revision"], item.target, line]).to_string());
+        }
         let impact = impact.split_whitespace().collect::<Vec<_>>().join(" ");
         return Some(json!(["gap-v1", m["revision"], item.target, impact, locations]).to_string());
     }
@@ -269,12 +302,12 @@ pub(super) fn finding_key(m: &Value, draft: &Value, item: &Finding) -> Option<St
 
 fn new_evidence(ledger: &ledger::Ledger, m: &Value, current: &Value, item: &Finding) -> bool {
     if let Some(citation) = anchor(&item.reason) {
-        if let Some(mut new) = proofs(m, &item.target, citation) {
+        if let Some(mut new) = review_proofs(m, &item.target, &item.reason) {
             if !evidence::supported(item, m, current) {
                 return false;
             }
-            for old in ledger.reasons(&item.target).filter_map(anchor) {
-                if let Some(prior) = proofs(m, &item.target, old) {
+            for old in ledger.reasons(&item.target) {
+                if let Some(prior) = review_proofs(m, &item.target, old) {
                     new.retain(|key| !prior.contains(key));
                     if new.is_empty() {
                         return false;
@@ -293,8 +326,16 @@ fn new_evidence(ledger: &ledger::Ledger, m: &Value, current: &Value, item: &Find
         .reason
         .split_once("影响：")
         .map_or(item.reason.as_str(), |(text, _)| text);
-    let mut quotes = quotes(columns);
-    quotes.any(|s| {
+    // A FACT's first quote is the disputed prose. It cannot independently
+    // reopen the field when the source column is invalid or already known.
+    let fact = item.reason.starts_with("[FACT]");
+    if fact && !evidence::supported(item, m, current) {
+        return false;
+    }
+    quotes(columns).enumerate().any(|(index, s)| {
+        if fact && index != 1 {
+            return false;
+        }
         if ledger.cited(&item.target, s) {
             return false;
         }
@@ -382,6 +423,17 @@ mod tests {
         let blocked = |h: &ledger::Ledger, raw: &str| {
             unsupported_reopens(h, &m, &draft, raw, &disputed).contains("answer")
         };
+        let omission = |citation: &str, impact: &str| {
+            reject("answer", &format!("[GAP]「{citation}」影响：{impact}。建议：标明位置。"))
+        };
+        let mut lines = ledger::Ledger::default();
+        lines.reject_with_material(&m, &draft, &omission(&bind(&a), "未引用第 42 行"));
+        let wider = omission(&span, "漏掉了第 42 行");
+        assert!(blocked(&lines, &wider));
+        lines.reject_with_material(&m, &draft, &wider);
+        assert_eq!(lines.reasons("answer").count(), 2);
+        assert!(!blocked(&lines, &omission(&bind(&b), "未引用第 43 行")));
+        assert!(blocked(&lines, &omission(&bind(&b), "未引用第 42 行")));
         assert!(blocked(&history, &gap(&bind(&a))));
         assert!(!blocked(&history, &gap(&bind(&b))));
         assert!(!blocked(&history, &gap(&span)));
@@ -394,6 +446,13 @@ mod tests {
         };
         assert!(blocked(&history, &fact("已经删除的原文")));
         assert!(!blocked(&history, &fact("根据当前分支判断是否提前返回")));
+        for citation in ["other.c:43:free(x);", "不存在的源码内容", "if (x) return;"] {
+            let raw = reject(
+                "answer",
+                &format!("[FACT]「根据当前分支判断是否提前返回」「{citation}」影响：条件错误"),
+            );
+            assert!(blocked(&history, &raw), "{citation}");
+        }
         history.reject(&draft, &gap(&bind(&b)));
         assert!(blocked(&history, &gap(&bind(&format!("{b},{a}")))));
         assert!(blocked(&history, &gap(&span)));
