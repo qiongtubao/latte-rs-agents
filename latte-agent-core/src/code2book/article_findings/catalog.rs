@@ -444,6 +444,15 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
     }
     let mut result = json!({});
     if !common.is_empty() {
+        let sites = literal::sites(m);
+        for (id, label) in &common {
+            let Some(line) = label.strip_prefix("code:L").and_then(|s| s.parse().ok()) else { continue };
+            for kind in [literal::CALL, literal::RETURN] {
+                if let Some(site) = sites.get(&(line, kind)) {
+                    result["literal_gaps"][id][kind] = json!(site.text());
+                }
+            }
+        }
         result["common"] = json!(common);
     }
     if !by_target.is_empty() {

@@ -29,7 +29,7 @@ struct Entry {
     #[serde(skip)]
     sentences: BTreeSet<String>,
     #[serde(skip)]
-    required_line: Option<revisions::LineReference>,
+    requirement: Option<revisions::Requirement>,
 }
 
 impl Entry {
@@ -37,8 +37,8 @@ impl Entry {
         self.key.is_some() && self.reason.starts_with("[GAP]")
     }
 
-    fn missing_line(&self, value: &Value) -> bool {
-        self.required_line
+    fn missing_evidence(&self, value: &Value) -> bool {
+        self.requirement
             .as_ref()
             .is_some_and(|line| !line.present(value))
     }
@@ -171,8 +171,10 @@ impl Ledger {
                     "请保留一次固定源码推演并补充缺失的解释"
                 } else if entry.gap() && value.is_string() && entry.rejected(value) {
                     MISSING
-                } else if entry.missing_line(value) {
-                    "缺失审阅指出的源码行号，请在本字段引用对应行，跨文件重号时请写路径:行号"
+                } else if let Some(missing) =
+                    entry.requirement.as_ref().filter(|r| !r.present(value))
+                {
+                    missing.message()
                 } else if entry.retained_sentence(value) {
                     RETAINED
                 } else {
@@ -189,7 +191,7 @@ impl Ledger {
             let value = article_repair::field(draft, &entry.target);
             entry.status = if (entry.target == "explanation" && outside)
                 || missing_trace(self.branch_trace.as_deref(), entry, value)
-                || entry.missing_line(value)
+                || entry.missing_evidence(value)
                 || entry.rejected(value)
                 || entry.retained_sentence(value)
             {
@@ -284,14 +286,14 @@ impl Ledger {
                 old.sentences.extend(sentence);
                 old.status = Status::Open;
             } else {
-                let required_line =
+                let requirement =
                     if gap && article_repair::field(draft, &finding.target).is_string() {
-                        revisions::required_line(material, &finding).ok().flatten()
+                        revisions::requirement(material, &finding).ok().flatten()
                     } else {
                         None
                     };
                 self.entries.push(Entry {
-                    required_line,
+                    requirement,
                     id: unique
                         .map(|k| publication::sha256(k.as_bytes())[..16].to_owned())
                         .unwrap_or_else(|| finding.id()),
@@ -414,6 +416,114 @@ mod tests {
             assert!(evidence::supported(&item, &m, &draft));
             assert!(revisions::required_line(&m, &item).unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn literal_gaps_bind_only_the_selected_call_arguments_and_return() {
+        use article_repair::{Repair, ReviewBaseline};
+        let cwd = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut m: Value = decode(&vars["material"]).unwrap();
+        m["code"] = json!([
+            "int alloc(int x, int y) {",
+            "    emit(x, y);",
+            "    return x;",
+            "}"
+        ]);
+        vars.insert("material".into(), m.to_string());
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        draft["notes"]["44"] = json!("这里返回第一个参数。");
+        let original = draft.to_string();
+        vars.insert("article_draft".into(), original.clone());
+        let catalog = catalog::view(&m);
+        let id = |line: &str| {
+            catalog
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, label)| **label == line)
+                .unwrap()
+                .0
+        };
+        let finding = |kind: &str, evidence: &str| {
+            structured::decode_review(
+                &json!({"summary":"核对代码","findings":[{"target":"answer","kind":kind,
+            "quote":"","evidence":evidence,"impact":"缺少源码示例","suggestion":"补足说明"}]})
+                .to_string(),
+                Some(&m),
+            )
+        };
+        let call = id("code:L43");
+        let exit = id("code:L44");
+        for (kind, evidence, good, wrong) in [
+            (
+                "GAP_CALL",
+                call,
+                "这里调用 emit(x,y)。",
+                "这里调用 emit(y, x)。",
+            ),
+            (
+                "GAP_RETURN",
+                exit,
+                "最后执行 return x。",
+                "最后执行 return x + 1。",
+            ),
+        ] {
+            let review = finding(kind, evidence).unwrap();
+            let item = parse(&review).unwrap().remove(0);
+            let revised = parse(&review.replace("缺少源码示例", "未给出示例"))
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                revisions::finding_key(&m, &draft, &item),
+                revisions::finding_key(&m, &draft, &revised)
+            );
+            let mut vars = vars.clone();
+            let baseline = ReviewBaseline::capture(cwd.path(), &vars, &review, None)
+                .await
+                .unwrap();
+            let repair = Repair::prepare(&vars, &review)
+                .unwrap()
+                .unwrap()
+                .bind_review(Some(&baseline));
+            for (text, valid) in [
+                (good, true),
+                (wrong, false),
+                ("请阅读后面的说明。", false),
+                ("这里调用 reemit(x, y)。", false),
+            ] {
+                let edit = json!({"base":repair.binding().base,"changes":[{"target":"answer","value":text}]});
+                let result = repair.apply_checked(&edit.to_string());
+                assert_eq!(result.is_ok(), valid, "{text}: {result:?}");
+                draft["answer"] = json!(text);
+                assert_eq!(evidence::supported(&item, &m, &draft), !valid);
+                let body = draft.to_string();
+                vars.insert("article_draft".into(), body.clone());
+                let material = &vars["material"];
+                let prompt = format!("{material} {body}");
+                let pass = publication::bind_article_review(
+                    "VERDICT: PASS",
+                    &prompt,
+                    &vars,
+                    Some(&baseline),
+                );
+                assert_eq!(pass.is_ok(), valid, "{text}: {pass:?}");
+                let signed = publication::review_pass(material, &body, &BTreeSet::new()).unwrap();
+                let step =
+                    |key: &str, data: &str| (String::new(), Some(key.to_owned()), data.to_owned());
+                let state = replay(&[
+                    step("material", material),
+                    step("article_draft", &original),
+                    step("article_review", &review),
+                    step("article_draft", &body),
+                    step("article_review", &signed),
+                ]);
+                assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
+            }
+        }
+        assert!(finding("GAP_CALL", exit).is_err());
+        assert!(finding("GAP_RETURN", call).is_err());
+        assert!(finding("GAP_CALL", &format!("{call},{exit}")).is_err());
     }
 
     #[tokio::test]

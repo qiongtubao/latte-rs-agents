@@ -5,7 +5,7 @@ pub(crate) mod scope;
 
 pub(super) const SCOPE_DISPUTE: &str = "findings.scope";
 
-pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 每项给出 target、原文唯一片段 quote、证据编号数组 evidence_ids 和 suggestion。纯文字润色可用空数组，事实建议须引用对应编号。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，GAP 的 quote 为空；evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
+pub(crate) const GUIDE: &str = "通过 structured_output 提交审阅结果。若没有该通道，返回同结构的 JSON 对象。summary 写可独立回答的问题。advisories 每项给出 target、原文唯一片段 quote、证据编号数组 evidence_ids 和 suggestion。纯文字润色可用空数组，事实建议须引用对应编号。findings 只列阻断发布的事实冲突或必要信息缺失。两者没有内容时各填空数组。findings 每项给出 target、kind、quote、evidence、impact、suggestion。FACT 的 quote 逐字摘自目标字段，缺失项的 quote 为空。仅当必须逐字展示源码调用或返回时，可选择 review_evidence_ids.literal_gaps 中列出的 GAP_CALL 或 GAP_RETURN 和对应单个编号。evidence 优先从 review_evidence_ids 选择 1 至 6 个对应的 @编号，用英文逗号分隔。没有适用编号时逐字摘录一段材料。";
 
 pub(crate) fn template(step: &crate::workflow::WorkflowStepDef, workflow: &str) -> Option<String> {
     if workflow != ARTICLE_WORKFLOW
@@ -49,8 +49,8 @@ pub(crate) fn parameters() -> Value {
                 "required":["target","kind","quote","evidence","impact","suggestion"],
                 "properties":{
                     "target":{"type":"string","description":"一个字段名，例如 explanation、notes.42 或 terms.术语"},
-                    "kind":{"type":"string","enum":["FACT","GAP"]},
-                    "quote":{"type":"string","description":"FACT 的原文，GAP 为空字符串"},
+                    "kind":{"type":"string","enum":["FACT","GAP","GAP_CALL","GAP_RETURN"]},
+                    "quote":{"type":"string","description":"FACT 的原文，缺失项为空字符串"},
                     "evidence":{"type":"string","description":"review_evidence_ids.common 或 by_target 中目标字段的 @编号（terms 子项共享 terms），多个用英文逗号分隔，或材料原文"},
                     "impact":{"type":"string"},
                     "suggestion":{"type":"string"}
@@ -111,6 +111,7 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
         ));
     }
     let anchor = match f.kind.as_str() {
+        literal::CALL | literal::RETURN if f.quote.is_empty() => "[GAP]".into(),
         "GAP" if f.quote.is_empty() => "[GAP]".into(),
         // A quoted omission must satisfy both FACT checks downstream:
         // the current field must contain the quote and the source must
@@ -124,7 +125,7 @@ fn reason(f: &Item, i: usize, evidence: &str) -> Result<String, String> {
                 format!("[FACT]「{quote}」")
             }
         }
-        _ => return Err(format!("{} 只能是 FACT 或 GAP", field("kind"))),
+        _ => return Err(format!("{} 需要合法的审阅类型，源码缺失项的 quote 必须为空", field("kind"))),
     };
     let impact = line(&field("impact"), &f.impact)?;
     let suggestion = line(&field("suggestion"), &f.suggestion)?;
@@ -200,6 +201,15 @@ fn decode_item(
     } else {
         None
     };
+    if matches!(f.kind.as_str(), literal::CALL | literal::RETURN) {
+        let site = material.zip(bound.as_deref()).and_then(|(m, anchor)| {
+            revisions::bound_literal(m, target, anchor, &f.kind)
+        }).ok_or_else(|| format!("findings[{i}] 请从 literal_gaps 选择对应类型的单一证据编号"))?;
+        let impact = line(&format!("findings[{i}].impact"), &f.impact)?;
+        f.impact = format!("[{}] 需引用 {}。{impact}", f.kind, site.text());
+    } else if literal::tag(f.impact.trim_start()).is_some() {
+        return Err(format!("findings[{i}] 源码缺失类型应由 kind 指定"));
+    }
     let mut reason = reason(&f, i, bound.as_deref().unwrap_or(&f.evidence))?;
     // A conflicting disposition is neither a withdrawal nor a patch.
     // Keep the legacy STYLE handling only for unbound older receipts.

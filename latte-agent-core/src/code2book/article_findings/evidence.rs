@@ -233,11 +233,11 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
             Some(original)
         }
         Kind::Gap => {
-            match revisions::required_line(material, f) {
+            match revisions::requirement(material, f) {
                 Err(()) => return false,
-                Ok(Some(line)) => {
+                Ok(Some(requirement)) => {
                     let current = article_repair::field(draft, &f.target);
-                    return current.is_string() && !line.present(current);
+                    return current.is_string() && !requirement.present(current);
                 }
                 Ok(None) => None,
             }

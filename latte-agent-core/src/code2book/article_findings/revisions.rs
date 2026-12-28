@@ -146,6 +146,48 @@ impl LineReference {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Requirement {
+    Line(LineReference),
+    Literal(literal::Literal),
+}
+
+impl Requirement {
+    pub(super) fn present(&self, value: &Value) -> bool {
+        match self {
+            Self::Line(line) => line.present(value),
+            Self::Literal(site) => site.present(value),
+        }
+    }
+
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::Line(_) => "缺失审阅指出的源码行号，请在本字段引用对应行，跨文件重号时请写路径:行号",
+            Self::Literal(literal::Literal::Call(_)) => "缺失指定调用，请在本字段引用完整调用并保留实参顺序",
+            Self::Literal(literal::Literal::Return(_)) => "缺失指定返回语句，请在本字段引用完整的 return 表达式",
+        }
+    }
+}
+
+pub(super) fn bound_literal(m: &Value, target: &str, citation: &str, kind: &str) -> Option<literal::Literal> {
+    if !citation.starts_with(catalog::PREFIX) { return None; }
+    let locations = proofs(m, target, citation)?;
+    if locations.len() != 1 { return None; }
+    let Proof::Line(_, line) = locations.into_iter().next()? else { return None };
+    literal::sites(m).remove(&(line,kind))
+}
+
+pub(super) fn requirement(m: &Value, item: &Finding) -> Result<Option<Requirement>, ()> {
+    if let Some((citation, detail)) = item.reason.strip_prefix("[GAP]「")
+        .and_then(|s| s.split_once("」影响：")) {
+        if let Some(kind) = literal::tag(detail) {
+            let site = bound_literal(m, &item.target, citation, kind).ok_or(())?;
+            return Ok(Some(Requirement::Literal(site)));
+        }
+    }
+    Ok(required_line(m, item)?.map(Requirement::Line))
+}
+
 // Only an explicit omission in the impact can require a citation. Evidence
 // used to explain a condition does not itself oblige the writer to cite it.
 pub(super) fn required_line(m: &Value, item: &Finding) -> Result<Option<LineReference>, ()> {
@@ -196,6 +238,12 @@ pub(super) fn finding_key(m: &Value, draft: &Value, item: &Finding) -> Option<St
             return None;
         }
         let locations = proofs(m, &item.target, citation)?;
+        // For literal requirements the pinned expression defines the entire
+        // obligation. Rephrasing the impact cannot create a new correction.
+        if let Some(kind) = literal::tag(impact) {
+            let site = bound_literal(m, &item.target, citation, kind)?;
+            return Some(json!(["literal-v1", m["revision"], item.target, kind, site.text(), locations]).to_string());
+        }
         let impact = impact.split_whitespace().collect::<Vec<_>>().join(" ");
         return Some(json!(["gap-v1", m["revision"], item.target, impact, locations]).to_string());
     }
