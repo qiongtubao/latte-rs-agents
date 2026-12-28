@@ -6256,14 +6256,8 @@ pub(crate) fn verify_series_prefix(
     if publication::sha256(compact(&book)?.as_bytes()) != series.outline_digest {
         return Err("续跑期间大纲已变化，请重新运行整书增量更新".into());
     }
-    for topic in series.topics.iter().take(completed) {
-        let (_, chapter, article) = article_ref(topic)?;
-        let (material, _, inputs) = article_inputs(&root, topic, &book, workflow)?;
-        if publication::reusable_draft(&root, id, &book, chapter, article, &material, &inputs, None)?.is_none() {
-            return Err(format!("已完成的文章 {topic} 需要重新验收，请运行 /book-write --incremental {id}"));
-        }
-    }
-    Ok(())
+    let prefix = series.topics.get(..completed).ok_or("续跑位置超出文章列表")?;
+    publication::verify_prefix(&root, id, &book, prefix, workflow)
 }
 
 /// Execution ownership is distinct from the short publication lock. A
@@ -7055,6 +7049,9 @@ impl ArticleRules {
 
 // Only produced after validating the complete upstream closure.
 struct ArticlePolicy {
+    // Only for reuse in the same locked preparation. Never serialized as a
+    // workflow checkpoint or used to authorize a later publication.
+    dependencies: BTreeMap<String, String>,
     full: String,
     local_digest: String,
 }
@@ -7071,9 +7068,21 @@ fn prepare_article(
     book: &Book,
     workflow: &crate::workflow::WorkflowDef,
 ) -> Result<(Material, Value, String, ArticlePolicy), String> {
+    let (id, _, article) = article_ref(topic)?;
+    let (upstream, dependencies) = publication::check_upstream(cwd, id, book, article)?;
+    prepare_with_upstream(cwd, topic, book, workflow, upstream, dependencies)
+}
+
+fn prepare_with_upstream(
+    cwd: &Path,
+    topic: &str,
+    book: &Book,
+    workflow: &crate::workflow::WorkflowDef,
+    upstream: article_contract::Upstream,
+    dependencies: BTreeMap<String, String>,
+) -> Result<(Material, Value, String, ArticlePolicy), String> {
     let (id, chapter, article) = article_ref(topic)?;
     let reference = format!("{id}/{chapter}/{article}");
-    let (upstream, dependencies) = publication::check_upstream(cwd, id, book, article)?;
     let mut material = material(cwd, topic, book)?;
     if let Some(dir) = std::env::var_os("LATTE_BOOK_EXPERIMENT_DIR") {
         material.experiment =
@@ -7216,7 +7225,7 @@ fn prepare_article(
         payload["call_signatures"] = json!(material.call_signatures);
     }
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
-    Ok((material, payload, inputs, ArticlePolicy { full: policy, local_digest }))
+    Ok((material, payload, inputs, ArticlePolicy { dependencies, full: policy, local_digest }))
 }
 
 #[derive(Debug, PartialEq)]

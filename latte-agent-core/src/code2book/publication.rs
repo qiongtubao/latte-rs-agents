@@ -223,24 +223,25 @@ enum Purpose {
     RecoverJournal,
 }
 
-fn read_upstream(
-    cwd: &Path,
-    id: &str,
-    book: &Book,
-    key: &str,
-    purpose: Purpose,
-) -> Result<(article_contract::Upstream, Dependencies), String> {
+fn article_index(book: &Book) -> Result<BTreeMap<&str, &Article>, String> {
     let mut index = BTreeMap::new();
     for article in outline_articles(&book.outline) {
         if index.insert(article.key.as_str(), article).is_some() {
             return Err(format!("大纲中存在重复文章 {}", article.key));
         }
     }
-    let target = *index.get(key).ok_or("找不到文章")?;
+    Ok(index)
+}
+
+// Preserve the DFS order used to allocate the limited recap budget. A
+// verified prefix only needs the order, never another walk of old receipts.
+fn traversal<'a>(
+    index: &BTreeMap<&str, &'a Article>,
+    target: &'a Article,
+    order_only: bool,
+) -> Result<(HashSet<&'a str>, Vec<&'a str>), String> {
+    let key = target.key.as_str();
     let direct = target.writing_dependencies();
-    if direct.is_empty() || legacy_check(target).is_some() {
-        return Ok(Default::default());
-    }
     let mut pending = vec![key];
     let mut visited = HashSet::new();
     let mut recap_order = Vec::new();
@@ -251,11 +252,75 @@ fn read_upstream(
         let article = index.get(current).ok_or_else(|| format!("缺少写作依赖 {current}"))?;
         if current != key && direct.iter().any(|id| id == current) {
             recap_order.push(current);
+            if order_only && recap_order.len() == direct.len() {
+                break;
+            }
         }
         if legacy_check(article).is_none() {
             pending.extend(article.writing_dependencies().iter().map(String::as_str));
         }
     }
+
+    Ok((visited, recap_order))
+}
+
+// The caller holds the book lock throughout this read-only pass. Derive the
+// next input from exactly the bytes and recaps accepted earlier in this pass.
+pub(super) fn verify_prefix(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    prefix: &[String],
+    workflow: &crate::workflow::WorkflowDef,
+) -> Result<(), String> {
+    let index = article_index(book)?;
+    let mut pages = VerifiedPages::default();
+    let mut recaps = BTreeMap::<&str, String>::new();
+    let mut ordered = chapters(book).flat_map(|ch| ch.articles.iter().map(move |a| (ch, a)));
+    for topic in prefix {
+        let (chapter, article) = ordered.next().ok_or("续跑位置超出大纲")?;
+        if *topic != format!("{id}/{}/{}", chapter.key, article.key) {
+            return Err(format!("续跑文章顺序与大纲不符：{topic}"));
+        }
+        let deps = pages.dependencies(article)?;
+        let mut upstream = article_contract::Upstream::default();
+        if !deps.is_empty() {
+            for dep in traversal(&index, article, true)?.1 {
+                upstream.add(dep, recaps.get(dep).cloned())?;
+            }
+        }
+        let (m, _, inputs, policy) = prepare_with_upstream(cwd, topic, book, workflow, upstream, deps)?;
+        let stale = || format!("已完成的文章 {topic} 需要重新验收，请运行 /book-write --incremental {id}");
+        let path = published_draft(id, &chapter.key, &article.key);
+        let raw = std::fs::read_to_string(cwd.join(&path))
+            .map_err(|e| format!("{}（{e}）", stale()))?;
+        let receipt: Value = decode(&raw)?;
+        if receipt.get("_review_seal").is_none() || receipt["_write_inputs"] != inputs {
+            return Err(stale());
+        }
+        check_dependency_seal(id, &article.key, &receipt, &policy.dependencies)?;
+        let draft = authenticate(&raw, &receipt, &m)?;
+        article_contract::check_submission(&draft, &m).map_err(|_| stale())?;
+        pages.0.insert(article.key.clone(), sha256(raw.as_bytes()));
+        recaps.insert(&article.key, draft.recap);
+    }
+    Ok(())
+}
+
+fn read_upstream(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    key: &str,
+    purpose: Purpose,
+) -> Result<(article_contract::Upstream, Dependencies), String> {
+    let index = article_index(book)?;
+    let target = *index.get(key).ok_or("找不到文章")?;
+    let direct = target.writing_dependencies();
+    if direct.is_empty() || legacy_check(target).is_some() {
+        return Ok(Default::default());
+    }
+    let (visited, recap_order) = traversal(&index, target, false)?;
 
     // The outline is topologically ordered. Visit only the requested closure,
     // but allocate the bounded recap budget in the original traversal order.
@@ -368,7 +433,7 @@ pub(super) fn reusable_draft(
     article: &str,
     m: &Material,
     inputs: &str,
-    // Prefix verification is read-only and cannot repair stale dependency seals.
+    // Only locked incremental reuse may rebind metadata-only changes.
     policy: Option<&ArticlePolicy>,
 ) -> Result<Option<(Value, Draft)>, String> {
     let Some((receipt, draft)) = verified_base(cwd, id, book, chapter, article, m, inputs, policy)? else {
@@ -378,6 +443,19 @@ pub(super) fn reusable_draft(
         return Ok(None);
     }
     Ok(Some((receipt, draft)))
+}
+
+fn authenticate(raw: &str, receipt: &Value, m: &Material) -> Result<Draft, String> {
+    // Current field rules can reject historically valid text. Authenticate
+    // the original first; reusable_draft and polish enforce the current gate.
+    let draft: Draft = decode(raw)?;
+    if receipt["_approval_sha256"] != approval(m, &draft)?
+        || receipt["_verified_experiment"] != json!(m.experiment)
+    {
+        return Err("验收稿与摘要不符，请检查后使用 /book-write --force 重写".into());
+    }
+    article_blocks::check_receipts(receipt, &draft, m)?;
+    Ok(draft)
 }
 
 // Historical integrity is sufficient for a repair base, never for publishing.
@@ -390,7 +468,7 @@ pub(super) fn verified_base(
     article: &str,
     m: &Material,
     inputs: &str,
-    // Prefix verification is read-only and cannot repair stale dependency seals.
+    // Only locked incremental reuse may rebind metadata-only changes.
     policy: Option<&ArticlePolicy>,
 ) -> Result<Option<(Value, Draft)>, String> {
     let path = published_draft(id, chapter, article);
@@ -404,33 +482,29 @@ pub(super) fn verified_base(
         return Ok(None);
     }
     let rebind = if receipt["_write_inputs"] == inputs {
-        check_seal(cwd, id, book, article, &receipt)?;
+        if let Some(policy) = policy {
+            check_dependency_seal(id, article, &receipt, &policy.dependencies)?;
+        } else {
+            check_seal(cwd, id, book, article, &receipt)?;
+        }
         None
     } else {
         let Some(policy) = policy else { return Ok(None) };
-        let current = dependencies(cwd, id, book, article)?;
-        if !can_rebind(&receipt, id, article, m, &policy.full, &current)?
-            || input_digest(id, article, m, &policy.full, &current)? != inputs
+        let current = &policy.dependencies;
+        if !can_rebind(&receipt, id, article, m, &policy.full, current)?
+            || input_digest(id, article, m, &policy.full, current)? != inputs
         {
             return Ok(None);
         }
         Some((current, policy))
     };
-    // Current field rules can reject historically valid text. Authenticate
-    // the original first; reusable_draft and polish enforce the current gate.
-    let draft: Draft = decode(&raw)?;
-    if receipt["_approval_sha256"] != approval(m, &draft)?
-        || receipt["_verified_experiment"] != json!(m.experiment)
-    {
-        return Err("验收稿与摘要不符，请检查后使用 /book-write --force 重写".into());
-    }
-    article_blocks::check_receipts(&receipt, &draft, m)?;
+    let draft = authenticate(&raw, &receipt, m)?;
     if let Some((deps, policy)) = rebind {
         receipt["_blocks"]["evidence"] = policy.evidence();
         receipt["_write_inputs"] = json!(inputs);
         receipt["_blocks"]["dependencies"] = json!(deps);
         receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, &draft, m)?;
-        receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
+        receipt["_review_seal"] = json!(seal(&receipt, deps)?);
     }
     Ok(Some((receipt, draft)))
 }
@@ -1213,6 +1287,40 @@ mod tests {
         let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
         draft.notes = BTreeMap::from([(1, "核对源码与返回的结果是否一致".into())]);
         (book, draft)
+    }
+
+    #[test]
+    fn resume_verifies_each_predecessor_once_and_rejects_stale_branches() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (book, draft) = review_fixture(cwd, &[
+            ("root", &[]), ("left", &["root"]), ("right", &["root"]),
+            ("join", &["left", "right"]), ("next", &["join"]),
+        ]);
+        atomic_write(cwd, &book_store("book"), &encode(&book).unwrap()).unwrap();
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let series = incremental_articles(cwd, "book").unwrap();
+        for topic in series.topics.iter().take(4) {
+            let (id, chapter, key) = article_ref(topic).unwrap();
+            let (material, _, inputs, _) = prepare_article(cwd, topic, &book, &wf).unwrap();
+            publish(cwd, id, &book, chapter, key, &material, &draft, &inputs, None, "absent").unwrap();
+        }
+        let check = |count| verify_series_prefix(cwd, "book", &series, count, &wf);
+        assert!(check(6).is_err());
+        let mut reordered = incremental_articles(cwd, "book").unwrap();
+        reordered.topics.swap(0, 1);
+        assert!(verify_series_prefix(cwd, "book", &reordered, 2, &wf).is_err());
+        check(4).unwrap();
+        let path = cwd.join(published_draft("book", "sample", "left"));
+        let original = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{original}\n")).unwrap();
+        check(3).unwrap();
+        assert!(check(4).unwrap_err().contains("join"));
+        std::fs::write(&path, original).unwrap();
+        check(4).unwrap();
+        assert!(check(5).unwrap_err().contains("next"));
     }
 
     #[test]
