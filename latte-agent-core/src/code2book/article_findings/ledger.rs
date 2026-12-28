@@ -18,9 +18,17 @@ struct Entry {
     reason: String,
     status: Status,
     #[serde(skip)]
-    rejected_value: String,
+    rejected_values: BTreeSet<String>,
     #[serde(skip)]
-    sentence: Option<String>,
+    sentences: BTreeSet<String>,
+}
+
+impl Entry {
+    fn retained(&self, value: &Value) -> bool {
+        self.sentences
+            .iter()
+            .any(|key| linked::retained(value, key))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -35,7 +43,10 @@ fn fingerprint(draft: &Value, target: &str) -> String {
 
 impl Ledger {
     pub(super) fn reasons<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
-        self.entries.iter().filter(move |e| e.target == field).map(|e| e.reason.as_str())
+        self.entries
+            .iter()
+            .filter(move |e| e.target == field)
+            .map(|e| e.reason.as_str())
     }
 
     // Match only the same field on the verified predecessor chain. A new
@@ -44,21 +55,27 @@ impl Ledger {
         self.reasons(field).any(|reason| reason.contains(fragment))
     }
 
-
     pub(in crate::code2book) fn retained<'a>(
         &self,
         lookup: impl Fn(&str) -> &'a Value,
     ) -> BTreeSet<&str> {
-        self.entries.iter().filter_map(|entry| {
-            let sentence = entry.sentence.as_deref()?;
-            linked::retained(lookup(&entry.target), sentence).then_some(entry.target.as_str())
-        }).collect()
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .retained(lookup(&entry.target))
+                    .then_some(entry.target.as_str())
+            })
+            .collect()
     }
 
     fn observe(&mut self, draft: &Value, reviewing: bool) {
         for entry in &mut self.entries {
-            entry.status = if fingerprint(draft, &entry.target) == entry.rejected_value
-                || entry.sentence.as_deref().is_some_and(|s| linked::retained(article_repair::field(draft, &entry.target), s)) {
+            entry.status = if entry
+                .rejected_values
+                .contains(&fingerprint(draft, &entry.target))
+                || entry.retained(article_repair::field(draft, &entry.target))
+            {
                 Status::Open
             } else if reviewing {
                 Status::AwaitingReview
@@ -74,23 +91,27 @@ impl Ledger {
         self.legacy = parsed.is_none();
         let Some(items) = parsed else { return };
         for finding in items {
-            let id = finding.id();
-            let entry = Entry {
-                id,
-                rejected_value: fingerprint(draft, &finding.target),
-                sentence: linked::sentence(draft, &finding),
-                target: finding.target,
-                reason: finding.reason,
-                status: Status::Open,
-            };
+            // A repeated quote can occur in a different surrounding sentence.
+            // Keep the earlier evidence without duplicating the prompt entry.
+            let value = fingerprint(draft, &finding.target);
+            let sentence = linked::sentence(draft, &finding);
             if let Some(old) = self
                 .entries
                 .iter_mut()
-                .find(|old| old.target == entry.target && old.reason == entry.reason)
+                .find(|old| old.target == finding.target && old.reason == finding.reason)
             {
-                *old = entry;
+                old.rejected_values.insert(value);
+                old.sentences.extend(sentence);
+                old.status = Status::Open;
             } else {
-                self.entries.push(entry);
+                self.entries.push(Entry {
+                    id: finding.id(),
+                    rejected_values: BTreeSet::from([value]),
+                    sentences: sentence.into_iter().collect(),
+                    target: finding.target,
+                    reason: finding.reason,
+                    status: Status::Open,
+                });
             }
         }
     }
@@ -164,6 +185,98 @@ pub(crate) fn replay(steps: &[(String, Option<String>, String)]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_finding_keeps_each_rejected_sentence_on_replay() {
+        let vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let review = "VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「缓存一定不会失效」「证据@id」影响：遗漏失效条件";
+        let mut ledger = Ledger::default();
+        let mut steps = vec![(
+            "evidence".into(),
+            Some("material".into()),
+            vars["material"].clone(),
+        )];
+        for text in ["这里缓存一定不会失效。", "启动后缓存一定不会失效。"] {
+            draft["explanation"] = json!(text);
+            ledger.reject(&draft, review);
+            steps.push((
+                "write".into(),
+                Some("article_draft".into()),
+                draft.to_string(),
+            ));
+            steps.push((
+                "review".into(),
+                Some("article_review".into()),
+                review.into(),
+            ));
+        }
+        // Reverting just one sentence evades a whole-draft cycle check.
+        draft["explanation"] = json!("先读取配置。这里缓存一定不会失效。");
+        steps.push((
+            "write".into(),
+            Some("article_draft".into()),
+            draft.to_string(),
+        ));
+        assert_eq!(
+            ledger.retained(|key| &draft[key]),
+            BTreeSet::from(["explanation"])
+        );
+        let context = ledger.context(&draft, "");
+        assert_eq!(context["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(context["findings"][0]["status"], "open");
+        assert_eq!(replay(&steps), context["findings"]);
+        draft["explanation"] = json!("不能假设缓存一定不会失效。");
+        assert!(ledger.retained(|key| &draft[key]).is_empty());
+        assert_eq!(
+            ledger.context(&draft, "")["findings"][0]["status"],
+            "awaiting_review"
+        );
+        steps.push((
+            "evidence".into(),
+            Some("material".into()),
+            "new revision".into(),
+        ));
+        assert_eq!(replay(&steps), json!([]));
+    }
+
+    #[tokio::test]
+    async fn repeated_rejection_blocks_partial_reverts_at_patch_and_approval() {
+        use article_repair::{Repair, ReviewBaseline};
+        let cwd = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+        let review = "VERDICT: REJECT\nTARGETS: [\"introduction\"]\nintroduction：[FACT]「缓存一定不会失效」「证据@id」影响：遗漏失效条件";
+        let mut prior = None;
+        for text in ["这里缓存一定不会失效。", "启动后缓存一定不会失效。"] {
+            draft["introduction"] = json!(text);
+            vars.insert("article_draft".into(), draft.to_string());
+            prior = ReviewBaseline::capture(cwd.path(), &vars, review, prior.as_ref()).await;
+            assert!(prior.is_some());
+        }
+        let repair = Repair::prepare(&vars, review)
+            .unwrap()
+            .unwrap()
+            .bind_review(prior.as_ref());
+        for (text, valid) in [
+            ("先读取配置。这里缓存一定不会失效。", false),
+            ("先读取配置。启动后缓存一定不会失效。", false),
+            ("先判断条件是否成立，再决定是否提前返回。", true),
+        ] {
+            let edit = json!({"base":repair.binding().base,"changes":[{"target":"introduction","value":text}]});
+            let result = repair.apply_checked(&edit.to_string());
+            assert_eq!(result.is_ok(), valid);
+            if let Err(failure) = result {
+                assert_eq!(failure.issues[0].code, "unresolved_finding");
+            }
+            draft["introduction"] = json!(text);
+            vars.insert("article_draft".into(), draft.to_string());
+            let prompt = format!("{} {}", vars["material"], vars["article_draft"]);
+            let pass =
+                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, prior.as_ref());
+            assert_eq!(pass.is_ok(), valid, "{pass:?}");
+        }
+    }
 
     #[tokio::test]
     async fn focus_preserves_late_findings_and_verified_predecessors_only() {
