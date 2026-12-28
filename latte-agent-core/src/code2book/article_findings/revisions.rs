@@ -115,6 +115,73 @@ fn proofs(m: &Value, target: &str, citation: &str) -> Option<BTreeSet<Proof>> {
         .collect()
 }
 
+#[derive(Clone)]
+pub(super) struct LineReference {
+    path: String,
+    number: String,
+    unambiguous: bool,
+}
+
+impl LineReference {
+    pub(super) fn present(&self, value: &Value) -> bool {
+        let Some(text) = value.as_str() else {
+            return false;
+        };
+        // Counts such as "共 42 行" and identifier suffixes are not references.
+        static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:第\s*([0-9]+)\s*行|(?:^|[^A-Za-z0-9_:/])L([0-9]+)(?-u:\b))").unwrap()
+        });
+        if self.unambiguous && BARE.captures_iter(text).any(|hit| {
+            hit.get(1).or_else(|| hit.get(2)).is_some_and(|n| n.as_str() == self.number)
+        }) {
+            return true;
+        }
+        let qualified = format!("{}:{}", self.path, self.number);
+        let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-' | '.');
+        text.match_indices(&qualified).any(|(start, _)| {
+            !text[..start].ends_with(token)
+                && !text[start + qualified.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    }
+}
+
+// Only an explicit omission in the impact can require a citation. Evidence
+// used to explain a condition does not itself oblige the writer to cite it.
+pub(super) fn required_line(m: &Value, item: &Finding) -> Result<Option<LineReference>, ()> {
+    let Some((citation, detail)) = item
+        .reason
+        .strip_prefix("[GAP]「")
+        .and_then(|tail| tail.split_once("」影响："))
+    else {
+        return Ok(None);
+    };
+    let Some(number) = detail
+        .split_once("。建议：")
+        .and_then(|(impact, _)| review::omitted_line(impact))
+    else {
+        return Ok(None);
+    };
+    if !(citation.starts_with(catalog::PREFIX) || citation.starts_with(source_span::PREFIX)) {
+        return Ok(None);
+    }
+    let line = number.parse::<u64>().map_err(|_| ())?;
+    let locations = proofs(m, &item.target, citation).ok_or(())?;
+    let mut matching = locations.into_iter().filter_map(|proof| match proof {
+        Proof::Line(path, n) if n == line => Some(path),
+        _ => None,
+    });
+    let path = matching.next().ok_or(())?;
+    if matching.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(LineReference {
+        unambiguous: source_span::unique_path_at(m, &item.target, &path, line),
+        path,
+        number: line.to_string(),
+    }))
+}
+
 // A GAP has no rejected quotation. The impact identifies the omission;
 // the suggested wording does not. Do not equate different omissions just
 // because they refer to the same source line.

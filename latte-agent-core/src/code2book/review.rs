@@ -333,7 +333,7 @@ pub(super) fn check_shared_conditions(
 
 // Challenge only the claim that an explicit line reference disappeared.
 // A request to explain that line, or to change its meaning, remains valid.
-fn disputed_omission(issue: &Issue, current: &Value) -> Option<String> {
+pub(super) fn omitted_line(request: &str) -> Option<&str> {
     static ABSENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r#"^(?:(?:当前|修订后|新)?(?:字段|条件|文案|版本|文本|候选|补丁)?(?:中)?(?:未提及|未引用|漏掉了?|遗漏了?|删除了)|"#,
@@ -341,16 +341,19 @@ fn disputed_omission(issue: &Issue, current: &Value) -> Option<String> {
             r#"[“"「]?\s*(?:第\s*)?([0-9]+)\s*行[”"」]?\s*(?:删除|删掉|移除)?(?:[，,。；;]|$)"#
         )).unwrap()
     });
-    let text = current.as_str()?;
-    let request = issue.requirement.trim();
-    let hit = ABSENT.captures(request)?;
+    let hit = ABSENT.captures(request.trim())?;
     let claim = hit.get(0)?.as_str();
     if claim.contains(['请', '应', '需', '勿', '别', '不']) ||
         (claim.contains(['把', '将']) && !["删除", "删掉", "移除"].iter().any(|v| claim.contains(v)))
     {
         return None;
     }
-    let line = &hit[1];
+    Some(hit.get(1)?.as_str())
+}
+
+fn disputed_omission(issue: &Issue, current: &Value) -> Option<String> {
+    let text = current.as_str()?;
+    let line = omitted_line(&issue.requirement)?;
     mentions_line(text, line).then(|| format!(
         "{} 的当前文本已提及第 {line} 行。请重新核对该行含义，若仍有错误，请指出与源码矛盾的具体陈述。",
         issue.target

@@ -79,6 +79,13 @@ fn blocks<'a>(m: &'a Value, target: &str) -> Vec<Block<'a>> {
     out
 }
 
+pub(super) fn unique_path_at(m: &Value, target: &str, path: &str, line: u64) -> bool {
+    !blocks(m, target).iter().any(|block| {
+        block.path != path && line.checked_sub(block.start)
+            .is_some_and(|offset| offset < block.lines.len() as u64)
+    })
+}
+
 fn locate(m: &Value, sources: &[Block<'_>], lines: &[&str]) -> Option<String> {
     let rev = m["revision"].as_str()?;
     if rev.is_empty()

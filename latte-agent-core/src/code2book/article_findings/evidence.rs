@@ -232,7 +232,16 @@ pub(super) fn supported(f: &Finding, material: &Value, draft: &Value) -> bool {
             }
             Some(original)
         }
-        Kind::Gap => None,
+        Kind::Gap => {
+            match revisions::required_line(material, f) {
+                Err(()) => return false,
+                Ok(Some(line)) => {
+                    let current = article_repair::field(draft, &f.target);
+                    return current.is_string() && !line.present(current);
+                }
+                Ok(None) => None,
+            }
+        }
         Kind::Style | Kind::Legacy => return false,
     };
     let anchor = match cited.and_then(|original| evidence_column(&f.reason, original)) {
