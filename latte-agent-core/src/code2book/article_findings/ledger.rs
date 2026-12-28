@@ -419,14 +419,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn literal_gaps_bind_only_the_selected_call_arguments_and_return() {
+    async fn literal_gaps_bind_only_the_selected_condition_call_and_return() {
         use article_repair::{Repair, ReviewBaseline};
         let cwd = tempfile::tempdir().unwrap();
         let mut vars = article_repair::tests::fixture();
         let mut m: Value = decode(&vars["material"]).unwrap();
         m["code"] = json!([
             "int alloc(int x, int y) {",
-            "    emit(x, y);",
+            "    if (x <= y) emit(x, y);",
             "    return x;",
             "}"
         ]);
@@ -456,6 +456,12 @@ mod tests {
         let call = id("code:L43");
         let exit = id("code:L44");
         for (kind, evidence, good, wrong) in [
+            (
+                "GAP_CONDITION",
+                call,
+                "这里检查 if(x<=y)。",
+                "这里检查 if(x<y)。",
+            ),
             (
                 "GAP_CALL",
                 call,
@@ -521,6 +527,7 @@ mod tests {
                 assert_eq!(state[0]["status"], if valid { "resolved" } else { "open" });
             }
         }
+        assert!(finding("GAP_CONDITION", exit).is_err());
         assert!(finding("GAP_CALL", exit).is_err());
         assert!(finding("GAP_RETURN", call).is_err());
         assert!(finding("GAP_CALL", &format!("{call},{exit}")).is_err());

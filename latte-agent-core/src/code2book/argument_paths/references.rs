@@ -131,6 +131,72 @@ mod tests {
         (m, decode(&vars["article_draft"]).unwrap())
     }
 
+    #[tokio::test]
+    async fn review_requires_the_selected_argument_path_not_its_display_ordinal() {
+        use article_repair::{Repair, ReviewBaseline};
+        let root = tempfile::tempdir().unwrap();
+        let (m, mut draft) = fixture();
+        draft.explanation = "先检查输入。".into();
+        let mut vars = article_repair::tests::fixture();
+        let mut payload = json!(m);
+        payload["argument_paths"] = m.argument_paths.clone().unwrap();
+        payload["argument_refs"] = json!({"【实参#forged】":1});
+        payload["article_contract"] =
+            json!({"evidence":{"explanation":["argument_refs"],"answer":["argument_refs"]}});
+        let refs = catalog(&m);
+        let key = |n| refs.iter().find(|(_, i)| **i == n).unwrap().0;
+        let view = article_findings::catalog::review_view(&payload, None);
+        let handle = view["literal_gaps"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, kinds)| kinds["GAP_ARGUMENT"] == key(1).as_str())
+            .unwrap()
+            .0;
+        assert!(!view.to_string().contains("forged"));
+        assert!(article_findings::catalog::bind(&payload, "answer", handle).is_none());
+        let review = |material: &Value| {
+            article_findings::structured::decode_review(
+            &json!({"summary":"核对传递路径","findings":[{"target":"explanation","kind":"GAP_ARGUMENT",
+            "quote":"","evidence":handle,"impact":"缺少调用点证据","suggestion":"引用对应实参示例"}]}).to_string(), Some(material))
+        };
+        let receipt = review(&payload).unwrap();
+        vars.insert("material".into(), payload.to_string());
+        vars.insert("article_draft".into(), compact(&draft).unwrap());
+        let baseline = ReviewBaseline::capture(root.path(), &vars, &receipt, None)
+            .await
+            .unwrap();
+        let repair = Repair::prepare(&vars, &receipt)
+            .unwrap()
+            .unwrap()
+            .bind_review(Some(&baseline));
+        for (marker, valid) in [
+            (key(1).as_str(), true),
+            (key(2).as_str(), false),
+            ("参数传递示例 1", false),
+        ] {
+            let sentence = format!("调用点可对照{marker}。");
+            let patch = json!({"base":repair.binding().base,"changes":[{"target":"explanation","value":sentence}]});
+            let result = repair.apply(&patch.to_string());
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            draft.explanation = format!("先检查输入。{sentence}");
+            vars.insert("article_draft".into(), compact(&draft).unwrap());
+            let prompt = format!("{} {}", vars["material"], vars["article_draft"]);
+            let pass =
+                publication::bind_article_review("VERDICT: PASS", &prompt, &vars, Some(&baseline));
+            assert_eq!(pass.is_ok(), valid, "{pass:?}");
+        }
+        let paths = payload["argument_paths"]["paths"].as_array_mut().unwrap();
+        paths.reverse();
+        assert_eq!(review(&payload).unwrap(), receipt);
+        let row = payload["argument_paths"]["paths"][1].clone();
+        payload["argument_paths"]["paths"]
+            .as_array_mut()
+            .unwrap()
+            .push(row);
+        assert!(review(&payload).is_err());
+    }
+
     #[test]
     fn references_follow_their_rows_in_both_formats_and_receipts() {
         let (mut m, mut d) = fixture();

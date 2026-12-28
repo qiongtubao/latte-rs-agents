@@ -329,6 +329,15 @@ fn entries(m: &Value) -> Vec<Entry> {
             }
         }
     }
+    // Keep ordinals out of the evidence identity. Recompute the same markers
+    // used by both renderers instead of trusting a supplied argument_refs map.
+    if m["argument_paths"].is_object() {
+        if let Ok(material) = Material::deserialize(m) {
+            for reference in argument_paths::references::catalog(&material).keys() {
+                add("argument_refs", format!("argument_refs:{reference}"), &json!(reference));
+            }
+        }
+    }
     list
 }
 
@@ -342,6 +351,9 @@ impl Entry {
 
     fn allows(&self, m: &Value, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or_default();
+        if self.root == "argument_refs" && !matches!(target, "explanation" | "example_reason") {
+            return false;
+        }
         self.global()
             || self.generated_targets.allows(target)
             || self
@@ -447,7 +459,7 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
         let sites = literal::sites(m);
         for (id, label) in &common {
             let Some(line) = label.strip_prefix("code:L").and_then(|s| s.parse().ok()) else { continue };
-            for kind in [literal::CALL, literal::RETURN] {
+            for kind in literal::KINDS {
                 if let Some(site) = sites.get(&(line, kind)) {
                     result["literal_gaps"][id][kind] = json!(site.text());
                 }
@@ -456,6 +468,12 @@ pub(in crate::code2book) fn review_view(m: &Value, scope: Option<&[&str]>) -> Va
         result["common"] = json!(common);
     }
     if !by_target.is_empty() {
+        for entry in list.iter().filter(|e| e.root == "argument_refs") {
+            let id = entry.id();
+            if by_target.values().any(|ids| ids.get(&id).is_some()) {
+                result["literal_gaps"][&id][literal::ARGUMENT] = json!(entry.label.trim_start_matches("argument_refs:"));
+            }
+        }
         result["by_target"] = json!(by_target);
     }
     result

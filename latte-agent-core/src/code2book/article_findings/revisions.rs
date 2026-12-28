@@ -163,6 +163,8 @@ impl Requirement {
     pub(super) fn message(&self) -> &'static str {
         match self {
             Self::Line(_) => "缺失审阅指出的源码行号，请在本字段引用对应行，跨文件重号时请写路径:行号",
+            Self::Literal(literal::Literal::Condition(_)) => "请引用指定的完整 if 条件，保留运算符和实参顺序",
+            Self::Literal(literal::Literal::Argument(_)) => "请在被指出的字段引用指定的完整实参标记",
             Self::Literal(literal::Literal::Call(_)) => "缺失指定调用，请在本字段引用完整调用并保留实参顺序",
             Self::Literal(literal::Literal::Return(_)) => "缺失指定返回语句，请在本字段引用完整的 return 表达式",
         }
@@ -173,6 +175,12 @@ pub(super) fn bound_literal(m: &Value, target: &str, citation: &str, kind: &str)
     if !citation.starts_with(catalog::PREFIX) { return None; }
     let locations = proofs(m, target, citation)?;
     if locations.len() != 1 { return None; }
+    if kind == literal::ARGUMENT {
+        // proofs() has already verified the full digest and target scope.
+        let (entry, _) = citation.strip_prefix(catalog::PREFIX)?.split_once(' ')?;
+        let (_, marker) = entry.split_once("=argument_refs:")?;
+        return Some(literal::Literal::Argument(marker.to_owned()));
+    }
     let Proof::Line(_, line) = locations.into_iter().next()? else { return None };
     literal::sites(m).remove(&(line,kind))
 }

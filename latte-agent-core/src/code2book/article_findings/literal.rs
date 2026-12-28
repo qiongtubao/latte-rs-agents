@@ -5,22 +5,27 @@ use std::sync::LazyLock;
 
 pub(super) const CALL: &str = "GAP_CALL";
 pub(super) const RETURN: &str = "GAP_RETURN";
+pub(super) const CONDITION: &str = "GAP_CONDITION";
+pub(super) const ARGUMENT: &str = "GAP_ARGUMENT";
+pub(super) const KINDS: [&str; 4] = [CALL, RETURN, CONDITION, ARGUMENT];
 
 pub(super) fn tag(impact: &str) -> Option<&'static str> {
     let (kind, _) = impact.strip_prefix('[')?.split_once(']')?;
-    [CALL, RETURN].into_iter().find(|&k| k == kind)
+    KINDS.into_iter().find(|&k| k == kind)
 }
 
 #[derive(Clone)]
 pub(super) enum Literal {
     Call(String),
     Return(String),
+    Condition(String),
+    Argument(String),
 }
 
 impl Literal {
     pub(super) fn text(&self) -> &str {
         match self {
-            Self::Call(s) | Self::Return(s) => s,
+            Self::Call(s) | Self::Return(s) | Self::Condition(s) | Self::Argument(s) => s,
         }
     }
 
@@ -29,6 +34,8 @@ impl Literal {
             return false;
         };
         match self {
+            Self::Argument(reference) => text.contains(reference),
+            Self::Condition(header) => contains_header(text, header),
             Self::Call(source) => {
                 let key = |s: &str| s.split_ascii_whitespace().collect::<String>();
                 let expected = key(source);
@@ -56,6 +63,61 @@ impl Literal {
             }
         }
     }
+}
+
+// Compare whole tokens. Removing whitespace from the raw string could
+// turn two operators into one or join adjacent identifiers.
+static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^[A-Za-z_0-9]+|^(?:===|!==|==|!=|<=|>=|&&|\|\||[()!<>.,])").unwrap()
+});
+
+fn token(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    let hit = TOKEN.find(text)?;
+    Some((hit.as_str(), &text[hit.end()..]))
+}
+
+fn contains_header(text: &str, header: &str) -> bool {
+    text.match_indices("if").any(|(start, _)| {
+        if text[..start].ends_with(word) {
+            return false;
+        }
+        let mut rest = &text[start..];
+        let mut expected = header;
+        while !expected.is_empty() {
+            let (Some((a, next)), Some((b, tail))) = (token(expected), token(rest)) else {
+                return false;
+            };
+            if a != b {
+                return false;
+            }
+            expected = next;
+            rest = tail;
+        }
+        let tail = rest.trim_start();
+        tail.is_empty() || tail.starts_with(|c: char| !c.is_ascii() || "{:`".contains(c))
+    })
+}
+
+// A multi-line body is fine. Bind only the complete header on its own
+// source row, without copying a branch body or accepting a partial test.
+fn header(node: tree_sitter::Node<'_>, raw: &str) -> Option<Literal> {
+    let condition = node.child_by_field_name("condition")?;
+    if condition.has_error()
+        || condition.is_missing()
+        || condition.end_position().row != node.start_position().row
+    {
+        return None;
+    }
+    let text = &raw[node.start_byte()..condition.end_byte()];
+    if text.len() > 160 || !text.starts_with("if") {
+        return None;
+    }
+    let mut rest = text;
+    while !rest.is_empty() {
+        (_, rest) = token(rest)?;
+    }
+    Some(Literal::Condition(text.into()))
 }
 
 fn word(c: char) -> bool {
@@ -98,6 +160,7 @@ fn extract(m: &Value) -> Option<Sites> {
     loop {
         let n = cursor.node();
         let kind = match n.kind() {
+            "if_statement" | "if_expression" => Some(CONDITION),
             "call" | "call_expression" => Some(CALL),
             "return_statement" | "return_expression" => Some(RETURN),
             _ => None,
@@ -107,6 +170,10 @@ fn extract(m: &Value) -> Option<Sites> {
             let text = raw[n.byte_range()].trim_end_matches(';').trim_end();
             if !seen.insert(key) {
                 sites.remove(&key);
+            } else if kind == CONDITION {
+                if let Some(guard) = header(n, &raw) {
+                    sites.insert(key, guard);
+                }
             } else if !n.has_error()
                 && n.start_position().row == n.end_position().row
                 && text.len() <= 160
@@ -136,6 +203,59 @@ fn extract(m: &Value) -> Option<Sites> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_uses_the_complete_condition_not_the_body_or_an_operator_prefix() {
+        for (path, code, expected, valid) in [
+            (
+                "app.c",
+                "int f(int x) {\n if (x <= 2) {\n return 1;\n }\n return 0;\n}",
+                "if (x <= 2)",
+                "if(x<=2)",
+            ),
+            (
+                "app.rs",
+                "fn f(x:i32) {\n if x <= 2 {\n emit(x);\n }\n}",
+                "if x <= 2",
+                "if x<=2",
+            ),
+            (
+                "app.py",
+                "def f(x):\n    if x <= 2:\n        emit(x)",
+                "if x <= 2",
+                "if x<=2:",
+            ),
+            (
+                "app.ts",
+                "function f(x:number){\n if (x <= 2) {\n emit(x);\n }\n}",
+                "if (x <= 2)",
+                "if(x<=2)",
+            ),
+        ] {
+            let m = json!({"revision":"rev","source_path":path,"start_line":7,"code":code.lines().collect::<Vec<_>>()});
+            let available = sites(&m);
+            let guard = &available[&(8, CONDITION)];
+            assert_eq!(guard.text(), expected, "{path}");
+            assert!(guard.present(&json!(format!("条件为 {valid}。"))));
+            for wrong in [
+                expected.replace("<=", "<"),
+                expected.replace("<=", "< ="),
+                expected.replace('2', "20"),
+                format!("x{expected}"),
+                format!("{expected} && ready"),
+            ] {
+                assert!(!guard.present(&json!(wrong)), "{wrong}");
+            }
+        }
+        for line in [
+            "if (x) if (y) return 1;",
+            "if (s == \"ok\") return 1;",
+            "/* if (x) */",
+        ] {
+            let m = json!({"source_path":"a.c","start_line":1,"code":["int f(int x) {",line,"}"]});
+            assert!(!sites(&m).contains_key(&(2, CONDITION)));
+        }
+    }
 
     #[test]
     fn kinds_come_from_the_pinned_language_and_unique_syntax() {
