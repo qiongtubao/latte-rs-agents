@@ -376,6 +376,9 @@ impl ReviewRound {
             if reason.is_empty() {
                 return Err("缺少修改依据".into());
             }
+            if let Some(error) = disputed_slot(field, reason) {
+                return Err(error);
+            }
             // One writable field may have several independent defects.
             // Give each distinct requirement its own resolution ID.
             if used.insert((field, reason.to_owned())) {

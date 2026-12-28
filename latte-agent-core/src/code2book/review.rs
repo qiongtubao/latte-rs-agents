@@ -428,6 +428,26 @@ pub(crate) enum ReviewRepair {
     },
 }
 
+// A reviewer may explicitly retract its selected slot and name another.
+// Never authorize the other field from free text. Request a fresh selection
+// and retain independent findings through the usual conflict recovery.
+fn disputed_slot(field: &str, reason: &str) -> Option<String> {
+    let selected = prose::prose_slot(field)?;
+    let (before, after) = reason.split_once("需要修改的是")?;
+    if !["不需要修改", "无需修改", "不要改动", "无需改动"].iter().any(|s| before.contains(s)) {
+        return None;
+    }
+    let named = after.trim_start_matches([' ', '`', '：', ':', '「'])
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.').next()?;
+    let actual = ARTICLE_FIELDS.iter().find_map(|candidate| {
+        let slot = prose::prose_slot(candidate)?;
+        (named == slot || named == *candidate).then_some(slot)
+    })?;
+    (selected != actual).then(|| format!(
+        "所选槽位 {selected} 与意见中明确要求修改的 {actual} 不一致，请重新核对并仅选择实际出错的可写槽位。"
+    ))
+}
+
 fn named_requirement_field(issue: &Issue) -> Option<&'static str> {
     let raw = issue.requirement.trim_start();
     // Normalize explicit field paths only at the start of a finding.
@@ -924,6 +944,9 @@ impl ReviewScope {
 
     fn challenge(&self, issue: &Issue) -> Option<String> {
         let (key, field) = issue.target.strip_prefix("articles.")?.split_once('.')?;
+        if let Some(reason) = disputed_slot(field, &issue.requirement) {
+            return Some(reason);
+        }
         if let Some(primary) = self.citations.get(key).and_then(|sources| sources.first()) {
             if let Some(reason) = check_definition_claim(primary, &issue.requirement, || self.bounds.get(key).cloned()) {
                 return Some(reason);
@@ -1982,6 +2005,19 @@ mod tests {
             assert!(reject(json!({"quote":bad,"reason":"过期"})).is_err());
         }
         assert!(reject(json!({"slot":"source","reason":"不可编辑"})).is_err());
+    }
+
+    #[test]
+    fn explicitly_retracted_slot_cannot_authorize_an_edit_or_replay() {
+        let reason = "与源码一致，这里不需要修改，请不要改动。真正需要修改的是 contrast_observe：漏掉了断言。";
+        let field = "coverage.contrast.condition";
+        assert!(disputed_slot(field, reason).unwrap().contains("contrast_observe"));
+        assert!(disputed_slot("coverage.contrast.observe", reason).is_none());
+        assert!(disputed_slot(field, "结合 contrast_observe 修改触发条件").is_none());
+        let scope = ReviewScope::default();
+        assert!(scope.conflicts(&Issue {
+            target: format!("articles.page-0.{field}"), requirement: reason.into(), alternatives: vec![]
+        }));
     }
 
     #[test]
