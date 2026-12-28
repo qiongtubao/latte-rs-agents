@@ -1181,22 +1181,26 @@ impl Repair {
                 (key, value)
             })
             .collect();
+        let trace_context;
+        let trace_mode = if let Some(trace) = self.objections.branch_trace()
+            .filter(|_| selected.contains_key("example_reason"))
+        {
+            let extra = self.before["example_reason"].as_str()
+                .and_then(|s| s.strip_prefix(trace))
+                .unwrap_or("");
+            trace_context = json!({"fixed": trace, "extra": extra});
+            selected.insert("example_reason", &trace_context["extra"]);
+            related.insert("fixed_example_reason".into(), &trace_context["fixed"]);
+            "example_reason 只提交补充说明，固定推演由引擎保留。"
+        } else {
+            ""
+        };
         let context;
         let batch = self.objections.batch();
         let mode = if let Some(plan) = batch {
             context = plan.context();
             selected.insert("explanation", &context);
             "explanation 的 value 按编号提交，每个编号一句完整中文。空句表示补充，其余为替换。"
-        } else if let Some(trace) = self.objections.branch_trace()
-            .filter(|_| selected.contains_key("example_reason"))
-        {
-            let extra = self.before["example_reason"].as_str()
-                .and_then(|s| s.strip_prefix(trace))
-                .unwrap_or("");
-            context = json!({"fixed": trace, "extra": extra});
-            selected.insert("example_reason", &context["extra"]);
-            related.insert("fixed_example_reason".into(), &context["fixed"]);
-            "example_reason 只提交补充说明，固定推演由引擎保留。"
         } else if let Some(edit) = &self.term_edit {
             let key = self.scope[0].as_str();
             let text = field(&self.before, key);
@@ -1219,16 +1223,20 @@ impl Repair {
             related.insert("occupied_term_names".to_owned(), &occupied);
         }
         let extra = self.restored_evidence.as_deref().unwrap_or_default();
-        let types = if batch.is_some() || self.term_edit.is_some() {
+        let types = if (batch.is_some() && self.scope.len() == 1) || self.term_edit.is_some() {
             ""
         } else {
-            "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，其他字段提交字符串，删除越界行讲解用 null。"
+            "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，未单独指定格式的字段提交字符串，删除越界行讲解用 null。"
         };
         format!(
-            "{extra}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{extra}{trace_mode}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
-            json!({"changes":self.scope.iter().map(|key| json!({"target":key,"value":batch.map_or_else(|| json!("修订后的内容"), sentence::Plan::template)})).collect::<Vec<_>>()})
+            json!({"changes":self.scope.iter().map(|key| {
+                let value = batch.filter(|_| key == "explanation")
+                    .map_or_else(|| json!("修订后的内容"), sentence::Plan::template);
+                json!({"target":key,"value":value})
+            }).collect::<Vec<_>>()})
         )
     }
 
@@ -1274,6 +1282,12 @@ impl Repair {
                 return Err(format!("字段 {target} 重复或超出修订范围").into());
             }
             positions.insert(target.clone(), index);
+            // Older mixed-field patches carry the assembled paragraph. Recover
+            // slots only if replay proves every other byte is unchanged.
+            let value = if target == "explanation" && self.scope.len() > 1 {
+                value.as_str().and_then(|text| self.objections.recover_explanation(text))
+                    .unwrap_or(value)
+            } else { value };
             let value = match (target.as_str(), value) {
                 (
                     "introduction" | "explanation" | "recap" | "self_check" | "answer"
@@ -1372,16 +1386,12 @@ impl Repair {
                 match plan.apply(&values) {
                     Ok(text) => Value::String(text),
                     Err((slot, message)) => {
-                        // This plan is the only target. A parent-level finding
-                        // would let a retry overwrite the other validated slots.
                         let mut path = format!("/changes/{index}/value");
                         if let Some(slot) = slot {
                             path.push_str(&format!("/s{slot}"));
                         }
-                        return Err(Rejection {
-                            issues: vec![Issue { path, code: "sentence".into(), message: message.clone() }],
-                            message,
-                        });
+                        conflicts.push(Issue { path, code: "sentence".into(), message });
+                        continue;
                     }
                 }
             } else { value };
@@ -1496,6 +1506,11 @@ impl Repair {
         }
         for (target, reason) in self.retained(&next) {
             if let Some(path) = correction_path(&positions, target) {
+                // A failed sentence edit left the old paragraph in next.
+                // Reporting it again would broaden a slot retry to the whole field.
+                if target == "explanation" && conflicts.iter().any(|issue| issue.code == "sentence") {
+                    continue;
+                }
                 if !unchanged.iter().any(|issue| issue.path == path) {
                     conflicts.push(Issue {
                         path, code: "unresolved_finding".into(),

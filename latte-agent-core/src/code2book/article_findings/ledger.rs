@@ -112,6 +112,16 @@ impl Ledger {
         self.explanation.as_ref().filter(|plan| plan.multiple())
     }
 
+    pub(in crate::code2book) fn recover_explanation(&self, text: &str) -> Option<Value> {
+        let plan = self.explanation.as_ref()?;
+        let slots = plan.recover(text)?;
+        if plan.multiple() {
+            Some(slots)
+        } else {
+            slots.as_object()?.values().next().cloned()
+        }
+    }
+
     fn outside_edit(&self, value: &Value) -> bool {
         self.explanation
             .as_ref()
@@ -203,10 +213,16 @@ impl Ledger {
             .iter()
             .map(|f| revisions::finding_key(material, draft, f))
             .collect();
-        if items.iter().all(|item| item.target == "explanation") && keys.iter().all(Option::is_some)
+        // A sibling field has its own evidence contract. Never discard an
+        // unverified finding inside the paragraph to manufacture a partial plan.
+        let explanation = items
+            .iter()
+            .zip(&keys)
+            .filter(|(item, _)| item.target == "explanation");
+        if explanation.clone().next().is_some() && explanation.clone().all(|(_, key)| key.is_some())
         {
             self.explanation = draft["explanation"].as_str().and_then(|text| {
-                sentence::Plan::verified(text, items.iter().map(|item| item.reason.as_str()))
+                sentence::Plan::verified(text, explanation.map(|(item, _)| item.reason.as_str()))
             });
         }
         // Simultaneous objections to the same excerpt may be distinct errors.

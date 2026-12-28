@@ -784,6 +784,94 @@ mod tests {
         assert!(repair
             .prompt(&vars["material"])
             .contains("fixed_example_reason"));
+        // A separate field must not expand the write scope of the paragraph,
+        // or lose its own read-only trace when both are reviewed together.
+        let mut mixed = vars.clone();
+        let mut body = draft.clone();
+        body["explanation"] = json!("先看输入。这里总会提前返回。最后核对结果。");
+        mixed.insert("article_draft".into(), body.to_string());
+        let source = article_findings::catalog::bind(&payload, "explanation", id).unwrap();
+        let feedback = format!("VERDICT: REJECT\nTARGETS: [\"explanation\",\"example_reason\"]\nexplanation：[FACT]「这里总会提前返回」「{source}」影响：遗漏分支。建议：说明条件。\nexample_reason：[GAP]「{anchor}」影响：缺少参数顺序。建议：解释参数顺序。");
+        let replacement = "条件成立才会提前返回。";
+        for batch in [false, true] {
+            let feedback = if batch {
+                format!(
+                    "{feedback}\nexplanation：[GAP]「{source}」影响：遗漏取反。建议：补充取反。"
+                )
+            } else {
+                feedback.clone()
+            };
+            let mut independent = article_findings::ledger::Ledger::default();
+            independent.reject_with_material(
+                &payload,
+                &body,
+                &feedback.replace(
+                    &format!("example_reason：[GAP]「{anchor}」"),
+                    "example_reason：",
+                ),
+            );
+            assert_eq!(independent.batch().is_some(), batch);
+            assert_eq!(independent.explanation_edit().is_some(), !batch);
+            independent.reject_with_material(
+                &payload,
+                &body,
+                &format!("{feedback}\nexplanation：还需核查。"),
+            );
+            assert!(independent.batch().is_none() && independent.explanation_edit().is_none());
+            let baseline = ReviewBaseline::capture(cwd.path(), &mixed, &feedback, None)
+                .await
+                .unwrap();
+            let repair = Repair::prepare(&mixed, &feedback)
+                .unwrap()
+                .unwrap()
+                .bind_review(Some(&baseline));
+            let prompt = repair.prompt(&mixed["material"]);
+            let template: Value = decode(prompt.split_once("补丁格式：").unwrap().1).unwrap();
+            assert!(prompt.contains("fixed_example_reason"));
+            assert!(template["changes"][1]["value"].is_string());
+            assert_eq!(template["changes"][0]["value"].is_object(), batch);
+            let patch = |value: Value, note: &str| {
+                let mut raw = json!({"changes":[{"target":"example_reason","value":note},{"target":"explanation","value":value}]});
+                repair.binding().bind(&mut raw).unwrap();
+                repair.apply_checked(&raw.to_string())
+            };
+            let tail = "比较结果需要取反。";
+            let edit = if batch {
+                json!({"s2":replacement,"s4":tail})
+            } else {
+                json!(replacement)
+            };
+            let changed: Value = decode(&patch(edit, extra).unwrap()).unwrap();
+            let expected = format!(
+                "先看输入。{replacement}最后核对结果。{}",
+                if batch { tail } else { "" }
+            );
+            assert_eq!(changed["explanation"], expected);
+            assert_eq!(changed["example_reason"], full);
+            let echoed: Value = decode(&patch(json!(expected), extra).unwrap()).unwrap();
+            assert_eq!(echoed, changed);
+            let mutated = expected.replace("先看输入。", "篡改旁句。");
+            assert!(patch(json!(mutated), extra).is_err());
+            let mut revised = mixed.clone();
+            revised.insert("article_draft".into(), changed.to_string());
+            assert!(baseline.focus(&revised, "").is_some());
+            if batch {
+                let failure =
+                    patch(json!({"s2":"多了一句。再一句。","s4":tail}), &reason).unwrap_err();
+                let paths: BTreeSet<_> = failure
+                    .issues
+                    .iter()
+                    .map(|issue| issue.path.as_str())
+                    .collect();
+                assert_eq!(
+                    paths,
+                    BTreeSet::from(["/changes/0/value", "/changes/1/value/s2"])
+                );
+                let missing = json!({"base":repair.binding().base,"changes":[{"target":"explanation","value":{}}]});
+                let failure = repair.apply_checked(&missing.to_string()).unwrap_err();
+                assert_eq!(failure.issues[0].code, "incomplete_article_patch");
+            }
+        }
         let original = vars["article_draft"].clone();
         for (text, valid) in [(full.as_str(), true), (extra, false), (&reason, false)] {
             draft["example_reason"] = json!(text);
