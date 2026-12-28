@@ -411,10 +411,8 @@ impl<'a> ArticleContract<'a> {
         Self {
             version: 1,
             article,
-            required_note_lines: required_note_lines(m).collect(),
-            read_only_note_lines: required_note_lines(m)
-                .filter(|&line| review_calls::call_note(m, line).is_some())
-                .collect(),
+            required_note_lines: article_batches::note_plan(m).lines.clone(),
+            read_only_note_lines: article_batches::note_plan(m).fixed.keys().copied().collect(),
             example_mode: if m.experiment.is_some() {
                 "experiment"
             } else {

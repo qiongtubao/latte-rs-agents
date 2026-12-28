@@ -719,28 +719,6 @@ pub(in crate::code2book) fn numeric_conflict(
     None
 }
 
-// Rebuild the same bounded group for validation, review and patch replay.
-// Existing address/argument facts take precedence over a calculation.
-pub(in crate::code2book) fn calculation_note(m: &Material, line: usize) -> Option<String> {
-    let calc = derive(m)?;
-    let range = calc.first..=calc.last.checked_add(2)?;
-    if !range.contains(&line) {
-        return None;
-    }
-    let lines: Vec<_> = article_contract::required_note_lines(m)
-        .filter(|n| range.contains(n))
-        .collect();
-    let mut notes: BTreeMap<_, _> = lines
-        .iter()
-        .filter_map(|&n| review_calls::base_call_note(m, n).map(|note| (n, note)))
-        .collect();
-    if notes.contains_key(&line) {
-        return None;
-    }
-    calc.seed(&lines, &mut notes);
-    notes.remove(&line)
-}
-
 impl Calculation {
     pub(super) fn seed(&self, lines: &[usize], notes: &mut BTreeMap<usize, String>) {
         let n = self.first;
@@ -1116,7 +1094,7 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         m.code.insert(4, "      &info[index], count);".into());
         let mut vars = article_repair::tests::fixture();
         let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
-        let note = calculation_note(&m, 46).unwrap();
+        let note = derived_note(&m, 46).unwrap();
         assert!(note.contains("第 4 个实参"));
         draft.notes.insert(46, note);
         vars.insert("material".into(), compact(&m).unwrap());

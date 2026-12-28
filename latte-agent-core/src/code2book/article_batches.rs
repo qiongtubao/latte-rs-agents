@@ -9,14 +9,44 @@ mod origins;
 pub(super) use origins::{calculation_origins, guard_conflict, symbol_conflict};
 pub(super) use calculation::{calculation_evidence, numeric_conflict, Formula, GeneratedTerms};
 
-// Use the same precedence as Batch::start when validating a repair.
-pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
-    calculation::calculation_note(m, line).or_else(|| {
-        if review_calls::base_call_note(m, line).is_some() {
-            return None;
+// One checklist per pinned material. Never trust a saved or model-supplied
+// read-only list. Call evidence owns its own review disputes, while the
+// remaining fixed rows use the local derivation checks.
+#[derive(Debug)]
+pub(super) struct NotePlan {
+    pub(super) lines: Vec<usize>,
+    pub(super) fixed: BTreeMap<usize, String>,
+    call_lines: BTreeSet<usize>,
+}
+
+pub(super) fn note_plan(m: &Material) -> &NotePlan {
+    m.note_plan.get_or_init(|| {
+        let lines: Vec<_> = article_contract::required_note_lines(m).collect();
+        let mut fixed: BTreeMap<_, _> = lines
+            .iter()
+            .filter_map(|&line| review_calls::base_call_note(m, line).map(|note| (line, note)))
+            .collect();
+        let call_lines = fixed.keys().copied().collect();
+        if let Some(calc) = calculation::derive(m) {
+            calc.seed(&lines, &mut fixed);
         }
-        local_note(m, line)
+        for &line in &lines {
+            if let std::collections::btree_map::Entry::Vacant(slot) = fixed.entry(line) {
+                if let Some(note) = local_note(m, line) {
+                    slot.insert(note);
+                }
+            }
+        }
+        NotePlan { lines, fixed, call_lines }
     })
+}
+
+pub(super) fn derived_note(m: &Material, line: usize) -> Option<String> {
+    let plan = note_plan(m);
+    if plan.call_lines.contains(&line) {
+        return None;
+    }
+    plan.fixed.get(&line).cloned()
 }
 
 fn local_note(m: &Material, line: usize) -> Option<String> {
@@ -568,8 +598,7 @@ pub(super) fn review_seed(
     }
     // Use the writer's exact precedence. A stale engine-owned note cannot
     // be fixed by a prose patch, even when other fields also need repair.
-    let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
-    if generated_notes(&m, &lines)
+    if note_plan(&m).fixed
         .iter()
         .any(|(line, expected)| draft.notes.get(line) != Some(expected))
     {
@@ -676,22 +705,6 @@ pub(super) fn stale_guard(m: &Material, draft: &Draft) -> Option<(usize, String)
     })
 }
 
-fn generated_notes(m: &Material, lines: &[usize]) -> BTreeMap<usize, String> {
-    let mut notes = lines
-        .iter()
-        .filter_map(|&line| review_calls::base_call_note(m, line).map(|note| (line, note)))
-        .collect();
-    if let Some(calc) = calculation::derive(m) {
-        calc.seed(lines, &mut notes);
-    }
-    for &line in lines {
-        if let Some(note) = local_note(m, line) {
-            notes.entry(line).or_insert(note);
-        }
-    }
-    notes
-}
-
 impl Batch {
     pub(crate) fn start(
         raw: &str,
@@ -705,8 +718,9 @@ impl Batch {
         if let Some(callers) = payload.get("caller_context") {
             m.callers = serde_json::from_value(callers.clone()).map_err(|e| e.to_string())?;
         }
-        let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
-        let notes = generated_notes(&m, &lines);
+        let plan = note_plan(&m);
+        let lines = plan.lines.clone();
+        let notes = plan.fixed.clone();
         let mut local = local_material(&payload);
         if let Some(call) = article_contract::primary_call::derive(&m) {
             local["primary_call"] = json!(call);
@@ -752,7 +766,9 @@ impl Batch {
     ) -> Result<(), String> {
         let draft = previous.draft;
         let current = signatures(payload, &draft, step)?;
-        if !draft.notes.keys().copied().eq(self.lines.iter().copied()) {
+        // An authenticated subset may omit newly required rows. A foreign
+        // row makes the alignment ambiguous, so discard that whole seed.
+        if draft.notes.keys().any(|line| self.lines.binary_search(line).is_err()) {
             return Ok(());
         }
         if previous.signatures["notes"] != current["notes"] {
@@ -762,7 +778,7 @@ impl Batch {
             };
             // Changed derived inputs may invalidate cross-file row
             // references even when the visible excerpt did not move.
-            let generated = generated_notes(&old, &self.lines);
+            let generated = &note_plan(&old).fixed;
             for (&line, note) in &draft.notes {
                 // A former generated line must not silently become authored.
                 // Keep current engine outputs and validate every sibling anew.
@@ -2221,6 +2237,22 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             let repaired: Draft = decode(&result).unwrap();
             polish::check_change(&draft, &repaired, &format!("notes.{invalid}")).unwrap();
             article_contract::check_submission(&repaired, &batch.material).unwrap();
+
+            // A missing row in an authenticated legacy draft is repairable.
+            // A deletion after signing must never inherit its siblings.
+            let mut partial = draft.clone();
+            partial.notes.remove(&invalid);
+            let partial_signatures = signatures(&payload, &partial, step).unwrap();
+            assert_eq!(restore(&partial, saved.clone()).pending(), [42, 43]);
+            let partial_batch = restore(&partial, partial_signatures);
+            assert_eq!(partial_batch.pending(), [invalid]);
+            let Output::Complete(completed) = partial_batch.accept(&reply).unwrap() else {
+                panic!("only the missing row should need writing")
+            };
+            assert_eq!(completed, result);
+            partial.notes.insert(99, "不属于当前引文。".into());
+            let extra = signatures(&payload, &partial, step).unwrap();
+            assert_eq!(restore(&partial, extra).pending(), [42, 43]);
 
             for key in ["example", "body", "framing", "review_sources"] {
                 let mut stale = saved.clone();

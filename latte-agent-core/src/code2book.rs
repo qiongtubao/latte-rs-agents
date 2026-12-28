@@ -3737,6 +3737,8 @@ struct Material {
     identifiers: std::sync::OnceLock<identifier_facts::Index>,
     #[serde(skip)]
     note_sites: std::sync::OnceLock<article_findings::NoteSites>,
+    #[serde(skip)]
+    note_plan: std::sync::OnceLock<article_batches::NotePlan>,
     // Visible to review and bound to the approval digest. Legacy articles
     // have no generated walkthrough and keep their original serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6430,6 +6432,7 @@ fn article_material(
         comparison_inputs: book.comparison_inputs.get(&article.key).cloned(),
         identifiers: Default::default(),
         note_sites: Default::default(),
+        note_plan: Default::default(),
         calculation_steps: Vec::new(),
         callee_locals: Vec::new(),
         local_call_context: Vec::new(),
@@ -6747,7 +6750,7 @@ fn check_fields(d: &Draft, material: &Material) -> article_repair::Failure {
             failures.add(&format!("notes.{line}"), reason);
         }
     }
-    for number in article_contract::required_note_lines(material) {
+    for &number in &article_batches::note_plan(material).lines {
         if !d.notes.get(&number).is_some_and(|note| article_text_error(note).is_none()) {
             failures.add(&format!("notes.{number}"), "源码讲解缺失或格式无效");
         }
