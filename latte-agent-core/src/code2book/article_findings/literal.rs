@@ -164,12 +164,48 @@ pub(super) fn sites(m: &Value) -> Sites {
     extract(m).unwrap_or_default()
 }
 
-// Only a direct assertion about the annotated line is a source quotation.
-// Free prose, hypothetical inputs and statements about other lines have no
-// such obligation. Share the review catalog's uniqueness and syntax rules.
 #[derive(Debug)]
 pub(in crate::code2book) struct NoteSites(Sites);
 
+impl NoteSites {
+    fn for_material(m: &Material) -> &Sites {
+        &m.note_sites
+            .get_or_init(|| {
+                Self(sites(&json!({
+                    "source_path":m.source_path, "start_line":m.start_line, "code":m.code
+                })))
+            })
+            .0
+    }
+}
+
+// Both syntax nodes must cover the entire row together. Merely sharing a
+// line does not prove that the return belongs to the branch.
+pub(in crate::code2book) fn inline_guard_note(m: &Material, line: usize) -> Option<String> {
+    let row = m.code.get(line.checked_sub(m.start_line)?)?.trim();
+    if !row.starts_with("if") || !row.contains("return") {
+        return None;
+    }
+    let index = NoteSites::for_material(m);
+    let guard = index.get(&(line as u64, CONDITION))?.text();
+    let exit = index.get(&(line as u64, RETURN))?.text();
+    let body = row.strip_prefix(guard)?.trim();
+    let body = if let Some(block) = body.strip_prefix('{') {
+        block.strip_suffix('}')?.trim()
+    } else {
+        body.strip_prefix(':').unwrap_or(body).trim()
+    };
+    if body.strip_suffix(';').unwrap_or(body).trim_end() != exit {
+        return None;
+    }
+    Some(format!(
+        "当 {guard} 的条件成立时，执行 {exit}。条件不成立时，跳过这条返回语句。"
+    ))
+}
+
+// Only a direct assertion about the annotated line is a source quotation.
+// Free prose, hypothetical inputs and statements about other lines have no
+// such obligation. Share the review catalog's uniqueness and syntax rules.
 pub(in crate::code2book) fn note_literal_conflict(
     m: &Material,
     line: usize,
@@ -208,12 +244,7 @@ pub(in crate::code2book) fn note_literal_conflict(
     } else {
         return None;
     };
-    let index = m.note_sites.get_or_init(|| {
-        NoteSites(sites(&json!({
-            "source_path":m.source_path, "start_line":m.start_line, "code":m.code
-        })))
-    });
-    let expected = index.0.get(&(line as u64, kind))?;
+    let expected = NoteSites::for_material(m).get(&(line as u64, kind))?;
     // A quoted if statement may include its body on the same row.
     let row = m
         .code
@@ -314,6 +345,22 @@ fn extract(m: &Value) -> Option<Sites> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_guard_never_claims_an_unrelated_return() {
+        for row in [
+            "if (x) emit(x); return y;",
+            "if (x) { emit(x); return y; }",
+            "if (x) return y; else return z;",
+            "if (x) if (y) return z;",
+            "if (x) return y; emit(x);",
+            "if (x) { /* return y; */ }",
+        ] {
+            let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+            m.code = vec![row.into()];
+            assert!(inline_guard_note(&m, m.start_line).is_none(), "{row}");
+        }
+    }
 
     #[test]
     fn header_uses_the_complete_condition_not_the_body_or_an_operator_prefix() {

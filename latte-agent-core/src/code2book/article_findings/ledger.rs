@@ -452,7 +452,8 @@ mod tests {
         ]);
         vars.insert("material".into(), m.to_string());
         let mut draft: Value = decode(&vars["article_draft"]).unwrap();
-        draft["notes"]["44"] = json!("条件成立时返回嵌套调用的结果。");
+        let material: Material = serde_json::from_value(m.clone()).unwrap();
+        draft["notes"]["44"] = json!(article_batches::derived_note(&material, 44).unwrap());
         draft["notes"]["45"] = json!("这里返回第一个参数。");
         let original = draft.to_string();
         vars.insert("article_draft".into(), original.clone());

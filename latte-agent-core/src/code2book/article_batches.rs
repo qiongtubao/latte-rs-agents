@@ -33,6 +33,7 @@ fn local_note(m: &Material, line: usize) -> Option<String> {
         .get(&line)
         .map(|fact| fact.note())
         .or_else(|| macro_evidence::guarded_note(m, line))
+        .or_else(|| article_findings::inline_guard_note(m, line))
 }
 
 mod refresh;
@@ -565,7 +566,13 @@ pub(super) fn review_seed(
             return None;
         }
     }
-    if stale_guard(&m, &draft).is_some() {
+    // Use the writer's exact precedence. A stale engine-owned note cannot
+    // be fixed by a prose patch, even when other fields also need repair.
+    let lines: Vec<_> = article_contract::required_note_lines(&m).collect();
+    if generated_notes(&m, &lines)
+        .iter()
+        .any(|(line, expected)| draft.notes.get(line) != Some(expected))
+    {
         return None;
     }
     if signatures(payload, &draft, step).ok()?["framing"] != saved {
@@ -1527,6 +1534,66 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             ("`in`", "`out`")
         );
         assert_eq!(example.example_reason, "直接传入 size");
+    }
+
+    #[test]
+    fn inline_guard_is_complete_before_writing_and_on_restore() {
+        let workflow: WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        ))
+        .unwrap();
+        let step = workflow.steps.iter().find(|s| s.id == "write").unwrap();
+        let vars = article_repair::tests::fixture();
+        for (path, code, guard) in [
+            (
+                "app.c",
+                "if (x <= y) return wrap(pick(x, y));",
+                "if (x <= y)",
+            ),
+            (
+                "app.ts",
+                "if (x <= y) { return wrap(pick(x, y)); }",
+                "if (x <= y)",
+            ),
+            ("app.py", "if x <= y: return wrap(pick(x, y))", "if x <= y"),
+            (
+                "app.rs",
+                "if x <= y { return wrap(pick(x, y)); }",
+                "if x <= y",
+            ),
+        ] {
+            let mut payload: Value = decode(&vars["material"]).unwrap();
+            payload["source_path"] = json!(path);
+            payload["code"] = json!([code, "free(x);"]);
+            let raw = payload.to_string();
+            let batch = Batch::start(&raw, step, None).unwrap();
+            assert_eq!(batch.pending(), [43], "{path}");
+            let fixed = &batch.notes[&42];
+            assert!(
+                fixed.contains(guard) && fixed.contains("return wrap(pick(x, y))"),
+                "{fixed}"
+            );
+            let m = &batch.material;
+            assert_eq!(article_contract::note_error(m, 42, fixed), None);
+            let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+            assert!(article_contract::check_submission(&draft, m)
+                .unwrap_err()
+                .only_field("notes.42"));
+            let signatures = signatures(&payload, &draft, step).unwrap();
+            let restored = Batch::start(
+                &raw,
+                step,
+                Some(Prior {
+                    draft: draft.clone(),
+                    signatures,
+                }),
+            )
+            .unwrap();
+            assert_eq!(restored.notes[&42], *fixed);
+            assert_eq!(restored.notes[&43], draft.notes[&43]);
+            draft.notes.insert(42, fixed.clone());
+            article_contract::check_submission(&draft, m).unwrap();
+        }
     }
 
     #[test]
