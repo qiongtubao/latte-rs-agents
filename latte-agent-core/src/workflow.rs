@@ -12801,7 +12801,7 @@ async fn run_article_series(
     let total = articles.topics.len();
     let start = resume.map_or(0, |(index, _)| index);
     let mut reports = Vec::with_capacity(total - start);
-    let result = async {
+    let result = crate::code2book::source_snapshot::series(async {
         for (index, article) in articles.topics.into_iter().enumerate().skip(start) {
             *recoverable = false;
             let position = format!("整书增量更新 [{}/{}] {}", index + 1, total, article);
@@ -12820,7 +12820,7 @@ async fn run_article_series(
             reports.push(out);
         }
         Ok(reports.join("\n"))
-    }.await;
+    }).await;
     report_meter(ctx, &wf.name, owned.as_deref());
     if result.is_ok() {
         let _ = ctx.event_tx.send(ChatEvent::Status {

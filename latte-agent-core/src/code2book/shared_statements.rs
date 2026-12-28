@@ -21,7 +21,7 @@ pub(super) fn parse(
     }
     let lang = graph_language(path).ok()?;
     let sites = symbols::index(lang, raw).ok()?;
-    let tree = symbols::parser_for(lang).ok()?.parse(raw, None)?;
+    let tree = source_snapshot::parse(lang, raw)?;
     Some((sites, tree))
 }
 

@@ -132,7 +132,7 @@ fn definition(
         .map(str::len)
         .sum::<usize>()
         + row.find('#')?;
-    let tree = symbols::parser_for("c").ok()?.parse(&raw, None)?;
+    let tree = source_snapshot::parse("c", &raw)?;
     let mut node = tree
         .root_node()
         .descendant_for_byte_range(offset, offset + 1)?;

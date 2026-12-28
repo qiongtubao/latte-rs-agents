@@ -22,6 +22,7 @@ mod review_evidence;
 mod macro_evidence;
 mod local_facts;
 mod shared_statements;
+pub(crate) mod source_snapshot;
 mod field_evidence;
 mod identifier_facts;
 mod calculation_steps;
@@ -3809,17 +3810,19 @@ fn pinned_source_text(
     if !safe_path(path) || revision.len() < 40 || !revision.bytes().all(|n| n.is_ascii_hexdigit()) {
         return Err(format!("无效源码引用 {revision}:{path}"));
     }
-    let reference = format!("{revision}:{path}");
-    let size = git(cwd, &["cat-file", "-s", &reference])?;
-    if String::from_utf8_lossy(&size)
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(usize::MAX)
-        > max_bytes
-    {
-        return Err(format!("源码文件超过取证上限: {path}"));
-    }
-    String::from_utf8(git(cwd, &["show", &reference])?).map_err(|e| format!("{path}: {e}"))
+    source_snapshot::read(cwd, revision, path, max_bytes, || {
+        let reference = format!("{revision}:{path}");
+        let size = git(cwd, &["cat-file", "-s", &reference])?;
+        if String::from_utf8_lossy(&size)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(usize::MAX)
+            > max_bytes
+        {
+            return Err(format!("源码文件超过取证上限: {path}"));
+        }
+        String::from_utf8(git(cwd, &["show", &reference])?).map_err(|e| format!("{path}: {e}"))
+    })
 }
 
 fn identifier(value: &str) -> bool {
@@ -6257,7 +6260,7 @@ pub(crate) fn verify_series_prefix(
         return Err("续跑期间大纲已变化，请重新运行整书增量更新".into());
     }
     let prefix = series.topics.get(..completed).ok_or("续跑位置超出文章列表")?;
-    publication::verify_prefix(&root, id, &book, prefix, workflow)
+    source_snapshot::with_snapshot(|| publication::verify_prefix(&root, id, &book, prefix, workflow))
 }
 
 /// Execution ownership is distinct from the short publication lock. A
@@ -7068,9 +7071,11 @@ fn prepare_article(
     book: &Book,
     workflow: &crate::workflow::WorkflowDef,
 ) -> Result<(Material, Value, String, ArticlePolicy), String> {
-    let (id, _, article) = article_ref(topic)?;
-    let (upstream, dependencies) = publication::check_upstream(cwd, id, book, article)?;
-    prepare_with_upstream(cwd, topic, book, workflow, upstream, dependencies)
+    source_snapshot::with_snapshot(|| {
+        let (id, _, article) = article_ref(topic)?;
+        let (upstream, dependencies) = publication::check_upstream(cwd, id, book, article)?;
+        prepare_with_upstream(cwd, topic, book, workflow, upstream, dependencies)
+    })
 }
 
 fn prepare_with_upstream(

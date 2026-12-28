@@ -21,9 +21,7 @@ fn unparen(mut node: Node<'_>) -> Option<Node<'_>> {
 }
 
 pub(super) fn parse_c(raw: &str) -> Option<tree_sitter::Tree> {
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_c::LANGUAGE.into()).ok()?;
-    parser.parse(raw, None)
+    source_snapshot::parse("c", raw)
 }
 
 pub(super) fn definition<'a>(

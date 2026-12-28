@@ -440,7 +440,7 @@ pub(super) fn with_definition(
         }
         (
             symbols::index(lang, raw).ok()?,
-            symbols::parser_for(lang).ok()?.parse(raw, None)?,
+            source_snapshot::parse(lang, raw)?,
         )
     };
     let site = defining_site(&sites, &source)?;

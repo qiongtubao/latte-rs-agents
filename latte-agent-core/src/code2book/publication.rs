@@ -1021,6 +1021,10 @@ impl Edition {
 }
 
 pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
+    source_snapshot::with_snapshot(|| export_snapshot(cwd, topic))
+}
+
+fn export_snapshot(cwd: &Path, topic: &str) -> Result<String, String> {
     let (id, name) = topic
         .trim()
         .split_once(char::is_whitespace)
