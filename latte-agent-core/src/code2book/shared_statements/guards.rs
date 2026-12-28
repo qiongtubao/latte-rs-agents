@@ -285,6 +285,10 @@ pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, 
                     .or_default()
                     .push(input.note(line, &a.source.symbol));
             }
+            // Each slice has a different entry point, even in the same function.
+            if let Some(note) = return_facts::branches::prior_return_note(&raw, &a.source) {
+                notes.entry(a.key.clone()).or_default().push(note);
+            }
             if graph_language(path) != Ok("c") || !seen.insert(site.byte_end()) {
                 continue;
             }

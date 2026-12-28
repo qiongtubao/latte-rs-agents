@@ -7200,6 +7200,11 @@ fn prepare_with_upstream(
             MAX_TARGET_SOURCE_BYTES,
         )?;
         if item.coverage.is_some() {
+            if let Some(span) = &item.source.definition {
+                if let Some(guards) = return_facts::branches::prior_returns(&raw, &item.source, span) {
+                    facts.insert("prior_returns", guards);
+                }
+            }
             if let Some(calls) = material.prerequisite_calls.as_deref() {
                 facts.insert("prerequisite_calls", calls.clone());
             }

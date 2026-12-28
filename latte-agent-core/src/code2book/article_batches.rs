@@ -413,8 +413,11 @@ pub(super) fn local_material(payload: &Value) -> Value {
 // this question. Keep multi-window definitions together or omit them.
 fn note_evidence(payload: &Value) -> Option<String> {
     let mut prior = call_and_macro_evidence(payload);
-    for entry in payload["local_call_context"].as_array().into_iter().flatten()
-        .filter(|item| article_findings::catalog::call_lines(payload, item).is_some())
+    let guards = payload.get("prior_returns");
+    for entry in guards.into_iter().chain(
+        payload["local_call_context"].as_array().into_iter().flatten()
+            .filter(|item| article_findings::catalog::call_lines(payload, item).is_some())
+    )
     {
         let extra = compact(entry).ok()?;
         if extra.len() + prior.as_ref().map_or(0, |s| s.len() + 1) <= MAX_REVIEW_TAIL_BYTES {
@@ -1423,6 +1426,18 @@ mod tests {
             assert!(next.example_check().is_none());
             assert_eq!(example.example_reason, reason);
         }
+    }
+
+    #[test]
+    fn line_notes_keep_prior_returns_when_other_context_does_not_fit() {
+        let guards = json!({"顺序执行到引文前以下判断均须为假":[{"if_line":3,"true_returns_at":4}]});
+        let payload = json!({
+            "prior_returns": guards,
+            "start_line": 6, "source_path": "test.c", "code": ["return x;"],
+            "field_evidence": [{"read_path":"test.c","read":{"start":6},
+                "local":"x".repeat(MAX_REVIEW_TAIL_BYTES)}]
+        });
+        assert_eq!(note_evidence(&payload), Some(compact(&guards).unwrap()));
     }
 
     #[test]

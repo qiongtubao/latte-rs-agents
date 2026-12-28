@@ -251,9 +251,40 @@ fn false_edge(code: &str, test: Node<'_>) -> Option<String> {
     }
 }
 
+#[derive(Serialize)]
+struct PriorReturn {
+    if_line: usize,
+    condition: String,
+    #[serde(rename = "到达引文所需条件")]
+    required: Option<String>,
+    true_returns_at: usize,
+}
+
+// Keep the original conditions for review. In reader-facing text only
+// show single-line expressions, never splice a multiline C comment into a task.
+pub(in crate::code2book) fn prior_return_note(raw: &str, source: &Source) -> Option<String> {
+    let guards = prior_guards(raw, source, source.definition.as_ref()?)?;
+    let mut note = format!("沿函数顺序执行到第 {} 行前，逐项核对提前返回。", source.start);
+    for guard in guards {
+        if guard.condition.contains(['\n', '\r']) {
+            return None;
+        }
+        let _ = write!(note, "第 {} 行 {} 须为假，否则在第 {} 行返回。",
+            guard.if_line, guard.condition, guard.true_returns_at);
+        if let Some(required) = guard.required {
+            let _ = write!(note, "{required}。");
+        }
+    }
+    Some(note)
+}
+
+pub(in crate::code2book) fn prior_returns(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
+    Some(json!({"顺序执行到引文前以下判断均须为假":prior_guards(raw, source, span)?}))
+}
+
 // A top-level if ending in return rules out its true edge on sequential
 // paths to a later citation. Keep the original test, including macros.
-pub(in crate::code2book) fn prior_returns(raw: &str, source: &Source, span: &Definition) -> Option<Value> {
+fn prior_guards(raw: &str, source: &Source, span: &Definition) -> Option<Vec<PriorReturn>> {
     if span.start == 0 || source.start <= span.start || source.end > span.end
         || span.end.checked_sub(span.start)? >= MAX_REPAIR_FUNCTION_LINES
         || graph_language(&source.path).ok()? != "c"
@@ -294,12 +325,16 @@ pub(in crate::code2book) fn prior_returns(raw: &str, source: &Source, span: &Def
         if exit.kind() == "return_statement" {
             let test = stmt.child_by_field_name("condition")?;
             let condition = test.utf8_text(code.as_bytes()).ok()?;
-            guards.push(json!({"if_line":span.start + stmt.start_position().row,
-                "condition":condition,"到达引文所需条件":false_edge(&code, test),"true_returns_at":span.start + exit.start_position().row}));
+            guards.push(PriorReturn {
+                if_line: span.start + stmt.start_position().row,
+                condition: condition.into(),
+                required: false_edge(&code, test),
+                true_returns_at: span.start + exit.start_position().row,
+            });
         }
     }
     let facts = json!({"顺序执行到引文前以下判断均须为假":guards});
-    (!guards.is_empty() && facts.to_string().len() <= 1024).then_some(facts)
+    (!guards.is_empty() && facts.to_string().len() <= 1024).then_some(guards)
 }
 
 fn extract(code: &str, source: &Source, span: &Definition) -> Option<Flow> {
@@ -594,6 +629,13 @@ alloc(int x, int adjust) {
             {"if_line":4, "condition":"(likely(x != 0))", "到达引文所需条件":"若 likely 保持参数真假值，则 x == 0", "true_returns_at":6},
             {"if_line":8, "condition":"(!adjust)", "到达引文所需条件":"adjust 为真", "true_returns_at":8}
         ]}));
+        let note = prior_return_note(code, &source).unwrap();
+        assert!(note.contains("第 10 行前") && note.contains("第 6 行返回"));
+        assert!(note.contains("若 likely 保持参数真假值，则 x == 0"));
+        assert!(note.contains("adjust 为真") && !note.contains("第 9 行"));
+        source.start = 4;
+        assert!(prior_return_note(code, &source).is_none());
+        source.start = 10;
         source.symbol = "other".into();
         assert!(prior_returns(code, &source, &span).is_none());
     }
