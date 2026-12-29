@@ -108,6 +108,11 @@ pub(super) fn check(
     }
     let c = graph_language(&source.path).ok()? == "c";
     if c && field.ends_with(".condition") {
+        if let Some(reason) = lines.cwd.and_then(|cwd| {
+            argument_paths::boolean::named_path(cwd, survey, source, condition)
+        }) {
+            return Some(reason);
+        }
         if let Some(reason) = assert_inputs::check(lines, survey, source, condition, observe) {
             return Some(reason);
         }

@@ -43,15 +43,8 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     None
 }
 
-// The survey truncates edges. Search only pinned survey paths and verify
-// every candidate with the same argument decoder as the first hop.
-fn alternatives(
-    paths: &mut Paths<'_>,
-    survey: &Survey,
-    caller: &str,
-    owner_path: &str,
-    pos: (usize, usize),
-) -> Option<String> {
+// The survey may keep a file but omit its less prominent definitions.
+fn candidate_files<'a>(cwd: &Path, survey: &'a Survey, caller: &str) -> Option<Vec<&'a str>> {
     let mut args = vec![
         "--literal-pathspecs",
         "grep",
@@ -75,16 +68,94 @@ fn alternatives(
     if args.len() == options {
         return None;
     }
-    let hits = String::from_utf8(git(paths.cwd, &args).ok()?).ok()?;
+    let hits = String::from_utf8(git(cwd, &args).ok()?).ok()?;
+    hits.split_terminator('\0').map(|hit| {
+        let (_, path) = hit.split_once(':')?;
+        survey.files.get_key_value(path).map(|(key, _)| key.as_str())
+    }).collect()
+}
+
+// A named entry point and relay bind an experiment to a particular call.
+// Never generalize from a sampled caller list: resolve both edges in the
+// pinned files and require a unique site in each named function.
+fn unique_call<'a>(file: &'a File, caller: &str, callee: &str) -> Option<&'a symbols::Site> {
+    let mut defs = file.sites.iter().filter(|s| s.kind == Kind::Definition && s.name == caller);
+    let owner = defs.next()?;
+    if defs.next().is_some() {
+        return None;
+    }
+    let mut calls = file.sites.iter().filter(|s| {
+        s.kind == Kind::Call && s.name == callee && owner.contains_call(s)
+    });
+    let site = calls.next()?;
+    calls.next().is_none().then_some(site)
+}
+
+pub(in crate::code2book) fn named_path(
+    cwd: &Path,
+    survey: &Survey,
+    source: &Source,
+    text: &str,
+) -> Option<String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:通过|经由|经)\s*([A-Za-z_][A-Za-z_0-9]*)\s*路径调用\s*([a-zA-Z_][a-zA-Z_0-9]*)",
+            r"\s*[，,]\s*使\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:为|==|=)\s*(true|false)",
+            r"(?:[、，,。]|$)"
+        )).unwrap()
+    });
+    if text.contains(['或', '？', '?']) || text.contains("||") {
+        return None;
+    }
+    let hit = CLAIM.captures(text.trim())?;
+    let (entry, relay, flag, claim) = (&hit[1], &hit[2], &hit[3], &hit[4]);
+    let mut paths = Paths::new(cwd, &survey.revision);
+    let mut unique_path = |name: &str| {
+        let mut found = None;
+        for path in candidate_files(cwd, survey, name)? {
+            let file = paths.by_path(path)?;
+            for _ in file.sites.iter().filter(|s| s.kind == Kind::Definition && s.name == name) {
+                if found.replace(path).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
+    };
+    let entry_path = unique_path(entry)?;
+    let relay_path = unique_path(relay)?;
+    let leaf = paths.by_path(&source.path)?;
+    let function = defining_site(&leaf.sites, source)?.syntax_node(&leaf.tree)?;
+    let (index, arity) = values::position(function, &leaf.text, flag, true)?;
+    let link = paths.linked(&source.path, &source.symbol, relay_path)?;
+    let call = unique_call(link.file, relay, &source.symbol)?;
+    let (owner, arg) = link.at(call.start)?.argument(call, index, arity)?;
+    let forward = values::resolve(owner.syntax_node(&link.file.tree)?, arg, &link.file.text, true)?;
+    if forward.name != flag {
+        return None;
+    }
+    let link = paths.linked(relay_path, relay, entry_path)?;
+    let call = unique_call(link.file, entry, relay)?;
+    let (_, arg) = link.at(call.start)?.argument(call, forward.index, forward.arity)?;
+    let actual = &link.file.text[arg.byte_range()];
+    (matches!(actual, "true" | "false") && actual != claim).then(|| format!(
+        "固定版本 {entry_path}:{} 的 {entry} 调用 {relay} 时第 {} 个实参为 {actual}，转发到 {} 时 {flag}={actual}，与实验中的 {flag}={claim} 冲突。请修正调用入口或取值并核对观察结果。",
+        call.start, forward.index + 1, source.symbol
+    ))
+}
+
+// The survey truncates edges. Search only pinned survey paths and verify
+// every candidate with the same argument decoder as the first hop.
+fn alternatives(
+    paths: &mut Paths<'_>,
+    survey: &Survey,
+    caller: &str,
+    owner_path: &str,
+    pos: (usize, usize),
+) -> Option<String> {
     let mut values = BTreeMap::new();
     let mut matched = false;
-    for hit in hits.split_terminator('\0') {
-        let Some((_, path)) = hit.split_once(':') else {
-            continue;
-        };
-        if !survey.files.contains_key(path) {
-            continue;
-        }
+    for path in candidate_files(paths.cwd, survey, caller)? {
         let link = paths.linked(owner_path, caller, path)?;
         let file = link.file;
         // Do not join calls to different same-named static functions.
@@ -222,7 +293,7 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     git(cwd, &["init", "-q"]).unwrap();
-    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\n";
+    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\nvoid pass_on(bool ready) { send(1, ready); }\nvoid entry(void) { pass_on(false); }\nvoid both(void) { pass_on(false); pass_on(true); }\n";
     std::fs::write(cwd.join("calls.c"), code).unwrap();
     std::fs::write(cwd.join("entry.c"),"void a(void) { relay(false, 1); changed(true, 1); }\nvoid b(void) { relay(/*input*/ true, 2); changed(false, 2); }").unwrap();
     git(cwd, &["add", "."]).unwrap();
@@ -245,6 +316,23 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     std::fs::write(cwd.join("entry.c"), "unrelated worktree").unwrap();
     let survey: Survey = decode(&json!({"revision":rev.trim(),"topic":"test","format":"md","files":{"calls.c":{},"entry.c":{}}}).to_string()).unwrap();
     let mut article: Article = decode(&json!({"key":"item","title":"分发","question":"何时分发？","source":{"path":"calls.c","symbol":"send","start":1,"end":1},"coverage":{"stages":["state"],"condition":"测试","observe":"核对结果"}}).to_string()).unwrap();
+    let verify = |text: &str| named_path(cwd, &survey, &article.source, text);
+    let bad = "通过 entry 路径调用 pass_on，使 ready 为 true、other 为 false，进入 send";
+    assert!(verify(bad).unwrap().contains("ready=false"));
+    for safe in [
+        bad.replace("true", "false"),
+        bad.replace("entry", "both"),
+        bad.replace("entry", "unknown"),
+        bad.replace("true、", "true 或"),
+        bad.replace("true、", "true_value、"),
+        format!("假设{bad}"),
+    ] {
+        assert!(verify(&safe).is_none(), "{safe}");
+    }
+    // The forwarding parameter is called enabled, not ready. An unrelated
+    // value of the leaf parameter must not be attributed to the relay.
+    assert!(verify("通过 a 路径调用 relay，使 ready 为 true。").is_none());
+    assert!(verify("通过 a 路径调用 changed，使 enabled 为 false。").is_none());
     let mut hints = vec![
         json!({"depth":1,"path":"calls.c","caller":"relay","callee":"send","line":2,"callsite":"send(id, enabled)"}),
         json!({"depth":2,"path":"entry.c","caller":"a","callee":"relay","line":1,"callsite":"relay(false, 1)"}),
@@ -311,6 +399,12 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
         );
         errors.join("\n")
     };
+    // A compact survey can omit both definitions. The normal outline check
+    // must still report the editable condition, including after a restart.
+    let diagnostic = validate(bad);
+    assert!(diagnostic.contains("coverage.condition") && diagnostic.contains("calls.c:6")
+        && diagnostic.contains("ready=false"), "{diagnostic}");
+    assert!(validate(&bad.replace("true", "false")).is_empty());
     let claim = "在 relay(calls.c:2)、fixed(calls.c:3) 调用点，ready 分别为 true、false";
     let error = validate(claim);
     assert!(
