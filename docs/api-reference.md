@@ -828,6 +828,12 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 **响应 `200`**
 
+### `GET /api/books/<id>/branches`
+
+按提案 ID 读取固定 Git 版本，返回 `revision` 和按大纲顺序排列的 `articles`。每篇包含 `key`、`title`、`path` 和 `report`。不支持的语言、源码不可读或无法解析时，`report` 为 `null`。
+
+`report.rows` 仅列可识别的 C 顶层出口，`main` 和 `contrast` 表示观测文字提及对应名称，含否定句。空数组不保证分支完整。另有前提提示 `warnings` 和可选补充实验 `supplement`。接口不修改提案或看板。
+
 ### `POST /api/tasks/import`
 
 批量导入任务（plan 工具批准后调用）。导入的任务一律进 `todo`，是否派发由用户在任务看板手动操作（不做自动调度）。

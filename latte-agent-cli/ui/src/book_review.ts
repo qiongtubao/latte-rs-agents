@@ -1,5 +1,20 @@
 import type { ImportTask } from "./api";
 import "./book_review.css";
+import { getTransport } from "./transport";
+
+type BranchReport = {
+  revision: string;
+  articles: {
+    key: string;
+    title: string;
+    path: string;
+    report: null | {
+      rows: { line: number; test: string; action: string; main: boolean; contrast: boolean }[];
+      warnings: string[];
+      supplement: string | null;
+    };
+  }[];
+};
 
 // Review selection is independent of import selection. Books still import whole.
 export function bookReview(tasks: ImportTask[], plan: string | undefined, submit: (command: string) => Promise<void>) {
@@ -62,25 +77,81 @@ export function bookReview(tasks: ImportTask[], plan: string | undefined, submit
   }
   clear.onclick = () => { selected.clear(); refresh(); };
   refresh();
+  function pick(keys: string[], label: string, title: string) {
+    const el = button(label);
+    el.className = "book-review-pick";
+    el.dataset.label = el.textContent ?? "";
+    el.setAttribute("aria-label", el.textContent + " " + title);
+    el.setAttribute("aria-pressed", "false");
+    controls.set(el, keys);
+    el.onclick = () => {
+      const remove = keys.every(key => selected.has(key));
+      for (const key of keys) remove ? selected.delete(key) : selected.add(key);
+      refresh();
+    };
+    return el;
+  }
   return {
     add(task: ImportTask, top: HTMLElement) {
       const keys = byTask.get(task);
       if (!keys) return;
-      const el = button(task.task_type === "code2book_chapter" ? "选本章" : "选本篇");
-      el.className = "book-review-pick";
-      el.dataset.label = el.textContent ?? "";
-      el.setAttribute("aria-label", el.textContent + " " + task.title);
-      el.setAttribute("aria-pressed", "false");
-      controls.set(el, keys);
-      el.onclick = () => {
-        const remove = keys.every(key => selected.has(key));
-        for (const key of keys) remove ? selected.delete(key) : selected.add(key);
-        refresh();
-      };
-      top.append(el);
+      top.append(pick(keys, task.task_type === "code2book_chapter" ? "选本章" : "选本篇", task.title));
     },
     mount(box: HTMLElement, importBtn: HTMLButtonElement, cancelBtn: HTMLButtonElement) {
       box.append(panel);
+      const list = box.querySelector<HTMLElement>(".plan-import-list")!;
+      const table = document.createElement("section");
+      table.className = "book-branches";
+      table.hidden = true;
+      list.after(table);
+      const toggle = button("分支检查表");
+      actions.append(toggle);
+      let loaded = false;
+      const line = (parent: HTMLElement, text: string) => {
+        const div = document.createElement("div");
+        div.textContent = text;
+        parent.append(div);
+      };
+      toggle.onclick = async () => {
+        table.hidden = !table.hidden;
+        list.style.display = table.hidden ? "" : "none";
+        toggle.textContent = table.hidden ? "分支检查表" : "返回任务列表";
+        if (table.hidden || loaded) return;
+        loaded = true;
+        table.textContent = "正在读取固定版本源码…";
+        try {
+          const data = await getTransport().request<BranchReport>("GET", "/api/books/" + id + "/branches");
+          if (data.articles.length !== all.size || data.articles.some(a => !all.has(a.key))) {
+            throw Error("篇目已变化，请重新打开提案");
+          }
+          table.replaceChildren();
+          const pending = data.articles.filter(({ report: r }) =>
+            r && (r.supplement || r.warnings.length || r.rows.some(row => !row.main && !row.contrast)));
+          line(table, data.revision.slice(0, 10) + " · 仅列部分 C 顶层返回、跳转和终止条件。按观测文字匹配名称，含否定句，不代表实测覆盖。");
+          if (pending.length) table.append(pick(pending.map(a => a.key), "选待核实篇目（" + pending.length + "）", "有补充实验、缺少提及或前提"));
+          for (const { key, title, path, report } of data.articles) {
+            const item = document.createElement("article");
+            item.append(pick([key], "选本篇", "[" + key + "] " + title), " [" + key + "] " + title);
+            table.append(item);
+            if (!report) {
+              line(item, "无法分析该语言、源码版本或函数");
+              continue;
+            }
+            if (!report.rows.length) line(item, "未识别到支持的出口");
+            for (const row of report.rows) {
+              const cases = [row.main && "主例", row.contrast && "对照"].filter(Boolean);
+              const label = cases.length ? cases.join("、") + "提及" : "待核实 · 未提及";
+              line(item, label + " ｜ " + path + ":" + row.line + " " + row.test + " → " + row.action);
+            }
+            for (const warning of report.warnings) line(item, "待核实 · " + warning);
+            if (report.supplement) line(item, "待核实 · " + report.supplement);
+          }
+          refresh();
+        } catch (error) {
+          loaded = false;
+          table.textContent = "检查失败，返回后可重试。" + String(error);
+        }
+      };
       const start = async (scope: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;

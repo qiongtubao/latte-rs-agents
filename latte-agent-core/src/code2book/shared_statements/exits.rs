@@ -2,6 +2,7 @@
 //! guard; no assertion here proves that a public API reaches that guard.
 use super::*;
 use argument_paths::children;
+pub(in crate::code2book) mod matrix;
 
 fn line(node: Node<'_>) -> usize {
     node.start_position().row + 1
@@ -47,17 +48,32 @@ fn third_path(body: Node<'_>, raw: &str, source: &Source) -> Option<String> {
     }
     let target = name(last.named_child(0)?, raw)?;
     let mut guards = Vec::new();
+    let mut arms = Vec::new();
     for test in [*first, *second] {
         let expr = condition(test, raw)?;
         let exit = only_statement(test.child_by_field_name("consequence")?)?;
         if exit.kind() != "return_statement" || name(exit.named_child(0)?, raw) == Some(target) {
             return None;
         }
+        let prefix = if guards.is_empty() {
+            String::new()
+        } else {
+            format!("{}，再让", guards.join("，"))
+        };
+        let result = name(exit.named_child(0)?, raw)
+            .map(|id| format!("调用 {id} 并"))
+            .unwrap_or_default();
+        arms.push(format!(
+            "{prefix}第 {} 行 {expr} 为真时，核对第 {} 行是否{result}返回",
+            line(test),
+            line(exit)
+        ));
         guards.push(format!("第 {} 行 {} 为假", line(test), expr));
     }
     Some(format!(
-        "补充实验：到达第 {} 行后，让{}，核对第 {} 行是否调用 {} 并返回其结果。",
+        "补充实验：从第 {} 行分别核对三条路径。{}。{}，核对第 {} 行是否调用 {} 并返回其结果。",
         line(*first),
+        arms.join("。"),
         guards.join("，再让"),
         line(*last),
         target
@@ -263,7 +279,7 @@ mod tests {
         let code = "void *allocate(int a) {\n if (bad(a)) return NULL;\n if (a != 0) {return aligned(a);}\n return plain(a);\n}";
         let notes = check(code, 5);
         assert_eq!(notes.len(), 1);
-        for term in ["bad(a)", "a != 0", "plain", "第 4 行"] {
+        for term in ["bad(a)", "a != 0", "调用 aligned", "plain", "第 4 行", "第 2 行是否返回"] {
             assert!(notes[0].contains(term));
         }
         assert!(check(code, 3).is_empty());

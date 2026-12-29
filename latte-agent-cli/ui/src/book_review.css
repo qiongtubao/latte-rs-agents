@@ -24,3 +24,7 @@
 .plan-import-box:has(.book-review) { width: min(810px, 94vw); max-height: 92vh; }
 .plan-import-box:has(.book-review) .plan-import-header { overflow-wrap: anywhere; }
 .plan-import-row:has(.book-review-pick[aria-pressed="true"]) { border-color: #3b82f6; background: #eff6ff; }
+.book-branches { padding: 12px 20px; overflow-y: auto; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
+.book-branches article { margin-top: 10px; padding-top: 10px; border-top: 1px solid #e2e8f0; }
+.book-branches article div { color: #475569; }
+.plan-import-box:has(.book-branches:not([hidden])) .plan-import-bar button:first-child { display: none; }
