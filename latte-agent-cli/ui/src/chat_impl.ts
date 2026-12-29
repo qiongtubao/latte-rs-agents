@@ -7,6 +7,7 @@ type ToolFixRequestedEvent = Extract<ChatEvent, { type: "ToolFixRequested" }>;
 import { extractImportableTasks } from "./workflows_panel";
 import { extractCodeRefs, makeRefChips } from "./linkify";
 import { eventIdentity } from "./event_identity";
+import { bookReview } from "./book_review";
 import { buildSelectedPlanTasks, type PlanImportRowInput } from "./plan_import";
 import { docDirname, renderMarkdown } from "./markdown";
 import { enhanceRenderedMarkdown } from "./codeblock";
@@ -2052,6 +2053,14 @@ export function mountChat(opts: {
     // 每个任务一行：勾选框 + 可编辑 title/desc/priority；subtasks 任意
     // 深度递归成行（缩进表达层级），勾选父行会级联勾掉整个子树。
     type PlanRow = { cb: HTMLInputElement; titleInp: HTMLInputElement; descInp: HTMLTextAreaElement; priSel: HTMLSelectElement; task: ImportTask; subRows: PlanRow[] };
+    const review = bookReview(tasks, planId, async command => {
+      if (sid !== getCurrentSessionId()) throw new Error("当前会话已切换，请在原会话中操作");
+      await sendCommand(command);
+      overlay.remove();
+      if (sid === getCurrentSessionId()) {
+        addMessage({ kind: "system", content: "已提交大纲复审。审核进度将在当前会话显示，原提案仍可从上方消息打开。" });
+      }
+    });
     const rows: PlanRow[] = [];
     const allRows: PlanRow[] = []; // 拍平的全部行，给「全选/全不选」用
     const list = document.createElement("div");
@@ -2092,6 +2101,7 @@ export function mountChat(opts: {
       const top = document.createElement("div");
       top.className = "plan-import-row-top";
       top.append(cb, titleInp, priSel);
+      review?.add(t, top);
       row.append(top, descInp);
       list.appendChild(row);
       const rec: PlanRow = { cb, titleInp, descInp, priSel, task: t, subRows: [] };
@@ -2166,6 +2176,7 @@ export function mountChat(opts: {
     importBtn.type = "button";
     importBtn.className = "plan-import-go";
     importBtn.textContent = "导入选中项";
+    review?.mount(box, importBtn, cancelBtn);
     bar.append(toggleAll, cancelBtn, importBtn);
     box.appendChild(bar);
 

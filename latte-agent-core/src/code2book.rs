@@ -41,6 +41,7 @@ mod call_claims;
 mod article_contract;
 mod impact;
 mod migration;
+mod iteration;
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
@@ -143,6 +144,8 @@ struct Survey {
     format: Format,
     topic: String,
     prior_outline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iteration: Option<iteration::Iteration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migration: Option<migration::Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4281,6 +4284,9 @@ async fn survey(cwd: &Path, topic: &str) -> Result<String, String> {
 }
 
 fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
+    if let Some(request) = topic.trim().strip_prefix("--review ") {
+        return iteration::survey(cwd, request);
+    }
     if let Some(id) = topic.trim().strip_prefix("--migrate ") {
         return migration::survey(cwd, id.trim());
     }
@@ -4413,6 +4419,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         topic: goal,
         route:Some(route),
         prior_outline,
+        iteration: None,
         migration: None,
         project_intro,
         coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。涉及可配置分支时，写明实际入口与开关取值，默认入口无法触发的分支须说明替代入口或测试桩。区分字面实参与调用返回值，未知结果只可作为明确假设。branch 必须在 coverage 内添加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。可用源码运算符，不能写 HTML 标签。仅在本篇提供结构化 cases 时，coverage 和 coverage.contrast 各从中选择一个不同的 case_id，禁止自造编号。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
@@ -5953,11 +5960,7 @@ fn load_locked(cwd: &Path, book_id: &str) -> Result<Book, String> {
     Ok(book)
 }
 
-fn recover_review_sources(
-    cwd: &Path,
-    book_id: &str,
-    book: &Book,
-) -> Result<Option<ReviewSources>, String> {
+fn checkpoint_root(cwd: &Path, book_id: &str) -> Result<Option<std::path::PathBuf>, String> {
     use crate::task_worktree::TaskWorktree;
     let relative = format!(".latte/workflow-runs/{book_id}.jsonl");
     let checkpoint_root = if cwd
@@ -5977,6 +5980,15 @@ fn recover_review_sources(
         };
         root
     };
+    Ok(Some(checkpoint_root))
+}
+
+fn recover_review_sources(
+    cwd: &Path,
+    book_id: &str,
+    book: &Book,
+) -> Result<Option<ReviewSources>, String> {
+    let Some(checkpoint_root) = checkpoint_root(cwd, book_id)? else { return Ok(None) };
     let state = crate::workflow::load_checkpoint(&checkpoint_root, book_id)?;
     let (Some(draft), Some(evidence)) = (
         state.output("outline_draft"),
@@ -7490,6 +7502,11 @@ pub(crate) async fn execute(
                 &round.ledger,
                 &mut evidence,
             );
+            if !vars.contains_key("outline_evidence") {
+                if let Some(seed) = &survey.iteration {
+                    seed.retain_calls(&round.ledger, &mut evidence);
+                }
+            }
             encode(&evidence)
         }
         Action::Export => {
@@ -7528,6 +7545,10 @@ pub(crate) async fn execute(
                 vars.get("outline_evidence").map(String::as_str),
             )?;
             let outline = checked?;
+            let summary = match (&survey.iteration, &survey.prior_outline) {
+                (Some(review), Some(seed)) => review.summary(&decode(seed)?, &outline),
+                _ => String::new(),
+            };
             let sources = review_sources_for(
                 cwd,
                 &survey.revision,
@@ -7558,7 +7579,7 @@ pub(crate) async fn execute(
                 .map(|_| format!("可用 `/code2book --continue {wf_id}` 重新核验待展开调用并尝试续卷。\n"))
                 .unwrap_or_default();
             Ok(format!(
-                "已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\n{next}BOOK_OUTLINE: {wf_id}"
+                "{summary}已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\n{next}BOOK_OUTLINE: {wf_id}"
             ))
         }
         Action::OutlineReference => {
@@ -9131,6 +9152,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: "消息投递".into(),
             prior_outline: None,
+            iteration: None,
             migration: None,
             project_intro: None,
             coverage_contract: None,
@@ -9483,6 +9505,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: String::new(),
             prior_outline: None,
+            iteration: None,
             migration: None,
             project_intro: None,
             coverage_contract: None,
@@ -9848,6 +9871,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: "分流".into(),
             prior_outline: None,
+            iteration: None,
             migration: None,
             project_intro: None,
             coverage_contract: None,
@@ -10090,6 +10114,7 @@ mod outline_repair_tests {
             format: Format::Md,
             topic: String::new(),
             prior_outline: None,
+            iteration: None,
             migration: None,
             project_intro: None,
             coverage_contract: None,

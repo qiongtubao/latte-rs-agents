@@ -1,0 +1,26 @@
+.book-review {
+  border-top: 1px solid #e2e8f0;
+  padding: 10px 20px;
+  color: #475569;
+  font-size: 13px;
+  overflow-y: auto;
+  flex-shrink: 0;
+  max-height: 28vh;
+}
+.book-review textarea { margin: 6px 0; }
+.book-review button, .book-review-pick {
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  padding: 6px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.book-review button { margin: 0 8px 4px 0; }
+.plan-import-box .book-review-pick[aria-pressed="true"] { color: white; background: #1d4ed8; }
+.plan-import-box .book-review-pick[aria-pressed="mixed"] { border-color: #1d4ed8; border-style: dashed; }
+.book-review button:disabled, .book-review-pick:disabled { opacity: .5; cursor: default; }
+.book-review [role="status"] { overflow-wrap: anywhere; }
+.plan-import-box:has(.book-review) { width: min(810px, 94vw); max-height: 92vh; }
+.plan-import-box:has(.book-review) .plan-import-header { overflow-wrap: anywhere; }
+.plan-import-row:has(.book-review-pick[aria-pressed="true"]) { border-color: #3b82f6; background: #eff6ff; }

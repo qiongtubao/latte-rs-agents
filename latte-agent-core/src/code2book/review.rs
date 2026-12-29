@@ -1072,6 +1072,7 @@ impl ReviewScope {
 
 
 pub(crate) struct ReviewRound {
+    review_focus: Option<(BTreeSet<String>, String)>,
     scope: ReviewScope,
     current: BTreeMap<String, Value>,
     remaining: Vec<String>,
@@ -1146,12 +1147,13 @@ impl ReviewRound {
         let outline: Outline = decode(draft)?;
         let mut fixed = BTreeSet::new();
         let mut fixed_aliases = BTreeMap::new();
-        let survey = survey.map(decode::<Survey>).transpose()?;
+        let mut survey = survey.map(decode::<Survey>).transpose()?;
         // Validate the complete pinned route before projecting local evidence.
         // SaveOutline independently repeats this check on the final draft.
         if let Some(survey) = survey.as_ref().filter(|s| planning::fixed_operation(s)) {
             planning::check(survey, &outline)?;
         }
+        let iteration = survey.as_mut().and_then(|s| s.iteration.take());
         let scope = ReviewScope::new(&outline, survey.as_ref());
         if let Some(key) = survey
             .as_ref()
@@ -1232,7 +1234,16 @@ impl ReviewRound {
                         && revised == r.article_scope())
             })
             .and_then(|r| r.ledger.as_ref());
-        let mut ledger = versions(&outline)?.ledger(previous)?;
+        // A deterministic check can repair the seed before the first review.
+        // Match each article and its dependency versions against the verified
+        // original ledger, then reopen the explicitly requested items too.
+        let seed = iteration.as_ref().filter(|_| prior.is_none());
+        let mut ledger = versions(&outline)?.ledger(previous.or_else(|| seed.and_then(|s| s.ledger.as_ref())))?;
+        if let Some(seed) = seed {
+            for key in &seed.targets {
+                ledger.reopen_approval(key);
+            }
+        }
         let issues = issue_ledger(draft)?;
         // Older mixed verdicts could approve an owner without supplying
         // evidence for all its findings. Reopen just those owners, keeping
@@ -1249,6 +1260,7 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         let mut round = Self {
+            review_focus: iteration.map(|i| (i.targets, i.note)),
             scope,
             current: fields(&outline),
             remaining: Vec::new(),
@@ -1879,6 +1891,38 @@ mod tests {
 
     fn pass(ids: &[String]) -> String {
         json!({"status":"pass","approved_articles":ids,"reason":"已核对"}).to_string()
+    }
+
+    #[test]
+    fn proposal_review_reuses_only_verified_unchanged_items_and_forwards_the_note() {
+        let text = draft().to_string();
+        let initial = ReviewRound::new(&text, None).unwrap();
+        let record = initial.bind(&pass(&initial.targets), &text).unwrap();
+        let receipt = parse_record(&record).unwrap();
+        let mut survey = json!({
+            "revision":"abc", "format":"md", "files":{}, "topic":"test",
+            "iteration":{"book":"saved",
+                "ledger":receipt.ledger,"targets":["page-1"],"calls":{},"note":"检查失败路径"}
+        });
+        let mut local = ReviewRound::for_survey(&text, None, Some(&survey.to_string())).unwrap();
+        assert_eq!(local.targets, ["page-1"]);
+        local.schedule_items(&text, "{}").unwrap();
+        let mut vars = std::collections::HashMap::new();
+        local.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
+        assert!(local.item_prompt(&vars).unwrap().contains("检查失败路径"));
+        local.targets = vec!["page-2".into()];
+        local.prompt_vars(Path::new("."), &text, Some("{}"), &mut vars);
+        assert!(!local.item_prompt(&vars).unwrap().contains("检查失败路径"));
+        let repaired = text.replacen("观察什么", "改正入口", 1);
+        let checked = ReviewRound::for_survey(&repaired, None, Some(&survey.to_string())).unwrap();
+        assert_eq!(checked.targets, ["page-0", "page-1"]);
+        let changed = text.replace("观察什么", "验证什么");
+        let stale = ReviewRound::for_survey(&changed, None, Some(&survey.to_string())).unwrap();
+        assert_eq!(stale.targets, initial.targets);
+        survey["iteration"]["ledger"] = Value::Null;
+        survey["iteration"]["targets"] = json!([]);
+        let all = ReviewRound::for_survey(&text, None, Some(&survey.to_string())).unwrap();
+        assert_eq!(all.targets, initial.targets);
     }
 
     #[test]

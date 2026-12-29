@@ -19,6 +19,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mountChat } from "./chat_impl";
+import * as api from "./api";
 import type { ChatEvent } from "./api";
 
 // 这次回归只验证 DOM 行为，不实际触发 importTasks；importTasks
@@ -120,6 +121,51 @@ describe("WorkflowFinished → 检测到任务 → 走勾选弹窗（同 PlanPro
     document.getElementById("plan-import-modal")?.remove();
   });
 
+  it("书籍复审独立选择章和篇，失败保留输入，全局重审不导入", async () => {
+    const chat = mount();
+    const send = vi.spyOn(api, "sendCommand").mockRejectedValueOnce(new Error("服务忙")).mockResolvedValue(undefined);
+    const importTasks = vi.spyOn(api, "importTasks");
+    try {
+      chat.handleEvent({ type: "PlanProposed", role_id: "planner",
+        plan_id: "plan-workflow:code2book_plan:wf-book_outline-123-456",
+        tasks: [{ title: "书", task_type: "code2book_book",
+          description: "@book-index docs/books/wf-book_outline-123/README.md\n目标",
+          subtasks: [{ title: "章", task_type: "code2book_chapter", subtasks: [
+            { title: "[a] 分配", task_type: "code2book_article" },
+            { title: "[b] 释放", task_type: "code2book_article" },
+          ] }],
+        }],
+      });
+      const open = document.querySelector<HTMLButtonElement>(".workflow-import-btn")!;
+      open.click();
+      const [chapter, first] = document.querySelectorAll<HTMLButtonElement>(".book-review-pick");
+      const [local, global] = document.querySelectorAll<HTMLButtonElement>(".book-review button");
+      expect(local.disabled).toBe(true);
+      chapter.click();
+      first.click();
+      expect(chapter.getAttribute("aria-pressed")).toBe("mixed");
+      expect([...document.querySelectorAll<HTMLInputElement>(".plan-import-cb")].every(el => el.checked)).toBe(true);
+      const note = document.querySelector<HTMLTextAreaElement>(".book-review textarea")!;
+      note.value = "核实入口\n与依赖";
+      local.click();
+      global.click();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith("/code2book --review wf-book_outline-123 b 核实入口 与依赖");
+      await vi.waitFor(() => expect(local.disabled).toBe(false));
+      expect(note.value).toContain("核实入口");
+      expect(document.querySelector(".book-review")?.textContent).toContain("服务忙");
+      global.click();
+      await vi.waitFor(() => expect(document.getElementById("plan-import-modal")).toBeNull());
+      expect(send).toHaveBeenLastCalledWith("/code2book --review wf-book_outline-123 * 核实入口 与依赖");
+      expect(importTasks).not.toHaveBeenCalled();
+      open.click();
+      expect(document.querySelector(".book-review")).not.toBeNull();
+    } finally {
+      send.mockRestore();
+      importTasks.mockRestore();
+    }
+  });
+
   it("书籍提案显示章节、文章和写作依赖数量", () => {
     const chat = mount();
     chat.handleEvent({ type: "PlanProposed", role_id: "planner", plan_id: "book-plan",
@@ -135,6 +181,7 @@ describe("WorkflowFinished → 检测到任务 → 走勾选弹窗（同 PlanPro
     expect(button.textContent).toContain(text);
     button.click();
     expect(document.querySelector(".plan-import-header")?.textContent).toContain(text);
+    expect(document.querySelector(".book-review")).toBeNull();
   });
 
   it("transcript 里含 26 个任务，按钮真的进 DOM（rocksdb 现场复现）", () => {
