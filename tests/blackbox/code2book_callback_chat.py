@@ -12,7 +12,10 @@ from code2book_chat_e2e import call_chat, config
 
 ROOT = Path(__file__).resolve().parents[2]
 QUESTION = "这个返回值由谁决定？"
+LOCAL = "这个函数的返回值是多少？"
+PARKED = "怎样观察其他函数的返回值？"
 ANSWER = "函数体直接返回整数六十四。"
+REVISION = "调用者得到的返回值是整数六十四。"
 
 
 class Writer(BaseHTTPRequestHandler):
@@ -21,6 +24,14 @@ class Writer(BaseHTTPRequestHandler):
 
     def reply(self, prompt):
         page = self.server.page
+        if "完稿追问复核" in prompt:
+            assert page == "one" and all(q in prompt for q in (QUESTION, LOCAL, PARKED))
+            self.server.triage += 1
+            if self.server.triage == 1:
+                return dict(decisions=[dict(answer=ANSWER)])  # omit two questions
+            assert "逐项回答全部" in prompt
+            return dict(explanation=REVISION + ANSWER,
+                        decisions=[dict(answer=REVISION), dict(target=None), dict(target="three")])
         if page == "two":
             assert QUESTION not in prompt
         if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt:
@@ -28,17 +39,24 @@ class Writer(BaseHTTPRequestHandler):
                 assert QUESTION in prompt and "单独核对跨篇追问" in prompt
             return dict(summary="函数返回值是多少？", findings=[], advisories=[])
         if "逐行解释固定版本" in prompt:
-            return dict(notes=[dict(line=1, text="直接返回整数常量六十四")])
+            result = dict(notes=[dict(line=1, text="直接返回整数常量六十四")])
+            if page == "one":
+                result["reader_questions"] = [LOCAL]
+            return result
         if "本批只写一个可复现" in prompt:
-            return dict(example_input="调用不需要参数的函数 alloc()",
+            result = dict(example_input="调用不需要参数的函数 alloc()",
                         example_reason="函数体直接返回固定的整数六十四。",
                         example_result="调用者得到整数六十四。")
+            if page == "one":
+                result["reader_questions"] = [LOCAL, PARKED]  # repeated question
+            return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
             return dict(introduction="调用 alloc() 时会得到多少？", recap=ANSWER)
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
                     self_check="再次调用会发生变化吗？", answer="仍然得到相同的整数六十四。")
         if page == "one":
+            assert LOCAL in prompt and PARKED in prompt
             body["followups"] = [dict(target="three", question=QUESTION)]
         if page == "three":
             assert QUESTION in prompt
@@ -99,15 +117,19 @@ def run(tmp, server):
                 review_sources={}, outline=dict(title="返回值", promise="阅读返回值", parts=[part]))
     (dest / "outline.json").write_text(json.dumps(book, ensure_ascii=False))
     env = dict(os.environ, LATTE_HOME=str(home))
-    server.attempts = 0
+    server.attempts = server.triage = 0
     for page in keys:
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
-    assert server.attempts == 2
+    assert server.attempts == server.triage == 2
+    source = json.loads((dest / "published/ch/one.json").read_text())
+    assert [f["question"] for f in source["followups"]] == [LOCAL, PARKED, QUESTION]
+    assert source["followups"][0]["answer"] == REVISION
     pages = cwd / "docs/books/book/chapters/ch"
     for ext in ["md", "html"]:
         first, middle, last = [(pages / f"{key}.{ext}").read_text() for key in keys]
+        assert REVISION in first and LOCAL not in first and PARKED not in first
         assert QUESTION in first and "《读懂返回值three》" in first
         assert QUESTION not in middle
         assert last.count(QUESTION) == 1 and QUESTION + ANSWER in last
@@ -122,4 +144,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: delayed callback, targeted retry and both publication formats")
+    print("PASS: collection, classification retry, local revision, deferred callback and both formats")

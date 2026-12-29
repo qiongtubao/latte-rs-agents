@@ -108,6 +108,9 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
     let dir = format!(".latte/code2book/{id}");
     let mut articles = Vec::new();
     let mut questions: Option<Vec<Question>> = read(cwd, &format!("{dir}/context/questions.json"))?;
+    // External records are display-only. Never match them to engine receipts.
+    let manual = questions.as_ref().map_or(0, Vec::len);
+    let mut published = BTreeSet::new();
     let mut hashes = BTreeMap::<String, String>::new();
     let mut replies = BTreeMap::new();
     for chapter in book.outline.parts.iter().flat_map(|p| &p.chapters) {
@@ -119,6 +122,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
             let mut draft = None;
             if let Some(mut file) = open(cwd, &published_draft(id, &chapter.key, &a.key))? {
                 use std::io::Read;
+                published.insert(a.key.clone());
                 let mut raw = Vec::new();
                 file.read_to_end(&mut raw).map_err(|e| e.to_string())?;
                 let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -151,16 +155,22 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                             id: link.id,
                             question: f.question.clone(),
                             origin: a.key.clone(),
-                            target: f.target.clone(),
+                            target: if f.answer.is_some() {
+                                Some(a.key.clone())
+                            } else {
+                                f.target.clone()
+                            },
                             status: if !valid {
                                 "reopened"
+                            } else if f.answer.is_some() {
+                                "verified"
                             } else if f.target.is_some() {
                                 "assigned"
                             } else {
                                 "unassigned"
                             }
                             .into(),
-                            answer: None,
+                            answer: if valid { f.answer.clone() } else { None },
                         });
                     }
                 }
@@ -179,17 +189,36 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
     for q in questions
         .iter_mut()
         .flatten()
+        .skip(manual)
         .filter(|q| q.status == "assigned")
     {
         if let Some(key) = &q.target {
             if let Some(answer) = replies.get(&(key.clone(), q.id.clone())) {
                 q.status = "verified".into();
                 q.answer = Some(answer.clone());
+            } else if published.contains(key) {
+                q.status = "reopened".into();
             }
         }
     }
+    let rows = questions.as_deref().unwrap_or_default();
+    let tracked = &rows[manual..];
+    let mut seen = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for q in tracked {
+        if !seen.insert(&q.question) {
+            repeated.insert(&q.question);
+        }
+    }
+    let count = |status: &str| tracked.iter().filter(|q| q.status == status).count();
+    let audit = json!({
+        "published":published.len(),"total":articles.len(),"current":hashes.len(),
+        "verified":count("verified"),"assigned":count("assigned"),
+        "unassigned":count("unassigned"),"reopened":count("reopened"),
+        "repeated":repeated,
+    });
     Ok(
-        json!({"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
+        json!({"question_audit":audit,"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
     )
 }
 

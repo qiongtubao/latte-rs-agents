@@ -20,6 +20,7 @@ describe("root context", () => {
     const root=task("R",null), a=task("A","R"), b=task("B","R");
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
       articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[],summary:null})),
+      question_audit:{published:2,total:2,current:2,verified:1,assigned:0,unassigned:0,reopened:0,repeated:[]},
       questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用"}]});
     const open=vi.fn();
     const modal=HTMLDialogElement.prototype;
@@ -35,6 +36,7 @@ describe("root context", () => {
     expect(list.textContent).toContain("规划错误");
     expect(list.textContent).not.toContain("如何调用");
     tabs[2].click();
+    expect(list.textContent).toContain("全书追问复核");
     expect(list.textContent).toContain("如何调用");
     expect(list.textContent).not.toContain("规划错误");
     const search = document.querySelector<HTMLInputElement>('input[type="search"]')!;

@@ -301,6 +301,26 @@ task = "材料 {{material}} 批次 {{article_batch}}"
     }
 
     #[test]
+    fn reader_questions_resume_from_accepted_batches_only() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let vars = vars(1);
+        let start = |saved: &[BatchReceipt]| Writing::start(step, &vars, "writer", saved).unwrap();
+        let (mut writing, _) = start(&[]);
+        let mut batch: serde_json::Value = serde_json::from_str(&notes([40])).unwrap();
+        batch["reader_questions"] = json!(["这不是一个问题"]);
+        assert!(writing.advance(&batch.to_string(), step, &vars, "writer").is_err());
+        let question = "释放后还能使用对象吗？";
+        batch["reader_questions"] = json!([question,question]);
+        let Progress::Continue(0, receipt, prompt) =
+            writing.advance(&batch.to_string(), step, &vars, "writer").unwrap()
+        else { panic!() };
+        assert_eq!(prompt.matches(question).count(), 1);
+        assert!(!prompt.contains("这不是一个问题"));
+        assert_eq!(start(&[receipt]).1, prompt);
+    }
+
+    #[test]
     fn note_repair_uses_submitted_order_and_reports_all_bad_rows() {
         let wf = workflow();
         let (writing, _) = Writing::start(&wf.steps[0], &vars(3), "writer", &[]).unwrap();

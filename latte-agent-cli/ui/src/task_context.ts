@@ -8,6 +8,10 @@ type Article = {
   suggestions: { target: string; suggestion: string }[];
 };
 type BookContext = {
+  question_audit?: {
+    published: number; total: number; current: number; verified: number;
+    assigned: number; unassigned: number; reopened: number; repeated: string[];
+  };
   revision: string; book: string; articles: Article[];
   planning: {stage: string; verdict: string; detail: string}[];
   questions: null | {id: string; origin: string; target: string | null; question: string; status: string; answer?: string}[];
@@ -136,15 +140,31 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       else if (list.childElementCount === 1) list.append(text("没有匹配的记录"));
     } else if (active === "写作追问") {
       empty = book.questions === null ? "这本书还没有写作追问记录。拆分审核和文章教学问题单独展示。" : "暂无写作追问";
+      const audit = book.question_audit;
+      if (audit) {
+        const heading = audit.published === audit.total ? "全书追问复核" : "写作进度";
+        list.append(element("strong", heading + " · 已发布 " + audit.published + " / " + audit.total),
+          text("已验证 " + audit.verified + " · 待后文回答 " + audit.assigned
+            + " · 未分配 " + audit.unassigned + " · 重新打开 " + audit.reopened));
+        if (audit.current < audit.published) {
+          list.append(text("有 " + (audit.published - audit.current) + " 篇发布记录需要重新验收。"));
+        }
+        if (audit.repeated.length) list.append(text("同题多次出现，请核对承接安排 · " + audit.repeated.length + " 题"));
+        list.append(element("small", "统计仅含文章验收记录，补充清单不计入。"));
+      }
+      const start = list.childElementCount;
       for (const q of book.questions ?? []) {
         const nodes = [element("strong", statuses[q.status] ?? q.status), text(q.question)];
-        for (const [label,key] of [["来源",q.origin],["承接",q.target]]) {
+        if (audit?.repeated.includes(q.question)) nodes.push(element("small", "同题多次出现"));
+        const local = q.origin === q.target;
+        for (const [label,key] of (local ? [["本篇回答",q.origin]] : [["来源",q.origin],["承接",q.target]])) {
           const a = book.articles.find(x => x.key === key || x.reference === key);
           nodes.push(element("small", label + " · "), a ? link(a) : element("span", key || "待分配"), element("br"));
         }
         if (q.answer) nodes.push(text(q.answer));
         row(...nodes, element("small", q.id));
       }
+      if (start && list.childElementCount === start) list.append(text(query.value ? "没有匹配的记录" : empty));
     } else if (active === "已发布") {
       for (const a of summary) {
         const d = a.summary!;

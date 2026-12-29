@@ -1366,11 +1366,12 @@ mod tests {
             if key == "start" {
                 assert!(!ctx.targets.contains_key("parallel"));
                 assert!(ctx.targets.contains_key("last"));
-                let mut item = callback::Followup { question:question.into(), target:Some("parallel".into()) };
+                let mut item = callback::Followup { question:question.into(), answer:None, target:Some("parallel".into()) };
                 assert!(ctx.check(&[item.clone()], "").is_err());
                 item.target = Some("last".into());
                 d.followups.push(item);
-                d.followups.push(callback::Followup{question:"怎样观察其他函数的返回值？".into(), target:None});
+                d.followups.push(callback::Followup{question:"怎样观察其他函数的返回值？".into(), answer:None, target:None});
+                d.followups.push(callback::Followup{question:"本篇已经解释了什么？".into(), answer:Some(d.explanation.clone()), target:None});
             }
             if key == "last" {
                 assert_eq!(ctx.incoming.len(),1);
@@ -1392,17 +1393,24 @@ mod tests {
                 let records=board();
                 assert_eq!(records["questions"][0]["status"],"assigned");
                 assert_eq!(records["questions"][1]["status"],"unassigned");
+                assert_eq!(records["questions"][2]["target"],"start");
+                assert_eq!(records["questions"][2]["answer"],d.explanation);
+                assert_eq!(records["question_audit"]["assigned"],1);
             }
         }
         verify_series_prefix(cwd,"book",&series,4,&wf).unwrap();
         let before=board();
         assert_eq!(before["questions"][0]["status"],"verified");
+        assert_eq!(before["question_audit"]["verified"],2);
+        assert_eq!(before["question_audit"]["unassigned"],1);
         assert_eq!(before["questions"][0]["answer"],"函数直接返回常量六十四。");
         let path=cwd.join(published_draft("book","sample","middle"));
         let raw=std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path,format!("{raw}\n")).unwrap();
         let after=board();
-        assert_eq!(after["questions"][0]["status"],"assigned");
+        assert_eq!(after["questions"][0]["status"],"reopened");
+        assert_eq!(after["question_audit"]["reopened"],1);
+        assert!(after["questions"][0]["answer"].is_null());
         assert_eq!(before["questions"][0]["id"],after["questions"][0]["id"]);
         assert!(verify_series_prefix(cwd,"book",&series,4,&wf).is_err());
     }
