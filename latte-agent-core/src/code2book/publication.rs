@@ -276,6 +276,7 @@ pub(super) fn verify_prefix(
     let index = article_index(book)?;
     let mut pages = VerifiedPages::default();
     let mut recaps = BTreeMap::<&str, String>::new();
+    let mut incoming = BTreeMap::<String, Vec<callback::Incoming>>::new();
     let mut ordered = chapters(book).flat_map(|ch| ch.articles.iter().map(move |a| (ch, a)));
     for topic in prefix {
         let (chapter, article) = ordered.next().ok_or("续跑位置超出大纲")?;
@@ -289,6 +290,7 @@ pub(super) fn verify_prefix(
                 upstream.add(dep, recaps.get(dep).cloned())?;
             }
         }
+        upstream.incoming = incoming.remove(&article.key).unwrap_or_default();
         let (m, _, inputs, policy) = prepare_with_upstream(cwd, topic, book, workflow, upstream, deps)?;
         let stale = || format!("已完成的文章 {topic} 需要重新验收，请运行 /book-write --incremental {id}");
         let path = published_draft(id, &chapter.key, &article.key);
@@ -302,6 +304,11 @@ pub(super) fn verify_prefix(
         let draft = authenticate(&raw, &receipt, &m)?;
         article_contract::check_submission(&draft, &m).map_err(|_| stale())?;
         pages.0.insert(article.key.clone(), sha256(raw.as_bytes()));
+        for item in &draft.followups {
+            if let Some(target) = &item.target {
+                incoming.entry(target.clone()).or_default().push(callback::Incoming::from(article, item));
+            }
+        }
         recaps.insert(&article.key, draft.recap);
     }
     Ok(())
@@ -326,6 +333,7 @@ fn read_upstream(
     // but allocate the bounded recap budget in the original traversal order.
     let mut pages = VerifiedPages::default();
     let mut recaps = BTreeMap::new();
+    let mut upstream = article_contract::Upstream::default();
     'outline: for chapter in chapters(book) {
         for article in &chapter.articles {
             let current = article.key.as_str();
@@ -340,12 +348,16 @@ fn read_upstream(
                 .map_err(|e| format!("文章 {key} 缺少上游验收稿 {current}：{e}，请运行 /book-write --incremental {id}"))?;
             let mut m = material(cwd, &topic, book)?;
             let (draft, _, signed) = pages.verify(id, article, &topic, &mut m, &raw, purpose)?;
+            if signed {
+                upstream.incoming.extend(draft.followups.iter()
+                    .filter(|f| f.target.as_deref() == Some(key))
+                    .map(|f| callback::Incoming::from(article, f)));
+            }
             if signed && direct.iter().any(|id| id == current) {
                 recaps.insert(current, draft.recap);
             }
         }
     }
-    let mut upstream = article_contract::Upstream::default();
     for dep in recap_order {
         upstream.add(dep, recaps.remove(dep))?;
     }
@@ -570,11 +582,18 @@ pub(super) fn publish(
     blocks: Option<Value>,
     base: &str,
 ) -> Result<(), String> {
+    callback::check_body(material, &draft.followups, &draft.explanation)?;
     let mut receipt = json!(draft);
     receipt["_write_inputs"] = json!(inputs);
     receipt["_approval_sha256"] = json!(approval(material, draft)?);
     let deps = dependencies(cwd, id, book, article)?;
     receipt["_blocks"] = blocks.unwrap_or_else(|| json!({}));
+    if let Some(ctx) = material.callback_ctx.as_ref().filter(|c| !c.incoming.is_empty() || !draft.followups.is_empty()) {
+        receipt["_blocks"]["callbacks"] = json!({
+            "incoming":ctx.incoming,
+            "body":callback::fingerprint(&draft.followups, &draft.explanation)?
+        });
+    }
     if let Some(worked_example::Proof::Branch(proof)) = &material.branch_prediction {
         if let Some(line) = proof.entry_line {
             receipt["_blocks"]["entry_call_line"] = json!(line);
@@ -1323,6 +1342,69 @@ mod tests {
         let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
         draft.notes = BTreeMap::from([(1, "核对源码与返回的结果是否一致".into())]);
         (book, draft)
+    }
+
+    #[test]
+    fn callbacks_reach_only_the_verified_target_and_survive_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (book, draft) = review_fixture(cwd, &[
+            ("start",&[]), ("parallel",&[]), ("middle",&["start"]), ("last",&["middle"]),
+        ]);
+        atomic_write(cwd, &book_store("book"), &encode(&book).unwrap()).unwrap();
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let series = incremental_articles(cwd, "book").unwrap();
+        let question = "返回的数值由谁决定？";
+        let board = || board_book_context(cwd, "docs/books/book/OUTLINE.md").unwrap();
+        for topic in &series.topics {
+            let (id, ch, key) = article_ref(topic).unwrap();
+            let (m, payload, inputs, _) = prepare_article(cwd, topic, &book, &wf).unwrap();
+            let mut d = draft.clone();
+            let ctx = m.callback_ctx.as_ref().unwrap();
+            if key == "start" {
+                assert!(!ctx.targets.contains_key("parallel"));
+                assert!(ctx.targets.contains_key("last"));
+                let mut item = callback::Followup { question:question.into(), target:Some("parallel".into()) };
+                assert!(ctx.check(&[item.clone()], "").is_err());
+                item.target = Some("last".into());
+                d.followups.push(item);
+                d.followups.push(callback::Followup{question:"怎样观察其他函数的返回值？".into(), target:None});
+            }
+            if key == "last" {
+                assert_eq!(ctx.incoming.len(),1);
+                assert_eq!(payload["callback_ctx"]["incoming"][0]["origin"], "start");
+                assert!(payload["article_contract"]["upstream"]["recaps"].get("start").is_none());
+                assert!(publish(cwd,id,&book,ch,key,&m,&d,&inputs,None,"absent").is_err());
+                d.explanation = question.into();
+                assert!(article_contract::check_submission(&d, &m).is_err());
+                assert!(ctx.incoming[0].answer(&format!("{question}先留到后文。")).is_none());
+                d.explanation.push_str("函数直接返回常量六十四。");
+            } else {
+                assert!(ctx.incoming.is_empty());
+            }
+            publish(cwd,id,&book,ch,key,&m,&d,&inputs,None,"absent").unwrap();
+            if key == "start" {
+                let (md,html) = render_article(&m,&d);
+                assert!(md.contains(question) && html.contains(question));
+                assert!(!md.contains("怎样观察其他函数"));
+                let records=board();
+                assert_eq!(records["questions"][0]["status"],"assigned");
+                assert_eq!(records["questions"][1]["status"],"unassigned");
+            }
+        }
+        verify_series_prefix(cwd,"book",&series,4,&wf).unwrap();
+        let before=board();
+        assert_eq!(before["questions"][0]["status"],"verified");
+        assert_eq!(before["questions"][0]["answer"],"函数直接返回常量六十四。");
+        let path=cwd.join(published_draft("book","sample","middle"));
+        let raw=std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path,format!("{raw}\n")).unwrap();
+        let after=board();
+        assert_eq!(after["questions"][0]["status"],"assigned");
+        assert_eq!(before["questions"][0]["id"],after["questions"][0]["id"]);
+        assert!(verify_series_prefix(cwd,"book",&series,4,&wf).is_err());
     }
 
     #[test]

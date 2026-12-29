@@ -82,6 +82,9 @@ struct Question {
 
 #[derive(Deserialize)]
 struct Summary {
+    #[serde(default)]
+    followups: Vec<callback::Followup>,
+    explanation: String,
     recap: String,
     example_input: String,
     example_result: String,
@@ -104,13 +107,65 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
     let book: Book = read(cwd, &book_store(id))?.ok_or("未找到书籍大纲")?;
     let dir = format!(".latte/code2book/{id}");
     let mut articles = Vec::new();
+    let mut questions: Option<Vec<Question>> = read(cwd, &format!("{dir}/context/questions.json"))?;
+    let mut hashes = BTreeMap::<String, String>::new();
+    let mut replies = BTreeMap::new();
     for chapter in book.outline.parts.iter().flat_map(|p| &p.chapters) {
         for a in &chapter.articles {
             if !key(&chapter.key) || !key(&a.key) {
                 return Err("无效的章节或文章标识".into());
             }
             let name = format!("{}/{}", chapter.key, a.key);
-            let draft: Option<Summary> = read(cwd, &published_draft(id, &chapter.key, &a.key))?;
+            let mut draft = None;
+            if let Some(mut file) = open(cwd, &published_draft(id, &chapter.key, &a.key))? {
+                use std::io::Read;
+                let mut raw = Vec::new();
+                file.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+                let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                let d: Summary = serde_json::from_value(data.clone()).map_err(|e| e.to_string())?;
+                let blocks = &data["_blocks"];
+                let current = publication::verified_blocks(&data)?
+                    && blocks["dependencies"].as_object().is_some_and(|deps| {
+                        deps.iter()
+                            .all(|(k, v)| hashes.get(k).is_some_and(|h| v == h))
+                    });
+                if current {
+                    hashes.insert(a.key.clone(), publication::sha256(&raw));
+                }
+                if let Some(cb) = blocks.get("callbacks") {
+                    let valid = current
+                        && cb["body"] == callback::fingerprint(&d.followups, &d.explanation)?;
+                    if valid {
+                        let incoming: Vec<callback::Incoming> =
+                            serde_json::from_value(cb["incoming"].clone())
+                                .map_err(|e| e.to_string())?;
+                        for f in incoming {
+                            if let Some(answer) = f.answer(&d.explanation) {
+                                replies.insert((a.key.clone(), f.id), answer.to_owned());
+                            }
+                        }
+                    }
+                    for f in &d.followups {
+                        let link = callback::Incoming::from(a, f);
+                        questions.get_or_insert_with(Vec::new).push(Question {
+                            id: link.id,
+                            question: f.question.clone(),
+                            origin: a.key.clone(),
+                            target: f.target.clone(),
+                            status: if !valid {
+                                "reopened"
+                            } else if f.target.is_some() {
+                                "assigned"
+                            } else {
+                                "unassigned"
+                            }
+                            .into(),
+                            answer: None,
+                        });
+                    }
+                }
+                draft = Some(d);
+            }
             let advice: Option<Suggestions> = read(cwd, &format!("{dir}/advisories/{name}.json"))?;
             articles.push(json!({
                 "reference":format!("{id}/{name}"),"key":a.key,"title":a.title,
@@ -121,7 +176,18 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
             }));
         }
     }
-    let questions: Option<Vec<Question>> = read(cwd, &format!("{dir}/context/questions.json"))?;
+    for q in questions
+        .iter_mut()
+        .flatten()
+        .filter(|q| q.status == "assigned")
+    {
+        if let Some(key) = &q.target {
+            if let Some(answer) = replies.get(&(key.clone(), q.id.clone())) {
+                q.status = "verified".into();
+                q.answer = Some(answer.clone());
+            }
+        }
+    }
     Ok(
         json!({"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
     )

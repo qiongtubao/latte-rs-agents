@@ -20,7 +20,7 @@ describe("root context", () => {
     const root=task("R",null), a=task("A","R"), b=task("B","R");
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
       articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[],summary:null})),
-      questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"assigned"}]});
+      questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用"}]});
     const open=vi.fn();
     const modal=HTMLDialogElement.prototype;
     modal.showModal=function(){this.open=true;};
@@ -37,6 +37,10 @@ describe("root context", () => {
     tabs[2].click();
     expect(list.textContent).toContain("如何调用");
     expect(list.textContent).not.toContain("规划错误");
+    const search = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    search.value = "函数指针";
+    search.dispatchEvent(new Event("input"));
+    expect(list.textContent).toContain("已验证");
     list.querySelectorAll("button")[1].click();
     expect(open).toHaveBeenCalledWith("B");
   });

@@ -81,6 +81,8 @@ const RECAP_BYTES: usize = 4096;
 
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Upstream {
+    #[serde(skip)]
+    pub(super) incoming: Vec<callback::Incoming>,
     recaps: BTreeMap<String, String>,
     omitted: Vec<String>,
     #[serde(skip)]
@@ -679,6 +681,9 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    if let Err(reason) = callback::check_body(m, &draft.followups, &draft.explanation) {
+        failures.add("explanation", reason);
+    }
     if let Some(answer) = article_batches::stale_answer(m, draft) {
         failures.add("answer", format!("请沿用主例自测的推演结果「{answer}」"));
     }

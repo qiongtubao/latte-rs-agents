@@ -15,6 +15,7 @@ use crate::workflow::review::{Issue, IssueLedger, Resolution};
 pub(crate) use review::review_limit;
 mod address;
 mod board_context;
+mod callback;
 pub use board_context::board_book_context;
 pub(crate) mod polish;
 mod review;
@@ -3717,6 +3718,8 @@ impl Experiment {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Material {
+    #[serde(default, skip_serializing)]
+    callback_ctx: Option<callback::Context>,
     revision: String,
     title: String,
     question: String,
@@ -3812,6 +3815,8 @@ struct SupportingEvidence {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Draft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    followups: Vec<callback::Followup>,
     introduction: String,
     terms: BTreeMap<String, String>,
     explanation: String,
@@ -6475,6 +6480,7 @@ fn article_material(
         .map(|a| a.title.clone())
         .collect();
     Ok(Material {
+        callback_ctx: Some(callback::Context::new(book, &article.key, Vec::new())),
         callers: Vec::new(),
         reachable_functions: Vec::new(),
         run_root: Default::default(),
@@ -7163,6 +7169,11 @@ fn prepare_with_upstream(
             Experiment::load(Path::new(&dir), &reference, &book.revision)?;
     }
     let mut facts = call_facts::writer_context(&material);
+    let ctx = material.callback_ctx.get_or_insert_with(Default::default);
+    ctx.incoming = upstream.incoming.clone();
+    if !ctx.incoming.is_empty() || !ctx.targets.is_empty() {
+        facts.insert("callback_ctx", json!(ctx));
+    }
     if material.experiment.is_some() {
         material.branch_prediction = None;
         material.calculation_origins = None;

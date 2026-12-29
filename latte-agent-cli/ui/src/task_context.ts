@@ -137,12 +137,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (active === "写作追问") {
       empty = book.questions === null ? "这本书还没有写作追问记录。拆分审核和文章教学问题单独展示。" : "暂无写作追问";
       for (const q of book.questions ?? []) {
-        const card = row(element("strong", q.id + " · " + (statuses[q.status] ?? q.status)), text(q.question));
+        const nodes = [element("strong", statuses[q.status] ?? q.status), text(q.question)];
         for (const [label,key] of [["来源",q.origin],["承接",q.target]]) {
           const a = book.articles.find(x => x.key === key || x.reference === key);
-          card.append(element("small", label + " · "), a ? link(a) : element("span", key || "待分配"), element("br"));
+          nodes.push(element("small", label + " · "), a ? link(a) : element("span", key || "待分配"), element("br"));
         }
-        if (q.answer) card.append(text(q.answer));
+        if (q.answer) nodes.push(text(q.answer));
+        row(...nodes, element("small", q.id));
       }
     } else if (active === "已发布") {
       for (const a of summary) {

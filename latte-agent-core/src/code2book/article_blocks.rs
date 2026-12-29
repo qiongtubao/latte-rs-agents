@@ -96,6 +96,14 @@ pub(super) fn sections(
 
 pub(super) fn published_sections(d: &Draft, m: &Material) -> Vec<(&'static str, Vec<Paragraph>)> {
     let mut result = sections(d, m.experiment.as_ref());
+    let hooks: Vec<_> = d.followups.iter().filter_map(|q| {
+        let key = q.target.as_ref()?;
+        let title = m.callback_ctx.as_ref()?.targets.get(key)?;
+        Some(Paragraph::fixed(format!("{} 详见《{}》。", q.question, title)))
+    }).collect();
+    if !hooks.is_empty() {
+        result.push(("留给后文的问题", hooks));
+    }
     for (_, paragraphs) in &mut result {
         for p in paragraphs {
             // In C and C++ assignments inside an argument list may have side effects.

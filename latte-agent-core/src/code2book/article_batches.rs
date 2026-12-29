@@ -236,6 +236,8 @@ fn echoed_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Erro
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prose {
+    #[serde(default)]
+    followups: Vec<callback::Followup>,
     #[serde(default, deserialize_with = "echoed_string")]
     example_input: bool,
     #[serde(default, deserialize_with = "echoed_string")]
@@ -261,6 +263,8 @@ struct Prose {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    followups: Vec<callback::Followup>,
     #[serde(deserialize_with = "read_terms")]
     terms: BTreeMap<String, String>,
     #[serde(deserialize_with = "read_paragraph")]
@@ -299,6 +303,7 @@ fn bind_self_check(m: &Material, question: &mut String, answer: &mut String) {
 impl Body {
     fn validate(&self, material: &Material, example: Option<&Example>) -> Result<(), Rejection> {
         let mut issues = article_repair::Failure::default();
+        callback::check_body(material, &self.followups, &self.explanation)?;
         if let Some(e) = example {
             article_contract::claims::body_scope(
                 material, &e.example_input, &e.example_result, &self.explanation, &self.answer,
@@ -774,6 +779,10 @@ impl Batch {
         let lines = plan.lines.clone();
         let notes = plan.fixed.clone();
         let mut local = local_material(&payload);
+        // Only the prose batch needs the question list, via Context::guide.
+        if let Some(fields) = local.as_object_mut() {
+            fields.remove("callback_ctx");
+        }
         if let Some(call) = article_contract::primary_call::derive(&m) {
             local["primary_call"] = json!(call);
         }
@@ -887,6 +896,7 @@ impl Batch {
                 self.example = Some(example);
                 if previous.signatures["body"] == current["body"] {
                     let mut body = Body {
+                        followups: draft.followups,
                         terms: draft.terms,
                         explanation: draft.explanation,
                         self_check: draft.self_check,
@@ -1003,6 +1013,16 @@ impl Batch {
     }
 
     pub(crate) fn instruction(&self) -> String {
+        let instruction = self.batch_instruction();
+        if self.example.is_some() && self.body.is_none() && self.sentence.is_none() {
+            if let Some(ctx) = &self.material.callback_ctx {
+                return format!("{}\n{instruction}", ctx.guide());
+            }
+        }
+        instruction
+    }
+
+    fn batch_instruction(&self) -> String {
         if let Some(repair) = &self.sentence {
             return format!(
                 "仅替换 sentence 中的原句，前后文由引擎保留。提交一句完整中文，包含句末标点。\n修订依据：{}\n本批 JSON 格式：{}",
@@ -1159,6 +1179,7 @@ impl Batch {
                 };
                 calculation_steps::context::qualify_output(&self.material, "explanation", &mut body.explanation);
                 let draft = Draft {
+                    followups: body.followups,
                     explanation: body.explanation,
                     terms: body.terms,
                     self_check: body.self_check,
@@ -1189,6 +1210,7 @@ impl Batch {
                     decode(raw)?
                 };
                 Prose {
+                    followups: body.followups.clone(),
                     example_input: false,
                     example_result: false,
                     example_reason: false,
@@ -1210,6 +1232,7 @@ impl Batch {
                 // as an article with prerequisites. Framing itself stays strict.
                 if prose.introduction.trim().is_empty() || prose.recap.trim().is_empty() {
                     return self.finish_body(Body {
+                        followups: prose.followups,
                         terms: prose.terms,
                         explanation: prose.explanation,
                         self_check: prose.self_check,
@@ -1219,6 +1242,7 @@ impl Batch {
                 prose
             };
             let mut draft = Draft {
+                followups: prose.followups,
                 introduction: prose.introduction,
                 terms: prose.terms,
                 explanation: prose.explanation,
@@ -1245,12 +1269,14 @@ impl Batch {
                 draft.recap.clone_from(&plan.recap);
             }
             self.bind_check(&mut draft.self_check, &mut draft.answer);
+            callback::check_body(&self.material, &draft.followups, &draft.explanation)?;
             if let Err(failure) = article_contract::check_submission(&draft, &self.material) {
                 if failure.only_explanation() {
                     if let Some(edit) = self.scope_edit(&draft.explanation) {
                         let mut next = self.clone();
                         next.sentence = Some(SentenceRepair {
                             body: Body {
+                                followups: draft.followups,
                                 terms: draft.terms,
                                 explanation: draft.explanation,
                                 self_check: draft.self_check,

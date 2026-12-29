@@ -933,7 +933,7 @@ step 续跑（`run_workflow_resume`）；经典 chat 任务恢复 controller/gat
 
 - `planning` 仅包含当前大纲运行的拆分校验与审核历史，退回记录包括已修订的问题。
 - `articles` 按目录顺序提供教学问题、阅读先修、已发布小结、示例、术语及审读建议。未发布的 `summary` 为 `null`。
-- `questions` 仅读取书籍存储目录下的 `context/questions.json` 数组。每项含 `id`、`question`、`origin`（来源文章 key）、`status`，可选 `target`（承接文章 key）及 `answer`。缺少文件返回 `null`，不会将拆分记录、教学问题或润色建议充作追问。
+- `questions` 从已发布文章的追问和验收记录汇总，兼容书籍存储目录下的 `context/questions.json` 补充数组。没有记录或文件时返回 `null`。每项含 `id`、`question`、`origin`（来源文章 key）、`status`，可选 `target`（承接文章 key）及 `answer`。拆分审核、教学目标和润色建议单独展示。补充文件不参与写作调度或模型输入。
 
 此接口只读，不运行模型、不更新发布或任务状态。找不到任务返回 `404`，非书籍任务或无效大纲返回 `400`。
 
