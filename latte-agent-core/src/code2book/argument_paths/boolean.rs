@@ -91,6 +91,36 @@ fn unique_call<'a>(file: &'a File, caller: &str, callee: &str) -> Option<&'a sym
     calls.next().is_none().then_some(site)
 }
 
+// A description may name only the entry and the leaf. Recover a single
+// local relay from a direct return call. Do not select one branch of a
+// multi-return entry or infer a target from the shape of the prose.
+fn returned_relay(file: &File, entry: &str, leaf: &str) -> Option<String> {
+    let owner = file.sites.iter().find(|s| s.kind == Kind::Definition && s.name == entry)?;
+    let body = owner.syntax_node(&file.tree)?.child_by_field_name("body")?;
+    let stmts = children(body)?;
+    let last = *stmts.last()?;
+    if last.kind() != "return_statement" {
+        return None;
+    }
+    let mut earlier = stmts[..stmts.len() - 1].to_vec();
+    while let Some(stmt) = earlier.pop() {
+        if stmt.kind() == "return_statement" || stmt.kind().starts_with("preproc_") {
+            return None;
+        }
+        earlier.extend(children(stmt)?);
+    }
+    let call = last.named_child(0)?;
+    let name = call.child_by_field_name("function")?;
+    if call.kind() != "call_expression" || name.kind() != "identifier"
+        || file.sites.iter().any(|s| owner.contains_call(s) && s.name == leaf)
+    {
+        return None;
+    }
+    let relay = &file.text[name.byte_range()];
+    let inner = unique_call(file, relay, leaf)?;
+    (inner.syntax_node(&file.tree)?.parent()?.kind() == "return_statement").then(|| relay.into())
+}
+
 pub(in crate::code2book) fn named_path(
     cwd: &Path,
     survey: &Survey,
@@ -99,16 +129,22 @@ pub(in crate::code2book) fn named_path(
 ) -> Option<String> {
     static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"^(?:通过|经由|经)\s*([A-Za-z_][A-Za-z_0-9]*)\s*路径调用\s*([a-zA-Z_][a-zA-Z_0-9]*)",
-            r"\s*[，,]\s*使\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:为|==|=)\s*(true|false)",
-            r"(?:[、，,。]|$)"
+            r"^(?:通过|经由|经)\s*([A-Za-z_][A-Za-z_0-9]*)\s*(?:路径)?调用\s*([a-zA-Z_][a-zA-Z_0-9]*)",
+            r"\s*(?:[，,]\s*使|(?:第\s*[0-9]+\s*行\s*)?[（(])\s*",
+            r"([a-zA-Z_][a-zA-Z_0-9]*)\s*(?:为|==|=)\s*(true|false|真|假)",
+            r"(?:[、，,。)）]|\s*(?:且|与)|$)"
         )).unwrap()
     });
     if text.contains(['或', '？', '?']) || text.contains("||") {
         return None;
     }
     let hit = CLAIM.captures(text.trim())?;
-    let (entry, relay, flag, claim) = (&hit[1], &hit[2], &hit[3], &hit[4]);
+    let (entry, named, flag) = (&hit[1], &hit[2], &hit[3]);
+    let claim = match &hit[4] {
+        "真" => "true",
+        "假" => "false",
+        literal => literal,
+    };
     let mut paths = Paths::new(cwd, &survey.revision);
     let mut unique_path = |name: &str| {
         let mut found = None;
@@ -123,7 +159,13 @@ pub(in crate::code2book) fn named_path(
         found
     };
     let entry_path = unique_path(entry)?;
-    let relay_path = unique_path(relay)?;
+    let inferred;
+    let (relay, relay_path) = if named == source.symbol {
+        inferred = returned_relay(paths.by_path(entry_path)?, entry, named)?;
+        (inferred.as_str(), entry_path)
+    } else {
+        (named, unique_path(named)?)
+    };
     let leaf = paths.by_path(&source.path)?;
     let function = defining_site(&leaf.sites, source)?.syntax_node(&leaf.tree)?;
     let (index, arity) = values::position(function, &leaf.text, flag, true)?;
@@ -293,7 +335,7 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     git(cwd, &["init", "-q"]).unwrap();
-    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\nvoid pass_on(bool ready) { send(1, ready); }\nvoid entry(void) { pass_on(false); }\nvoid both(void) { pass_on(false); pass_on(true); }\n";
+    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\nvoid pass_on(bool ready) { send(1, ready); }\nvoid entry(void) { pass_on(false); }\nvoid both(void) { pass_on(false); pass_on(true); }\nvoid hop(bool ready) { return send(1, ready); }\nvoid outer(void) { return hop(false); }\nvoid forked(bool x) { if (x) return hop(true); return hop(false); }\n";
     std::fs::write(cwd.join("calls.c"), code).unwrap();
     std::fs::write(cwd.join("entry.c"),"void a(void) { relay(false, 1); changed(true, 1); }\nvoid b(void) { relay(/*input*/ true, 2); changed(false, 2); }").unwrap();
     git(cwd, &["add", "."]).unwrap();
@@ -317,6 +359,17 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     let survey: Survey = decode(&json!({"revision":rev.trim(),"topic":"test","format":"md","files":{"calls.c":{},"entry.c":{}}}).to_string()).unwrap();
     let mut article: Article = decode(&json!({"key":"item","title":"分发","question":"何时分发？","source":{"path":"calls.c","symbol":"send","start":1,"end":1},"coverage":{"stages":["state"],"condition":"测试","observe":"核对结果"}}).to_string()).unwrap();
     let verify = |text: &str| named_path(cwd, &survey, &article.source, text);
+    let implicit = "经 outer 调用 send 第 1 行（ready 为真，传入有效指针）";
+    assert!(verify(implicit).unwrap().contains("ready=false"));
+    for safe in [
+        implicit.replace("真", "假"),
+        implicit.replace("outer", "forked"),
+        implicit.replace("send", "unrelated"),
+        implicit.replace("真", "真的可能吗？"),
+        implicit.replace("outer", "both"),
+    ] {
+        assert!(verify(&safe).is_none(), "{safe}");
+    }
     let bad = "通过 entry 路径调用 pass_on，使 ready 为 true、other 为 false，进入 send";
     assert!(verify(bad).unwrap().contains("ready=false"));
     for safe in [
