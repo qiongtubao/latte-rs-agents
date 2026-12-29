@@ -4415,7 +4415,7 @@ fn survey_pinned(cwd: &Path, topic: &str) -> Result<String, String> {
         prior_outline,
         migration: None,
         project_intro,
-        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。branch 必须在 coverage 内添加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。可用源码运算符，不能写 HTML 标签。仅在本篇提供结构化 cases 时，coverage 和 coverage.contrast 各从中选择一个不同的 case_id，禁止自造编号。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
+        coverage_contract: Some(r#"每篇必须包含 coverage 对象，例如 {"stages":["entry"],"condition":"启动服务后提交请求","observe":"记录响应状态码"}。每篇选 1–2 项，全书覆盖 entry（第一篇）、branch、state、result。condition 和 observe 用不同的单行中文写明触发条件和可检查结果。涉及可配置分支时，写明实际入口与开关取值，默认入口无法触发的分支须说明替代入口或测试桩。区分字面实参与调用返回值，未知结果只可作为明确假设。branch 必须在 coverage 内添加 contrast 对象，用不同的 condition 和 observe 验证另一条路径。可用源码运算符，不能写 HTML 标签。仅在本篇提供结构化 cases 时，coverage 和 coverage.contrast 各从中选择一个不同的 case_id，禁止自造编号。大纲草稿中两侧都有 fixed 时只填编号和 stages，引擎补齐 expected、condition 和 observe；其余用例写全字段。"#.into()),
         files,
     };
     if auto_select {

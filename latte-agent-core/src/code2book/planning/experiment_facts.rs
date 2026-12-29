@@ -110,6 +110,7 @@ pub(super) fn check(
     if c && field.ends_with(".condition") {
         if let Some(reason) = lines.cwd.and_then(|cwd| {
             argument_paths::boolean::named_path(cwd, survey, source, condition)
+                .or_else(|| argument_paths::boolean::null_arguments(cwd, survey, source, condition))
         }) {
             return Some(reason);
         }

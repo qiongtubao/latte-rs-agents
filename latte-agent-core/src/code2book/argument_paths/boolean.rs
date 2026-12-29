@@ -121,6 +121,70 @@ fn returned_relay(file: &File, entry: &str, leaf: &str) -> Option<String> {
     (inner.syntax_node(&file.tree)?.parent()?.kind() == "return_statement").then(|| relay.into())
 }
 
+fn unique_path<'a>(paths: &mut Paths<'_>, survey: &'a Survey, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for path in candidate_files(paths.cwd, survey, name)? {
+        let file = paths.by_path(path)?;
+        for _ in file.sites.iter().filter(|s| s.kind == Kind::Definition && s.name == name) {
+            if found.replace(path).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+// A call expression is evidence of the argument's origin, not of its result.
+// Only challenge an unconditional statement attached to a named call.
+pub(in crate::code2book) fn null_arguments(
+    cwd: &Path,
+    survey: &Survey,
+    source: &Source,
+    text: &str,
+) -> Option<String> {
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[，,；;。]\s*)(?:再由|由|经)?\s*([A-Za-z_]\w*)\s*(?:转发到|调用)\s*([A-Za-z_]\w*)",
+            r"\s*(?:第\s*([0-9]+)\s*行\s*)?[（(；;，,]\s*",
+            r"([A-Za-z_][A-Za-z_0-9]*)(?:\s*(?:与|和|、)\s*([A-Za-z_][A-Za-z_0-9]*))?",
+            r"\s*(?:均|都)?(?:为空|为\s*NULL|=\s*NULL)(?:[）)，,；;。]|$)"
+        )).unwrap()
+    });
+    if !(text.contains("为空") || text.contains("NULL"))
+        || ["假设", "如果", "若", "是否", "可能", "？", "?", "或"].iter().any(|w| text.contains(w))
+    {
+        return None;
+    }
+    let hit = CLAIM.captures(text.trim())?;
+    if hit[2] != source.symbol {
+        return None;
+    }
+    let caller = &hit[1];
+    let mut paths = Paths::new(cwd, &survey.revision);
+    let path = unique_path(&mut paths, survey, caller)?;
+    let leaf = paths.by_path(&source.path)?;
+    let function = defining_site(&leaf.sites, source)?.syntax_node(&leaf.tree)?;
+    let names: Vec<_> = parameters(function)?.into_iter()
+        .map(|p| pointer_name(p, &leaf.text)).collect();
+    let link = paths.linked(&source.path, &source.symbol, path)?;
+    let site = unique_call(link.file, caller, &source.symbol)?;
+    let file = link.at(site.start)?;
+    for name in [hit.get(4), hit.get(5)].into_iter().flatten() {
+        let Some(index) = names.iter().position(|n| n.as_deref() == Some(name.as_str())) else {
+            continue;
+        };
+        let (_, arg) = file.argument(site, index, names.len())?;
+        if arg.kind() == "call_expression" && !arg.has_error() {
+            let expr = &file.text[arg.byte_range()];
+            return Some(format!(
+                "固定版本 {path}:{} 的 {caller} 调用 {} 时，指针参数 {} 的实参是 {expr}。仅凭调用无法断定返回 NULL，请写出实参来源或明确标注返回值假设。",
+                site.start, source.symbol, name.as_str()
+            ));
+        }
+    }
+    None
+}
+
 pub(in crate::code2book) fn named_path(
     cwd: &Path,
     survey: &Survey,
@@ -146,25 +210,13 @@ pub(in crate::code2book) fn named_path(
         literal => literal,
     };
     let mut paths = Paths::new(cwd, &survey.revision);
-    let mut unique_path = |name: &str| {
-        let mut found = None;
-        for path in candidate_files(cwd, survey, name)? {
-            let file = paths.by_path(path)?;
-            for _ in file.sites.iter().filter(|s| s.kind == Kind::Definition && s.name == name) {
-                if found.replace(path).is_some() {
-                    return None;
-                }
-            }
-        }
-        found
-    };
-    let entry_path = unique_path(entry)?;
+    let entry_path = unique_path(&mut paths, survey, entry)?;
     let inferred;
     let (relay, relay_path) = if named == source.symbol {
         inferred = returned_relay(paths.by_path(entry_path)?, entry, named)?;
         (inferred.as_str(), entry_path)
     } else {
-        (named, unique_path(named)?)
+        (named, unique_path(&mut paths, survey, named)?)
     };
     let leaf = paths.by_path(&source.path)?;
     let function = defining_site(&leaf.sites, source)?.syntax_node(&leaf.tree)?;
@@ -335,7 +387,7 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     git(cwd, &["init", "-q"]).unwrap();
-    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\nvoid pass_on(bool ready) { send(1, ready); }\nvoid entry(void) { pass_on(false); }\nvoid both(void) { pass_on(false); pass_on(true); }\nvoid hop(bool ready) { return send(1, ready); }\nvoid outer(void) { return hop(false); }\nvoid forked(bool x) { if (x) return hop(true); return hop(false); }\n";
+    let code = "void send(int id, bool ready) {}\nint *relay(bool enabled, int id) { log_flag(enabled); send(id, enabled); return 0; }\nvoid fixed(void) { send(1, /* flag */ false); }\nvoid changed(bool enabled, int id) { enabled = true; send(id, enabled); }\nvoid pass_on(bool ready) { send(1, ready); }\nvoid entry(void) { pass_on(false); }\nvoid both(void) { pass_on(false); pass_on(true); }\nvoid hop(bool ready) { return send(1, ready); }\nvoid outer(void) { return hop(false); }\nvoid forked(bool x) { if (x) return hop(true); return hop(false); }\nvoid consume(int *cache, int *pool) {}\nvoid supply(void) { consume(NULL, get_pool(0)); }\nvoid twice(void) { consume(NULL, NULL); consume(NULL, get_pool(1)); }\n";
     std::fs::write(cwd.join("calls.c"), code).unwrap();
     std::fs::write(cwd.join("entry.c"),"void a(void) { relay(false, 1); changed(true, 1); }\nvoid b(void) { relay(/*input*/ true, 2); changed(false, 2); }").unwrap();
     git(cwd, &["add", "."]).unwrap();
@@ -358,6 +410,16 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
     std::fs::write(cwd.join("entry.c"), "unrelated worktree").unwrap();
     let survey: Survey = decode(&json!({"revision":rev.trim(),"topic":"test","format":"md","files":{"calls.c":{},"entry.c":{}}}).to_string()).unwrap();
     let mut article: Article = decode(&json!({"key":"item","title":"分发","question":"何时分发？","source":{"path":"calls.c","symbol":"send","start":1,"end":1},"coverage":{"stages":["state"],"condition":"测试","observe":"核对结果"}}).to_string()).unwrap();
+    let pointer: Source = decode(r#"{"path":"calls.c","symbol":"consume","start":11,"end":11}"#).unwrap();
+    let check_null = |text: &str| null_arguments(cwd, &survey, &pointer, text);
+    let bad_null = "经 entry 调用 supply，再由 supply 转发到 consume 第 11 行；cache 与 pool 为空，观察返回值";
+    assert!(check_null(bad_null).unwrap().contains("get_pool(0)"));
+    assert!(check_null("supply 调用 consume（pool 为 NULL）").is_some());
+    for safe in ["supply 调用 consume（cache 为空）", "假设 supply 调用 consume（pool 为空）",
+        "twice 调用 consume（pool 为空）", "supply 调用 unknown（pool 为空）",
+        "supply 调用 consume（pool 为空时）"] {
+        assert!(check_null(safe).is_none(), "{safe}");
+    }
     let verify = |text: &str| named_path(cwd, &survey, &article.source, text);
     let implicit = "经 outer 调用 send 第 1 行（ready 为真，传入有效指针）";
     assert!(verify(implicit).unwrap().contains("ready=false"));
