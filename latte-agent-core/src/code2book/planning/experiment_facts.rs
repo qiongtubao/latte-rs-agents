@@ -108,6 +108,14 @@ pub(super) fn check(
     }
     let c = graph_language(&source.path).ok()? == "c";
     if c && field.ends_with(".condition") {
+        if observe.contains("返回") && observe.contains('E') {
+            if let Some(reason) = lines.cwd.and_then(|cwd| {
+                let raw = lines.pinned(cwd, survey, &source.path).ok()?;
+                shared_statements::exits::missing_guard(article, raw, condition, observe)
+            }) {
+                return Some(reason);
+            }
+        }
         if let Some(reason) = lines.cwd.and_then(|cwd| {
             argument_paths::boolean::named_path(cwd, survey, source, condition)
                 .or_else(|| argument_paths::boolean::null_arguments(cwd, survey, source, condition))

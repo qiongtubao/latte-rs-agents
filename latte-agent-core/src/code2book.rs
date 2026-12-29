@@ -7411,6 +7411,9 @@ pub(crate) async fn execute(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let mut entry = json!({"source": source, "code": code,"kind":kind});
+                if let Some(notes) = shared_statements::exits::pinned(article, &raw) {
+                    entry["exit_checks"] = json!(notes);
+                }
                 add_binding_hints(&mut entry, &source, &raw, &mut binding_remaining);
                 if let Some(calls) = review_calls::outline_context(&raw, article, &mut call_bytes) {
                     entry["local_call_context"] = calls;

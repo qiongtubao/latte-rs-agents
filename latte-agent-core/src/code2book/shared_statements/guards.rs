@@ -289,7 +289,15 @@ pub(in crate::code2book) fn guides(cwd: &Path, book: &Book) -> BTreeMap<String, 
             if let Some(note) = return_facts::branches::prior_return_note(&raw, &a.source) {
                 notes.entry(a.key.clone()).or_default().push(note);
             }
-            if graph_language(path) != Ok("c") || !seen.insert(site.byte_end()) {
+            if graph_language(path) != Ok("c") {
+                continue;
+            }
+            if let Some(f) = site.syntax_node(&tree) {
+                for note in super::exits::notes(a, f, &raw) {
+                    notes.entry(a.key.clone()).or_default().push(note);
+                }
+            }
+            if !seen.insert(site.byte_end()) {
                 continue;
             }
             let Some(function) = site.syntax_node(&tree) else {

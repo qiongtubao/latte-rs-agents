@@ -2,6 +2,7 @@
 //! definition. No dependency on publication order or another writer's prose.
 use super::*;
 pub(super) mod guards;
+pub(super) mod exits;
 pub(super) mod inputs;
 use std::sync::LazyLock;
 use tree_sitter::Node;
