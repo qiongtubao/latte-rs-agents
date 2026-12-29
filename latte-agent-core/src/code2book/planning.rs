@@ -1931,9 +1931,31 @@ pub(super) static EXPERIMENT_FILE: std::sync::LazyLock<regex::Regex> = std::sync
 // This context is not a new citation. Only show lines inside the indexed
 // definition of the primary symbol; omit lines already in the main excerpt.
 pub(super) fn experiment_lines(article: &Article, span: &Definition, survey: &Survey) -> BTreeSet<usize> {
+    static LOCAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"第\s*([0-9]+)(?:\s*[-–—至]\s*([0-9]+))?\s*行").unwrap()
+    });
     let source = &article.source;
     let mut result = BTreeSet::new();
     for (_, text) in article.review_fields().filter(|(field, _)| field.starts_with("coverage.")) {
+        // A bare line range in a single-file experiment can bridge the end
+        // of a clipped branch. Include the nearby continuation so a reviewer
+        // sees both outcomes, but never cross the indexed definition.
+        if !EXPERIMENT_FILE.is_match(text) {
+            for hit in LOCAL.captures_iter(text) {
+                let Ok(lo) = hit[1].parse::<usize>() else { continue };
+                let Ok(hi) = hit.get(2).map_or(&hit[1], |m| m.as_str()).parse::<usize>() else {
+                    continue;
+                };
+                if lo < span.start || hi < lo || hi > span.end || hi - lo >= MAX_REPAIR_FUNCTION_LINES {
+                    continue;
+                }
+                if lo > source.end && hi - source.end <= MAX_EXCERPT {
+                    result.extend(source.end + 1..=span.end.min(source.end.saturating_add(MAX_EXCERPT)));
+                } else {
+                    result.extend((lo..=hi).filter(|n| !(source.start..=source.end).contains(n)));
+                }
+            }
+        }
         for hit in EXPERIMENT_FILE.captures_iter(text) {
             let (Some(file), Some(range)) = (hit.get(2), hit.get(3)) else { continue };
             let name = file.as_str().strip_prefix("./").unwrap_or(file.as_str());
@@ -1952,6 +1974,20 @@ pub(super) fn experiment_lines(article: &Article, span: &Definition, survey: &Su
         }
     }
     result
+}
+
+#[test]
+fn local_experiment_ranges_show_the_clipped_branch_without_expanding_citations() {
+    let survey: Survey = decode(r#"{"revision":"r","topic":"t","format":"md","files":{"a.c":{}}}"#).unwrap();
+    let mut article: Article = decode(r#"{"key":"a","title":"分支","question":"何时返回？",
+        "source":{"path":"a.c","symbol":"f","start":283,"end":304},
+        "coverage":{"stages":["branch"],"condition":"比较阈值","observe":"在第 309–311 行返回"}}"#).unwrap();
+    let span = Definition { start: 257, end: 320 };
+    assert_eq!(experiment_lines(&article, &span, &survey), (305..=320).collect());
+    for text in ["第 291 行", "第 318-321 行", "第 310-309 行", "其他 b.c:305 第 309 行"] {
+        article.coverage.as_mut().unwrap().observe = text.into();
+        assert!(experiment_lines(&article, &span, &survey).is_empty(), "{text}");
+    }
 }
 
 // Treat only explicit file locators as citations. Dotted expressions in
