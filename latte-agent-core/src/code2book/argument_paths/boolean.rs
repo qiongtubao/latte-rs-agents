@@ -202,9 +202,28 @@ pub(in crate::code2book) fn named_path(
     if text.contains(['或', '？', '?']) || text.contains("||") {
         return None;
     }
-    let hit = CLAIM.captures(text.trim())?;
-    let (entry, named, flag) = (&hit[1], &hit[2], &hit[3]);
-    let claim = match &hit[4] {
+    // The writer also puts a concrete example after the leaf invocation.
+    // Bind only an explicit two-hop path to the same named leaf.
+    static EXAMPLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^以\s*([A-Za-z_][A-Za-z_0-9]*)\s*(?:为|==|=)\s*(true|false|真|假)",
+            r"(?:\s*[、,，]\s*[A-Za-z_][A-Za-z_0-9]*\s*=\s*[A-Za-z_0-9]+)*",
+            r"\s*调用\s*([A-Za-z_][A-Za-z_0-9]*)\s*(?:并分配成功\s*)?[（(]如\s*",
+            r"([A-Za-z_][A-Za-z_0-9]*)\s*(?:→|->)\s*([A-Za-z_][A-Za-z_0-9]*)\s*路径[）)]"
+        )).unwrap()
+    });
+    let text = text.trim();
+    let (entry, named, flag, value) = if let Some(hit) = CLAIM.captures(text) {
+        let (_, [entry, named, flag, value]) = hit.extract();
+        (entry, named, flag, value)
+    } else {
+        let (_, [flag, value, leaf, entry, relay]) = EXAMPLE.captures(text)?.extract();
+        if leaf != source.symbol || relay == leaf {
+            return None;
+        }
+        (entry, relay, flag, value)
+    };
+    let claim = match value {
         "真" => "true",
         "假" => "false",
         literal => literal,
@@ -421,6 +440,18 @@ fn boolean_claim_checks_pinned_positions_and_distinguishes_test_inputs() {
         assert!(check_null(safe).is_none(), "{safe}");
     }
     let verify = |text: &str| named_path(cwd, &survey, &article.source, text);
+    let example = "以 ready=true、id=1 调用 send 并分配成功（如 outer→hop 路径），观察返回值";
+    assert!(verify(example).unwrap().contains("ready=false"));
+    assert!(verify("以 ready=true 调用 send（如 outer -> hop 路径）").is_some());
+    for safe in [
+        example.replace("true", "false"),
+        example.replace("send", "unknown"),
+        example.replace("outer→hop", "outer→hop→send"),
+        example.replace("outer→hop", "both→pass_on"),
+        example.replace("如 ", "排除 "),
+    ] {
+        assert!(verify(&safe).is_none(), "{safe}");
+    }
     let implicit = "经 outer 调用 send 第 1 行（ready 为真，传入有效指针）";
     assert!(verify(implicit).unwrap().contains("ready=false"));
     for safe in [
