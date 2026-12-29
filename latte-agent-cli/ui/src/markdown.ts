@@ -79,6 +79,29 @@ md.use(taskLists, { label: true, labelAfter: true });
 md.use(texmath, { engine: katex, delimiters: "dollars" });
 md.use(footnote);
 md.use(deflist);
+
+// code2book stores review addresses around editable paragraphs. Only unwrap
+// complete pairs in top-level prose, after fences and code have been parsed.
+const articleStart = /^<!-- latte:block (?:introduction|terms\.[a-f0-9]{64}|example_input|example_reason|example_result|explanation|recap|self_check|answer) -->\n/;
+const articleEnd = "\n<!-- latte:end -->";
+md.core.ruler.before("inline", "latte_article_blocks", ({ tokens }) => {
+  let start = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === "paragraph_open" || token.type === "paragraph_close") continue;
+    if (token.type !== "inline" || token.level !== 1) {
+      start = -1;
+      continue;
+    }
+    if (articleStart.test(token.content)) start = i;
+    if (start >= 0 && token.content.endsWith(articleEnd)) {
+      tokens[start].content = tokens[start].content.replace(articleStart, "");
+      token.content = token.content.slice(0, -articleEnd.length);
+      start = -1;
+    }
+  }
+});
+
 // ::: details [标题] … ::: —— 安全的折叠块语法（html:false 下 <details>
 // 原样转义，容器语法由渲染器自己产出标签，无注入面）。
 md.use(container, "details", {

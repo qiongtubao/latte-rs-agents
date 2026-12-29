@@ -190,3 +190,28 @@ describe("renderMarkdown", () => {
     expect(out).toContain('href="/api/doc-asset?path=.latte%2Flearn%2Farch.svg"');
   });
 });
+
+describe("code2book 阅读预览", () => {
+  const start = "<!-- latte:block introduction -->";
+  const end = "<!-- latte:end -->";
+
+  it("隐藏完整段落标记，保留跨段正文、术语和 HTML 转义", () => {
+    const term = `<!-- latte:block terms.${"a".repeat(64)} -->`;
+    const source = [start, "**入口**", "", "&amp;malloc_default", end, "", term, "<script>x</script>", end].join("\r\n");
+    expect(renderMarkdown(source)).toBe(
+      "<p><strong>入口</strong></p>\n<p>&amp;malloc_default</p>\n<p>&lt;script&gt;x&lt;/script&gt;</p>\n",
+    );
+  });
+
+  it("保留代码示例、行内注释、未知标记和不配对的标记", () => {
+    for (const source of [
+      `~~~\n${start}\n示例\n${end}\n~~~`,
+      `文字 ${start}\n示例\n${end}`,
+      `<!-- latte:block other -->\n示例\n${end}`,
+      `${start}\n正文\n\n## 下一节\n\n正文\n${end}`,
+    ]) {
+      expect(renderMarkdown(source)).toContain("latte:block");
+      expect(renderMarkdown(source)).toContain("latte:end");
+    }
+  });
+});

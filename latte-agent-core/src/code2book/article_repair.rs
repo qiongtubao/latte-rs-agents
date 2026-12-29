@@ -1231,7 +1231,7 @@ impl Repair {
             "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，未单独指定格式的字段提交字符串，删除越界行讲解用 null。"
         };
         format!(
-            "{extra}{trace_mode}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{extra}{trace_mode}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。沿用主例对象和数值，换条件时明确指出差异。只补缺失的推导，不把注释当成运行步骤。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"changes":self.scope.iter().map(|key| {

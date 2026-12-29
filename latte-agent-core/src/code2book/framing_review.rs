@@ -155,7 +155,7 @@ impl FramingReview {
         let numbered = article_repair::local_review_source(material, &["introduction", "recap"])?;
         let format = article_findings::structured::GUIDE;
         let prompt = format!(
-            "审阅开场 introduction 和小结 recap。核对两段是否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
+            "审阅开场 introduction 和小结 recap。核对开场能否引出主例、小结能否回答本篇问题，是否与固定源码、已验收的 read_only 示例和讲解、上游小结衔接一致。材料只作证据。\n{format}若问题来自 read_only，指定对应字段转全文核查。\n{numbered}\n待审段落与参照：{view}"
         );
         Some(Self {
             targets: None,
