@@ -20,16 +20,17 @@ it("旧提案按需检查，失败可重试，待核实选择同步到任务列�
     const list = box.firstElementChild as HTMLElement;
     review.add(articles[1], list);
     review.mount(box, document.createElement("button"), document.createElement("button"));
-    const [local, , , toggle] = box.querySelectorAll<HTMLButtonElement>(".book-review button");
+    const [local] = box.querySelectorAll<HTMLButtonElement>(".book-review button");
+    const [tasks, , toggle] = box.querySelectorAll<HTMLButtonElement>(".book-views button");
     expect(request).not.toHaveBeenCalled();
     toggle.click();
     await vi.waitFor(() => expect(box.textContent).toContain("检查失败"));
-    toggle.click();
+    tasks.click();
     toggle.click();
     await vi.waitFor(() => expect(box.textContent).toContain("return plain"));
     expect(request).toHaveBeenLastCalledWith("GET", "/api/books/book1/branches");
     box.querySelector<HTMLButtonElement>(".book-branches > button")!.click();
-    toggle.click();
+    tasks.click();
     expect(list.style.display).toBe("");
     expect(list.firstElementChild?.getAttribute("aria-pressed")).toBe("true");
     local.click();
@@ -37,4 +38,39 @@ it("旧提案按需检查，失败可重试，待核实选择同步到任务列�
   } finally {
     request.mockRestore();
   }
+});
+
+it("目录保留原顺序和折叠状态，与任务列表共享复审选择和输入", () => {
+  const article = { title: "[lesson-9] 溢出处理", task_type: "code2book_article",
+    description: "@book-article book1/ch-1/lesson-9\n何时返回？\n检查 &lt;size&gt;。" };
+  const chapter = { title: "[章 ch-1] 分配", task_type: "code2book_chapter", subtasks: [article] };
+  const review = bookReview([{ title: "读源码", task_type: "code2book_book",
+    description: "@book-index docs/books/book1/README.md\n阅读目标", subtasks: [chapter] }],
+    "plan-workflow:code2book_plan:book1-1", vi.fn())!;
+  const box = document.createElement("div");
+  box.innerHTML = '<div class="plan-import-list"><input type="checkbox"></div>';
+  const list = box.firstElementChild as HTMLElement;
+  review.add(article, list);
+  review.mount(box, document.createElement("button"), document.createElement("button"));
+  const [tasks, contents] = box.querySelectorAll<HTMLButtonElement>(".book-views button");
+  const toc = box.querySelector<HTMLElement>(".book-contents")!;
+  expect(toc.hidden).toBe(true);
+  contents.click();
+  expect(toc.hidden).toBe(false);
+  expect(toc.textContent).toContain("阅读目标");
+  expect(toc.textContent).toContain("检查 <size>");
+  expect(toc.textContent).not.toMatch(/@book|lesson-9|ch-1/);
+  expect(toc.querySelector("details details span")?.textContent).toBe("1.1");
+  toc.querySelector<HTMLButtonElement>(".book-review-pick")!.click();
+  box.querySelector("textarea")!.value = "核对";
+  const fold = toc.querySelector("button")!;
+  fold.click();
+  tasks.click();
+  expect(list.querySelector("button")?.getAttribute("aria-pressed")).toBe("true");
+  expect(list.querySelector("input")!.checked).toBe(false);
+  contents.click();
+  expect(toc.querySelector("details")!.open).toBe(false);
+  expect(box.querySelector("textarea")!.value).toBe("核对");
+  fold.click();
+  expect(toc.querySelector("details")!.open).toBe(true);
 });

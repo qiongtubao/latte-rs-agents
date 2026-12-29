@@ -1,5 +1,6 @@
 import type { ImportTask } from "./api";
 import "./book_review.css";
+import { bookViews } from "./book_contents";
 import { getTransport } from "./transport";
 
 type BranchReport = {
@@ -18,6 +19,17 @@ type BranchReport = {
 
 // Review selection is independent of import selection. Books still import whole.
 export function bookReview(tasks: ImportTask[], plan: string | undefined, submit: (command: string) => Promise<void>) {
+  if (!tasks.length || !tasks.every(t => t.task_type === "code2book_book")) return;
+  const review = scopedReview(tasks, plan, submit);
+  if (review) return review;
+  // Older book plans can be previewed even without a reviewable snapshot.
+  return {
+    add(_task: ImportTask, _row: HTMLElement) {},
+    mount(box: HTMLElement) { bookViews(box, tasks, this.add); },
+  };
+}
+
+function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (command: string) => Promise<void>) {
   const book = tasks[0];
   if (tasks.length !== 1 || book.task_type !== "code2book_book") return;
   const id = /^@book-index docs\/books\/([a-z0-9_-]+)\/README\.md(?:\n|$)/.exec(book.description ?? "")?.[1];
@@ -99,24 +111,16 @@ export function bookReview(tasks: ImportTask[], plan: string | undefined, submit
     },
     mount(box: HTMLElement, importBtn: HTMLButtonElement, cancelBtn: HTMLButtonElement) {
       box.append(panel);
-      const list = box.querySelector<HTMLElement>(".plan-import-list")!;
       const table = document.createElement("section");
       table.className = "book-branches";
-      table.hidden = true;
-      list.after(table);
-      const toggle = button("分支检查表");
-      actions.append(toggle);
       let loaded = false;
       const line = (parent: HTMLElement, text: string) => {
         const div = document.createElement("div");
         div.textContent = text;
         parent.append(div);
       };
-      toggle.onclick = async () => {
-        table.hidden = !table.hidden;
-        list.style.display = table.hidden ? "" : "none";
-        toggle.textContent = table.hidden ? "分支检查表" : "返回任务列表";
-        if (table.hidden || loaded) return;
+      const load = async () => {
+        if (loaded) return;
         loaded = true;
         table.textContent = "正在读取固定版本源码…";
         try {
@@ -149,9 +153,10 @@ export function bookReview(tasks: ImportTask[], plan: string | undefined, submit
           refresh();
         } catch (error) {
           loaded = false;
-          table.textContent = "检查失败，返回后可重试。" + String(error);
+          table.textContent = "检查失败，再点分支检查表可重试。" + String(error);
         }
       };
+      bookViews(box, tasks, this.add, { table, load });
       const start = async (scope: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;
