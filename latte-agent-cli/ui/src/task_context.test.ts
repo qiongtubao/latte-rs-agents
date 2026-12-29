@@ -1,0 +1,43 @@
+// @vitest-environment jsdom
+import { describe, it, expect, vi } from "vitest";
+import type { TaskView } from "./api";
+import { contextRoot, showTaskContext } from "./task_context";
+const request = vi.hoisted(() => vi.fn());
+vi.mock("./transport", () => ({ getTransport: () => ({request}) }));
+function task(id:string, parent_id:string|null):TaskView {
+  return {id, parent_id, title:id, state:"todo", task_type:parent_id?"code2book_article":"code2book_book",
+    description:parent_id ? "@book-article b/c/"+id : "book"} as TaskView;
+}
+describe("root context", () => {
+  it("resolves ancestors without adopting orphans or cycles", () => {
+    const rows=[task("A",null),task("B","A"),task("C","B")];
+    expect(contextRoot(rows,rows[2])).toBe(rows[0]);
+    expect(contextRoot(rows.slice(1),rows[2])).toBeUndefined();
+    rows[0].parent_id="C";
+    expect(contextRoot(rows,rows[2])).toBeUndefined();
+  });
+  it("separates planning history, writing questions and the current task tree", async () => {
+    const root=task("R",null), a=task("A","R"), b=task("B","R");
+    request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
+      articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[],summary:null})),
+      questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"assigned"}]});
+    const open=vi.fn();
+    const modal=HTMLDialogElement.prototype;
+    modal.showModal=function(){this.open=true;};
+    modal.close=function(){this.open=false;this.dispatchEvent(new Event("close"));};
+    showTaskContext(root,[root,a,b,task("OTHER",null)],open);
+    await vi.waitFor(() => expect(document.querySelector(".ctx-meta")?.textContent).toContain("abc"));
+    expect(request).toHaveBeenCalledWith("GET","/api/tasks/R/book-context");
+    const list=document.querySelector(".ctx-list")!;
+    expect(list.textContent).not.toContain("OTHER");
+    const tabs=document.querySelectorAll<HTMLButtonElement>(".ctx-tabs button");
+    tabs[1].click();
+    expect(list.textContent).toContain("规划错误");
+    expect(list.textContent).not.toContain("如何调用");
+    tabs[2].click();
+    expect(list.textContent).toContain("如何调用");
+    expect(list.textContent).not.toContain("规划错误");
+    list.querySelectorAll("button")[1].click();
+    expect(open).toHaveBeenCalledWith("B");
+  });
+});

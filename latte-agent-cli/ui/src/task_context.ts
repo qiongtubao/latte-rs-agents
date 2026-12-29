@@ -1,0 +1,171 @@
+import type { TaskView } from "./api";
+import { getTransport } from "./transport";
+import "./task_context.css";
+
+type Article = {
+  key: string; reference: string; title: string; question: string; after: string[];
+  summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
+  suggestions: { target: string; suggestion: string }[];
+};
+type BookContext = {
+  revision: string; book: string; articles: Article[];
+  planning: {stage: string; verdict: string; detail: string}[];
+  questions: null | {id: string; origin: string; target: string | null; question: string; status: string; answer?: string}[];
+};
+
+export function contextRoot(tasks: TaskView[], task: TaskView): TaskView | undefined {
+  const visited = new Set<string>();
+  while (task.parent_id) {
+    if (visited.has(task.id)) return;
+    visited.add(task.id);
+    const parent = tasks.find(t => t.id === task.parent_id);
+    if (!parent) return;
+    task = parent;
+  }
+  return task;
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  return node;
+}
+function button(label: string, run: () => void) {
+  const b = element("button", label);
+  b.type = "button";
+  b.onclick = run;
+  return b;
+}
+
+const states = { backlog: "暂存", todo: "待办", in_progress: "进行中", human_review: "待审核",
+  rework: "返工", merging: "合并中", done: "完成", cancelled: "已取消" };
+const statuses: Record<string, string> = {pending: "待判断", assigned: "已分配", partial: "部分回答",
+  answered: "待验证", verified: "已验证", unassigned: "未分配", dismissed: "已归档", reopened: "重新打开"};
+
+export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id: string) => void) {
+  const family: { task: TaskView; depth: number }[] = [];
+  const seen = new Set<string>();
+  function visit(task: TaskView, depth: number) {
+    if (seen.has(task.id)) return;
+    seen.add(task.id);
+    family.push({ task, depth });
+    tasks.filter(t => t.parent_id === task.id)
+      .sort((a,b) => a.sub_order - b.sub_order || a.created_at - b.created_at)
+      .forEach(t => visit(t, depth + 1));
+  }
+  visit(root, 0);
+  const isBook = root.task_type === "code2book_book";
+  const dialog = element("dialog", "", "task-ctx");
+  dialog.setAttribute("aria-label", "任务上下文");
+  const head = element("div", "", "ctx-head");
+  head.append(element("strong", "上下文 · " + root.id), button("关闭", () => dialog.close()));
+  const meta = element("div", "", "ctx-meta");
+  const tabs = element("div", "", "ctx-tabs");
+  const query = element("input");
+  query.type = "search";
+  query.placeholder = "搜索当前列表";
+  query.setAttribute("aria-label", query.placeholder);
+  const list = element("div", "", "ctx-list");
+  dialog.append(head, element("h2", root.title), meta, tabs, query, list);
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  let active = "任务列表";
+  let book: BookContext | undefined;
+  let error = "";
+  const articles = family.filter(x => x.task.task_type === "code2book_article");
+  const progress = isBook ? articles : family;
+  const refs = new Map(articles.map(({task}) => [task.description.match(/^@book-article (\S+)/)?.[1], task]));
+  const navigate = (t: TaskView) => { dialog.close(); openTask(t.id); };
+  function link(a: Article) {
+    const t = refs.get(a.reference);
+    return t ? button(t.id + " · " + a.title, () => navigate(t)) : element("strong", a.title);
+  }
+  function draw() {
+    const y = list.scrollTop;
+    const summary = book?.articles.filter(a => a.summary) ?? [];
+    const advice = book?.articles.flatMap(a => a.suggestions.map(s => ({a, s}))) ?? [];
+    meta.textContent = (isBook ? family.filter(x => x.task.task_type === "code2book_chapter").length + " 章 · " : "")
+      + progress.filter(x => x.task.state === "done").length + " / " + progress.length + (isBook ? " 篇已完成" : " 项已完成")
+      + (book ? " · " + book.revision.slice(0, 8) : "");
+    const views: [string,number | undefined][] = [["任务列表", family.length]];
+    if (isBook) views.push(["拆分审核", book?.planning.filter(r => r.verdict === "reject").length],
+      ["写作追问", book?.questions?.length], ["已发布", book && summary.length], ["审读建议", book && advice.length]);
+    tabs.replaceChildren();
+    for (const [name,count] of views) {
+      const tab = button(name + (count == null ? "" : " " + count), () => {
+        active = name; query.value = ""; list.scrollTop = 0; draw();
+        tabs.querySelector<HTMLButtonElement>('[aria-pressed=true]')?.focus();
+      });
+      tab.setAttribute("aria-pressed", String(active === name));
+      tabs.append(tab);
+    }
+    list.replaceChildren();
+    const row = (...nodes: HTMLElement[]) => {
+      const card = element("section");
+      card.append(...nodes);
+      if (card.textContent?.toLowerCase().includes(query.value.trim().toLowerCase())) list.append(card);
+      return card;
+    };
+    const text = (s: string) => element("p", s);
+    let empty = "暂无记录";
+    if (active === "任务列表") {
+      for (const {task,depth} of family) {
+        const name = button(task.id + " · " + task.title, () => navigate(task));
+        const first = element("div", "", "ctx-task");
+        first.append(name, element("small", states[task.state]));
+        const info = element("details");
+        info.append(element("summary", "任务说明与依赖"), text(task.description.replace(/^@book-\S+ [^\n]*\n?/, "")));
+        const a = book?.articles.find(a => refs.get(a.reference)?.id === task.id);
+        if (a) info.append(text("教学问题 · " + a.question), text("阅读先修 · " + (a.after.join("、") || "无")));
+        if (task.depends_on?.length) info.append(text("执行依赖 · " + task.depends_on.join("、")));
+        if (task.paths?.length) info.append(text(task.paths.join("、")));
+        row(first, info).style.marginLeft = Math.min(depth, 4) * 12 + "px";
+      }
+    } else if (!book) {
+      list.append(text(error || "正在读取书籍上下文…"));
+      if (error) list.append(button("重试", load));
+    } else if (active === "拆分审核") {
+      empty = "当前大纲没有拆分审核记录";
+      book.planning.forEach((r, i) => row(element("strong", (i+1) + " · " +
+        (r.stage === "review" ? "目录审读" : "拆分校验") + (r.verdict === "pass" ? " · 通过" : " · 退回")),
+        text(r.detail.replace(/^> ?/gm,""))));
+      list.prepend(element("small", "仅显示本次大纲的审核历史，标签计数为退回次数，含后来已修订的记录。"));
+      if (!book.planning.length) list.append(text(empty));
+      else if (list.childElementCount === 1) list.append(text("没有匹配的记录"));
+    } else if (active === "写作追问") {
+      empty = book.questions === null ? "这本书还没有写作追问记录。拆分审核和文章教学问题单独展示。" : "暂无写作追问";
+      for (const q of book.questions ?? []) {
+        const card = row(element("strong", q.id + " · " + (statuses[q.status] ?? q.status)), text(q.question));
+        for (const [label,key] of [["来源",q.origin],["承接",q.target]]) {
+          const a = book.articles.find(x => x.key === key || x.reference === key);
+          card.append(element("small", label + " · "), a ? link(a) : element("span", key || "待分配"), element("br"));
+        }
+        if (q.answer) card.append(text(q.answer));
+      }
+    } else if (active === "已发布") {
+      for (const a of summary) {
+        const d = a.summary!;
+        const terms = element("details");
+        terms.append(element("summary", "术语 · " + Object.keys(d.terms).length));
+        for (const [k,v] of Object.entries(d.terms)) terms.append(text(k + " · " + v));
+        row(link(a), text(d.recap), text("输入 · " + d.input), text("结果 · " + d.result), terms);
+      }
+    } else {
+      for (const {a,s} of advice) row(link(a), element("small", s.target), text(s.suggestion));
+    }
+    if (!list.childElementCount) list.append(text(query.value ? "没有匹配的记录" : empty));
+    list.scrollTop = y;
+  }
+  async function load() {
+    error = "";
+    draw();
+    try {
+      book = await getTransport().request<BookContext>("GET", "/api/tasks/" + encodeURIComponent(root.id) + "/book-context");
+    } catch (e) { error = "书籍上下文读取失败 · " + String(e); }
+    if (dialog.open) draw();
+  }
+  query.oninput = () => { list.scrollTop = 0; draw(); };
+  if (isBook) void load(); else draw();
+}

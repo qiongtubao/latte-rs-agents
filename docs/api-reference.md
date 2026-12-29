@@ -927,6 +927,16 @@ step 续跑（`run_workflow_resume`）；经典 chat 任务恢复 controller/gat
 
 **响应 `200`：** `TaskView`
 
+### `GET /api/tasks/<id>/book-context`
+
+从书籍根任务保存的大纲路径读取上下文快照。任务树和实时状态取自 `GET /api/tasks`，按 `parent_id` 限制到当前根任务。返回 `book`、`revision` 和三组独立数据。
+
+- `planning` 仅包含当前大纲运行的拆分校验与审核历史，退回记录包括已修订的问题。
+- `articles` 按目录顺序提供教学问题、阅读先修、已发布小结、示例、术语及审读建议。未发布的 `summary` 为 `null`。
+- `questions` 仅读取书籍存储目录下的 `context/questions.json` 数组。每项含 `id`、`question`、`origin`（来源文章 key）、`status`，可选 `target`（承接文章 key）及 `answer`。缺少文件返回 `null`，不会将拆分记录、教学问题或润色建议充作追问。
+
+此接口只读，不运行模型、不更新发布或任务状态。找不到任务返回 `404`，非书籍任务或无效大纲返回 `400`。
+
 ### `GET /api/tasks/<id>/book-exports`
 
 查询书籍根任务最近的整书导出记录。响应为数组，未导出时返回 `[]`。每项包含 `format`、`status`、`pages`、`assets`、`error`。状态可为 `running`、`completed`、`failed` 或 `interrupted`。页数包含实际导出的两种格式页面，资源数按打包后的文件计。

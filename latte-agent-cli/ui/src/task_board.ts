@@ -15,6 +15,7 @@ import {
 } from "./api";
 import type { TaskView, TaskState, WorkflowSummary, TaskTypeEntry, DispatchReadyResponse, WorktreeDiff, TaskWorkflowRunSummary, TaskWorkflowRunDetail } from "./api";
 import { exportOutlineHtml } from "./markdown";
+import { contextRoot, showTaskContext } from "./task_context";
 import { bookExports } from "./book_exports";
 
 // ─── 看板任务快照（供看板外的展示层联动消费）─────────────────────
@@ -421,6 +422,17 @@ export function mountTaskBoard(opts: {
   document.body.append(drawerMask, drawer);
   drawerMask.addEventListener("click", closeDrawer);
 
+  function contextButton(root: TaskView): HTMLButtonElement {
+    const btn = el("button", "tb-btn tb-btn-ghost tb-btn-sm tb-ctx", "查看上下文") as HTMLButtonElement;
+    btn.type = "button";
+    btn.title = "查看根任务 " + root.id + " 的上下文";
+    btn.onclick = event => {
+      event.stopPropagation();
+      showTaskContext(root, tasks, openDrawer);
+    };
+    return btn;
+  }
+
   function openDrawer(id: string): void {
     drawerTaskId = id;
     renderDrawer();
@@ -460,6 +472,8 @@ export function mountTaskBoard(opts: {
     dot.style.cssText = `width:8px;height:8px;border-radius:50%;background:${st.color}`;
     badge.append(dot, document.createTextNode(st.name));
     stateSec.appendChild(badge);
+    const root = contextRoot(tasks, task);
+    if (root) stateSec.append(contextButton(root));
     body.appendChild(stateSec);
 
     // 下一步动作区
@@ -1635,6 +1649,7 @@ export function mountTaskBoard(opts: {
       top.appendChild(toggle);
     }
     top.appendChild(el("span", "tb-task-id", task.id));
+    if (!task.parent_id) top.append(contextButton(task));
     // 嵌套卡片不再能从列位置看出状态，补一个状态芯片。
     if (depth > 0) {
       const st = STATES[task.state] ?? STATES.backlog;

@@ -1422,6 +1422,19 @@ pub(crate) async fn book_branches(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+pub(crate) async fn book_context(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let outline = board_book_outline(&state, &id)?;
+    let cwd = state.backend.cwd.clone();
+    tokio::task::spawn_blocking(move || latte_agent_core::code2book::board_book_context(&cwd, &outline))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub(crate) async fn book_exports(
     axum::extract::Path(id): axum::extract::Path<String>,
     State(state): State<AppState>,
