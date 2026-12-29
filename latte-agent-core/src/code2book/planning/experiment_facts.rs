@@ -83,6 +83,19 @@ fn repeats_control(observe: &str, other: &Contrast) -> bool {
         && (result == expected || LOCATOR.replace(result, "$1") == expected)
 }
 
+fn inherited_guard(survey: &Survey, article: &Article) -> bool {
+    let Some(iteration) = &survey.iteration else { return false };
+    if iteration.targets.is_empty() || iteration.targets.contains(&article.key)
+        || !iteration.ledger.as_ref().is_some_and(|l| l.approved(&article.key))
+    {
+        return false;
+    }
+    let Some(seed) = &survey.prior_outline else { return false };
+    decode::<Outline>(iteration.baseline(seed)).is_ok_and(|outline| {
+        outline_articles(&outline).any(|original| original == article)
+    })
+}
+
 pub(super) fn check(
     lines: &mut ReferenceLines<'_>,
     survey: &Survey,
@@ -113,7 +126,12 @@ pub(super) fn check(
                 let raw = lines.pinned(cwd, survey, &source.path).ok()?;
                 shared_statements::exits::missing_guard(article, raw, condition, observe)
             }) {
-                return Some(reason);
+                // Keep newly detected pre-existing guard omissions visible in
+                // the branch report. Repair them only on a targeted or full
+                // review, or if this draft actually edits the article.
+                if !inherited_guard(survey, article) {
+                    return Some(reason);
+                }
             }
         }
         if let Some(reason) = lines.cwd.and_then(|cwd| {

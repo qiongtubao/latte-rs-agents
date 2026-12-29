@@ -171,7 +171,7 @@ pub(in crate::code2book) fn missing_guard(
 ) -> Option<String> {
     static RETURN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:^|[，,。：:；;、]\s*|函数)返回(?:值为|码为)?\s*(E[A-Z0-9_]+)(?:$|[^A-Za-z0-9_])",
+            r"(?:^|[，,。：:；;、]\s*|函数|(?:跳(?:转)?[到至]?|进入|goto)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+)返回(?:值为|码为)?\s*(E[A-Z0-9_]+)(?:$|[^A-Za-z0-9_])",
         )
         .unwrap()
     });
@@ -186,6 +186,7 @@ pub(in crate::code2book) fn missing_guard(
         return None;
     }
     let code = RETURN.captures(observe)?;
+    let errno = code.get(2)?.as_str();
     let (sites, tree) = parse(&article.source.path, raw)?;
     let function = defining_site(&sites, &article.source)?.syntax_node(&tree)?;
     let stmts = children(function.child_by_field_name("body")?)?;
@@ -193,6 +194,11 @@ pub(in crate::code2book) fn missing_guard(
         let Some(g) = abort_guard(*stmt, raw, article) else {
             continue;
         };
+        // For “跳 label_oom 返回 ENOMEM” the adjacent label must match,
+        // even if the experiment also mentions another guard elsewhere.
+        if code.get(1).is_some_and(|label| label.as_str() != g.label) {
+            continue;
+        }
         if !text
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .any(|word| word == g.label)
@@ -207,7 +213,7 @@ pub(in crate::code2book) fn missing_guard(
         }) else {
             continue;
         };
-        if exit.kind() != "return_statement" || &raw[exit.named_child(0)?.byte_range()] != &code[1]
+        if exit.kind() != "return_statement" || &raw[exit.named_child(0)?.byte_range()] != errno
         {
             continue;
         }
@@ -233,7 +239,7 @@ pub(in crate::code2book) fn missing_guard(
         }
         return Some(format!(
             "实验声明进入 {} 并返回 {}，但缺少排除第 {} 行 {} 触发 abort() 的前提。请明确用内部测试桩直接调用 {}，写出具体输入及使终止条件为假的开关取值。只写条件，不重复结果。勿将内部字段当作公开接口的入参。位运算允许零值不等于零是 2 的幂。",
-            g.label, &code[1], g.line, g.test, article.source.symbol
+            g.label, errno, g.line, g.test, article.source.symbol
         ));
     }
     None
@@ -261,6 +267,11 @@ mod tests {
         let raw = "int allocate(void) {\nfail:\n if (opt_die) abort();\n return ENOMEM;\n}";
         let check = |c: &str, o: &str| missing_guard(&article(5), raw, c, o);
         let claim = "跳转到 fail，返回 ENOMEM";
+        assert!(check("触发错误", "回滚后跳 fail 返回 ENOMEM").is_some());
+        assert!(check("触发错误", "跳转到 fail 返回 ENOMEM").is_some());
+        assert!(check("提及 fail", "跳 other 返回 ENOMEM").is_none());
+        assert!(check("触发错误", "跳 fail 不返回 ENOMEM").is_none());
+        assert!(check("opt_die=false", "跳 fail 返回 ENOMEM").is_none());
         let error = check("触发错误", claim).unwrap();
         assert!(error.contains("opt_die"));
         assert!(error.contains("内部测试桩直接调用 allocate"));
