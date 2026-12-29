@@ -1072,6 +1072,8 @@ impl ReviewScope {
 
 
 pub(crate) struct ReviewRound {
+    link_changes: BTreeMap<String, Value>,
+    followups: BTreeMap<String, String>,
     review_focus: Option<(BTreeSet<String>, String)>,
     scope: ReviewScope,
     current: BTreeMap<String, Value>,
@@ -1093,7 +1095,7 @@ pub(crate) struct ReviewRound {
     pub(crate) targets: Vec<String>,
 }
 
-fn versions(outline: &Outline) -> Result<Versions, String> {
+pub(super) fn versions(outline: &Outline) -> Result<Versions, String> {
     let mut versions = Versions::default();
     for article in outline_articles(outline) {
         let mut content = article.clone();
@@ -1171,6 +1173,7 @@ impl ReviewRound {
                 fixed.insert(format!("articles.{key}.coverage.stages"));
             }
         }
+        let baseline = survey.as_mut().and_then(|s| s.prior_outline.take());
         if let Some(route) = survey.and_then(|s| s.route) {
             for article in outline_articles(&outline) {
                 let Some(c) = article.coverage.as_ref() else {
@@ -1238,7 +1241,12 @@ impl ReviewRound {
         // Match each article and its dependency versions against the verified
         // original ledger, then reopen the explicitly requested items too.
         let seed = iteration.as_ref().filter(|_| prior.is_none());
-        let mut ledger = versions(&outline)?.ledger(previous.or_else(|| seed.and_then(|s| s.ledger.as_ref())))?;
+        let mut link_changes = BTreeMap::new();
+        let inherited = previous.or_else(|| seed.and_then(|s| s.ledger.as_ref()));
+        let mut ledger = versions(&outline)?.ledger(inherited)?;
+        if let (Some(i), Some(base), Some(old)) = (&iteration, baseline.as_deref(), inherited) {
+            ledger = i.local_ledger(base, &outline, old, ledger, &mut link_changes)?;
+        }
         if let Some(seed) = seed {
             for key in &seed.targets {
                 ledger.reopen_approval(key);
@@ -1260,6 +1268,10 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         let mut round = Self {
+            followups: prior.as_ref().filter(|_| previous.is_some()).into_iter()
+                .flat_map(|r| &r.followups).filter(|(k, _)| ledger.approved(k))
+                .map(|(k,v)| (k.clone(),v.clone())).collect(),
+            link_changes,
             review_focus: iteration.map(|i| (i.targets, i.note)),
             scope,
             current: fields(&outline),
@@ -1672,6 +1684,16 @@ impl ReviewRound {
         self.project_item(draft, vars);
     }
 
+    // A follow-up is advisory only. Extract it after checking the decision;
+    // never turn a rejection or an unresolved issue into an approval.
+    fn link_note(&self, review: &OutlineReview) -> Option<(String, String)> {
+        let [key] = self.targets.as_slice() else { return None };
+        if !review.approved || !self.link_changes.contains_key(key) { return None; }
+        let (_, note) = review.reason.split_once("另行核实：")?;
+        let text = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then(|| (key.clone(), text.chars().take(400).collect()))
+    }
+
     // Never serialize an intermediate PASS. Only the final binder may release
     // a receipt, after checking the complete ledger against the same draft.
     pub(crate) fn advance_batch(&mut self, raw: &str, draft: &str, retry: Option<&ReviewRetry>) -> Result<bool, String> {
@@ -1699,6 +1721,9 @@ impl ReviewRound {
             return Err(format!("本批 pass 必须逐一且仅列出 {}", self.targets.join(", ")));
         }
         self.ledger = self.ledger.decide(approved.iter().map(|k| (k.as_str(), Status::Approved)), false)?;
+        if let Some((key, note)) = self.link_note(&review) {
+            self.followups.insert(key, note);
+        }
         self.pending = pending;
         self.withdrawals.extend(review.withdraw);
         self.resolved.extend(review.resolutions);
@@ -1846,6 +1871,10 @@ impl ReviewRound {
             }
             review.levels = Some(levels);
         }
+        review.followups.clone_from(&self.followups);
+        if let Some((key, note)) = self.link_note(&review) {
+            review.followups.insert(key, note);
+        }
         review.ledger = Some(ledger);
         render_review(&review)
     }
@@ -1923,6 +1952,42 @@ mod tests {
         survey["iteration"]["targets"] = json!([]);
         let all = ReviewRound::for_survey(&text, None, Some(&survey.to_string())).unwrap();
         assert_eq!(all.targets, initial.targets);
+    }
+
+    #[test]
+    fn local_review_stops_at_unchanged_direct_inputs_but_not_source_changes() {
+        let mut doc = draft();
+        let pages = &mut doc["parts"][0]["chapters"][0]["articles"];
+        pages[1]["after"] = json!(["page-0"]);
+        pages[2]["write_after"] = json!(["page-1"]);
+        pages[3]["write_after"] = json!(["page-0"]);
+        let text = doc.to_string();
+        let full = ReviewRound::new(&text, None).unwrap();
+        let record = full.bind(&pass(&full.targets), &text).unwrap();
+        let survey = json!({"revision":"abc","format":"md","files":{},"topic":"test",
+            "prior_outline":text,"iteration":{"book":"saved","ledger":parse_record(&record).unwrap().ledger,
+            "targets":["page-0"],"calls":{},"note":"检查失败路径"}}).to_string();
+        doc["parts"][0]["chapters"][0]["articles"][0]["question"] = json!("入口？");
+        let edited = doc.to_string();
+        let mut local = ReviewRound::for_survey(&edited, None, Some(&survey)).unwrap();
+        assert_eq!(local.targets, ["page-0","page-1","page-3"]);
+        let accepted = local.bind(&pass(&local.targets), &edited).unwrap();
+        require_complete(&decode(&edited).unwrap(), &parse_record(&accepted).unwrap()).unwrap();
+        local.schedule_items(&edited, "{}").unwrap();
+        assert!(local.advance_batch(&pass(&local.targets), &edited, None).unwrap());
+        let mut vars = Default::default();
+        local.prompt_vars(Path::new("."), &edited, Some("{}"), &mut vars);
+        let prompt = local.item_prompt(&vars).unwrap();
+        assert!(prompt.contains("仅审核直接衔接") && prompt.contains("入口？"));
+        assert!(!prompt.contains("逐例核对入口实参"));
+        let advisory = pass(&local.targets).replace("已核对", "衔接成立。另行核实：旧的断言");
+        assert!(local.advance_batch(&advisory, &edited, None).unwrap());
+        let final_record = local.bind(&pass(&local.targets), &edited).unwrap();
+        assert_eq!(parse_record(&final_record).unwrap().followups["page-1"], "旧的断言");
+        doc["parts"][0]["chapters"][0]["articles"][0]["source"]["end"] = json!(5);
+        let changed = ReviewRound::for_survey(&doc.to_string(), None, Some(&survey)).unwrap();
+        assert!(changed.targets.iter().any(|key| key == "page-2"));
+        assert!(changed.link_changes.is_empty());
     }
 
     #[test]

@@ -3859,6 +3859,7 @@ pub(crate) fn gap_review(draft: &str, survey: &str, verdict: &str) -> Option<Out
         return None;
     }
     Some(OutlineReview {
+        followups: Default::default(),
         replaces_invalid: false,
         issues: vec![],
         resolutions: vec![],

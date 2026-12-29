@@ -418,6 +418,8 @@ type PendingEvidence = BTreeMap<String, Vec<String>>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct OutlineReview {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    followups: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) replaces_invalid: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1340,6 +1342,7 @@ fn parse_review(
         }
     }
     let review = OutlineReview {
+        followups: Default::default(),
         replaces_invalid: false,
         issues,
         resolutions,
@@ -2522,6 +2525,7 @@ pub(crate) fn outline_repair_for(
             return None;
         }
         OutlineReview {
+            followups: Default::default(),
             replaces_invalid: false, issues: vec![], resolutions: vec![], ledger: None,
             levels: None, base: outline_version(draft), approved: false, evidence_only: false,
             articles: Some(vec![]), requests: vec![], withdraw: vec![],
@@ -7549,10 +7553,13 @@ pub(crate) async fn execute(
                 vars.get("outline_evidence").map(String::as_str),
             )?;
             let outline = checked?;
-            let summary = match (&survey.iteration, &survey.prior_outline) {
-                (Some(review), Some(seed)) => review.summary(&decode(seed)?, &outline),
+            let mut summary = match (&survey.iteration, &survey.prior_outline) {
+                (Some(review), Some(seed)) => review.summary(&decode(review.baseline(seed))?, &outline),
                 _ => String::new(),
             };
+            for (key, note) in &approval.followups {
+                summary.push_str(&format!("待单独核实 {key}：{note}\n"));
+            }
             let sources = review_sources_for(
                 cwd,
                 &survey.revision,

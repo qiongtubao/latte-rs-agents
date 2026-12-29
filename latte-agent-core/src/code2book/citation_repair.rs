@@ -64,6 +64,7 @@ pub(crate) fn citation_review(
         return None;
     }
     Some(OutlineReview {
+        followups: Default::default(),
         replaces_invalid: false,
         issues: vec![],
         resolutions: vec![],
