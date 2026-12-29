@@ -14315,7 +14315,7 @@ async fn build_role_runner(
     }).filter(|&i| i > 0) {
         models[..=index].rotate_right(1);
         let _ = event_tx.send(ChatEvent::Status {
-            message: format!("{role_id} 本轮优先使用上次模型输出超时后成功接手的模型 {}", models[0].id),
+            message: format!("{role_id} 沿用此前已成功接手的备用模型 {}", models[0].id),
         });
     }
     // 动态预算要看到**解析后的模型窗口**（而不是配置里声明的字段值），

@@ -350,7 +350,13 @@ impl<'a> ChainTrace<'a> {
             .filter(|s| s.model_id == from)
         {
             sink.emit(TraceEvent::ModelProgress {
-                meta: meta.refreshed(), event: "before_fallback".into(), snapshot,
+                meta: meta.refreshed(),
+                event: if matches!(cause, crate::trace::ModelErrorKind::Timeout) {
+                    "timeout_before_fallback"
+                } else {
+                    "before_fallback"
+                }.into(),
+                snapshot,
             });
         }
         sink.emit(TraceEvent::FallbackTriggered {
@@ -12283,6 +12289,11 @@ retry_on_cooldown_secs = 75
                 assert_eq!(output, expected, "stream={stream}, safe={safe}, header_ms={header_ms}");
                 assert_eq!(primary.received_requests().await.unwrap().len(), 1 + usize::from(expected == "retry"));
                 assert_eq!(other.received_requests().await.unwrap().len(), usize::from(expected == "backup"));
+                assert_eq!(sink.snapshot().iter().filter(|e| matches!(e,
+                    TraceEvent::ModelProgress { event, snapshot, .. }
+                        if event == "timeout_before_fallback" && snapshot.model_id == "slow"
+                            && snapshot.phase == "waiting_headers" && snapshot.headers_ms.is_none()
+                )).count(), usize::from(expected == "backup"), "stream={stream}, {expected}");
                 assert_eq!(sink.snapshot().iter().filter(|e| matches!(e,
                     TraceEvent::ModelProgress { event, snapshot, .. }
                         if event == "first_event_retry" && snapshot.headers_ms.is_none()

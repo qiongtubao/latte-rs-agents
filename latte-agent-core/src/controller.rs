@@ -402,6 +402,20 @@ impl crate::trace::TraceSink for ChatEventTraceSink {
                 });
             }
             crate::trace::TraceEvent::ModelProgress { meta, event, snapshot }
+                if matches!(event.as_str(), "timeout_before_fallback" | "no_output_fallback"
+                    | "reasoning_only_fallback" | "buffered_content_idle_fallback") =>
+            {
+                let reason = match event.as_str() {
+                    "no_output_fallback" => "备用模型预留时间已到，尚无有效输出",
+                    "reasoning_only_fallback" => "备用模型预留时间已到，仅收到推理",
+                    "buffered_content_idle_fallback" => "正文接收停滞",
+                    _ => "本次模型请求超时",
+                };
+                let _ = self.event_tx.send(ChatEvent::Status {
+                    message: format!("{} {reason}，将切换模型继续当前步骤{}", meta.role, model_timeout_detail(&snapshot)),
+                });
+            }
+            crate::trace::TraceEvent::ModelProgress { meta, event, snapshot }
                 if event == "first_event_retry" =>
             {
                 let _ = self.event_tx.send(ChatEvent::Status {
@@ -12483,6 +12497,36 @@ pub(crate) mod tests {
                     && message.contains("HTTP 200") == status.is_some()));
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn workflow_handoff_reports_the_failed_request_only() {
+        use crate::trace::TraceSink as _;
+        let (event_tx, mut rx) = broadcast::channel(8);
+        let sink = ChatEventTraceSink { event_tx, sub_id: None };
+        for (event, phase, expected) in [
+            ("timeout_before_fallback", "waiting_headers", "尚未收到响应头"),
+            ("no_output_fallback", "waiting_output", "尚未收到有效输出"),
+            ("reasoning_only_fallback", "reasoning", "仅收到推理"),
+            ("buffered_content_idle_fallback", "content", "正文接收停滞"),
+            ("before_fallback", "waiting_headers", ""),
+            ("completed", "content", ""),
+        ] {
+            sink.emit(crate::trace::TraceEvent::ModelProgress {
+                meta: crate::trace::TraceMeta::test_default(),
+                event: event.into(),
+                snapshot: latte_ai::stream_probe::StreamSnapshot {
+                    model_id: "primary".into(), request: 1, elapsed_ms: 90123,
+                    phase: phase.into(), ..Default::default()
+                },
+            });
+            if !expected.is_empty() {
+                assert!(matches!(rx.try_recv(), Ok(ChatEvent::Status { message })
+                    if message.contains(expected) && message.contains("primary")
+                        && message.contains("90123ms") && message.contains("继续当前步骤")));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
