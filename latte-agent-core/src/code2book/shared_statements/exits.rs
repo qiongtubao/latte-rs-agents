@@ -215,7 +215,10 @@ pub(in crate::code2book) fn missing_guard(
         }) {
             continue;
         }
-        return Some(format!("实验声明进入 {} 并返回 {}，但缺少排除第 {} 行 {} 触发 abort() 的前提。请补写可达入口或内部测试桩、具体输入，以及确保该终止条件为假的开关取值。",g.label,&code[1],g.line,g.test));
+        return Some(format!(
+            "实验声明进入 {} 并返回 {}，但缺少排除第 {} 行 {} 触发 abort() 的前提。请明确用内部测试桩直接调用 {}，写出具体输入及使终止条件为假的开关取值。只写条件，不重复结果。勿将内部字段当作公开接口的入参。位运算允许零值不等于零是 2 的幂。",
+            g.label, &code[1], g.line, g.test, article.source.symbol
+        ));
     }
     None
 }
@@ -242,7 +245,9 @@ mod tests {
         let raw = "int allocate(void) {\nfail:\n if (opt_die) abort();\n return ENOMEM;\n}";
         let check = |c: &str, o: &str| missing_guard(&article(5), raw, c, o);
         let claim = "跳转到 fail，返回 ENOMEM";
-        assert!(check("触发错误", claim).unwrap().contains("opt_die"));
+        let error = check("触发错误", claim).unwrap();
+        assert!(error.contains("opt_die"));
+        assert!(error.contains("内部测试桩直接调用 allocate"));
         assert!(check("opt_die 为假", claim).is_none());
         assert!(check("关闭 opt_die", claim).is_none());
         assert!(check("opt_die=false", claim).is_none());
