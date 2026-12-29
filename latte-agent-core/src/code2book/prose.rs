@@ -14,6 +14,10 @@ pub(super) fn prose_slot(field: &str) -> Option<&'static str> {
     })
 }
 
+fn slot_template(slots: &BTreeMap<&str, String>) -> Value {
+    Value::Object(slots.keys().map(|name| (name.to_string(), json!("修订后的文字"))).collect())
+}
+
 // A rendered prompt omits the revision, authorization inventory and some
 // validation inputs. Frame these separately so identical excerpts from
 // different snapshots cannot authorize the same saved response.
@@ -231,12 +235,7 @@ impl OutlineReview {
             review.reason = "按本批阻断字段逐项修订。".into();
             let template = json!({"articles":group.iter().map(|k| &fields[k]).collect::<Vec<_>>()});
             let wire = if local_text {
-                json!(
-                    slots
-                        .keys()
-                        .map(|name| (*name, "修订后的文字"))
-                        .collect::<BTreeMap<_, _>>()
-                )
+                slot_template(&slots)
             } else {
                 template.clone()
             };
@@ -314,6 +313,10 @@ impl ProseBatch {
             // The writer can use flat slots or the canonical article shape.
             // Reconstruct the entire accepted input from authorized paths:
             // mixed shapes, extra siblings and partial edits must all fail.
+            let retry = || format!(
+                "仅提交这一个扁平 JSON 对象，填齐所有键，删除额外字段，不要使用点路径或嵌套对象。模板 {}",
+                slot_template(&self.slots)
+            );
             let nested = fields.get("coverage").is_some();
             let mut row = self.template["articles"][0].clone();
             let mut accepted = if nested { row.clone() } else { json!({}) };
@@ -324,7 +327,7 @@ impl ProseBatch {
                 let input = if nested { fields.pointer(path) } else { fields.get(*slot) };
                 let value = input.and_then(Value::as_str)
                     .filter(|v| !v.trim().is_empty())
-                    .ok_or_else(|| format!("缺少修订文字 {slot}"))?;
+                    .ok_or_else(|| format!("缺少修订文字 {slot}。{}", retry()))?;
                 if nested {
                     *accepted.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(value);
                 } else {
@@ -333,7 +336,7 @@ impl ProseBatch {
                 *row.pointer_mut(path).ok_or("修订模板与字段不匹配")? = json!(records::plain_inline(value));
             }
             if fields != accepted {
-                return Err("只提交模板中的全部文字字段".into());
+                return Err(retry());
             }
             return Ok(vec![row]);
         }

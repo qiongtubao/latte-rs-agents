@@ -2066,6 +2066,16 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let batches = review.prose_batches(cwd.path(), &text, r#"{"revision":"pinned","topic":"测试","format":"md","files":{}}"#, None, &Default::default()).unwrap();
         let batch = &batches[0];
+        assert!(batch.prompt.contains(r#""target":"observe""#));
+        assert!(!batch.prompt.contains("articles.page-0.coverage.observe"));
+        assert!(review.issues.iter().any(|issue| issue.target == "articles.page-0.coverage.observe"));
+        for invalid in [
+            json!({"coverage.observe":"结果","coverage.condition":"输入","title":"越界"}),
+            json!({"coverage":{"condition":"输入","observe":"结果"},"title":"越界"}),
+        ] {
+            let error = batch.rows(&invalid.to_string()).unwrap_err();
+            assert!(error.contains(r#""observe":"修订后的文字""#) && !error.contains("title"), "{error}");
+        }
         let flat = json!({"condition":"输入非零","observe":"记录结果"});
         let row = json!({"key":"page-0","coverage":flat});
         let wrapped = json!({"articles":[row]});
