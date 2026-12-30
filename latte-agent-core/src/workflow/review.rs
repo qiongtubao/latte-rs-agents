@@ -218,6 +218,25 @@ struct Change {
 pub(crate) struct IssueLedger(Vec<Change>);
 
 impl IssueLedger {
+    // Each applied patch starts a batch at its first change ID. Legacy
+    // histories without that boundary cannot justify a smaller retry count.
+    pub(crate) fn patch_count(&self, owns: impl Fn(&str) -> bool) -> Option<usize> {
+        let mut batch = 0;
+        let mut counted = BTreeSet::new();
+        for (index, change) in self.0.iter().enumerate() {
+            if change.id != index + 1 || change.batch == 0
+                || (change.batch != batch && change.batch != change.id)
+            {
+                return None;
+            }
+            batch = change.batch;
+            if owns(&change.issue.target) {
+                counted.insert(batch);
+            }
+        }
+        Some(counted.len())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

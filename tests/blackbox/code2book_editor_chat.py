@@ -196,6 +196,7 @@ int serve(int x) { return route(x, &recover); }
             assert not added and not server.alignment_reviews, result[-1800:]
             assert f"plan-workflow:code2book_plan:{path.parent.name}-" in result
         else:
+            assert "lesson-3 本篇退回 1/3" in result, result[-1800:]
             assert server.copy_repairs == server.copy_checks == 1, result[-1800:]
             assert server.alignment_reviews == 2, result[-1800:]
             combined, = added

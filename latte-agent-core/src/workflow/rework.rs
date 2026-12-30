@@ -942,6 +942,13 @@ pub(super) async fn loop_decision_with_review(
     {
         next.iters = previous.iters;
     }
+    // Keep the shared total, but a rejected copy edit only spends the
+    // selected article's allowance. Never derive ownership from prose.
+    let alignment = draft.zip(vars.get("survey"))
+        .and_then(|(d, survey)| crate::code2book::alignment_rejection(survey, d, last_output));
+    if let Some((_, attempts)) = &alignment {
+        next.iters = *attempts;
+    }
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);
     let limit = draft.map_or(10, |d| crate::code2book::review_limit(d, last_output));
@@ -996,6 +1003,10 @@ pub(super) async fn loop_decision_with_review(
         };
         if let Some(marker) = hard_stop {
             if matches_loop_marker(control, verdict, marker) {
+                if let Some((key, _)) = &alignment {
+                    return Err(format!("文章 {key} 已退回 {count} 次，达到本篇上限 {max}，全书累计退回 {}/{limit} 次。{}",
+                        next.total, last_output.chars().take(200).collect::<String>()));
+                }
                 return Err(format!(
                     "step '{}' 循环条件「{cond}」在 {count} 次迭代后仍未满足\
                      （已达 max_iterations={max}），产出含不可放行标记「{marker}」\
@@ -1045,7 +1056,11 @@ pub(super) async fn loop_decision_with_review(
         .position(|s| s.id == target_id)
         .expect("validate 已保证 loop_back_to/loop_back_routes 指向存在的 step");
     let round = if wf.name == "book_outline" && step.id == "review" {
-        let detail = if narrowed {
+        let owner;
+        let detail = if let Some((key, _)) = &alignment {
+            owner = format!("{key} 本篇退回");
+            &owner
+        } else if narrowed {
             "已核实修订进展，连续拒绝重新计数"
         } else {
             "连续拒绝"

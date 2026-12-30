@@ -251,6 +251,11 @@ fn rejects_scope_expansion_and_preserves_original_on_missing_evidence() {
             && error.contains("je_malloc")
             && error.contains("fallback_alloc")
     );
+    let long = json!({"title":"分".repeat(37), "question":format!("{}？","问".repeat(60)), "goal":"能".repeat(33)});
+    let feedback = proposal.apply(&long.to_string()).err().unwrap();
+    for message in ["标题现有37字", "正文问题现有61字", "学习目标现有33字"] {
+        assert!(feedback.contains(message), "{feedback}");
+    }
     let GapResult::Unchanged(msg) = proposal.apply(r#"{"missing":"没有给出返回值"}"#).unwrap()
     else {
         panic!()
@@ -279,7 +284,20 @@ pub(in crate::code2book) fn validate_copy(
         return Err("标题、问题和目标须为单行中文，不得保留待定占位符".into());
     }
     let mut invalid = Vec::new();
-    for (field, text) in ["标题", "正文问题", "学习目标"].into_iter().zip(fields) {
+    for ((field, limit, tip), text) in [
+        ("标题", 36, "只保留读者能观察到的操作，删去分支条件"),
+        ("正文问题", 60, "只问一个具体问题，删去答案和条件清单"),
+        ("学习目标", 32, "用“能判断…”写一项能力，删去后续步骤与结果"),
+    ]
+    .into_iter()
+    .zip(fields)
+    {
+        let length = text.chars().count();
+        if length > limit {
+            invalid.push(format!(
+                "{field}现有{length}字，最多{limit}字（英文、标点和空格也计数）。{tip}"
+            ));
+        }
         for name in planning::tokens(text)
             .into_iter()
             .filter(|token| token.contains('_') && token.chars().any(|c| c.is_ascii_alphabetic()))
@@ -287,9 +305,7 @@ pub(in crate::code2book) fn validate_copy(
             invalid.push(format!("{field}含内部标识符「{name}」"));
         }
     }
-    if reader.goal.chars().count() > 32 {
-        invalid.push("学习目标超过32字".into());
-    }
+
     if !invalid.is_empty() {
         return Err(format!(
             "{}。请用读者熟悉的中文描述操作，重新提交完整模板的所有字段。",

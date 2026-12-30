@@ -1172,6 +1172,26 @@ pub(super) fn versions(outline: &Outline) -> Result<Versions, String> {
     Ok(versions)
 }
 
+// A draft contains only applied changes. The rejection awaiting a patch
+// adds one to this owner's count, regardless of earlier sibling verdicts.
+pub(crate) fn alignment_rejection(survey: &str, draft: &str, verdict: &str) -> Option<(String, usize)> {
+    let iteration = decode::<Survey>(survey).ok()?.iteration.filter(|i| i.align_topic)?;
+    let review = outline_review_for(draft, verdict)?;
+    let [key] = review.articles.as_deref()? else { return None };
+    if review.approved || review.evidence_only || review.replaces_invalid || review.issues.is_empty()
+        || !iteration.targets.contains(key) || review.ledger.as_ref()?.approved(key)
+    {
+        return None;
+    }
+    let prefix = format!("articles.{key}.");
+    let owns = |target: &str| matches!(target.strip_prefix(&prefix), Some("title" | "question" | "reader.goal"));
+    if !review.issues.iter().all(|i| owns(&i.target)) {
+        return None;
+    }
+    let patches = issue_ledger(draft).ok()?.patch_count(owns)?;
+    Some((key.clone(), patches + 1))
+}
+
 // Keep the base ceiling for stalled reviews. A repaired article earns
 // at most one extra attempt, independently of its number of prior findings.
 // Recompute from the same versioned receipt on resume, never from run count.
@@ -3085,6 +3105,36 @@ mod tests {
         assert_eq!(rows[0]["key"], "page-0");
         patch["articles"][0]["coverage"]["contrast"] = json!({"condition":"关闭缓存","observe":"访问后端"});
         assert!(missing(&patch).is_none());
+    }
+
+    #[test]
+    fn alignment_counts_owner_patches_not_prior_siblings_or_number_of_fields() {
+        let survey = json!({"revision":"pinned","topic":"测试","format":"md","files":{},
+            "iteration":{"book":"book","targets":["page-1","page-10","page-2"],
+                "note":"","calls":{},"align_topic":true}}).to_string();
+        let mut value = draft();
+        let mut changes = vec![];
+        // Reproduce the resumed 1 → 1 → 10 → 2 → 2 review order.
+        for (page, count) in [(1,1),(1,2),(10,1),(2,1),(2,2),(2,3)] {
+            value[REVIEW_ISSUES] = json!(changes);
+            let text = value.to_string();
+            let round = ReviewRound::new(&text, None).unwrap();
+            let key = format!("page-{page}");
+            let receipt = round.bind(&json!({"status":"revise","reason":"核对条件","scope":[key],
+                "issues":[{"target":format!("{key}#2"),"requirement":"明确前提"}]}).to_string(), &text).unwrap();
+            assert_eq!(alignment_rejection(&survey, &text, &receipt), Some((key.clone(), count)));
+            assert_eq!(alignment_rejection(&survey, &format!("{text} "), &receipt), None);
+            assert_eq!(alignment_rejection(&survey.replace("true", "false"), &text, &receipt), None);
+            let history = [("survey".into(),None,survey.clone()),("draft".into(),None,text),
+                ("review".into(),None,receipt)];
+            assert_eq!(review_streak(&history, 3), count);
+            let batch = changes.len() + 1;
+            for field in ["title", "question"] {
+                changes.push(json!({"id":changes.len()+1,"batch":batch,
+                    "issue":{"target":format!("articles.{key}.{field}"),"requirement":"核对依据"},
+                    "before":"旧","after":"文章"}));
+            }
+        }
     }
 
     #[test]
