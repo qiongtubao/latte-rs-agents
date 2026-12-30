@@ -566,6 +566,7 @@ pub(crate) struct Draft {
     // Keep source-wave experiment receipts in discovery order. Project the
     // checked layout only after all experiments have been attached by key.
     layout: Option<String>,
+    flat_layout: Option<String>,
     paths: BTreeMap<String, Value>,
 }
 
@@ -656,6 +657,7 @@ impl Draft {
         Ok(Some(Self {
             pending_cards,
             layout: None,
+            flat_layout: None,
             cwd: cwd.to_owned(),
             fixed,
             plan,
@@ -680,7 +682,9 @@ impl Draft {
 
     pub(crate) fn planning_label(&self) -> Option<String> {
         if !self.editing() { return None; }
-        Some(if self.cards().is_empty() {
+        Some(if self.flat_layout.is_some() {
+            "归并同一读者问题的相邻步骤".into()
+        } else if self.cards().is_empty() {
             "从读者问题归纳书名与章界".into()
         } else {
             let keys = self.cards().iter().filter_map(|row| row["key"].as_str()).collect::<Vec<_>>();
@@ -831,6 +835,7 @@ impl Draft {
             return planning::operation::cards_prompt(self.cards(), &self.survey, Some(&self.plan.outline));
         }
         if self.editing() {
+            if let Some(raw) = &self.flat_layout { return editorial::grouping_prompt(raw); }
             return editorial::prompt(&self.plan.outline, &self.survey);
         }
         let mut remaining = MAX_REPAIR_SOURCE_BYTES;
@@ -1037,9 +1042,17 @@ impl Draft {
             return self.checked_cards(response).map(drop).map_err(Into::into);
         }
         if self.editing() {
-            return editorial::organize(&self.plan.outline, response).map(drop).map_err(Into::into);
+            let raw = self.edited_layout(response)?;
+            return editorial::organize(&self.plan.outline, &raw).map(drop).map_err(Into::into);
         }
         self.checked(response).map(drop)
+    }
+
+    fn edited_layout(&self, response: &str) -> Result<String, String> {
+        match &self.flat_layout {
+            Some(raw) => editorial::regroup(raw, response),
+            None => Ok(response.to_owned()),
+        }
     }
 
     pub(crate) fn apply(&mut self, response: &str) -> Result<bool, String> {
@@ -1055,9 +1068,15 @@ impl Draft {
             return Ok(false);
         }
         if self.editing() {
-            let edited = editorial::organize(&self.plan.outline, response)?;
+            let raw = self.edited_layout(response)?;
+            let edited = editorial::organize(&self.plan.outline, &raw)?;
+            if self.flat_layout.is_none() && editorial::flat(&edited) {
+                self.flat_layout = Some(raw);
+                return Ok(false);
+            }
+            self.flat_layout = None;
             self.plan.outline.title = edited.title;
-            self.layout = Some(response.to_owned());
+            self.layout = Some(raw);
             return Ok(false);
         }
         let values = self.checked(response).map_err(|e| e.message)?;

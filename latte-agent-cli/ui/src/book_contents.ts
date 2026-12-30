@@ -15,6 +15,18 @@ function description(task: ImportTask) {
     .replaceAll("&#39;", "'").replaceAll("&amp;", "&");
 }
 
+// Reader headings accompany the individual tasks in the proposal. Older
+// proposals have just the question and experiment, and keep their flat view.
+function readingEntry(article: ImportTask) {
+  const text = description(article);
+  const lines = text.split("\n");
+  const topic = /^(阅读主题|旁读)　(.+)$/.exec(lines[1] ?? "");
+  if (!article.description?.startsWith("@book-article ") || !topic) return { text };
+  const gap = lines[2]?.startsWith("待补证　") ? lines[2] : "";
+  lines.splice(1, gap ? 2 : 1);
+  return { text: lines.join("\n"), kind: topic[1], question: topic[2], gap };
+}
+
 function contents(books: ImportTask[], add: AddSelection) {
   const view = element("section");
   view.className = "book-contents";
@@ -42,7 +54,8 @@ function contents(books: ImportTask[], add: AddSelection) {
       section.open = true;
       sections.push(section);
       section.ontoggle = update;
-      const title = chapter.title.replace(/^\[章 [^\]]+\]\s*/, "");
+      const title = chapter.title.replace(/^\[章 [^\]]+\]\s*/, "")
+        .replace(/^第[一二三四五六七八九十百零〇0-9]+章[：:、\s]+/, "");
       const row = element("div");
       const summary = element("summary");
       summary.append(element("span", "第 " + (i + 1) + " 章"), title);
@@ -50,18 +63,35 @@ function contents(books: ImportTask[], add: AddSelection) {
       row.append(section);
       add(chapter, row);
       if (description(chapter)) section.append(element("p", description(chapter)));
+      let group: HTMLDetailsElement | undefined;
+      let previous = "";
+      let number = 0;
       for (const [j, article] of (chapter.subtasks ?? []).entries()) {
         const entry = element("div");
         const label = article.title.replace(/^\[[a-z0-9_-]+\]\s*/, "");
-        const text = description(article);
+        const { text, kind, question, gap } = readingEntry(article);
+        const key = JSON.stringify([kind, question, gap]);
+        if (key !== previous) {
+          previous = key;
+          group = undefined;
+          if (question) {
+            group = element("details");
+            group.className = "reading-topic";
+            const head = element("summary");
+            head.append(element("span", kind === "旁读" ? kind : (i + 1) + "." + (++number)), question);
+            if (gap) head.append(element("small", gap));
+            group.append(head);
+            section.append(group);
+          }
+        }
         const item = element(text ? "details" : "div");
         const name = element(text ? "summary" : "div");
-        name.append(element("span", (i + 1) + "." + (j + 1)), label);
+        name.append(element("span", group ? "任务 " + (j + 1) : (i + 1) + "." + (j + 1)), label);
         item.append(name);
         if (text) item.append(element("p", text));
         entry.append(item);
         add(article, entry);
-        section.append(entry);
+        (group ?? section).append(entry);
       }
       view.append(row);
     });

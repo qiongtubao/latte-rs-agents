@@ -29,8 +29,11 @@ class Editor(Writer):
             return dict(title="一个数字的旅程", promise="预测正负数的结果",
                         part="从输入到返回", goal="根据符号判断去向",
                         chapters=[
-                            dict(lessons=[1], bridge="输入负三后发生什么？", title="数字交给谁", goal="看懂参数传递"),
-                            dict(lessons=[2, 3], bridge="换成正三会怎样？", title="正负数如何处理", goal="预测两种输入的结果")])
+                            dict(topics=[dict(question="数字先传给谁？", lessons=[1])],
+                                 bridge="输入负三后发生什么？", title="数字交给谁", goal="看懂参数传递"),
+                            dict(topics=[dict(question="负数为什么会变成正数？", lessons=[2, 3],
+                                              gap="函数可以作为参数吗？")],
+                                 bridge="换成正三会怎样？", title="正负数如何处理", goal="预测两种输入的结果")])
         if "设计本批实验" in prompt:
             text = self.server.messages[-1]["content"]
             if isinstance(text, list):
@@ -47,6 +50,7 @@ class Editor(Writer):
             ])
         if "审阅一篇编程书大纲" in prompt:
             assert "reader_context" in prompt and "读者起点" in prompt
+            assert "阅读主题" in prompt
             return dict(decision="pass", reason="已核对数字的符号和转交位置。")
         if "审读中文编程书大纲" in prompt:
             return dict(status="pass", approved_articles=["lesson-1", "lesson-2", "lesson-3"], reason="已核对正负数的两条路径。")
@@ -89,7 +93,11 @@ int serve(int x) { return route(x, &recover); }
     assert chapters[1]["goal"] == "换成正三会怎样？ 预测两种输入的结果"
     assert chapters[0]["articles"][0]["title"] == "递出数字时也交出处理办法"
     assert chapters[1]["articles"][0]["reader"]["from"] == "lesson-1"
-    assert "能预测负数的结果" in next((cwd / "docs/books").glob("*/OUTLINE.md")).read_text()
+    outline = next((cwd / "docs/books").glob("*/OUTLINE.md")).read_text()
+    assert "能预测负数的结果" in outline
+    assert outline.count("#### 阅读主题　负数为什么会变成正数？") == 1
+    assert outline.count("待补证　函数可以作为参数吗？") == 1
+    assert [a["topic"]["question"] for a in chapters[1]["articles"]] == ["负数为什么会变成正数？"] * 2
     assert [a["source"]["symbol"] for a in chapters[1]["articles"]] == ["route", "recover"]
 
 

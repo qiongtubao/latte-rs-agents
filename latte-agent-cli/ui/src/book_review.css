@@ -63,3 +63,8 @@
   .book-contents { padding: 10px 14px; }
   .book-contents h2 { font-size: 16px; }
 }
+
+.book-contents .reading-topic { margin: 6px 0 6px 16px; }
+.book-contents .reading-topic > summary { font-weight: 550; }
+.book-contents .reading-topic > summary small { display: block; color: #854d0e; font-weight: 400; margin: 4px 0 2px 18px; }
+.book-contents .reading-topic > div { border-left: 2px solid #d5e0ec; padding-left: 10px; font-size: 13px; }

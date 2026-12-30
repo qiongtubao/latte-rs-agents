@@ -74,3 +74,30 @@ it("目录保留原顺序和折叠状态，与任务列表共享复审选择和�
   fold.click();
   expect(toc.querySelector("details")!.open).toBe(true);
 });
+
+it("阅读主题合并相邻任务，旁读和待补证保持可见，复审仍定位到原篇", () => {
+  const articles = ["阅读主题　怎样取内存？\n待补证　为什么可以复用？",
+    "阅读主题　怎样取内存？\n待补证　为什么可以复用？", "旁读　谁在记账？"]
+    .map((heading, i) => ({ title: "[p" + i + "] 申请" + i, task_type: "code2book_article",
+      description: "@book-article book1/ch-1/p" + i + "\n具体问题？\n" + heading + "\n核验输入。" }));
+  const submit = vi.fn().mockResolvedValue(undefined);
+  const review = bookReview([{ title: "读源码", task_type: "code2book_book",
+    description: "@book-index docs/books/book1/README.md",
+    subtasks: [{ title: "[章 ch-1] 第一章：分配", task_type: "code2book_chapter", subtasks: articles }] }],
+    "plan-workflow:code2book_plan:book1-1", submit)!;
+  const box = document.createElement("div");
+  box.innerHTML = '<div class="plan-import-list"></div>';
+  review.mount(box, document.createElement("button"), document.createElement("button"));
+  box.querySelectorAll<HTMLButtonElement>(".book-views button")[1].click();
+  const topics = box.querySelectorAll<HTMLDetailsElement>(".reading-topic");
+  expect(topics).toHaveLength(2);
+  expect(topics[0].open).toBe(false);
+  expect(topics[0].querySelector("summary")?.textContent).toContain("待补证　为什么可以复用？");
+  expect(topics[0].querySelectorAll("small")).toHaveLength(1);
+  expect(topics[1].querySelector("summary")?.textContent).toContain("旁读");
+  expect(box.querySelector(".book-contents")?.textContent).not.toContain("第一章：");
+  topics[0].open = true;
+  topics[0].querySelectorAll<HTMLButtonElement>(".book-review-pick")[1].click();
+  box.querySelector<HTMLButtonElement>(".book-review button")!.click();
+  expect(submit).toHaveBeenCalledWith("/code2book --review book1 p1");
+});

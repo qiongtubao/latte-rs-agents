@@ -441,6 +441,7 @@ impl Gaps {
                 continue;
             }
             let mut article = Article {
+                topic: None,
                 reader: None,
                 key: id.clone(),
                 title: String::new(),

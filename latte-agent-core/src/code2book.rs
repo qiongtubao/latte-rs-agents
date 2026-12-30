@@ -196,8 +196,28 @@ struct Chapter {
     articles: Vec<Article>,
 }
 
+// Navigation only. It cannot grant an evidence citation, a new task or
+// permission to answer an open prerequisite question.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReadingTopic {
+    question: String,
+    #[serde(default)]
+    aside: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gap: Option<String>,
+}
+
+impl ReadingTopic {
+    fn label(&self) -> String {
+        format!("{}　{}", if self.aside { "旁读" } else { "阅读主题" }, self.question)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct Article {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic: Option<ReadingTopic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reader: Option<ReaderStep>,
     key: String,
@@ -5922,7 +5942,17 @@ fn outline_markdown(cwd: &Path, book: &Book) -> String {
         let _ = write!(out, "\n## {}\n\n{}\n", part.title, part.goal);
         for chapter in &part.chapters {
             let _ = write!(out, "\n### {}\n\n{}\n", chapter.title, chapter.goal);
+            let mut last = None;
             for article in &chapter.articles {
+                if article.topic.as_ref() != last {
+                    last = article.topic.as_ref();
+                    if let Some(topic) = last {
+                        let _ = writeln!(out, "\n#### {}\n", escape(&topic.label()));
+                        if let Some(gap) = &topic.gap {
+                            let _ = writeln!(out, "> 待补证　{}\n", escape(gap));
+                        }
+                    }
+                }
                 let _ = writeln!(
                     out,
                     "- {}。{} (`{}:{}–{}`)",
@@ -6191,6 +6221,12 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool, guides: &BTreeMap<Strin
             let mut description = format!("@book-article {book_id}/{}/{}",chapter.key,article.key);
             if legacy.is_none() {
                 let _ = write!(description, "\n{}", article.question);
+            }
+            if let Some(topic) = &article.topic {
+                let _ = write!(description, "\n{}", escape(&topic.label()));
+                if let Some(gap) = &topic.gap {
+                    let _ = write!(description, "\n待补证　{}", escape(gap));
+                }
             }
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
             if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {
@@ -7047,7 +7083,16 @@ fn index_pages(
                 escape(&chapter.goal)
             );
             let chapter_dir = cwd.join(&book_dir).join(&dir);
+            let mut last = None;
             for article in &chapter.articles {
+                if article.topic.as_ref() != last {
+                    last = article.topic.as_ref();
+                    if let Some(topic) = last {
+                        let label = escape(&topic.label());
+                        let _ = write!(section_md, "\n## {label}\n\n");
+                        let _ = write!(section_html, "</ul><h2>{label}</h2><ul>");
+                    }
+                }
                 let (md_file, html_file) = article_filenames(&article.key);
                 if included(&format!("{book_dir}/{dir}/{md_file}"))
                     || chapter_dir.join(&md_file).is_file()

@@ -4805,7 +4805,60 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         edit["chapters"][1]["start"] = json!(3);
         assert!(reordered.apply(&edit.to_string()).is_err());
         edit["chapters"][1].as_object_mut().unwrap().remove("start");
-        reordered.apply(&edit.to_string()).unwrap();
+        let mut grouped = edit.clone();
+        let chapters = grouped["chapters"].as_array_mut().unwrap();
+        for c in chapters.iter_mut() {
+            c.as_object_mut().unwrap().remove("lessons");
+        }
+        chapters[0]["topics"] = json!([{"question":"负数交给谁？","lessons":[1,2],"aside":false}]);
+        chapters[1]["topics"] = json!([
+            {"question":"负数怎么变成正数？","lessons":[3,4,5]},
+            {"question":"还要再算几次？","lessons":[7,8],"gap":"为什么可以重复调用？"},
+            {"question":"哪些情况要额外处理？","lessons":[6],"aside":true}
+        ]);
+        for (pointer,value) in [
+            ("/chapters/0/topics/0/lessons",json!([1])),
+            ("/chapters/0/topics/0/lessons",json!([1,2,3])),
+            ("/chapters/0/topics/0/aside",json!(true)),
+            ("/chapters/1/topics/0/question",json!("负数交给谁？")),
+            ("/chapters/1/topics/1/gap",json!("没有依据的结论")),
+            ("/chapters/1/topics/2/lessons",json!([])),
+        ] {
+            let mut bad = grouped.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(reordered.apply(&bad.to_string()).is_err(), "{bad}");
+            assert!(reordered.editing());
+        }
+        // A flat long outline gets just one bounded pass, never a new order.
+        let mut flat = grouped.clone();
+        for (c, ids) in flat["chapters"].as_array_mut().unwrap().iter_mut()
+            .zip([vec![1,2],vec![3,4,5,7,8,6]]) {
+            c["topics"] = json!(ids.iter().map(|n| json!({
+                "lessons":[n],"question":format!("第{n}次拿到了什么？"),"aside":*n==6,
+                "gap":(*n==8).then_some("为什么可以重复调用？")
+            })).collect::<Vec<_>>());
+        }
+        let mut second_pass = start();
+        second_pass.apply(&cards.to_string()).unwrap();
+        second_pass.apply(&flat.to_string()).unwrap();
+        assert!(second_pass.prompt(cwd).contains("merges"));
+        for ids in [vec![2,3], vec![3,5], vec![8,7], vec![8,6]] {
+            let bad = json!({"merges":[{"lessons":ids,"question":"还要再算几次？"}]});
+            assert!(second_pass.check(&bad.to_string()).is_err());
+        }
+        let patch = json!({"merges":[{"lessons":[7,8],"question":"还要再算几次？"}]});
+        second_pass.apply(&patch.to_string()).unwrap();
+        let projected = second_pass.into_test_outline();
+        let pair = &projected.parts[0].chapters[1].articles[3..5];
+        for a in pair {
+            assert_eq!(a.topic.as_ref().unwrap().gap.as_deref(),Some("为什么可以重复调用？"));
+        }
+        let mut empty = start();
+        empty.apply(&cards.to_string()).unwrap();
+        empty.apply(&flat.to_string()).unwrap();
+        empty.apply(r#"{"merges":[]}"#).unwrap();
+        assert!(!empty.editing());
+        reordered.apply(&grouped.to_string()).unwrap();
         for range in [0..4, 4..6, 6..7, 7..8] {
             reordered.apply(&batch(range)).unwrap();
         }
@@ -4815,6 +4868,10 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let original: Outline = decode(&draft.finish().unwrap()).unwrap();
         let keys: Vec<_> = outline_articles(&result).map(|a| a.key.as_str()).collect();
         assert_eq!(&keys[5..], ["lesson-7", "lesson-8", "lesson-6"]);
+        let reordered_rows = &result.parts[0].chapters[1].articles;
+        assert_eq!(reordered_rows[3].topic, reordered_rows[4].topic);
+        assert!(reordered_rows[3].reader_context(&result).unwrap().contains("待补证「为什么可以重复调用？」"));
+        assert!(reordered_rows[5].topic.as_ref().unwrap().aside);
         for a in outline_articles(&result) {
             let b = outline_articles(&original).find(|b| b.key == a.key).unwrap();
             assert_eq!(a.source, b.source);
