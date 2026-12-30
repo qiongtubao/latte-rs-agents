@@ -16,7 +16,7 @@ export type ConsistencyScan = {
 export function showConsistency(view: HTMLElement, scan: ConsistencyScan | undefined,
   entries: Map<string, { chapter: number; task: ImportTask }>,
   pick: (keys: string[], label: string, title: string) => HTMLButtonElement,
-  align: (key: string) => void) {
+  align: (scope: string) => void) {
   view.replaceChildren();
   if (!scan) {
     view.textContent = "当前服务未提供目录检查结果。";
@@ -41,14 +41,34 @@ export function showConsistency(view: HTMLElement, scan: ConsistencyScan | undef
     + (findings.length - focus.length) + " 篇仅有措辞建议";
   view.append(title);
   if (skipped) line(view, skipped + " 篇缺少阅读主题或学习目标，已跳过。");
-  line(view, "按文案规则筛查，不代表源码审核结论。可单篇修订三处文案，或选中多篇后填写审核重点，提交局部审核。");
+  line(view, "按文案规则筛查，不代表源码审核结论。勾选最多 3 篇，按目录顺序逐篇起草，合并复审。缺少依据时整批保留原提案。");
   if (focus.length) view.append(pick(focus.map(f => f.key), "选需核对主题的篇目", "主题与文章表述可能不一致"));
+  const choices = new Map<string, HTMLInputElement>();
+  const batch = document.createElement("button");
+  batch.type = "button";
+  batch.className = "align-batch";
+  const selected = () => [...choices].filter(([, box]) => box.checked).map(([key]) => key);
+  const refresh = () => {
+    const n = selected().length;
+    batch.disabled = !n;
+    batch.textContent = "修订选中文案（" + n + "/3）";
+    for (const box of choices.values()) box.disabled = !box.checked && n >= 3;
+  };
+  batch.onclick = () => align(selected().join(","));
   for (const f of findings) {
     const { chapter, task } = entries.get(f.key)!;
     const card = document.createElement("article");
     const head = document.createElement("strong");
     head.textContent = "第 " + chapter + " 章 · " + task.title;
-    card.append(head);
+    if (findings.length > 1) {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.onclick = refresh;
+      choices.set(f.key, box);
+      label.append(box, head);
+      card.append(label);
+    } else card.append(head);
     line(card, "阅读主题　" + f.topic);
     line(card, "正文问题　" + f.question);
     line(card, "学习目标　" + f.goal);
@@ -70,5 +90,9 @@ export function showConsistency(view: HTMLElement, scan: ConsistencyScan | undef
     action.onclick = () => align(f.key);
     card.append(action, pick([f.key], "选本篇", task.title));
     view.append(card);
+  }
+  if (choices.size) {
+    refresh();
+    view.append(batch);
   }
 }

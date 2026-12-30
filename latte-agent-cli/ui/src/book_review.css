@@ -104,4 +104,6 @@
 .book-consistency > strong { color: #18395b; font-size: 15px; }
 .book-consistency article p { color: #854d0e; background: #fffbeb; padding: 6px 10px; border-radius: 6px; }
 .book-consistency article span { display: block; color: #475569; }
-.book-consistency .align-article { cursor: pointer; color: white; background: #2456a6; border: 0; border-radius: 6px; padding: 6px 10px; margin-right: 8px; }
+.book-consistency label { cursor: pointer; display: flex; gap: 6px; align-items: baseline; }
+.book-consistency .align-batch:disabled { opacity: .55; cursor: default; }
+.book-consistency .align-batch, .book-consistency .align-article { cursor: pointer; color: white; background: #2456a6; border: 0; border-radius: 6px; padding: 6px 10px; margin-right: 8px; }

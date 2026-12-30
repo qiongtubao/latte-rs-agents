@@ -215,8 +215,8 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
         .map(|run| recover(&project, run, &book, id, &targets, &mut seed))
         .transpose()?;
     let align_topic = note == "--align-topic" && recovery.is_none();
-    if note.starts_with("--align-topic") && (!align_topic || targets.len() != 1) {
-        return Err("对齐阅读主题时只能指定一篇文章，不接受额外指令".into());
+    if note.starts_with("--align-topic") && (!align_topic || !(1..=3).contains(&targets.len())) {
+        return Err("对齐阅读主题时须指定 1 至 3 篇文章，不接受额外指令".into());
     }
     let topic_baseline = if align_topic {
         Some(compact(&original)?)

@@ -17303,6 +17303,7 @@ async fn run_workflow_serial(
                     None
                 };
                 let batch_resume = resume.filter(|_| entry == 0 && round == 0);
+                let mut gap_proposal = gap_proposal.clone();
                 let mut batch_index = 0;
                 let mut review_round = if book_review {
                     let Some(draft) = prior_outline else {
@@ -17515,6 +17516,22 @@ async fn run_workflow_serial(
                             batch_index += 1;
                             clean_prompt = prose[batch_index].prompt.clone();
                             draft_digest = prose[batch_index].receipt_digest(&clean_prompt);
+                        }
+                    }
+                }
+                // Rebuild only from validated per-article replies against the pinned survey.
+                if gap_proposal.as_ref().is_some_and(|p| p.more()) {
+                    draft_digest = nested_input_digest(&clean_prompt, survey);
+                    if let Some(state) = batch_resume {
+                        for saved in state.units.get(&UnitStream::Draft) {
+                            let Some(current) = gap_proposal.as_ref().filter(|p| p.more()) else { break };
+                            if saved.digest != draft_digest { break; }
+                            let Ok(crate::code2book::GapResult::Draft(draft)) = current.apply(&saved.response) else { break };
+                            let Ok(next) = current.next(&ctx.cwd, survey, &draft) else { break };
+                            batch_index += 1;
+                            clean_prompt = next.prompt().to_owned();
+                            draft_digest = nested_input_digest(&clean_prompt, survey);
+                            gap_proposal = Some(Arc::new(next));
                         }
                     }
                 }
@@ -17797,7 +17814,7 @@ async fn run_workflow_serial(
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
                     if let Some(proposal) = gap_proposal.clone() {
-                        dispatch.unit_label = Some(proposal.label().into());
+                        dispatch.unit_label = Some(proposal.label());
                         dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
                     } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
@@ -18654,6 +18671,22 @@ async fn run_workflow_serial(
                         }
                     } else if let Some(proposal) = &gap_proposal {
                         response = match proposal.apply(&response) {
+                            Ok(crate::code2book::GapResult::Draft(draft)) if proposal.more() => {
+                                let next = match proposal.next(&ctx.cwd, survey, &draft) {
+                                    Ok(next) => next,
+                                    Err(e) => return WfOutcome::step_failed(&step.id, e),
+                                };
+                                save_progress!(ckpt.accept_unit(&UnitStream::Draft, batch_index,
+                                    BatchReceipt { digest: draft_digest, response }));
+                                clock.advance_batch();
+                                batch_index += 1;
+                                full_prompt = next.prompt().to_owned();
+                                draft_digest = nested_input_digest(&full_prompt, survey);
+                                gap_proposal = Some(Arc::new(next));
+                                prompt = full_prompt.clone();
+                                attempt = 0;
+                                continue;
+                            }
                             Ok(crate::code2book::GapResult::Draft(draft)) => draft,
                             Ok(crate::code2book::GapResult::Unchanged(output)) => {
                                 // No candidate and no new approval. Return only the original

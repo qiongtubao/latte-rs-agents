@@ -49,12 +49,24 @@ class Editor(Writer):
                 dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
             ])
         if "为初学者对齐一篇文章" in prompt:
-            assert "负数为什么会变成正数？" in prompt and "return -x;" in prompt
+            assert "负数为什么会变成正数？" in prompt
+            assert "函数可以作为参数吗？" not in prompt
+            if "return fallback(x);" in prompt:
+                assert "return -x;" not in prompt
+                self.server.aligned += 1
+                return dict(title="哪种数字要交给备用函数", question="输入负三时为什么要调用备用函数？", goal="能判断负数是否交给备用函数")
+            assert "return -x;" in prompt
+            if self.server.aligned:
+                assert "能判断负数是否交给备用函数" in prompt
+                if self.server.stop_batch:
+                    self.server.aligned += 1
+                    return dict(missing="缺少依据")
             assert "int serve(" not in prompt
             self.server.aligned += 1
             return dict(title="负数取反后会得到什么", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
         if "独立审查一篇文章的标题" in prompt:
-            assert "能判断负数取反后的符号" in prompt and "return -x;" in prompt
+            assert ("能判断负数取反后的符号" in prompt and "return -x;" in prompt
+                    or "能判断负数是否交给备用函数" in prompt and "return fallback(x);" in prompt)
             text = self.server.messages[-1]["content"]
             if isinstance(text, list):
                 text = "".join(chunk.get("text", "") for chunk in text)
@@ -152,6 +164,27 @@ int serve(int x) { return route(x, &recover); }
     target.update(title="负数取反后会得到什么", question="负三取反后得到什么数？")
     target["reader"]["goal"] = "能判断负数取反后的符号"
     assert json.loads(revised.read_text())["outline"] == book
+
+    # Reversed input still follows reading order. A late missing answer must
+    # never publish or review an incomplete proposal.
+    for server.stop_batch in (True, False):
+        server.aligned = server.alignment_reviews = 0
+        result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                           dict(os.environ, LATTE_HOME=str(home)),
+                           f"/code2book --review {path.parent.name} lesson-3,lesson-2 --align-topic")
+        assert server.aligned == 2, result[-1800:]
+        assert path.read_bytes() == before
+        added = set((cwd / ".latte/code2book").glob("*/outline.json")) - {path, revised}
+        if server.stop_batch:
+            assert not added and not server.alignment_reviews, result[-1800:]
+            assert f"plan-workflow:code2book_plan:{path.parent.name}-" in result
+        else:
+            assert server.alignment_reviews == 2, result[-1800:]
+            combined, = added
+            first = chapters[1]["articles"][0]
+            first.update(title="哪种数字要交给备用函数", question="输入负三时为什么要调用备用函数？")
+            first["reader"]["goal"] = "能判断负数是否交给备用函数"
+            assert json.loads(combined.read_text())["outline"] == book
 
 
 if __name__ == "__main__":
