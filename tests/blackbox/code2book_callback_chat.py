@@ -2,8 +2,10 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +21,8 @@ ANSWER = "函数体直接返回整数六十四。"
 REVISION = "调用者得到的返回值是整数六十四。"
 
 
+BAD_CLAIM = "第二次调用会返回整数零"
+FIXED_CLAIM = "再次调用仍得到六十四。"
 NEW_OPENING = "不传参数调用 alloc()，调用方会拿到哪个整数？"
 
 
@@ -53,6 +57,10 @@ class Writer(BaseHTTPRequestHandler):
                         redundant_quote=pair[winner] if self.server.choice == "worse" else "",
                         concision=loser if self.server.choice == "worse" else "Tie",
                         teaching="Tie", reason="提问明确了调用方拿到的值是整数。")
+        if "只修订待修字段" in prompt and page == "two":
+            assert "s2" in prompt and BAD_CLAIM in prompt, prompt[-800:]
+            self.server.repaired += 1
+            return dict(changes=[dict(target="example_reason", value=dict(s2=FIXED_CLAIM))])
         if "只修订待修字段" in prompt:
             assert self.server.choice and page == "three"
             return dict(changes=[dict(target="introduction", value=NEW_OPENING)])
@@ -84,6 +92,13 @@ class Writer(BaseHTTPRequestHandler):
             assert "transfer_check" in prompt and "review_needed" in prompt and "只看调用次数变多" in prompt
             assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
             assert "虚构的疑问" not in prompt
+            if page == "two" and not self.server.repaired:
+                text = prompt.replace(chr(92) + '"', '"')
+                code = re.search(r'"(@[0-9a-f]+)"\s*:\s*"code:L1"', text)
+                assert code and BAD_CLAIM in prompt, text[-1500:]
+                return dict(summary="重复调用会改变结果吗？", advisories=[], findings=[
+                    dict(target="example_reason", kind="FACT", quote=BAD_CLAIM,
+                         evidence=code[1], impact="常量返回值不因次数改变", suggestion="修正第二次调用的结果")])
             advice = []
             if page == "three" and not self.server.choice:
                 assert QUESTION in prompt and "单独核对跨篇追问" in prompt
@@ -100,6 +115,8 @@ class Writer(BaseHTTPRequestHandler):
             result = dict(example_input="调用不需要参数的函数 alloc()",
                         example_reason="函数体直接返回固定的整数六十四。",
                         example_result="调用者得到整数六十四。")
+            if page == "two":
+                result["example_reason"] += BAD_CLAIM + "。"
             if page == "one":
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
@@ -176,12 +193,26 @@ def run(tmp, server):
     server.readers = []
     server.choice = None
     server.comparisons = 0
+    server.repaired = 0
     for page in keys:
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
     assert server.attempts == server.triage == 2
-    assert server.readers == keys
+    assert server.readers == ["one", "two", "two", "three"]
+    assert server.repaired == 1
+    repaired = json.loads((dest / "published/ch/two.json").read_text())
+    assert repaired["example_reason"] == "函数体直接返回固定的整数六十四。" + FIXED_CLAIM
+    journals = (cwd / ".latte/workflow-runs").glob("wf-code2book_write_article-*.jsonl")
+    replay = subprocess.check_output(
+        [sys.executable, ROOT / "scripts/code2book-review-replay.py", *journals], text=True)
+    records = [json.loads(row) for row in replay.splitlines()]
+    repaired_run, = [r for r in records if r["rejections"]]
+    issue, = repaired_run["rejections"][0]["items"]
+    assert issue["first_seen"]["step"].startswith("batch[") and issue["quote"] == BAD_CLAIM
+    assert not issue["quote_retained"] and not issue["new_line_mentions"]
+    edits = [e for e in repaired_run["events"] if e["event"] == "repair_change"]
+    assert [e["field"] for e in edits] == ["example_reason"] and edits[0]["listed"]
     source = json.loads((dest / "published/ch/one.json").read_text())
     assert [f["question"] for f in source["followups"]] == [LOCAL, PARKED, QUESTION]
     assert source["followups"][0]["answer"] == REVISION
@@ -257,4 +288,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: question triage, blind reader isolation, quote checks, callback, both formats polish, rewrite selection and history restore")
+    print("PASS: question triage, blind reader isolation, quote checks, sentence repair, offline replay, callback, both formats polish, rewrite selection and history restore")

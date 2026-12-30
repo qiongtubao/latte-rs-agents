@@ -408,6 +408,9 @@ pub(in crate::code2book) fn advice_conflict(
     advice: &str,
 ) -> Option<String> {
     let (replacement, literal) = replacement_text(advice)?;
+    if !target.starts_with("notes.") && call_diagram::cites_sample_return(m, replacement) {
+        return Some("建议把图中的返回示例行号引入正文。请只核对原句的调用顺序，去掉示例行号及未经证实的分支对应关系。".into());
+    }
     if literal {
         if target.starts_with("terms.") {
             if let Some(error) = article_contract::claims::measurement(m, replacement) {

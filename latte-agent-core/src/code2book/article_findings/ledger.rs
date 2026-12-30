@@ -61,6 +61,7 @@ pub(in crate::code2book) struct Ledger {
     legacy: bool,
     branch_trace: Option<String>,
     explanation: Option<sentence::Plan>,
+    prose: BTreeMap<String, sentence::Plan>,
 }
 
 // Formatting alone cannot supply missing information. Keep the distinction
@@ -109,6 +110,10 @@ pub(in crate::code2book) fn sentence_key(text: &str) -> String {
 }
 
 impl Ledger {
+    pub(in crate::code2book) fn prose_plan(&self, target: &str) -> Option<&sentence::Plan> {
+        self.prose.get(target)
+    }
+
     pub(in crate::code2book) fn explanation_edit(&self) -> Option<sentence::Edit> {
         self.explanation.as_ref()?.single()
     }
@@ -127,10 +132,13 @@ impl Ledger {
         }
     }
 
-    fn outside_edit(&self, value: &Value) -> bool {
-        self.explanation
-            .as_ref()
-            .is_some_and(|plan| value.as_str().and_then(|s| plan.recover(s)).is_none())
+    fn outside_edit(&self, target: &str, value: &Value) -> bool {
+        let plan = if target == "explanation" {
+            self.explanation.as_ref()
+        } else {
+            self.prose.get(target)
+        };
+        plan.is_some_and(|plan| value.as_str().and_then(|s| plan.recover(s)).is_none())
     }
 
     pub(in crate::code2book) fn branch_trace(&self) -> Option<&str> {
@@ -171,12 +179,11 @@ impl Ledger {
         &self,
         lookup: impl Fn(&str) -> &'a Value,
     ) -> BTreeMap<&str, &'static str> {
-        let outside = self.explanation.is_some() && self.outside_edit(lookup("explanation"));
         self.entries
             .iter()
             .filter_map(|entry| {
                 let value = lookup(&entry.target);
-                let reason = if entry.target == "explanation" && outside {
+                let reason = if self.outside_edit(&entry.target, value) {
                     "请按定位逐句修订，保留其余正文，不要重复旧句"
                 } else if missing_trace(self.branch_trace(), entry, value) {
                     if entry.gap() {
@@ -201,10 +208,13 @@ impl Ledger {
     }
 
     fn observe(&mut self, draft: &Value, reviewing: bool) {
-        let outside = self.outside_edit(&draft["explanation"]);
+        let outside: BTreeSet<_> = self.prose.keys().map(String::as_str)
+            .chain(["explanation"])
+            .filter(|key| self.outside_edit(key, &draft[*key]))
+            .collect();
         for entry in &mut self.entries {
             let value = article_repair::field(draft, &entry.target);
-            entry.status = if (entry.target == "explanation" && outside)
+            entry.status = if outside.contains(entry.target.as_str())
                 || missing_trace(self.branch_trace.as_deref(), entry, value)
                 || entry.missing_evidence(value)
                 || entry.rejected(value)
@@ -235,6 +245,7 @@ impl Ledger {
         // Sentence ownership is local to this rejection. A later correction
         // may legitimately change another sentence in the same paragraph.
         self.explanation = None;
+        self.prose.clear();
         self.legacy = parsed.is_none();
         let Some(items) = parsed else { return };
         let keys: Vec<_> = items
@@ -272,6 +283,21 @@ impl Ledger {
                 {
                     self.branch_trace = Some(trace);
                 }
+            }
+        }
+        // Narrow only independent, pinned factual findings. Never let a
+        // partial sentence plan hide another objection or a generated prefix.
+        for field in ["example_reason", "example_result", "recap"] {
+            if field == "example_reason" && self.branch_trace.is_some() {
+                continue;
+            }
+            let Some(text) = draft[field].as_str() else { continue };
+            let rows = items.iter().zip(&keys).filter(|(f, _)| f.target == field);
+            if rows.clone().any(|(f, key)| key.is_none() || !f.reason.starts_with("[FACT]")) {
+                continue;
+            }
+            if let Some(plan) = sentence::Plan::verified(text, rows.map(|(f, _)| f.reason.as_str())) {
+                self.prose.insert(field.to_owned(), plan);
             }
         }
         // Simultaneous objections to the same excerpt may be distinct errors.

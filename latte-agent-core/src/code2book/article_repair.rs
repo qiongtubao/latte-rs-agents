@@ -1100,7 +1100,9 @@ impl Repair {
             .then(|| objections.explanation_edit().or_else(|| {
                 sentence::Edit::locate(&material, &draft.explanation, Some(feedback))
             })).flatten();
-        let hash = if objections.batch().is_some() {
+        let hash = if scope.iter().any(|key| objections.prose_plan(key).is_some()) {
+            publication::sha256(compact(&("prose-slots-v1", snapshot, raw, feedback))?.as_bytes())
+        } else if objections.batch().is_some() {
             publication::sha256(compact(&("sentences-v1", snapshot, raw, feedback))?.as_bytes())
         } else if sentence.is_some() {
             publication::sha256(compact(&("sentence-v1", snapshot, raw, feedback))?.as_bytes())
@@ -1171,9 +1173,15 @@ impl Repair {
     }
 
     pub(crate) fn prompt(&self, material: &str) -> String {
+        let contexts: BTreeMap<_, _> = self.scope.iter().filter_map(|key| {
+            self.objections.prose_plan(key).map(|p| (key.as_str(), p.context()))
+        }).collect();
+        let prose_mode = if contexts.is_empty() { "" } else {
+            "待修字段含 s 编号时，value 只按给出的编号提交替换句，每个编号一句完整中文。前后句只读。"
+        };
         let mut selected = BTreeMap::new();
         for key in &self.scope {
-            selected.insert(key.as_str(), field(&self.before, key));
+            selected.insert(key.as_str(), contexts.get(key.as_str()).unwrap_or_else(|| field(&self.before, key)));
         }
         let mut related: BTreeMap<_, _> = self
             .related()
@@ -1231,11 +1239,11 @@ impl Repair {
             "terms 提交完整术语对象，terms.词条名 的 value 用释义字符串，删除用 null，改名时 target 仍为旧键，value 用 {\"name\":\"新词名\",\"meaning\":\"释义\"}，未单独指定格式的字段提交字符串，删除越界行讲解用 null。"
         };
         format!(
-            "{extra}{trace_mode}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。沿用主例对象和数值，换条件时明确指出差异。只补缺失的推导，不把注释当成运行步骤。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
+            "{extra}{trace_mode}{prose_mode}{mode}只修订待修字段，逐项按反馈核对固定材料，未列出的内容由引擎保留。沿用主例对象和数值，换条件时明确指出差异。只补缺失的推导，不把注释当成运行步骤。衔接用先修篇标题或前文，不推断章节相邻。每个字段恰好提交一次。正文使用单行中文，不要反引号。{types}仅输出 JSON 补丁，禁止返回全文。\n材料：{material}\n只读关联字段：{}\n待修字段：{}\n补丁格式：{}",
             json!(related),
             json!(selected),
             json!({"changes":self.scope.iter().map(|key| {
-                let value = batch.filter(|_| key == "explanation")
+                let value = self.objections.prose_plan(key).or(batch.filter(|_| key == "explanation"))
                     .map_or_else(|| json!("修订后的内容"), sentence::Plan::template);
                 json!({"target":key,"value":value})
             }).collect::<Vec<_>>()})
@@ -1375,8 +1383,11 @@ impl Repair {
                     }
                 }
             } else { value };
-            let value = if let Some(plan) = self.objections.batch().filter(|_| target == "explanation") {
-                let mut values = value;
+            let prose_plan = self.objections.prose_plan(&target);
+            let value = if let Some(plan) = prose_plan.or(self.objections.batch().filter(|_| target == "explanation")) {
+                // Older checkpoints contain the assembled field. Accept it
+                // only when all unchanged bytes can be reconstructed.
+                let mut values = prose_plan.and_then(|p| p.recover(value.as_str()?)).unwrap_or(value);
                 if let Some(rows) = values.as_object_mut() {
                     for row in rows.values_mut() {
                         if let Value::String(text) = row {

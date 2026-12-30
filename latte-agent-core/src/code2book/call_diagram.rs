@@ -125,7 +125,7 @@ pub(super) fn cites_sample_return(m: &Material, text: &str) -> bool {
     }
     let Some(r) = drawable(m) else { return false };
     static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?:第\s*([0-9]+)\s*行|\bL([0-9]+)\b)").unwrap()
+        regex::Regex::new(r"(?:(?:^|[^0-9])([0-9]+)\s*行|\bL([0-9]+)\b)").unwrap()
     });
     LINE.captures_iter(text).any(|c| {
         c.get(1)
@@ -351,6 +351,10 @@ mod tests {
         m.callback_routes.as_mut().unwrap().next = Some("later".into());
         assert!(cites_sample_return(&m, "条件失败时在第 2 行转交"));
         assert!(cites_sample_return(&m, "返回点 L4"));
+        assert!(cites_sample_return(&m, "返回点（2 行）"));
+        assert!(article_findings::evidence::advice_conflict(
+            &m, &Value::Null, "explanation", "改为：取用失败时转交（2 行）"
+        ).is_some());
         assert!(!cites_sample_return(&m, "第 24 行和第 3 行"));
         let mut payload = json!(m);
         payload["callback_routes"] = json!(m.callback_routes);

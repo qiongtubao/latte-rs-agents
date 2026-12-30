@@ -350,6 +350,48 @@ impl Edit {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prose_fact_repair_keeps_other_sentences_and_replays_assembled_fields() {
+        for target in ["example_reason", "example_result", "recap"] {
+            let mut vars = article_repair::tests::fixture();
+            let m: Value = decode(&vars["material"]).unwrap();
+            let mut draft: Value = decode(&vars["article_draft"]).unwrap();
+            draft[target] = json!("先检查输入。这里总是会释放对象。然后结束。");
+            vars.insert("article_draft".into(), draft.to_string());
+            let catalog = article_findings::catalog::view(&m);
+            let id = catalog
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(_, v)| **v == "code:L42")
+                .unwrap()
+                .0;
+            let anchor = article_findings::catalog::bind(&m, target, id).unwrap();
+            let feedback = article_findings::normalize(&format!(
+                "VERDICT: REJECT\nFIX: {target} | [FACT]「这里总是会释放对象」「{anchor}」影响：遗漏提前返回。建议：核对条件。"
+            )).unwrap();
+            let repair = article_repair::Repair::prepare(&vars, &feedback)
+                .unwrap()
+                .unwrap();
+            assert!(repair.prompt("材料").contains("\"s2\""));
+            let apply = |value: Value| {
+                let mut patch = json!({"changes":[{"target":target,"value":value}]});
+                repair.binding().bind(&mut patch).unwrap();
+                repair.apply(&patch.to_string())
+            };
+            let replacement = "当 x 非零时直接返回。";
+            assert!(apply(json!({"s1":replacement})).is_err());
+            assert!(apply(json!({"s2":replacement,"s3":"另加一句。"})).is_err());
+            assert!(apply(json!("偷偷改了开头。当 x 非零时直接返回。然后结束。")).is_err());
+            let next: Value = decode(&apply(json!({"s2":replacement})).unwrap()).unwrap();
+            assert_eq!(next[target], "先检查输入。当 x 非零时直接返回。然后结束。");
+            assert_eq!(
+                decode::<Value>(&apply(next[target].clone()).unwrap()).unwrap(),
+                next
+            );
+        }
+    }
+
     #[tokio::test]
     async fn verified_batch_edits_are_atomic_and_replay_by_sentence_position() {
         use article_repair::{Repair, ReviewBaseline};
