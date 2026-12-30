@@ -8,7 +8,7 @@ pub(crate) struct GapProposal {
     seed: Value,
     keys: BTreeSet<String>,
     owners: Vec<String>,
-    rounded_lookup: bool,
+    rounding_sites: BTreeSet<usize>,
     lookup_sites: std::collections::BTreeMap<usize, BTreeSet<String>>,
     conversion: bool,
 }
@@ -75,6 +75,8 @@ fn claimed_tables(answer: &str) -> usize {
         .unwrap_or(usize::from(answer.contains("查表")))
 }
 
+const ROUNDING: &str = "先把请求的字节数按步长向上折算成步数，恰好整步时不多算一步。";
+
 impl GapProposal {
     pub(crate) fn prepare(cwd: &Path, survey: &str) -> Result<Option<Self>, String> {
         let survey: Survey = decode(survey)?;
@@ -94,7 +96,7 @@ impl GapProposal {
         let mut rows = Vec::new();
         let mut owners = Vec::new();
         let mut question = None;
-        let mut rounding = false;
+        let mut rounding_sites = BTreeSet::new();
         let mut lookup_sites = std::collections::BTreeMap::new();
         let mut budget = 24 * 1024usize;
         for a in outline_articles(&outline).filter(|a| iter.targets.contains(&a.key)) {
@@ -111,7 +113,9 @@ impl GapProposal {
                     continue;
                 };
                 budget = left;
-                rounding |= rounded_lookup(&code);
+                if rounded_lookup(&code) {
+                    rounding_sites.insert(rows.len() + 1);
+                }
                 lookup_sites.insert(rows.len() + 1, direct_tables(&code));
                 owners.push(a.key.clone());
                 rows.push(row);
@@ -129,13 +133,26 @@ impl GapProposal {
             json!(question),
             compact(&rows)?
         );
-        if rounding {
-            prompt.push_str("\n若解释查表下标，注意加的是步长减一。请用按步长向上取整得到步数来解释，恰好整步时不多算一步。从给定的最小步长开始，只陈述有依据的换算步骤，不推测步长的由来、建表和配置，不把宏名称逐字译成中文，逐一引用用到的表。步数只是查表的下标，必须说明用步数查表得到什么，不能把步数说成表里存的编号。");
+        let conversion = question.contains("换算");
+        // Attach a verified first step only to the matching size conversion,
+        // never to an unrelated question with the same surrounding excerpt.
+        if !conversion
+            || !question.contains("字节")
+            || !question.contains("档位")
+            || !iter
+                .targets
+                .iter()
+                .all(|key| rounding_sites.iter().any(|&id| &owners[id - 1] == key))
+        {
+            rounding_sites.clear();
+        }
+        if !rounding_sites.is_empty() {
+            prompt.push_str(&format!("\n程序已从源码确定第一步并在答案前自动加上「{ROUNDING}」。answer 只写后续查表步骤，以「用步数查」开头，说明得到的编号以及编号的用途。不要重复取整过程、公式、配置或步长来源。citations 必须包括计算步数的引文和涉及的每张表。"));
         }
         Ok(Some(Self {
-            rounded_lookup: rounding,
+            rounding_sites,
             lookup_sites,
-            conversion: question.contains("换算") || rounding,
+            conversion,
             prompt,
             book: iter.book,
             seed,
@@ -161,22 +178,6 @@ impl GapProposal {
             Reply::Candidate { answer, citations } => {
                 if answer.contains(['<', '>', '_', '`']) {
                     return Err("答案不能含尖括号、下划线或反引号。请把位移、查表等代码换成初学者能懂的中文步骤，不要列出符号名或公式。".into());
-                }
-                if self.rounded_lookup
-                    && answer.contains("右移")
-                    && ![
-                        "减一",
-                        "减去一",
-                        "减1",
-                        "减去1",
-                        "减 1",
-                        "减去 1",
-                        "向上取整",
-                    ]
-                    .iter()
-                    .any(|s| answer.contains(s))
-                {
-                    return Err("查表下标的解释缺少取整边界。请说明按步长向上取整，整步不会额外加一，不要逐字翻译位移。".into());
                 }
                 let mut seen = BTreeSet::new();
                 let mut covered = BTreeSet::new();
@@ -210,15 +211,27 @@ impl GapProposal {
                         }
                     }
                 }
-                if self.rounded_lookup
-                    && ["步数作为档位", "步数就是档位", "步数作为编号", "步数即档位"]
+                let answer = if self.rounding_sites.is_empty() {
+                    answer
+                } else {
+                    if !self.keys.iter().all(|key| {
+                        self.rounding_sites
+                            .intersection(&seen)
+                            .any(|&id| &self.owners[id - 1] == key)
+                    }) {
+                        return Err("请逐篇引用计算查表下标的实现".into());
+                    }
+                    if !answer.starts_with("用步数查")
+                        || [
+                            "取整", "步长", "右移", "左移", "加一", "减一", "除以", "整除",
+                        ]
                         .iter()
                         .any(|s| answer.contains(s))
-                {
-                    return Err(
-                        "步数是查表下标，不能直接当成档位编号。请说明用步数查表得到编号。".into(),
-                    );
-                }
+                    {
+                        return Err("程序已完成步数计算。答案请从「用步数查」开始，只解释查表结果及其用途。".into());
+                    }
+                    format!("{ROUNDING}{answer}")
+                };
                 let mut seed = self.seed.clone();
                 let outline: Outline =
                     serde_json::from_value(seed.clone()).map_err(|e| e.to_string())?;
@@ -248,7 +261,7 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
         "_preserve":{"key":"value"}});
     let proposal = GapProposal {
         prompt: String::new(),
-        rounded_lookup: true,
+        rounding_sites: BTreeSet::from([1, 3]),
         conversion: true,
         lookup_sites: [
             (1, BTreeSet::from(["first".into()])),
@@ -261,7 +274,7 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
         keys: BTreeSet::from(["a".into(), "b".into()]),
         owners: vec!["a".into(), "a".into(), "b".into()],
     };
-    let answer = "用编号查到对应档位的大小。";
+    let answer = "用步数查表得到编号，再用编号查到对应档位的大小。";
     for citations in [
         vec![],
         vec![1, 2],
@@ -278,6 +291,8 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
         Ok(GapResult::Unchanged(_))
     ));
     for bad in [
+        json!({"answer":"先减去最小步长再除以它，再加一后整除步长，即向上取整。","citations":[1,3]}),
+        json!({"answer":"用步数查表时先减一步再取整。","citations":[1,3]}),
         json!({"answer":"步数作为档位表的编号，再查表取大小。","citations":[1,3]}),
         json!({"answer":"先把字节数加上最小档再右移位数。","citations":[1,3]}),
         json!({"answer":answer,"citations":[1,3],"decision":"pass"}),
@@ -300,7 +315,8 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
     };
     let mut expected = seed;
     for i in 0..2 {
-        expected["parts"][0]["chapters"][0]["articles"][i]["topic"]["answer"] = json!(answer);
+        expected["parts"][0]["chapters"][0]["articles"][i]["topic"]["answer"] =
+            json!(format!("{ROUNDING}{answer}"));
     }
     assert_eq!(decode::<Value>(&draft).unwrap(), expected);
 }
