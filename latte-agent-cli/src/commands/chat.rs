@@ -898,11 +898,16 @@ impl ChatSession {
         match cmd {
             "/exit" | "/quit" => return Ok(true),
             "/book-read" => {
-                let [book, key, model] = rest.as_slice() else {
-                    return Err("用法：/book-read <大纲ID> <篇目key> <试读模型ID>".into());
+                let [book, key, model, focus @ ..] = rest.as_slice() else {
+                    return Err("用法：/book-read <大纲ID> <篇目key> <试读模型ID> [试读项]".into());
                 };
-                let result = latte_agent_core::code2book::semantic_trial(
-                    &self.goal_cwd, &self.resolver, book, key, model,
+                let focus = match focus {
+                    [] => "general",
+                    [name] => *name,
+                    _ => return Err("一次只能选一个试读项".into()),
+                };
+                let result = latte_agent_core::code2book::focused_trial(
+                    &self.goal_cwd, &self.resolver, book, key, model, focus,
                 ).await.map_err(anyhow::Error::msg)?;
                 ui_println!("{}", result);
             }
@@ -3457,7 +3462,7 @@ fn print_help() {
          /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
-         /book-read <id> <key> <model>  Read one outline card independently\n\
+         /book-read <id> <key> <model> [general|actor|terms|scope|spoiler|analogy]\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\

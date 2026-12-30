@@ -12,6 +12,25 @@ export function evaluateCopy({ title, question, goal }: Copy) {
     flag("negation", "正文问题含双重否定，能否直接说清判断条件？");
   if (/(?:缓存|队列|容器|栈)(?:里|中)?(?:已经?|为)?(?:空|无剩余位置|没有可用元素)时[，,][^，。？]{0,9}(?:这次|本次)(?:取走|取出|拿到)的/.test(question))
     flag("premise", "正文问题假定这次已取到值，与容器为空的前提冲突。");
+  // Flag a missing human experiencer only within the same sentence.
+  for (const sentence of question.split(/[。！？!?]/)) {
+    const feeling = /(?:程序|线程|函数|逻辑|进程|算法|分配器|缓存)[^；;]{0,28}?(感到|觉得|害怕|担心|后悔|困惑)/.exec(sentence);
+    if (feeling && !/人|读者|用户|开发者|调用者|作者|你|我|他|她|提示语|错误消息|[“「"]/.test(sentence)) {
+      flag("actor", "「" + feeling[1] + "」是谁的感受？如果说的是程序，请写出实际发生的动作。");
+      break;
+    }
+  }
+  // Compare explicit argument lists only. Do not infer word meanings from a
+  // vocabulary of metaphors, and allow changes of order and abbreviated names.
+  const args = (s: string) => {
+    const list = /(?:收到|拿到|接收|传入)([^，,。？；;]{3,48}?)(?:之?后|时)[，,]/.exec(s)?.[1];
+    return list?.split(/、|以及|和|与/).map(x => x.trim()).filter(x => x.length >= 2) ?? [];
+  };
+  if (question.includes("参数") && goal.includes("参数")) {
+    const q = args(question), g = args(goal);
+    if (q.length >= 2 && g.length >= 2 && !q.some(a => g.some(b => a.includes(b) || b.includes(a))))
+      flag("arguments", "正文列出「" + q.join("、") + "」，目标却写「" + g.join("、") + "」。请统一参数名称，或说明比喻对应哪个参数。");
+  }
   // Count interrogative clauses, not the number of interrogative words.
   // A single comparison ("哪个缓存和哪个分配区") is still one task.
   const asks = question.split(/[，,；;]/).filter(c => /什么|哪些|哪一|哪个|多少|如何|怎样|谁|为何|为什么|怎么/.test(c));

@@ -1413,6 +1413,7 @@ fn board_book_outline(state: &AppState, id: &str) -> Result<String, (StatusCode,
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SemanticTrial {
+    focus: Option<String>,
     key: String,
     model: String,
 }
@@ -1434,8 +1435,9 @@ pub(crate) async fn book_semantic_trial(
     State(state): State<AppState>,
     Json(input): Json<SemanticTrial>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    latte_agent_core::code2book::semantic_trial(
+    latte_agent_core::code2book::focused_trial(
         &state.backend.cwd, &state.backend.resolver, &id, &input.key, &input.model,
+        input.focus.as_deref().unwrap_or("general"),
     ).await.map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 

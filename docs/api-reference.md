@@ -840,7 +840,7 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 ### `POST /api/books/<id>/semantic-trial`
 
-用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。只接受篇目键和模型名。返回 `book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
+用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。可选字段 `focus` 指定一项检查，省略时为 `general`。可选值还有 `actor`、`terms`、`scope`、`spoiler`、`analogy`。未知项会在调用模型前被拒绝。返回 `focus`、`book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
 
 ### `POST /api/tasks/import`
 

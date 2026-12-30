@@ -53,7 +53,7 @@ pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
 mod semantic;
-pub use semantic::semantic_trial;
+pub use semantic::{focused_trial, semantic_trial};
 pub(crate) use consistency::scan_summary;
 pub(crate) use iteration::{alignment::EditorialProposal, proposal::GapResult};
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};

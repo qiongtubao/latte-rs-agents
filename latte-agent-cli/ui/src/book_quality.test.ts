@@ -5,6 +5,12 @@ import { evaluateCopy, type Copy } from "./book_quality";
 // human inspection", not "factually wrong". Never feed these to the writer.
 const clean: Copy = { title: "从缓存申请内存", question: "第一次没拿到指针，就能断定缓存空了吗？", goal: "能区分尝试失败和缓存为空" };
 const cases: [string, Partial<Copy>, string[]][] = [
+  ["无感受主体", { question: "线程退出时，会感到困惑吗？" }, ["actor"]],
+  ["明确读者", { question: "线程退出时，用户会感到困惑吗？" }, []],
+  ["状态变化", { question: "函数会感知到数据变化吗？" }, []],
+  ["参数改名", { question: "函数收到编号和队列后，这些参数传给谁？", goal: "能判断拿到地址与长度后，参数传给谁" }, ["arguments"]],
+  ["缩写换序", { question: "函数收到编号和队列后，这些参数传给谁？", goal: "能判断拿到队列与用户编号后，参数传给谁" }, []],
+  ["同一参数", { question: "函数收到编号后，参数传给谁？", goal: "能判断收到用户编号后，参数传给谁" }, []],
   ["历史标题", { title: "第一次取缓存值，先比指针位置与 low-water 标记" }, ["term"]],
   ["历史分支", { title: "低水位检查没提前返回后，怎么分出成败？" }, ["jargon"]],
   ["历史返工", { question: "不相等比较不成立时，*success 和返回值由哪里交回？" }, ["code", "negation"]],
@@ -56,5 +62,5 @@ it("整本书逐篇对照固定标注，报告漏报、误报和可复核的篇�
   console.info("jemalloc 24", JSON.stringify({ hit, miss, extra }));
   expect(jemalloc).toHaveLength(24);
   expect(extra).toEqual([]);
-  expect(hit).toEqual(expect.arrayContaining([2, 4, 18, 22, 23, 6, 7, 8, 10, 19, 20, 21]));
+  expect(miss).toEqual([]);
 });

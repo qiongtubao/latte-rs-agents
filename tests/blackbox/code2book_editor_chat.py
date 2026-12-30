@@ -18,7 +18,12 @@ class Editor(Writer):
             assert [m["role"] for m in self.server.messages] == ["system", "user"]
             content = self.server.messages[-1]["content"]
             card = json.loads(content if isinstance(content, str) else content[0]["text"])
-            assert set(card) == {"title", "question", "goal"} and "lib.c" not in prompt
+            if "只检查标题是否直接给出" in prompt:
+                assert set(card) == {"title", "question"}
+                return dict(label="revise", field="title", quote=card["title"],
+                            reading="我想知道数字会传给谁", reason="没有提前作答，因此不构成障碍。")
+            fields = {"question"} if "只检查正文问题中谁做什么" in prompt else {"title", "question", "goal"}
+            assert set(card) == fields and "lib.c" not in prompt
             return dict(label="unsure", field="question", quote=card["question"],
                         reading="我想知道数字会传给谁", reason="不知道入口在这里指谁")
         if "从一次真实操作中提炼读者" in prompt:
@@ -204,6 +209,15 @@ int serve(int x) { return route(x, &recover); }
                        dict(os.environ, LATTE_HOME=str(home)),
                        f"/book-read {path.parent.name} lesson-1 deepseek-v4-flash")
     assert '"label":"unsure"' in result and path.read_bytes() == before, result[-1800:]
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/book-read {path.parent.name} lesson-1 deepseek-v4-flash actor")
+    assert '"focus":"actor"' in result and '"label":"unsure"' in result and path.read_bytes() == before
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/book-read {path.parent.name} lesson-1 deepseek-v4-flash spoiler")
+    assert '"label":"unsure"' in result and "标签 revise 与结语矛盾" in result and "因此不构成障碍" in result
+
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)),
                        f"/code2book --review {path.parent.name} lesson-2,lesson-3 --auto-gap")

@@ -28,7 +28,7 @@ it("试读按篇停止，按模型恢复，拒绝错引且不覆盖旧结论", a
     stop.click();
     await vi.waitFor(() => expect(view.textContent).toContain("已停止"));
     expect(request).toHaveBeenCalledTimes(3);
-    expect(request).toHaveBeenLastCalledWith("POST", "/api/books/" + book + "/semantic-trial", {key:"a",model:"reader"});
+    expect(request).toHaveBeenLastCalledWith("POST", "/api/books/" + book + "/semantic-trial", {key:"a",model:"reader",focus:"general"});
     choose("other");
     expect(view.querySelector("article")).toBeNull();
     choose("reader");
@@ -45,5 +45,23 @@ it("试读按篇停止，按模型恢复，拒绝错引且不覆盖旧结论", a
     expect(view.textContent).toContain("此前判断　无法判断");
     view.querySelector<HTMLButtonElement>("article button")!.click();
     expect(refer).toHaveBeenLastCalledWith("a", "试读结论有分歧。正文问题「取出」缺少缓存的状态");
+    const check = view.querySelector<HTMLSelectElement>('[aria-label="选择审核项"]')!;
+    function switchCheck(name: string) { check.value = name; check.dispatchEvent(new Event("change")); }
+    switchCheck("terms");
+    expect(view.querySelector("article")).toBeNull();
+    request.mockResolvedValueOnce({ ...report, focus: "terms" });
+    one.click();
+    await vi.waitFor(() => expect(view.textContent).toContain("不匹配"));
+    request.mockResolvedValueOnce({ ...report, focus: "actor" });
+    switchCheck("actor");
+    one.click();
+    expect(check.disabled).toBe(true);
+    await vi.waitFor(() => expect(view.textContent).toContain("【主语与动作】"));
+    view.querySelector<HTMLButtonElement>("article button")!.click();
+    expect(refer).toHaveBeenLastCalledWith("a", "【主语与动作】正文问题「取出」缺少缓存的状态");
+    switchCheck("general");
+    expect(view.textContent).toContain("结论有分歧 1");
+    switchCheck("actor");
+    expect(view.textContent).toContain("结论有分歧 0");
   } finally { request.mockRestore(); view.remove(); localStorage.clear(); }
 });
