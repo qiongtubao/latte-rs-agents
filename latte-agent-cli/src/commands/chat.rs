@@ -3452,6 +3452,9 @@ fn print_help() {
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\
          /book-write --polish <suggestion-id> <id>/<chapter>/<article> Revise one selected field\n\
+         /book-write --history <id>/<chapter>/<article> List archived editions\n\
+         /book-write --show <version> <id>/<chapter>/<article> Preview an archived edition\n\
+         /book-write --restore <version> <id>/<chapter>/<article> Restore a validated edition\n\
          /book-write --impact <id> Compare pinned sources with HEAD without writing\n\
          /book-write --incremental <id> Recheck articles in book order\n\
          /book-export <id>/<chapter>/<article> html  Preview one reviewed article\n\

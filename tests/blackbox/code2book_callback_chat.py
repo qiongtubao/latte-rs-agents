@@ -1,4 +1,5 @@
 """Run after cargo build -p latte-agent-cli. No remote model or user book required."""
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +35,14 @@ class Writer(BaseHTTPRequestHandler):
             if isinstance(text, list):
                 text = "".join(chunk.get("text", "") for chunk in text)
             pair, _ = json.JSONDecoder().raw_decode(text.split("VERDICT: PASS\n", 1)[1])
+            if pair["field"] == "whole_article":
+                assert all(ANSWER in pair[k] and "小结与自检" in pair[k] for k in ("A", "B"))
+                assert all("_approval" not in pair[k] for k in ("A", "B"))
+                win = "A" if NEW_OPENING in pair["A"] else "B"
+                return dict(pair_id=pair["pair_id"], accuracy="Tie", concision="Tie", redundant_quote="", teaching="Tie",
+                            clarity=win if self.server.choice == "better" else "Tie",
+                            quote_a=pair["A"].splitlines()[1], quote_b=pair["B"].splitlines()[1],
+                            reason="开头明确了返回值由谁接收。")
             assert pair["field"] == "introduction" and "introduction" not in pair["context"]
             assert "suggestion" not in pair and "candidate" not in pair
             winner = "A" if pair["A"] == NEW_OPENING else "B"
@@ -41,6 +50,7 @@ class Writer(BaseHTTPRequestHandler):
             loser = "B" if winner == "A" else "A"
             return dict(pair_id=pair["pair_id"], quote_a=pair["A"], quote_b=pair["B"],
                         accuracy="Tie", clarity="Tie" if self.server.choice == "tie" else winner,
+                        redundant_quote=pair[winner] if self.server.choice == "worse" else "",
                         concision=loser if self.server.choice == "worse" else "Tie",
                         teaching="Tie", reason="提问明确了调用方拿到的值是整数。")
         if "只修订待修字段" in prompt:
@@ -89,7 +99,7 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
-            return dict(introduction="调用 alloc() 时会得到多少？", recap=ANSWER)
+            return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？", recap=ANSWER)
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
                     self_check="再次调用会发生变化吗？", answer="仍然得到相同的整数六十四。")
@@ -195,6 +205,44 @@ def run(tmp, server):
             assert original == [f.read_bytes() for f in files]
     assert server.comparisons == 3
 
+    def write(args, fail=False):
+        return call_chat(ROOT / "target/debug/latte-agent", cwd, models, env,
+                         f"/book-write {args} book/ch/three", expect_failure=fail)
+
+    history = dest / "history/ch/three"
+    version, = history.glob("*.json")
+    assert version.stem in write("--history")
+    write("--show " + version.stem)
+    assert (pages / f"three.version-{version.stem}.md").read_bytes() == original[2]
+    edited = [f.read_bytes() for f in files]
+    assert edited != original
+    snapshot = version.read_bytes()
+    version.write_bytes(snapshot + b" ")
+    assert "历史版本内容已变化" in write("--restore " + version.stem, True)
+    version.write_bytes(snapshot)
+    stale = json.loads(snapshot)
+    stale["receipt"] = json.dumps(dict(json.loads(stale["receipt"]), _write_inputs="obsolete"))
+    raw = json.dumps(stale).encode()
+    obsolete = history / (hashlib.sha256(raw).hexdigest() + ".json")
+    obsolete.write_bytes(raw)
+    assert "不能直接恢复" in write("--restore " + obsolete.stem, True)
+    obsolete.unlink()
+    assert [f.read_bytes() for f in files] == edited
+    files[2].write_bytes(b"manual")
+    assert "页面已被修改" in write("--restore " + version.stem, True)
+    assert files[2].read_bytes() == b"manual"
+    files[2].write_bytes(edited[2])
+    assert "已恢复历史稿" in write("--restore " + version.stem)
+    assert [f.read_bytes() for f in files] == original
+    assert len(list(history.glob("*.json"))) == 2
+    server.choice = "tie"
+    assert "已保留原稿" in write("--force")
+    assert [f.read_bytes() for f in files] == original
+    server.choice = "better"
+    assert "整篇重写改善了清晰度" in write("--force")
+    assert NEW_OPENING in files[2].read_text()
+    assert server.comparisons == 5
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Writer) as server:
@@ -203,4 +251,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: question triage, blind reader isolation, quote checks, callback, both formats and polish retention")
+    print("PASS: question triage, blind reader isolation, quote checks, callback, both formats polish, rewrite selection and history restore")

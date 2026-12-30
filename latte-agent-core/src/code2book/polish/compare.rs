@@ -1,5 +1,5 @@
-//! A passed source review establishes eligibility, not improvement. Only
-//! compare the selected field, with the old/new labels withheld.
+//! A passed source review establishes eligibility, not improvement. Compare
+//! the selected field or full text with old/new labels withheld.
 use super::*;
 
 pub(in crate::code2book) struct Pair {
@@ -22,6 +22,8 @@ struct Report {
     accuracy: Side,
     clarity: Side,
     concision: Side,
+    #[serde(default)]
+    redundant_quote: String,
     teaching: Side,
     quote_a: String,
     quote_b: String,
@@ -81,6 +83,46 @@ pub(in crate::code2book) fn pair(
     })
 }
 
+// Present the complete teaching text in reading order. Raw receipts, hidden
+// triage decisions and publication metadata must not identify the incumbent.
+fn reading(m: &Material, d: &Draft) -> String {
+    let mut text = String::new();
+    for (heading, paragraphs) in article_blocks::published_sections(d, m) {
+        let _ = writeln!(text, "{heading}");
+        for p in paragraphs {
+            let _ = writeln!(text, "{}", p.text);
+        }
+    }
+    for (line, note) in &d.notes {
+        let _ = writeln!(text, "L{line} {note}");
+    }
+    text
+}
+
+pub(in crate::code2book) fn article(
+    m: &Material,
+    before: &Draft,
+    after: &Draft,
+    base: &str,
+) -> Result<Pair, String> {
+    let old = reading(m, before);
+    let new = reading(m, after);
+    let (a, b, candidate) =
+        if publication::sha256(new.as_bytes()) < publication::sha256(old.as_bytes()) {
+            (new, old, Side::A)
+        } else {
+            (old, new, Side::B)
+        };
+    let hash = publication::sha256(compact(&("article-pair-v1", base, after, &a, &b))?.as_bytes());
+    let source = (m.code.iter().map(String::len).sum::<usize>() <= 4096).then_some(&m.code);
+    Ok(Pair {
+        candidate,
+        view: json!({"field":"whole_article","pair_id":&hash[..20],
+        "question":m.question,"A":a,"B":b,"source":source,
+        "diagram":calculation_steps::diagram::brief(m)}),
+    })
+}
+
 fn repeated(text: &str) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut duplicates = BTreeSet::new();
@@ -97,6 +139,9 @@ impl Pair {
     // The publication path must never depend on the presence of a new
     // workflow step in a custom or resumed workflow. Missing means keep.
     pub(in crate::code2book) fn decide(&self, raw: Option<&str>) -> Result<String, String> {
+        if self.view["A"] == self.view["B"] {
+            return Err("读者可见内容未变".into());
+        }
         let r: Report = decode(raw.ok_or("没有独立对比结果")?).map_err(|_| "对比结果不完整")?;
         if self.view["pair_id"] != r.pair_id {
             return Err("对比记录与本次修订不匹配".into());
@@ -114,6 +159,15 @@ impl Pair {
             || r.reason.chars().any(char::is_control)
         {
             return Err("没有具体指出两个版本的差别".into());
+        }
+        let cut = r.redundant_quote.trim();
+        let supported = match r.concision {
+            Side::A => b.contains(cut) && !a.contains(cut),
+            Side::B => a.contains(cut) && !b.contains(cut),
+            Side::Tie | Side::Unsure => cut.is_empty(),
+        };
+        if !supported || cut.chars().count() > 180 {
+            return Err("简洁性判定与可删原文不符".into());
         }
         let (old, new) = if self.candidate == Side::A {
             (b, a)
@@ -161,7 +215,17 @@ mod tests {
         let policy = article_policy_steps(&wf);
         let step = wf.steps.iter().find(|step| step.id == "compare").unwrap();
         assert!(!step.is_enabled("--force book/ch/article", "").0);
-        assert!(step.is_enabled("--polish suggestion book/ch/article", "").0);
+        assert!(
+            step.is_enabled(
+                "--polish suggestion book/ch/article",
+                r#"{"pair_id":"test"}"#
+            )
+            .0
+        );
+        assert!(
+            step.is_enabled("--force book/ch/article", r#"{"pair_id":"test"}"#)
+                .0
+        );
         wf.steps.retain(|step| step.id != "compare");
         assert_eq!(policy, format!("{:?}", wf.steps));
         wf.steps
@@ -186,6 +250,13 @@ mod tests {
         let decide = |v: &Value| p.decide(Some(&v.to_string()));
         assert_eq!(decide(&good).unwrap(), "清晰度");
         assert!(p.decide(None).is_err());
+        let mut shorter = good.clone();
+        shorter["concision"] = good["clarity"].clone();
+        assert!(decide(&shorter).unwrap_err().contains("可删原文"));
+        shorter["redundant_quote"] = json!(new.explanation);
+        assert!(decide(&shorter).unwrap_err().contains("可删原文"));
+        shorter["redundant_quote"] = json!(old.explanation);
+        assert_eq!(decide(&shorter).unwrap(), "清晰度、简洁性");
         for (key, value) in [
             ("clarity", "Tie"),
             ("teaching", "Unsure"),

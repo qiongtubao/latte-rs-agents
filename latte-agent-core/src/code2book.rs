@@ -6374,6 +6374,7 @@ fn article_ownership_is_shared_by_force_board_and_normal_runs() {
 }
 
 fn article_ref(topic: &str) -> Result<(&str, &str, &str), String> {
+    let topic = publication::history::request(topic).map(|(_, r)| r).unwrap_or(topic);
     let topic = polish::selection(topic)
         .map(|(_, reference)| reference)
         .unwrap_or_else(|| topic.trim().strip_prefix("--force ").unwrap_or(topic));
@@ -7184,7 +7185,7 @@ fn prepare_article(
 fn article_policy_steps(workflow: &crate::workflow::WorkflowDef) -> String {
     let steps: Vec<_> = workflow.steps.iter().filter(|s| {
         !(s.id == "compare" && s.output_key.as_deref() == Some("polish_comparison")
-            && s.when_any == ["--polish"])
+            && (s.when_any == ["--polish"] || s.when_any == [r#""pair_id":"#]))
     }).collect();
     format!("{steps:?}")
 }
@@ -7684,6 +7685,12 @@ pub(crate) async fn execute(
             if !matches!(action, Action::CheckArticle) {
                 publication::recover(cwd, id, &book)?;
             }
+            if let Some((request, raw)) = publication::history::request(topic) {
+                if !matches!(action, Action::LoadArticle) || raw != reference {
+                    return Err("历史命令需要单独的文章引用".into());
+                }
+                return publication::history::execute(cwd, &book, &reference, request, workflow);
+            }
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
             let polish_base = if polish::selection(topic).is_some() {
                 let (_, before) = publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)?
@@ -7739,27 +7746,31 @@ pub(crate) async fn execute(
                 polish::check_selected(&material, before, &draft, field, suggestion)?;
             }
             let checked = article_contract::check_submission(&draft, &material);
-            if matches!(action, Action::CheckArticle) {
-                return Ok(match (checked, &polish_base) {
-                    (Ok(()), Some((before, field, _))) => {
-                        let pair = polish::compare::pair(&material, before, &draft, field, base)?;
-                        format!("VERDICT: PASS\n{}", compact(&pair.view)?)
-                    }
-                    (Ok(()), None) => verdict(Ok(())),
-                    (Err(issue), _) => issue.rejection(),
-                });
+            if let Err(issue) = checked {
+                return if matches!(action, Action::CheckArticle) { Ok(issue.rejection()) } else { Err(issue.reason()) };
             }
-            checked.map_err(|issue| issue.reason())?;
+            let pair = if let Some((before, field, _)) = &polish_base {
+                Some((format!("润色 {field}"), polish::compare::pair(&material, before, &draft, field, base)?))
+            } else if topic.trim().starts_with("--force ") && base != "absent" {
+                publication::reusable_draft(cwd, id, &book, chapter, article, &material, &inputs, None)?
+                    .map(|(_, before)| polish::compare::article(&material, &before, &draft, base)
+                        .map(|pair| ("整篇重写".to_owned(), pair))).transpose()?
+            } else { None };
+            if matches!(action, Action::CheckArticle) {
+                return match pair {
+                    Some((_, pair)) if pair.view["A"] != pair.view["B"] => Ok(format!("VERDICT: PASS\n{}", compact(&pair.view)?)),
+                    _ => Ok(verdict(Ok(()))),
+                };
+            }
             let reviewed = publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
             let mut comparison = String::new();
-            if let Some((before, field, _)) = &polish_base {
+            if let Some((name, pair)) = pair {
                 if publication::article_base(cwd, id, chapter, article)? != base {
                     return Err(publication::STALE_ARTICLE.into());
                 }
-                let pair = polish::compare::pair(&material, before, &draft, field, base)?;
                 match pair.decide(vars.get("polish_comparison").map(String::as_str)) {
-                    Ok(gains) => comparison = format!("\n润色 {field} 改善了{gains}，其余维度未退步。"),
-                    Err(reason) => return Ok(format!("BOOK_ARTICLE: {md_path}\n润色 {field} 未采用，{reason}。已保留原稿《{}》· [{md_path}]({md_path})",material.title)),
+                    Ok(gains) => comparison = format!("\n{name}改善了{gains}，其余维度未退步。"),
+                    Err(reason) => return Ok(format!("BOOK_ARTICLE: {md_path}\n{name}未采用，{reason}。已保留原稿《{}》· [{md_path}]({md_path})",material.title)),
                 }
             }
             let mut blocks = workflow.steps.iter()

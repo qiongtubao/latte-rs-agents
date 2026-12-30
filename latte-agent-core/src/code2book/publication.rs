@@ -34,9 +34,13 @@ pub(super) async fn lock_for_run(cwd: &Path, id: &str, ctx: &WorkflowRunContext)
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<String>,
     topic: String,
     receipt: Value,
 }
+
+pub(super) mod history;
 
 fn journal(id: &str) -> String {
     format!(".latte/code2book/{id}/pending-publication.json")
@@ -535,6 +539,7 @@ pub(super) fn reuse(
         return Ok(false);
     };
     let pending = Pending {
+        restore: None,
         topic: format!("{id}/{chapter}/{article}"),
         receipt,
     };
@@ -622,6 +627,7 @@ pub(super) fn publish(
         return Err(STALE_ARTICLE.into());
     }
     let pending = Pending {
+        restore: None,
         topic: format!("{id}/{chapter}/{article}"),
         receipt,
     };
@@ -753,13 +759,12 @@ fn commit(
     }
     pages.extend(indexes);
     let manifest = guard_pages(cwd, id, &pages, Some(book))?;
-    pages.insert(
-        0,
-        (
-            published_draft(id, chapter, article),
-            encode(&pending.receipt)?,
-        ),
-    );
+    let receipt = encode(&pending.receipt)?;
+    history::archive(cwd, &pending.topic, &receipt)?;
+    if let Some(version) = &pending.restore {
+        pages.push(history::advice(cwd, pending, version)?);
+    }
+    pages.insert(0, (published_draft(id, chapter, article), receipt));
     pages.push(manifest);
     // Keep unchanged pages and approval receipts stable on incremental runs.
     // Check ancestors before reading so a symlink cannot bypass staging.
@@ -1557,7 +1562,7 @@ mod tests {
         let mut damaged = receipt.clone();
         damaged.as_object_mut().unwrap().remove("_review_seal");
         assert!(check_seal(cwd, "book", &book, "first", &damaged).is_err());
-        let pending = Pending { topic: topic.into(), receipt };
+        let pending = Pending { restore: None, topic: topic.into(), receipt };
         atomic_write(cwd, &journal("book"), &encode(&pending).unwrap()).unwrap();
         recover(cwd, "book", &book).unwrap();
         assert!(!cwd.join(journal("book")).exists());
@@ -1628,6 +1633,7 @@ mod tests {
         saved["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
         let marker = journal("book");
         let pending = Pending {
+            restore: None,
             topic: topic.into(),
             receipt: saved,
         };
