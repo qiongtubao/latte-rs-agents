@@ -66,6 +66,7 @@ const ARTICLE_FIELDS: &[&str] = &[
     "coverage.contrast.observe",
     "coverage.contrast.case_id",
     "coverage.contrast.expected",
+    "reader.goal",
 ];
 
 // Use stable article keys rather than positional JSON paths. Layout changes
@@ -1389,8 +1390,11 @@ impl ReviewRound {
         let local_observation = self.scope.setup_owners.contains_key(key)
             && !self.fixed.contains(&format!("{prefix}coverage.observe"));
         let has_case = self.case_articles.contains(key);
+        let align = self.align_topic;
         ARTICLE_FIELDS.iter().copied().enumerate().filter_map(move |(index, field)| {
-            if (!global && matches!(field, "after" | "write_after"))
+            if (field == "reader.goal" && !align)
+                || (align && !matches!(field, "title" | "question" | "reader.goal"))
+                || (!global && matches!(field, "after" | "write_after"))
                 || (pinned_stages && field == "coverage.stages")
                 || (fixed && field.starts_with("coverage.")
                     && !(local_observation && field == "coverage.observe"))
@@ -2226,6 +2230,27 @@ mod tests {
         let raw = revise(vec![real]);
         assert!(!round.needs_fresh_verdict(&raw));
         assert!(round.compile_decision(&raw).is_ok());
+    }
+
+    #[test]
+    fn alignment_repairs_only_selected_copy_and_never_grants_experiment_edits() {
+        let mut outline = draft();
+        let a = &mut outline["parts"][0]["chapters"][0]["articles"][0];
+        a["reader"] = json!({"from":"base","goal":"能判断去向"});
+        a["coverage"] = json!({"stages":["state"],"condition":"给定条件","observe":"观测结果"});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let edit = |slot| json!({"decision":"revise","changes":[{"slot":slot,"reason":"核对返回值"}]}).to_string();
+        assert!(round.compile_decision(&edit("goal")).is_err());
+        round.align_topic = true;
+        round.review_focus = Some((BTreeSet::from(["page-1".into()]), String::new()));
+        assert!(round.compile_decision(&edit("title")).is_err());
+        round.review_focus = Some((BTreeSet::from(["page-0".into()]), String::new()));
+        for slot in ["title", "question", "goal", "condition", "observe", "source", "reader.from"] {
+            assert_eq!(round.compile_decision(&edit(slot)).is_ok(), matches!(slot, "title" | "question" | "goal"), "{slot}");
+        }
+        assert!(round.compile_decision(r#"{"decision":"blocked","reason":"缺少依据"}"#).is_err());
     }
 
     #[test]

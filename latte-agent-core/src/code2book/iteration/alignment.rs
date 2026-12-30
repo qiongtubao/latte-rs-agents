@@ -196,25 +196,10 @@ impl EditorialProposal {
                         question,
                         goal,
                     } => {
-                        if [&title, &question, &goal].iter().any(|s| {
-                            !content(s) || s.trim() != s.as_str() || s.chars().any(char::is_control)
-                        }) {
-                            return Err("标题、问题和目标须为单行中文".into());
-                        }
                         let topic = a["topic"]["question"].as_str().ok_or("缺少阅读主题")?;
-                        check_scope(topic, [&title, &question, &goal])?;
-                        records::editorial::check_title(key, &title)?;
-                        if records::editorial::reader_question(&question, "正文问题", 60)?
-                            != question
-                        {
-                            return Err("正文问题须为单个完整问句".into());
-                        }
                         let mut reader: ReaderStep = decode(&compact(&a["reader"])?)?;
                         reader.goal = goal;
-                        reader.validate(key, |_| true)?;
-                        if reader.goal.contains('_') {
-                            return Err("学习目标不能包含内部标识符".into());
-                        }
+                        validate_copy(key, topic, &title, &question, &reader)?;
                         a["title"] = json!(title);
                         a["question"] = json!(question);
                         a["reader"]["goal"] = json!(reader.goal);
@@ -251,11 +236,21 @@ fn rejects_scope_expansion_and_preserves_original_on_missing_evidence() {
         ("goal", "读取 foo_bar"),
         ("question", "问什么？还有呢？"),
         ("title", "foo_bar"),
+        ("title", "什么情况下申请会被转交待定"),
     ] {
         let mut bad = copy.clone();
         bad[field] = json!(value);
         assert!(proposal.apply(&bad.to_string()).is_err(), "{field}");
     }
+    let mut leaked = copy.clone();
+    leaked["question"] = json!("看 je_malloc 函数体，最后返回的是哪一次调用的结果？");
+    leaked["goal"] = json!("能判断何时转交 fallback_alloc");
+    let error = proposal.apply(&leaked.to_string()).err().unwrap();
+    assert!(
+        error.contains("正文问题")
+            && error.contains("je_malloc")
+            && error.contains("fallback_alloc")
+    );
     let GapResult::Unchanged(msg) = proposal.apply(r#"{"missing":"没有给出返回值"}"#).unwrap()
     else {
         panic!()
@@ -265,6 +260,52 @@ fn rejects_scope_expansion_and_preserves_original_on_missing_evidence() {
         proposal.apply(&copy.to_string()),
         Ok(GapResult::Draft(_))
     ));
+}
+
+pub(in crate::code2book) fn validate_copy(
+    key: &str,
+    topic: &str,
+    title: &str,
+    question: &str,
+    reader: &ReaderStep,
+) -> Result<(), String> {
+    let fields = [title, question, reader.goal.as_str()];
+    if fields.iter().any(|s| {
+        !content(s)
+            || s.trim() != *s
+            || s.chars().any(char::is_control)
+            || s.trim_end_matches(['？', '。', '?']).ends_with("待定")
+    }) {
+        return Err("标题、问题和目标须为单行中文，不得保留待定占位符".into());
+    }
+    let mut invalid = Vec::new();
+    for (field, text) in ["标题", "正文问题", "学习目标"].into_iter().zip(fields) {
+        for name in planning::tokens(text)
+            .into_iter()
+            .filter(|token| token.contains('_') && token.chars().any(|c| c.is_ascii_alphabetic()))
+        {
+            invalid.push(format!("{field}含内部标识符「{name}」"));
+        }
+    }
+    if reader.goal.chars().count() > 32 {
+        invalid.push("学习目标超过32字".into());
+    }
+    if !invalid.is_empty() {
+        return Err(format!(
+            "{}。请用读者熟悉的中文描述操作，重新提交完整模板的所有字段。",
+            invalid.join("，")
+        ));
+    }
+    check_scope(topic, fields)?;
+    records::editorial::check_title(key, title)?;
+    if records::editorial::reader_question(question, "正文问题", 60)? != question {
+        return Err("正文问题须为单个完整问句".into());
+    }
+    reader.validate(key, |_| true)?;
+    if reader.goal.contains('_') {
+        return Err("学习目标不能包含内部标识符".into());
+    }
+    Ok(())
 }
 
 // A question about a mechanism must not silently become a request for a

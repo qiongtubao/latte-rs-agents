@@ -6,6 +6,7 @@ pub(super) fn prose_slot(field: &str) -> Option<&'static str> {
     Some(match field {
         "title" => "title",
         "question" => "question",
+        "reader.goal" => "goal",
         "coverage.condition" => "condition",
         "coverage.observe" => "observe",
         "coverage.contrast.condition" => "contrast_condition",
@@ -190,6 +191,7 @@ impl OutlineReview {
                 path,
                 "title"
                     | "question"
+                    | "reader.goal"
                     | "coverage.stages"
                     | "coverage.condition"
                     | "coverage.observe"
@@ -317,7 +319,7 @@ impl ProseBatch {
                 "仅提交这一个扁平 JSON 对象，填齐所有键，删除额外字段，不要使用点路径或嵌套对象。模板 {}",
                 slot_template(&self.slots)
             );
-            let nested = fields.get("coverage").is_some();
+            let nested = fields.get("coverage").is_some() || fields.get("reader").is_some();
             let mut row = self.template["articles"][0].clone();
             let mut accepted = if nested { row.clone() } else { json!({}) };
             if nested {
@@ -427,7 +429,13 @@ impl ProseBatch {
             inventory,
             evidence,
             &self.deferred,
-        )?;
+        ).map_err(|error| {
+            if self.slots.len() > 1 && self.slots.keys().all(|slot| matches!(*slot, "title" | "question" | "goal")) {
+                format!("{error} 请同时返回全部指定字段，不得只提交一项。模板 {}", slot_template(&self.slots))
+            } else {
+                error
+            }
+        })?;
         Ok(rows)
     }
 }

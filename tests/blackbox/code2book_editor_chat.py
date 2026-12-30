@@ -63,8 +63,24 @@ class Editor(Writer):
                     return dict(missing="缺少依据")
             assert "int serve(" not in prompt
             self.server.aligned += 1
-            return dict(title="负数取反后会得到什么", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
+            goal = "能判断负数取反后的符号" if self.server.aligned == 1 else "能判断取反后是否得到零"
+            return dict(title="负数取反后会得到什么", question="负三取反后得到什么数？", goal=goal)
+        if "只修订点名的目录文案" in prompt:
+            assert json.dumps('模板 {"goal":"修订后的文字"}', ensure_ascii=False)[1:-1] in prompt
+            assert "函数可以作为参数吗？" not in prompt
+            assert "return -x;" in prompt and "核验标记583" in prompt
+            self.server.copy_repairs += 1
+            return dict(goal="能判断负数取反后的符号")
+        if "逐项核销本篇的历史问题" in prompt:
+            assert "核验标记583" in prompt
+            self.server.copy_checks += 1
+            return dict(decision="pass", reason="已核对当前目标", checks=[
+                dict(id=1, evidence="负三取反后得到正三，目标能由返回值核对。")])
         if "独立审查一篇文章的标题" in prompt:
+            assert "核验标记583" not in prompt
+            if "能判断取反后是否得到零" in prompt:
+                return dict(decision="revise", changes=[
+                    dict(slot="goal", reason="核验标记583，负三取反得到正三，目标应聚焦结果的符号。")])
             assert ("能判断负数取反后的符号" in prompt and "return -x;" in prompt
                     or "能判断负数是否交给备用函数" in prompt and "return fallback(x);" in prompt)
             text = self.server.messages[-1]["content"]
@@ -167,6 +183,7 @@ int serve(int x) { return route(x, &recover); }
 
     # Reversed input still follows reading order. A late missing answer must
     # never publish or review an incomplete proposal.
+    server.copy_repairs = server.copy_checks = 0
     for server.stop_batch in (True, False):
         server.aligned = server.alignment_reviews = 0
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
@@ -179,6 +196,7 @@ int serve(int x) { return route(x, &recover); }
             assert not added and not server.alignment_reviews, result[-1800:]
             assert f"plan-workflow:code2book_plan:{path.parent.name}-" in result
         else:
+            assert server.copy_repairs == server.copy_checks == 1, result[-1800:]
             assert server.alignment_reviews == 2, result[-1800:]
             combined, = added
             first = chapters[1]["articles"][0]
