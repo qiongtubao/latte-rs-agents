@@ -1,6 +1,7 @@
 //! Compact, source-derived review units. The model may flag a claim but
 //! cannot name an editable field, supply a replacement or approve the draft.
 use super::*;
+pub(crate) mod reuse;
 
 const TARGETS: [(&str, &str); 3] = [
     ("arguments", "example_reason"),
@@ -77,6 +78,13 @@ struct Check {
     why: String,
 }
 
+fn valid_check(point: &Value, quote: &str, explanation: &str) -> bool {
+    (4..=160).contains(&quote.chars().count())
+        && (4..=180).contains(&explanation.chars().count())
+        && !explanation.chars().any(char::is_control)
+        && point["text"].as_str().is_some_and(|text| text.matches(quote).count() == 1)
+}
+
 fn verify(input: &Value, raw: &str) -> Value {
     let Ok(report) = decode::<Report>(raw) else {
         return json!({"status":"incomplete"});
@@ -91,15 +99,11 @@ fn verify(input: &Value, raw: &str) -> Value {
             .zip([report.arguments, report.dispatch, report.result])
     {
         let quote = verdict.quote.trim();
-        let text = input["points"][id]["text"].as_str().unwrap_or_default();
         let explanation = verdict.why.trim();
         let valid = matches!(
             verdict.status.as_str(),
             "supported" | "conflict" | "uncertain"
-        ) && (4..=160).contains(&quote.chars().count())
-            && (4..=180).contains(&explanation.chars().count())
-            && !explanation.chars().any(char::is_control)
-            && text.matches(quote).count() == 1;
+        ) && valid_check(&input["points"][id], quote, explanation);
         checks[id] = if valid {
             json!({"field":field,"status":verdict.status,"quote":quote,"why":explanation})
         } else {
@@ -216,7 +220,7 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn fixture() -> (Material, Draft) {
+    pub(in crate::code2book) fn fixture() -> (Material, Draft) {
         let vars = article_repair::tests::fixture();
         let mut m: Material = decode(&vars["material"]).unwrap();
         let mut d: Draft = decode(&vars["article_draft"]).unwrap();

@@ -16430,6 +16430,37 @@ async fn run_workflow_serial(
                     continue;
                 }
             }
+            use crate::code2book::points::reuse::{self, Plan as Observation};
+            let observation = if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                && matches!(step.id.as_str(), "reader" | "points")
+            {
+                reuse::prepare(&ctx.cwd, topic, step, &vars).await
+            } else { None };
+            let step = match &observation {
+                Some(Observation::Complete(output)) => {
+                    let key = step.output_key.as_ref().unwrap();
+                    if let Some(schema) = &step.output_contract.schema {
+                        if let Err(error) = submission::verify(schema, output) {
+                            return WfOutcome::step_failed(&step.id, error);
+                        }
+                    }
+                    save_progress!(ckpt.record_step(&step.id, Some(key), output));
+                    vars.insert(key.clone(), output.clone());
+                    keyed.insert(key.clone(), output.clone());
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: format!("已复用{}记录，审核输入未变，继续复审受影响的内容", if step.id == "reader" { "盲读" } else { "三个知识点的审核" }),
+                    });
+                    idx += 1;
+                    continue;
+                }
+                Some(Observation::Partial {step, request, ..}) => {
+                    let _ = ctx.event_tx.send(ChatEvent::Status {
+                        message: format!("仅复审知识点 {}", request["points"].as_object().unwrap().keys().cloned().collect::<Vec<_>>().join("、")),
+                    });
+                    step.as_ref()
+                }
+                None => step,
+            };
             // 小白试学：引擎判定这一步不必调模型（没有要学/要改/要复查的）时直接给出产出，
             // 照常参与 loop_until 判定。
             if is_learn_novice_step(wf, step) {
@@ -17413,6 +17444,9 @@ async fn run_workflow_serial(
                     {
                         clean_prompt = numbered_prompt;
                     }
+                }
+                if let Some(Observation::Partial {prompt, ..}) = &observation {
+                    clean_prompt = prompt.clone();
                 }
                 let reader_note = match article_review::reader_context(&wf.name, step, &step_vars, &mut clean_prompt) {
                     Ok(note) => note,
@@ -18880,6 +18914,12 @@ async fn run_workflow_serial(
             // 聚合本 step 全部 speaker 的产出。单 speaker 时逐字等于原
             // 产出，所以既有 workflow 的下游输入不变。
             last_output = aggregate_step_output(&speaker_outputs);
+            if let Some(plan @ Observation::Partial {..}) = &observation {
+                last_output = match plan.merge(&last_output) {
+                    Ok(report) => report,
+                    Err(error) => return WfOutcome::step_failed(&step.id, error),
+                };
+            }
             if let Some(guard) = ledger_guard.as_mut() {
                 let slug = last_output.trim();
                 if learn_slug_ok(slug) && learn_lock.as_ref().is_none_or(|l| l.slug != slug) {

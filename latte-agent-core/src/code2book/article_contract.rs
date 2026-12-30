@@ -496,6 +496,17 @@ fn opening_error(m: &Material, d: &Draft) -> Option<String> {
     if d.introduction.matches(['？', '?']).count() > 1 {
         return Some("本篇只追踪一次调用，开场保留一个正文能回答的问题。".into());
     }
+    if call_diagram::entry_lesson(m) {
+        let trailing_answer = d.introduction.split_once(['？', '?']).is_some_and(|(_, tail)| {
+            !tail.trim_matches(|c: char| c.is_whitespace() || "”」』".contains(c)).is_empty()
+        });
+        let compact: String = d.introduction.chars().filter(|c| !c.is_whitespace() && *c != '`').collect();
+        let ambiguous = compact.contains(&format!("{}(", m.symbol))
+            && ["时传入", "时传入的"].iter().any(|prefix| compact.contains(&format!("){prefix}&{callback}")));
+        if trailing_answer || ambiguous {
+            return Some(format!("只保留一个问句，把答案留给正文。分清调用者传给 {} 的参数和它交给 {callee} 的地址。可写「{} 把 &{callback} 传给 {callee} 时，{callback} 就执行了吗？」", m.symbol, m.symbol));
+        }
+    }
     let parts = d.introduction.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     for name in parts.filter(|name| name.contains('_') && identifier(name)) {
         if ![m.symbol.as_str(), callee, callback, value].contains(&name)
@@ -818,6 +829,17 @@ mod tests {
                 "contrast":{"condition":"无缓存","observe":"重新分配"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn opening_separates_the_two_calls_and_leaves_the_answer_for_the_body() {
+        let (m, mut d) = points::tests::fixture();
+        for text in ["调用 alloc(64) 时传入 &slow，是否已经执行？", "传入 &slow 时会执行吗？它只是作为地址传给 dispatch。"] {
+            d.introduction = text.into();
+            assert!(opening_error(&m, &d).is_some());
+        }
+        d.introduction = "alloc 把 &slow 传给 dispatch 时，slow 就执行了吗？".into();
+        assert_eq!(opening_error(&m, &d), None);
     }
 
     #[test]

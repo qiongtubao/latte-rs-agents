@@ -7793,6 +7793,9 @@ pub(crate) async fn execute(
             signatures["evidence"] = policy.evidence();
             if let Some(checks) = vars.get("point_attempt").and_then(|raw| points::checked(&material, &draft, raw)) {
                 signatures["point_checks"] = checks;
+                if let Some(read) = vars.get("reader_attempt").and_then(|raw| reader::cache(&material, &draft, raw)) {
+                    signatures["reader_check"] = read;
+                }
             }
             if !reviewed.is_empty() {
                 signatures["review_sources"] = json!(reviewed);

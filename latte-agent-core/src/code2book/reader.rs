@@ -122,6 +122,23 @@ fn excerpt(m: &Material, d: &Draft) -> Value {
     page
 }
 
+// Only retain a complete blind read of a callback lesson. The digest covers
+// the actual reader view, including the diagram, question and visible prose.
+pub(in crate::code2book) fn cache(m: &Material, d: &Draft, response: &str) -> Option<Value> {
+    if !call_diagram::entry_lesson(m) { return None; }
+    let page = excerpt(m, d);
+    let result: Value = decode(response).ok()?;
+    if trace(page["diagram"].as_str()?, &result)["status"] != "matched"
+        || transfer_check(&page, &result)["status"] != "consistent"
+        || !result["questions"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    handoff(&page, response)?;
+    let digest = publication::sha256(compact(&("reader-view-v1", &page)).ok()?.as_bytes());
+    Some(json!({"page_sha256":digest,"response":response}))
+}
+
 pub(crate) fn page(material: &str, draft: &str) -> Result<Value, String> {
     Ok(excerpt(&decode(material)?, &decode(draft)?))
 }
