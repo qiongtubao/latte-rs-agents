@@ -452,8 +452,39 @@ fn repetition_error(text: &str) -> Option<&'static str> {
     None
 }
 
+fn callback_claim(m: &Material, text: &str) -> Option<String> {
+    let (_, _, callback) = local_facts::forwarded_callback(m)?;
+    let compact: String = text.chars().filter(|c| !c.is_whitespace() && *c != '`').collect();
+    if [format!("局部变量{callback}"), format!("{callback}是局部变量"),
+        format!("指针变量{callback}的地址"), format!("函数指针{callback}的地址")]
+        .iter().any(|claim| compact.contains(claim)
+            && !compact.contains(&format!("不是{claim}")) && !compact.contains(&format!("并非{claim}"))) {
+        return Some(format!("{callback} 是固定源码中定义的函数，&{callback} 取得函数本身的地址。请区分函数与指针变量。"));
+    }
+    None
+}
+
+fn opening_error(m: &Material, d: &Draft) -> Option<String> {
+    let (callee, value, callback) = local_facts::forwarded_callback(m)?;
+    if d.introduction.matches(['？', '?']).count() > 1 {
+        return Some("本篇只追踪一次调用，开场保留一个正文能回答的问题。".into());
+    }
+    let parts = d.introduction.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    for name in parts.filter(|name| name.contains('_') && identifier(name)) {
+        if ![m.symbol.as_str(), callee, callback, value].contains(&name)
+            && ![&d.explanation,&d.example_reason,&d.example_result].iter()
+                .any(|s| crate::learn_cite::contains_word(s, name)) {
+            return Some(format!("开场引出了正文没有解释的 {name}，请只问主例中的传参或返回问题。"));
+        }
+    }
+    None
+}
+
 // Use the same evidence checks for full paragraphs and sentence repairs.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(reason) = callback_claim(m, text) {
+        return Some(reason);
+    }
     if let Some(reason) = article_findings::prose_literal_conflict(m, text) {
         return Some(reason);
     }
@@ -534,6 +565,11 @@ pub(super) fn check_body_prose(
     answer: &str,
     issues: &mut article_repair::Failure,
 ) {
+    if call_diagram::entry_lesson(material) && material.callback_ctx.as_ref().is_none_or(|c| c.incoming.is_empty())
+        && explanation.chars().count() > 380
+    {
+        issues.add("explanation", "入口讲解只保留为什么传地址、谁决定调用和结果如何返回。示例已交代实参，后续条件留给后文，请压缩到 380 字以内。");
+    }
     for (field, text) in [("explanation", explanation), ("self_check", self_check), ("answer", answer)] {
         if let Some(error) = prose_error(material, text) {
             issues.add(field, error);
@@ -555,7 +591,15 @@ pub(super) fn check_body_prose(
             if let Some(error) = identifier_facts::glossary_key(material, term) {
                 issues.add(&format!("terms.{term}"), error);
             }
-            if let Some(error) = return_facts::branches::article_conflict(material, meaning)
+            if term.contains("函数指针") && graph_language(&material.source_path).ok() == Some("c") {
+                static WRONG_CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+                    regex::Regex::new(r"(?:调用(?:时)?(?:可用|写作|写成|使用|写)?|等价于)\s*`?\*\s*[a-zA-Z_]\w*\s*\(").unwrap());
+                if WRONG_CALL.is_match(meaning) {
+                    issues.add(&format!("terms.{term}"), "函数指针调用写成 fp(x) 或 (*fp)(x)，*fp(x) 会对调用结果解引用。可只讲含义。");
+                }
+            }
+            if let Some(error) = callback_claim(material, meaning)
+                .or_else(|| return_facts::branches::article_conflict(material, meaning))
                 .or_else(|| identifier_facts::conflict(material, term))
                 .or_else(|| identifier_facts::position_conflict(material, Some(term), None, meaning))
                 .or_else(|| dispatches.iter().find_map(|fact| fact.conflict(&format!("terms.{term}"), meaning)))
@@ -593,7 +637,8 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
-    return_facts::branches::article_conflict(m, note)
+    callback_claim(m, note)
+        .or_else(|| return_facts::branches::article_conflict(m, note))
         .or_else(|| identifier_facts::position_conflict(m, None, Some(line), note))
         .or_else(|| null_return::prose_conflict(m, note))
         .or_else(|| macro_evidence::conflict(m, &format!("notes.{line}"), note))
@@ -681,6 +726,9 @@ fn note_text_error(m: &Material, line: usize, note: &str) -> Option<&'static str
 // Existing offline receipts continue to use their original draft checks.
 pub(super) fn check_submission(draft: &Draft, m: &Material) -> Result<(), article_repair::Failure> {
     let mut failures = check_fields(draft, m);
+    if let Some(error) = opening_error(m, draft) {
+        failures.add("introduction", error);
+    }
     if let Err(reason) = callback::check_body(m, &draft.followups, &draft.explanation) {
         failures.add("explanation", reason);
     }
@@ -722,6 +770,29 @@ mod tests {
                 "contrast":{"condition":"无缓存","observe":"重新分配"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn callback_lesson_stays_within_the_explained_call() {
+        let mut m = material();
+        let mut draft: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        m.local_facts.insert(42, local_facts::Fact::CallbackReturn {
+            callee: "dispatch".into(), value:"size".into(), callback:"slow".into(), definition_line: 20,
+        });
+        draft.introduction = "为什么还要执行 allocate_body？".into();
+        assert!(opening_error(&m, &draft).unwrap().contains("allocate_body"));
+        draft.introduction = "调用 dispatch 时传入什么？".into();
+        assert!(opening_error(&m, &draft).is_none());
+        assert!(callback_claim(&m, "把局部变量 slow 的地址传入").is_some());
+        assert!(callback_claim(&m, "slow 是函数，不是局部变量。").is_none());
+        let check = |meaning: &str| {
+            let mut issues = article_repair::Failure::default();
+            check_body_prose(&m, &BTreeMap::from([("函数指针".into(),meaning.into())]),
+                "用传入的地址调用后备函数。","哪个参数发生变化？","只有第一个实参发生变化。",&mut issues);
+            issues.finish()
+        };
+        assert!(check("调用时可用 *fp(args) 或 fp(args)").is_err());
+        assert!(check("调用时可用 (*fp)(args) 或 fp(args)").is_ok());
     }
 
     #[test]

@@ -3454,6 +3454,7 @@ fn print_help() {
          /book-write --polish <suggestion-id> <id>/<chapter>/<article> Revise one selected field\n\
          /book-write --impact <id> Compare pinned sources with HEAD without writing\n\
          /book-write --incremental <id> Recheck articles in book order\n\
+         /book-export <id>/<chapter>/<article> html  Preview one reviewed article\n\
          /book-export <id> <md|html|both> Export reviewed articles\n\
          /wf <name> [topic]   Run a named workflow (topic required except for code2book)\n\
          /wf-runs             List resumable workflow checkpoints\n\

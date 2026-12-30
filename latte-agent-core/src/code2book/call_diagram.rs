@@ -1,0 +1,286 @@
+//! Only draw paths backed by the pinned call, its formal parameter and
+//! actual return statements. The graph describes alternatives, not a trace.
+use super::*;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Routes {
+    path: String,
+    parameter: String,
+    next: Option<String>,
+    direct: usize,
+    delegated: usize,
+    direct_source: String,
+    delegated_source: String,
+}
+
+pub(super) fn resolve(cwd: &Path, book: &Book, m: &Material) -> Option<Routes> {
+    let (callee, _, _) = local_facts::forwarded_callback(m)?;
+    let mut candidates = outline_articles(&book.outline)
+        .map(|a| &a.source)
+        .filter(|s| s.symbol == callee);
+    let source = candidates.next()?;
+    if candidates.any(|s| s.path != source.path) || graph_language(&source.path).ok()? != "c" {
+        return None;
+    }
+    let raw =
+        pinned_source_text(cwd, &book.revision, &source.path, MAX_TARGET_SOURCE_BYTES).ok()?;
+    let mut routes = analyze(&raw, source)?;
+    // A title similarity is not enough. Only a unique writing successor
+    // whose pinned excerpt actually covers this call can inherit it.
+    if let Some(ctx) = &m.callback_ctx {
+        let mut matches = outline_articles(&book.outline).filter(|a| {
+            let s = &a.source;
+            s.path == source.path
+                && s.symbol == callee
+                && (s.start..=s.end).contains(&routes.delegated)
+                && ctx.targets.contains_key(&a.key)
+        });
+        if let (Some(a), None) = (matches.next(), matches.next()) {
+            routes.next = Some(a.key.clone());
+        }
+    }
+    Some(routes)
+}
+
+fn analyze(raw: &str, source: &Source) -> Option<Routes> {
+    let sites = symbols::index("c", raw).ok()?;
+    let site = defining_site(&sites, source)?;
+    let tree = source_snapshot::parse("c", raw)?;
+    let function = site.syntax_node(&tree)?;
+    let params = argument_paths::parameters(function)?;
+    let [first, second] = params.as_slice() else {
+        return None;
+    };
+    let arg = first.child_by_field_name("declarator")?;
+    if arg.kind() != "identifier" {
+        return None;
+    }
+    let second = second.child_by_field_name("declarator")?;
+    static CALLBACK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^\s*\**\s*\(\s*\*?\s*([A-Za-z_]\w*)\s*\)\s*\(").unwrap()
+    });
+    let name = CALLBACK
+        .captures(&raw[second.byte_range()])?
+        .get(1)?
+        .as_str();
+    let expected = format!("{}({})", name, &raw[arg.byte_range()]);
+    let mut pending = vec![function.child_by_field_name("body")?];
+    let (mut direct, mut delegated) = (None, None);
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "compound_statement" | "if_statement" | "else_clause" => {
+                pending.extend(argument_paths::children(node)?)
+            }
+            "return_statement" => {
+                let value = node.named_child(0)?;
+                let line = node.start_position().row + 1;
+                if value.kind() == "call_expression"
+                    && raw[value.byte_range()]
+                        .split_whitespace()
+                        .collect::<String>()
+                        == expected
+                {
+                    delegated = Some(line);
+                } else if value.kind() == "identifier" {
+                    direct = Some(line);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Routes {
+        path: source.path.clone(),
+        parameter: name.into(),
+        next: None,
+        direct: direct?,
+        delegated: delegated?,
+        direct_source: raw.lines().nth(direct? - 1)?.trim().to_owned(),
+        delegated_source: raw.lines().nth(delegated? - 1)?.trim().to_owned(),
+    })
+}
+
+// Do not turn a chapter-wide itinerary into promises in the introduction
+// of a single entry-point lesson. Other topics keep the full evidence.
+pub(super) fn entry_lesson(m: &Material) -> bool {
+    m.callback_routes.is_some()
+        && m.coverage
+            .as_ref()
+            .is_some_and(|c| c.stages == ["entry"] && c.contrast.is_none())
+        && m.experiment.is_none()
+        && m.reading_plan.is_none()
+        && local_facts::forwarded_callback(m).is_some()
+}
+
+pub(super) fn exercise(m: &Material) -> Option<(String, String)> {
+    if !entry_lesson(m) {
+        return None;
+    }
+    let (callee, value, callback) = local_facts::forwarded_callback(m)?;
+    Some((
+        format!("如果只改变 {value} 的值，传给 {callee} 的两个实参中，哪一个会变？"),
+        format!("第一个实参随 {value} 改变。第二个仍是 &{callback}，它指向同一个函数。"),
+    ))
+}
+
+// On initial writing, link the exact return site once. Never displace
+// a writer's decisions or forward an incoming obligation again.
+pub(super) fn link_next(m: &Material, d: &mut Draft) {
+    if !entry_lesson(m) || d.followups.len() >= 4 || d.followups.iter().any(|q| q.answer.is_none())
+    {
+        return;
+    }
+    let Some((target, line)) = m
+        .callback_routes
+        .as_ref()
+        .and_then(|r| Some((r.next.as_ref()?, r.delegated)))
+    else {
+        return;
+    };
+    let Some((callee, _, callback)) = local_facts::forwarded_callback(m) else {
+        return;
+    };
+    let question = format!("在 {callee} 里，什么条件会让程序走到第 {line} 行，调用 {callback}？");
+    let item = callback::Followup {
+        question,
+        target: Some(target.clone()),
+        answer: None,
+    };
+    d.followups.push(item);
+    if callback::check_body(m, &d.followups, &d.explanation).is_err() {
+        d.followups.pop();
+    }
+}
+
+pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
+    let Some((callee, value, callback)) = local_facts::forwarded_callback(m) else {
+        return false;
+    };
+    let Some(r) = &m.callback_routes else {
+        return false;
+    };
+    let entry = &m.symbol;
+    if [entry.as_str(), callee, value, callback]
+        .iter()
+        .any(|s| s.len() > 23 || !identifier(s) || !s.is_ascii())
+    {
+        return false;
+    }
+    if callback.len() + value.len() > 24 {
+        return false;
+    }
+    let title = "一次调用，两条返回路径";
+    let caption = format!("读图时只选一条路。{entry} 先传入函数地址，走后备路径时才通过 {} 调用 {callback}。两条路径的结果都经 {callee} 返回。", r.parameter);
+    let source = format!(
+        "{} · 第 {} 行直接返回，第 {} 行通过函数指针调用。",
+        r.path, r.direct, r.delegated
+    );
+    let _ = write!(
+        md,
+        r#"
+### {title}
+
+```mermaid
+flowchart TD
+    entry["{entry}"] -->|"{value}, &{callback}"| dispatch["{callee}"]
+    dispatch --> direct["直接返回已有结果"]
+    dispatch -->|"需要后备处理"| invoke["调用 {callback}"]
+    direct --> result["将结果交回调用方"]
+    invoke --> result
+    classDef normal fill:#e7f6f0,stroke:#16745f,color:#103a31
+    classDef fallback fill:#fff3dd,stroke:#b67418,color:#6b400c
+    class direct normal
+    class invoke fallback
+```
+
+{caption}
+
+`{source}`
+"#
+    );
+    let _ = write!(
+        html,
+        r##"<h3>{title}</h3>
+<figure style="margin:1em 0;overflow:auto"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 390" role="img" aria-label="{title}" style="width:100%;min-width:520px;display:block;font:18px system-ui" text-anchor="middle" fill="#192d47">
+<title>{title}</title><desc>{caption}</desc>
+<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#546b86"/></marker></defs>
+<rect width="680" height="390" rx="18" fill="#f5f8fc"/>
+<g fill="white" stroke="#9baec6"><rect x="160" y="16" width="360" height="48" rx="10"/><rect x="160" y="119" width="360" height="48" rx="10"/></g>
+<text x="340" y="46">{entry}</text><text x="340" y="149">{callee}</text>
+<g fill="none" stroke="#546b86" stroke-width="2" marker-end="url(#arrow)">
+<path d="M340 64V118"/><path d="M340 167V189H172V230"/><path d="M340 167V189H508V230"/>
+<path d="M172 280V302H340V323"/><path d="M508 280V302H340V323"/></g>
+<text x="354" y="96" font-size="16" text-anchor="start">{value} 和函数 {callback} 的地址</text>
+<rect x="18" y="231" width="308" height="49" rx="10" fill="#e7f6f0" stroke="#16745f"/>
+<rect x="354" y="231" width="308" height="49" rx="10" fill="#fff3dd" stroke="#b67418"/>
+<text x="172" y="262" fill="#103a31">直接返回已有结果</text><text x="508" y="262" fill="#6b400c">后备调用 {callback}</text>
+<rect x="90" y="324" width="500" height="48" rx="10" fill="#193853"/><text x="340" y="354" fill="white">{entry} 将结果交回调用方</text></svg>
+<figcaption>{caption}</figcaption><small>{}</small></figure>"##,
+        escape(&source)
+    );
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_proven_callback_return_adds_a_second_route() {
+        let raw = "static inline void *dispatch(int size, void *(slow)(int)) {\n if (size > 10) { return slow(size); }\n void *ret = next();\n return ret;\n}";
+        let src = Source {
+            path: "src.h".into(),
+            symbol: "dispatch".into(),
+            start: 1,
+            end: 2,
+            definition: None,
+        };
+        let routes = analyze(raw, &src).unwrap();
+        assert_eq!((routes.direct, routes.delegated), (4, 2));
+        assert!(analyze(&raw.replace("slow(size)", "other(size)"), &src).is_none());
+        assert!(analyze(&raw.replace("return ret;", "return slow(size);"), &src).is_none());
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = 3;
+        let wrapper = "void *fallback(int size) { return 0; }\nvoid *alloc(int size) {\n return dispatch(size, &fallback);\n}";
+        m.code = vec![wrapper.lines().nth(2).unwrap().to_string()];
+        m.local_facts = local_facts::collect(&m, wrapper).unwrap();
+        let (mut md, mut html) = (String::new(), String::new());
+        assert!(!render(&m, &mut md, &mut html));
+        m.callback_routes = Some(routes);
+        assert!(render(&m, &mut md, &mut html));
+        assert!(md.contains("```mermaid") && md.contains("调用 fallback") && html.contains("<svg"));
+        assert!(html.contains("第 4 行直接返回") && !html.contains("<script"));
+        let mut d: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
+        m.coverage = Some(
+            decode(r#"{"stages":["entry"],"condition":"给定参数","observe":"直接返回调用结果"}"#)
+                .unwrap(),
+        );
+        m.callback_routes.as_mut().unwrap().next = Some("later".into());
+        assert!(exercise(&m).unwrap().1.contains("&fallback"));
+        link_next(&m, &mut d);
+        assert!(
+            d.followups.is_empty(),
+            "never schedule outside the writing DAG"
+        );
+        m.callback_ctx = Some(callback::Context {
+            targets: BTreeMap::from([("later".into(), "备用路径".into())]),
+            incoming: Vec::new(),
+        });
+        link_next(&m, &mut d);
+        link_next(&m, &mut d);
+        assert_eq!(d.followups.len(), 1);
+        assert_eq!(d.followups[0].target.as_deref(), Some("later"));
+        let mut local = d.clone();
+        local.followups = vec![callback::Followup {
+            question: "本行传入什么？".into(),
+            target: None,
+            answer: Some(d.explanation.clone()),
+        }];
+        link_next(&m, &mut local);
+        assert_eq!(local.followups.len(), 2);
+        assert_eq!(local.followups[1].target.as_deref(), Some("later"));
+        let (page, _) = render_article(&m, &d);
+        article_blocks::verify(&page, &m, &d).unwrap();
+        assert!(
+            article_blocks::verify(&page.replace("调用 fallback", "调用 other"), &m, &d).is_err()
+        );
+    }
+}

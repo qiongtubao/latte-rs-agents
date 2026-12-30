@@ -28,6 +28,12 @@ pub(super) enum Fact {
         name: String,
         call: String,
     },
+    CallbackReturn {
+        callee: String,
+        value: String,
+        callback: String,
+        definition_line: usize,
+    },
     BooleanReturn {
         value: bool,
     },
@@ -88,6 +94,9 @@ impl Fact {
             Self::Assignment { name, call } => {
                 format!("将调用表达式 {call} 的结果赋给局部变量 {name}。")
             }
+            Self::CallbackReturn { callee, value, callback, .. } => format!(
+                "把 {value} 的值和函数 {callback} 的地址传给 {callee}，直接返回调用结果。取地址时不会执行 {callback}。"
+            ),
             Self::BooleanReturn { value } => {
                 format!("执行到本行时，return 语句的返回表达式为 {value}。")
             }
@@ -411,6 +420,80 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
     with_definition(m, raw, |_, _, _| {})
 }
 
+// Bind only an unambiguous single-statement wrapper. An address expression
+// alone cannot tell a function from a local variable or a function pointer.
+fn callback_return(
+    raw: &str,
+    function: Node<'_>,
+    body: Node<'_>,
+    sites: &[symbols::Site],
+    tree: &tree_sitter::Tree,
+) -> Option<(usize, Fact)> {
+    let statements = argument_paths::children(body)?;
+    let [ret] = statements.as_slice() else {
+        return None;
+    };
+    if ret.kind() != "return_statement" || ret.start_position().row != ret.end_position().row {
+        return None;
+    }
+    let call = ret.named_child(0)?;
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let callee = call.child_by_field_name("function")?;
+    let args = argument_paths::children(call.child_by_field_name("arguments")?)?;
+    let [value, address] = args.as_slice() else {
+        return None;
+    };
+    if callee.kind() != "identifier"
+        || value.kind() != "identifier"
+        || address.kind() != "pointer_expression"
+        || !raw[address.byte_range()].starts_with('&')
+    {
+        return None;
+    }
+    let name = address.child_by_field_name("argument")?;
+    if name.kind() != "identifier" {
+        return None;
+    }
+    let callback = &raw[name.byte_range()];
+    let header = &raw[function.start_byte()..body.start_byte()];
+    if crate::learn_cite::contains_word(header, callback) {
+        return None;
+    }
+    let mut definitions = sites
+        .iter()
+        .filter(|s| s.kind == Kind::Definition && s.name == callback);
+    let definition = definitions.next()?;
+    if definitions.next().is_some()
+        || definition.end >= function.start_position().row + 1
+        || definition.syntax_node(tree)?.kind() != "function_definition"
+    {
+        return None;
+    }
+    Some((
+        ret.start_position().row + 1,
+        Fact::CallbackReturn {
+            callee: raw[callee.byte_range()].to_owned(),
+            value: raw[value.byte_range()].to_owned(),
+            callback: callback.into(),
+            definition_line: definition.start,
+        },
+    ))
+}
+
+pub(super) fn forwarded_callback(m: &Material) -> Option<(&str, &str, &str)> {
+    m.local_facts.values().find_map(|f| match f {
+        Fact::CallbackReturn {
+            callee,
+            value,
+            callback,
+            ..
+        } => Some((callee.as_str(), value.as_str(), callback.as_str())),
+        _ => None,
+    })
+}
+
 pub(super) fn with_definition(
     m: &Material,
     raw: &str,
@@ -465,6 +548,13 @@ pub(super) fn with_definition(
         signature(m, raw, function, body).unwrap_or_default()
     };
     facts.extend(returns);
+    if let Some((line, fact)) = callback_return(raw, function, body, &sites, &tree) {
+        if (source.start..=source.end).contains(&line)
+            && raw.lines().nth(line - 1).map(str::trim) == Some(m.code[line - source.start].trim())
+        {
+            facts.insert(line, fact);
+        }
+    }
     // A block-local declaration is self-contained. Never export its name
     // to the function-level use-site analysis or infer a branch was taken.
     let mut pending = argument_paths::children(body)?;
@@ -729,6 +819,23 @@ mod tests {
         m.code.pop();
         m.code.pop();
         assert!(collect(&m, raw).unwrap().is_empty());
+    }
+
+    #[test]
+    fn address_argument_requires_a_unique_unshadowed_function() {
+        let mut m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.start_line = 3;
+        let line = " return dispatch(size, &slow);";
+        m.code = vec![line.into()];
+        let run = |definition: &str, args: &str| {
+            let raw = format!("{definition}\nvoid *alloc({args}) {{\n{line}\n}}");
+            collect(&m, &raw).unwrap().remove(&3).map(|f| f.note())
+        };
+        let def = "void *slow(int size) { return 0; }";
+        assert!(run(def, "int size").unwrap().contains("函数 slow 的地址"));
+        assert!(run(def, "int size, int slow").is_none());
+        assert!(run("int slow;", "int size").is_none());
+        assert!(run(&format!("{def} {def}"), "int size").is_none());
     }
 
     #[test]

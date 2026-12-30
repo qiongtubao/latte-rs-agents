@@ -316,7 +316,7 @@ pub(super) fn check_patch(
 // Check the final assembled Markdown, including assets and source fences,
 // before either publication path stages any file.
 pub(super) fn verify(md: &str, m: &Material, d: &Draft) -> Result<(), String> {
-    if !m.calculation_steps.is_empty() {
+    if !m.calculation_steps.is_empty() || m.callback_routes.is_some() {
         let mut expected = String::new();
         calculation_steps::render(m, &mut expected, &mut String::new());
         if !md.contains(&expected) {

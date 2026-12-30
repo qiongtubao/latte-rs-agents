@@ -16,6 +16,7 @@ pub(crate) use review::review_limit;
 mod address;
 mod board_context;
 mod callback;
+mod call_diagram;
 pub(crate) mod reader;
 pub use board_context::board_book_context;
 pub(crate) mod polish;
@@ -3721,6 +3722,8 @@ impl Experiment {
 struct Material {
     #[serde(default, skip_serializing)]
     callback_ctx: Option<callback::Context>,
+    #[serde(default, skip_serializing)]
+    callback_routes: Option<call_diagram::Routes>,
     revision: String,
     title: String,
     question: String,
@@ -6422,6 +6425,7 @@ fn material(cwd: &Path, topic: &str, book: &Book) -> Result<Material, String> {
             shared = shared_statements::collect(&book.outline, article, function, &raw);
         }
     }).unwrap_or_default();
+    m.callback_routes = call_diagram::resolve(cwd, book, &m);
     m.boundary_cases = boundary_cases.map(Box::new);
     if article.coverage.is_some() {
         m.prerequisite_calls = prerequisite_calls::collect(cwd, &book.revision, &book.outline, article, &raw).map(Box::new);
@@ -6481,6 +6485,7 @@ fn article_material(
         .map(|a| a.title.clone())
         .collect();
     Ok(Material {
+        callback_routes: None,
         callback_ctx: Some(callback::Context::new(book, &article.key, Vec::new())),
         callers: Vec::new(),
         reachable_functions: Vec::new(),
@@ -7204,6 +7209,9 @@ fn prepare_with_upstream(
     }
     if !material.shared_writes.is_empty() {
         facts.insert("shared_writes", json!(material.shared_writes));
+    }
+    if let Some(routes) = &material.callback_routes {
+        facts.insert("callback_routes", json!(routes));
     }
     if !material.local_facts.is_empty() {
         facts.insert("local_facts", json!(material.local_facts));

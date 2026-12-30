@@ -1075,11 +1075,50 @@ pub(super) fn export(cwd: &Path, topic: &str) -> Result<String, String> {
     source_snapshot::with_snapshot(|| export_snapshot(cwd, topic))
 }
 
+// A single preview can precede the rest of the book. Verify the same
+// dependency closure and receipt as a full export, without creating an
+// incomplete book manifest or overwriting the user's edition.
+fn preview_html(cwd: &Path, topic: &str) -> Result<String, String> {
+    let (id, chapter, key) = article_ref(topic)?;
+    let _guard = lock(cwd, id)?;
+    let book = load_locked(cwd, id)?;
+    recover(cwd, id, &book)?;
+    let mut m = material(cwd, topic, &book)?;
+    let article = *article_index(&book)?.get(key).ok_or("找不到文章")?;
+    let (upstream, deps) = check_upstream(cwd, id, &book, key)?;
+    m.callback_ctx.get_or_insert_with(Default::default).incoming = upstream.incoming;
+    let bytes = read_regular(cwd, &published_draft(id, chapter, key))?
+        .ok_or_else(|| format!("{topic} 尚无验收稿"))?;
+    let raw = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let (draft, _, signed) = VerifiedPages(deps).verify(id, article, topic, &mut m, raw, Purpose::Current)?;
+    if !signed {
+        return Err(format!("{topic} 缺少已签署的验收稿"));
+    }
+    let (mut md, mut html) = render_article(&m, &draft);
+    Edition::default().attach(cwd, topic, &book.revision, &mut md, &mut html, true)?;
+    article_blocks::verify(&md, &m, &draft)?;
+    // The chapter and book HTML indexes may not exist yet.
+    if let Some((start, end)) = html.find("<nav>").zip(html.find("</nav>")) {
+        html.replace_range(start..end + "</nav>".len(), "");
+    }
+    let digest = sha256(html.as_bytes());
+    let path = format!("docs/books/{id}/chapters/{chapter}/{key}.preview-{}.html", &digest[..12]);
+    match read_regular(cwd, &path)? {
+        None => atomic_write(cwd, &path, &html)?,
+        Some(old) if old != html.as_bytes() => return Err(format!("预览文件已被编辑，保留原文件 {path}")),
+        Some(_) => {}
+    }
+    Ok(format!("已导出 {path}"))
+}
+
 fn export_snapshot(cwd: &Path, topic: &str) -> Result<String, String> {
     let (id, name) = topic
         .trim()
         .split_once(char::is_whitespace)
         .ok_or("用法：/book-export <大纲 ID> md|html|both")?;
+    if id.contains('/') && name.trim() == "html" {
+        return preview_html(cwd, id);
+    }
     if !key(id) {
         return Err("无效的大纲 ID".into());
     }
@@ -1390,6 +1429,15 @@ mod tests {
                 let (md,html) = render_article(&m,&d);
                 assert!(md.contains(question) && html.contains(question));
                 assert!(!md.contains("怎样观察其他函数"));
+                let preview = export(cwd, "book/sample/start html").unwrap();
+                let path = cwd.join(preview.strip_prefix("已导出 ").unwrap());
+                let page = std::fs::read_to_string(&path).unwrap();
+                assert!(page.contains(question) && !page.contains("<nav>"));
+                assert!(export(cwd, "book/sample/last html").is_err());
+                assert_eq!(export(cwd, "book/sample/start html").unwrap(), preview);
+                std::fs::write(&path, "edited").unwrap();
+                assert!(export(cwd, "book/sample/start html").is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
                 let records=board();
                 assert_eq!(records["questions"][0]["status"],"assigned");
                 assert_eq!(records["questions"][1]["status"],"unassigned");

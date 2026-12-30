@@ -439,7 +439,13 @@ impl Guide {
 }
 
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
+    let illustrated = call_diagram::render(m, md, html);
     for guide in &m.calculation_steps {
+        if illustrated && guide.function == m.symbol && guide.steps.len() == 1
+            && guide.caller_path.is_none() && guide.branch_line.is_none()
+        {
+            continue;
+        }
         let heading = guide.heading();
         let mut intro = format!(
             "按 {} 的源码顺序阅读。仅在条件成立时执行对应操作，遇到返回就结束本次调用。",
