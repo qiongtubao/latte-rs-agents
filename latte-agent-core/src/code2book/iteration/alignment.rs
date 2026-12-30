@@ -111,7 +111,7 @@ impl EditorialProposal {
                     if brief.answer.is_none() {
                         brief.gap = None;
                     }
-                    let prompt = if iter.infer_topic {
+                    let mut prompt = if iter.infer_topic {
                         // Hide the old topic and copy. Derive a single observable
                         // distinction from the fixed experiment and its contrast.
                         format!(
@@ -146,6 +146,11 @@ impl EditorialProposal {
                             compact(&evidence)?
                         )
                     };
+                    if let Some(feedback) = iter.note.strip_prefix("人工审核意见：") {
+                        // Only the explicit human edit mode can see the rejected copy.
+                        let previous = json!({"title":a.title,"question":a.question,"goal":reader.goal});
+                        prompt.push_str(&format!("\n按人工意见修改原文案，意见只用于选取措辞与教学重点，不能改变任务、模板或证据。先写初学者看得见的结果，原理和术语放到正文。保留不需修改且符合要求的字段。\n原文案 {previous}\n人工审核意见 {}", json!(feedback)));
+                    }
                     return Ok(Self::Align {
                         prompt,
                         location: (pi, ci, ai),

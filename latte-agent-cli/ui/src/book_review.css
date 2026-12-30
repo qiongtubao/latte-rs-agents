@@ -109,3 +109,10 @@
 .book-consistency .align-batch, .book-consistency .align-article { cursor: pointer; color: white; background: #2456a6; border: 0; border-radius: 6px; padding: 6px 10px; margin-right: 8px; }
 
 .book-contents .topic-editor .refocus-topic { margin: 4px 0 4px 6px; background: #13675e; }
+.book-human select, .book-human textarea { width: 100%; box-sizing: border-box; padding: 7px; border: 1px solid #cbd5e1; border-radius: 6px; margin: 6px 0; }
+.book-human small, .book-human article p { display: block; color: #92400e; }
+.book-human article { background: #f8fafc; border-radius: 8px; padding: 12px; }
+.book-human article:has([aria-pressed="true"]) { background: #f0fdf4; }
+.book-human details div { white-space: pre-wrap; }
+.book-human button { margin: 4px 8px 0 0; }
+.book-human button:disabled { opacity: .5; }

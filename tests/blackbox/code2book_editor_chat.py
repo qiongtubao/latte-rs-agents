@@ -54,6 +54,11 @@ class Editor(Writer):
             return dict(topic="调用时能把函数一起交出去吗？", title="把数字和备用函数交给下一步",
                         question="传入负三时还会把谁的地址一起传过去？", goal="能指出调用时传入的两个参数")
         if "为初学者对齐一篇文章" in prompt:
+            if "人工审核意见" in prompt:
+                assert "用具体数字开头" in prompt and "负数怎样变成正数" in prompt
+                assert "return -x;" in prompt and "int serve(" not in prompt
+                self.server.feedback_writer += 1
+                return dict(title="负三取反之后", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
             assert "负数为什么会变成正数？" in prompt
             assert "函数可以作为参数吗？" not in prompt
             if "return fallback(x);" in prompt:
@@ -89,6 +94,10 @@ class Editor(Writer):
                 dict(id=1, evidence="负三取反后得到正三，目标能由返回值核对。")])
         if "独立审查一篇文章的标题" in prompt:
             assert "核验标记583" not in prompt
+            if "负三取反之后" in prompt:
+                assert "用具体数字开头" in prompt and "人工审核意见" in prompt
+                self.server.feedback_review += 1
+                return dict(decision="pass", reason="已用负三说明取反。")
             if "调用时能把函数一起交出去吗？" in prompt:
                 assert "能指出调用时传入的两个参数" in prompt
                 self.server.alignment_reviews += 1
@@ -240,6 +249,19 @@ int serve(int x) { return route(x, &recover); }
     article["reader"]["goal"] = "能指出调用时传入的两个参数"
     article["topic"]["question"] = "调用时能把函数一起交出去吗？"
     assert json.loads(refocused.read_text())["outline"] == expected
+
+
+    server.feedback_writer = server.feedback_review = 0
+    previous = set((cwd / ".latte/code2book").glob("*/outline.json"))
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/code2book --review {path.parent.name} lesson-3 --align-topic --feedback 用具体数字开头")
+    assert server.feedback_writer == server.feedback_review == 1, result[-1800:]
+    edited, = set((cwd / ".latte/code2book").glob("*/outline.json")) - previous
+    expected = json.loads(revised.read_text())["outline"]
+    expected["parts"][0]["chapters"][1]["articles"][1]["title"] = "负三取反之后"
+    assert json.loads(edited.read_text())["outline"] == expected
+    assert path.read_bytes() == before
 
 
 if __name__ == "__main__":

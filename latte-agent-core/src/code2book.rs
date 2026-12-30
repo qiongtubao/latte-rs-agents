@@ -2961,6 +2961,9 @@ impl OutlineReview {
             if survey.iteration.as_ref().is_some_and(|i| i.align_topic) {
                 let mut copy = json!(selected);
                 for (a, article) in copy.as_array_mut().unwrap().iter_mut().zip(&selected) {
+                    if let Some(text) = survey.iteration.as_ref().and_then(|i| i.note.strip_prefix("人工审核意见：")) {
+                        a["人工审核意见（仅供措辞参考）"] = json!(text);
+                    }
                     a["本篇分工"] = json!(reader_copy::role(&outline, article));
                     a["同主题先修篇"] = json!(reader_copy::bridge(&outline, article));
                     if a["topic"]["answer"].is_null() {

@@ -376,3 +376,65 @@ it("重新提炼只对完整的单篇开放，指定新主题可同步修订整�
       : "/code2book --review book1 a,b --refocus 结果从哪来？");
   }
 });
+
+it("人工审核按提案和文案恢复，退回失败仍阻止导入，允许单篇限定复审", async () => {
+  const submit = vi.fn().mockRejectedValue(Error("暂时离线"));
+  const mount = (version: string, title = "low-water 的含义") => {
+    const article = { title: "[lesson-2] " + title, task_type: "code2book_article",
+      description: "@book-article x/ch/lesson-2\n结果呢？\n阅读主题　怎样判断？\n学习目标　能判断" };
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/demo/README.md",
+      subtasks: [{ title: "chapter", subtasks: [article] }] }],
+      "plan-workflow:code2book_plan:demo-" + version, submit)!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    const go = document.createElement("button");
+    review.mount(box, go, document.createElement("button"));
+    const view = box.querySelector<HTMLElement>(".book-human")!;
+    const actions = view.querySelectorAll<HTMLButtonElement>("article button");
+    return { go, box, view, note: view.querySelector("textarea")!, confirm: actions[0], revise: actions[1] };
+  };
+  const a = mount("1");
+  expect(a.view.hidden).toBe(false);
+  expect(a.go.disabled).toBe(true);
+  expect(a.revise.disabled).toBe(true);
+  a.note.value = "--topic 换成中文\n别复述源码";
+  a.note.dispatchEvent(new Event("input"));
+  a.confirm.click();
+  expect(a.go.disabled).toBe(false);
+  expect(mount("2").go.disabled).toBe(true);
+  expect(mount("1", "新的 low-water 标题").go.disabled).toBe(true);
+  const reopened = mount("1");
+  expect(reopened.go.disabled).toBe(false);
+  expect(reopened.note.value).toBe(a.note.value);
+  reopened.confirm.click();
+  reopened.revise.click();
+  expect(submit).toHaveBeenCalledWith("/code2book --review demo lesson-2 --align-topic --feedback --topic 换成中文 别复述源码");
+  await vi.waitFor(() => expect(reopened.box.textContent).toContain("暂时离线"));
+  expect(reopened.go.disabled).toBe(true);
+  reopened.confirm.click();
+  expect(reopened.go.disabled).toBe(false);
+  const clean = mount("3", "先看结果");
+  expect(clean.go.disabled).toBe(false);
+  clean.view.querySelector("button")!.click();
+  expect(clean.go.disabled).toBe(true);
+  expect(mount("3", "先看结果").view.hidden).toBe(false);
+  for (const v of ["1", "3"]) localStorage.removeItem("latte:book-human:v1:plan-workflow:code2book_plan:demo-" + v + ":lesson-2");
+});
+
+it("标题已改但问题仍有源码写法或双重否定时继续人工审核", () => {
+  const articles = ["不相等比较不成立时，*success 和返回值由哪里交回？", "这时还能再试吗？"].map((q, i) => ({
+    title: "[lesson-" + i + "] 第一次没拿到指针，缓存就空了吗？", task_type: "code2book_article",
+    description: "@book-article x/ch/lesson-" + i + "\n" + q + "\n阅读主题　怎样判断？\n学习目标　能判断" }));
+  const review = bookReview([{ title: "book", task_type: "code2book_book",
+    description: "@book-index docs/books/demo/README.md", subtasks: [{ title: "chapter", subtasks: articles }] }],
+    "plan-workflow:code2book_plan:demo-question", vi.fn())!;
+  const box = document.createElement("div");
+  box.innerHTML = '<div class="plan-import-list"></div>';
+  const go = document.createElement("button");
+  review.mount(box, go, document.createElement("button"));
+  expect(go.disabled).toBe(true);
+  expect(box.querySelectorAll(".book-human article")).toHaveLength(1);
+  expect(box.querySelector(".book-human article p")?.textContent).toContain("双重否定");
+  expect(box.querySelector(".book-human article p")?.textContent).toContain("*success");
+});

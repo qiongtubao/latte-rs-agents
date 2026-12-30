@@ -224,7 +224,11 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let infer_topic = note == "--refocus";
     let specified = note.strip_prefix("--refocus ").map(str::trim);
     let refocus = infer_topic || specified.is_some();
-    let align_topic = (note == "--align-topic" || refocus) && recovery.is_none();
+    let feedback = note.strip_prefix("--align-topic --feedback ").map(str::trim);
+    if feedback.is_some_and(|text| text.is_empty() || targets.len() != 1 || text.chars().count() > 800) {
+        return Err("人工审核意见须指定一篇，填写 1 至 800 字".into());
+    }
+    let align_topic = (note == "--align-topic" || feedback.is_some() || refocus) && recovery.is_none();
     if note.starts_with("--refocus") {
         if !refocus || !align_topic || !(1..=3).contains(&targets.len()) {
             return Err("请指定同一阅读主题下全部 1 至 3 篇文章，不支持 --from".into());
@@ -257,7 +261,9 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
             approval.ledger
         },
         targets,
-        note: if align_topic {
+        note: if let Some(text) = feedback {
+            format!("人工审核意见：{text}")
+        } else if align_topic {
             "只核对本篇标题、问题、学习目标与阅读主题、实验和引文的一致性。".into()
         } else if note.starts_with("--resolve-gap ") || note == "--auto-gap" {
             "核对本主题的补证答案。材料不足或答案有误时必须 blocked，不要反向改写原实验来迁就答案。"

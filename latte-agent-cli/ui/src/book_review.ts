@@ -1,3 +1,4 @@
+import { humanReview } from "./book_human_review";
 import { showConsistency, type ConsistencyScan } from "./book_consistency";
 import { readingGaps, renderGaps, type Supplement, type Trace } from "./book_gaps";
 import type { ImportTask } from "./api";
@@ -269,8 +270,9 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           if (gaps) gaps.textContent = paths.textContent;
         }
       };
+      let pending = false;
       const start = async (scope: string, command?: string) => {
-        if (busy || importBtn.disabled || !scope) return;
+        if (busy || (importBtn.disabled && !pending) || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;
         status.textContent = "正在提交复审…";
         refresh();
@@ -279,12 +281,19 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           await submit(["/code2book", "--review", id, scope, focus].join(" ").trim());
         } catch (error) {
           status.textContent = "提交失败，请重试。" + String(error);
-          busy = importBtn.disabled = cancelBtn.disabled = false;
+          busy = cancelBtn.disabled = false;
+          importBtn.disabled = pending;
           refresh();
         }
       };
       bookViews(box, tasks, this.add, {
         table, paths, gaps, consistency, load,
+        human: humanReview(plan!, entries, start, blocked => {
+          if (!busy && !pending && importBtn.disabled) return; // Import already in flight.
+          pending = blocked;
+          importBtn.disabled = busy || blocked;
+          importBtn.title = blocked ? "请先处理人工审核中的待确认篇目" : "";
+        }),
         align: article => {
           const key = byTask.get(article)?.[0];
           if (key) void start(key, "--align-topic");

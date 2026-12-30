@@ -162,7 +162,7 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, 
 
 // Keep the original inputs mounted. Only the task list owns import state.
 export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelection,
-  branches?: { consistency?: HTMLElement; align?: AlignArticle; rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
+  branches?: { human?: { view: HTMLElement; attach: (button: HTMLButtonElement) => void }; consistency?: HTMLElement; align?: AlignArticle; rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
   const list = box.querySelector<HTMLElement>(".plan-import-list")!;
   const bar = element("div");
   bar.className = "book-views";
@@ -188,6 +188,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
       }
       if (branches && (view === branches.table || view === branches.paths || view === branches.gaps || view === branches.consistency)) branches.load();
     };
+    return tab;
   };
   register("任务列表", list);
   register("书目录", contents(books, add, branches?.rename, branches?.align));
@@ -196,5 +197,6 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
     register("跨章连读", branches.paths);
     if (branches.gaps) register("待补证", branches.gaps);
     if (branches.consistency) register("目录检查", branches.consistency);
+    if (branches.human) branches.human.attach(register("人工审核", branches.human.view));
   }
 }
