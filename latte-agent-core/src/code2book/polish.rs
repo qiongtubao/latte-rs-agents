@@ -197,7 +197,7 @@ fn saved_note(row: &Value) -> Option<Note> {
 // A polish operation can only replace one existing text field. The
 // review schema intersects this set with the current editable inventory.
 pub(in crate::code2book) fn supports_target(key: &str) -> bool {
-    matches!(key, "introduction" | "explanation" | "recap" | "example_reason" | "self_check" | "answer")
+    matches!(key, "introduction" | "explanation" | "recap" | "example_input" | "example_result" | "example_reason" | "self_check" | "answer")
         || key.starts_with("notes.")
         || key.starts_with("terms.")
 }
@@ -448,6 +448,9 @@ pub(super) fn selected(
         .as_str()
         .ok_or("原文已变化")?;
     let m = Material::deserialize(payload).map_err(|e| e.to_string())?;
+    if let Some(reason) = article_contract::ArticleContract::example_conflict(&m, &current, std::slice::from_ref(&key)) {
+        return Err(reason);
+    }
     if article_repair::generated_target(&key, &m, &current) {
         return Err("该字段由源码生成，不能润色".into());
     }
@@ -918,6 +921,50 @@ mod tests {
         let item = entry(REF, "base", &draft(), note, &payload()).unwrap();
         assert!(item.target.is_none());
         assert!(item.manual_reason.unwrap().contains("已存在"));
+    }
+
+    #[test]
+    fn authored_example_fields_can_be_selected_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let d = draft();
+        let pass = attach("VERDICT: PASS".into(), &[
+            "example_input：说明输入条件".into(), "example_result：说明观察结果".into()
+        ]).unwrap();
+        vars.insert("article_review".into(), pass);
+        save(dir.path(), REF, &d, &vars, None).unwrap();
+        let saved: Value = decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        for (i,key) in ["example_input","example_result"].iter().enumerate() {
+            let row = &saved["entries"][i];
+            let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+            assert_eq!(selected(dir.path(), &topic, "absent", &d, &payload()).unwrap().0, *key);
+            let mut other = d.clone();
+            other.example_input.push_str("输入");
+            other.example_result.push_str("结果");
+            assert!(check_change(&d, &other, key).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_example_advice_cannot_override_a_verified_experiment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vars = article_repair::tests::fixture();
+        let d = draft();
+        let pass = attach("VERDICT: PASS".into(), &[
+            "example_input：说明输入条件".into(), "example_result：说明观察结果".into()
+        ]).unwrap();
+        vars.insert("article_review".into(), pass);
+        save(dir.path(), REF, &d, &vars, None).unwrap();
+        let saved: Value = decode(&std::fs::read_to_string(dir.path().join(path(REF).unwrap())).unwrap()).unwrap();
+        let mut m = payload();
+        m["experiment"] = json!({"article":REF, "revision":"abc", "probe_sha256":"a".repeat(64),
+            "input":d.example_input, "result":d.example_result});
+        for row in saved["entries"].as_array().unwrap() {
+            let topic = format!("--polish {} {REF}", row["id"].as_str().unwrap());
+            assert!(selected(dir.path(), &topic, "absent", &d, &m).unwrap_err().contains("experiment."));
+        }
+        vars.insert("material".into(), m.to_string());
+        assert!(!save(dir.path(), REF, &d, &vars, None).unwrap().contains("--polish"));
     }
 
     #[test]

@@ -594,6 +594,26 @@ pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
     identifier_facts::line_conflict(m, text)
 }
 
+// Only an isolated editorial instruction at the end of authored input.
+// Preserve quoted text, technical negation and byte-exact experiment records.
+pub(super) fn clean_example_input(m: &Material, input: &str) -> Option<String> {
+    let body = input.strip_suffix('。').unwrap_or(input);
+    let (prefix, tail) = body.rsplit_once(['，', '；', '。'])?;
+    // A description of a program that writes only a header can end with
+    // the same negative clause. Require explicit example-group context.
+    let prefix = prefix.trim_end();
+    if !["互不叠加", "独立构造", "各组相互独立", "各组独立", "仅供推演", "仅供写作参考"]
+        .iter().any(|marker| prefix.ends_with(marker))
+        || !matches!(tail.trim(), "不写入正文" | "不要写入正文" | "无需写入正文" | "请勿写入正文")
+        || prefix.contains(['“','”','「','」','`','"'])
+        || m.experiment.is_some() || boundary::primary(m).is_some()
+        || article_batches::generated_example(m).is_some_and(|g| g.example.example_input == input)
+    {
+        return None;
+    }
+    Some(format!("{prefix}。"))
+}
+
 pub(super) fn check_example_prose(
     material: &Material,
     input: &str,
@@ -601,6 +621,9 @@ pub(super) fn check_example_prose(
     reason: &str,
     issues: &mut article_repair::Failure,
 ) {
+    if clean_example_input(material, input).is_some() {
+        issues.add("example_input", "请删除示例输入末尾的写作指令，保留原有条件和数值。");
+    }
     // C argument position does not establish evaluation order. Limit this
     // check to the two actual expressions of a proven forwarding call.
     if let Some((_, value, callback)) = local_facts::forwarded_callback(material) {

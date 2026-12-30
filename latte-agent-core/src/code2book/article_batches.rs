@@ -612,13 +612,18 @@ fn corrected_prose(draft: &Draft, m: &Material, failure: &article_repair::Failur
     let field = failure.single_field()?;
     let mut next = draft.clone();
     let text = match field {
+        "example_input" => &mut next.example_input,
         "explanation" => &mut next.explanation,
         "introduction" => &mut next.introduction,
         "recap" => &mut next.recap,
         "example_reason" => &mut next.example_reason,
         _ => return None,
     };
-    identifier_facts::correct_source_citations(m, text).then_some(())?;
+    if field == "example_input" {
+        *text = article_contract::clean_example_input(m, text)?;
+    } else {
+        identifier_facts::correct_source_citations(m, text).then_some(())?;
+    }
     polish::check_change(draft, &next, field).ok()?;
     article_contract::check_submission(&next, m).ok()?;
     compact(&next).ok()
@@ -1565,6 +1570,23 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::workflow::WorkflowDef;
+
+    #[test]
+    fn revalidation_removes_only_the_editorial_tail_of_example_input() {
+        let vars = article_repair::tests::fixture();
+        let m: Material = decode(&vars["material"]).unwrap();
+        let mut d: Draft = decode(&vars["article_draft"]).unwrap();
+        d.example_input = "第一组取 128，第二组取 4097。各组互不叠加，不写入正文。".into();
+        let failure = article_contract::check_submission(&d, &m).unwrap_err();
+        assert!(failure.only_field("example_input"));
+        let repaired = corrected_prose(&d, &m, &failure).unwrap();
+        d.example_input = "第一组取 128，第二组取 4097。各组互不叠加。".into();
+        assert_eq!(decode::<Value>(&repaired).unwrap(), json!(d));
+        for keep in ["只写标题，不写入正文。", "写入标题，不写入正文缓冲区。", "输入字符串为「不写入正文」。", "不写入正文。", "只写标题，不写入正文时跳过。"] {
+            assert!(article_contract::clean_example_input(&m, keep).is_none());
+        }
+    }
+
 
     #[test]
     fn boundary_example_accepts_only_the_explanation_from_the_provider() {
