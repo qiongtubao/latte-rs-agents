@@ -49,6 +49,8 @@ mod article_contract;
 mod impact;
 mod migration;
 mod iteration;
+mod consistency;
+pub(crate) use consistency::scan_summary;
 pub(crate) use iteration::{alignment::EditorialProposal, proposal::GapResult};
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;

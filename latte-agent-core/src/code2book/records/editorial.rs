@@ -62,7 +62,7 @@ fn member_anchor_requires_the_entire_expression_in_the_primary_excerpt() {
     }
 }
 
-fn internal_name(text: &str) -> bool {
+pub(in crate::code2book) fn internal_name(text: &str) -> bool {
     planning::tokens(text)
         .iter()
         .any(|token| token.contains('_') && token.chars().any(|c| c.is_ascii_alphabetic()))
@@ -70,7 +70,7 @@ fn internal_name(text: &str) -> bool {
 
 // One question mark can hide several independent questions. Count only
 // separate clauses, not a single comparison such as “哪一个更快”.
-fn stacked_questions(text: &str) -> bool {
+pub(in crate::code2book) fn stacked_questions(text: &str) -> bool {
     text.split(['，', ',', '；', '、', '。'])
         .filter(|clause| {
             [

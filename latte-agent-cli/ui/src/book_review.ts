@@ -1,3 +1,4 @@
+import { showConsistency, type ConsistencyScan } from "./book_consistency";
 import { readingGaps, renderGaps, type Supplement, type Trace } from "./book_gaps";
 import type { ImportTask } from "./api";
 import "./book_review.css";
@@ -6,6 +7,7 @@ import { getTransport } from "./transport";
 
 type BranchReport = {
   revision: string;
+  consistency?: ConsistencyScan;
   paths?: { from: string; to: string; path: string; jump: number; label: number; guard?: string | null }[];
   articles: {
     key: string;
@@ -123,6 +125,9 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       const paths = document.createElement("section");
       paths.className = "book-branches book-reading-paths";
       paths.setAttribute("aria-label", "跨章连读");
+      const consistency = document.createElement("section");
+      consistency.className = "book-branches book-consistency";
+      consistency.setAttribute("aria-label", "目录检查");
       const groups = readingGaps(entries);
       const gaps = groups.length ? document.createElement("section") : undefined;
       if (gaps) {
@@ -157,7 +162,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       const load = async () => {
         if (loaded) return;
         loaded = true;
-        paths.textContent = table.textContent = "正在读取固定版本源码…";
+        consistency.textContent = paths.textContent = table.textContent = "正在读取固定版本源码…";
         if (gaps) gaps.textContent = paths.textContent;
         try {
           const data = await getTransport().request<BranchReport>("GET", "/api/books/" + id + "/branches");
@@ -175,6 +180,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
             pair.refs.set(path + " · 第 " + jump + " 行 → 第 " + label + " 行", guard ?? null);
             pairs.set(id, pair);
           }
+          showConsistency(consistency, data.consistency, entries, pick, key => start(key, "--align-topic"));
           if (gaps) renderGaps(gaps, groups, data, pick, focusGap, (keys, command) => start(keys.join(","), command));
           paths.replaceChildren();
           line(paths, pairs.size
@@ -259,7 +265,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           refresh();
         } catch (error) {
           loaded = false;
-          paths.textContent = table.textContent = "检查失败，重新点击当前标签可重试。" + String(error);
+          consistency.textContent = paths.textContent = table.textContent = "检查失败，重新点击当前标签可重试。" + String(error);
           if (gaps) gaps.textContent = paths.textContent;
         }
       };
@@ -278,7 +284,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
         }
       };
       bookViews(box, tasks, this.add, {
-        table, paths, gaps, load,
+        table, paths, gaps, consistency, load,
         align: article => {
           const key = byTask.get(article)?.[0];
           if (key) void start(key, "--align-topic");

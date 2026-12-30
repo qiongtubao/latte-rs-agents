@@ -55,6 +55,12 @@ class Editor(Writer):
             return dict(title="负数取反后会得到什么", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
         if "独立审查一篇文章的标题" in prompt:
             assert "能判断负数取反后的符号" in prompt and "return -x;" in prompt
+            text = self.server.messages[-1]["content"]
+            if isinstance(text, list):
+                text = "".join(chunk.get("text", "") for chunk in text)
+            candidate = json.JSONDecoder().raw_decode(text.split("待审文案 ", 1)[1])[0]
+            assert set(candidate) == {"title", "question", "goal"}
+            assert "approved_experiment" in prompt
             self.server.alignment_reviews += 1
             return dict(decision="pass", reason="返回取反结果，能据此判断符号。")
         if "为初学者回答一个基础问题" in prompt:
@@ -109,6 +115,7 @@ int serve(int x) { return route(x, &recover); }
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, dict(os.environ, LATTE_HOME=str(home)), "/code2book paths=lib.c")
     assert server.cards == server.edits == server.reassessed == 1, result[-1800:]
     assert "plan-workflow:code2book_plan:" in result, result[-1800:]
+    assert "目录检查覆盖 3 篇" in result, result[-1800:]
     path, = (cwd / ".latte/code2book").glob("*/outline.json")
     book = json.loads(path.read_text())["outline"]
     assert book["title"] == "一个数字的旅程"

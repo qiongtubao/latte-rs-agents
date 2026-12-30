@@ -290,3 +290,33 @@ it("同主题只修订指定篇目的文案，旧提案没有学习目标时不�
   actions[0].click();
   expect(submit).toHaveBeenCalledWith("/code2book --review book1 b --align-topic");
 });
+
+it("目录检查只按当前提案的编号修订，不混入批量复审选择", async () => {
+  const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
+    revision: "abc", articles: ["a","b"].map(key => ({ key, report: null })),
+    consistency: { checked: 1, skipped: 1, findings: [{ key: "b", topic: "为什么查两次表？",
+      question: "算出了多少字节？", goal: "能计算大小", focus: ["正文问题承诺具体数值"], wording: [] }] },
+  });
+  try {
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const articles = ["a","b"].map(key => ({title: "[" + key + "] 标题", task_type: "code2book_article"}));
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/book1/README.md",
+      subtasks: [{ title: "chapter", subtasks: articles }] }],
+      "plan-workflow:code2book_plan:book1-1", submit)!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    review.mount(box, document.createElement("button"), document.createElement("button"));
+    const tab = Array.from(box.querySelectorAll<HTMLButtonElement>(".book-views button")).find(b => b.textContent === "目录检查")!;
+    tab.click();
+    await vi.waitFor(() => expect(box.textContent).toContain("正文问题承诺具体数值"));
+    expect(box.textContent).toContain("1 篇缺少");
+    box.querySelector<HTMLButtonElement>(".book-consistency > button")!.click();
+    expect(box.textContent).toContain("局部审核优化（1 篇）");
+    tab.click();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+    box.querySelector<HTMLButtonElement>(".book-consistency .align-article")!.click();
+    expect(submit).toHaveBeenCalledWith("/code2book --review book1 b --align-topic");
+  } finally { request.mockRestore(); }
+});

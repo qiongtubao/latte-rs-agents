@@ -8325,7 +8325,10 @@ pub(crate) fn submit_plan_proposal(
         (!session_id.is_empty()).then_some((cwd, session_id)),
     );
     let _ = event_tx.send(proposed);
-    let dependency_note = if book_plan { String::new() } else if dependency_edges == 0 && total_tasks > 1 {
+    let dependency_note = if book_plan {
+        role_id.strip_prefix("workflow:code2book_plan:")
+            .and_then(|id| crate::code2book::scan_summary(cwd, id)).unwrap_or_default()
+    } else if dependency_edges == 0 && total_tasks > 1 {
         "⚠️ 本清单声明 0 条依赖边，同层任务默认可并行；若存在先修顺序，请补 depends_on 后重新提交。"
             .to_string()
     } else {

@@ -134,7 +134,8 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
         json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key),
                "trace":traces.get(&a.key),"supplements":supplements})
     }).collect::<Vec<_>>();
-    Ok(json!({"revision":book.revision,"articles":articles,"paths":reading_paths::collect(cwd, &book)}))
+    Ok(json!({"revision":book.revision,"articles":articles,"paths":reading_paths::collect(cwd, &book),
+        "consistency":crate::code2book::consistency::scan(&book.outline)}))
 }
 
 #[cfg(test)]
