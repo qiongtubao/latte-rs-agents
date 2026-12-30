@@ -378,7 +378,7 @@ impl ChatCmd {
             let input = input.trim_end_matches(['\n', '\r']);
             let command = input.split_whitespace().next().unwrap_or_default();
             // Exit commands must not consume a model turn when stdin is piped.
-            if matches!(command, "/quit" | "/exit" | "/wf" | "/wf-resume" | "/book-read")
+            if matches!(command, "/quit" | "/exit" | "/wf" | "/wf-resume" | "/book-read" | "/memory")
                 || book_workflow_command(command).is_some()
             {
                 session.handle_command(input).await?;
@@ -897,6 +897,10 @@ impl ChatSession {
 
         match cmd {
             "/exit" | "/quit" => return Ok(true),
+            "/memory" => {
+                let result = self.runner.memory_command(&rest).await.map_err(anyhow::Error::msg)?;
+                ui_println!("{}", result);
+            }
             "/book-read" => {
                 let memory = match rest.as_slice() {
                     [book, "index"] => Some(latte_agent_core::code2book::index_memory(&self.goal_cwd, book).await),
@@ -1490,7 +1494,7 @@ async fn build_runner(
     // back to the chat log or session directory.
     let with_session = |r: AgentRunner| r.with_session_id(debug_flags.session_id.clone());
     let runner = if !role.allowed_tools.is_empty() {
-        let tm = build_tool_manager(&role.allowed_tools)
+        let tm = latte_agent_core::controller::build_tool_manager_at(cwd, &role.allowed_tools)
             .await
             .map_err(|e| format!("tool setup failed: {}", e))?;
         // Register the delegate tool so the manager can dispatch
@@ -3494,6 +3498,7 @@ fn print_help() {
          /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
+         /memory status | recall <query> | retain <id> <text>    Project memory without a model turn\n\
          /book-read <id> index   Send lesson summaries to the configured memory backend\n\
          /book-read <id> recall <key>   Preview bridge evidence without model calls\n\
          /book-read <id> plan    Preview automatic checks without model calls\n\
@@ -3892,6 +3897,7 @@ fn is_known_command(line: &str) -> bool {
         "/code2book",
         "/book-outline",
         "/book-plan",
+        "/memory",
         "/book-read",
         "/book-write",
         "/book-export",

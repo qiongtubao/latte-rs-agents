@@ -1,7 +1,7 @@
 //! Read only earlier lessons in this book. Do not mix in other projects,
 //! global chat history, unreviewed manual drafts or future learning goals.
 use super::*;
-use latte_agent_mem::{AgentMemory, Config, Error, Hit, Memory, Record};
+use latte_agent_mem::{AgentMemory, Error, Hit, Memory, Record};
 
 fn namespace(book: &str, saved: &Book) -> Result<String, Error> {
     let outline = serde_json::to_vec(&saved.outline).map_err(|_| Error::Input)?;
@@ -13,14 +13,7 @@ fn namespace(book: &str, saved: &Book) -> Result<String, Error> {
 }
 
 fn configured(project: &Path, book: &str, saved: &Book) -> Result<Option<Memory>, Error> {
-    let Some(path) = std::env::var_os("LATTE_AGENT_MEMORY_CONFIG") else {
-        return Ok(None);
-    };
-    let project = project.canonicalize().map_err(|_| Error::Config)?;
-    Config::load(Path::new(&path))?.open(
-        project.to_str().ok_or(Error::Config)?,
-        &namespace(book, saved)?,
-    )
+    crate::project_memory::configured(project, || namespace(book, saved))
 }
 
 fn query(a: &Article) -> String {

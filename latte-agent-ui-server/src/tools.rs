@@ -531,6 +531,8 @@ mod tests {
         let ids: BTreeSet<&str> = tools.iter().map(|t| t.id.as_str()).collect();
         for expected in [
             "code_graph",
+            "memory_recall",
+            "memory_retain",
             "doc_graph_scan",
             "doc_graph_context",
             "doc_index",

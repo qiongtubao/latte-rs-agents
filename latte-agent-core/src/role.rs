@@ -210,6 +210,7 @@ impl RoleTemplate {
                 allowed_tools.push(t.clone());
             }
         }
+        crate::project_memory::grants(&self.id, &mut allowed_tools);
         allowed_tools
     }
 

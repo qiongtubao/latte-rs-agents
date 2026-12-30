@@ -5724,6 +5724,11 @@ impl AgentRunner {
     pub(crate) fn has_todo_state(&self) -> bool {
         self.todo_state.is_some()
     }
+    /// Execute only the memory tools available to this runner, without a model turn.
+    pub async fn memory_command(&self, args: &[&str]) -> Result<serde_json::Value, String> {
+        crate::project_memory::command(self.tool_manager.as_ref(), args).await
+    }
+
     /// 测试用：取 tool manager 句柄（接线回归测试需要在 runner 构建
     /// 之后直接执行工具，验证注册的是哪个实现）。
     #[cfg(test)]

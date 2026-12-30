@@ -916,7 +916,7 @@ pub enum ChatEvent {
 /// write/edit/bash，委派出去等于绕过只读沙箱（opencode 的 plan agent
 /// 同理只留只读 + plan 产出）。
 pub const PLAN_MODE_READONLY_TOOLS: &[&str] =
-    &["read", "search", "code_graph", "ask", "plan", "todo"];
+    &["read", "search", "code_graph", "ask", "plan", "todo", "memory_recall"];
 
 /// plan mode 的工具收敛：角色 allowlist ∩ 只读白名单。
 pub fn plan_mode_filter_tools(allowed: &[String]) -> Vec<String> {
@@ -5442,6 +5442,7 @@ pub async fn build_tool_manager_at(
         keep.insert("code_graph".into());
     }
 
+    let memory = crate::project_memory::register(&mgr, cwd, &keep)?;
     // Bind project tools after caching the process-wide pool. Apply the
     // same per-tool allowlist to CLI, Web, and workflow runners.
     let docs = ["doc_graph_scan", "doc_graph_context", "doc_write", "doc_index"]
@@ -5460,7 +5461,7 @@ pub async fn build_tool_manager_at(
         }
     }
 
-    if docs {
+    if docs || memory {
         enrich_registered_tools(&mgr, cwd);
     }
     crate::tool_docs::register_live_manager(cwd, &mgr);

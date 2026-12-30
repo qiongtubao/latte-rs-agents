@@ -78,6 +78,8 @@ pub const BRIEF_MAX_CHARS: usize = 60;
 pub const DYNAMIC_TOOL_CATALOG: &[(&str, &str)] = &[
     ("ask", "向用户抛出一道选择题并弹出选择框（支持单选/多选、配图、图片网格、自定义上传）。仅用于需要用户拍板的取舍。"),
     ("delegate", "把独立子任务派发给专业角色（programmer / architect / reviewer …），完成后综合核对结果。运行时描述附带当前可用角色清单。"),
+    ("memory_recall", "检索当前项目跨会话保存的事实和约定，需启用记忆配置。"),
+    ("memory_retain", "按用户要求保存项目事实，需开启记忆写入权限。"),
     ("doc_graph_context", "基于查询预读 doc-graph 知识图谱中相关文档块，返回 overview + index + pages。"),
     ("doc_graph_scan", "重建 doc-graph 知识图谱索引（扫描 .latte-review/docs/ 下所有 .md，更新 graph.json）。"),
     ("doc_index", "生成 doc-graph 文档索引（docs/index.md 目录表）。"),
