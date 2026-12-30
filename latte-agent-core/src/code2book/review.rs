@@ -433,6 +433,11 @@ pub(crate) enum ReviewRepair {
 // and retain independent findings through the usual conflict recovery.
 fn disputed_slot(field: &str, reason: &str) -> Option<String> {
     let selected = prose::prose_slot(field)?;
+    if ["此槽位语义正确无需改动", "本槽位无需修改", "此字段无需修改", "本字段无需修改"]
+        .iter().any(|claim| reason.contains(claim))
+    {
+        return Some(format!("意见明确表示 {selected} 无需改动。请删除只作核对说明的修改项，保留其余实际错误。"));
+    }
     let (before, after) = reason.split_once("需要修改的是")?;
     if !["不需要修改", "无需修改", "不要改动", "无需改动"].iter().any(|s| before.contains(s)) {
         return None;
@@ -798,6 +803,7 @@ pub(super) struct ReviewScope {
     citations: BTreeMap<String, Vec<Source>>,
     bounds: BTreeMap<String, Definition>,
     experiment_lines: BTreeMap<String, BTreeSet<usize>>,
+    condition_definitions: BTreeMap<String, Vec<Source>>,
     flags: BTreeMap<String, BTreeSet<(String, bool)>>,
     symbols: BTreeSet<String>,
     articles: BTreeMap<String, (String, BTreeSet<String>)>,
@@ -837,6 +843,31 @@ impl ReviewScope {
                     flags.extend(experiment_flags(&other.condition));
                 }
                 scope.flags.insert(a.key.clone(), flags);
+                // Conditions often assign meaning to a callee's return value.
+                // Only consider names in the experiment, never the whole graph.
+                let inputs = std::iter::once(c.condition.as_str())
+                    .chain(c.contrast.iter().map(|x| x.condition.as_str()));
+                let mut helpers = Vec::new();
+                for name in inputs.flat_map(planning::tokens) {
+                    let Some([(path, site)]) = definitions.get(name).map(Vec::as_slice) else { continue };
+                    if !identifier(name) || !safe_path(path)
+                        || std::iter::once(&a.source).chain(&a.supporting_sources).any(|s| s.symbol == name)
+                        || helpers.iter().any(|s: &Source| s.symbol == name)
+                    {
+                        continue;
+                    }
+                    let (Some(start), Some(end)) = (site["start"].as_u64(), site["end"].as_u64()) else { continue };
+                    let source = Source {
+                        path: (*path).to_owned(), symbol: name.to_owned(),
+                        start: start as usize, end: end as usize, definition: None,
+                    };
+                    if validate_citation_range(&source).is_ok() {
+                        helpers.push(source);
+                    }
+                }
+                if !helpers.is_empty() {
+                    scope.condition_definitions.insert(a.key.clone(), helpers);
+                }
             }
             // Use only an unambiguous indexed definition containing the
             // primary citation. Never rely on a range supplied by the writer.
@@ -920,6 +951,28 @@ impl ReviewScope {
         }
         if !shared.is_empty() {
             view.insert("$shared_setup_evidence".into(), json!(shared));
+        }
+        // Project read-only, whole definitions only. Revalidate both ends
+        // against the pinned blob; never treat an indexed slice as a body.
+        let mut budget = 4096usize;
+        for (key, helpers) in &self.condition_definitions {
+            let Some(entry) = view.get_mut(key).and_then(Value::as_object_mut) else { continue };
+            entry.remove("condition_definitions");
+            let mut shown = Vec::new();
+            let mut seen = BTreeSet::new();
+            for source in helpers.iter().take(3) {
+                if budget == 0 { break; }
+                let Ok(raw) = source_text(cwd, revision, &source.path) else { continue };
+                for excerpt in review_evidence::condition_bodies(&raw, source) {
+                    if !seen.insert(excerpt["source"].to_string()) { continue; }
+                    let Some(left) = budget.checked_sub(excerpt.to_string().len()) else { break };
+                    budget = left;
+                    shown.push(excerpt);
+                }
+            }
+            if !shown.is_empty() {
+                entry.insert("condition_definitions".into(), Value::Array(shown));
+            }
         }
         // A synthesis is reviewed separately from its contributors. Expose
         // their pinned results as read-only context, without adding targets
@@ -3194,6 +3247,47 @@ mod tests {
         assert!(apply(&after).is_err());
         round.fixed.insert("articles.page-0.coverage.observe".into());
         assert!(round.bind(&raw, &text).is_err());
+    }
+
+    #[test]
+    fn experiment_helpers_are_unique_complete_pinned_and_local() {
+        let (repo, revision) = super::super::outline_repair_tests::pinned_c_fixture();
+        std::fs::write(repo.path().join("src/pac.c"), "int pac_purge(void){ return 99; }").unwrap();
+        let mut outline = draft();
+        outline["parts"][0]["chapters"][0]["articles"][0]["coverage"] = json!({
+            "stages":["branch"], "condition":"开启入口", "observe":"观察返回值",
+            "contrast":{"condition":"pac_purge() 返回 17", "observe":"进入另一分支"}
+        });
+        let definition = json!({"symbol":"pac_purge","start":1,"end":5});
+        let view = |defs: Value| {
+            let survey: Survey = decode(&json!({"revision":revision,"topic":"example","format":"md",
+                "files":{"src/pac.c":{"result":{"definitions":defs}}}}).to_string()).unwrap();
+            let scope = ReviewScope::new(&decode(&outline.to_string()).unwrap(), Some(&survey));
+            let raw = json!({"$review_projection":{"revision":revision},"page-0":{},"page-1":{}}).to_string();
+            decode::<Value>(&review_view(&raw, None, Some(repo.path()), Some(&scope))).unwrap()
+        };
+        let batch = view(json!([definition]));
+        assert_eq!(batch["page-0"]["condition_definitions"][0]["code"][3], "4     return 17;");
+        assert!(batch["page-1"].get("condition_definitions").is_none());
+        for defs in [json!([definition,definition]), json!([{"symbol":"pac_purge","start":2,"end":4}])] {
+            assert!(view(defs)["page-0"].get("condition_definitions").is_none());
+        }
+    }
+
+    #[test]
+    fn alignment_counterexample_is_scoped_and_does_not_decide_the_verdict() {
+        let mut outline = draft();
+        let article = &mut outline["parts"][0]["chapters"][0]["articles"][0];
+        article["question"] = json!("对齐要求不是 2 的倍数会怎样？");
+        article["coverage"] = json!({"stages":["branch"],"condition":"非 2 的幂","observe":"检查失败"});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        let mut vars = Default::default();
+        round.project_item(&text, &mut vars);
+        assert!(round.item_prompt(&vars).unwrap().contains("24 是前者"));
+        assert!(disputed_slot("coverage.condition", "此槽位语义正确无需改动，仅作为核对说明").is_some());
+        assert!(disputed_slot("coverage.condition", "请修正命中条件，返回值无需改动").is_none());
     }
 
     #[test]

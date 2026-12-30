@@ -727,6 +727,41 @@ fn calls<'a>(sites: &'a [symbols::Site], root: &Source) -> Vec<&'a str> {
         .collect()
 }
 
+// Some short helpers delegate their return condition to a second predicate
+// missing from the survey. Only follow one local edge, never a name search.
+pub(super) fn condition_bodies(raw: &str, source: &Source) -> Vec<Value> {
+    let Ok(language) = graph_language(&source.path) else { return Vec::new() };
+    let Ok(sites) = symbols::index(language, raw) else { return Vec::new() };
+    let Some(root) = local_definition(&source.path, &sites, &source.symbol) else {
+        return Vec::new();
+    };
+    if root.start != source.start || root.end != source.end {
+        return Vec::new();
+    }
+    let nested = calls(&sites, &root).into_iter()
+        .filter_map(|name| local_definition(&source.path, &sites, name))
+        .filter(|s| s.end < root.start || s.start > root.end)
+        .find(|s| validate_citation_range(s).is_ok());
+    std::iter::once(root).chain(nested)
+        .filter(|s| validate_citation_range(s).is_ok())
+        .map(|s| {
+            let code: Vec<_> = raw.lines().skip(s.start - 1).take(s.end - s.start + 1).collect();
+            json!({"source":s, "code":code})
+        }).collect()
+}
+
+#[test]
+fn condition_bodies_stop_after_one_local_edge_and_skip_ambiguous_names() {
+    let raw = "int deep(void){return 1;}\nint skip(void){return deep();}\nint prep(void){return skip();}";
+    let source = Source {
+        path: "test.c".into(), symbol: "prep".into(), start: 3, end: 3, definition: None,
+    };
+    let bodies = condition_bodies(raw, &source);
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["source"]["symbol"], "skip");
+    assert_eq!(condition_bodies(&format!("{raw}\nint skip(void){{return 0;}}"), &source).len(), 1);
+}
+
 // Prefer a verified path back to a cited function. Otherwise keep local
 // breadth-first expansion, even when graph hints are missing or stale.
 pub(super) async fn prefetch_neighbors(
