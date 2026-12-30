@@ -132,3 +132,7 @@
 .book-semantic select { display: block; width: 100%; padding: 6px; margin-bottom: 6px; box-sizing: border-box; }
 .book-semantic > strong { display: block; margin-top: 8px; }
 .book-semantic article { padding: 10px; background: #f8fafc; border-radius: 8px; }
+.book-semantic summary { cursor: pointer; margin: 8px 0; color: #1d4ed8; }
+.book-reading-plan { max-height: 225px; overflow-y: auto; padding: 0 10px 8px; background: #f8fafc; }
+.book-reading-plan button { text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+.book-reading-plan div { color: #475569; margin-top: 3px; }

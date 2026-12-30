@@ -52,6 +52,8 @@ mod iteration;
 pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
+mod routing;
+pub use routing::{reading_plan, ReadingPlan};
 mod semantic;
 pub use semantic::{focused_trial, semantic_trial};
 pub(crate) use consistency::scan_summary;

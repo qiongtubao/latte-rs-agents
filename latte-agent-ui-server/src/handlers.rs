@@ -1430,6 +1430,14 @@ pub(crate) async fn book_reader_models(State(state): State<AppState>) -> Json<Ve
     Json(names)
 }
 
+pub(crate) async fn book_reading_plan(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<latte_agent_core::code2book::ReadingPlan>, (StatusCode, String)> {
+    latte_agent_core::code2book::reading_plan(&state.backend.cwd, &id)
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub(crate) async fn book_semantic_trial(
     axum::extract::Path(id): axum::extract::Path<String>,
     State(state): State<AppState>,

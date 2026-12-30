@@ -16,6 +16,34 @@ const evidence: Record<Focus, (keyof Copy)[]> = {
   general: ["title", "question", "goal"], actor: ["question"], terms: ["title"],
   scope: ["question", "goal"], spoiler: ["title", "question"], analogy: ["title", "question", "goal"],
 };
+type Job = { sample: Sample; focus: Focus; reason: string };
+type Plan = { book: string; role: string; calls: number; rows: {
+  key: string; card: Copy; checks: { focus: Focus; reason: string }[];
+}[] };
+const jobId = (key: string, focus: Focus) => focus + ":" + key;
+const short = (focus: Focus) => checks[focus].split(" · ")[0];
+
+function parsePlan(plan: Plan, book: string, samples: Sample[]) {
+  const jobs: Job[] = [];
+  const fail = () => { throw Error("分配计划与当前提案不一致，请重新打开提案。"); };
+  if (plan.book !== book || plan.role !== "book_reader" || plan.rows.length !== samples.length) fail();
+  const byKey = new Map(plan.rows.map(r => [r.key, r]));
+  for (const sample of samples) {
+    const row = byKey.get(sample.key);
+    if (!row || row.card.title !== sample.title || row.card.question !== sample.question ||
+        row.card.goal !== sample.goal || !Array.isArray(row.checks)) return fail();
+    const seen = new Set<Focus>();
+    for (const {focus, reason} of row.checks) {
+      if (!Object.hasOwn(checks, focus) || focus === "general" || seen.has(focus) ||
+          typeof reason !== "string" || !reason.trim()) fail();
+      seen.add(focus);
+      jobs.push({sample, focus, reason});
+    }
+  }
+  if (plan.calls !== jobs.length) fail();
+  return jobs;
+}
+
 type Report = {
   focus?: Focus;
   book: string; key: string; provider: string; model: string; card: Copy;
@@ -54,7 +82,13 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
   const check = node("select");
   check.setAttribute("aria-label", "选择审核项");
   for (const [id, name] of Object.entries(checks)) check.add(new Option(name, id));
-  const focus = () => check.value as Focus;
+  check.add(new Option("自动分配 · 先预览，再按需试读", "auto"));
+  const auto = () => check.value === "auto";
+  const preview = node("details");
+  const allocation = node("div");
+  let planned: Job[] | undefined;
+  let jobs: Job[] = [];
+  let planning = false;
   const picker = node("select");
   picker.setAttribute("aria-label", "选择试读篇目");
   for (const a of samples) picker.add(new Option(a.key + "　" + a.title, a.key));
@@ -66,59 +100,93 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
   const summary = node("strong");
   const results = node("div");
   const warning = node("small");
-  view.append(node("p", "每篇只调用一次模型，按所选审核项发送对应字段。单项通过仅代表该项未发现问题。不会改稿或自动导入。"),
-    model, check, picker, one, batch, stop, status, warning, summary, results);
+  view.append(node("p", "每个审核项调用一次模型，只发送本项需要的字段。单项通过仅代表该项未发现问题。不会改稿或自动导入。"),
+    model, check, picker, allocation, one, batch, stop, status, warning, preview, summary, results);
   // Retain one conflicting judgment across reruns. Never let a later clear
   // silently erase the evidence behind an earlier request for review.
   const conflicts = new Map<string, Report>();
   const reports = new Map<string, Report>();
   function record(r: Report) {
-    const prior = reports.get(r.key);
-    if (prior && prior.verdict.label !== r.verdict.label) conflicts.set(r.key, prior);
-    reports.delete(r.key);
-    reports.set(r.key, r);
+    const id = jobId(r.key, r.focus ?? "general");
+    const prior = reports.get(id);
+    if (prior && prior.verdict.label !== r.verdict.label) conflicts.set(id, prior);
+    reports.delete(id);
+    reports.set(id, r);
   }
   const download = button("导出模型试读");
   summary.after(download);
   download.onclick = () => {
     const link = node("a");
-    const data = { version: 2, book, focus: focus(), model: model.value, total: samples.length,
-      reports: [...reports.values()], conflicts: [...conflicts.values()] };
+    const ids = new Set(jobs.map(j => jobId(j.sample.key, j.focus)));
+    const included = (r: Report) => ids.has(jobId(r.key, r.focus ?? "general"));
+    const data = { version: 3, book, focus: check.value, model: model.value, total: samples.length,
+      assignments: jobs.map(j => ({ key: j.sample.key, focus: j.focus, reason: j.reason })),
+      reports: [...reports.values()].filter(included), conflicts: [...conflicts.values()].filter(included) };
     link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-    link.download = "code2book-model-trial-" + focus() + ".json";
+    link.download = "code2book-model-trial-" + check.value + ".json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };
   let busy = false, stopping = false, loading = false;
-  function storage() {
-    return focus() === "general" ? "latte:semantic:v1:" + book + ":" + model.value
-      : "latte:semantic:v2:" + book + ":" + focus() + ":" + model.value;
+  function storage(focus: Focus) {
+    return focus === "general" ? "latte:semantic:v1:" + book + ":" + model.value
+      : "latte:semantic:v2:" + book + ":" + focus + ":" + model.value;
   }
+  const done = (j: Job) => reports.has(jobId(j.sample.key, j.focus));
+  const selected = () => jobs.filter(j => j.sample.key === picker.value);
   function update() {
-    const remaining = samples.length - reports.size;
-    model.disabled = check.disabled = picker.disabled = busy;
-    one.disabled = busy || !model.value;
-    batch.disabled = one.disabled || !remaining;
-    batch.textContent = "试读剩余 " + remaining + " 篇";
+    const remaining = jobs.filter(j => !done(j)).length;
+    const current = selected();
+    preview.hidden = allocation.hidden = !auto();
+    if (auto()) {
+      const covered = new Set(jobs.map(j => j.sample.key)).size;
+      preview.replaceChildren(node("summary", !planned ? "自动分配计划" :
+        "独立试读 · " + covered + " 篇共 " + jobs.length + " 项，" + (samples.length - covered) + " 篇未安排（不代表通过）"));
+      const list = node("div");
+      list.className = "book-reading-plan";
+      for (const j of jobs) {
+        const link = button(j.sample.key + " · " + short(j.focus) + (done(j) ? "（已完成）" : "") + "　" + j.sample.title);
+        link.disabled = busy;
+        link.onclick = () => {
+          picker.value = j.sample.key;
+          preview.open = false;
+          update();
+          picker.focus();
+        };
+        list.append(link, node("div", j.reason));
+      }
+      preview.append(list);
+      allocation.textContent = !planned ? "" : current.map(j => short(j.focus) + "　" + j.reason).join(" / ") ||
+        "本篇没有触发专项，仍可手动选择试读。";
+    }
+    model.disabled = check.disabled = picker.disabled = busy || planning;
+    one.disabled = busy || planning || !model.value || !current.length;
+    batch.disabled = busy || planning || !model.value || !remaining;
+    one.textContent = auto() && current.length
+      ? (current.some(done) ? "重新试读本篇全部 " : "试读本篇 ") + current.length + " 项" : "试读本篇";
+    batch.textContent = "试读剩余 " + remaining + (auto() ? " 项" : " 篇");
+    stop.textContent = auto() ? "本项结束后停止" : "本篇结束后停止";
     stop.hidden = !busy;
     stop.disabled = stopping;
-    const values = [...reports.values()];
-    const names = focus() === "general" ? labels : { ...labels, clear: "本项未发现问题" };
-    const prefix = focus() === "general" ? "" : "【" + checks[focus()].split(" · ")[0] + "】";
-    summary.textContent = "已试读 " + values.length + " / " + samples.length + " 篇　" +
+    const ids = new Set(jobs.map(j => jobId(j.sample.key, j.focus)));
+    const values = [...reports].filter(([id]) => ids.has(id)).map(([,r]) => r);
+    const names = check.value === "general" ? labels : { ...labels, clear: "本项未发现问题" };
+    summary.textContent = "已试读 " + values.length + " / " + jobs.length + (auto() ? " 项　" : " 篇　") +
       (Object.keys(labels) as Label[]).map(k => names[k] + " " + values.filter(r => r.verdict.label === k).length).join(" · ");
-    summary.textContent += " · 其中结论有分歧 " + conflicts.size;
-    download.disabled = busy || !reports.size;
+    summary.textContent += " · 其中结论有分歧 " + [...conflicts.keys()].filter(id => ids.has(id)).length;
+    download.disabled = busy || !values.length;
     results.replaceChildren();
     for (const r of values.reverse()) {
       const item = node("article");
+      const itemFocus = r.focus ?? "general";
+      const prefix = itemFocus === "general" ? "" : "【" + short(itemFocus) + "】";
       const v = r.verdict;
       const hints = evaluateCopy(r.card);
       item.append(node("strong", prefix + names[v.label] + " · " + r.key + "　" + r.card.title),
         node("div", r.provider + " / " + r.model), node("p", "读者理解　" + v.reading),
         node("div", fields[v.field] + "原文　「" + v.quote + "」"), node("p", v.reason),
         node("div", "单篇规则　" + (hints.map(i => i.reason).join(" ") || "无提醒")));
-      const prior = conflicts.get(r.key)?.verdict;
+      const prior = conflicts.get(jobId(r.key, itemFocus))?.verdict;
       if (prior) item.append(node("strong", "同一模型结论有分歧，建议人工核对"),
         node("p", "此前判断　" + names[prior.label] + " · " + fields[prior.field] + "「" + prior.quote + "」" + prior.reason));
       const handoff = button("转到人工审核");
@@ -129,32 +197,51 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
       results.append(item);
     }
   }
-  check.onchange = model.onchange = () => {
+  picker.onchange = update;
+  check.onchange = model.onchange = async () => {
     reports.clear();
     conflicts.clear();
     status.textContent = "";
-    try {
-      const saved = JSON.parse(localStorage.getItem(storage()) ?? "[]");
-      for (const r of saved) {
-        const a = samples.find(s => s.key === r?.key);
-        if (a && matches(r, book, a, model.value, focus())) record(r);
-      }
-    } catch { warning.textContent = "无法恢复试读结果。"; }
+    if (auto() && !planned) {
+      jobs = [];
+      planning = true;
+      status.textContent = "正在读取分配计划，不调用模型…";
+      update();
+      try {
+        const plan = await getTransport().request<Plan>("GET", "/api/books/" + book + "/reading-plan");
+        planned = parsePlan(plan, book, samples);
+        status.textContent = "";
+      } catch (e) { status.textContent = String(e) + " 切换审核项后可重试。"; }
+      finally { planning = false; }
+    }
+    jobs = auto() ? planned ?? [] : samples.map(sample => ({ sample, focus: check.value as Focus, reason: "" }));
+    for (const focus of new Set(jobs.map(j => j.focus))) {
+      try {
+        const saved = JSON.parse(localStorage.getItem(storage(focus)) ?? "[]");
+        for (const r of saved) {
+          const a = samples.find(s => s.key === r?.key);
+          if (a && matches(r, book, a, model.value, focus)) record(r);
+        }
+      } catch { warning.textContent = "无法恢复试读结果。"; }
+    }
     update();
   };
-  async function run(rows: Sample[]) {
+  async function run(rows: Job[]) {
     if (busy || !model.value) return;
     busy = true;
     stopping = false;
     update();
     try {
-      for (const a of rows) {
-        status.textContent = "正在试读 " + a.key + "…";
+      for (const {sample: a, focus} of rows) {
+        status.textContent = "正在试读 " + a.key + " · " + short(focus) + "…";
         const r = await getTransport().request<Report>("POST", "/api/books/" + book + "/semantic-trial",
-          { key: a.key, model: model.value, focus: focus() });
-        if (!matches(r, book, a, model.value, focus())) throw Error("审核项、篇目、引文或模型不匹配，请重新打开提案。");
+          { key: a.key, model: model.value, focus });
+        if (!matches(r, book, a, model.value, focus)) throw Error("审核项、篇目、引文或模型不匹配，请重新打开提案。");
         record(r);
-        try { localStorage.setItem(storage(), JSON.stringify([...conflicts.values(), ...reports.values()])); }
+        try {
+          const saved = [...conflicts.values(), ...reports.values()].filter(r => (r.focus ?? "general") === focus);
+          localStorage.setItem(storage(focus), JSON.stringify(saved));
+        }
         catch { warning.textContent = "浏览器无法保存结果。"; }
         update();
         if (stopping || !view.isConnected) break;
@@ -163,8 +250,8 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
     } catch (e) { status.textContent = "本轮已停止，未用失败结果替换原记录。" + String(e); }
     finally { busy = false; update(); }
   }
-  one.onclick = () => run([samples[picker.selectedIndex]]);
-  batch.onclick = () => run(samples.filter(a => !reports.has(a.key)));
+  one.onclick = () => run(selected());
+  batch.onclick = () => run(jobs.filter(j => !done(j)));
   stop.onclick = () => { stopping = true; stop.disabled = true; };
   update();
   return { view, async load() {

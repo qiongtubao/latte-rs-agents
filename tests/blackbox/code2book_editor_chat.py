@@ -206,6 +206,14 @@ int serve(int x) { return route(x, &recover); }
     server.gap_requests = 0
     before = path.read_bytes()
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)), f"/book-read {path.parent.name} plan")
+    plan = json.loads(next(line for line in result.splitlines() if line.startswith('{"book":')))
+    assert plan["role"] == "book_reader" and plan["calls"] == 0 and len(plan["rows"]) == 3
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/book-read {path.parent.name} lesson-1 missing-model auto")
+    assert "未安排专项，未调用模型" in result and path.read_bytes() == before
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)),
                        f"/book-read {path.parent.name} lesson-1 deepseek-v4-flash")
     assert '"label":"unsure"' in result and path.read_bytes() == before, result[-1800:]

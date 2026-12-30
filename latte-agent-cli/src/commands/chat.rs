@@ -898,6 +898,12 @@ impl ChatSession {
         match cmd {
             "/exit" | "/quit" => return Ok(true),
             "/book-read" => {
+                if let [book, "plan"] = rest.as_slice() {
+                    let plan = latte_agent_core::code2book::reading_plan(&self.goal_cwd, book)
+                        .map_err(anyhow::Error::msg)?;
+                    ui_println!("{}", serde_json::to_string(&plan)?);
+                    return Ok(false);
+                }
                 let [book, key, model, focus @ ..] = rest.as_slice() else {
                     return Err("用法：/book-read <大纲ID> <篇目key> <试读模型ID> [试读项]".into());
                 };
@@ -906,6 +912,23 @@ impl ChatSession {
                     [name] => *name,
                     _ => return Err("一次只能选一个试读项".into()),
                 };
+                if focus == "auto" {
+                    let plan = latte_agent_core::code2book::reading_plan(&self.goal_cwd, book)
+                        .map_err(anyhow::Error::msg)?;
+                    let row = plan.rows.iter().find(|r| r.key == *key)
+                        .ok_or_else(|| anyhow::anyhow!("原提案没有该篇目"))?;
+                    ui_println!("{}", serde_json::to_string(row)?);
+                    if row.checks.is_empty() {
+                        ui_println!("未安排专项，未调用模型，不代表通过。");
+                    }
+                    for check in &row.checks {
+                        let result = latte_agent_core::code2book::focused_trial(
+                            &self.goal_cwd, &self.resolver, book, key, model, check.focus,
+                        ).await.map_err(anyhow::Error::msg)?;
+                        ui_println!("{}", result);
+                    }
+                    return Ok(false);
+                }
                 let result = latte_agent_core::code2book::focused_trial(
                     &self.goal_cwd, &self.resolver, book, key, model, focus,
                 ).await.map_err(anyhow::Error::msg)?;
@@ -3462,7 +3485,8 @@ fn print_help() {
          /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
-         /book-read <id> <key> <model> [general|actor|terms|scope|spoiler|analogy]\n\
+         /book-read <id> plan    Preview automatic checks without model calls\n\
+         /book-read <id> <key> <model> [auto|general|actor|terms|scope|spoiler|analogy]\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
          /learn-plan outline:<id> Reuse a reviewed outline in learning planning\n\
          /book-write [--force] <id>/<chapter>/<article> Write or reuse one article\n\

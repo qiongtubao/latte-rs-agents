@@ -65,3 +65,48 @@ it("试读按篇停止，按模型恢复，拒绝错引且不覆盖旧结论", a
     expect(view.textContent).toContain("结论有分歧 0");
   } finally { request.mockRestore(); view.remove(); localStorage.clear(); }
 });
+
+it("自动分配按篇和审核项续跑，未安排的篇目不调模型，重复项拒绝执行", async () => {
+  const book = "wf-book_outline-2";
+  const card = { title: "缓存为什么会变空", question: "谁取走数据，返回什么？", goal: "判断结果" };
+  const rows = ["a","b"].map(key => ({ key, ...card }));
+  const items = [{focus:"actor", reason:"核对主语"}, {focus:"scope", reason:"核对追问"}];
+  const plan = { book, role:"book_reader", calls:2, rows: [
+    {key:"a", card, checks:items}, {key:"b",card,checks:[]} ] };
+  const verdict = { label:"clear", field:"question", quote:"取走", reading:"我要知道取走什么", reason:"能看出动作" };
+  const report = { book, card, key:"a", provider:"test", model:"reader", verdict };
+  const request = vi.spyOn(getTransport(),"request").mockResolvedValueOnce({roles:[]})
+    .mockResolvedValueOnce(["reader"])
+    .mockResolvedValueOnce({...plan,rows:[{key:"a",card,checks:[items[0],items[0]]},plan.rows[1]]})
+    .mockResolvedValueOnce(plan)
+    .mockResolvedValueOnce({...report,focus:"actor"}).mockResolvedValueOnce({...report,focus:"scope"});
+  const {view,load} = semanticTrial(book,rows,vi.fn());
+  document.body.append(view);
+  try {
+    await load();
+    const [model, check, picker] = view.querySelectorAll("select");
+    const [one,batch,stop] = view.querySelectorAll("button");
+    const select = (el:HTMLSelectElement,value:string) => { el.value=value; el.dispatchEvent(new Event("change")); };
+    select(model,"reader");
+    select(check,"auto");
+    await vi.waitFor(() => expect(view.textContent).toContain("计划与当前提案不一致"));
+    expect(batch.disabled).toBe(true);
+    select(check,"general");
+    select(check,"auto");
+    await vi.waitFor(() => expect(view.textContent).toContain("1 篇共 2 项"));
+    expect(request).toHaveBeenCalledTimes(4);
+    select(picker,"b");
+    expect(one.disabled).toBe(true);
+    batch.click();
+    stop.click();
+    await vi.waitFor(() => expect(view.textContent).toContain("已停止"));
+    select(check,"actor");
+    expect(view.querySelectorAll("article")).toHaveLength(1);
+    select(check,"auto");
+    expect(batch.textContent).toContain("剩余 1 项");
+    batch.click();
+    await vi.waitFor(() => expect(view.querySelectorAll("article")).toHaveLength(2));
+    expect(request.mock.calls.slice(4).map(c=>c[2])).toEqual(items.map(({focus})=>({key:"a",model:"reader",focus})));
+    expect(batch.disabled).toBe(true);
+  } finally { request.mockRestore(); view.remove(); localStorage.clear(); }
+});
