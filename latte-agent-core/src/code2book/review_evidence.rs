@@ -1,5 +1,6 @@
 //! Reuse pinned excerpts and prefetch bounded definitions or verified call sites.
 use super::*;
+pub(super) mod caller_setup;
 
 // Within one draft the normalized request is its own replay-stable key.
 type Pending = BTreeSet<EvidenceRequest>;

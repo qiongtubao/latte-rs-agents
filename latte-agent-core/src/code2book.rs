@@ -2778,6 +2778,7 @@ impl OutlineReview {
         for article in &selected {
             let mut entry = evidence.get(&article.key)
                 .and_then(Value::as_object).cloned().unwrap_or_default();
+            review_evidence::caller_setup::attach(cwd, &survey.revision, article, &mut entry);
             if complete.contains(&article.key) {
                 entry.remove("code");
                 entry.remove("definition_context");

@@ -1678,7 +1678,18 @@ impl ReviewRound {
         };
         vars.insert("outline_draft".into(), overview);
         if let Some(raw) = evidence {
-            vars.insert("outline_evidence".into(), review_view(raw, Some(&self.targets), Some(cwd), Some(&self.scope)));
+            let mut view = review_view(raw, Some(&self.targets), Some(cwd), Some(&self.scope));
+            if self.by_item {
+                if let (Ok(outline), Ok(mut data)) = (decode::<Outline>(draft), decode::<Value>(&view)) {
+                    if let Some(article) = outline_articles(&outline).find(|a| a.key == self.targets[0]) {
+                        if let Some(entry) = data.get_mut(&article.key).and_then(Value::as_object_mut) {
+                            review_evidence::caller_setup::attach(cwd, &self.scope.revision, article, entry);
+                            view = data.to_string();
+                        }
+                    }
+                }
+            }
+            vars.insert("outline_evidence".into(), view);
         }
         vars.insert("outline_review_focus".into(), self.focus());
         self.project_item(draft, vars);
