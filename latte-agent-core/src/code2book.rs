@@ -49,7 +49,7 @@ mod article_contract;
 mod impact;
 mod migration;
 mod iteration;
-pub(crate) use iteration::proposal::{GapProposal, GapResult};
+pub(crate) use iteration::{alignment::EditorialProposal, proposal::GapResult};
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
@@ -6250,6 +6250,9 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool, guides: &BTreeMap<Strin
                 if let Some(label) = topic.gap_label() {
                     let _ = write!(description, "\n{}", escape(&label));
                 }
+            }
+            if let Some(reader) = &article.reader {
+                let _ = write!(description, "\n学习目标　{}", escape(&reader.goal));
             }
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
             if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {

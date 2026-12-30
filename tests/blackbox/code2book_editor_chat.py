@@ -48,6 +48,15 @@ class Editor(Writer):
                     contrast=dict(condition="输入正三", observe="直接返回正三"))),
                 dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
             ])
+        if "为初学者对齐一篇文章" in prompt:
+            assert "负数为什么会变成正数？" in prompt and "return -x;" in prompt
+            assert "int serve(" not in prompt
+            self.server.aligned += 1
+            return dict(title="负数取反后会得到什么", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
+        if "独立审查一篇文章的标题" in prompt:
+            assert "能判断负数取反后的符号" in prompt and "return -x;" in prompt
+            self.server.alignment_reviews += 1
+            return dict(decision="pass", reason="返回取反结果，能据此判断符号。")
         if "为初学者回答一个基础问题" in prompt:
             assert "函数可以作为参数吗？" in prompt
             assert "return -x;" in prompt and "return fallback(x);" in prompt
@@ -124,6 +133,18 @@ int serve(int x) { return route(x, &recover); }
     assert f"plan-workflow:code2book_plan:{path.parent.name}-" in result, result[-1800:]
     assert list((cwd / ".latte/code2book").glob("*/outline.json")) == [path]
     assert path.read_bytes() == before
+
+    server.aligned = server.alignment_reviews = 0
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/code2book --review {path.parent.name} lesson-3 --align-topic")
+    assert server.aligned == server.alignment_reviews == 1, result[-1800:]
+    assert path.read_bytes() == before
+    revised, = set((cwd / ".latte/code2book").glob("*/outline.json")) - {path}
+    target = chapters[1]["articles"][1]
+    target.update(title="负数取反后会得到什么", question="负三取反后得到什么数？")
+    target["reader"]["goal"] = "能判断负数取反后的符号"
+    assert json.loads(revised.read_text())["outline"] == book
 
 
 if __name__ == "__main__":

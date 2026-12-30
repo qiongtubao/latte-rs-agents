@@ -99,3 +99,5 @@
 .book-gaps .gap-answer button { margin: 8px 0; padding: 7px 12px; color: white; background: #2456a6; border: none; border-radius: 6px; cursor: pointer; }
 .book-gaps .gap-answer button:disabled { opacity: .5; cursor: default; }
 .book-gaps article > button.gap-auto { background: #2456a6; color: white; margin-inline-start: 4px; }
+.book-contents .align-article { cursor: pointer; padding: 6px 10px; color: #2456a6; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; }
+.book-contents .align-article + small { display: block; margin: 4px 0 10px; color: #475569; }

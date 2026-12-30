@@ -279,6 +279,10 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       };
       bookViews(box, tasks, this.add, {
         table, paths, gaps, load,
+        align: article => {
+          const key = byTask.get(article)?.[0];
+          if (key) void start(key, "--align-topic");
+        },
         rename: (members, question) => {
           const keys = members.flatMap(task => byTask.get(task) ?? []);
           if (keys.length === members.length) void start(keys.join(","), "--topic " + question);

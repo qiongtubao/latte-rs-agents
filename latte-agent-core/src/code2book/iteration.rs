@@ -1,5 +1,6 @@
 //! Start a new proposal from a verified book, leaving the original run intact.
 use super::*;
+pub(crate) mod alignment;
 pub(crate) mod proposal;
 use crate::workflow::review::Ledger;
 
@@ -8,6 +9,8 @@ pub(super) struct Iteration {
     book: String,
     #[serde(default)]
     pub(super) auto_gap: bool,
+    #[serde(default)]
+    pub(super) align_topic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,7 +214,13 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let recovery = from
         .map(|run| recover(&project, run, &book, id, &targets, &mut seed))
         .transpose()?;
-    let topic_baseline = if topic {
+    let align_topic = note == "--align-topic" && recovery.is_none();
+    if note.starts_with("--align-topic") && (!align_topic || targets.len() != 1) {
+        return Err("对齐阅读主题时只能指定一篇文章，不接受额外指令".into());
+    }
+    let topic_baseline = if align_topic {
+        Some(compact(&original)?)
+    } else if topic {
         edit_topic(&mut seed, &original, &targets, note)?;
         Some(compact(&original)?)
     } else {
@@ -221,6 +230,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     survey.iteration = Some(Iteration {
         book: id.into(),
         auto_gap: note == "--auto-gap",
+        align_topic,
         recovery,
         topic_baseline,
         ledger: if targets.is_empty() {
@@ -229,7 +239,9 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
             approval.ledger
         },
         targets,
-        note: if note.starts_with("--resolve-gap ") || note == "--auto-gap" {
+        note: if align_topic {
+            "只核对本篇标题、问题、学习目标与阅读主题、实验和引文的一致性。".into()
+        } else if note.starts_with("--resolve-gap ") || note == "--auto-gap" {
             "核对本主题的补证答案。材料不足或答案有误时必须 blocked，不要反向改写原实验来迁就答案。"
                 .into()
         } else if note == "--reopen-gap" {
@@ -287,7 +299,7 @@ impl Iteration {
         seed: &str,
         current: &Outline,
         previous: &Ledger,
-        ledger: Ledger,
+        mut ledger: Ledger,
         links: &mut BTreeMap<String, Value>,
     ) -> Result<Ledger, String> {
         use crate::workflow::review::Status;
@@ -300,6 +312,7 @@ impl Iteration {
             return Err("局部复审的原始大纲与审核记录不匹配".into());
         }
         let mut changed = BTreeMap::new();
+        let mut goals = BTreeSet::new();
         let mut now = outline_articles(current);
         for old in baseline
             .parts
@@ -311,7 +324,16 @@ impl Iteration {
                 return Ok(ledger);
             };
             if old != new {
-                if !self.targets.contains(&old.key) || !wording_only(old, new) {
+                let mut wording = old.clone();
+                if self.align_topic {
+                    if let (Some(a), Some(b)) = (&mut wording.reader, &new.reader) {
+                        if a.goal != b.goal {
+                            goals.insert(old.key.clone());
+                            a.goal.clone_from(&b.goal);
+                        }
+                    }
+                }
+                if !self.targets.contains(&old.key) || !wording_only(&wording, new) {
                     return Ok(ledger);
                 }
                 changed.insert(old.key.clone(), json!({"before":old,"after":new}));
@@ -320,6 +342,16 @@ impl Iteration {
         }
         if &baseline != current || changed.is_empty() {
             return Ok(ledger);
+        }
+        // A teaching prerequisite need not be a scheduling dependency.
+        for article in outline_articles(current) {
+            if article
+                .reader
+                .as_ref()
+                .is_some_and(|r| goals.contains(&r.from))
+            {
+                ledger.reopen_approval(&article.key);
+            }
         }
         // Only unchanged, previously approved direct consumers can use the
         // narrow prompt. Open issues and structural edits keep full review.
@@ -330,6 +362,13 @@ impl Iteration {
                 .after
                 .iter()
                 .chain(article.writing_dependencies())
+                .chain(
+                    article
+                        .reader
+                        .iter()
+                        .map(|r| &r.from)
+                        .filter(|k| goals.contains(*k)),
+                )
                 .filter_map(|key| changed.get(key).map(|v| (key, v)))
                 .collect();
             if !inputs.is_empty() {

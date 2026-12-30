@@ -269,3 +269,24 @@ it("补证和重新打开均只提交当前主题，问题与答案可回看", a
     }
   } finally { request.mockRestore(); }
 });
+
+it("同主题只修订指定篇目的文案，旧提案没有学习目标时不提供入口", () => {
+  const articles = ["a", "b"].map(key => ({
+    title: "[" + key + "] 标题", task_type: "code2book_article",
+    description: "@book-article x\n问题？\n阅读主题　如何申请？" + (key === "b" ? "\n学习目标　能判断结果" : ""),
+  }));
+  const submit = vi.fn().mockResolvedValue(undefined);
+  const review = bookReview([{ title: "book", task_type: "code2book_book",
+    description: "@book-index docs/books/book1/README.md",
+    subtasks: [{ title: "chapter", subtasks: articles }] }],
+    "plan-workflow:code2book_plan:book1-1", submit)!;
+  const box = document.createElement("div");
+  box.innerHTML = '<div class="plan-import-list"></div>';
+  review.mount(box, document.createElement("button"), document.createElement("button"));
+  box.querySelector<HTMLTextAreaElement>("textarea")!.value = "不要带入";
+  box.querySelector<HTMLButtonElement>(".reading-topic .book-review-pick")!.click();
+  const actions = box.querySelectorAll<HTMLButtonElement>(".align-article");
+  expect(actions).toHaveLength(1);
+  actions[0].click();
+  expect(submit).toHaveBeenCalledWith("/code2book --review book1 b --align-topic");
+});

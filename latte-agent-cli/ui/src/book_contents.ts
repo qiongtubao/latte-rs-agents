@@ -27,6 +27,7 @@ export function readingEntry(article: ImportTask) {
   return { text: lines.join("\n"), kind: topic[1], question: topic[2], gap };
 }
 
+type AlignArticle = (article: ImportTask) => void;
 type RenameTopic = (members: ImportTask[], question: string) => void;
 
 function topicEditor(question: string, members: ImportTask[], rename: RenameTopic) {
@@ -54,7 +55,7 @@ function topicEditor(question: string, members: ImportTask[], rename: RenameTopi
   return panel;
 }
 
-function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic) {
+function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, align?: AlignArticle) {
   const view = element("section");
   view.className = "book-contents";
   view.setAttribute("aria-label", "书目录");
@@ -124,6 +125,13 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic) 
         name.append(element("span", group ? "任务 " + (j + 1) : (i + 1) + "." + (j + 1)), label);
         item.append(name);
         if (text) item.append(element("p", text));
+        if (group && align && text.split("\n").some(line => line.startsWith("学习目标　"))) {
+          const action = element("button", "按阅读主题修订本篇");
+          action.type = "button";
+          action.className = "align-article";
+          action.onclick = () => align(article);
+          item.append(action, element("small", "仅调整标题、正文问题和学习目标。复审通过后生成新提案。"));
+        }
         entry.append(item);
         add(article, entry);
         (group ?? section).append(entry);
@@ -136,7 +144,7 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic) 
 
 // Keep the original inputs mounted. Only the task list owns import state.
 export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelection,
-  branches?: { rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
+  branches?: { align?: AlignArticle; rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
   const list = box.querySelector<HTMLElement>(".plan-import-list")!;
   const bar = element("div");
   bar.className = "book-views";
@@ -164,7 +172,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
     };
   };
   register("任务列表", list);
-  register("书目录", contents(books, add, branches?.rename));
+  register("书目录", contents(books, add, branches?.rename, branches?.align));
   if (branches) {
     register("分支检查表", branches.table);
     register("跨章连读", branches.paths);

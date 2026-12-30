@@ -16564,9 +16564,9 @@ async fn run_workflow_serial(
             }
             let gap_proposal = if wf.name == "book_outline" && step.id == "draft"
                 && topic.trim().starts_with("--review ") && !vars.contains_key("outline_draft")
-                && topic.split_whitespace().nth(3) == Some("--auto-gap")
+                && matches!(topic.split_whitespace().nth(3), Some("--auto-gap" | "--align-topic"))
             {
-                match crate::code2book::GapProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)).await {
+                match crate::code2book::EditorialProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)).await {
                     Ok(Some(proposal)) => Some(Arc::new(proposal)),
                     Ok(None) => return WfOutcome::step_failed(&step.id, "缺少待补证主题"),
                     Err(e) => return WfOutcome::step_failed(&step.id, e),
@@ -17421,7 +17421,7 @@ async fn run_workflow_serial(
                 } else { None };
                 let graph_bound = graph.is_some();
                 let (mut clean_prompt, numbered) = if let Some(proposal) = &gap_proposal {
-                    (proposal.prompt.clone(), None)
+                    (proposal.prompt().to_owned(), None)
                 } else if let Some((prompt, decoder)) = graph {
                     (prompt, Some(decoder))
                 } else {
@@ -17797,7 +17797,7 @@ async fn run_workflow_serial(
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
                     if let Some(proposal) = gap_proposal.clone() {
-                        dispatch.unit_label = Some("根据固定引文起草基础问题答案。".into());
+                        dispatch.unit_label = Some(proposal.label().into());
                         dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
                     } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
