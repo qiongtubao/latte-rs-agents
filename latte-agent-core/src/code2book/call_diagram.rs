@@ -327,6 +327,18 @@ mod tests {
                 .unwrap(),
         );
         m.callback_routes.as_mut().unwrap().next = Some("later".into());
+        let mut payload = json!(m);
+        payload["callback_routes"] = json!(m.callback_routes);
+        payload["local_facts"] = json!(m.local_facts);
+        let view = reader::page(&payload.to_string(), &compact(&d).unwrap()).unwrap();
+        let chart = view["diagram"].as_str().unwrap();
+        assert!(chart.contains("dispatch --> direct") && chart.contains("调用 fallback"));
+        assert!(!view.to_string().contains("later") && !chart.contains("return slow"));
+        let attempt = json!({"prediction":"值","reason":"参数","questions":[],
+            "paths":["entry>dispatch>direct>result","entry>dispatch>invoke>result"],
+            "reading":"先交出地址，必要时才调用"});
+        let note = reader::handoff(&view, &attempt.to_string()).unwrap();
+        assert!(note.contains(r#""status":"matched""#) && note.contains("先交出地址"));
         assert!(exercise(&m).unwrap().1.contains("&fallback"));
         link_next(&m, &mut d);
         assert!(

@@ -60,7 +60,7 @@ pub(super) fn binding(
         hash.update(value.as_bytes());
     }
     if let Some(attempt) = vars.get("reader_attempt") {
-        hash.update(&nested_input_digest("reader-v1", attempt));
+        hash.update(&nested_input_digest("reader-graph-v2", attempt));
     }
     hash.finish().as_ref().to_vec()
 }

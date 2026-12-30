@@ -69,7 +69,7 @@ pub(in crate::code2book) fn brief(m: &Material) -> Value {
     }
 }
 
-pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
+pub(in crate::code2book) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
     match select(m) {
         Plan::Callback(_) => return call_diagram::render(m, md, html),
         Plan::Text => (),

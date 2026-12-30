@@ -455,6 +455,18 @@ fn repetition_error(text: &str) -> Option<&'static str> {
 fn callback_claim(m: &Material, text: &str) -> Option<String> {
     let (_, _, callback) = local_facts::forwarded_callback(m)?;
     let compact: String = text.chars().filter(|c| !c.is_whitespace() && *c != '`').collect();
+    // Restrict automatic rejection to affirmative statements. Leave questions,
+    // conditionals and quotations to the reader and the evidence reviewer.
+    for sentence in compact.split_inclusive(['。', '！', '？', '?', '!', '；']) {
+        let clause = sentence.trim_end_matches(['。', '！', '!', '；']);
+        if ["传入", "传递"].iter().any(|verb| {
+            ["就会调用", "就会立即调用", "时就执行了", "等于调用", "会直接执行"].iter().any(|claim| {
+                clause == format!("{verb}&{callback}{claim}{callback}")
+            })
+        }) {
+            return Some(format!("传入 &{callback} 只交出函数地址。请区分传参和被调函数随后通过该地址执行调用的时机。"));
+        }
+    }
     if [format!("局部变量{callback}"), format!("{callback}是局部变量"),
         format!("指针变量{callback}的地址"), format!("函数指针{callback}的地址")]
         .iter().any(|claim| compact.contains(claim)
@@ -785,6 +797,15 @@ mod tests {
         assert!(opening_error(&m, &draft).is_none());
         assert!(callback_claim(&m, "把局部变量 slow 的地址传入").is_some());
         assert!(callback_claim(&m, "slow 是函数，不是局部变量。").is_none());
+        let mut failure = article_repair::Failure::default();
+        check_body_prose(&m, &BTreeMap::new(), "传入 &slow 就会立即调用 slow。",
+            "哪个参数发生变化？", "只有第一个实参发生变化。", &mut failure);
+        let rejection = failure.batch_rejection();
+        assert_eq!(rejection.issues.len(), 1);
+        assert_eq!(rejection.issues[0].path, "/explanation");
+        for text in ["传入 &slow 就会立即调用 slow？", "传入 &slow 不等于调用 slow。", "误解是传入 &slow 等于调用 slow。"] {
+            assert!(callback_claim(&m, text).is_none());
+        }
         let check = |meaning: &str| {
             let mut issues = article_repair::Failure::default();
             check_body_prose(&m, &BTreeMap::from([("函数指针".into(),meaning.into())]),
