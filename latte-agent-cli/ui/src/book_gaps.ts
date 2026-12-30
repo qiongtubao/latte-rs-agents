@@ -10,13 +10,18 @@ export type Trace = {
 };
 
 export function readingGaps(entries: Map<string, { chapter: number; task: ImportTask }>) {
-  const groups: { chapter: number; question: string; gap: string; keys: string[] }[] = [];
+  const groups: { chapter: number; question: string; gap: string; answer: string; keys: string[] }[] = [];
   let previous = "";
   for (const [key, { chapter, task }] of entries) {
     const { gap, question, kind } = readingEntry(task);
     const id = JSON.stringify([chapter, kind, question, gap]);
     if (gap && question) {
-      if (id !== previous) groups.push({ chapter, question, gap: gap.slice("待补证　".length), keys: [] });
+      if (id !== previous) {
+        const text = gap.slice("待补证　".length);
+        const split = gap.startsWith("已补证　") ? text.lastIndexOf("　") : -1;
+        groups.push({ chapter, question, gap: split < 0 ? text : text.slice(0, split),
+          answer: split < 0 ? "" : text.slice(split + 1), keys: [] });
+      }
       groups[groups.length - 1].keys.push(key);
     }
     previous = id;
@@ -27,17 +32,49 @@ export function readingGaps(entries: Map<string, { chapter: number; task: Import
 export function renderGaps(view: HTMLElement, groups: ReturnType<typeof readingGaps>,
   data: { revision: string; articles: { key: string; path: string; title: string; trace?: Trace | null; supplements?: Supplement[] }[] },
   pick: (keys: string[], label: string, title: string) => HTMLButtonElement,
-  focus: (keys: string[], gap: string) => HTMLButtonElement) {
+  focus: (keys: string[], gap: string) => HTMLButtonElement,
+  update: (keys: string[], command: string) => void) {
   const byKey = new Map(data.articles.map(a => [a.key, a]));
-  view.textContent = groups.length + " 个基础问题 · " + data.revision.slice(0, 10)
+  const answered = groups.filter(g => g.answer).length;
+  view.textContent = "待补证 " + (groups.length - answered) + " · 已补证 " + answered + " · " + data.revision.slice(0, 10)
     + " · 仅按 C 引文中的同名调用查找线索，不能证明实际调用或问题已解决。主引文最多显示 48 行、4096 字符。补充引文来自已保存的审核记录，仍需判断是否足够。";
-  for (const { chapter, question, gap, keys } of groups) {
+  for (const { chapter, question, gap, answer, keys } of groups) {
     const item = document.createElement("article");
     const title = document.createElement("strong");
     title.textContent = gap;
     const topic = document.createElement("div");
     topic.textContent = "第 " + chapter + " 章 · " + question;
-    item.append(title, topic, focus(keys, gap));
+    item.append(title, topic);
+    const action = document.createElement("button");
+    action.type = "button";
+    if (answer) {
+      const result = document.createElement("p");
+      result.className = "answered";
+      result.textContent = "已补证　" + answer;
+      action.textContent = "重新打开并复审";
+      action.onclick = () => update(keys, "--reopen-gap");
+      item.append(result, action);
+    } else {
+      const editor = document.createElement("details");
+      editor.className = "gap-answer";
+      const head = document.createElement("summary");
+      head.textContent = "提交答案核销";
+      const hint = document.createElement("p");
+      hint.textContent = "仅复审本主题及受影响的依赖。审核须引用本篇源码，证据不足时原问题保留。";
+      const input = document.createElement("input");
+      input.setAttribute("aria-label", "补证答案 " + gap);
+      input.placeholder = "用 6 至 160 字回答，不能只重复问题";
+      action.textContent = "提交答案并复审";
+      action.disabled = true;
+      input.oninput = () => {
+        const text = input.value.trim();
+        action.disabled = [...text].length < 6 || [...text].length > 160
+          || /[?？　<>`]/.test(text) || !/[一-鿿]/.test(text);
+      };
+      action.onclick = () => update(keys, "--resolve-gap " + input.value.trim());
+      editor.append(head, hint, input, action);
+      item.append(focus(keys, gap), editor);
+    }
     for (const key of keys) {
       const a = byKey.get(key)!;
       const details = document.createElement("details");

@@ -117,7 +117,9 @@ impl Article {
             .as_ref()
             .map(|t| {
                 let mut note = format!("{}。只回答本篇证据支持的部分。", t.label());
-                if let Some(gap) = &t.gap {
+                if let (Some(gap), Some(answer)) = (&t.gap, &t.answer) {
+                    note.push_str(&format!("基础问题「{gap}」的答案「{answer}」须再与固定引文核对，不得作为独立证据。"));
+                } else if let Some(gap) = &t.gap {
                     note.push_str(&format!("待补证「{gap}」不能当作已学知识或源码结论。"));
                 }
                 note
@@ -430,6 +432,7 @@ fn bind_topics(layout: &mut Layout, articles: &mut [Article]) -> Result<(), Stri
                 question,
                 aside: spec.aside,
                 gap,
+                answer: None,
             };
             for n in spec.lessons {
                 if n == 0 || n > articles.len() || !assigned.insert(n) {

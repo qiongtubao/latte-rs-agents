@@ -22,7 +22,7 @@ export function readingEntry(article: ImportTask) {
   const lines = text.split("\n");
   const topic = /^(阅读主题|旁读)　(.+)$/.exec(lines[1] ?? "");
   if (!article.description?.startsWith("@book-article ") || !topic) return { text };
-  const gap = lines[2]?.startsWith("待补证　") ? lines[2] : "";
+  const gap = /^(待补证|已补证)　/.test(lines[2] ?? "") ? lines[2] : "";
   lines.splice(1, gap ? 2 : 1);
   return { text: lines.join("\n"), kind: topic[1], question: topic[2], gap };
 }
@@ -107,7 +107,11 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic) 
             group.className = "reading-topic";
             const head = element("summary");
             head.append(element("span", kind === "旁读" ? kind : (i + 1) + "." + (++number)), question);
-            if (gap) head.append(element("small", gap));
+            if (gap) {
+              const label = element("small", gap);
+              if (gap.startsWith("已补证　")) label.className = "answered";
+              head.append(label);
+            }
             members = [];
             group.append(head);
             if (rename) group.append(topicEditor(question, members, rename));

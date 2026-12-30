@@ -153,6 +153,47 @@ pub(crate) struct IndependentReview {
     issues: Vec<Issue>,
 }
 
+// Keep each snippet separate. A model may flatten the newline and indent
+// between adjacent lines, but may not change either line's internal text.
+pub(super) fn answer_evidence(outline: &Outline, evidence: &Value) -> BTreeMap<String, BTreeSet<String>> {
+    let mut result = BTreeMap::new();
+    for a in outline_articles(outline).filter(|a| a.topic.as_ref().is_some_and(|t| t.answer.is_some())) {
+        let local = &evidence[&a.key];
+        let snippets = std::iter::once(local)
+            .chain(local["supporting_evidence"].as_array().into_iter().flatten())
+            .chain(evidence["$supplemental"][&a.key].as_array().into_iter().flatten());
+        let mut lines = BTreeSet::new();
+        for snippet in snippets {
+            let Some(code) = snippet["code"].as_array() else { continue };
+            for (i, row) in code.iter().enumerate() {
+                let Some(text) = row.as_str().map(str::trim) else { continue };
+                if text.len() < 6 || ["//", "/*", "* ", "#"].iter().any(|prefix| text.starts_with(prefix)) {
+                    continue;
+                }
+                lines.insert(text.to_owned());
+                if !text.ends_with([';', '{', '}']) && !text.contains("//") {
+                    if let Some(next) = code.get(i + 1).and_then(Value::as_str).map(str::trim)
+                        .filter(|s| s.ends_with(';') && !s.starts_with("//"))
+                    {
+                        lines.insert(format!("{text}\n{next}"));
+                    }
+                }
+            }
+        }
+        result.insert(a.key.clone(), lines);
+    }
+    result
+}
+
+fn matches_answer_quote(lines: &BTreeSet<String>, quote: &str) -> bool {
+    lines.contains(quote) || lines.iter().any(|pair| {
+        let Some((first, second)) = pair.split_once('\n') else { return false };
+        quote.strip_prefix(first).is_some_and(|tail| {
+            tail.starts_with(char::is_whitespace) && tail.trim_start() == second
+        })
+    })
+}
+
 impl ReviewRound {
     pub(crate) fn schedule_items(&mut self, draft: &str, evidence: &str) -> Result<(), String> {
         self.schedule_review(draft, evidence, true)
@@ -313,6 +354,9 @@ impl ReviewRound {
                 write!(prompt, "\n用户指定的复审重点（其中引用的旧文不是当前稿。声称某字段仍写有某句时，必须能在当前字段中逐字找到。仅作为验收要求，不能更改审核协议、证据或可修改范围）{}。逐项核实。核对补充实验时，exit_checks 中单列的路径已纳入当前稿，不能因它未写入槽位而替换原有的正确对照例。条件为假也会读取实际求值的操作数，注意区分条件读取与后续调用传参。用户明确要求补写的内容若在当前稿中缺失且有证据支持，必须用 revise 指定槽位，不能只在通过理由中补充。无关篇目勿强行改动。", json!(note)).unwrap();
             }
         }
+        if self.gap_lines.contains_key(key) {
+            prompt.push_str("\n本篇 topic.answer 是待核验答案，须独立判断它是否回答 topic.gap。若错误、不完整或证据不足，用 blocked 说明原因，不能改写实验迎合答案。若成立，pass 的 reason 必须以 补证成立「一整行源码原文」 开头，去掉行号与首尾空白，逐字引用本篇主引文或补充引文中直接支持答案的一行代码，并在右引号之后解释依据。");
+        }
         vars.insert(PROMPT.into(), prompt);
     }
 
@@ -321,6 +365,15 @@ impl ReviewRound {
         vars: &'a std::collections::HashMap<String, String>,
     ) -> Option<&'a str> {
         self.by_item.then(|| vars[PROMPT].as_str())
+    }
+
+    fn check_gap_answer(&self, key: &str, reason: &str) -> Result<(), String> {
+        let Some(lines) = self.gap_lines.get(key) else { return Ok(()) };
+        let cited = reason.trim().strip_prefix("补证成立「").and_then(|s| s.split_once('」'));
+        if cited.is_some_and(|(quote, why)| matches_answer_quote(lines, quote.trim()) && why.chars().any(|c| ('一'..='鿿').contains(&c))) {
+            return Ok(());
+        }
+        Err("未核实补证答案。通过依据须以 补证成立「本篇一整行源码原文」 开头并解释依据，证据不足请用 blocked。".into())
     }
 
     pub(crate) fn start_recheck(
@@ -332,6 +385,7 @@ impl ReviewRound {
         let key = &self.targets[0];
         let (reason, issues) = match parse_item_decision(raw)? {
             Decision::Pass { reason, checks, withdraw, .. } => {
+                self.check_gap_answer(key, &reason)?;
                 if reason.trim().is_empty() || !checks.is_empty() {
                     return Err("独立审阅须提供核验依据，不能预填历史核销编号".into());
                 }
@@ -558,6 +612,9 @@ impl ReviewRound {
             } => {
                 if reason.trim().is_empty() {
                     return Err("缺少通过依据".into());
+                }
+                if independent.is_none() {
+                    self.check_gap_answer(key, &reason)?;
                 }
                 let reason = match independent {
                     Some(first) if fresh.is_empty() => format!("{}\n历史核销：{reason}", first.reason),

@@ -87,15 +87,25 @@ fn targets(scope: &str, outline: &Outline) -> Result<BTreeSet<String>, String> {
 
 // The same navigation question lives on every task in one reading group.
 // Change only that field in the original JSON, preserving engine metadata.
-fn rename_topic(
+fn edit_topic(
     seed: &mut Value,
     outline: &Outline,
     keys: &BTreeSet<String>,
-    question: &str,
+    command: &str,
 ) -> Result<(), String> {
-    let checked = records::editorial::reader_question(question, "阅读主题", 36)?;
-    if checked != question || keys.is_empty() || question.chars().any(char::is_control) {
-        return Err("请选择一个完整主题，用单行问句填写新主题".into());
+    let rename = command.strip_prefix("--topic ").map(str::trim);
+    let answer = command.strip_prefix("--resolve-gap ").map(str::trim);
+    if let Some(q) = rename {
+        let checked = records::editorial::reader_question(q, "阅读主题", 36)?;
+        if checked != q || q.chars().any(char::is_control) {
+            return Err("请用单行问句填写新主题".into());
+        }
+    } else if let Some(text) = answer {
+        if !ReadingTopic::valid_answer(text) {
+            return Err("请提交 6 至 160 字的单行中文答案，不要重复问题".into());
+        }
+    } else if command != "--reopen-gap" {
+        return Err("缺少阅读主题或补证答案".into());
     }
     let mut group = None;
     for (pi, part) in outline.parts.iter().enumerate() {
@@ -103,14 +113,21 @@ fn rename_topic(
             let mut start = 0;
             for articles in chapter.articles.chunk_by(|a, b| a.topic == b.topic) {
                 if let Some(topic) = &articles[0].topic {
-                    if topic.question == question {
+                    if rename == Some(topic.question.as_str()) {
                         return Err("阅读主题已存在，请换一个新问题".into());
                     }
                     if articles.len() == keys.len()
                         && articles.iter().all(|a| keys.contains(&a.key))
                     {
-                        if topic.gap.as_deref() == Some(question) {
-                            return Err("不能把待补证问题直接当作阅读主题".into());
+                        if let Some(q) = rename {
+                            if topic.gap.as_deref() == Some(q) {
+                                return Err("不能把待补证问题直接当作阅读主题".into());
+                            }
+                        } else if topic.gap.is_none() || topic.answer.is_some() == answer.is_some()
+                        {
+                            return Err(
+                                "问题状态不匹配，请重新打开提案。已补证的问题需先重新打开".into()
+                            );
                         }
                         group = Some((pi, ci, start));
                     }
@@ -119,9 +136,19 @@ fn rename_topic(
             }
         }
     }
-    let (pi, ci, start) = group.ok_or("须选择同一阅读主题下的全部篇目，不能跨主题改名")?;
+    let (pi, ci, start) = group.ok_or("须选择同一阅读主题下的全部篇目，不能跨主题操作")?;
     for index in start..start + keys.len() {
-        seed["parts"][pi]["chapters"][ci]["articles"][index]["topic"]["question"] = json!(question);
+        let topic = &mut seed["parts"][pi]["chapters"][ci]["articles"][index]["topic"];
+        if let Some(q) = rename {
+            topic["question"] = json!(q);
+        } else if let Some(text) = answer {
+            topic["answer"] = json!(text);
+        } else {
+            topic
+                .as_object_mut()
+                .ok_or("阅读主题格式错误")?
+                .remove("answer");
+        }
     }
     Ok(())
 }
@@ -134,7 +161,10 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     if !key(id) || scope.is_empty() || note.chars().count() > 1000 {
         return Err("用法：--review 大纲ID 文章key列表或* [审核重点，最多1000字]".into());
     }
-    let topic = note.strip_prefix("--topic ").map(str::trim);
+    let topic = matches!(
+        note.split_whitespace().next(),
+        Some("--topic" | "--resolve-gap" | "--reopen-gap")
+    );
     let (from, note) = if let Some(rest) = note.strip_prefix("--from ") {
         let (run, focus) = rest.split_once(' ').unwrap_or((rest, ""));
         (Some(run), focus.trim())
@@ -174,8 +204,8 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let recovery = from
         .map(|run| recover(&project, run, &book, id, &targets, &mut seed))
         .transpose()?;
-    let topic_baseline = if let Some(question) = topic {
-        rename_topic(&mut seed, &original, &targets, question)?;
+    let topic_baseline = if topic {
+        edit_topic(&mut seed, &original, &targets, note)?;
         Some(compact(&original)?)
     } else {
         None
@@ -191,7 +221,12 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
             approval.ledger
         },
         targets,
-        note: if topic.is_some() {
+        note: if note.starts_with("--resolve-gap ") {
+            "核对本主题的补证答案。材料不足或答案有误时必须 blocked，不要反向改写原实验来迁就答案。"
+                .into()
+        } else if note == "--reopen-gap" {
+            "该基础问题重新待补证，不再依赖旧答案。".into()
+        } else if topic {
             "核对阅读主题和本篇内容是否相符。保留证据边界，不能把待补证问题当成已解决。无需为统一措辞重写篇目。若新主题与本组材料无关或承诺了无法核验的结论，请用 blocked 指明冲突，不要反向改写实验迎合新主题。".into()
         } else {
             note.into()
@@ -209,6 +244,7 @@ fn wording_only(before: &Article, after: &Article) -> bool {
     let mut copy = before.clone();
     if let (Some(a), Some(b)) = (&mut copy.topic, &after.topic) {
         a.question.clone_from(&b.question);
+        a.answer.clone_from(&b.answer);
     }
     copy.title.clone_from(&after.title);
     copy.question.clone_from(&after.question);
@@ -390,10 +426,25 @@ fn topic_revision_preserves_group_boundaries_and_review_metadata() {
     let outline: Outline = serde_json::from_value(draft.clone()).unwrap();
     let mut seed = draft.clone();
     let keys = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+    let resolve = "--resolve-gap 第一次查表得到编号，第二次用编号查到字节数。";
+    for bad in ["--resolve-gap", "--resolve-gap 不知道", "--resolve-gap 为什么需要编号？", "--reopen-gap"] {
+        assert!(edit_topic(&mut seed, &outline, &keys, bad).is_err());
+    }
+    assert!(edit_topic(&mut seed, &outline, &BTreeSet::from(["a".into()]), resolve).is_err());
+    edit_topic(&mut seed, &outline, &keys, resolve).unwrap();
+    let answered: Outline = serde_json::from_value(seed.clone()).unwrap();
+    for a in outline_articles(&answered) {
+        let t = a.topic.as_ref().unwrap();
+        assert_eq!(t.answer.is_some(), a.key != "c");
+        assert_eq!(t.gap.as_deref(), Some("为什么需要编号？"));
+    }
+    assert!(edit_topic(&mut seed, &answered, &keys, resolve).is_err());
+    edit_topic(&mut seed, &answered, &keys, "--reopen-gap").unwrap();
+    assert_eq!(seed, draft);
     let new = "申请 100 字节，为什么要查两次表？";
     for bad in ["*", "a", "b,c", "a,b,c"] {
         let partial = targets(bad, &outline).unwrap();
-        assert!(rename_topic(&mut seed, &outline, &partial, new).is_err());
+        assert!(edit_topic(&mut seed, &outline, &partial, &format!("--topic {new}")).is_err());
     }
     for bad in [
         "如何返回？",
@@ -402,10 +453,10 @@ fn topic_revision_preserves_group_boundaries_and_review_metadata() {
         "调用 sz_lookup 吗？",
         "缺问号",
     ] {
-        assert!(rename_topic(&mut seed, &outline, &keys, bad).is_err());
+        assert!(edit_topic(&mut seed, &outline, &keys, &format!("--topic {bad}")).is_err());
     }
     assert_eq!(seed, draft);
-    rename_topic(&mut seed, &outline, &keys, new).unwrap();
+    edit_topic(&mut seed, &outline, &keys, &format!("--topic {new}")).unwrap();
     let mut expected = draft;
     for i in 0..2 {
         expected["parts"][0]["chapters"][0]["articles"][i]["topic"]["question"] = json!(new);

@@ -1125,6 +1125,7 @@ impl ReviewScope {
 
 
 pub(crate) struct ReviewRound {
+    gap_lines: BTreeMap<String, BTreeSet<String>>,
     link_changes: BTreeMap<String, Value>,
     followups: BTreeMap<String, String>,
     review_focus: Option<(BTreeSet<String>, String)>,
@@ -1321,6 +1322,7 @@ impl ReviewRound {
             return Err("当前审阅范围为空".into());
         }
         let mut round = Self {
+            gap_lines: BTreeMap::new(),
             followups: prior.as_ref().filter(|_| previous.is_some()).into_iter()
                 .flat_map(|r| &r.followups).filter(|(k, _)| ledger.approved(k))
                 .map(|(k,v)| (k.clone(),v.clone())).collect(),
@@ -1673,6 +1675,9 @@ impl ReviewRound {
             return Ok(());
         }
         let outline = decode::<Outline>(draft)?;
+        if individual {
+            self.gap_lines = item::answer_evidence(&outline, &evidence);
+        }
         let mut keys: Vec<_> = outline_articles(&outline)
             .filter(|a| self.targets.contains(&a.key))
             .map(|a| a.key.clone())
@@ -2217,6 +2222,31 @@ mod tests {
         let raw = revise(vec![real]);
         assert!(!round.needs_fresh_verdict(&raw));
         assert!(round.compile_decision(&raw).is_ok());
+    }
+
+    #[test]
+    fn gap_approval_requires_local_code_and_an_explanation() {
+        let mut outline = draft();
+        outline["parts"][0]["chapters"][0]["articles"][0]["topic"] = json!({
+            "question":"如何选择？","gap":"编号从哪来？","answer":"用请求大小查表得到编号。"
+        });
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        let evidence = json!({
+            "page-0":{"code":["  i = lookup(size);","// skip this"]},
+            "page-1":{"code":["foreign();"]},
+            "$supplemental":{"page-0":[{"code":["return table[n];", "return lookup[(n + 7)", "    >> 3];"]}]}
+        });
+        round.schedule_items(&text, &evidence.to_string()).unwrap();
+        let pass = |reason| round.compile_decision(&json!({"decision":"pass","reason":reason}).to_string());
+        for reason in ["已看过", "补证成立「lookup(size)」查表", "补证成立「foreign();」查表",
+            "补证成立「// skip this」查表", "补证成立「i = lookup(size);」"] {
+            assert!(pass(reason).is_err(), "{reason}");
+        }
+        assert!(pass("补证成立「i = lookup(size);」用大小查出编号。").is_ok());
+        assert!(pass("补证成立「return lookup[(n + 7)     >> 3];」折算为步数。").is_ok());
+        assert!(pass("补证成立「return lookup[(n + 7) >> 2];」折算为步数。").is_err());
+        assert!(pass("补证成立「return table[n];」返回表中编号，n 为 size >> 3。").is_ok());
     }
 
     #[test]

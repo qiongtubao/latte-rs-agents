@@ -175,7 +175,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
             pair.refs.set(path + " · 第 " + jump + " 行 → 第 " + label + " 行", guard ?? null);
             pairs.set(id, pair);
           }
-          if (gaps) renderGaps(gaps, groups, data, pick, focusGap);
+          if (gaps) renderGaps(gaps, groups, data, pick, focusGap, (keys, command) => start(keys.join(","), command));
           paths.replaceChildren();
           line(paths, pairs.size
             ? "先看分支，再看处理结果。篇名概括整篇，展开源码可核对具体条件。下列 " + pairs.size + " 组均为函数内直接跳转，连读不改变写作依赖。"
@@ -263,13 +263,13 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           if (gaps) gaps.textContent = paths.textContent;
         }
       };
-      const start = async (scope: string, topic?: string) => {
+      const start = async (scope: string, command?: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;
         status.textContent = "正在提交复审…";
         refresh();
         try {
-          const focus = topic ? "--topic " + topic : note.value.trim().replace(/\s+/g, " ");
+          const focus = command ?? note.value.trim().replace(/\s+/g, " ");
           await submit(["/code2book", "--review", id, scope, focus].join(" ").trim());
         } catch (error) {
           status.textContent = "提交失败，请重试。" + String(error);
@@ -281,7 +281,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
         table, paths, gaps, load,
         rename: (members, question) => {
           const keys = members.flatMap(task => byTask.get(task) ?? []);
-          if (keys.length === members.length) void start(keys.join(","), question);
+          if (keys.length === members.length) void start(keys.join(","), "--topic " + question);
         },
       });
       local.onclick = () => start([...selected].join(","));

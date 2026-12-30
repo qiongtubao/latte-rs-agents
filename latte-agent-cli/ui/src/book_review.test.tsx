@@ -225,3 +225,41 @@ it("阅读主题单独提交整组，不带入其他复审选择和意见", () =
   submitTopic.click();
   expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --topic 申请 100 字节，为什么要查两次表？");
 });
+
+it("补证和重新打开均只提交当前主题，问题与答案可回看", async () => {
+  const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
+    revision: "abc", articles: ["a", "b"].map(key => ({ key, path: "demo.c", title: key, report: null })),
+  });
+  const answer = "按编号查表得到实际字节数。";
+  try {
+    for (const resolved of [false, true]) {
+      const articles = ["a","b"].map(key => ({ title: "[" + key + "] x", task_type: "code2book_article",
+        description: "@book-article x\n问题？\n阅读主题　如何计算大小？\n"
+          + (resolved ? "已补证　如何换算？　" + answer : "待补证　如何换算？") }));
+      const submit = vi.fn().mockResolvedValue(undefined);
+      const review = bookReview([{ title: "book", task_type: "code2book_book",
+        description: "@book-index docs/books/book1/README.md",
+        subtasks: [{ title: "chapter", subtasks: articles }] }],
+        "plan-workflow:code2book_plan:book1-1", submit)!;
+      const box = document.createElement("div");
+      box.innerHTML = '<div class="plan-import-list"></div>';
+      review.mount(box, document.createElement("button"), document.createElement("button"));
+      box.querySelectorAll<HTMLButtonElement>(".book-views button")[4].click();
+      await vi.waitFor(() => expect(box.querySelectorAll(".book-gaps article")).toHaveLength(1));
+      expect(box.querySelector(".book-gaps strong")?.textContent).toBe("如何换算？");
+      if (resolved) {
+        expect(box.querySelector(".reading-topic .answered")?.textContent).toContain(answer);
+        box.querySelector<HTMLButtonElement>(".book-gaps article > button")!.click();
+        expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --reopen-gap");
+      } else {
+        const input = box.querySelector<HTMLInputElement>(".gap-answer input")!;
+        const button = box.querySelector<HTMLButtonElement>(".gap-answer button")!;
+        expect(button.disabled).toBe(true);
+        input.value = answer;
+        input.dispatchEvent(new Event("input"));
+        button.click();
+        expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --resolve-gap " + answer);
+      }
+    }
+  } finally { request.mockRestore(); }
+});

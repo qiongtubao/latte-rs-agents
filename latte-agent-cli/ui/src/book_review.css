@@ -93,3 +93,8 @@
 .book-contents .topic-editor button:disabled { opacity: .5; cursor: default; }
 .book-contents .topic-editor p { margin-left: 0; }
 .book-contents .topic-editor [role=status] { color: #92400e; }
+.book-contents .reading-topic > summary small.answered, .book-gaps .answered { color: #116347; }
+.book-gaps .gap-answer { margin: 6px 0; }
+.book-gaps .gap-answer input { padding: 8px; width: 100%; box-sizing: border-box; border: 1px solid #cbd5e1; border-radius: 6px; }
+.book-gaps .gap-answer button { margin: 8px 0; padding: 7px 12px; color: white; background: #2456a6; border: none; border-radius: 6px; cursor: pointer; }
+.book-gaps .gap-answer button:disabled { opacity: .5; cursor: default; }

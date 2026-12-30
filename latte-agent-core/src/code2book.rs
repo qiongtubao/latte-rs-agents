@@ -206,9 +206,24 @@ struct ReadingTopic {
     aside: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
 }
 
 impl ReadingTopic {
+    fn valid_answer(text: &str) -> bool {
+        content(text) && (6..=160).contains(&text.chars().count())
+            && !text.contains(['？', '?', '　']) && !text.chars().any(char::is_control)
+    }
+
+    fn gap_label(&self) -> Option<String> {
+        let question = self.gap.as_ref()?;
+        Some(match &self.answer {
+            Some(answer) => format!("已补证　{question}　{answer}"),
+            None => format!("待补证　{question}"),
+        })
+    }
+
     fn label(&self) -> String {
         format!("{}　{}", if self.aside { "旁读" } else { "阅读主题" }, self.question)
     }
@@ -5790,6 +5805,13 @@ fn validate_outline_structure_except(
                         format!("文章 key {id} 无效或重复，需要唯一的小写 ASCII key"),
                     );
                 }
+                if let Some(topic) = &article.topic {
+                    if topic.answer.as_deref().is_some_and(|text| {
+                        topic.gap.is_none() || !ReadingTopic::valid_answer(text)
+                    }) {
+                        return Err(format!("文章 {id} 的补证答案无效或缺少原始问题").into());
+                    }
+                }
                 if !fits_board_title(id, &article.title) {
                     report(
                         row,
@@ -5948,8 +5970,8 @@ fn outline_markdown(cwd: &Path, book: &Book) -> String {
                     last = article.topic.as_ref();
                     if let Some(topic) = last {
                         let _ = writeln!(out, "\n#### {}\n", escape(&topic.label()));
-                        if let Some(gap) = &topic.gap {
-                            let _ = writeln!(out, "> 待补证　{}\n", escape(gap));
+                        if let Some(label) = topic.gap_label() {
+                            let _ = writeln!(out, "> {}\n", escape(&label));
                         }
                     }
                 }
@@ -6224,8 +6246,8 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool, guides: &BTreeMap<Strin
             }
             if let Some(topic) = &article.topic {
                 let _ = write!(description, "\n{}", escape(&topic.label()));
-                if let Some(gap) = &topic.gap {
-                    let _ = write!(description, "\n待补证　{}", escape(gap));
+                if let Some(label) = topic.gap_label() {
+                    let _ = write!(description, "\n{}", escape(&label));
                 }
             }
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
