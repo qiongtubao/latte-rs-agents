@@ -459,6 +459,21 @@ fn callback_claim(m: &Material, text: &str) -> Option<String> {
     // conditionals and quotations to the reader and the evidence reviewer.
     for sentence in compact.split_inclusive(['。', '！', '？', '?', '!', '；']) {
         let clause = sentence.trim_end_matches(['。', '！', '!', '；']);
+        if !sentence.ends_with(['？', '?'])
+            && clause.contains(&format!("&{callback}"))
+            && !["误解", "错误", "不是对变量", "并非对变量"].iter().any(|s| clause.contains(s))
+            && ["对变量取地址", "对变量取址"].iter().any(|action| {
+                clause.split_once(action).is_some_and(|(_, rest)| {
+                    ["只是拿到", "得到", "就能得到", "就是取得"].iter().any(|verb| {
+                        ["函数的位置", "函数的地址", "函数地址"].iter().any(|noun| {
+                            rest.starts_with(&format!("{verb}{noun}"))
+                        })
+                    })
+                })
+            })
+        {
+            return Some(format!("&{callback} 是对函数名取地址。请写清取的是函数本身的地址，变量的地址和函数的地址不能混用。"));
+        }
         if ["传入", "传递"].iter().any(|verb| {
             ["就会调用", "就会立即调用", "时就执行了", "等于调用", "会直接执行"].iter().any(|claim| {
                 clause == format!("{verb}&{callback}{claim}{callback}")
@@ -812,6 +827,10 @@ mod tests {
         assert!(opening_error(&m, &draft).is_none());
         assert!(callback_claim(&m, "把局部变量 slow 的地址传入").is_some());
         assert!(callback_claim(&m, "slow 是函数，不是局部变量。").is_none());
+        assert!(callback_claim(&m, "第二个实参是 &slow，而对变量取地址只是拿到函数的位置，不会执行函数。").is_some());
+        assert!(callback_claim(&m, "&slow 不是对变量取地址得到函数地址。").is_none());
+        assert!(callback_claim(&m, "&slow 是对变量取地址得到函数地址吗？").is_none());
+        assert!(callback_claim(&m, "&slow 是对函数名取地址。对变量取地址得到变量的地址。").is_none());
         let order = |text| {
             let mut issue = article_repair::Failure::default();
             check_example_prose(&m, "给定一个大小", "返回调用结果", text, &mut issue);
