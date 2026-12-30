@@ -1,0 +1,90 @@
+"""Offline Chat regression for reader-led grouping of a pinned C operation."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from code2book_callback_chat import ROOT, Writer
+from code2book_chat_e2e import call_chat, config
+
+
+class Editor(Writer):
+    def reply(self, prompt):
+        if "从一次真实操作中提炼读者" in prompt:
+            self.server.cards += 1
+            return dict(records=[
+                dict(record="lesson-1", anchor="recover", title="递出数字时也交出处理办法", text="入口交给下一步哪些参数？"),
+                dict(record="lesson-2", anchor="fallback", title="哪些数字需要特殊处理", text="负数和正数分别走哪条路？"),
+                dict(record="lesson-3", anchor="return", title="负数怎样变成正数", text="传入负三后得到什么数？"),
+            ])
+        if "你是一名技术书编辑" in prompt:
+            self.server.edits += 1
+            assert "哪些数字需要特殊处理" in prompt and "lib.c" not in prompt
+            return dict(title="一个数字的旅程", promise="预测正负数的结果",
+                        part="从输入到返回", goal="根据符号判断去向",
+                        chapters=[
+                            dict(start=1, title="数字交给谁", goal="看懂参数传递"),
+                            dict(start=2, title="正负数如何处理", goal="预测两种输入的结果")])
+        if "设计本批实验" in prompt:
+            return dict(articles=[
+                dict(key="lesson-1", coverage=dict(condition="传入负三", observe="传入负三与备用函数地址")),
+                dict(key="lesson-2", coverage=dict(condition="输入负三", observe="调用备用函数",
+                    contrast=dict(condition="输入正三", observe="直接返回正三"))),
+                dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
+            ])
+        if "审阅一篇编程书大纲" in prompt:
+            return dict(decision="pass", reason="已核对数字的符号和转交位置。")
+        if "审读中文编程书大纲" in prompt:
+            return dict(status="pass", approved_articles=["lesson-1", "lesson-2", "lesson-3"], reason="已核对正负数的两条路径。")
+        return dict(verdict="ok")
+
+
+def run(tmp, server):
+    home = tmp / "home"
+    shutil.copytree(ROOT / "config/workflows", home / "workflows.d")
+    models = tmp / "models.toml"
+    models.write_text(config(server.server_port))
+    (tmp / "agents.toml").write_text("".join(
+        f'[roles.{role}]\nid="{role}"\nname="{role}"\ncategory="planning"\n'
+        'model_tier="standard"\nmodel_chain=["deepseek-v4-flash"]\ntools=["read"]\n'
+        for role in ["manager", "tech_writer", "reviewer", "advisor"]
+    ))
+    cwd = tmp / "checkout"
+    cwd.mkdir()
+    def git(*args):
+        subprocess.run(["git", *args], cwd=cwd, check=True)
+    git("init", "-q")
+    (cwd / "lib.c").write_text("""int recover(int x) { return -x; }
+int route(int x, int (*fallback)(int)) {
+ if (x < 0) return fallback(x);
+ return x;
+}
+int serve(int x) { return route(x, &recover); }
+""")
+    git("add", "lib.c")
+    git("-c", "user.name=Demo", "-c", "user.email=test@example.invalid", "commit", "-qm", "demo")
+    server.cards = server.edits = 0
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, dict(os.environ, LATTE_HOME=str(home)), "/code2book paths=lib.c")
+    assert server.cards == server.edits == 1, result[-1800:]
+    assert "plan-workflow:code2book_plan:" in result, result[-1800:]
+    path, = (cwd / ".latte/code2book").glob("*/outline.json")
+    book = json.loads(path.read_text())["outline"]
+    assert book["title"] == "一个数字的旅程"
+    chapters = book["parts"][0]["chapters"]
+    assert [c["key"] for c in chapters] == ["topic-1", "topic-2"]
+    assert chapters[0]["articles"][0]["title"] == "递出数字时也交出处理办法"
+    assert [a["source"]["symbol"] for a in chapters[1]["articles"]] == ["route", "recover"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Editor) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(Path(tmp), server)
+        finally:
+            server.shutdown()
+    print("PASS: verified lesson cards, independent editing and board proposal")

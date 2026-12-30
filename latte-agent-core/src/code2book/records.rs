@@ -73,6 +73,8 @@ fn graph_copy_keeps_operators_distinct_from_markup() {
 #[serde(deny_unknown_fields)]
 struct CopyRow {
     record: String,
+    #[serde(default)]
+    anchor: Option<String>,
     title: String,
     text: String,
 }
@@ -80,6 +82,8 @@ struct CopyRow {
 pub(crate) fn valid_graph_copy(row: &Value) -> bool {
     CopyRow::deserialize(row).is_ok()
 }
+
+pub(super) mod editorial;
 
 pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDecoder)> {
     let survey: Survey = decode(raw).ok()?;
@@ -91,31 +95,26 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
         for row in records {
             let item = CopyRow::deserialize(row)
                 .map_err(|e| format!("目录需要 record、title 和 text：{e}"))?;
+            if item.anchor.is_some() && (!fixed || !item.record.starts_with("lesson-")) {
+                return Err("只能给固定证据的文章填写 anchor".to_owned().into());
+            }
             if copy.insert(item.record.clone(), item).is_some() {
                 return Err("目录标识重复".to_owned().into());
             }
         }
+        if fixed {
+            let filled = editorial::compile(&rows, copy)?;
+            return assemble(&filled, survey.route.as_ref(), &[]);
+        }
         let mut filled = rows.clone();
-        for (index, row) in filled.iter_mut().enumerate().skip(1) {
+        for row in filled.iter_mut().skip(1) {
             let (id, field) = match row["record"].as_str() {
                 Some("part") => ("part", "goal"),
                 Some("chapter") => (row["key"].as_str().unwrap(), "goal"),
                 _ => (row["key"].as_str().unwrap(), "question"),
             };
-            if fixed && row[field].is_string() && row["title"].is_string() {
-                continue;
-            }
             let item = copy.remove(id).ok_or_else(|| format!("目录缺少 {id}"))?;
             let mut title = graph_copy(&item.title, false);
-            if fixed && title == id {
-                title = match row["record"].as_str() {
-                    Some("part") => rows[0]["title"].as_str().unwrap().to_owned(),
-                    Some("chapter") => format!("跟踪 {} 的执行路径",
-                        rows[index + 1]["source"]["symbol"].as_str().unwrap()),
-                    _ => format!("{} 的源码片段（第 {}–{} 行）",
-                        row["source"]["symbol"].as_str().unwrap(), row["source"]["start"], row["source"]["end"]),
-                };
-            }
             if field == "question" && !fits_board_title(id, &title) {
                 let caller = row["source"]["symbol"].as_str().ok_or_else(|| "缺少调用者".to_owned())?;
                 title = format!("跟踪 {caller} 的调用路径");
@@ -139,7 +138,7 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
         // 模型只能填文案。全部计划项均存在后，丢弃超出图计划的续写篇目。
         let count = filled.iter().filter(|row| row["record"] == "article").count();
         // All required keys are present. Surplus rows cannot enter a fixed plan.
-        if !fixed && !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
+        if !(1..=copy.len()).all(|i| copy.contains_key(&format!("lesson-{}", count + i))) {
             return Err("目录含未知标识".to_owned().into());
         }
         filled.push(json!({"record":"end"}));
@@ -561,6 +560,7 @@ pub(crate) struct Draft {
     survey: Survey,
     fixed: BTreeMap<String, Coverage>,
     completed: usize,
+    pending_cards: Vec<Value>,
     paths: BTreeMap<String, Value>,
 }
 
@@ -639,7 +639,17 @@ impl Draft {
             planning::checkpoints::expand(cwd, &survey, &mut plan.outline, &mut plan.stages, &mut fixed, &plan.checkpoint_copy)?;
             plan.validate(0)?;
         }
+        let pending_cards = if planning::fixed_operation(&survey)
+            && plan.outline.parts[0].chapters[0].key == "unbound" && plan.stages.len() > BATCH {
+            let blueprint = planning::blueprint::compile(cwd,&survey).ok_or_else(|| "无法重建本批固定证据".to_string())?;
+            if !outline_articles(&plan.outline).map(|a| a.key.as_str())
+                .eq(blueprint.rows.iter().map(|row| row["key"].as_str().unwrap())) {
+                return Err("知识点顺序与固定证据不一致".to_string().into());
+            }
+            blueprint.rows.into_iter().skip(BATCH).collect()
+        } else { Vec::new() };
         Ok(Some(Self {
+            pending_cards,
             cwd: cwd.to_owned(),
             fixed,
             plan,
@@ -647,6 +657,31 @@ impl Draft {
             completed: 0,
             paths: BTreeMap::new(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_test_outline(self) -> Outline {
+        assert!(!self.editing());
+        self.plan.outline
+    }
+
+    fn cards(&self) -> &[Value] {
+        &self.pending_cards[..self.pending_cards.len().min(BATCH)]
+    }
+
+    pub(crate) fn planning_label(&self) -> Option<String> {
+        if !self.editing() { return None; }
+        Some(if self.cards().is_empty() {
+            "从读者问题归纳书名与章界".into()
+        } else {
+            let keys = self.cards().iter().filter_map(|row| row["key"].as_str()).collect::<Vec<_>>();
+            format!("按源码归纳本批读者问题 {}",keys.join("、"))
+        })
+    }
+
+    pub(crate) fn editing(&self) -> bool {
+        planning::fixed_operation(&self.survey)
+            && self.plan.outline.parts[0].chapters[0].key == "unbound"
     }
 
     // Every wave has independent receipts, including on replay.
@@ -783,6 +818,12 @@ impl Draft {
     }
 
     pub(crate) fn prompt(&self, cwd: &Path) -> String {
+        if !self.cards().is_empty() {
+            return planning::operation::cards_prompt(self.cards(), &self.survey, false);
+        }
+        if self.editing() {
+            return editorial::prompt(&self.plan.outline, &self.survey);
+        }
         let mut remaining = MAX_REPAIR_SOURCE_BYTES;
         let mut items: Vec<_> = self
             .current()
@@ -963,11 +1004,42 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
         Ok(result.into_iter().filter_map(|(_, a)| a.coverage).collect())
     }
 
+    fn checked_cards(&self, response: &str) -> Result<Vec<(String,String)>, String> {
+        let values = editorial::check_cards(self.cards(), response)?;
+        let start = self.plan.stages.len() - self.pending_cards.len();
+        if let Some((title,_)) = values.iter().find(|(t,q)| {
+            outline_articles(&self.plan.outline).take(start).any(|a| a.title == *t || a.question == *q)
+        }) {
+            return Err(format!("「{title}」与已验收篇目的标题或问题重复，请区分本篇的读者问题"));
+        }
+        Ok(values)
+    }
+
     pub(crate) fn check(&self, response: &str) -> Result<(), Rejection> {
+        if !self.cards().is_empty() {
+            return self.checked_cards(response).map(drop).map_err(Into::into);
+        }
+        if self.editing() {
+            return editorial::organize(&self.plan.outline, response).map(drop).map_err(Into::into);
+        }
         self.checked(response).map(drop)
     }
 
     pub(crate) fn apply(&mut self, response: &str) -> Result<bool, String> {
+        if !self.cards().is_empty() {
+            let batch = self.checked_cards(response)?;
+            let start = self.plan.stages.len() - self.pending_cards.len();
+            self.pending_cards.drain(..batch.len());
+            for (a,(title,question)) in self.plan.outline.parts[0].chapters[0].articles[start..].iter_mut().zip(batch) {
+                a.title = title;
+                a.question = question;
+            }
+            return Ok(false);
+        }
+        if self.editing() {
+            self.plan.outline = editorial::organize(&self.plan.outline, response)?;
+            return Ok(false);
+        }
         let values = self.checked(response).map_err(|e| e.message)?;
         let articles = self
             .plan
@@ -985,6 +1057,7 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
     }
 
     pub(crate) fn advance_fixed(&mut self) -> Result<bool, String> {
+        if self.editing() { return Ok(false); }
         while self.completed < self.plan.stages.len()
             && self.current().all(|a| self.fixed.contains_key(&a.key))
         {
@@ -996,11 +1069,11 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
     }
 
     pub(crate) fn final_batch(&self) -> bool {
-        self.completed + self.batch_size() >= self.plan.stages.len()
+        !self.editing() && self.completed + self.batch_size() >= self.plan.stages.len()
     }
 
     pub(crate) fn finish(&self) -> Result<String, String> {
-        if self.completed != self.plan.stages.len() {
+        if self.editing() || self.completed != self.plan.stages.len() {
             return Err("大纲实验尚未全部提交".into());
         }
         compact(&self.plan.outline)

@@ -17522,7 +17522,7 @@ async fn run_workflow_serial(
                         }
                         if batch_index > 0 {
                             let _ = ctx.event_tx.send(ChatEvent::Status {
-                                message: format!("已恢复目录和 {} 批实验，继续补全大纲", batch_index - 1),
+                                message: format!("已恢复 {batch_index} 批规划结果，继续补全大纲"),
                             });
                         }
                     }
@@ -17791,7 +17791,11 @@ async fn run_workflow_serial(
                         dispatch.article_binding = Some(repair.binding());
                         dispatch.result_check = Some(Arc::new(move |text| repair.apply_checked(text).map(drop)));
                     } else if let Some(current) = details.clone() {
-                        dispatch.experiment_batch = Some((batch_index, current.clone()));
+                        if let Some(label) = current.lock().planning_label() {
+                            dispatch.unit_label = Some(label);
+                        } else {
+                            dispatch.experiment_batch = Some((batch_index, current.clone()));
+                        }
                         dispatch.result_check = Some(Arc::new(move |text| current.lock().check(text)));
                     } else if outline_patch {
                         let review = outline_review.as_ref().expect("scoped review").clone();
@@ -18646,7 +18650,8 @@ async fn run_workflow_serial(
                                     prompt = full_prompt.clone();
                                     attempt = 0;
                                     let _ = ctx.event_tx.send(ChatEvent::Status {
-                                        message: format!("目录已确定，补全第 {batch_index} 批文章实验"),
+                                        message: details.as_ref().and_then(|d| d.lock().planning_label())
+                                            .unwrap_or_else(|| "目录已确定，继续补全文章实验".into()),
                                     });
                                     continue;
                                 }

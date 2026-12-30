@@ -2824,6 +2824,10 @@ pub(super) fn next_wave(survey: &Survey, completed: usize) -> Option<usize> {
         .min()
 }
 
+pub(super) fn volume_number(survey: &Survey) -> Option<usize> {
+    survey.route.as_ref()?.volume.as_ref().map(|v| v.number)
+}
+
 pub(super) fn fixed_operation(survey: &Survey) -> bool {
     !operation::active(survey).is_empty()
 }
@@ -4285,8 +4289,8 @@ int serve(int x) {{ return route(x, &recover); }}"#, " x += 1;\n".repeat(lines))
         assert!(!scope.can_continue());
         assert!(scope.deferred_calls.iter().any(|d| d.callee == "big" && d.reason == "exceeds_volume"));
         assert!(scope.summary().contains("超过单卷容量"));
-        assert!(!bp.prompt.contains(extra[0]["key"].as_str().unwrap()));
-        assert!(extra.iter().all(|r| r["question"].is_string() && r["title"].is_string()));
+        assert!(extra[0]["_proof"][0]["code"].is_string());
+        assert!(extra.iter().all(|r| r.get("title").is_none() && r.get("question").is_none()));
 
         // Too large for the remaining slots, but fits a fresh continuation.
         std::fs::write(cwd.join("lib.c"), source(500)).unwrap();
@@ -4487,18 +4491,38 @@ int serve(int x) { return route(x, &recover); }"#;
         assert!(!scope.can_continue());
     }
 
+    fn editorial_copy(bp: &blueprint::Blueprint) -> Vec<Value> {
+        let mut rows = vec![];
+        for (i, row) in bp.rows.iter().enumerate() {
+            let anchor = row["_proof"][0]["code"].as_str().unwrap().split(|c:char| !(c.is_alphanumeric() || c == '_'))
+                .find(|word| word.chars().any(|c| c.is_alphanumeric())).unwrap();
+            rows.push(json!({"record":row["key"],"anchor":anchor,
+                "title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")}));
+        }
+        rows
+    }
+
+    fn editorial_layout(count: usize) -> String {
+        let mut chapters = vec![json!({"start":1,"title":"请求到了哪里","goal":"解释入口的工作"})];
+        if count >= 3 {
+            chapters.push(json!({"start":3,"title":"何时需要备用方案","goal":"解释慢路径"}));
+        }
+        json!({"title":"一次请求的旅程","promise":"读懂一次请求",
+            "part":"如何交接请求","goal":"判断请求去向","chapters":chapters}).to_string()
+    }
+
     // Exercise the real record decoder and fixed plan without model prose.
     fn operation_fixture(cwd: &Path, raw: &str, survey: &Survey) -> Outline {
         let bp = blueprint::compile(cwd, survey).unwrap();
         let (_, decoder) = records::graph_planner(cwd, raw).unwrap();
-        let copy = bp.rows.iter().skip(1).enumerate()
-            .filter(|(_, row)| row.get("title").is_none())
-            .map(|(i, row)| {
-                let key = row.get("key").and_then(Value::as_str).unwrap_or("part");
-                json!({"record":key, "title":format!("检查第{i}步"), "text":format!("第{i}步观察什么？")})
-            }).collect::<Vec<_>>();
-        let value = decoder(&copy).unwrap();
-        let mut outline: Outline = decode(&value["_outline_plan"]["outline"].to_string()).unwrap();
+        let copy = editorial_copy(&bp);
+        let value = decoder(&copy[..copy.len().min(records::BATCH)]).unwrap();
+        let mut draft = records::Draft::start(cwd, &value.to_string(), raw).unwrap().unwrap();
+        for cards in copy.chunks(records::BATCH).skip(1) {
+            assert!(!draft.apply(&json!({"cards":cards}).to_string()).unwrap());
+        }
+        assert!(!draft.apply(&editorial_layout(copy.len())).unwrap());
+        let mut outline = draft.into_test_outline();
         for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
             a.coverage = Some(serde_json::from_value(json!({
                 "stages":value["_outline_plan"]["stages"][&a.key],
@@ -4612,9 +4636,9 @@ int serve(int x) { return route(x, &recover); }"#);
         assert_eq!(projected["volumes"][1]["number"], 3);
         assert_eq!(projected["stop"], "queue_empty");
         assert!(!scope.planned_symbols.contains("step21"));
-        assert!(next.outline.title.contains("step21"));
+        assert_eq!(next.outline.title, "一次请求的旅程");
         let entry = outline_articles(&next.outline).next().unwrap();
-        assert!(entry.question.contains("relay"));
+        assert!(excerpt(cwd, &next.revision, &entry.source).unwrap().join(" ").contains("relay"));
         assert!(!entry.question.contains("step21"));
         assert!(!next.outline.title.contains("返回"));
         assert!(!next.outline.promise.contains("返回路径"));
@@ -4706,11 +4730,8 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         assert!(!survey.route.as_ref().unwrap().deferred_calls.iter()
             .any(|d| d.caller == "later" && d.callee == "last" && d.reason == "depth"));
         let (_, decoder) = records::graph_planner(cwd, &raw).unwrap();
-        let copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
-            let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
-            json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
-        }).collect::<Vec<_>>();
-        let first = decoder(&copy).unwrap();
+        let copy = editorial_copy(&bp);
+        let first = decoder(&copy[..records::BATCH]).unwrap();
         let start = || records::Draft::start(cwd, &first.to_string(), &raw).unwrap().unwrap();
         let rows: Vec<_> = articles.iter().enumerate().map(|(i, article)| {
             let mut coverage = json!({"stages":article["stages"],
@@ -4723,6 +4744,20 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         }).collect();
         let batch = |range: std::ops::Range<usize>| json!({"articles":&rows[range]}).to_string();
         let mut draft = start();
+        assert!(draft.editing());
+        assert!(!draft.advance_fixed().unwrap());
+        assert!(draft.finish().is_err());
+        assert!(draft.apply(&batch(0..4)).is_err());
+        let layout = editorial_layout(copy.len());
+        assert!(draft.apply(&layout).is_err());
+        let before = draft.prompt(cwd);
+        assert!(before.contains("lesson-8") && !before.contains("lesson-1\""));
+        assert!(draft.apply(&json!({"cards":&copy[..4]}).to_string()).is_err());
+        assert_eq!(draft.prompt(cwd), before);
+        let cards = json!({"cards":&copy[4..]}).to_string();
+        assert!(!draft.apply(&cards).unwrap());
+        assert!(!draft.apply(&layout).unwrap());
+        assert!(!draft.editing());
         assert!(!draft.apply(&batch(0..4)).unwrap());
         assert!(!draft.final_batch());
         assert!(draft.apply(&batch(4..7)).is_err(), "must not cross the wave boundary");
@@ -4733,6 +4768,8 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         assert!(draft.final_batch());
         assert!(draft.apply(&batch(7..8)).unwrap());
         let mut replay = start();
+        replay.apply(&cards).unwrap();
+        replay.apply(&layout).unwrap();
         for range in [0..4, 4..6, 6..7, 7..8] {
             replay.apply(&batch(range)).unwrap();
         }
@@ -4759,24 +4796,31 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         assert!(bp.rows.iter().any(|r| r["source"]["symbol"] == "route"
             && r["supporting_sources"][0]["symbol"] == "normalize"));
         let (_, decoder) = records::graph_planner(cwd,&raw).unwrap();
-        let mut copy = bp.rows.iter().skip(1).enumerate().map(|(i,row)| {
-            let id = row.get("key").and_then(Value::as_str).unwrap_or("part");
-            json!({"record":id,"title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")})
-        }).collect::<Vec<_>>();
-        copy.retain(|row| row["record"] != "lesson-1");
+        let mut copy = editorial_copy(&bp);
+        copy.truncate(records::BATCH);
         let first = decoder(&copy).unwrap();
-        assert!(first.to_string().contains("serve 调用 route"));
+        assert!(!first.to_string().contains("_proof"));
+        let mut wrong = copy.clone();
+        wrong[0]["anchor"] = json!("foreign_call(42)");
+        assert!(decoder(&wrong).unwrap_err().message.contains("lesson-1"));
+        wrong[0] = copy[0].clone();
+        wrong[0]["text"] = json!("问题？后附答案。");
+        assert!(decoder(&wrong).is_err());
         assert!(records::Draft::start(cwd,&first.to_string(),&raw).unwrap().is_some());
-        let mut extended = copy.clone();
-        for row in &mut extended { row["title"] = row["record"].clone(); }
-        extended.push(json!({"record":"ch-3","title":"扩展","text":"额外章节"}));
-        extended.push(json!({"record":"lesson-100","title":"扩展","text":"额外文章"}));
-        let projected = decoder(&extended).unwrap();
-        assert!(!projected.to_string().contains("额外章节"));
-        assert!(!projected.to_string().contains("额外文章"));
-        assert_ne!(projected["_outline_plan"]["outline"]["parts"][0]["title"], "part");
-        extended.remove(0);
-        assert!(decoder(&extended).is_err());
+        for bad in ["lesson-1", "serve 的分支与返回", "第 42 行起的分支条件", "serve"] {
+            let mut rows = copy.clone();
+            rows[0]["title"] = json!(bad);
+            assert!(decoder(&rows).is_err(), "{bad}");
+        }
+        let mut missing = copy.clone();
+        missing.retain(|row| row["record"] != "lesson-1");
+        assert!(decoder(&missing).is_err());
+        let mut extra = copy.clone();
+        extra.push(json!({"record":"topic-100","title":"扩展","text":"额外章节"}));
+        assert!(decoder(&extra).is_err());
+        let mut duplicate = copy.clone();
+        duplicate[1]["title"] = duplicate[0]["title"].clone();
+        assert!(decoder(&duplicate).is_err());
         copy.reverse();
         for row in &mut copy { row["title"] = json!(format!("另一个标题{}", row["record"])); }
         let second = decoder(&copy).unwrap();
@@ -4784,14 +4828,28 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let shape = |value:&Value| outline_articles(&get(value))
             .map(|a|json!([a.key,a.source,a.after,a.write_after])).collect::<Vec<_>>();
         assert_eq!(shape(&first),shape(&second));
-        let mut outline = get(&first);
+        let raw_layout = editorial_layout(bp.rows.len());
+        let mut outline = records::editorial::organize(&get(&first), &raw_layout).unwrap();
+        let mut invalid: Value = decode(&raw_layout).unwrap();
+        invalid["chapters"][1]["start"] = json!(1);
+        assert!(records::editorial::organize(&get(&first), &invalid.to_string()).is_err());
+        invalid["chapters"][1]["start"] = json!(3);
+        invalid["chapters"][1]["articles"] = json!([]);
+        assert!(records::editorial::organize(&get(&first), &invalid.to_string()).is_err());
         assert_eq!(outline.parts[0].chapters.len(),2);
+        assert_eq!(outline.parts[0].chapters[0].articles[0].title, "检查第0步");
+        let mut shifted: Value = decode(&raw_layout).unwrap();
+        shifted["headings"] = json!({"lesson-1":"偷换主题"});
+        assert!(records::editorial::organize(&get(&first), &shifted.to_string()).is_err());
         for a in outline.parts.iter_mut().flat_map(|p| &mut p.chapters).flat_map(|c| &mut c.articles) {
             assert!(a.source.end - a.source.start < MAX_EXCERPT);
             a.coverage=Some(serde_json::from_value(json!({"stages":first["_outline_plan"]["stages"][&a.key],
                 "condition":"输入一个整数","observe":"核对返回值"})).unwrap());
         }
         operation::validate(&survey,&outline).unwrap();
+        outline.parts[0].chapters[1].key = "topic-2".into();
+        assert!(operation::validate(&survey,&outline).is_err());
+        outline.parts[0].chapters[1].key = "topic-3".into();
         let row = &mut outline.parts[0].chapters[0].articles[1];
         row.write_after = Some(vec![]);
         assert!(operation::validate(&survey,&outline).is_err());
