@@ -362,7 +362,7 @@ struct TopicSpec {
     gap: Option<String>,
 }
 
-fn reader_question(text: &str, field: &str, max: usize) -> Result<String, String> {
+pub(in crate::code2book) fn reader_question(text: &str, field: &str, max: usize) -> Result<String, String> {
     let q = graph_copy(text, true);
     if !content(&q)
         || q.chars().count() > max

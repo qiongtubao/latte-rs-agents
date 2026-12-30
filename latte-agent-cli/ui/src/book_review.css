@@ -86,3 +86,10 @@
 .book-short-circuit button[aria-pressed=true] { color: white; background: #1d4ed8; border-color: #1d4ed8; }
 .book-gaps strong { font-size: 15px; color: #18395b; }
 .book-gaps article > button { border: 1px solid #bfdbfe; border-radius: 6px; color: #2456a6; background: white; padding: 6px 10px; cursor: pointer; margin-bottom: 6px; }
+.book-contents .topic-editor { margin: 4px 0 8px 18px; font-size: 13px; color: #2456a6; }
+.book-contents .topic-editor[open] { background: #f1f5f9; padding: 8px 12px; border-radius: 8px; }
+.book-contents .topic-editor input { box-sizing: border-box; width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+.book-contents .topic-editor button { color: white; background: #2456a6; border: 0; border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+.book-contents .topic-editor button:disabled { opacity: .5; cursor: default; }
+.book-contents .topic-editor p { margin-left: 0; }
+.book-contents .topic-editor [role=status] { color: #92400e; }

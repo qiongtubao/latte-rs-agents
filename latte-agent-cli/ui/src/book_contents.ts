@@ -27,7 +27,34 @@ export function readingEntry(article: ImportTask) {
   return { text: lines.join("\n"), kind: topic[1], question: topic[2], gap };
 }
 
-function contents(books: ImportTask[], add: AddSelection) {
+type RenameTopic = (members: ImportTask[], question: string) => void;
+
+function topicEditor(question: string, members: ImportTask[], rename: RenameTopic) {
+  const panel = element("details");
+  panel.className = "topic-editor";
+  const input = element("input");
+  input.setAttribute("aria-label", "新阅读主题");
+  input.value = question;
+  const submit = element("button", "修改主题并复审");
+  submit.type = "button";
+  const hint = element("p", "仅复审本主题下的篇目及受影响的依赖。保留原提案和待补证问题，不使用下方的选择与审核重点。");
+  const check = () => {
+    const value = input.value.trim();
+    const valid = /^[^?？]+[?？]$/.test(value) && [...value].length <= 36;
+    submit.disabled = value === question || !valid;
+    input.setAttribute("aria-invalid", String(!valid));
+    feedback.textContent = valid ? "" : "请用 36 字以内的单个问句，以问号结尾。";
+  };
+  const feedback = element("p");
+  feedback.setAttribute("role", "status");
+  input.oninput = check;
+  submit.onclick = () => rename(members, input.value.trim());
+  panel.append(element("summary", "编辑阅读主题"), hint, input, feedback, submit);
+  check();
+  return panel;
+}
+
+function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic) {
   const view = element("section");
   view.className = "book-contents";
   view.setAttribute("aria-label", "书目录");
@@ -64,6 +91,7 @@ function contents(books: ImportTask[], add: AddSelection) {
       add(chapter, row);
       if (description(chapter)) section.append(element("p", description(chapter)));
       let group: HTMLDetailsElement | undefined;
+      let members: ImportTask[] = [];
       let previous = "";
       let number = 0;
       for (const [j, article] of (chapter.subtasks ?? []).entries()) {
@@ -80,10 +108,13 @@ function contents(books: ImportTask[], add: AddSelection) {
             const head = element("summary");
             head.append(element("span", kind === "旁读" ? kind : (i + 1) + "." + (++number)), question);
             if (gap) head.append(element("small", gap));
+            members = [];
             group.append(head);
+            if (rename) group.append(topicEditor(question, members, rename));
             section.append(group);
           }
         }
+        if (group) members.push(article);
         const item = element(text ? "details" : "div");
         const name = element(text ? "summary" : "div");
         name.append(element("span", group ? "任务 " + (j + 1) : (i + 1) + "." + (j + 1)), label);
@@ -101,7 +132,7 @@ function contents(books: ImportTask[], add: AddSelection) {
 
 // Keep the original inputs mounted. Only the task list owns import state.
 export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelection,
-  branches?: { table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
+  branches?: { rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
   const list = box.querySelector<HTMLElement>(".plan-import-list")!;
   const bar = element("div");
   bar.className = "book-views";
@@ -129,7 +160,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
     };
   };
   register("任务列表", list);
-  register("书目录", contents(books, add));
+  register("书目录", contents(books, add, branches?.rename));
   if (branches) {
     register("分支检查表", branches.table);
     register("跨章连读", branches.paths);

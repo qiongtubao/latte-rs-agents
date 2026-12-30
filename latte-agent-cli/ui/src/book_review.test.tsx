@@ -196,3 +196,32 @@ it("待补证按相邻主题归组，保留用户意见和关联篇选择边界"
     expect(submit).toHaveBeenCalledWith(expect.stringMatching(/^\/code2book --review book1 a,b 核对返回值 .*需要几个参数/));
   } finally { request.mockRestore(); }
 });
+
+it("阅读主题单独提交整组，不带入其他复审选择和意见", () => {
+  const articles = ["a", "b", "c"].map(key => ({
+    title: "[" + key + "] x", task_type: "code2book_article",
+    description: "@book-article x\n问题？\n阅读主题　" + (key === "c" ? "如何返回？" : "如何申请？"),
+  }));
+  const submit = vi.fn().mockResolvedValue(undefined);
+  const review = bookReview([{ title: "book", task_type: "code2book_book",
+    description: "@book-index docs/books/book1/README.md",
+    subtasks: [{ title: "chapter", subtasks: articles }] }],
+    "plan-workflow:code2book_plan:book1-1", submit)!;
+  const box = document.createElement("div");
+  box.innerHTML = '<div class="plan-import-list"></div>';
+  review.mount(box, document.createElement("button"), document.createElement("button"));
+  box.querySelector<HTMLTextAreaElement>("textarea")!.value = "核对其他篇";
+  box.querySelectorAll<HTMLButtonElement>(".reading-topic .book-review-pick")[2].click();
+  const panel = box.querySelector(".topic-editor")!;
+  const input = panel.querySelector("input")!;
+  const submitTopic = panel.querySelector("button")!;
+  expect(input.value).toBe("如何申请？");
+  expect(submitTopic.disabled).toBe(true);
+  input.value = "问什么？还有呢？";
+  input.dispatchEvent(new Event("input"));
+  expect(submitTopic.disabled).toBe(true);
+  input.value = "申请 100 字节，为什么要查两次表？";
+  input.dispatchEvent(new Event("input"));
+  submitTopic.click();
+  expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --topic 申请 100 字节，为什么要查两次表？");
+});

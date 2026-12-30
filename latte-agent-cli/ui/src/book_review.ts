@@ -263,14 +263,13 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           if (gaps) gaps.textContent = paths.textContent;
         }
       };
-      bookViews(box, tasks, this.add, { table, paths, gaps, load });
-      const start = async (scope: string) => {
+      const start = async (scope: string, topic?: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;
         status.textContent = "正在提交复审…";
         refresh();
         try {
-          const focus = note.value.trim().replace(/\s+/g, " ");
+          const focus = topic ? "--topic " + topic : note.value.trim().replace(/\s+/g, " ");
           await submit(["/code2book", "--review", id, scope, focus].join(" ").trim());
         } catch (error) {
           status.textContent = "提交失败，请重试。" + String(error);
@@ -278,6 +277,13 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           refresh();
         }
       };
+      bookViews(box, tasks, this.add, {
+        table, paths, gaps, load,
+        rename: (members, question) => {
+          const keys = members.flatMap(task => byTask.get(task) ?? []);
+          if (keys.length === members.length) void start(keys.join(","), question);
+        },
+      });
       local.onclick = () => start([...selected].join(","));
       global.onclick = () => start("*");
     },
