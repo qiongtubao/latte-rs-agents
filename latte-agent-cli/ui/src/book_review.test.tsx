@@ -351,3 +351,28 @@ it("批量修订限制三篇，取消后能换选，按目录顺序提交", asyn
     expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b,d --align-topic");
   } finally { request.mockRestore(); }
 });
+
+it("重新提炼只对完整的单篇开放，指定新主题可同步修订整组", () => {
+  for (const keys of [["a"], ["a", "b"]]) {
+    const articles = keys.map(key => ({ title: "[" + key + "] 标题", task_type: "code2book_article",
+      description: "@book-article x\n问题？\n阅读主题　如何申请？\n学习目标　能判断结果" }));
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/book1/README.md",
+      subtasks: [{ title: "chapter", subtasks: articles }] }],
+      "plan-workflow:code2book_plan:book1-1", submit)!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    review.mount(box, document.createElement("button"), document.createElement("button"));
+    const action = box.querySelector<HTMLButtonElement>(".refocus-topic")!;
+    expect(action.disabled).toBe(keys.length > 1);
+    if (keys.length > 1) {
+      const input = box.querySelector<HTMLInputElement>(".topic-editor input")!;
+      input.value = "结果从哪来？";
+      input.dispatchEvent(new Event("input"));
+    }
+    action.click();
+    expect(submit).toHaveBeenCalledWith(keys.length === 1 ? "/code2book --review book1 a --refocus"
+      : "/code2book --review book1 a,b --refocus 结果从哪来？");
+  }
+});

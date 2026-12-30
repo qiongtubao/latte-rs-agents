@@ -16564,7 +16564,7 @@ async fn run_workflow_serial(
             }
             let gap_proposal = if wf.name == "book_outline" && step.id == "draft"
                 && topic.trim().starts_with("--review ") && !vars.contains_key("outline_draft")
-                && matches!(topic.split_whitespace().nth(3), Some("--auto-gap" | "--align-topic"))
+                && matches!(topic.split_whitespace().nth(3), Some("--auto-gap" | "--align-topic" | "--refocus"))
             {
                 match crate::code2book::EditorialProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)).await {
                     Ok(Some(proposal)) => Some(Arc::new(proposal)),

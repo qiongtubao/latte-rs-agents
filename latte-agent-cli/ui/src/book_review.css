@@ -107,3 +107,5 @@
 .book-consistency label { cursor: pointer; display: flex; gap: 6px; align-items: baseline; }
 .book-consistency .align-batch:disabled { opacity: .55; cursor: default; }
 .book-consistency .align-batch, .book-consistency .align-article { cursor: pointer; color: white; background: #2456a6; border: 0; border-radius: 6px; padding: 6px 10px; margin-right: 8px; }
+
+.book-contents .topic-editor .refocus-topic { margin: 4px 0 4px 6px; background: #13675e; }

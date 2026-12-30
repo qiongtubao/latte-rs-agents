@@ -289,9 +289,10 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           const key = byTask.get(article)?.[0];
           if (key) void start(key, "--align-topic");
         },
-        rename: (members, question) => {
+        rename: (members, question, refocus) => {
           const keys = members.flatMap(task => byTask.get(task) ?? []);
-          if (keys.length === members.length) void start(keys.join(","), "--topic " + question);
+          const command = refocus ? "--refocus" : "--topic";
+          if (keys.length === members.length) void start(keys.join(","), [command, question].join(" ").trim());
         },
       });
       local.onclick = () => start([...selected].join(","));

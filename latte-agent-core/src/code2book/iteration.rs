@@ -11,6 +11,8 @@ pub(super) struct Iteration {
     pub(super) auto_gap: bool,
     #[serde(default)]
     pub(super) align_topic: bool,
+    #[serde(default)]
+    infer_topic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +112,7 @@ fn edit_topic(
         if !ReadingTopic::valid_answer(text) {
             return Err("请提交 6 至 160 字的单行中文答案，不要重复问题".into());
         }
-    } else if !matches!(command, "--reopen-gap" | "--auto-gap") {
+    } else if !matches!(command, "--reopen-gap" | "--auto-gap" | "--refocus") {
         return Err("缺少阅读主题或补证答案".into());
     }
     let mut group = None;
@@ -129,6 +131,11 @@ fn edit_topic(
                             if topic.gap.as_deref() == Some(q) {
                                 return Err("不能把待补证问题直接当作阅读主题".into());
                             }
+                        } else if command == "--refocus" {
+                            if articles.len() != 1 || topic.gap.is_some() {
+                                return Err("自动提炼只支持无补证问题的单篇主题，请指定新的阅读问题".into());
+                            }
+                            return Ok(());
                         } else if topic.gap.is_none()
                             || topic.answer.is_some() != (command == "--reopen-gap")
                         {
@@ -214,7 +221,17 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let recovery = from
         .map(|run| recover(&project, run, &book, id, &targets, &mut seed))
         .transpose()?;
-    let align_topic = note == "--align-topic" && recovery.is_none();
+    let infer_topic = note == "--refocus";
+    let specified = note.strip_prefix("--refocus ").map(str::trim);
+    let refocus = infer_topic || specified.is_some();
+    let align_topic = (note == "--align-topic" || refocus) && recovery.is_none();
+    if note.starts_with("--refocus") {
+        if !refocus || !align_topic || !(1..=3).contains(&targets.len()) {
+            return Err("请指定同一阅读主题下全部 1 至 3 篇文章，不支持 --from".into());
+        }
+        let rename = specified.map(|q| format!("--topic {q}"));
+        edit_topic(&mut seed, &original, &targets, rename.as_deref().unwrap_or("--refocus"))?;
+    }
     if note.starts_with("--align-topic") && (!align_topic || !(1..=3).contains(&targets.len())) {
         return Err("对齐阅读主题时须指定 1 至 3 篇文章，不接受额外指令".into());
     }
@@ -231,6 +248,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
         book: id.into(),
         auto_gap: note == "--auto-gap",
         align_topic,
+        infer_topic,
         recovery,
         topic_baseline,
         ledger: if targets.is_empty() {
@@ -473,6 +491,10 @@ fn topic_revision_preserves_group_boundaries_and_review_metadata() {
     let outline: Outline = serde_json::from_value(draft.clone()).unwrap();
     let mut seed = draft.clone();
     let keys = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+    for selection in [keys.clone(), BTreeSet::from(["a".into()]), BTreeSet::from(["c".into()])] {
+        assert!(edit_topic(&mut seed, &outline, &selection, "--refocus").is_err());
+        assert_eq!(seed, draft);
+    }
     let resolve = "--resolve-gap 第一次查表得到编号，第二次用编号查到字节数。";
     for bad in [
         "--resolve-gap",

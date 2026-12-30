@@ -48,6 +48,11 @@ class Editor(Writer):
                     contrast=dict(condition="输入正三", observe="直接返回正三"))),
                 dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
             ])
+        if "从源码重新提炼一篇文章" in prompt:
+            assert "数字先传给谁？" not in prompt and "递出数字时也交出处理办法" not in prompt
+            assert "int serve(" in prompt and "return -x;" not in prompt
+            return dict(topic="调用时能把函数一起交出去吗？", title="把数字和备用函数交给下一步",
+                        question="传入负三时还会把谁的地址一起传过去？", goal="能指出调用时传入的两个参数")
         if "为初学者对齐一篇文章" in prompt:
             assert "负数为什么会变成正数？" in prompt
             assert "函数可以作为参数吗？" not in prompt
@@ -80,9 +85,13 @@ class Editor(Writer):
                 dict(id=1, evidence="负三取反后得到正三，目标能由返回值核对。")])
         if "独立审查一篇文章的标题" in prompt:
             assert "核验标记583" not in prompt
+            if "调用时能把函数一起交出去吗？" in prompt:
+                assert "能指出调用时传入的两个参数" in prompt
+                self.server.alignment_reviews += 1
+                return dict(decision="pass", reason="两个参数都能从调用处核对。")
             if "能判断取反后是否得到零" in prompt:
                 return dict(decision="revise", changes=[
-                    dict(slot="goal", reason="核验标记583，负三取反得到正三，目标应聚焦结果的符号。")])
+                    dict(quote="能判断取反后是否得到零", reason="核验标记583，负三取反得到正三，目标应聚焦结果的符号。")])
             assert ("能判断负数取反后的符号" in prompt and "return -x;" in prompt
                     or "能判断负数是否交给备用函数" in prompt and "return fallback(x);" in prompt)
             text = self.server.messages[-1]["content"]
@@ -99,6 +108,9 @@ class Editor(Writer):
             assert "int serve(" not in prompt
             self.server.gap_requests += 1
             return dict(missing="第二篇只展示取反，没有提供传递函数的代码。")
+        if "仅审核直接衔接" in prompt:
+            assert "能指出调用时传入的两个参数" in prompt
+            return dict(decision="pass", reason="增加了参数说明，后续仍可判断正负数的去向。")
         if "审阅一篇编程书大纲" in prompt:
             assert "reader_context" in prompt and "读者起点" in prompt
             assert "阅读主题" in prompt
@@ -206,6 +218,22 @@ int serve(int x) { return route(x, &recover); }
             first.update(title="哪种数字要交给备用函数", question="输入负三时为什么要调用备用函数？")
             first["reader"]["goal"] = "能判断负数是否交给备用函数"
             assert json.loads(combined.read_text())["outline"] == book
+
+
+    previous = set((cwd / ".latte/code2book").glob("*/outline.json"))
+    server.alignment_reviews = 0
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/code2book --review {path.parent.name} lesson-1 --refocus")
+    assert server.alignment_reviews == 1, result[-1800:]
+    assert path.read_bytes() == before
+    refocused, = set((cwd / ".latte/code2book").glob("*/outline.json")) - previous
+    expected = json.loads(before)["outline"]
+    article = expected["parts"][0]["chapters"][0]["articles"][0]
+    article.update(title="把数字和备用函数交给下一步", question="传入负三时还会把谁的地址一起传过去？")
+    article["reader"]["goal"] = "能指出调用时传入的两个参数"
+    article["topic"]["question"] = "调用时能把函数一起交出去吗？"
+    assert json.loads(refocused.read_text())["outline"] == expected
 
 
 if __name__ == "__main__":

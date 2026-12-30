@@ -2268,7 +2268,15 @@ mod tests {
         assert!(round.compile_decision(&edit("title")).is_err());
         round.review_focus = Some((BTreeSet::from(["page-0".into()]), String::new()));
         for slot in ["title", "question", "goal", "condition", "observe", "source", "reader.from"] {
-            assert_eq!(round.compile_decision(&edit(slot)).is_ok(), matches!(slot, "title" | "question" | "goal"), "{slot}");
+            assert!(round.compile_decision(&edit(slot)).is_err(), "{slot}");
+        }
+        let article = &outline["parts"][0]["chapters"][0]["articles"][0];
+        let revise = |q| json!({"decision":"revise","changes":[{"quote":q,"reason":"核对返回值"}]}).to_string();
+        for field in [&article["title"], &article["question"], &article["reader"]["goal"]] {
+            assert!(round.compile_decision(&revise(field.as_str().unwrap())).is_ok());
+        }
+        for stale in ["能判断", "观测结果", "给定条件", "已删除的标题"] {
+            assert!(round.compile_decision(&revise(stale)).is_err());
         }
         assert!(round.compile_decision(r#"{"decision":"blocked","reason":"缺少依据"}"#).is_err());
     }

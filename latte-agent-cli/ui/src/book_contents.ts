@@ -28,7 +28,7 @@ export function readingEntry(article: ImportTask) {
 }
 
 type AlignArticle = (article: ImportTask) => void;
-type RenameTopic = (members: ImportTask[], question: string) => void;
+type RenameTopic = (members: ImportTask[], question: string, refocus?: boolean) => void;
 
 function topicEditor(question: string, members: ImportTask[], rename: RenameTopic) {
   const panel = element("details");
@@ -38,11 +38,19 @@ function topicEditor(question: string, members: ImportTask[], rename: RenameTopi
   input.value = question;
   const submit = element("button", "修改主题并复审");
   submit.type = "button";
+  const revise = element("button");
+  revise.type = "button";
+  revise.className = "refocus-topic";
+  const canInfer = members.length === 1 && !readingEntry(members[0]).gap;
+  const canRevise = members.length <= 3 && members.every(a =>
+    readingEntry(a).text.split("\n").some(line => line.startsWith("学习目标　")));
   const hint = element("p", "仅复审本主题下的篇目及受影响的依赖。保留原提案和待补证问题，不使用下方的选择与审核重点。");
   const check = () => {
     const value = input.value.trim();
     const valid = /^[^?？]+[?？]$/.test(value) && [...value].length <= 36;
     submit.disabled = value === question || !valid;
+    revise.textContent = value === question && canInfer ? "从源码重新提炼主题与文案" : "按新主题同步修订文案";
+    revise.disabled = value === question ? !canInfer : !valid;
     input.setAttribute("aria-invalid", String(!valid));
     feedback.textContent = valid ? "" : "请用 36 字以内的单个问句，以问号结尾。";
   };
@@ -51,6 +59,11 @@ function topicEditor(question: string, members: ImportTask[], rename: RenameTopi
   input.oninput = check;
   submit.onclick = () => rename(members, input.value.trim());
   panel.append(element("summary", "编辑阅读主题"), hint, input, feedback, submit);
+  if (canRevise) {
+    revise.onclick = () => rename(members, input.value.trim() === question ? "" : input.value.trim(), true);
+    panel.append(revise, element("p", (canInfer ? "不改输入框可从实验和源码重新提炼主题。" : "") +
+      "同步修订将逐篇重写标题、正文问题和学习目标，保留实验和引文。"));
+  }
   check();
   return panel;
 }
@@ -91,6 +104,7 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, 
       row.append(section);
       add(chapter, row);
       if (description(chapter)) section.append(element("p", description(chapter)));
+      const editors: { head: HTMLElement; question: string; members: ImportTask[] }[] = [];
       let group: HTMLDetailsElement | undefined;
       let members: ImportTask[] = [];
       let previous = "";
@@ -115,7 +129,7 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, 
             }
             members = [];
             group.append(head);
-            if (rename) group.append(topicEditor(question, members, rename));
+            editors.push({ head, question, members });
             section.append(group);
           }
         }
@@ -135,6 +149,10 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, 
         entry.append(item);
         add(article, entry);
         (group ?? section).append(entry);
+      }
+      // Decide which actions are available only after collecting the entire group.
+      if (rename) for (const editor of editors) {
+        editor.head.after(topicEditor(editor.question, editor.members, rename));
       }
       view.append(row);
     });
