@@ -840,11 +840,11 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 ### `GET /api/books/<id>/reading-plan`
 
-读取已保存的大纲，返回 `book`、独立试读角色 `role`、计划调用数 `calls` 和按目录排序的 `rows`。每行含 `key`、原文 `card` 和 `checks`，每项含 `focus` 和分配原因 `reason`。空列表表示未安排专项。此接口不调用模型、不读取评测标注、不写入任务。客户端核对原文后按项调用下方接口，不传递分配原因。
+读取已保存的大纲，返回 `book`、多角色计划标识 `role: "mixed"`、计划调用数 `calls` 和按目录排序的 `rows`。每行含 `key`、原文 `card` 和 `checks`，每项含 `focus`、执行角色 `role` 和分配原因 `reason`。空列表表示未安排专项。此接口不调用模型、不读取评测标注、不写入任务。客户端核对原文后按项调用下方接口，不传递分配原因。
 
 ### `POST /api/books/<id>/semantic-trial`
 
-用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。可选字段 `focus` 指定一项检查，省略时为 `general`。可选值还有 `actor`、`terms`、`scope`、`spoiler`、`analogy`。未知项会在调用模型前被拒绝。返回 `focus`、`book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
+用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。可选字段 `focus` 指定一项检查，省略时为 `general`。可选值还有 `actor`、`terms`、`scope`、`spoiler`、`analogy`、`facts`、`bridge`。未知项会在调用模型前被拒绝。返回 `role`、`origin`、`focus`、`book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。技术和编辑审核另返回 `verdict.reference`、`verdict.citation`，分别标记核对位置和引文。技术审核的 origin 含固定提交、路径和符号，S2L256 表示第 2 个源码片段中的文件第 256 行。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
 
 ### `POST /api/tasks/import`
 

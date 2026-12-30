@@ -6,8 +6,17 @@ use std::sync::LazyLock;
 
 #[derive(Debug, Serialize)]
 pub struct ReadingCheck {
+    role: &'static str,
     pub focus: &'static str,
     reason: &'static str,
+}
+
+pub(super) fn perspective(focus: &str) -> (&'static str, &'static str) {
+    match focus {
+        "facts" => ("book_technical", "技术审稿人"),
+        "bridge" => ("book_editor", "责任编辑"),
+        _ => ("book_reader", "初学者"),
+    }
 }
 
 fn checks(title: &str, question: &str, goal: &str) -> Vec<ReadingCheck> {
@@ -25,7 +34,13 @@ fn checks(title: &str, question: &str, goal: &str) -> Vec<ReadingCheck> {
         Regex::new("(?:收到|拿到|接收|传入)([^，,。？；;]{3,48}?)(?:之?后|时)[，,]").unwrap()
     });
     let mut out = vec![];
-    let mut add = |focus, reason| out.push(ReadingCheck { focus, reason });
+    let mut add = |focus, reason| {
+        out.push(ReadingCheck {
+            focus,
+            reason,
+            role: perspective(focus).0,
+        })
+    };
     let has = |s: &str, words: &[&str]| words.iter().any(|w| s.contains(w));
     if has(
         question,
@@ -130,19 +145,46 @@ pub fn reading_plan(cwd: &Path, book: &str) -> Result<ReadingPlan, String> {
     let saved = snapshot(&project, book)?;
     let mut total = 0;
     let mut rows = vec![];
-    for a in outline_articles(&saved.outline) {
-        let reader = a.reader.as_ref().ok_or("旧提案没有学习目标")?;
-        let assigned = checks(&a.title, &a.question, &reader.goal);
-        total += assigned.len();
-        rows.push(ReadingRow {
-            key: a.key.clone(),
-            card: json!({"title":a.title,"question":a.question,"goal":reader.goal}),
-            checks: assigned,
-        });
+    for chapter in saved.outline.parts.iter().flat_map(|p| &p.chapters) {
+        for (index, a) in chapter.articles.iter().enumerate() {
+            let reader = a.reader.as_ref().ok_or("旧提案没有学习目标")?;
+            let mut assigned = checks(&a.title, &a.question, &reader.goal);
+            let mut assign = |focus, reason| {
+                assigned.push(ReadingCheck {
+                    focus,
+                    reason,
+                    role: perspective(focus).0,
+                })
+            };
+            if rows.is_empty()
+                || a.title.chars().any(|c| c.is_ascii_digit())
+                || ["总是", "必然", "一定", "绝不", "只会", "永远", "不会"]
+                    .iter()
+                    .any(|word| a.title.contains(word))
+            {
+                assign(
+                    "facts",
+                    if rows.is_empty() {
+                        "首篇核对入口行为与源码是否相符"
+                    } else {
+                        "标题含具体数字或强断言，核对固定版本源码"
+                    },
+                );
+            }
+            if index == 0 && !rows.is_empty() {
+                assign("bridge", "新章开头，对照上篇和学习前置，检查是否缺铺垫");
+            }
+            total += assigned.len();
+            rows.push(ReadingRow {
+                key: a.key.clone(),
+                card: json!({"title":a.title,"question":a.question,"goal":reader.goal}),
+                checks: assigned,
+            });
+        }
     }
     Ok(ReadingPlan {
         book: book.into(),
-        role: "book_reader",
+        role: "mixed",
         calls: total,
         rows,
     })

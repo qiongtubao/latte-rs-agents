@@ -14,6 +14,20 @@ from code2book_chat_e2e import call_chat, config
 
 class Editor(Writer):
     def reply(self, prompt):
+        if "你是独立的" in prompt and "reference" in prompt:
+            content = self.server.messages[-1]["content"]
+            card = json.loads(content if isinstance(content, str) else content[0]["text"])
+            refs = card["evidence"]
+            if "技术审稿人" in prompt:
+                assert "sources" in card and "chapter" not in card and "lib.c" in prompt
+                key = next(k for k in refs if "return" in refs[k])
+            else:
+                assert "责任编辑" in prompt and "lib.c" not in prompt and "sources" not in card
+                assert "chapter" in card and "previous" in refs and "prerequisite" in refs
+                key = "prerequisite"
+            return dict(label="clear", field="question", quote=card["question"],
+                        reading="我想知道数字会传给谁", reason="给定材料支持交接关系",
+                        reference=key, **({} if "sources" in card else {"citation": refs[key][:90]}))
         if "只试读一张目录卡" in prompt:
             assert [m["role"] for m in self.server.messages] == ["system", "user"]
             content = self.server.messages[-1]["content"]
@@ -208,10 +222,15 @@ int serve(int x) { return route(x, &recover); }
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)), f"/book-read {path.parent.name} plan")
     plan = json.loads(next(line for line in result.splitlines() if line.startswith('{"book":')))
-    assert plan["role"] == "book_reader" and plan["calls"] == 0 and len(plan["rows"]) == 3
+    assert plan["role"] == "mixed" and plan["calls"] == 2 and len(plan["rows"]) == 3
+    for n, role in [(1, "book_technical"), (2, "book_editor")]:
+        result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                           dict(os.environ, LATTE_HOME=str(home)),
+                           f"/book-read {path.parent.name} lesson-{n} deepseek-v4-flash auto")
+        assert f'"role":"{role}"' in result and '"citation":' in result and path.read_bytes() == before
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)),
-                       f"/book-read {path.parent.name} lesson-1 missing-model auto")
+                       f"/book-read {path.parent.name} lesson-3 missing-model auto")
     assert "未安排专项，未调用模型" in result and path.read_bytes() == before
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)),
