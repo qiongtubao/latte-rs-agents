@@ -152,6 +152,7 @@ pub(in crate::code2book) fn expand(
             _ => return Err(format!("目录缺少 {}", c.key)),
         };
         let article = Article {
+            reader: None,
             key: c.key.clone(),
             title: title.clone(),
             question: question.clone(),

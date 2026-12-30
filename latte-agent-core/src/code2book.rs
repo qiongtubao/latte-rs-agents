@@ -166,6 +166,14 @@ struct Survey {
     files: BTreeMap<String, Value>,
 }
 
+// A teaching link is independent of evidence order and board scheduling.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderStep {
+    from: String,
+    goal: String,
+}
+
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
 struct Outline {
     title: String,
@@ -190,6 +198,8 @@ struct Chapter {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 struct Article {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader: Option<ReaderStep>,
     key: String,
     title: String,
     question: String,
@@ -3733,6 +3743,8 @@ struct Material {
     question: String,
     chapter_goal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     coverage: Option<Coverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     experiment: Option<Experiment>,
@@ -5798,6 +5810,14 @@ fn validate_outline_structure_except(
                         format!("文章 {id} 的 question 与其他文章重复"),
                     );
                 }
+                if let Some(reader) = &article.reader {
+                    if let Err(reason) = records::editorial::check_title(id, &article.title) {
+                        report(row, "/title", reason);
+                    }
+                    if let Err(reason) = reader.validate(id, |key| article_keys.iter().any(|k: &&String| k.as_str() == key)) {
+                        report(row, "/reader", reason);
+                    }
+                }
                 dependency_errors(article, &article_keys, |field, error| {
                     report(row, &format!("/{field}"), error);
                 });
@@ -5912,6 +5932,11 @@ fn outline_markdown(cwd: &Path, book: &Book) -> String {
                     article.source.start,
                     article.source.end
                 );
+                if let Some(reader) = &article.reader {
+                    let start = outline_articles(outline).find(|a| reader.from != "base" && a.key == reader.from)
+                        .map_or("基础编程", |a| a.title.as_str());
+                    let _ = writeln!(out,"  - 从「{}」接着学，目标是{}。",escape(start),escape(reader.goal.trim_end_matches('。')));
+                }
                 if let Some(c) = &article.coverage {
                     let _ = writeln!(
                         out,
@@ -6521,6 +6546,7 @@ fn article_material(
         title: article.title.clone(),
         question: article.question.clone(),
         chapter_goal: chapter.goal.clone(),
+        reader_context: article.reader_context(&book.outline),
         coverage: article.coverage.clone(),
         experiment: None,
         previous,

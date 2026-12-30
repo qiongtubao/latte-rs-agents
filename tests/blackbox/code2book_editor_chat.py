@@ -16,13 +16,15 @@ class Editor(Writer):
     def reply(self, prompt):
         if "从一次真实操作中提炼读者" in prompt:
             self.server.cards += 1
+            assert "读者起点" in prompt and "已学目标 {}" in prompt
             return dict(records=[
-                dict(record="lesson-1", anchor="recover", title="递出数字时也交出处理办法", text="入口交给下一步哪些参数？"),
-                dict(record="lesson-2", anchor="fallback", title="哪些数字需要特殊处理", text="负数和正数分别走哪条路？"),
-                dict(record="lesson-3", anchor="return", title="负数怎样变成正数", text="传入负三后得到什么数？"),
+                dict(record="lesson-1", reader={"from":"base", "goal":"能说出交给下一步的两样东西"}, anchor="recover", title="递出数字时也交出处理办法", text="入口交给下一步哪些参数？"),
+                dict(record="lesson-2", reader={"from":"lesson-1", "goal":"能根据符号判断去向"}, anchor="fallback", title="哪些数字需要特殊处理", text="负数和正数分别走哪条路？"),
+                dict(record="lesson-3", reader={"from":"lesson-2", "goal":"能预测负数的结果"}, anchor="return", title="负数怎样变成正数", text="传入负三后得到什么数？"),
             ])
         if "你是一名技术书编辑" in prompt:
             self.server.edits += 1
+            assert "能预测负数的结果" in prompt
             assert "哪些数字需要特殊处理" in prompt and "lib.c" not in prompt
             return dict(title="一个数字的旅程", promise="预测正负数的结果",
                         part="从输入到返回", goal="根据符号判断去向",
@@ -37,6 +39,7 @@ class Editor(Writer):
                 dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
             ])
         if "审阅一篇编程书大纲" in prompt:
+            assert "reader_context" in prompt and "读者起点" in prompt
             return dict(decision="pass", reason="已核对数字的符号和转交位置。")
         if "审读中文编程书大纲" in prompt:
             return dict(status="pass", approved_articles=["lesson-1", "lesson-2", "lesson-3"], reason="已核对正负数的两条路径。")
@@ -77,6 +80,8 @@ int serve(int x) { return route(x, &recover); }
     chapters = book["parts"][0]["chapters"]
     assert [c["key"] for c in chapters] == ["topic-1", "topic-2"]
     assert chapters[0]["articles"][0]["title"] == "递出数字时也交出处理办法"
+    assert chapters[1]["articles"][0]["reader"]["from"] == "lesson-1"
+    assert "能预测负数的结果" in next((cwd / "docs/books").glob("*/OUTLINE.md")).read_text()
     assert [a["source"]["symbol"] for a in chapters[1]["articles"]] == ["route", "recover"]
 
 

@@ -219,7 +219,11 @@ impl ReviewRound {
             })
             .map(|a| json!([a.key, a.title, a.question]))
             .collect::<Vec<_>>();
-        let context = json!({"prerequisites":prior,"article":article});
+        let mut context = json!({"prerequisites":prior,"article":article});
+        if let Some(reader) = article.reader_context(&outline) {
+            context["reader_context"] = json!(reader);
+            context["reader_check"] = json!("仅按读者起点试读标题和问题，不能假设已经学会本篇目标。若必须预先认识项目内部术语才看得懂，指出具体障碍并建议用熟悉的操作描述。区分源码依赖和已学知识。");
+        }
         let slots = self.slots(key);
         let menu_fields = json!(slots.keys().collect::<Vec<_>>());
         let revision = r#"{"decision":"revise","changes":[{"slot":"可修改槽位名","reason":"当前字段的错误、源码依据和可核验的改法"}]}。slot 只能填写列表中出现的名称。主例用 condition、observe，对照例用 contrast_condition、contrast_observe。每项只填 slot 和 reason。若上次 revise 格式有误，保留修订决定与全部问题，仅修复格式，不得改判 pass"#;

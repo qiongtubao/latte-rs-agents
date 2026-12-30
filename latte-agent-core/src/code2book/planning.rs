@@ -4497,6 +4497,7 @@ int serve(int x) { return route(x, &recover); }"#;
             let anchor = row["_proof"][0]["code"].as_str().unwrap().split(|c:char| !(c.is_alphanumeric() || c == '_'))
                 .find(|word| word.chars().any(|c| c.is_alphanumeric())).unwrap();
             rows.push(json!({"record":row["key"],"anchor":anchor,
+                "reader":{"from":if i==0 {"base".to_owned()} else {format!("lesson-{i}")},"goal":format!("判断第{i}步的结果")},
                 "title":format!("检查第{i}步"),"text":format!("第{i}步观察什么？")}));
         }
         rows
@@ -4751,7 +4752,12 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let layout = editorial_layout(copy.len());
         assert!(draft.apply(&layout).is_err());
         let before = draft.prompt(cwd);
-        assert!(before.contains("lesson-8") && !before.contains("lesson-1\""));
+        assert!(before.contains("lesson-8") && before.contains("判断第0步的结果"));
+        assert!(!before.contains("判断第4步的结果"));
+        assert!(!before.contains(r#""record":"lesson-1""#));
+        let mut future = json!({"cards":&copy[4..]});
+        future["cards"][0]["reader"]["from"] = json!("lesson-6");
+        assert!(draft.apply(&future.to_string()).unwrap_err().contains("reader.from"));
         assert!(draft.apply(&json!({"cards":&copy[..4]}).to_string()).is_err());
         assert_eq!(draft.prompt(cwd), before);
         let cards = json!({"cards":&copy[4..]}).to_string();
@@ -4801,6 +4807,14 @@ int serve(int x) {{ return route(x, &recover); }}"#,
         let first = decoder(&copy).unwrap();
         assert!(!first.to_string().contains("_proof"));
         let mut wrong = copy.clone();
+        for key in ["lesson-1", "lesson-2", "unknown"] {
+            wrong[0]["reader"]["from"] = json!(key);
+            assert!(decoder(&wrong).unwrap_err().message.contains("reader.from"));
+        }
+        wrong[0] = copy[0].clone();
+        wrong[0]["title"] = json!("imalloc_fastpath 做了什么");
+        assert!(decoder(&wrong).unwrap_err().message.contains("内部标识符"));
+        wrong[0] = copy[0].clone();
         wrong[0]["anchor"] = json!("foreign_call(42)");
         assert!(decoder(&wrong).unwrap_err().message.contains("lesson-1"));
         wrong[0] = copy[0].clone();
@@ -4847,6 +4861,12 @@ int serve(int x) {{ return route(x, &recover); }}"#,
                 "condition":"输入一个整数","observe":"核对返回值"})).unwrap());
         }
         operation::validate(&survey,&outline).unwrap();
+        // An item repair must not reintroduce a private name after card validation.
+        let mut repaired = get(&first);
+        repaired.parts[0].chapters[0].articles[1].title = "什么时候转给 fallback_alloc".into();
+        let err = validate_outline_structure(cwd, &survey, &mut repaired, &EvidenceInventory::default(),
+            &mut CheckedCitations::default()).unwrap_err();
+        assert!(err.message.contains("内部标识符"), "{}", err.message);
         outline.parts[0].chapters[1].key = "topic-2".into();
         assert!(operation::validate(&survey,&outline).is_err());
         outline.parts[0].chapters[1].key = "topic-3".into();

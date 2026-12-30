@@ -75,6 +75,8 @@ struct CopyRow {
     record: String,
     #[serde(default)]
     anchor: Option<String>,
+    #[serde(default)]
+    reader: Option<ReaderStep>,
     title: String,
     text: String,
 }
@@ -95,7 +97,7 @@ pub(crate) fn graph_planner(cwd: &Path, raw: &str) -> Option<(String, RecordDeco
         for row in records {
             let item = CopyRow::deserialize(row)
                 .map_err(|e| format!("目录需要 record、title 和 text：{e}"))?;
-            if item.anchor.is_some() && (!fixed || !item.record.starts_with("lesson-")) {
+            if (item.reader.is_some() || item.anchor.is_some()) && (!fixed || !item.record.starts_with("lesson-")) {
                 return Err("只能给固定证据的文章填写 anchor".to_owned().into());
             }
             if copy.insert(item.record.clone(), item).is_some() {
@@ -819,7 +821,7 @@ impl Draft {
 
     pub(crate) fn prompt(&self, cwd: &Path) -> String {
         if !self.cards().is_empty() {
-            return planning::operation::cards_prompt(self.cards(), &self.survey, false);
+            return planning::operation::cards_prompt(self.cards(), &self.survey, Some(&self.plan.outline));
         }
         if self.editing() {
             return editorial::prompt(&self.plan.outline, &self.survey);
@@ -1004,10 +1006,10 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
         Ok(result.into_iter().filter_map(|(_, a)| a.coverage).collect())
     }
 
-    fn checked_cards(&self, response: &str) -> Result<Vec<(String,String)>, String> {
-        let values = editorial::check_cards(self.cards(), response)?;
+    fn checked_cards(&self, response: &str) -> Result<Vec<(String,String,ReaderStep)>, String> {
+        let values = editorial::check_cards(self.cards(), response, &self.plan.outline)?;
         let start = self.plan.stages.len() - self.pending_cards.len();
-        if let Some((title,_)) = values.iter().find(|(t,q)| {
+        if let Some((title,_,_)) = values.iter().find(|(t,q,_)| {
             outline_articles(&self.plan.outline).take(start).any(|a| a.title == *t || a.question == *q)
         }) {
             return Err(format!("「{title}」与已验收篇目的标题或问题重复，请区分本篇的读者问题"));
@@ -1030,9 +1032,10 @@ fixed_by_engine 为 true 的文章只返回 {{"key":"原值"}}，由程序填入
             let batch = self.checked_cards(response)?;
             let start = self.plan.stages.len() - self.pending_cards.len();
             self.pending_cards.drain(..batch.len());
-            for (a,(title,question)) in self.plan.outline.parts[0].chapters[0].articles[start..].iter_mut().zip(batch) {
+            for (a,(title,question,reader)) in self.plan.outline.parts[0].chapters[0].articles[start..].iter_mut().zip(batch) {
                 a.title = title;
                 a.question = question;
+                a.reader = Some(reader);
             }
             return Ok(false);
         }
