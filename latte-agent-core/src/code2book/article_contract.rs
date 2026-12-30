@@ -1,6 +1,7 @@
 //! Derive the writer and reviewer's obligations from the same pinned inputs.
 //! References name existing material fields, never a second copy of the facts.
 use super::*;
+pub(super) mod declaration;
 pub(super) mod guarded_returns;
 pub(super) mod locations;
 pub(super) mod primary_call;
@@ -621,6 +622,9 @@ pub(super) fn check_example_prose(
     reason: &str,
     issues: &mut article_repair::Failure,
 ) {
+    if let Some(fix) = declaration::skipped_after_return(material, input, result) {
+        issues.add("example_result", fix.reason);
+    }
     if clean_example_input(material, input).is_some() {
         issues.add("example_input", "请删除示例输入末尾的写作指令，保留原有条件和数值。");
     }

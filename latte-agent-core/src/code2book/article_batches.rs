@@ -613,6 +613,7 @@ fn corrected_prose(draft: &Draft, m: &Material, failure: &article_repair::Failur
     let mut next = draft.clone();
     let text = match field {
         "example_input" => &mut next.example_input,
+        "example_result" => &mut next.example_result,
         "explanation" => &mut next.explanation,
         "introduction" => &mut next.introduction,
         "recap" => &mut next.recap,
@@ -621,6 +622,8 @@ fn corrected_prose(draft: &Draft, m: &Material, failure: &article_repair::Failur
     };
     if field == "example_input" {
         *text = article_contract::clean_example_input(m, text)?;
+    } else if field == "example_result" {
+        *text = article_contract::declaration::skipped_after_return(m, &draft.example_input, text)?.result;
     } else {
         identifier_facts::correct_source_citations(m, text).then_some(())?;
     }
@@ -1476,6 +1479,11 @@ impl Batch {
             } else {
                 decode(raw)?
             };
+            if let Some(fix) = article_contract::declaration::skipped_after_return(
+                &self.material, &example.example_input, &example.example_result,
+            ) {
+                example.example_result = fix.result;
+            }
             identifier_facts::correct_source_citations(&self.material, &mut example.example_reason);
             self.validate_example(&example)?;
             next.example = Some(example);
