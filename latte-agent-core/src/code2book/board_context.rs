@@ -78,6 +78,8 @@ struct Question {
     target: Option<String>,
     status: String,
     answer: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if="Option::is_none")]
+    evidence: Option<callback::guard::Proof>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +100,7 @@ struct Suggestions {
 
 #[derive(Deserialize, Serialize)]
 struct Suggestion {
-    target: String,
+    target: Option<String>,
     suggestion: String,
 }
 
@@ -143,9 +145,13 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                         let incoming: Vec<callback::Incoming> =
                             serde_json::from_value(cb["incoming"].clone())
                                 .map_err(|e| e.to_string())?;
+                        let proofs: Vec<callback::guard::Proof> = cb.get("proofs").cloned()
+                            .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
                         for f in incoming {
                             if let Some(answer) = f.answer(&d.explanation) {
-                                replies.insert((a.key.clone(), f.id), answer.to_owned());
+                                let proof = proofs.iter().find(|p| p.id == f.id);
+                                if proof.is_some_and(|p| p.answer != answer) { continue; }
+                                replies.insert((a.key.clone(), f.id), (answer.to_owned(), proof.cloned()));
                             }
                         }
                     }
@@ -153,6 +159,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                         let link = callback::Incoming::from(a, f);
                         questions.get_or_insert_with(Vec::new).push(Question {
                             id: link.id,
+                            evidence: None,
                             question: f.question.clone(),
                             origin: a.key.clone(),
                             target: if f.answer.is_some() {
@@ -193,9 +200,10 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
         .filter(|q| q.status == "assigned")
     {
         if let Some(key) = &q.target {
-            if let Some(answer) = replies.get(&(key.clone(), q.id.clone())) {
+            if let Some((answer, proof)) = replies.get(&(key.clone(), q.id.clone())) {
                 q.status = "verified".into();
                 q.answer = Some(answer.clone());
+                q.evidence = proof.clone();
             } else if published.contains(key) {
                 q.status = "reopened".into();
             }

@@ -598,6 +598,10 @@ pub(super) fn publish(
             "incoming":ctx.incoming,
             "body":callback::fingerprint(&draft.followups, &draft.explanation)?
         });
+        let proofs = callback::guard::proofs(material);
+        if !proofs.is_empty() {
+            receipt["_blocks"]["callbacks"]["proofs"] = json!(proofs);
+        }
     }
     if let Some(worked_example::Proof::Branch(proof)) = &material.branch_prediction {
         if let Some(line) = proof.entry_line {

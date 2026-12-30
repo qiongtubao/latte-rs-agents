@@ -520,6 +520,7 @@ fn opening_error(m: &Material, d: &Draft) -> Option<String> {
 
 // Use the same evidence checks for full paragraphs and sentence repairs.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(issue) = callback::guard::conflict(m, text) { return Some(issue); }
     if let Some(issue) = points::false_alternatives(m, text).or_else(|| points::retry_conflict(m, text)) {
         return Some(issue);
     }

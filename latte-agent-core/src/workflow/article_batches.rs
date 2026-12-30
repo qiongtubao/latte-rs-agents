@@ -230,7 +230,9 @@ impl Writing {
         speaker: &str,
     ) -> String {
         let instruction = self.batch.instruction();
-        let prompt = if self.batch.notes_only() || self.batch.framing_only() || self.batch.writing_point() {
+        let prompt = if let Some(body) = self.batch.callback_body() {
+            body
+        } else if self.batch.notes_only() || self.batch.framing_only() || self.batch.writing_point() {
             instruction
         } else {
             interpolate_workflow(step.task_text(), |key| match key {

@@ -1,6 +1,8 @@
 //! Questions travel with the reviewed draft, not a mutable shared queue.
 //! Only a verified writing ancestor can pass context to a later article.
 use super::*;
+pub(super) mod guard;
+pub(super) mod continuation;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -121,13 +123,39 @@ impl Context {
     }
 }
 
+// A named macro cannot be resolved by quoting an unrelated call. Keep
+// the question open rather than claiming its behavior has been verified.
+fn unrelated_macro(m:&Material,f:&Followup)->bool {
+    let Some(answer)=&f.answer else {return false;};
+    let Some((head,_))=f.question.split_once("宏") else {return false;};
+    let name=head.trim_end().rsplit(|c:char| !c.is_ascii_alphanumeric() && c!='_').next().unwrap_or("");
+    name.len()>=2 && name.bytes().any(|b|b.is_ascii_uppercase())
+        && name.bytes().all(|b|b.is_ascii_uppercase() || b.is_ascii_digit() || b==b'_')
+        && m.code.iter().any(|row|crate::learn_cite::contains_word(row,name))
+        && !crate::learn_cite::contains_word(answer,name)
+}
+
+pub(super) fn reopen(m:&Material,items:&mut [Followup])->bool {
+    let mut changed=false;
+    for item in items {
+        if unrelated_macro(m,item) && item.target.is_none() {
+            item.answer=None;
+            changed=true;
+        }
+    }
+    changed
+}
+
 pub(super) fn check_body(
     m: &Material,
     outgoing: &[Followup],
     explanation: &str,
 ) -> Result<(), String> {
+    if outgoing.iter().any(|f|unrelated_macro(m,f)) {
+        return Err("宏的追问没有对应的正文依据，请保留为待分配。".into());
+    }
     match m.callback_ctx.as_ref() {
-        Some(ctx) => ctx.check(outgoing, explanation),
+        Some(ctx) => ctx.check(outgoing, explanation).and_then(|_| guard::check(m, explanation)),
         None if outgoing.is_empty() => Ok(()),
         None => Err("这批没有可用的追问上下文，请省略 followups".into()),
     }
@@ -320,6 +348,7 @@ pub(super) fn classify(
         .enumerate()
         .map(|(i, (item, q))| resolve_decision(i, item, q, &quotes))
         .collect::<Result<_, _>>()?;
+    reopen(m,&mut next.followups);
     call_diagram::link_next(m, &mut next);
     check_body(m, &next.followups, &next.explanation)?;
     article_contract::check_submission(&next, m).map_err(|e| e.batch_rejection().message)?;
@@ -329,6 +358,17 @@ pub(super) fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macro_question_cannot_close_on_an_unrelated_sentence() {
+        let mut m: Material=decode(&article_repair::tests::fixture()["material"]).unwrap();
+        m.code=vec!["LOG(x);".into()];
+        let mut rows=[Followup{question:"LOG 宏会实际输出吗？".into(),target:None,answer:Some("参数绑定到函数指针。".into())}];
+        assert!(reopen(&m,&mut rows));
+        assert!(rows[0].answer.is_none());
+        rows[0].answer=Some("LOG 的输出取决于配置。".into());
+        assert!(!reopen(&m,&mut rows));
+    }
+
     #[test]
     fn answer_ids_skip_questions_and_never_rebind_to_edited_sentences() {
         let q = "什么时候才执行？";

@@ -21,7 +21,7 @@ describe("root context", () => {
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
       articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[],summary:null})),
       question_audit:{published:2,total:2,current:2,verified:1,assigned:0,unassigned:0,reopened:0,repeated:[]},
-      questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用"}]});
+      questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用", evidence:{path:"src/helper.h",guard:10,exit:11,condition:"(ready() && !busy())",statement:"return fn(n);"}}]});
     const open=vi.fn();
     const modal=HTMLDialogElement.prototype;
     modal.showModal=function(){this.open=true;};
@@ -43,6 +43,8 @@ describe("root context", () => {
     search.value = "函数指针";
     search.dispatchEvent(new Event("input"));
     expect(list.textContent).toContain("已验证");
+    expect(list.querySelector("summary")?.textContent).toContain("第 10–11 行");
+    expect(list.querySelector("pre")?.textContent).toContain("return fn(n);");
     list.querySelectorAll("button")[1].click();
     expect(open).toHaveBeenCalledWith("B");
   });

@@ -5,7 +5,7 @@ import "./task_context.css";
 type Article = {
   key: string; reference: string; title: string; question: string; after: string[];
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
-  suggestions: { target: string; suggestion: string }[];
+  suggestions: { target: string | null; suggestion: string }[];
 };
 type BookContext = {
   question_audit?: {
@@ -14,7 +14,8 @@ type BookContext = {
   };
   revision: string; book: string; articles: Article[];
   planning: {stage: string; verdict: string; detail: string}[];
-  questions: null | {id: string; origin: string; target: string | null; question: string; status: string; answer?: string}[];
+  questions: null | {id: string; origin: string; target: string | null; question: string; status: string; answer?: string;
+    evidence?: {path: string; guard: number; exit: number; condition: string; statement: string}}[];
 };
 
 export function contextRoot(tasks: TaskView[], task: TaskView): TaskView | undefined {
@@ -90,9 +91,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const y = list.scrollTop;
     const summary = book?.articles.filter(a => a.summary) ?? [];
     const advice = book?.articles.flatMap(a => a.suggestions.map(s => ({a, s}))) ?? [];
-    meta.textContent = (isBook ? family.filter(x => x.task.task_type === "code2book_chapter").length + " 章 · " : "")
-      + progress.filter(x => x.task.state === "done").length + " / " + progress.length + (isBook ? " 篇已完成" : " 项已完成")
-      + (book ? " · " + book.revision.slice(0, 8) : "");
+    meta.textContent = (isBook ? family.filter(x => x.task.task_type === "code2book_chapter").length + " 章 · 看板任务完成 " : "")
+      + progress.filter(x => x.task.state === "done").length + " / " + progress.length + (isBook ? "" : " 项已完成")
+      + (book ? " · 已发布 " + summary.length + " 篇 · " + book.revision.slice(0, 8) : "");
     const views: [string,number | undefined][] = [["任务列表", family.length]];
     if (isBook) views.push(["拆分审核", book?.planning.filter(r => r.verdict === "reject").length],
       ["写作追问", book?.questions?.length], ["已发布", book && summary.length], ["审读建议", book && advice.length]);
@@ -162,6 +163,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           nodes.push(element("small", label + " · "), a ? link(a) : element("span", key || "待分配"), element("br"));
         }
         if (q.answer) nodes.push(text(q.answer));
+        if (q.status === "verified" && q.evidence) {
+          const e = q.evidence;
+          const source = element("details");
+          source.append(element("summary", "核对源码 · 第 " + e.guard + "–" + e.exit + " 行"),
+            element("small", e.path), element("pre", "if " + e.condition + "\n    " + e.statement));
+          nodes.push(source);
+        }
         row(...nodes, element("small", q.id));
       }
       if (start && list.childElementCount === start) list.append(text(query.value ? "没有匹配的记录" : empty));
@@ -174,7 +182,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         row(link(a), text(d.recap), text("输入 · " + d.input), text("结果 · " + d.result), terms);
       }
     } else {
-      for (const {a,s} of advice) row(link(a), element("small", s.target), text(s.suggestion));
+      for (const {a,s} of advice) row(link(a), element("small", s.target ?? "人工核对"), text(s.suggestion));
     }
     if (!list.childElementCount) list.append(text(query.value ? "没有匹配的记录" : empty));
     list.scrollTop = y;
