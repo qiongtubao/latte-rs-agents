@@ -163,6 +163,7 @@ it("待补证按相邻主题归组，保留用户意见和关联篇选择边界"
   const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
     revision: "abc", articles: ["a", "b", "c"].map(key => ({
       key, title: key, path: "demo.c", report: null,
+      supplements: key === "a" ? [{ symbol: "first", path: "demo.h", code: "8  return x < 3;" }] : [],
       trace: { symbol: key, excerpt: "<img>", calls: key === "c" ? [{ symbol: "a", line: 42 }] : [] },
     })),
   });
@@ -184,6 +185,7 @@ it("待补证按相邻主题归组，保留用户意见和关联篇选择边界"
     box.querySelectorAll<HTMLButtonElement>(".book-views button")[4].click();
     await vi.waitFor(() => expect(box.querySelectorAll(".book-gaps article")).toHaveLength(1));
     expect(box.querySelector(".book-gaps")!.textContent).toContain("c 第 42 行");
+    expect(box.querySelector(".gap-supplement code")?.textContent).toBe("8  return x < 3;");
     expect(box.querySelector(".book-gaps img")).toBeNull();
     const focus = box.querySelector<HTMLButtonElement>(".book-gaps article > button")!;
     focus.click();

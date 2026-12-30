@@ -685,7 +685,19 @@ pub(super) async fn prefetch_named(
         else {
             continue;
         };
-        for call in candidates(&raw, s, &article.question) {
+        // Reader-facing questions deliberately avoid implementation names.
+        // For unresolved topics also consider names in the experiment, but
+        // require an actual direct call in the same pinned excerpt.
+        let gap = article.topic.as_ref().and_then(|t| t.gap.as_ref()).is_some();
+        let mut claims = article.question.clone();
+        if gap {
+            if let Some(c) = &article.coverage {
+                claims.push_str(&format!(" {} {}", c.condition, c.observe));
+            }
+        }
+        let mut calls = candidates(&raw, s, &claims);
+        calls.sort_by_key(|c| !crate::learn_cite::contains_word(&article.question, &c.name));
+        for call in calls {
             if searches >= 2 || tokio::time::Instant::now() >= deadline {
                 break;
             }
@@ -726,15 +738,17 @@ pub(super) async fn prefetch_named(
                 continue;
             }
             // A helper can update state before the returned value is used.
-            // Keep at most one complete local helper, never a partial body.
+            // A conversion may use two successive lookups. Keep both when
+            // investigating a reader gap, never a partial helper body.
             let body = def.code.join("\n");
             let preferred = before_return(&body, &def.source.symbol);
-            if let Some(helper) = candidates(&raw, &def.source, &body)
+            let mut helpers = candidates(&raw, &def.source, &body)
                 .into_iter()
                 .filter_map(|c| c.local)
                 .filter(|h| !owned.contains(h.source.symbol.as_str()))
-                .min_by_key(|h| preferred.as_ref() != Some(&h.source.symbol))
-            {
+                .collect::<Vec<_>>();
+            helpers.sort_by_key(|h| preferred.as_ref() != Some(&h.source.symbol));
+            for helper in helpers.into_iter().take(if gap { 2 } else { 1 }) {
                 append(helper.source, &mut entries, &mut budget);
             }
             let mut candidate = extra.clone();
@@ -1094,6 +1108,46 @@ mod tests {
         assert!(
             candidates(&raw.replace(" first();", " obj.first();"), &source, "first").is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn reader_gap_prefetches_only_called_experiment_symbols_and_two_lookup_bodies() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]).unwrap();
+        std::fs::write(root.join("main.c"), "int run(int n) {\n return convert(n);\n}").unwrap();
+        std::fs::write(root.join("table.h"), concat!(
+            "int bucket(int n) { return n / 8; }\n",
+            "int bytes(int i) { return i * 8; }\n",
+            "int unrelated(int n) { return n; }\n",
+            "int convert(int n) { int i = bucket(n); return bytes(i); }\n"
+        )).unwrap();
+        git(root, &["add", "main.c", "table.h"]).unwrap();
+        git(root, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "commit", "-qm", "fixture"]).unwrap();
+        let rev = String::from_utf8(git(root, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        std::fs::write(root.join("table.h"), "int convert(int n) { return n; }").unwrap();
+        let mut article = json!({"key":"page","title":"分档","question":"申请时怎么决定大小？",
+            "source":{"path":"main.c","symbol":"run","start":2,"end":2},
+            "coverage":{"stages":["state"],"condition":"传入 8","observe":"调用 convert 而非 unrelated"}});
+        for gap in [false, true] {
+            if gap {
+                article["topic"] = json!({"question":"大小怎么换算？","gap":"档位怎么算？","aside":false});
+            }
+            let outline: Outline = serde_json::from_value(json!({"title":"测试","promise":"跟踪调用",
+                "parts":[{"title":"开始","goal":"核实","chapters":[{"key":"ch","title":"入口",
+                "goal":"入口","articles":[article]}]}]})).unwrap();
+            let draft = compact(&outline).unwrap();
+            let mut evidence = BTreeMap::from([("page".to_owned(), json!({}))]);
+            prefetch_named(root, rev.trim(), &outline, &draft, &mut evidence).await.unwrap();
+            let saved = review_sources_for(root, rev.trim(), &draft, Some(&compact(&evidence).unwrap())).unwrap();
+            if gap {
+                let names: BTreeSet<_> = saved["page"].iter().map(|s| s.symbol.as_str()).collect();
+                assert_eq!(names, BTreeSet::from(["convert", "bucket", "bytes"]));
+            } else {
+                assert!(saved.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

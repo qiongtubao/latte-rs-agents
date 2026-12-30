@@ -117,9 +117,23 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
             }
         }
     }
-    let articles=outline_articles(&book.outline).into_iter().map(|a|
-        json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key),"trace":traces.get(&a.key)})
-    ).collect::<Vec<_>>();
+    let articles = outline_articles(&book.outline).map(|a| {
+        let mut supplements = Vec::new();
+        if a.topic.as_ref().is_some_and(|t| t.gap.is_some()) {
+            for source in book.review_sources_for(&a.key).take(6) {
+                if let Ok(code) = excerpt(cwd, &book.revision, source) {
+                    let text = code.iter().enumerate()
+                        .map(|(i, s)| format!("{}  {}", source.start + i, s))
+                        .collect::<Vec<_>>().join("\n");
+                    if text.len() <= 8192 {
+                        supplements.push(json!({"symbol":source.symbol,"path":source.path,"code":text}));
+                    }
+                }
+            }
+        }
+        json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key),
+               "trace":traces.get(&a.key),"supplements":supplements})
+    }).collect::<Vec<_>>();
     Ok(json!({"revision":book.revision,"articles":articles,"paths":reading_paths::collect(cwd, &book)}))
 }
 

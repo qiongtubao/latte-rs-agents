@@ -1,4 +1,4 @@
-import { readingGaps, renderGaps, type Trace } from "./book_gaps";
+import { readingGaps, renderGaps, type Supplement, type Trace } from "./book_gaps";
 import type { ImportTask } from "./api";
 import "./book_review.css";
 import { bookViews } from "./book_contents";
@@ -12,6 +12,7 @@ type BranchReport = {
     title: string;
     path: string;
     trace?: Trace | null;
+    supplements?: Supplement[];
     report: null | {
       rows: { line: number; test: string; action: string; main: boolean; contrast: boolean }[];
       short_circuit?: { left: number; right: number; operator: "&&" | "||" }[];

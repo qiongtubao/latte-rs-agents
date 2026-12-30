@@ -266,6 +266,9 @@ impl ReviewRound {
         if evidence.contains(r#""condition_definitions":"#) {
             prompt.push_str("\ncondition_definitions 是固定版本的完整函数体。先从定义逐个找出返回条件，再把返回值代入调用者的 if / else if / else，逐行核对实际调用。区分充分条件与必要条件，不从结果反推唯一原因。缺少定义时申请补证，不凭惯例判错。");
         }
+        if article.topic.as_ref().is_some_and(|topic| topic.gap.is_some()) {
+            prompt.push_str("\n对照本篇标题、问题与实验观察。若题面承诺具体数值，须能从当前证据算出或核实；只有查表过程、没有表项或配置时，把题面收窄到过程，保留示例输入。若已问清过程，不要仅因偏好别的措辞而返工。阅读主题和待补证问题不属于本篇可修改槽位。");
+        }
         if let Some(note) = self.alignment_dispute(key) {
             write!(prompt, "\n{note}").unwrap();
         }

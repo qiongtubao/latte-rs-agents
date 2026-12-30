@@ -1,6 +1,8 @@
 import type { ImportTask } from "./api";
 import { readingEntry } from "./book_contents";
 
+export type Supplement = { symbol: string; path: string; code: string };
+
 export type Trace = {
   symbol: string;
   excerpt: string | null;
@@ -23,12 +25,12 @@ export function readingGaps(entries: Map<string, { chapter: number; task: Import
 }
 
 export function renderGaps(view: HTMLElement, groups: ReturnType<typeof readingGaps>,
-  data: { revision: string; articles: { key: string; path: string; title: string; trace?: Trace | null }[] },
+  data: { revision: string; articles: { key: string; path: string; title: string; trace?: Trace | null; supplements?: Supplement[] }[] },
   pick: (keys: string[], label: string, title: string) => HTMLButtonElement,
   focus: (keys: string[], gap: string) => HTMLButtonElement) {
   const byKey = new Map(data.articles.map(a => [a.key, a]));
   view.textContent = groups.length + " 个基础问题 · " + data.revision.slice(0, 10)
-    + " · 仅按 C 引文中的同名调用查找线索，不能证明实际调用或问题已解决。源码最多显示 48 行、4096 字符。";
+    + " · 仅按 C 引文中的同名调用查找线索，不能证明实际调用或问题已解决。主引文最多显示 48 行、4096 字符。补充引文来自已保存的审核记录，仍需判断是否足够。";
   for (const { chapter, question, gap, keys } of groups) {
     const item = document.createElement("article");
     const title = document.createElement("strong");
@@ -45,6 +47,16 @@ export function renderGaps(view: HTMLElement, groups: ReturnType<typeof readingG
       code.textContent = a.trace?.excerpt || "当前引文无法提取，请核对原始材料。";
       details.append(summary, code);
       item.append(details);
+      for (const extra of a.supplements ?? []) {
+        const panel = document.createElement("details");
+        panel.className = "gap-supplement";
+        const heading = document.createElement("summary");
+        heading.textContent = "补充引文 · " + extra.symbol + " · " + extra.path;
+        const snippet = document.createElement("code");
+        snippet.textContent = extra.code;
+        panel.append(heading, snippet);
+        item.append(panel);
+      }
       if (!a.trace) continue;
       for (const other of data.articles) {
         if (!other.trace || keys.includes(other.key)) continue;
