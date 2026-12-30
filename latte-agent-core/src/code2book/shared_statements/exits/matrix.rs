@@ -77,6 +77,9 @@ fn inspect(a: &Article, raw: &str, function: Node<'_>) -> Option<Value> {
                 warnings.push(format!("{label}{slot}：{reason}"));
             }
         }
+        if let Some(reason) = experiment_inputs::conflict(label, c, o) {
+            warnings.push(format!("{label}观察：{reason}"));
+        }
         if let Some(reason) = missing_guard(a, raw, c, o) {
             warnings.push(format!("{label}：{reason}"));
         }

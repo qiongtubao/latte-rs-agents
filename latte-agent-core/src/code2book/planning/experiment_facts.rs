@@ -120,6 +120,14 @@ pub(super) fn check(
         }
     }
     let c = graph_language(&source.path).ok()? == "c";
+    if c && field.ends_with(".observe") {
+        let label = if field.starts_with("coverage.contrast.") { "对照" } else { "主例" };
+        if let Some(reason) = shared_statements::experiment_inputs::conflict(label, condition, observe) {
+            if !inherited_guard(survey, article) {
+                return Some(reason);
+            }
+        }
+    }
     if c && (text.contains("求值") || text.contains("跳过")) && !EXPERIMENT_FILE.is_match(text) {
         if let Some(reason) = lines.cwd.and_then(|cwd| {
             let raw = lines.pinned(cwd, survey, &source.path).ok()?;

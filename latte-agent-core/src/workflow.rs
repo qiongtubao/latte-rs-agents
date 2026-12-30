@@ -18686,6 +18686,11 @@ async fn run_workflow_serial(
                             response = match next.and_then(|_| round.finish_item(&response, independent_review.as_ref())) {
                                 Ok(receipt) => receipt,
                                 Err(e) if receipt_retry.is_none() => {
+                                    if independent_review.is_none() && round.needs_fresh_verdict(&response) {
+                                        receipt_retry = Some(crate::code2book::ReviewRetry::Format);
+                                        prompt = format!("{full_prompt}\n上次修改依据与当前稿或结论冲突。请重新独立裁决，只根据当前字段逐字核对。若确有错误，请引用当前原文并说明如何修正。");
+                                        continue;
+                                    }
                                     let Some(retry) = crate::code2book::ReviewRound::item_retry(&response) else {
                                         return WfOutcome::review_paused(e);
                                     };

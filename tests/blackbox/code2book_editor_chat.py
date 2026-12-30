@@ -51,6 +51,14 @@ class Editor(Writer):
         if "审阅一篇编程书大纲" in prompt:
             assert "reader_context" in prompt and "读者起点" in prompt
             assert "阅读主题" in prompt
+            if not self.server.challenged:
+                self.server.challenged = True
+                return dict(decision="revise", changes=[
+                    dict(slot="observe", reason="核对标记987，当前 main slot 没有需要修订的错误。")
+                ])
+            if "请重新独立裁决" in prompt:
+                assert "核对标记987" not in prompt
+                self.server.reassessed += 1
             return dict(decision="pass", reason="已核对数字的符号和转交位置。")
         if "审读中文编程书大纲" in prompt:
             return dict(status="pass", approved_articles=["lesson-1", "lesson-2", "lesson-3"], reason="已核对正负数的两条路径。")
@@ -81,9 +89,10 @@ int serve(int x) { return route(x, &recover); }
 """)
     git("add", "lib.c")
     git("-c", "user.name=Demo", "-c", "user.email=test@example.invalid", "commit", "-qm", "demo")
-    server.cards = server.edits = 0
+    server.challenged = False
+    server.cards = server.edits = server.reassessed = 0
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, dict(os.environ, LATTE_HOME=str(home)), "/code2book paths=lib.c")
-    assert server.cards == server.edits == 1, result[-1800:]
+    assert server.cards == server.edits == server.reassessed == 1, result[-1800:]
     assert "plan-workflow:code2book_plan:" in result, result[-1800:]
     path, = (cwd / ".latte/code2book").glob("*/outline.json")
     book = json.loads(path.read_text())["outline"]

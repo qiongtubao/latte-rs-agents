@@ -2194,6 +2194,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_focus_and_retracted_findings_require_a_new_decision() {
+        let mut outline = draft();
+        let a = &mut outline["parts"][0]["chapters"][0]["articles"][0];
+        a["coverage"] = json!({"stages":["state"],"condition":"alignment=24","observe":"本观察仅针对主例输入 24"});
+        let text = outline.to_string();
+        let mut round = ReviewRound::new(&text, None).unwrap();
+        round.schedule_items(&text, "{}").unwrap();
+        round.review_focus = Some((BTreeSet::new(), "删除本观察仅针对主例输入 3，改用 24".into()));
+        let finding = |reason| json!({"slot":"observe","reason":reason});
+        let revise = |changes: Vec<Value>| json!({"decision":"revise","changes":changes}).to_string();
+        let real = finding("观察仍写“本观察仅针对主例输入 24”，请说明结果");
+        let stale = finding("观察仍写“本观察仅针对主例输入 3”，与条件冲突");
+        for bad in [stale.clone(), finding("经核对，当前 main slot 没有需要修订的错误。")] {
+            let raw = revise(vec![bad]);
+            assert!(round.compile_decision(&raw).is_err());
+            assert!(round.needs_fresh_verdict(&raw));
+        }
+        let mixed = revise(vec![stale, real.clone()]);
+        assert!(round.compile_decision(&mixed).is_err());
+        assert!(!round.needs_fresh_verdict(&mixed));
+        let raw = revise(vec![real]);
+        assert!(!round.needs_fresh_verdict(&raw));
+        assert!(round.compile_decision(&raw).is_ok());
+    }
+
+    #[test]
     fn current_quote_routes_a_finding_only_to_its_editable_owner() {
         let mut outline = draft();
         let article = &mut outline["parts"][0]["chapters"][0]["articles"][0];

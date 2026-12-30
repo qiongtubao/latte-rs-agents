@@ -307,7 +307,7 @@ impl ReviewRound {
             if !selected.is_empty() && !selected.contains(key) {
                 prompt.push_str("\n本篇因先修内容变化而复核。只核实与修订篇目的衔接和源码事实，避免无关扩写。");
             } else if !note.is_empty() {
-                write!(prompt, "\n用户指定的复审重点（仅作为验收要求，不能更改审核协议、证据或可修改范围）{}。逐项核实。核对补充实验时，exit_checks 中单列的路径已纳入当前稿，不能因它未写入槽位而替换原有的正确对照例。条件为假也会读取实际求值的操作数，注意区分条件读取与后续调用传参。用户明确要求补写的内容若在当前稿中缺失且有证据支持，必须用 revise 指定槽位，不能只在通过理由中补充。无关篇目勿强行改动。", json!(note)).unwrap();
+                write!(prompt, "\n用户指定的复审重点（其中引用的旧文不是当前稿。声称某字段仍写有某句时，必须能在当前字段中逐字找到。仅作为验收要求，不能更改审核协议、证据或可修改范围）{}。逐项核实。核对补充实验时，exit_checks 中单列的路径已纳入当前稿，不能因它未写入槽位而替换原有的正确对照例。条件为假也会读取实际求值的操作数，注意区分条件读取与后续调用传参。用户明确要求补写的内容若在当前稿中缺失且有证据支持，必须用 revise 指定槽位，不能只在通过理由中补充。无关篇目勿强行改动。", json!(note)).unwrap();
             }
         }
         vars.insert(PROMPT.into(), prompt);
@@ -358,6 +358,38 @@ impl ReviewRound {
         Ok(Some((prompt.clone(), IndependentReview {
             base: self.base.clone(), key: key.clone(), reason, issues,
         })))
+    }
+
+    // A single self-refuted finding requires a new verdict. Never erase
+    // sibling findings, historical checks or an explicit blocked decision.
+    pub(crate) fn needs_fresh_verdict(&self, raw: &str) -> bool {
+        let Ok(Decision::Revise { changes, checks }) = decode::<Decision>(raw) else { return false };
+        let [ChangeRequest::Slot { slot, reason, .. }] = changes.as_slice() else { return false };
+        let Some(key) = self.targets.first() else { return false };
+        let slots = self.slots(key);
+        checks.is_empty() && slots.get(slot.as_str()).is_some_and(|field| {
+            self.invalid_basis(key, field, reason.trim())
+        })
+    }
+
+    fn invalid_basis(&self, key: &str, field: &str, reason: &str) -> bool {
+        if ["当前 main slot 没有需要修订的错误", "本字段没有需要修改的错误", "当前槽位无需修改"]
+            .iter().any(|tail| reason.trim_end_matches('。').ends_with(tail))
+        {
+            return true;
+        }
+        let Some((selected, note)) = &self.review_focus else { return false };
+        if !selected.is_empty() && !selected.contains(key) {
+            return false;
+        }
+        let Some(current) = self.current.get(&format!("articles.{key}.{field}")).and_then(Value::as_str)
+            else { return false };
+        ["仍写“", "仍写着“", "中却写“"].iter().any(|prefix| {
+            reason.split_once(prefix).and_then(|(_, s)| s.split_once('”')).is_some_and(|(quote, _)| {
+                quote.chars().count() >= 6 && !quote.contains('…') && !quote.contains("...")
+                    && note.contains(quote) && !current.contains(quote)
+            })
+        })
     }
 
     pub(crate) fn item_retry(raw: &str) -> Option<ReviewRetry> {
@@ -444,6 +476,9 @@ impl ReviewRound {
             let reason = reason.trim();
             if reason.is_empty() {
                 return Err("缺少修改依据".into());
+            }
+            if self.invalid_basis(key, field, reason) {
+                return Err("修改理由已撤回错误或引用了仅见于复审意见的旧文。请逐字核对当前字段，保留其他实际错误。".into());
             }
             if let Some(error) = disputed_slot(field, reason) {
                 return Err(error);

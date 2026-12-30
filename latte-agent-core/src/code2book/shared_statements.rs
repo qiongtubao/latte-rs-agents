@@ -3,6 +3,7 @@
 use super::*;
 pub(super) mod guards;
 pub(super) mod short_circuit;
+pub(super) mod experiment_inputs;
 pub(super) mod exits;
 pub(super) mod inputs;
 use std::sync::LazyLock;
