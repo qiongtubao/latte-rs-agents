@@ -29,9 +29,16 @@ class Editor(Writer):
             return dict(title="一个数字的旅程", promise="预测正负数的结果",
                         part="从输入到返回", goal="根据符号判断去向",
                         chapters=[
-                            dict(start=1, title="数字交给谁", goal="看懂参数传递"),
-                            dict(start=2, title="正负数如何处理", goal="预测两种输入的结果")])
+                            dict(lessons=[1], bridge="输入负三后发生什么？", title="数字交给谁", goal="看懂参数传递"),
+                            dict(lessons=[2, 3], bridge="换成正三会怎样？", title="正负数如何处理", goal="预测两种输入的结果")])
         if "设计本批实验" in prompt:
+            text = self.server.messages[-1]["content"]
+            if isinstance(text, list):
+                text = "".join(chunk.get("text", "") for chunk in text)
+            items, _ = json.JSONDecoder().raw_decode(text.split("本批文章与证据：", 1)[1].lstrip())
+            assert all(item["fixed_by_engine"] is False for item in items)
+            assert items[0]["required_fields"] == ["key", "coverage.condition", "coverage.observe"]
+            assert "coverage.contrast.observe" in items[1]["required_fields"]
             return dict(articles=[
                 dict(key="lesson-1", coverage=dict(condition="传入负三", observe="传入负三与备用函数地址")),
                 dict(key="lesson-2", coverage=dict(condition="输入负三", observe="调用备用函数",
@@ -79,6 +86,7 @@ int serve(int x) { return route(x, &recover); }
     assert book["title"] == "一个数字的旅程"
     chapters = book["parts"][0]["chapters"]
     assert [c["key"] for c in chapters] == ["topic-1", "topic-2"]
+    assert chapters[1]["goal"] == "换成正三会怎样？ 预测两种输入的结果"
     assert chapters[0]["articles"][0]["title"] == "递出数字时也交出处理办法"
     assert chapters[1]["articles"][0]["reader"]["from"] == "lesson-1"
     assert "能预测负数的结果" in next((cwd / "docs/books").glob("*/OUTLINE.md")).read_text()

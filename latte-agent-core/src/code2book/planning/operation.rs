@@ -1450,7 +1450,8 @@ pub(in crate::code2book) fn cards_prompt(rows: &[Value], survey: &Survey, outlin
 先在本篇第一段 evidence.code 里选能支持主题的关键标识符填入 anchor，逐字摘抄一个变量名、宏名或函数名，不要括号或参数。再归纳 title，最多 36 字，text 只写一句以？结尾、可由本篇回答的问题，不附答案、旁白或本篇介绍。第一段是中心证据，后续片段只补充上下文。先看当前代码真正执行到了哪一步。只看到准备或计算时，解释这一步算出什么，下一步的比较、回退或成功处理留给后文。入口篇只问入口把什么交给谁，或怎样把收到的结果交回去。只看到转交时，title、text 和 reader.goal 都不能承诺解释下游去哪里取内存、何时失败或失败返回什么。避免猜测零值、越界、对齐等内部策略。禁止跨篇挪用。不要返回书、编、章、路径、依赖或实验。
 已学目标 {}
 项目简介 {}
-证据 {}"#,json!(learned),json!(survey.project_intro),json!(guide))
+证据 {}
+交稿前逐篇检查：title、reader.goal、text 不要抄含下划线的源码标识符，只允许 anchor 使用。第一篇若是 return 转交调用，只解释参数和返回值的传递，不解释失败条件、零值策略或内部选择。"#,json!(learned),json!(survey.project_intro),json!(guide))
 }
 
 pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String> {
@@ -1477,15 +1478,18 @@ fn validate_lessons(lessons: &[Lesson], outline: &Outline) -> Result<(), String>
             start += chapter.articles.len();
         }
     }
-    let mut actual = outline
-        .parts
-        .iter()
-        .flat_map(|p| &p.chapters)
-        .flat_map(|c| c.articles.iter().map(move |a| (&c.key, a)));
-    for slot in lessons {
-        let Some((chapter, a)) = actual.next() else {
-            return Err(format!("缺少固定路径文章 {}", slot.key));
-        };
+    let mut remaining = lessons.iter().map(|slot| (slot.key.as_str(),slot)).collect::<BTreeMap<_,_>>();
+    let mut seen = BTreeSet::new();
+    let actual = chapters.iter().flat_map(|c| c.articles.iter().map(move |a| (&c.key, a)));
+    for (i,(chapter,a)) in actual.enumerate() {
+        let slot = remaining.remove(a.key.as_str()).ok_or_else(|| format!("未知或重复的固定路径文章 {}",a.key))?;
+        if ((!editorial || i == 0) && lessons[i].key != a.key)
+            || slot.after.iter().chain(&slot.write_after).any(|k| !seen.contains(k.as_str()))
+            || a.reader.as_ref().is_some_and(|r| r.from != "base" && !seen.contains(r.from.as_str()))
+        {
+            return Err(format!("固定路径文章 {} 移到了入口或先修篇之前",a.key));
+        }
+        seen.insert(a.key.as_str());
         if (!editorial && *chapter != slot.chapter)
             || a.key != slot.key
             || a.after != slot.after
@@ -1506,8 +1510,8 @@ fn validate_lessons(lessons: &[Lesson], outline: &Outline) -> Result<(), String>
             ));
         }
     }
-    if actual.next().is_some() {
-        return Err("固定路径出现未规划的文章".into());
+    if let Some((id,_)) = remaining.first_key_value() {
+        return Err(format!("缺少固定路径文章 {id}"));
     }
     Ok(())
 }

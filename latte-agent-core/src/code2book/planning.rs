@@ -4780,6 +4780,49 @@ int serve(int x) {{ return route(x, &recover); }}"#,
             replay.apply(&batch(range)).unwrap();
         }
         assert_eq!(draft.finish().unwrap(), replay.finish().unwrap());
+
+        // The last two lessons explain a branch in lesson 5. They can be
+        // read before 6 while the actual experiment waves remain unchanged.
+        let mut reordered = start();
+        let mut cards: Value = decode(&cards).unwrap();
+        cards["cards"][2]["reader"]["from"] = json!("lesson-5");
+        reordered.apply(&cards.to_string()).unwrap();
+        let mut edit: Value = decode(&layout).unwrap();
+        for c in edit["chapters"].as_array_mut().unwrap() {
+            c.as_object_mut().unwrap().remove("start");
+            c["bridge"] = json!("刚才输入的数去了哪里？");
+        }
+        for order in [
+            vec![1,2,3,4,5,7,8], vec![1,2,3,4,5,7,7,6],
+            vec![1,2,3,4,5,8,7,6], vec![1,2,3,4,5,7,9,6],
+        ] {
+            edit["chapters"][0]["lessons"] = json!(&order[..2]);
+            edit["chapters"][1]["lessons"] = json!(&order[2..]);
+            assert!(reordered.apply(&edit.to_string()).is_err());
+            assert!(reordered.editing());
+        }
+        edit["chapters"][1]["lessons"] = json!([3,4,5,7,8,6]);
+        edit["chapters"][1]["start"] = json!(3);
+        assert!(reordered.apply(&edit.to_string()).is_err());
+        edit["chapters"][1].as_object_mut().unwrap().remove("start");
+        reordered.apply(&edit.to_string()).unwrap();
+        for range in [0..4, 4..6, 6..7, 7..8] {
+            reordered.apply(&batch(range)).unwrap();
+        }
+        let mut result: Outline = decode(&reordered.finish().unwrap()).unwrap();
+        operation::validate(&survey, &result).unwrap();
+        assert!(result.parts[0].chapters[0].goal.starts_with("刚才输入的数去了哪里？"));
+        let original: Outline = decode(&draft.finish().unwrap()).unwrap();
+        let keys: Vec<_> = outline_articles(&result).map(|a| a.key.as_str()).collect();
+        assert_eq!(&keys[5..], ["lesson-7", "lesson-8", "lesson-6"]);
+        for a in outline_articles(&result) {
+            let b = outline_articles(&original).find(|b| b.key == a.key).unwrap();
+            assert_eq!(a.source, b.source);
+            assert_eq!(a.coverage, b.coverage);
+            assert_eq!(a.write_after, b.write_after);
+        }
+        result.parts[0].chapters[1].articles.swap(3,4);
+        assert!(operation::validate(&survey, &result).is_err());
     }
 
     #[test]
@@ -4812,8 +4855,14 @@ int serve(int x) {{ return route(x, &recover); }}"#,
             assert!(decoder(&wrong).unwrap_err().message.contains("reader.from"));
         }
         wrong[0] = copy[0].clone();
-        wrong[0]["title"] = json!("imalloc_fastpath 做了什么");
-        assert!(decoder(&wrong).unwrap_err().message.contains("内部标识符"));
+        wrong[0]["title"] = json!("传入申请字节数后，je_malloc 交给谁去取内存");
+        wrong[0]["reader"]["goal"] = json!("判断调用 je_malloc 时返回的指针含义");
+        wrong[1]["anchor"] = json!("foreign_call(42)");
+        let problems = decoder(&wrong).unwrap_err().message;
+        for defect in ["lesson-1 的 reader.goal", "lesson-1 的标题", "lesson-2 的 anchor"] {
+            assert!(problems.contains(defect), "{problems}");
+        }
+        wrong[1] = copy[1].clone();
         wrong[0] = copy[0].clone();
         wrong[0]["anchor"] = json!("foreign_call(42)");
         assert!(decoder(&wrong).unwrap_err().message.contains("lesson-1"));
