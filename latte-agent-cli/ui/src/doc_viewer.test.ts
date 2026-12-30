@@ -111,3 +111,32 @@ describe("doc_viewer", () => {
     expect(document.querySelector<HTMLButtonElement>('[data-act="back"]')!.hidden).toBe(true);
   });
 });
+
+it("人工正文修订使用独立接口，拒绝无意见的退回，冲突保留编辑", async () => {
+  const { getTransport } = await import("./transport");
+  const revision={base:"abc",version:2,status:"accepted",note:"",markdown:DOC};
+  const request=vi.spyOn(getTransport(),"request").mockResolvedValueOnce({original:DOC,revision})
+    .mockRejectedValueOnce(Error("修订稿已有变化"));
+  try {
+    await openDocViewer("docs/books/demo/chapters/ch-1/lesson-1.md");
+    const box=document.querySelector<HTMLElement>(".doc-viewer")!;
+    const click=(name:string)=>Array.from(box.querySelectorAll("button")).find(b=>b.textContent===name)!.click();
+    click("人工审改");
+    await flush();
+    const area=box.querySelector<HTMLTextAreaElement>("section textarea")!;
+    area.value="修订后的正文";
+    area.dispatchEvent(new Event("input"));
+    const decision=box.querySelector("select")!;
+    expect(decision.value).toBe("draft");
+    decision.value="revise";
+    click("保存修订稿");
+    expect(request).toHaveBeenCalledTimes(1);
+    decision.value="draft";
+    click("保存修订稿");
+    await flush();
+    expect(request).toHaveBeenLastCalledWith("POST","/api/books/demo/manuscript/ch-1/lesson-1",
+      {...revision,status:"draft",markdown:area.value});
+    expect(box.textContent).toContain("修订稿已有变化");
+    expect(area.value).toBe("修订后的正文");
+  } finally {request.mockRestore();}
+});

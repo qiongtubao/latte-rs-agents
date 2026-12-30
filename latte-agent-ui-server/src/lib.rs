@@ -764,6 +764,7 @@ fn build_router(state: AppState) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/import", post(import_tasks))
         .route("/books/reader-models", get(book_reader_models))
+        .route("/books/:id/manuscript/:chapter/:article", get(book_manuscript).post(book_manuscript))
         .route("/books/:id/reading-plan", get(book_reading_plan))
         .route("/books/:id/semantic-trial", post(book_semantic_trial))
         .route("/books/:id/rejected-copy", get(book_rejected_copy))

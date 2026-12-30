@@ -2,7 +2,7 @@
 //! recover transactions, or expose draft internals and approval seals.
 use super::*;
 
-fn open(cwd: &Path, path: &str) -> Result<Option<std::fs::File>, String> {
+pub(super) fn open(cwd: &Path, path: &str) -> Result<Option<std::fs::File>, String> {
     if !safe_path(path) {
         return Err("无效的上下文路径".into());
     }
@@ -24,7 +24,7 @@ fn open(cwd: &Path, path: &str) -> Result<Option<std::fs::File>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn read<T: serde::de::DeserializeOwned>(cwd: &Path, path: &str) -> Result<Option<T>, String> {
+pub(super) fn read<T: serde::de::DeserializeOwned>(cwd: &Path, path: &str) -> Result<Option<T>, String> {
     let Some(file) = open(cwd, path)? else {
         return Ok(None);
     };

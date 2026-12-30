@@ -4,6 +4,7 @@
 // .latte/learn/、.latte/sessions/<sid>/learn/ 与 docs/），渲染与聊天正文同一 markdown 管线 + 后处理
 // （mermaid、代码块工具条都生效）。
 
+import { attachManuscript } from "./book_manuscript";
 import { docDirname, renderMarkdown } from "./markdown";
 import { enhanceRenderedMarkdown } from "./codeblock";
 
@@ -12,19 +13,21 @@ let overlay: HTMLElement | null = null;
 let history: string[] = [];
 let current: string | null = null;
 
-function closeViewer(): void {
+function closeViewer(): boolean {
+  if (overlay?.isConnected && !overlay.dispatchEvent(new Event("beforeclose", { cancelable:true }))) return false;
   overlay?.remove();
   overlay = null;
   history = [];
   current = null;
+  return true;
 }
 
 /** 拉取并渲染一份本地 md 文档。幂等（重复调用替换旧弹窗）。
  *  弹窗已打开时（文档内点了另一个 .md 链接）记入历史，可「返回」。 */
 export async function openDocViewer(path: string, opts: { back?: boolean } = {}): Promise<void> {
   const keep = overlay?.isConnected && current !== null && current !== path;
-  const prev = keep ? [...history, ...(opts.back ? [] : [current!])] : [];
-  closeViewer();
+  const prev = keep ? [...(opts.back ? history.slice(0,-1) : history), ...(opts.back ? [] : [current!])] : [];
+  if (!closeViewer()) return;
   history = prev;
   current = path;
 
@@ -50,16 +53,17 @@ export async function openDocViewer(path: string, opts: { back?: boolean } = {})
   if (history.length > 0) {
     backBtn.hidden = false;
     backBtn.addEventListener("click", () => {
-      const target = history.pop();
+      const target = history.at(-1);
       if (target) void openDocViewer(target, { back: true });
     });
   }
   overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(); });
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") { closeViewer(); document.removeEventListener("keydown", onKey); }
+    if (e.key === "Escape" && (overlay !== owner || closeViewer())) document.removeEventListener("keydown", onKey);
   };
   document.addEventListener("keydown", onKey);
 
+  const owner = overlay;
   const contentEl = overlay.querySelector<HTMLElement>(".doc-viewer-content")!;
   const tocEl = overlay.querySelector<HTMLElement>(".doc-viewer-toc")!;
 
@@ -76,7 +80,8 @@ export async function openDocViewer(path: string, opts: { back?: boolean } = {})
     contentEl.appendChild(div);
     return;
   }
-  if (!overlay.isConnected) return;
+  if (!owner.isConnected) return;
+  attachManuscript(owner,path,text);
 
   // 文档内的相对链接/图片相对**本文档所在目录**解析，而不是 cwd。
   contentEl.innerHTML = renderMarkdown(text, { baseDir: docDirname(path) });

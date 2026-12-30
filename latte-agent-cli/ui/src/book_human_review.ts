@@ -6,7 +6,7 @@ import type { ImportTask } from "./api";
 import { readingEntry } from "./book_contents";
 
 type Entry = { chapter: number; task: ImportTask };
-type Decision = { accepted: boolean; note: string };
+type Decision = { accepted: boolean; note: string; draft?: string[] };
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
   const el = document.createElement(tag);
@@ -74,7 +74,8 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
       if (raw) {
         const r = JSON.parse(raw);
         if (r?.copy === copy && typeof r.accepted === "boolean" && typeof r.note === "string" && r.note.length <= 800)
-          saved = { accepted: r.accepted, note: r.note };
+          saved = { accepted: r.accepted, note: r.note,
+            draft: Array.isArray(r.draft) && r.draft.length === 3 && r.draft.every((v:unknown)=>typeof v === "string") ? r.draft : undefined };
       }
     } catch { warn(); }
     const open = (record: Decision, persist: boolean) => {
@@ -96,6 +97,8 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
         }
         decision.textContent = record.accepted ? "已确认 · 撤销" : "确认保留本篇";
         decision.setAttribute("aria-pressed", String(record.accepted));
+        decision.disabled = !!record.draft;
+        card.querySelectorAll<HTMLFieldSetElement>("fieldset").forEach(f => f.disabled = record.accepted);
         revise.disabled = record.accepted || !record.note.trim();
         note.readOnly = record.accepted;
         refresh();
@@ -111,6 +114,51 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
       const evidence = node("details");
       evidence.append(node("summary", "查看提案中的实验和依据"), node("div", entry.text));
       card.append(evidence, note, decision, revise);
+      if (goal && entry.question) {
+        const panel = node("details");
+        panel.open = !!record.draft;
+        const editor = node("fieldset");
+        const values = [title, question, goal.slice("学习目标　".length)];
+        const fields = ["标题","正文问题","学习目标"].map((name,i) => {
+          const label = node("label",name);
+          const input = node("textarea");
+          input.setAttribute("aria-label",name+" "+key);
+          input.value = record.draft?.[i] ?? values[i];
+          input.rows = 2;
+          label.append(input);
+          editor.append(label);
+          return input;
+        });
+        const status = node("div");
+        const apply = node("button","提交修改并独立复审");
+        const reset = node("button","放弃本篇修改");
+        apply.type = reset.type = "button";
+        const read = () => fields.map(f => f.value.trim());
+        const assess = () => {
+          const [title,question,goal] = read();
+          const invalid = read().some((s,i) => !s || /[\r\n]/.test(s) || [...s].length > [36,60,32][i]) ||
+            !/^[^?？]+[?？]$/.test(question);
+          apply.disabled = !record.draft || invalid;
+          reset.disabled = !record.draft;
+          status.textContent = invalid ? "请填单行标题、单个问句及目标，分别不超过 36、60、32 字。" :
+            evaluateCopy({title,question,goal}).map(x=>x.reason).join(" ") || "复审通过后生成新提案，原稿保留。";
+        };
+        const change = () => {
+          record.draft = read().some((v,i)=>v!==values[i]) ? fields.map(f=>f.value) : undefined;
+          assess();
+          update(true);
+        };
+        fields.forEach(f=>f.oninput=change);
+        reset.onclick=()=>{ fields.forEach((f,i)=>f.value=values[i]); change(); };
+        apply.onclick=()=>{
+          const [title,question,goal]=read();
+          submit(key,"--apply-copy "+JSON.stringify({title,question,goal}));
+        };
+        editor.append(status,apply,reset);
+        panel.append(node("summary","直接修改本篇文案"),editor);
+        card.append(panel);
+        assess();
+      }
       list.append(card);
       update(persist);
     };

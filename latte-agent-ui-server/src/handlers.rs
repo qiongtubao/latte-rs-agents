@@ -1430,6 +1430,22 @@ pub(crate) async fn book_reader_models(State(state): State<AppState>) -> Json<Ve
     Json(names)
 }
 
+pub(crate) async fn book_manuscript(
+    method: axum::http::Method,
+    axum::extract::Path((book, chapter, article)): axum::extract::Path<(String,String,String)>,
+    State(state): State<AppState>,
+    edit: Option<Json<latte_agent_core::code2book::ManuscriptRevision>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if (method == axum::http::Method::POST) != edit.is_some() {
+        return Err((StatusCode::BAD_REQUEST,"仅 POST 可提交修订稿，必须使用 JSON".into()));
+    }
+    let cwd = state.backend.cwd.clone();
+    tokio::task::spawn_blocking(move || {
+        latte_agent_core::code2book::manuscript(&cwd,&book,&chapter,&article,edit.map(|Json(v)|v))
+    }).await.map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"修订稿处理失败".to_owned()))?
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST,e))
+}
+
 pub(crate) async fn book_reading_plan(
     axum::extract::Path(id): axum::extract::Path<String>,
     State(state): State<AppState>,

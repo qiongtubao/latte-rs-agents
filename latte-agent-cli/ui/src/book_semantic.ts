@@ -52,7 +52,7 @@ function parsePlan(plan: Plan, book: string, samples: Sample[]) {
 }
 
 type Report = {
-  focus?: Focus; role?: Role; origin?: string;
+  focus?: Focus; role?: Role; origin?: string; recall?: Record<string,string>;
   book: string; key: string; provider: string; model: string; card: Copy;
   verdict: { label: Label; reading: string; field: keyof Copy; quote: string; reason: string; reference?: string; citation?: string };
 };
@@ -74,7 +74,7 @@ function matches(r: Report, book: string, a: Sample, model: string, focus: Focus
   if ((r?.role ?? "book_reader") !== reviewer(focus)) return false;
   if (reviewer(focus) !== "book_reader") {
     if (!r?.origin || !v?.reference || typeof v.citation !== "string" || v.citation.trim().length < 2) return false;
-    if (focus === "facts" ? !/^S[1-9]\d*L[1-9]\d*$/.test(v.reference) : !Object.hasOwn(refNames, v.reference)) return false;
+    if (focus === "facts" ? !/^S[1-9]\d*L[1-9]\d*$/.test(v.reference) : !(Object.hasOwn(refNames, v.reference) || (v.reference.startsWith("earlier-") && r.recall?.[v.reference]?.includes(v.citation)))) return false;
   } else if (v?.reference || v?.citation) return false;
   return r?.key === a.key && r.book === book && r.model === model && !!v &&
     (r.focus ?? "general") === focus && evidence[focus].includes(v.field) &&
@@ -144,6 +144,7 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
   };
   let busy = false, stopping = false, loading = false;
   function storage(focus: Focus) {
+    if (focus === "bridge") return "latte:semantic:v3:" + book + ":bridge:" + model.value;
     return focus === "general" ? "latte:semantic:v1:" + book + ":" + model.value
       : "latte:semantic:v2:" + book + ":" + focus + ":" + model.value;
   }
@@ -211,6 +212,12 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
         const cite = node("div", "核对依据　" + r.origin + " · " + source(v));
         cite.style.overflowWrap = "anywhere";
         item.append(cite);
+      }
+      if (itemFocus === "bridge" && r.recall && Object.keys(r.recall).length) {
+        const memory = node("details");
+        memory.append(node("summary","查看本书较早篇目 · " + Object.keys(r.recall).length + " 条"));
+        for (const [id,text] of Object.entries(r.recall)) memory.append(node("p",id.replace(/^earlier-/,"") + "　" + text));
+        item.append(memory);
       }
       const prior = conflicts.get(jobId(r.key, itemFocus))?.verdict;
       if (prior) item.append(node("strong", "同一模型结论有分歧，建议人工核对"),

@@ -438,3 +438,34 @@ it("标题已改但问题仍有源码写法或双重否定时继续人工审核"
   expect(box.querySelector(".book-human article p")?.textContent).toContain("双重否定");
   expect(box.querySelector(".book-human article p")?.textContent).toContain("*success");
 });
+
+it("人工直接改稿可恢复、复审失败不覆盖原提案", async () => {
+  const submit=vi.fn().mockRejectedValue(Error("未提交"));
+  const plan="plan-workflow:code2book_plan:demo-copy";
+  function mount() {
+    const article={ title:"[lesson-2] 入口", task_type:"code2book_article",
+      description:"@book-article x/ch/lesson-2\n结果呢？\n阅读主题　怎样判断？\n学习目标　能判断" };
+    const review=bookReview([{title:"book",task_type:"code2book_book",
+      description:"@book-index docs/books/demo/README.md",subtasks:[{title:"chapter",subtasks:[article]}]}],plan,submit)!;
+    const box=document.createElement("div");
+    box.innerHTML='<div class="plan-import-list"></div>';
+    const go=document.createElement("button");
+    review.mount(box,go,document.createElement("button"));
+    box.querySelector<HTMLButtonElement>(".book-human button")!.click();
+    const card=box.querySelector<HTMLElement>(".book-human article")!;
+    return {go,card,article,title:card.querySelector<HTMLTextAreaElement>("fieldset textarea")!};
+  }
+  try {
+    const a=mount();
+    a.title.value="返回值从哪里来";
+    a.title.dispatchEvent(new Event("input"));
+    const b=mount();
+    expect(b.title.value).toBe(a.title.value);
+    expect(b.go.disabled).toBe(true);
+    b.card.querySelector<HTMLButtonElement>("fieldset button")!.click();
+    expect(submit).toHaveBeenCalledWith('/code2book --review demo lesson-2 --apply-copy '+JSON.stringify(
+      {title:"返回值从哪里来",question:"结果呢？",goal:"能判断"}));
+    await vi.waitFor(()=>expect(b.title.value).toBe(a.title.value));
+    expect(b.article.title).toBe("[lesson-2] 入口");
+  } finally {localStorage.removeItem("latte:book-human:v1:"+plan+":lesson-2");}
+});

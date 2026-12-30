@@ -834,6 +834,14 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 `report.rows` 仅列可识别的 C 顶层出口，`main` 和 `contrast` 表示观测文字提及对应名称，含否定句。空数组不保证分支完整。另有前提提示 `warnings` 和可选补充实验 `supplement`。接口不修改提案或看板。
 
+### `GET /api/books/<id>/manuscript/<chapter>/<article>`
+
+读取该书该章已生成的 Markdown 正文。返回 `original` 和 `revision`。没有修订稿时以原文和版本 0 初始化响应，不写盘。
+
+### `POST /api/books/<id>/manuscript/<chapter>/<article>`
+
+提交上次响应中的 `revision` 对象，保留原文指纹 `base` 和 `version`，编辑 `markdown`、`status` 和 `note`。状态可用 `draft`、`revise`、`accepted`，要求修改时意见不能为空。正文上限 1 MiB，意见上限 2000 字符。成功返回原文与递增版本的修订稿。原文已变或修订版本过期时返回 400，保留本地修改并重新核对。只允许写该书独立人工稿，不能用此接口覆盖原文或签发出版回执。
+
 ### `GET /api/books/reader-models`
 
 返回当前项目能解析且已启用的模型名数组。此请求不调用模型，也不验证提供商是否在线。
@@ -844,7 +852,7 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 ### `POST /api/books/<id>/semantic-trial`
 
-用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。可选字段 `focus` 指定一项检查，省略时为 `general`。可选值还有 `actor`、`terms`、`scope`、`spoiler`、`analogy`、`facts`、`bridge`。未知项会在调用模型前被拒绝。返回 `role`、`origin`、`focus`、`book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。技术和编辑审核另返回 `verdict.reference`、`verdict.citation`，分别标记核对位置和引文。技术审核的 origin 含固定提交、路径和符号，S2L256 表示第 2 个源码片段中的文件第 256 行。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
+用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。可选字段 `focus` 指定一项检查，省略时为 `general`。可选值还有 `actor`、`terms`、`scope`、`spoiler`、`analogy`、`facts`、`bridge`。未知项会在调用模型前被拒绝。返回 `role`、`origin`、`focus`、`book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。编辑审核的 `recall` 列出本次引用范围内最多三条较早篇目，键为 `earlier-<篇目键>`。技术和编辑审核另返回 `verdict.reference`、`verdict.citation`，分别标记核对位置和引文。技术审核的 origin 含固定提交、路径和符号，S2L256 表示第 2 个源码片段中的文件第 256 行。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
 
 ### `POST /api/tasks/import`
 

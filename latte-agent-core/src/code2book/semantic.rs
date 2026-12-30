@@ -168,6 +168,7 @@ fn verify_steps(input: &Value, v: &mut Verdict) {
 
 fn review_input(
     project: &Path,
+    book_id: &str,
     saved: &Book,
     article: &str,
     focus: &str,
@@ -245,8 +246,11 @@ fn review_input(
             if refs.len() > 1 {
                 input["chapter"] = refs.remove("chapter").unwrap_or_default();
             }
+            for (id, text) in super::recall::earlier(project, book_id, &saved.outline, a) {
+                refs.insert(id, json!(text));
+            }
             input["from"] = json!(reader.from);
-            ("只查学习衔接。chapter 为本章目标，previous 是目录上篇，prerequisite 是显式学习前置，base 表示只需基础编程。先说清已学什么和本篇新增什么。优先引用前置目标，解释本篇需要的知识由哪里提供，不得只因两篇目标不同就判为衔接良好。有具体未铺垫的前提或重复目标才建议修改，指出应在哪一步补什么。不因跨章、非相邻依赖或新概念本身扣分。不得假设其他篇没教过，材料不足时用 unsure。",
+            ("只查学习衔接。earlier- 开头是本书此前相关篇目，先查找已有铺垫。大纲目标仅表示计划，不能当作已写正文。可引用已核验正文小结，检索未命中不说明没讲过。chapter 为本章目标，previous 是目录上篇，prerequisite 是显式学习前置，base 表示只需基础编程。先说清已学什么和本篇新增什么。优先引用前置目标，解释本篇需要的知识由哪里提供，不得只因两篇目标不同就判为衔接良好。有具体未铺垫的前提或重复目标才建议修改，指出应在哪一步补什么。不因跨章、非相邻依赖或新概念本身扣分。不得假设其他篇没教过，材料不足时用 unsure。",
              format!("{} · 前置 {}",chapter.title,reader.from))
         }
         _ => {
@@ -293,7 +297,7 @@ pub async fn focused_trial(
     let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_owned());
     let saved = snapshot(&project, book)?;
-    let (input, prompt, evidence, origin) = review_input(&project, &saved, article, focus)?;
+    let (input, prompt, evidence, origin) = review_input(&project, book, &saved, article, focus)?;
     let (role_id, role_name) = super::routing::perspective(focus);
     let model = resolver
         .resolve_id_or_name(model_id)
@@ -347,7 +351,7 @@ pub async fn focused_trial(
         verify_steps(&evidence, &mut verdict);
     }
     Ok(
-        json!({"role":role_id,"origin":origin,"focus":focus,"book":book,"key":article,"model":name,"provider":provider,"card":input,"verdict":verdict}),
+        json!({"recall":evidence["evidence"].as_object().into_iter().flatten().filter(|(k,_)|k.starts_with("earlier-")).collect::<BTreeMap<_,_>>(),"role":role_id,"origin":origin,"focus":focus,"book":book,"key":article,"model":name,"provider":provider,"card":input,"verdict":verdict}),
     )
 }
 
