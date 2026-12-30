@@ -949,6 +949,12 @@ pub(super) async fn loop_decision_with_review(
     if let Some((_, attempts)) = &alignment {
         next.iters = *attempts;
     }
+    // Preserve the rejection and its exact draft before stopping. A human
+    // edit never reserves an automatic writer pass, including after replay.
+    if alignment.is_some() && topic.split_whitespace().nth(3) == Some("--apply-copy") {
+        persist(next, None)?;
+        return Err(format!("人工稿未通过，请修改后重新提交。{}", output_excerpt(last_output, 350)));
+    }
     let count = next.iters;
     let max = step.max_iterations.unwrap_or(3).min(10);
     let limit = draft.map_or(10, |d| crate::code2book::review_limit(d, last_output));

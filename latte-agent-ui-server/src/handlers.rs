@@ -1410,6 +1410,18 @@ fn board_book_outline(state: &AppState, id: &str) -> Result<String, (StatusCode,
     task.outline_path.ok_or((StatusCode::BAD_REQUEST, "书籍缺少大纲".into()))
 }
 
+pub(crate) async fn book_rejected_copy(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cwd = state.backend.cwd.clone();
+    tokio::task::spawn_blocking(move || latte_agent_core::code2book::rejected_copy(&cwd, &id))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub(crate) async fn book_branches(
     axum::extract::Path(id): axum::extract::Path<String>,
     State(state): State<AppState>,

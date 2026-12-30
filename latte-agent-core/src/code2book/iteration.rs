@@ -1,6 +1,7 @@
 //! Start a new proposal from a verified book, leaving the original run intact.
 use super::*;
 pub(crate) mod alignment;
+pub(super) mod manual;
 pub(crate) mod proposal;
 use crate::workflow::review::Ledger;
 
@@ -221,6 +222,11 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let recovery = from
         .map(|run| recover(&project, run, &book, id, &targets, &mut seed))
         .transpose()?;
+    let manual = note.strip_prefix("--apply-copy ");
+    if note.starts_with("--apply-copy") {
+        if recovery.is_some() { return Err("人工定稿不能与 --from 混用".into()); }
+        manual::apply(&mut seed, &original, &targets, manual.ok_or("缺少人工文案")?)?;
+    }
     let infer_topic = note == "--refocus";
     let specified = note.strip_prefix("--refocus ").map(str::trim);
     let refocus = infer_topic || specified.is_some();
@@ -228,7 +234,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     if feedback.is_some_and(|text| text.is_empty() || targets.len() != 1 || text.chars().count() > 800) {
         return Err("人工审核意见须指定一篇，填写 1 至 800 字".into());
     }
-    let align_topic = (note == "--align-topic" || feedback.is_some() || refocus) && recovery.is_none();
+    let align_topic = (note == "--align-topic" || feedback.is_some() || manual.is_some() || refocus) && recovery.is_none();
     if note.starts_with("--refocus") {
         if !refocus || !align_topic || !(1..=3).contains(&targets.len()) {
             return Err("请指定同一阅读主题下全部 1 至 3 篇文章，不支持 --from".into());

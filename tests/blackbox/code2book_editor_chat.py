@@ -94,6 +94,9 @@ class Editor(Writer):
                 dict(id=1, evidence="负三取反后得到正三，目标能由返回值核对。")])
         if "独立审查一篇文章的标题" in prompt:
             assert "核验标记583" not in prompt
+            if "负三取反仍是负数" in prompt:
+                return dict(decision="revise", changes=[
+                    dict(quote="负三取反仍是负数", reason="返回相反数，负三取反应为正三。")])
             if "负三取反之后" in prompt:
                 assert "用具体数字开头" in prompt and "人工审核意见" in prompt
                 self.server.feedback_review += 1
@@ -261,6 +264,31 @@ int serve(int x) { return route(x, &recover); }
     expected = json.loads(revised.read_text())["outline"]
     expected["parts"][0]["chapters"][1]["articles"][1]["title"] = "负三取反之后"
     assert json.loads(edited.read_text())["outline"] == expected
+    assert path.read_bytes() == before
+
+
+    # Reject a manual draft without reserving or executing a writer pass.
+    seen = set((cwd / ".latte/workflow-runs").glob("wf-book_outline-*.jsonl"))
+    previous = set((cwd / ".latte/code2book").glob("*/outline.json"))
+    edit = dict(title="负三取反仍是负数", question="负三取反后得到什么数？", goal="能判断负数取反后的符号")
+    def submit_edit(fail):
+        return call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                         dict(os.environ, LATTE_HOME=str(home)),
+                         f"/code2book --review {path.parent.name} lesson-3 --apply-copy "
+                         + json.dumps(edit, ensure_ascii=False), expect_failure=fail)
+    result = submit_edit(True)
+    assert "人工稿未通过" in result and "delegate tech_writer" not in result, result[-1800:]
+    failed, = set((cwd / ".latte/workflow-runs").glob("wf-book_outline-*.jsonl")) - seen
+    records = [json.loads(line) for line in failed.read_text().splitlines()]
+    assert records[-1]["type"] == "failure"
+    assert any(r.get("output_key") == "outline_review" and "REJECT" in r["output"] for r in records)
+    assert previous == set((cwd / ".latte/code2book").glob("*/outline.json"))
+    edit["title"] = "负三取反后会得到什么"
+    result = submit_edit(False)
+    assert "delegate tech_writer" not in result, result[-1800:]
+    accepted, = set((cwd / ".latte/code2book").glob("*/outline.json")) - previous
+    expected["parts"][0]["chapters"][1]["articles"][1]["title"] = edit["title"]
+    assert json.loads(accepted.read_text())["outline"] == expected
     assert path.read_bytes() == before
 
 

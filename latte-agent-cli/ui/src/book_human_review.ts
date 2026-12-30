@@ -1,3 +1,4 @@
+import { evaluateCopy } from "./book_quality";
 import type { ImportTask } from "./api";
 import { readingEntry } from "./book_contents";
 
@@ -50,13 +51,7 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
     picker.add(new Option(label, key));
     const reasons: string[] = [];
     if (entry.question && goal) {
-      const term = /\b[a-zA-Z][\w]*[-_][a-zA-Z][\w-]*\b/.exec(title)?.[0];
-      if (term) reasons.push("标题含「" + term + "」，初学者是否已经学过这个术语？");
-      if (/(?:指针低位|低水位|空标记|位掩码)/.test(title)) reasons.push("标题直接使用底层术语，能否先讲读者看到的现象？");
-      const code = /(?:\*[a-zA-Z]\w*|\b[a-zA-Z]\w*_[a-zA-Z]\w*\b)/.exec(question)?.[0];
-      if (code) reasons.push("正文问题出现「" + code + "」，是否应先说明它的用途？");
-      if (/不(?:相等|等于|一致|匹配)[^，。？]{0,6}不成立/.test(question))
-        reasons.push("正文问题含双重否定，能否直接说清判断条件？");
+      reasons.push(...evaluateCopy({ title, question, goal: goal.slice("学习目标　".length) }).map(i => i.reason));
       const tail = question.split(/[，,]/).pop()!.replace(/[？?\s]/g, "");
       if (tail !== question.replace(/[？?\s]/g, "") && tail.length >= 8) {
         const signature = JSON.stringify([chapter, entry.question, tail]);

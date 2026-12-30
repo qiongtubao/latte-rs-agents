@@ -116,3 +116,11 @@
 .book-human details div { white-space: pre-wrap; }
 .book-human button { margin: 4px 8px 0 0; }
 .book-human button:disabled { opacity: .5; }
+.book-recovery { margin: 10px 0; padding: 10px; background: #f8fafc; color: #233554; border-radius: 8px; overflow-wrap: anywhere; white-space: normal; }
+.book-recovery input, .book-recovery textarea { display: block; width: 100%; padding: 6px; margin: 4px 0; box-sizing: border-box; }
+.book-recovery button { color: #184ab2; border: 1px solid #bfdbfe; border-radius: 5px; background: #eff6ff; cursor: pointer; padding: 6px 10px; }
+.book-recovery button:disabled { opacity: .5; }
+.book-recovery [role=status] { padding: 8px 0; color: #92400e; }
+.book-compare { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(220px,100%),1fr)); gap: 8px; }
+.book-compare article { background: white; padding: 10px; border: 1px solid #dfe6f2; }
+.book-human > details { margin: 12px 0; cursor: pointer; }

@@ -1,0 +1,54 @@
+import { expect, it } from "vitest";
+import { evaluateCopy, type Copy } from "./book_quality";
+
+// Labels are maintained separately from prompts. A positive means "requires
+// human inspection", not "factually wrong". Never feed these to the writer.
+const clean: Copy = { title: "从缓存申请内存", question: "第一次没拿到指针，就能断定缓存空了吗？", goal: "能区分尝试失败和缓存为空" };
+const cases: [string, Partial<Copy>, string[]][] = [
+  ["历史标题", { title: "第一次取缓存值，先比指针位置与 low-water 标记" }, ["term"]],
+  ["历史分支", { title: "低水位检查没提前返回后，怎么分出成败？" }, ["jargon"]],
+  ["历史返工", { question: "不相等比较不成立时，*success 和返回值由哪里交回？" }, ["code", "negation"]],
+  ["历史空值", { question: "缓存已无剩余位置时，能不能把这次取走的值交给调用方继续使用？" }, ["premise"]],
+  ["变量名", { question: "这里的 cache_bin 怎么用？" }, ["code"]],
+  ["空队列", { question: "队列为空时，本次取出的元素在哪里？" }, ["premise"]],
+  ["学习目标", { goal: "能理解流程" }, ["goal"]],
+  ["同义标点", { question: "从缓存申请内存？" }, ["repeat"]],
+  ["混问", { question: "错误发生时，谁负责清理，随后会返回什么？" }, ["compound"]],
+  ["同一组对象", { question: "会使用哪个缓存和哪个分配区？" }, []],
+  ["对照", { question: "看哪一个标记，还是看哪一个返回值？" }, []],
+  ["中性问句", {}, []],
+  ["不同尝试", { question: "缓存已空时，上次取走的值还能用吗？" }, []],
+  ["尚未取值", { question: "队列为空时，能否取出一个元素？" }, []],
+  ["单位", { title: "申请 64 字节会怎样" }, []],
+  ["正常否定", { question: "两者不相等时会成功吗？" }, []],
+  ["区分判断", { question: "若第一次判断不成立，还会比较什么？" }, []],
+  ["具体目标", { goal: "能判断返回空指针的条件" }, []],
+  ["常见接口", { title: "调用 malloc 以后" }, []],
+];
+it("逐项比对人工检查标签并分别统计漏报与误报", () => {
+  const miss: string[] = [], extra: string[] = [];
+  for (const [label, patch, expected] of cases) {
+    const actual = evaluateCopy({ ...clean, ...patch }).map(i => i.code);
+    for (const code of expected) if (!actual.includes(code)) miss.push(label + "/" + code);
+    for (const code of actual) if (!expected.includes(code)) extra.push(label + "/" + code);
+  }
+  console.info("目录独立评测", { cases: cases.length, miss, extra });
+  expect({ miss, extra }).toEqual({ miss: [], extra: [] });
+});
+
+// Frozen proposal, independently labeled for beginner review. The labels
+// are never sent to code2book. Compare detection coverage, not model scores.
+import jemalloc from "./book_quality.jemalloc.json";
+it("整本书逐篇对照固定标注，报告漏报、误报和可复核的篇号", () => {
+  const miss: number[] = [], extra: number[] = [], hit: number[] = [];
+  for (const { id, title, question, goal, review } of jemalloc) {
+    const flagged = evaluateCopy({ title, question, goal }).length > 0;
+    if (flagged && review) hit.push(id);
+    else if (flagged) extra.push(id);
+    else if (review) miss.push(id);
+  }
+  console.info("jemalloc 24", JSON.stringify({ hit, miss, extra }));
+  expect(jemalloc).toHaveLength(24);
+  expect(extra).toEqual([]);
+  expect(hit).toEqual(expect.arrayContaining([18, 22, 23, 6, 7, 8, 10, 19, 20]));
+});

@@ -6378,6 +6378,12 @@ impl CheckpointState {
         self.pending_invalidation.clear();
     }
 
+    pub(crate) fn failed_outline_edit(&self) -> bool {
+        self.workflow_name == "book_outline" && matches!(
+            self.last_failure.as_ref().and_then(|f| f.step_id.as_deref()), Some("draft" | "review")
+        )
+    }
+
     pub(crate) fn output(&self, key: &str) -> Option<&str> {
         self.completed.iter().rev()
             .find(|(_, output_key, _)| output_key.as_deref() == Some(key))

@@ -49,6 +49,7 @@ mod article_contract;
 mod impact;
 mod migration;
 mod iteration;
+pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
 pub(crate) use consistency::scan_summary;

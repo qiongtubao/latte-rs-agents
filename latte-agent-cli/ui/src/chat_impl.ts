@@ -8,6 +8,7 @@ import { extractImportableTasks } from "./workflows_panel";
 import { extractCodeRefs, makeRefChips } from "./linkify";
 import { eventIdentity } from "./event_identity";
 import { bookReview } from "./book_review";
+import { recoveryPanel } from "./book_recovery";
 import { buildSelectedPlanTasks, type PlanImportRowInput } from "./plan_import";
 import { docDirname, renderMarkdown } from "./markdown";
 import { enhanceRenderedMarkdown } from "./codeblock";
@@ -3686,6 +3687,9 @@ export function mountChat(opts: {
           kind: isFail ? "error" : "system",
           content: `${isFail ? "❌" : "✅"} 工作流「${e.name}」${isFail ? `失败(${e.status})` : "完成"}${summary}`,
         });
+        if (isFail && e.name === "book_outline" && /^wf-book_outline-[a-z0-9_-]+$/.test(e.wf_id)) {
+          msg.querySelector(".msg-bubble")?.append(recoveryPanel(e.wf_id, sendCommand));
+        }
         // 失败时给一个「🔄 续跑」按钮：调后端 /api/workflows/resume
         // 从 checkpoint 续跑这条失败工作流。`wf_id` 显式带过去更确定
         // （若不传，后端反向扫 event_log 也行，但当前消息里的 wf_id
