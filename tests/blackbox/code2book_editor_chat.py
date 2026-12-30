@@ -73,6 +73,8 @@ class Editor(Writer):
             return dict(goal="能判断负数取反后的符号")
         if "逐项核销本篇的历史问题" in prompt:
             assert "核验标记583" in prompt
+            assert "当前文案" in prompt and "能判断负数取反后的符号" in prompt
+            assert "quote" in prompt and "不要用 slot" in prompt
             self.server.copy_checks += 1
             return dict(decision="pass", reason="已核对当前目标", checks=[
                 dict(id=1, evidence="负三取反后得到正三，目标能由返回值核对。")])
