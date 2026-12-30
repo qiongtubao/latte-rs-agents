@@ -119,6 +119,7 @@ impl Action {
             Self::Survey => "已固定源码版本并收集大纲所需的证据。",
             Self::OutlineEvidence => "已从固定版本提取大纲审阅所需的源码片段。",
             Self::LoadArticle => "已加载文章目标及对应的固定版本源码。",
+            Self::CheckArticle if output.starts_with("VERDICT: PASS\n") => "机械校验通过，已准备两个版本供独立对比。",
             Self::Plan => "已生成书籍、章节和文章三级任务。",
             _ => output,
         }
@@ -130,6 +131,7 @@ pub(crate) fn dispatch_summary(workflow: &str, step: &str) -> Option<&'static st
         ("book_outline", "draft") => Some("基于固定版本源码起草书籍大纲。"),
         ("book_outline", "review") => Some("核查大纲顺序、学习目标和源码引证。"),
         ("code2book_write_article", "write") => Some("根据固定版本源码撰写文章和逐行讲解。"),
+        ("code2book_write_article", "compare") => Some("独立比较两个版本的准确性、清晰度、简洁性和教学效果。"),
         ("code2book_write_article", "review") => Some("核查文章、示例和逐行讲解是否符合源码。"),
         _ => None,
     }
@@ -7177,6 +7179,16 @@ fn prepare_article(
     })
 }
 
+// A comparison controls an optional replacement. It cannot change the
+// evidence that qualifies existing text for reuse and scoped review.
+fn article_policy_steps(workflow: &crate::workflow::WorkflowDef) -> String {
+    let steps: Vec<_> = workflow.steps.iter().filter(|s| {
+        !(s.id == "compare" && s.output_key.as_deref() == Some("polish_comparison")
+            && s.when_any == ["--polish"])
+    }).collect();
+    format!("{steps:?}")
+}
+
 fn prepare_with_upstream(
     cwd: &Path,
     topic: &str,
@@ -7323,7 +7335,7 @@ fn prepare_with_upstream(
     if !material.comment_only_lines.is_empty() {
         facts.insert("comment_only_lines", json!(material.comment_only_lines));
     }
-    let steps = format!("{:?}", workflow.steps);
+    let steps = article_policy_steps(workflow);
     let policy = ARTICLE_RULES.full_policy(&steps, &facts)?;
     let inputs = publication::input_digest(id, article, &material, &policy, &dependencies)?;
     let mut payload = json!(material);
@@ -7728,13 +7740,28 @@ pub(crate) async fn execute(
             }
             let checked = article_contract::check_submission(&draft, &material);
             if matches!(action, Action::CheckArticle) {
-                return Ok(match checked {
-                    Ok(()) => verdict(Ok(())),
-                    Err(issue) => issue.rejection(),
+                return Ok(match (checked, &polish_base) {
+                    (Ok(()), Some((before, field, _))) => {
+                        let pair = polish::compare::pair(&material, before, &draft, field, base)?;
+                        format!("VERDICT: PASS\n{}", compact(&pair.view)?)
+                    }
+                    (Ok(()), None) => verdict(Ok(())),
+                    (Err(issue), _) => issue.rejection(),
                 });
             }
             checked.map_err(|issue| issue.reason())?;
             let reviewed = publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
+            let mut comparison = String::new();
+            if let Some((before, field, _)) = &polish_base {
+                if publication::article_base(cwd, id, chapter, article)? != base {
+                    return Err(publication::STALE_ARTICLE.into());
+                }
+                let pair = polish::compare::pair(&material, before, &draft, field, base)?;
+                match pair.decide(vars.get("polish_comparison").map(String::as_str)) {
+                    Ok(gains) => comparison = format!("\n润色 {field} 改善了{gains}，其余维度未退步。"),
+                    Err(reason) => return Ok(format!("BOOK_ARTICLE: {md_path}\n润色 {field} 未采用，{reason}。已保留原稿《{}》· [{md_path}]({md_path})",material.title)),
+                }
+            }
             let mut blocks = workflow.steps.iter()
                 .find(|step| step.id == "write" && step.task_text().contains("{{article_batch}}"))
                 .map(|step| article_batches::signatures(&payload, &draft, step))
@@ -7762,7 +7789,7 @@ pub(crate) async fn execute(
             let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             Ok(format!(
-                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){advice}",
+                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){comparison}{advice}",
                 material.title
             ))
         }

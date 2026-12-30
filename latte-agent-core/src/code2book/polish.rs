@@ -3,6 +3,7 @@
 //! workflow runs against the exact published version on which it was offered.
 use super::*;
 mod context;
+pub(super) mod compare;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::HashMap;
 

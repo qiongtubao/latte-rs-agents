@@ -65,7 +65,7 @@ impl FramingReview {
         .await
         .ok()??;
         let local = ARTICLE_RULES
-            .local_digest(&format!("{:?}", workflow.steps), &payload)
+            .local_digest(&article_policy_steps(workflow), &payload)
             .ok()?;
         let restored = review_calls::restore(cwd, &prior, &payload).await;
         let mut review = Self::from_receipt(&prior, &local, material, raw, target, restored)?;

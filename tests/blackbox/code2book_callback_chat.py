@@ -18,12 +18,34 @@ ANSWER = "函数体直接返回整数六十四。"
 REVISION = "调用者得到的返回值是整数六十四。"
 
 
+NEW_OPENING = "不传参数调用 alloc()，调用方会拿到哪个整数？"
+
+
 class Writer(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def reply(self, prompt):
         page = self.server.page
+        if "独立比较同一字段" in prompt:
+            assert self.server.choice
+            self.server.comparisons += 1
+            text = self.server.messages[-1]["content"]
+            if isinstance(text, list):
+                text = "".join(chunk.get("text", "") for chunk in text)
+            pair, _ = json.JSONDecoder().raw_decode(text.split("VERDICT: PASS\n", 1)[1])
+            assert pair["field"] == "introduction" and "introduction" not in pair["context"]
+            assert "suggestion" not in pair and "candidate" not in pair
+            winner = "A" if pair["A"] == NEW_OPENING else "B"
+            assert pair[winner] == NEW_OPENING
+            loser = "B" if winner == "A" else "A"
+            return dict(pair_id=pair["pair_id"], quote_a=pair["A"], quote_b=pair["B"],
+                        accuracy="Tie", clarity="Tie" if self.server.choice == "tie" else winner,
+                        concision=loser if self.server.choice == "worse" else "Tie",
+                        teaching="Tie", reason="提问明确了调用方拿到的值是整数。")
+        if "只修订待修字段" in prompt:
+            assert self.server.choice and page == "three"
+            return dict(changes=[dict(target="introduction", value=NEW_OPENING)])
         if "完稿追问复核" in prompt:
             assert page == "one" and all(q in prompt for q in (QUESTION, LOCAL, PARKED))
             self.server.triage += 1
@@ -44,13 +66,16 @@ class Writer(BaseHTTPRequestHandler):
             return dict(prediction="再次调用也返回六十四", reason="函数体直接返回固定数值",
                         questions=[dict(quote="直接返回整数六十四", question="结果依赖外部状态吗？"),
                                    dict(quote="原文没有的句子", question="虚构的疑问会传递吗？")])
-        if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt:
+        if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt or "核查 target 从 before" in prompt:
             assert "盲读记录" in prompt and "再次调用也返回六十四" in prompt
             assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
             assert "虚构的疑问" not in prompt
-            if page == "three":
+            advice = []
+            if page == "three" and not self.server.choice:
                 assert QUESTION in prompt and "单独核对跨篇追问" in prompt
-            return dict(summary="函数返回值是多少？", findings=[], advisories=[])
+                advice.append(dict(target="introduction", quote="调用 alloc() 时会得到多少",
+                                   evidence_ids=[], suggestion="提问时明确谁收到返回值。"))
+            return dict(summary="函数返回值是多少？", findings=[], advisories=advice)
         if "逐行解释固定版本" in prompt:
             result = dict(notes=[dict(line=1, text="直接返回整数常量六十四")])
             if page == "one":
@@ -81,7 +106,8 @@ class Writer(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        result = self.reply(json.dumps(request["messages"], ensure_ascii=False))
+        self.server.messages = request["messages"]
+        result = self.reply(json.dumps(self.server.messages, ensure_ascii=False))
         message = dict(role="assistant", content=json.dumps(result, ensure_ascii=False))
         data = json.dumps(dict(
             id="test", object="chat.completion", created=0, model="deepseek-v4-flash",
@@ -132,6 +158,8 @@ def run(tmp, server):
     env = dict(os.environ, LATTE_HOME=str(home))
     server.attempts = server.triage = 0
     server.readers = []
+    server.choice = None
+    server.comparisons = 0
     for page in keys:
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
@@ -150,6 +178,22 @@ def run(tmp, server):
         assert last.count(QUESTION) == 1 and QUESTION + ANSWER in last
     receipt = json.loads((dest / "published/ch/three.json").read_text())
     assert receipt["_blocks"]["callbacks"]["incoming"][0]["origin"] == "one"
+    assert server.comparisons == 0
+    advice = dest / "advisories/ch/three.json"
+    suggestion = json.loads(advice.read_text())["entries"][0]["id"]
+    files = [advice, dest / "published/ch/three.json", pages / "three.md", pages / "three.html"]
+    original = [f.read_bytes() for f in files]
+    for choice in ["tie", "worse", "better"]:
+        server.choice = choice
+        result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env,
+                           f"/book-write --polish {suggestion} book/ch/three")
+        if choice == "better":
+            assert "改善了清晰度" in result, result[-900:]
+            assert all(NEW_OPENING in f.read_text() for f in files[1:])
+        else:
+            assert "已保留原稿" in result, result[-900:]
+            assert original == [f.read_bytes() for f in files]
+    assert server.comparisons == 3
 
 
 if __name__ == "__main__":
@@ -159,4 +203,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: question triage, blind reader isolation, quote checks, callback and both formats")
+    print("PASS: question triage, blind reader isolation, quote checks, callback, both formats and polish retention")
