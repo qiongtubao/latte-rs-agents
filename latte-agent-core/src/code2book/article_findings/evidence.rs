@@ -414,6 +414,13 @@ pub(in crate::code2book) fn advice_conflict(
     target: &str,
     advice: &str,
 ) -> Option<String> {
+    if advice.contains("“或") && advice.contains("“且") {
+        if let Some(reason) = article_repair::field(draft, target).as_str().and_then(|before| {
+            callback::continuation::decision::chart(m)?.conjunction_conflict(before, advice)
+        }) {
+            return Some(reason);
+        }
+    }
     let (replacement, literal) = replacement_text(advice)?;
     if let Some(reason) = callback::guard::conflict(m, replacement) {
         return Some(reason);

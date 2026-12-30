@@ -2,6 +2,7 @@
 //! Decline to join isolated return facts across any other instructions.
 use super::*;
 mod notes;
+mod cases;
 
 #[derive(Serialize)]
 pub(in crate::code2book) struct Chart<'a> {

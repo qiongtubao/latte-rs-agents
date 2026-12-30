@@ -145,6 +145,11 @@ pub(in crate::code2book) fn cache(m: &Material, d: &Draft, response: &str) -> Op
     Some(json!({"page_sha256":digest,"response":response}))
 }
 
+pub(crate) fn counterexamples(material: &str) -> Option<String> {
+    let m: Material = decode(material).ok()?;
+    Some(callback::continuation::decision::chart(&m)?.counterexamples())
+}
+
 pub(crate) fn page(material: &str, draft: &str) -> Result<Value, String> {
     Ok(excerpt(&decode(material)?, &decode(draft)?))
 }
