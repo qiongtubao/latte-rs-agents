@@ -131,6 +131,20 @@ fn layout(
 // Only direct gotos to top-level labels in this definition. Stop at the next
 // label and require a complete local exit inside a single evidence window.
 fn attach_jump_ranges(stmts: &[tree_sitter::Node<'_>], raw: &str, spans: &mut [Span]) {
+    visit_jumps(stmts, raw, |node, start, end| {
+        let line = node.start_position().row + 1;
+        if let Some(span) = spans.iter_mut().find(|s| (s.start..=s.end).contains(&line)) {
+            if (end < span.start || start > span.end) && !span.jumps.contains(&(start, end)) {
+                span.jumps.push((start, end));
+            }
+        }
+    });
+}
+
+pub(in crate::code2book) fn visit_jumps(
+    stmts: &[tree_sitter::Node<'_>], raw: &str,
+    mut visit: impl FnMut(tree_sitter::Node<'_>, usize, usize),
+) {
     let label = |node: tree_sitter::Node<'_>| {
         node.child_by_field_name("label")?
             .utf8_text(raw.as_bytes())
@@ -170,12 +184,7 @@ fn attach_jump_ranges(stmts: &[tree_sitter::Node<'_>], raw: &str, spans: &mut [S
             let Some(&(start, end)) = label(node).and_then(|name| exits.get(name)) else {
                 continue;
             };
-            let line = node.start_position().row + 1;
-            if let Some(span) = spans.iter_mut().find(|s| (s.start..=s.end).contains(&line)) {
-                if (end < span.start || start > span.end) && !span.jumps.contains(&(start, end)) {
-                    span.jumps.push((start, end));
-                }
-            }
+            visit(node, start, end);
         } else if node.kind() != "function_definition" {
             stack.extend(node.named_children(&mut node.walk()));
         }

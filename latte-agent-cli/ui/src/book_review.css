@@ -68,3 +68,15 @@
 .book-contents .reading-topic > summary { font-weight: 550; }
 .book-contents .reading-topic > summary small { display: block; color: #854d0e; font-weight: 400; margin: 4px 0 2px 18px; }
 .book-contents .reading-topic > div { border-left: 2px solid #d5e0ec; padding-left: 10px; font-size: 13px; }
+.book-views { flex-wrap: wrap; }
+.book-reading-paths article { background: #f7fafc; border: 1px solid #dce5ef; border-radius: 9px; padding: 12px; }
+.book-reading-paths summary { cursor: pointer; color: #18395b; font-size: 14px; padding: 4px 0; }
+.book-reading-paths details[open] { margin-bottom: 6px; }
+.book-reading-paths article > div { color: #536884; margin: 4px 0 8px; }
+.book-reading-paths details > div { margin: 2px 0 6px; }
+@media (max-width: 560px) {
+  .book-views { padding: 6px 8px; }
+  .book-views button { padding: 6px; }
+}
+.book-reading-paths code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; background: #e8eff6; padding: 8px; }
+.book-reading-paths summary:has(+ code) { font: 12px/1.6 monospace; color: #536884; }

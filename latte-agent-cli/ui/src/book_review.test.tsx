@@ -101,3 +101,33 @@ it("阅读主题合并相邻任务，旁读和待补证保持可见，复审仍�
   box.querySelector<HTMLButtonElement>(".book-review button")!.click();
   expect(submit).toHaveBeenCalledWith("/code2book --review book1 p1");
 });
+
+it("跨章连读合并相同篇目，保留各跳转行并只复审对应两篇", async () => {
+  const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
+    revision: "abc", articles: ["a", "b", "c"].map(key => ({ key, report: null })),
+    paths: [4, 6].map(jump => ({ from: "a", to: "c", path: "x.c", jump, label: 10, guard: "if (i < n)" })),
+  });
+  try {
+    const articles = ["a", "b", "c"].map(key => ({ title: "[" + key + "] x", task_type: "code2book_article" }));
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/book1/README.md",
+      subtasks: articles.map(a => ({ title: "chapter", subtasks: [a] })) }],
+      "plan-workflow:code2book_plan:book1-1", submit)!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    review.mount(box, document.createElement("button"), document.createElement("button"));
+    const [, toc, branches, paths] = box.querySelectorAll<HTMLButtonElement>(".book-views button");
+    paths.click();
+    await vi.waitFor(() => expect(box.querySelectorAll(".book-reading-paths article")).toHaveLength(1));
+    expect(box.querySelectorAll(".book-reading-paths code")).toHaveLength(2);
+    expect(box.querySelector(".book-reading-paths code")!.textContent).toBe("if (i < n)");
+    box.querySelector<HTMLButtonElement>(".book-reading-paths article > button")!.click();
+    branches.click();
+    toc.click();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(box.querySelectorAll('.book-contents .book-review-pick[aria-pressed=true]')).toHaveLength(4);
+    box.querySelector<HTMLButtonElement>(".book-review button")!.click();
+    expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,c");
+  } finally { request.mockRestore(); }
+});

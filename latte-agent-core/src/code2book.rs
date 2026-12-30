@@ -7044,6 +7044,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
 }
 
 mod publication;
+mod reading_paths;
 pub(crate) use publication::bind_article_review;
 
 // An explicit export has already loaded every approved article. Its navigation
@@ -7128,6 +7129,7 @@ fn index_pages(
         }
         html.push_str("</ul>");
     }
+    reading_paths::append_index(cwd, &book_dir, book, &included, &mut md, &mut html);
     pages.push((format!("{book_dir}/README.md"), md));
     if book.format != Format::Md {
         pages.push((

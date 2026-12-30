@@ -107,7 +107,7 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
     let articles=outline_articles(&book.outline).into_iter().map(|a|
         json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key)})
     ).collect::<Vec<_>>();
-    Ok(json!({"revision":book.revision,"articles":articles}))
+    Ok(json!({"revision":book.revision,"articles":articles,"paths":reading_paths::collect(cwd, &book)}))
 }
 
 #[cfg(test)]

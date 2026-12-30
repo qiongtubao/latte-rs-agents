@@ -5,6 +5,7 @@ import { getTransport } from "./transport";
 
 type BranchReport = {
   revision: string;
+  paths?: { from: string; to: string; path: string; jump: number; label: number; guard?: string | null }[];
   articles: {
     key: string;
     title: string;
@@ -36,12 +37,14 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
   if (!id || !plan?.startsWith("plan-workflow:code2book_plan:" + id + "-")) return;
   const byTask = new Map<ImportTask, string[]>();
   const all = new Set<string>();
-  for (const chapter of book.subtasks ?? []) {
+  const entries = new Map<string, { chapter: number; task: ImportTask }>();
+  for (const [index, chapter] of (book.subtasks ?? []).entries()) {
     const keys: string[] = [];
     for (const article of chapter.subtasks ?? []) {
       const key = /^\[([a-z0-9_-]+)\] /.exec(article.title)?.[1];
       if (!key || all.has(key) || article.task_type !== "code2book_article") return;
       byTask.set(article, [key]);
+      entries.set(key, { chapter: index + 1, task: article });
       keys.push(key);
       all.add(key);
     }
@@ -113,6 +116,9 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       box.append(panel);
       const table = document.createElement("section");
       table.className = "book-branches";
+      const paths = document.createElement("section");
+      paths.className = "book-branches book-reading-paths";
+      paths.setAttribute("aria-label", "跨章连读");
       let loaded = false;
       const line = (parent: HTMLElement, text: string) => {
         const div = document.createElement("div");
@@ -122,11 +128,55 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       const load = async () => {
         if (loaded) return;
         loaded = true;
-        table.textContent = "正在读取固定版本源码…";
+        paths.textContent = table.textContent = "正在读取固定版本源码…";
         try {
           const data = await getTransport().request<BranchReport>("GET", "/api/books/" + id + "/branches");
-          if (data.articles.length !== all.size || data.articles.some(a => !all.has(a.key))) {
+          if (data.articles.length !== all.size || new Set(data.articles.map(a => a.key)).size !== all.size || data.articles.some(a => !all.has(a.key))) {
             throw Error("篇目已变化，请重新打开提案");
+          }
+          const pairs = new Map<string, { from: string; to: string; refs: Map<string, string | null> }>();
+          for (const { from, to, path, jump, label, guard } of data.paths ?? []) {
+            if (!entries.has(from) || !entries.has(to) || entries.get(from)!.chapter === entries.get(to)!.chapter
+              || !Number.isSafeInteger(jump) || jump < 1 || !Number.isSafeInteger(label) || label < 1) {
+              throw Error("连读篇目或源码行号无效");
+            }
+            const id = from + "/" + to;
+            const pair = pairs.get(id) ?? { from, to, refs: new Map<string, string | null>() };
+            pair.refs.set(path + " · 第 " + jump + " 行 → 第 " + label + " 行", guard ?? null);
+            pairs.set(id, pair);
+          }
+          paths.replaceChildren();
+          line(paths, pairs.size
+            ? "先看分支，再看处理结果。篇名概括整篇，展开源码可核对具体条件。下列 " + pairs.size + " 组均为函数内直接跳转，连读不改变写作依赖。"
+            : "未找到能从固定版本源码确认的跨章跳转。当前仅检查 C 函数内有明确返回语句的直接跳转。");
+          for (const { from, to, refs } of pairs.values()) {
+            const item = document.createElement("article");
+            const titles: string[] = [];
+            for (const key of [from, to]) {
+              const { chapter, task } = entries.get(key)!;
+              const title = task.title.replace(/^\[[^\]]+\] /, "");
+              titles.push(title);
+              const row = document.createElement("details");
+              const head = document.createElement("summary");
+              head.textContent = (key === from ? "分支所在篇" : "处理结果") + " · 第 " + chapter + " 章　" + title;
+              row.append(head);
+              const question = task.description?.split("\n")[1];
+              if (question) line(row, question);
+              row.append(pick([key], "选本篇", title));
+              item.append(row);
+            }
+            for (const [ref, guard] of refs) {
+              if (!guard) { line(item, ref); continue; }
+              const source = document.createElement("details");
+              const head = document.createElement("summary");
+              head.textContent = ref;
+              const code = document.createElement("code");
+              code.textContent = guard;
+              source.append(head, code);
+              item.append(source);
+            }
+            item.append(pick([from, to], "选这两篇", titles.join(" → ")));
+            paths.append(item);
           }
           table.replaceChildren();
           const pending = data.articles.filter(({ report: r }) =>
@@ -153,10 +203,10 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
           refresh();
         } catch (error) {
           loaded = false;
-          table.textContent = "检查失败，再点分支检查表可重试。" + String(error);
+          paths.textContent = table.textContent = "检查失败，重新点击当前标签可重试。" + String(error);
         }
       };
-      bookViews(box, tasks, this.add, { table, load });
+      bookViews(box, tasks, this.add, { table, paths, load });
       const start = async (scope: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;
