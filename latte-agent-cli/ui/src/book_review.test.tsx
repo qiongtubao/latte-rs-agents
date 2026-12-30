@@ -232,7 +232,8 @@ it("补证和重新打开均只提交当前主题，问题与答案可回看", a
   });
   const answer = "按编号查表得到实际字节数。";
   try {
-    for (const resolved of [false, true]) {
+    for (const mode of ["manual", "auto", "reopen"]) {
+      const resolved = mode === "reopen";
       const articles = ["a","b"].map(key => ({ title: "[" + key + "] x", task_type: "code2book_article",
         description: "@book-article x\n问题？\n阅读主题　如何计算大小？\n"
           + (resolved ? "已补证　如何换算？　" + answer : "待补证　如何换算？") }));
@@ -251,6 +252,10 @@ it("补证和重新打开均只提交当前主题，问题与答案可回看", a
         expect(box.querySelector(".reading-topic .answered")?.textContent).toContain(answer);
         box.querySelector<HTMLButtonElement>(".book-gaps article > button")!.click();
         expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --reopen-gap");
+      } else if (mode === "auto") {
+        box.querySelector<HTMLTextAreaElement>("textarea")!.value = "不要带入这段文字";
+        box.querySelector<HTMLButtonElement>(".gap-auto")!.click();
+        expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --auto-gap");
       } else {
         const input = box.querySelector<HTMLInputElement>(".gap-answer input")!;
         const button = box.querySelector<HTMLButtonElement>(".gap-answer button")!;

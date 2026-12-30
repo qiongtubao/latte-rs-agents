@@ -1,10 +1,13 @@
 //! Start a new proposal from a verified book, leaving the original run intact.
 use super::*;
+pub(crate) mod proposal;
 use crate::workflow::review::Ledger;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Iteration {
     book: String,
+    #[serde(default)]
+    pub(super) auto_gap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,7 +107,7 @@ fn edit_topic(
         if !ReadingTopic::valid_answer(text) {
             return Err("请提交 6 至 160 字的单行中文答案，不要重复问题".into());
         }
-    } else if command != "--reopen-gap" {
+    } else if !matches!(command, "--reopen-gap" | "--auto-gap") {
         return Err("缺少阅读主题或补证答案".into());
     }
     let mut group = None;
@@ -123,7 +126,8 @@ fn edit_topic(
                             if topic.gap.as_deref() == Some(q) {
                                 return Err("不能把待补证问题直接当作阅读主题".into());
                             }
-                        } else if topic.gap.is_none() || topic.answer.is_some() == answer.is_some()
+                        } else if topic.gap.is_none()
+                            || topic.answer.is_some() != (command == "--reopen-gap")
                         {
                             return Err(
                                 "问题状态不匹配，请重新打开提案。已补证的问题需先重新打开".into()
@@ -137,6 +141,9 @@ fn edit_topic(
         }
     }
     let (pi, ci, start) = group.ok_or("须选择同一阅读主题下的全部篇目，不能跨主题操作")?;
+    if command == "--auto-gap" {
+        return Ok(());
+    }
     for index in start..start + keys.len() {
         let topic = &mut seed["parts"][pi]["chapters"][ci]["articles"][index]["topic"];
         if let Some(q) = rename {
@@ -163,7 +170,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     }
     let topic = matches!(
         note.split_whitespace().next(),
-        Some("--topic" | "--resolve-gap" | "--reopen-gap")
+        Some("--topic" | "--resolve-gap" | "--reopen-gap" | "--auto-gap")
     );
     let (from, note) = if let Some(rest) = note.strip_prefix("--from ") {
         let (run, focus) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -213,6 +220,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
     let seed = encode(&seed)?;
     survey.iteration = Some(Iteration {
         book: id.into(),
+        auto_gap: note == "--auto-gap",
         recovery,
         topic_baseline,
         ledger: if targets.is_empty() {
@@ -221,7 +229,7 @@ pub(super) fn survey(cwd: &Path, request: &str) -> Result<String, String> {
             approval.ledger
         },
         targets,
-        note: if note.starts_with("--resolve-gap ") {
+        note: if note.starts_with("--resolve-gap ") || note == "--auto-gap" {
             "核对本主题的补证答案。材料不足或答案有误时必须 blocked，不要反向改写原实验来迁就答案。"
                 .into()
         } else if note == "--reopen-gap" {
@@ -427,7 +435,12 @@ fn topic_revision_preserves_group_boundaries_and_review_metadata() {
     let mut seed = draft.clone();
     let keys = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
     let resolve = "--resolve-gap 第一次查表得到编号，第二次用编号查到字节数。";
-    for bad in ["--resolve-gap", "--resolve-gap 不知道", "--resolve-gap 为什么需要编号？", "--reopen-gap"] {
+    for bad in [
+        "--resolve-gap",
+        "--resolve-gap 不知道",
+        "--resolve-gap 为什么需要编号？",
+        "--reopen-gap",
+    ] {
         assert!(edit_topic(&mut seed, &outline, &keys, bad).is_err());
     }
     assert!(edit_topic(&mut seed, &outline, &BTreeSet::from(["a".into()]), resolve).is_err());

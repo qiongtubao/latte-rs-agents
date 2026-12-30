@@ -1128,6 +1128,7 @@ pub(crate) struct ReviewRound {
     gap_lines: BTreeMap<String, BTreeSet<String>>,
     link_changes: BTreeMap<String, Value>,
     followups: BTreeMap<String, String>,
+    auto_gap: bool,
     review_focus: Option<(BTreeSet<String>, String)>,
     scope: ReviewScope,
     current: BTreeMap<String, Value>,
@@ -1327,6 +1328,7 @@ impl ReviewRound {
                 .flat_map(|r| &r.followups).filter(|(k, _)| ledger.approved(k))
                 .map(|(k,v)| (k.clone(),v.clone())).collect(),
             link_changes,
+            auto_gap: iteration.as_ref().is_some_and(|i| i.auto_gap),
             review_focus: iteration.map(|i| (i.targets, i.note)),
             scope,
             current: fields(&outline),
@@ -2238,6 +2240,14 @@ mod tests {
             "$supplemental":{"page-0":[{"code":["return table[n];", "return lookup[(n + 7)", "    >> 3];"]}]}
         });
         round.schedule_items(&text, &evidence.to_string()).unwrap();
+        round.auto_gap = true;
+        let mut vars = std::collections::HashMap::new();
+        round.prompt_vars(Path::new("."), &text, Some(&evidence.to_string()), &mut vars);
+        let prompt = round.item_prompt(&vars).unwrap();
+        assert!(prompt.contains("编号从哪来？") && prompt.contains("i = lookup(size);"));
+        assert!(!prompt.contains("可修改槽位") && !prompt.contains("foreign();"));
+        let revise = r#"{"decision":"revise","changes":[{"slot":"title","reason":"换个标题"}]}"#;
+        assert!(round.finish_item(revise, None).unwrap_err().contains("自动补证"));
         let pass = |reason| round.compile_decision(&json!({"decision":"pass","reason":reason}).to_string());
         for reason in ["已看过", "补证成立「lookup(size)」查表", "补证成立「foreign();」查表",
             "补证成立「// skip this」查表", "补证成立「i = lookup(size);」"] {

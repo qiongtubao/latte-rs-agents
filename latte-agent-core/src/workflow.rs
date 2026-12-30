@@ -16562,11 +16562,21 @@ async fn run_workflow_serial(
                     }
                 }
             }
+            let gap_proposal = if wf.name == "book_outline" && step.id == "draft"
+                && topic.trim().starts_with("--review ") && !vars.contains_key("outline_draft")
+                && topic.split_whitespace().nth(3) == Some("--auto-gap")
+            {
+                match crate::code2book::GapProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)) {
+                    Ok(Some(proposal)) => Some(Arc::new(proposal)),
+                    Ok(None) => return WfOutcome::step_failed(&step.id, "缺少待补证主题"),
+                    Err(e) => return WfOutcome::step_failed(&step.id, e),
+                }
+            } else { None };
             // Migration and proposal review seed only the initial draft. A rejected candidate
             // follows the usual scoped patch route, never the seed again.
             if wf.name == "book_outline" && step.id == "draft"
                 && (topic.trim().starts_with("--migrate ") || topic.trim().starts_with("--review "))
-                && !vars.contains_key("outline_draft")
+                && gap_proposal.is_none() && !vars.contains_key("outline_draft")
                 && step.output_key.as_deref() == Some("outline_draft")
             {
                 let Some(draft) = vars.get("survey")
@@ -17223,7 +17233,7 @@ async fn run_workflow_serial(
                 let mut step_vars = vars.clone();
                 step_vars.insert("step_id".into(), step.id.clone());
                 step_vars.insert("speaker".into(), speaker.clone());
-                let book_draft = wf.name == "book_outline" && step.id == "draft";
+                let book_draft = wf.name == "book_outline" && step.id == "draft" && gap_proposal.is_none();
                 let book_review = wf.name == "book_outline" && step.id == "review";
                 let prior_outline = vars.get("outline_draft");
                 let outline_review = if book_draft {
@@ -17410,7 +17420,9 @@ async fn run_workflow_serial(
                     step_vars.get("survey").and_then(|raw| crate::code2book::records::graph_planner(&ctx.cwd, raw))
                 } else { None };
                 let graph_bound = graph.is_some();
-                let (mut clean_prompt, numbered) = if let Some((prompt, decoder)) = graph {
+                let (mut clean_prompt, numbered) = if let Some(proposal) = &gap_proposal {
+                    (proposal.prompt.clone(), None)
+                } else if let Some((prompt, decoder)) = graph {
                     (prompt, Some(decoder))
                 } else {
                     let numbered = if planning {
@@ -17784,7 +17796,10 @@ async fn run_workflow_serial(
                     }
                     dispatch.prior_attempts = attempt;
                     dispatch.clock = clock.clone();
-                    if let Some(state) = &writing {
+                    if let Some(proposal) = gap_proposal.clone() {
+                        dispatch.unit_label = Some("根据固定引文起草基础问题答案。".into());
+                        dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
+                    } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
@@ -18637,6 +18652,22 @@ async fn run_workflow_serial(
                             }
                             Err(error) => return WfOutcome::speaker_failed(&step.id, &speaker, error),
                         }
+                    } else if let Some(proposal) = &gap_proposal {
+                        response = match proposal.apply(&response) {
+                            Ok(crate::code2book::GapResult::Draft(draft)) => draft,
+                            Ok(crate::code2book::GapResult::Unchanged(output)) => {
+                                // No candidate and no new approval. Return only the original
+                                // verified proposal ID so the parent can reopen its preview.
+                                save_progress!(ckpt.record_step("gap_pending", Some("outline_link"), &output));
+                                keyed.insert("outline_link".into(), output.clone());
+                                let _ = ctx.event_tx.send(ChatEvent::WorkflowTurn {
+                                    wf_id: wf_id.to_string(), step_id: step.id.clone(),
+                                    role_id: format!("workflow:{}", wf.name), content: output.clone(), round,
+                                });
+                                return WfOutcome::Ok(output, keyed);
+                            }
+                            Err(e) => return WfOutcome::speaker_failed(&step.id, &speaker, e),
+                        };
                     } else if book_draft {
                         if planning {
                             match draft_batches::advance(&mut details, &response, survey, &ctx.cwd).await {

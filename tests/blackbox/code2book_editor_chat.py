@@ -48,6 +48,12 @@ class Editor(Writer):
                     contrast=dict(condition="输入正三", observe="直接返回正三"))),
                 dict(key="lesson-3", coverage=dict(condition="调用备用函数并传入负三", observe="取反后得到正三")),
             ])
+        if "为初学者回答一个基础问题" in prompt:
+            assert "函数可以作为参数吗？" in prompt
+            assert "return -x;" in prompt and "return fallback(x);" in prompt
+            assert "int serve(" not in prompt
+            self.server.gap_requests += 1
+            return dict(missing="第二篇只展示取反，没有提供传递函数的代码。")
         if "审阅一篇编程书大纲" in prompt:
             assert "reader_context" in prompt and "读者起点" in prompt
             assert "阅读主题" in prompt
@@ -108,6 +114,16 @@ int serve(int x) { return route(x, &recover); }
     assert outline.count("待补证　函数可以作为参数吗？") == 1
     assert [a["topic"]["question"] for a in chapters[1]["articles"]] == ["负数为什么会变成正数？"] * 2
     assert [a["source"]["symbol"] for a in chapters[1]["articles"]] == ["route", "recover"]
+
+    server.gap_requests = 0
+    before = path.read_bytes()
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/code2book --review {path.parent.name} lesson-2,lesson-3 --auto-gap")
+    assert server.gap_requests == 1, result[-1800:]
+    assert f"plan-workflow:code2book_plan:{path.parent.name}-" in result, result[-1800:]
+    assert list((cwd / ".latte/code2book").glob("*/outline.json")) == [path]
+    assert path.read_bytes() == before
 
 
 if __name__ == "__main__":

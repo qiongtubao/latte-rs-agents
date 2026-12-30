@@ -73,7 +73,14 @@ export function renderGaps(view: HTMLElement, groups: ReturnType<typeof readingG
       };
       action.onclick = () => update(keys, "--resolve-gap " + input.value.trim());
       editor.append(head, hint, input, action);
-      item.append(focus(keys, gap), editor);
+      const auto = document.createElement("button");
+      auto.type = "button";
+      auto.className = "gap-auto";
+      auto.textContent = "自动补证并复审";
+      auto.onclick = () => update(keys, "--auto-gap");
+      const help = document.createElement("div");
+      help.textContent = "仅使用本主题的固定引文起草答案。独立复审通过后生成新提案，依据不足时保留原问题。";
+      item.append(focus(keys, gap), auto, help, editor);
     }
     for (const key of keys) {
       const a = byKey.get(key)!;

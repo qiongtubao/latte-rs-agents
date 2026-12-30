@@ -49,6 +49,7 @@ mod article_contract;
 mod impact;
 mod migration;
 mod iteration;
+pub(crate) use iteration::proposal::{GapProposal, GapResult};
 pub(crate) use migration::{migration_seed, Seed as MigrationSeed};
 pub(crate) use impact::book_impact;
 pub(crate) mod article_batches;
