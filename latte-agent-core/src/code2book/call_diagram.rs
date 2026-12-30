@@ -113,6 +113,28 @@ pub(super) fn entry_lesson(m: &Material) -> bool {
         && local_facts::forwarded_callback(m).is_some()
 }
 
+// These are representative return statements, not a map from every guard
+// to its destination. Keep the two citations beside the exact snippets.
+pub(super) fn cites_sample_return(m: &Material, text: &str) -> bool {
+    if !entry_lesson(m)
+        || m.callback_ctx
+            .as_ref()
+            .is_some_and(|c| !c.incoming.is_empty())
+    {
+        return false;
+    }
+    let Some(r) = drawable(m) else { return false };
+    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:第\s*([0-9]+)\s*行|\bL([0-9]+)\b)").unwrap()
+    });
+    LINE.captures_iter(text).any(|c| {
+        c.get(1)
+            .or_else(|| c.get(2))
+            .and_then(|v| v.as_str().parse::<usize>().ok())
+            .is_some_and(|n| n == r.direct || n == r.delegated)
+    })
+}
+
 pub(super) fn exercise(m: &Material) -> Option<(String, String)> {
     if !entry_lesson(m) {
         return None;
@@ -209,7 +231,7 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
     );
     let caption = escape(&caption);
     let source = format!(
-        "{} · 第 {} 行直接返回，第 {} 行通过函数指针调用。",
+        "{} · 各举一处返回语句。第 {} 行直接返回，第 {} 行通过函数指针调用。",
         r.path, r.direct, r.delegated
     );
     let _ = write!(
@@ -327,6 +349,9 @@ mod tests {
                 .unwrap(),
         );
         m.callback_routes.as_mut().unwrap().next = Some("later".into());
+        assert!(cites_sample_return(&m, "条件失败时在第 2 行转交"));
+        assert!(cites_sample_return(&m, "返回点 L4"));
+        assert!(!cites_sample_return(&m, "第 24 行和第 3 行"));
         let mut payload = json!(m);
         payload["callback_routes"] = json!(m.callback_routes);
         payload["local_facts"] = json!(m.local_facts);

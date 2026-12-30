@@ -1070,6 +1070,14 @@ impl Batch {
             if let Some(body) = &self.body {
                 let m = &self.material;
                 let mut facts = json!({"title":m.title,"question":m.question,"example":example});
+                facts["reading_goal"] = json!(reader::goal(&calculation_steps::diagram::brief(m)));
+                if call_diagram::entry_lesson(m) {
+                    if let Some((callee, value, callback)) = local_facts::forwarded_callback(m) {
+                        facts["opening_focus"] = json!(format!(
+                            "开场聚焦一个疑问，例如看到 &{callback} 是否意味着执行了它。区分两处调用。调用者把 {value} 传给 {}，是 {} 将 &{callback} 传给 {callee}。小结直接回答开场。", m.symbol, m.symbol
+                        ));
+                    }
+                }
                 if let Some(calls) = identifier_facts::framing_calls(m) {
                     facts["prerequisite_calls"] = calls;
                 }

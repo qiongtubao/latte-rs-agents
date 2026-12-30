@@ -84,6 +84,16 @@
 
 参考 [agent-skills 的独立质疑流程](https://github.com/addyosmani/agent-skills/blob/702dac3/skills/doubt-driven-development/SKILL.md)、[审查分级](https://github.com/addyosmani/agent-skills/blob/702dac3/skills/code-review-and-quality/SKILL.md) 和 [文档中的原因说明](https://github.com/addyosmani/agent-skills/blob/702dac3/skills/documentation-and-adrs/SKILL.md)。将其适配为可重放的工作流步骤，保留原有审核角色和证据校验。引擎不自动调用外部模型。
 
+## 检查读者能否把结论用到新情境
+
+[从阅读规则倒推源码写作](code2book-reading-review.html) 中的例子说明，能背出两个实参，仍可能把转交理解成分配失败。
+
+1. 大纲审读时把章目标拆成判断，找到本章承担每一项的篇目。只在看全相关目录时判断是否缺失。已导入的书需要单独复核，不自动改动。
+2. 写前按源码能支持的图解选择 `reading_goal`，作者看到目标。具体追问由程序在盲读时从相同材料推导，独立于作者自检和答案。
+3. 回调图只给出外层已经返回的观察，要求辨别是否一定用了回调。写入来源图只给出读取记录，要求辨别是否一定取自行号最大的候选写入。其他文章让读者自行改变输入或可见条件。
+4. 工作流日志的 `reader` 输出中，`transfer` 保存判断、新情境、理由、可用于验证的额外观察和正文引文。复审只接收筛选后的 `transfer_check`。引文必须来自盲读可见段落，自检题本身不算依据。
+5. `consistent` 仅说明判断与题设一致且引文存在。复审还要检查推理，不能依据选项直接发布。开放题交给复审判断。缺少记录、引文不符或判断冲突时，应先定位问题属于题目、读者还是正文，再决定是否修订。
+
 ## 让图和正文回答同一个问题
 
 以 C 入口将参数和函数地址交给另一个函数为例。先看调用方把什么传出去，再分开看接收方的两条返回路径。传入函数地址这个动作本身不会执行该函数。图中每条边要能回到固定版本的源码，不能用函数名猜测运行结果。
