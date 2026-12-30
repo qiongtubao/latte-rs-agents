@@ -509,6 +509,9 @@ fn opening_error(m: &Material, d: &Draft) -> Option<String> {
 
 // Use the same evidence checks for full paragraphs and sentence repairs.
 pub(super) fn prose_error(m: &Material, text: &str) -> Option<String> {
+    if let Some(issue) = points::retry_conflict(m, text) {
+        return Some(issue);
+    }
     if call_diagram::cites_sample_return(m, text) {
         return Some("图下两处返回语句仅为举例，不能由它们推断各个条件落在哪行。请去掉示例行号，只解释直接返回或先调用备用函数再返回。具体分支留给后文。".into());
     }

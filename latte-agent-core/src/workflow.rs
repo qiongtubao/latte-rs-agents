@@ -3641,6 +3641,12 @@ impl WorkflowDef {
         step: &WorkflowStepDef,
         vars: &std::collections::HashMap<String, String>,
     ) -> String {
+        if self.name == crate::code2book::ARTICLE_WORKFLOW
+            && step.output_key.as_deref() == Some("point_attempt")
+        {
+            let input = crate::code2book::points::inputs(vars).unwrap_or_default();
+            return render_workflow_template(step.task_text(), vars, Some(("point_inputs", &input)));
+        }
         render_workflow_template(step.task_text(), vars, None)
     }
 

@@ -212,7 +212,12 @@ mod tests {
             "../../../../config/workflows/code2book_write_article.toml"
         ))
         .unwrap();
-        let policy = article_policy_steps(&wf);
+        let policy = article_policy_steps(&wf, true);
+        let without_points = article_policy_steps(&wf, false);
+        let mut legacy = wf.clone();
+        legacy.steps.retain(|step| step.id != "points");
+        assert_eq!(without_points, article_policy_steps(&legacy, false));
+        assert_ne!(policy, without_points);
         let step = wf.steps.iter().find(|step| step.id == "compare").unwrap();
         assert!(!step.is_enabled("--force book/ch/article", "").0);
         assert!(
@@ -234,7 +239,7 @@ mod tests {
             .unwrap()
             .task
             .push_str(" extra obligation");
-        assert_ne!(policy, article_policy_steps(&wf));
+        assert_ne!(policy, article_policy_steps(&wf, true));
     }
 
     #[test]

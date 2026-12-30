@@ -1,6 +1,7 @@
 //! Only draw paths backed by the pinned call, its formal parameter and
 //! actual return statements. The graph describes alternatives, not a trace.
 use super::*;
+pub(crate) mod points;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Routes {

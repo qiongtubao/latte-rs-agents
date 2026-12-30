@@ -17,6 +17,7 @@ mod address;
 mod board_context;
 mod callback;
 mod call_diagram;
+pub(crate) use call_diagram::points;
 pub(crate) mod reader;
 pub use board_context::board_book_context;
 pub(crate) mod polish;
@@ -7182,8 +7183,13 @@ fn prepare_article(
 
 // A comparison controls an optional replacement. It cannot change the
 // evidence that qualifies existing text for reuse and scoped review.
-fn article_policy_steps(workflow: &crate::workflow::WorkflowDef) -> String {
+fn article_policy_steps(workflow: &crate::workflow::WorkflowDef, has_points: bool) -> String {
     let steps: Vec<_> = workflow.steps.iter().filter(|s| {
+        // An inapplicable conditional pass must not expire unrelated approvals.
+        if !has_points && s.id == "points" && s.output_key.as_deref() == Some("point_attempt")
+            && s.when_any == [r#""packet_id":"#] {
+            return false;
+        }
         !(s.id == "compare" && s.output_key.as_deref() == Some("polish_comparison")
             && (s.when_any == ["--polish"] || s.when_any == [r#""pair_id":"#]))
     }).collect();
@@ -7330,6 +7336,10 @@ fn prepare_with_upstream(
     let diagram = calculation_steps::diagram::brief(&material);
     facts.insert("reading_goal", json!(reader::goal(&diagram)));
     facts.insert("diagram_plan", diagram);
+    if let Some(plan) = points::plan(&material) {
+        facts.insert("point_plan", plan);
+        facts.insert("point_instruction", json!("有 point_plan 时只完成本批字段对应的知识点，按 test 核对 evidence，不把审核问题、编号和源码行号写进正文。示例推演交代实参，讲解说明调用时机，预期结果说明返回关系，不要在每段重复所有步骤。"));
+    }
     let legacy = selected.and_then(legacy_check);
     let contract = article_contract::ArticleContract::new(
         &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
@@ -7338,7 +7348,7 @@ fn prepare_with_upstream(
     if !material.comment_only_lines.is_empty() {
         facts.insert("comment_only_lines", json!(material.comment_only_lines));
     }
-    let steps = article_policy_steps(workflow);
+    let steps = article_policy_steps(workflow, facts.contains_key("point_plan"));
     let policy = ARTICLE_RULES.full_policy(&steps, &facts)?;
     let inputs = publication::input_digest(id, article, &material, &policy, &dependencies)?;
     let mut payload = json!(material);
@@ -7781,6 +7791,9 @@ pub(crate) async fn execute(
                 .transpose()?;
             let signatures = blocks.get_or_insert_with(|| json!({}));
             signatures["evidence"] = policy.evidence();
+            if let Some(checks) = vars.get("point_attempt").and_then(|raw| points::checked(&material, &draft, raw)) {
+                signatures["point_checks"] = checks;
+            }
             if !reviewed.is_empty() {
                 signatures["review_sources"] = json!(reviewed);
             }

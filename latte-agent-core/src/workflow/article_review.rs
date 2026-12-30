@@ -35,8 +35,11 @@ pub(super) fn reader_context(
         prompt.push_str(&format!("\n文章片段：{page}"));
         return Ok(None);
     }
-    Ok(attempt.and_then(|s| crate::code2book::reader::handoff(&page, s))
-        .map(|report| format!("\n{report}")))
+    let reports: Vec<_> = [
+        attempt.and_then(|s| crate::code2book::reader::handoff(&page, s)),
+        crate::code2book::points::handoff(vars),
+    ].into_iter().flatten().collect();
+    Ok((!reports.is_empty()).then(|| format!("\n{}", reports.join("\n"))))
 }
 
 pub(super) fn binding(
@@ -61,6 +64,9 @@ pub(super) fn binding(
     }
     if let Some(attempt) = vars.get("reader_attempt") {
         hash.update(&nested_input_digest("reader-graph-v2", attempt));
+    }
+    if let Some(attempt) = vars.get("point_attempt").filter(|s| !s.is_empty()) {
+        hash.update(&nested_input_digest("article-points-v1", attempt));
     }
     hash.finish().as_ref().to_vec()
 }
