@@ -172,6 +172,7 @@ fn review_input(
     saved: &Book,
     article: &str,
     focus: &str,
+    hits: &[latte_agent_mem::Hit],
 ) -> Result<(Value, String, Value, String), String> {
     let a = outline_articles(&saved.outline)
         .find(|a| a.key == article)
@@ -246,7 +247,7 @@ fn review_input(
             if refs.len() > 1 {
                 input["chapter"] = refs.remove("chapter").unwrap_or_default();
             }
-            for (id, text) in super::recall::earlier(project, book_id, &saved.outline, a) {
+            for (id, text) in super::recall::earlier(project, book_id, &saved.outline, a, hits) {
                 refs.insert(id, json!(text));
             }
             input["from"] = json!(reader.from);
@@ -297,7 +298,13 @@ pub async fn focused_trial(
     let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_owned());
     let saved = snapshot(&project, book)?;
-    let (input, prompt, evidence, origin) = review_input(&project, book, &saved, article, focus)?;
+    let (hits, memory) = if focus == "bridge" {
+        super::recall::lookup(&project, book, &saved, article).await?
+    } else {
+        (vec![], Value::Null)
+    };
+    let (input, prompt, evidence, origin) =
+        review_input(&project, book, &saved, article, focus, &hits)?;
     let (role_id, role_name) = super::routing::perspective(focus);
     let model = resolver
         .resolve_id_or_name(model_id)
@@ -351,7 +358,7 @@ pub async fn focused_trial(
         verify_steps(&evidence, &mut verdict);
     }
     Ok(
-        json!({"recall":evidence["evidence"].as_object().into_iter().flatten().filter(|(k,_)|k.starts_with("earlier-")).collect::<BTreeMap<_,_>>(),"role":role_id,"origin":origin,"focus":focus,"book":book,"key":article,"model":name,"provider":provider,"card":input,"verdict":verdict}),
+        json!({"memory":memory,"recall":evidence["evidence"].as_object().into_iter().flatten().filter(|(k,_)|k.starts_with("earlier-")).collect::<BTreeMap<_,_>>(),"role":role_id,"origin":origin,"focus":focus,"book":book,"key":article,"model":name,"provider":provider,"card":input,"verdict":verdict}),
     )
 }
 

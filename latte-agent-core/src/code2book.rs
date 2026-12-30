@@ -53,6 +53,7 @@ pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
 mod recall;
+pub use recall::{index_memory, preview_memory};
 mod manuscript;
 pub use manuscript::{manuscript, Revision as ManuscriptRevision};
 mod routing;

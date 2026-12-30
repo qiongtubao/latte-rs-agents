@@ -223,3 +223,28 @@ python3 scripts/code2book-point-report.py "$journal" "$receipt" > /tmp/point-rev
 ```
 
 日志在项目的 `.latte/workflow-runs/`，验收记录在 `.latte/code2book/<书ID>/published/<章ID>/<文章ID>.json`。重写未被采用时，新稿日志与旧稿验收记录不匹配，生成器会停止。
+
+## 可选的学习衔接记忆
+
+构建需要同级目录 latte-rs-agent-mem，运行默认沿用本书前文检索。要启用持久索引，按该库 README 准备独立的 TOML 文件。例如仅在本机保存小规模书稿时可用以下配置，父目录需已存在。
+
+```toml
+[backend]
+type = "sqlite"
+path = "/home/me/.config/latte/books.sqlite"
+```
+
+启动 Chat 或 UI 服务的进程需设置 LATTE_AGENT_MEMORY_CONFIG，值为受信任配置的绝对路径。不要指向不受信任的项目文件。启用 HTTP 后端后，衔接试读和召回预览会把当前标题、问题与学习目标发给服务。其他审核角色不检索记忆。
+
+在 Chat 里用实际大纲 ID 和篇目 key 替换以下占位符。
+
+```text
+/book-read <id> index
+/book-read <id> recall <key>
+/book-read <id> <key> <试读模型ID> bridge
+```
+
+- index 是显式写入。每篇提交标题及核验过的正文小结，缺失时标注为未核实的大纲目标。返回 provider、namespace、条数及写入回执。Graphiti 的 queued 仅代表已入队，重复执行可能写入重复事件。
+- recall 预览与 bridge 相同的前文证据，不调用试读模型。memory.hits 是后端原始命中数。最多三条本地前文进入 recall，跳过上篇、显式前置、本篇与后文。前置和上篇由 bridge 单独提供。后端内容仅影响排序，模型无法引用服务返回的任意文本。
+- memory.status 为 local 表示未启用，ok 表示检索完成，fallback 表示出错后回到原本的本地检索。写入失败会报告错误。
+- 项目根目录、大纲 ID、源码版本和目录内容共同决定隔离范围。修改目录后要重新索引，更新正文后也可手动刷新。外部 Agent 需要查看同一本书时，将 latte-memory 的项目参数设为该项目根目录，命名空间设为 index 返回的 namespace，建议只读。日常对话另用 agent 空间。

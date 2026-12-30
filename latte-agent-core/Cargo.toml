@@ -10,6 +10,7 @@ name = "latte_agent_core"
 path = "src/lib.rs"
 
 [dependencies]
+latte-agent-mem = { package = "latte-rs-agent-mem", path = "../../latte-rs-agent-mem" }
 latte-doc-core = { path = "../../latte-rs-doc-graph/doc-core", features = ["tokio"] }
 latte-ai = { workspace = true }
 latte-router = { path = "../../latte-rs-model-router/latte-router" }

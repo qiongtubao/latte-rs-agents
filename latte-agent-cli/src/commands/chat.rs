@@ -898,6 +898,15 @@ impl ChatSession {
         match cmd {
             "/exit" | "/quit" => return Ok(true),
             "/book-read" => {
+                let memory = match rest.as_slice() {
+                    [book, "index"] => Some(latte_agent_core::code2book::index_memory(&self.goal_cwd, book).await),
+                    [book, "recall", key] => Some(latte_agent_core::code2book::preview_memory(&self.goal_cwd, book, key).await),
+                    _ => None,
+                };
+                if let Some(result) = memory {
+                    ui_println!("{}", result.map_err(anyhow::Error::msg)?);
+                    return Ok(false);
+                }
                 if let [book, "plan"] = rest.as_slice() {
                     let plan = latte_agent_core::code2book::reading_plan(&self.goal_cwd, book)
                         .map_err(anyhow::Error::msg)?;
@@ -3485,6 +3494,8 @@ fn print_help() {
          /code2book [topic]    Generate a reviewed outline and propose book tasks (default: whole project)\n\
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
+         /book-read <id> index   Send lesson summaries to the configured memory backend\n\
+         /book-read <id> recall <key>   Preview bridge evidence without model calls\n\
          /book-read <id> plan    Preview automatic checks without model calls\n\
          /book-read <id> <key> <model> [auto|general|actor|terms|scope|spoiler|analogy|facts|bridge]\n\
          /book-plan <id>       Propose board tasks for a reviewed outline\n\
