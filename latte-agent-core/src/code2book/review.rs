@@ -2249,7 +2249,11 @@ mod tests {
         let revise = r#"{"decision":"revise","changes":[{"slot":"title","reason":"换个标题"}]}"#;
         assert!(round.finish_item(revise, None).unwrap_err().contains("自动补证"));
         let pass = |reason| round.compile_decision(&json!({"decision":"pass","reason":reason}).to_string());
-        for reason in ["已看过", "补证成立「lookup(size)」查表", "补证成立「foreign();」查表",
+        assert!(!prompt.contains("如何选择？"));
+        assert!(prompt.contains("补证成立「#N」"));
+        let receipt = round.finish_item(r#"{"decision":"pass","reason":"补证成立「#1」折算为步数。"}"#, None).unwrap();
+        assert!(receipt.contains("return lookup[(n + 7)") && !receipt.contains("「#1」"));
+        for reason in ["补证成立「#0」查表","补证成立「#999」查表","补证成立「#1」","已看过", "补证成立「lookup(size)」查表", "补证成立「foreign();」查表",
             "补证成立「// skip this」查表", "补证成立「i = lookup(size);」"] {
             assert!(pass(reason).is_err(), "{reason}");
         }
