@@ -69,6 +69,7 @@ fn local_note(m: &Material, line: usize) -> Option<String> {
 mod refresh;
 pub(super) use refresh::RetiredLines;
 mod windows;
+mod point_writing;
 
 const NOTE_BATCH: usize = 8;
 
@@ -385,6 +386,7 @@ pub(crate) struct Batch {
     note_repair: Option<Arc<Draft>>,
     notes: BTreeMap<usize, String>,
     note_retry: BTreeMap<usize, String>,
+    arguments: Option<point_writing::Arguments>,
     example: Option<Example>,
     upstream: Option<Value>,
     body: Option<Body>,
@@ -822,6 +824,7 @@ impl Batch {
             note_repair: None,
             notes,
             note_retry: BTreeMap::new(),
+            arguments: None,
             example: None,
             upstream: upstream(&payload).cloned(),
             body: None,
@@ -1030,6 +1033,9 @@ impl Batch {
     pub(crate) fn instruction(&self) -> String {
         if let Some(draft) = &self.triage {
             return callback::triage_prompt(&self.material, draft, &self.questions);
+        }
+        if let Some(task) = self.point_task() {
+            return task;
         }
         let mut instruction = String::new();
         if let Some((callee, value, callback)) = local_facts::forwarded_callback(&self.material) {
@@ -1272,6 +1278,9 @@ impl Batch {
     }
 
     fn accept_content(&self, raw: &str) -> Result<Output, Rejection> {
+        if self.writing_point() && self.example.is_none() {
+            return self.accept_point(raw);
+        }
         if let Some(example) = &self.example {
             let prose: Prose = if let Some(repair) = &self.sentence {
                 let replacement: Replacement = decode(raw)?;
@@ -1326,7 +1335,7 @@ impl Batch {
                     self_check: body.self_check.clone(),
                     answer: body.answer.clone(),
                 }
-            } else if self.upstream.is_some() {
+            } else if self.upstream.is_some() || self.writing_point() {
                 return self.finish_body(decode(raw)?);
             } else {
                 let prose: Prose = decode(raw)?;

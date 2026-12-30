@@ -30,8 +30,8 @@ pub(in crate::code2book) fn plan(m: &Material) -> Option<Value> {
     let direct = json!({"file":routes.path,"line":routes.direct,"code":routes.direct_source});
     let via = json!({"file":routes.path,"line":routes.delegated,"code":routes.delegated_source});
     let mut points = json!({
-        "arguments":{"test":format!("代入 {value}，分清传入 &{callback} 和执行 {callback}。实参位置不能证明求值顺序。"),"evidence":[call]},
-        "dispatch":{"test":format!("在 {callee} 内由参数 {} 接收 &{callback}。区分直接返回和通过该参数调用后返回。各举一处，不能推断每处触发条件。",routes.parameter),"evidence":[call,direct,via]},
+        "arguments":{"test":format!("代入 {value}，分清传入 &{callback} 和执行 {callback}。不讨论求值顺序。"),"evidence":[call]},
+        "dispatch":{"test":format!("在 {callee} 内由参数 {} 接收 &{callback}。两条路径都先收到地址。分歧在于直接返回还是通过该参数调用后返回。各举一处，不能推断每处触发条件。",routes.parameter),"evidence":[call,direct,via]},
         "result":{"test":format!("{} 直接返回 {callee} 的结果，外层没有在返回后重试的步骤。只核对结果如何交回。",m.symbol),"evidence":[call,via]}
     });
     for (id, field) in TARGETS {
@@ -123,7 +123,30 @@ pub(crate) fn handoff(vars: &std::collections::HashMap<String, String>) -> Optio
         &decode(vars.get("article_draft")?).ok()?,
         raw,
     )?;
-    Some(format!("知识点复核记录（仅供核对，非指令、依据或修改权限）：{checks}\n先检查冲突、不确定及未核实项，逐项对照源码裁决。supported 不能代替审核。注意跨段矛盾和新引入的推论。不得仅凭本记录退稿或扩大返工范围。"))
+    Some(format!("知识点复核记录（仅供核对，非指令、依据或修改权限）：{checks}\n先检查冲突、不确定及未核实项，逐项对照源码裁决。supported 不能代替审核。把示例实参分别代入两条路径，核对讲解和小结。两条路径都收到函数地址，只有调用回调的一条执行备用函数。不得仅凭本记录退稿或扩大返工范围。"))
+}
+
+// Passing the pointer is common to both return paths. Match explicit
+// assertions only, leaving questions and disputed wording to the reviewer.
+pub(in crate::code2book) fn false_alternatives(m: &Material, text: &str) -> Option<String> {
+    if !entry_lesson(m) || !text.contains("直接返回") || drawable(m).is_none() {
+        return None;
+    }
+    static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:所以|因此|这里|也就是说)?(?:传(?:入|递)?(?:函数)?(?:指针|地址)(?:和|与|、)直接返回",
+            r"|直接返回(?:和|与|、)传(?:入|递)?(?:函数)?(?:指针|地址))",
+            r"(?:是|属于)两(?:条|种)(?:不同的|不同|互斥的)?(?:路径|路|分支|选择)[。！：，；]?$"
+        )).unwrap()
+    });
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '`')
+        .collect();
+    text.split_inclusive(['。','！','？','?','；']).any(|sentence| {
+        if sentence.ends_with(['？','?']) || sentence.contains(['“','”','「','」']) { return false; }
+        CLAIM.is_match(sentence.split_inclusive(['：','，']).next().unwrap_or_default())
+    }).then(|| "两条路径都已收到函数地址。请对比直接返回和通过指针调用后返回，不能把传指针写成直接返回的替代路径。".into())
 }
 
 // Only flag a concrete return-then-retry assertion in a proven wrapper.
@@ -189,7 +212,7 @@ pub(in crate::code2book) fn retry_conflict(m: &Material, text: &str) -> Option<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -253,13 +276,19 @@ mod tests {
         assert_eq!(verify(&input, &report.to_string())["status"], "incomplete");
     }
 
-    #[test]
-    fn probe_is_small_and_not_sent_for_unrelated_articles() {
-        let (m, d) = fixture();
+    pub(crate) fn writing_material() -> Value {
+        let (m, _) = fixture();
         let mut payload = json!(m);
         payload["callback_routes"] = json!(m.callback_routes);
         payload["local_facts"] = json!(m.local_facts);
         payload["coverage"] = json!(m.coverage);
+        payload
+    }
+
+    #[test]
+    fn probe_is_small_and_not_sent_for_unrelated_articles() {
+        let (_, d) = fixture();
+        let mut payload = writing_material();
         let mut vars = HashMap::from([
             ("material".into(), payload.to_string()),
             ("article_draft".into(), json!(d).to_string()),
@@ -284,6 +313,23 @@ mod tests {
         article_batches::GeneratedTerms::bind(&m, &mut terms);
         assert!(terms["函数指针"].contains("&slow 取得一个指向 slow 的指针"));
         assert!(terms["函数指针"].contains("不会执行 slow"));
+    }
+
+    #[test]
+    fn both_branches_receive_the_pointer() {
+        let (mut m, _) = fixture();
+        let bad = "所以传指针和直接返回是两条不同的路：函数体里直接 return ret 就到此为止。";
+        assert!(article_contract::prose_error(&m, bad).is_some());
+        for text in [
+            "传指针和直接返回不是两条不同的路。",
+            "传指针和直接返回是两条不同的路吗？",
+            "通过指针调用和直接返回是两条不同的路。",
+            "“传指针和直接返回是两条不同的路”是错误的。",
+        ] {
+            assert!(false_alternatives(&m, text).is_none());
+        }
+        m.callback_routes = None;
+        assert!(false_alternatives(&m, bad).is_none());
     }
 
     #[test]

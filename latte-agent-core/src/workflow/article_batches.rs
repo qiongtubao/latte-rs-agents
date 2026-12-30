@@ -230,7 +230,7 @@ impl Writing {
         speaker: &str,
     ) -> String {
         let instruction = self.batch.instruction();
-        let prompt = if self.batch.notes_only() || self.batch.framing_only() {
+        let prompt = if self.batch.notes_only() || self.batch.framing_only() || self.batch.writing_point() {
             instruction
         } else {
             interpolate_workflow(step.task_text(), |key| match key {
@@ -306,6 +306,42 @@ task = "材料 {{material}} 批次 {{article_batch}}"
 
     fn notes(lines: impl IntoIterator<Item = usize>) -> String {
         json!({"notes":lines.into_iter().map(|line|json!({"line":line,"text":"释放当前对象"})).collect::<Vec<_>>()}).to_string()
+    }
+
+    #[test]
+    fn point_checkpoints_only_reopen_the_unfinished_claim() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let mut material = crate::code2book::points::tests::writing_material();
+        material["enclosing_signature"] = json!({"line":41, "declaration":"alloc(size_t size)"});
+        let vars = HashMap::from([("material".into(), material.to_string())]);
+        let start = |saved: &[BatchReceipt]| Writing::start(step, &vars, "writer", saved).unwrap();
+        let (mut writing, prompt) = start(&[]);
+        assert!(prompt.contains("只写 arguments") && !prompt.contains("return fn_ptr"), "{prompt}");
+        assert!(prompt.contains("alloc(size_t size)") && prompt.contains("接收该地址的是 dispatch"));
+        let args = json!({"example_input":"调用 alloc(64) 请求分配。",
+            "example_reason":"实参是 size 的值 64 和函数 slow 的地址，取地址不会执行 slow。"});
+        let mut bad = args.clone();
+        bad["example_reason"] = json!("先求 size 再取 &slow。");
+        assert!(writing.advance(&bad.to_string(), step, &vars, "writer").is_err());
+        let Progress::Continue(0, first, result_prompt) =
+            writing.advance(&args.to_string(), step, &vars, "writer").unwrap()
+        else { panic!() };
+        assert!(result_prompt.contains("只写 result") && !result_prompt.contains("return ret;"));
+        let (mut resumed, prompt) = start(std::slice::from_ref(&first));
+        assert_eq!(prompt, result_prompt);
+        let mut result = json!({"example_result":"若 dispatch 返回 NULL，随后再调用 slow。"});
+        assert!(resumed.advance(&result.to_string(), step, &vars, "writer").is_err());
+        result["example_result"] = json!("alloc 原样交回 dispatch 返回的结果。");
+        let mut extra = result.clone();
+        extra["example_input"] = json!("另一个调用");
+        assert!(resumed.advance(&extra.to_string(), step, &vars, "writer").is_err());
+        let Progress::Continue(1, second, body) =
+            resumed.advance(&result.to_string(), step, &vars, "writer").unwrap()
+        else { panic!() };
+        assert!(body.contains("只写 dispatch") && body.contains("return ret;"));
+        assert!(body.contains(args["example_reason"].as_str().unwrap()));
+        assert_eq!(start(&[first, second]).1, body);
     }
 
     #[test]
