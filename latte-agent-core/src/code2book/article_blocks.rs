@@ -321,7 +321,9 @@ pub(super) fn verify(md: &str, m: &Material, d: &Draft) -> Result<(), String> {
             return Err("开场调用语句与固定源码不符".into());
         }
     }
-    if !m.calculation_steps.is_empty() || m.callback_routes.is_some() {
+    if !m.calculation_steps.is_empty() || m.callback_routes.is_some()
+        || callback::continuation::decision::chart(m).is_some()
+    {
         let mut expected = String::new();
         calculation_steps::render(m, &mut expected, &mut String::new());
         if !md.contains(&expected) {

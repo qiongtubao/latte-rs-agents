@@ -7,6 +7,7 @@ use super::*;
 pub(super) fn goal(diagram: &Value) -> &'static str {
     match diagram["kind"].as_str() {
         Some("callback_returns") => "读者能区分传入地址、执行回调、返回结果。对照直接交回结果、先调用备用函数再交回它的结果。没有返回后重试这一步。不要把调用备用函数当作失败的证据。图下行号各举一例，不在正文推测各处触发条件或各分支能返回哪些特殊值。不给定分支条件时不替读者选路。避免把参数赋值写成带名字的调用。",
+        Some("guard_exits") => "读者能定位两处返回，说明短路跳过了哪次判断，以及何时只能断定继续执行。",
         Some("value_origins") => "读者能从一次执行中找出读取前最后生效的写入，区分候选与实际来源。",
         _ => "读者能换一种说法解释结论，变动一个前提后说清什么仍成立、什么需要额外证据。",
     }
@@ -19,6 +20,8 @@ fn probe(m: &Material) -> Value {
             let (_, _, cb) = local_facts::forwarded_callback(m).unwrap();
             json!({"kind":"routes","question":format!("两次只记录到 {} 已把结果交回调用方，没记返回值和中间步骤。有人断言两次都执行了 {cb}。这个断言必然成立、必然不成立，还是无法确定？举出与记录相容的具体执行情况，说明还要记录什么才能判定。",m.symbol)})
         }
+        Some("guard_exits") => json!({"kind":"guards","question":format!(
+            "只记录到第 {} 行执行了返回。有人断言一定检查过 {} 是否为空。能否确定？给出不同情况，并指出还需记录什么。",diagram["guards"]["second_exit"],diagram["guards"]["pointer"].as_str().unwrap())}),
         Some("value_origins") => json!({"kind":"origins","question":format!(
             "只记录到第 {} 行读取 {}，没记录此前的写入。有人断言实际来源一定是图中行号最大的写入。只根据图中候选关系能否判定？说明还要记录什么。",diagram["read"],diagram["variable"].as_str().unwrap())}),
         _ => {
@@ -110,7 +113,10 @@ fn excerpt(m: &Material, d: &Draft) -> Value {
     let mut md = String::new();
     calculation_steps::diagram::render(m, &mut md, &mut String::new());
     if let Some((_, tail)) = md.split_once("```mermaid\n") {
-        if let Some((chart, _)) = tail.split_once("\n```") {
+        if let Some((chart, caption)) = tail.split_once("\n```") {
+            if page["probe"]["kind"] == "guards" {
+                page["decision_table"] = json!(caption.trim());
+            }
             page["diagram"] = json!(chart
                 .lines()
                 .map(str::trim)

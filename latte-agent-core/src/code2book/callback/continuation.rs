@@ -1,6 +1,7 @@
 //! Recover the facts available immediately after an OR guard returns early.
 //! No assertion about downstream success follows from reaching that point.
 use super::*;
+pub(in crate::code2book) mod decision;
 
 struct Bound<'a> {
     guard: usize,

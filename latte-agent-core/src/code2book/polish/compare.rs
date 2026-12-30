@@ -93,6 +93,15 @@ fn reading(m: &Material, d: &Draft) -> String {
             let _ = writeln!(text, "{}", p.text);
         }
     }
+    // Give both versions the same reader-visible branch table. A short
+    // example can rely on the other cases being covered by the table.
+    if let Some(chart) = callback::continuation::decision::chart(m) {
+        let mut diagram = String::new();
+        chart.render(&mut diagram, &mut String::new());
+        if let Some((_, table)) = diagram.rsplit_once("```") {
+            text.push_str(table);
+        }
+    }
     for (line, note) in &d.notes {
         let _ = writeln!(text, "L{line} {note}");
     }

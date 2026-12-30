@@ -26,7 +26,7 @@ fn predicate(raw: &str, node: tree_sitter::Node<'_>) -> Option<String> {
 
 // Restrict generation to a conjunction of two boolean calls. The second
 // call is negated and may carry an explicit unlikely hint.
-fn conjunction(raw: &str, test: tree_sitter::Node<'_>) -> Option<(String, String)> {
+pub(super) fn conjunction(raw: &str, test: tree_sitter::Node<'_>) -> Option<(String, String)> {
     if test.kind() != "binary_expression"
         || &raw[test.child_by_field_name("operator")?.byte_range()] != "&&"
     {
@@ -161,7 +161,11 @@ pub(in crate::code2book) fn opening(m: &Material) -> Option<String> {
         return None;
     };
     let proof = derive(m, f)?;
-    Some(format!("{}{}", f.question, proof.answer))
+    let mut opening = format!("{}{}", f.question, proof.answer);
+    if let Some(chart) = continuation::decision::chart(m) {
+        opening.push_str(&chart.continuation());
+    }
+    Some(opening)
 }
 
 // Pair a same-block guard with its immediately following single return.
@@ -201,6 +205,13 @@ pub(in crate::code2book) fn exits(m: &Material) -> Vec<(usize, String)> {
 pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String> {
     if let Some((_, fact)) = continuation::correction(m, text) {
         return Some(fact);
+    }
+    if text.contains("短路") || text.contains("形参") {
+        if let Some(chart) = continuation::decision::chart(m) {
+            if let Some(issue) = chart.prose_error(text) {
+                return Some(issue);
+            }
+        }
     }
     if !text.contains("返回") {
         return None;

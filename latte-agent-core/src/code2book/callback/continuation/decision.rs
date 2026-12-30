@@ -1,0 +1,351 @@
+//! Two adjacent callback guards, separated by exactly one pointer lookup.
+//! Decline to join isolated return facts across any other instructions.
+use super::*;
+
+#[derive(Serialize)]
+pub(in crate::code2book) struct Chart<'a> {
+    first_exit: usize,
+    left: String,
+    negated: String,
+    lookup_line: usize,
+    lookup: &'a str,
+    second_exit: usize,
+    value: &'a str,
+    limit: &'a str,
+    pointer: &'a str,
+    call: String,
+}
+
+pub(in crate::code2book) fn chart(m: &Material) -> Option<Chart<'_>> {
+    let b = bound(m)?;
+    let proof = guard::proofs(m).into_iter().find(|p| p.exit < b.guard)?;
+    let raw = &m.code[proof.guard - m.start_line..=proof.exit + 1 - m.start_line].join("\n");
+    let tree = return_facts::parse_c(raw)?;
+    let test = tree
+        .root_node()
+        .named_child(0)?
+        .child_by_field_name("condition")?;
+    let (left, negated) = guard::conjunction(raw, test.named_child(0)?)?;
+    let mut gap = (proof.exit + 2..b.guard).filter(|n| !m.code[n - m.start_line].trim().is_empty());
+    let lookup_line = gap.next()?;
+    if gap.next().is_some() {
+        return None;
+    }
+    static LOOKUP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^\s*[A-Za-z_]\w*\s*\*\s*([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*\((?:false|true)?\));\s*$",
+        )
+        .unwrap()
+    });
+    let c = LOOKUP.captures(&m.code[lookup_line - m.start_line])?;
+    if c.get(1)?.as_str() != b.pointer {
+        return None;
+    }
+    let lookup = c.get(2)?.as_str();
+    let call = proof
+        .statement
+        .strip_prefix("return ")?
+        .strip_suffix(';')?
+        .trim();
+    let (name, arg) = call.split_once('(')?;
+    if !identifier(name)
+        || arg.strip_suffix(')')? != b.value
+        || [name, b.value, b.limit, b.pointer, lookup, &left, &negated]
+            .iter()
+            .any(|s| !s.is_ascii() || s.len() > 24)
+    {
+        return None;
+    }
+    Some(Chart {
+        first_exit: proof.exit,
+        left,
+        negated,
+        lookup_line,
+        lookup,
+        second_exit: b.guard + 1,
+        value: b.value,
+        limit: b.limit,
+        pointer: b.pointer,
+        call: call.into(),
+    })
+}
+
+impl Chart<'_> {
+    pub(in crate::code2book) fn continuation(&self) -> String {
+        let Self {
+            first_exit,
+            left,
+            negated,
+            lookup_line,
+            lookup,
+            second_exit,
+            value,
+            limit,
+            pointer,
+            call,
+        } = self;
+        format!("反过来，若 {left} 为假，&& 会跳过 {negated}。若两者都为真，取反后右边为假。这两种情况都不会在第 {first_exit} 行返回。第 {lookup_line} 行先调用 {lookup}，把结果存入局部变量 {pointer}。第 {} 行的两个条件用 || 连接，只需一个成立。{value} 大于 {limit} 时直接走到第 {second_exit} 行。若 {value} 不超过 {limit}（包括刚好相等），就要检查 {pointer}。此时若 {pointer} 为 NULL，第 {second_exit} 行同样返回 {call} 的结果。只有 {value} 不超过 {limit} 且 {pointer} 不为 NULL 才会继续往下执行，这还不能保证最终成功。",second_exit-1)
+    }
+
+    pub(in crate::code2book) fn prose_error(&self, text: &str) -> Option<String> {
+        if text.contains("形参") {
+            let declared = format!("形参{}", self.pointer);
+            for s in text.split_inclusive(['。', '！', '？', '?', '；']) {
+                let compact: String = s
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && *c != '`')
+                    .collect();
+                if !s.ends_with(['？', '?'])
+                    && !["不", "并非", "误", "“", "「"]
+                        .iter()
+                        .any(|w| s.contains(w))
+                    && ["存入", "赋给", "保存到", "写入"].iter().any(|verb| {
+                        compact
+                            .split_once(&format!("{verb}{declared}"))
+                            .is_some_and(|(_, tail)| {
+                                !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                            })
+                    })
+                {
+                    return Some(format!(
+                        "第 {} 行声明的 {} 是局部变量，请区分局部变量和函数形参。",
+                        self.lookup_line, self.pointer
+                    ));
+                }
+            }
+        }
+        self.short_circuit_error(text)
+    }
+
+    // Limit this check to affirmative claims about the first guard.
+    // The following disjunction CAN short-circuit to true.
+    fn short_circuit_error(&self, text: &str) -> Option<String> {
+        let line = self.first_exit - 1;
+        let compact: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '`')
+            .collect();
+        for s in compact.split_inclusive(['。', '！', '？', '?', '；']) {
+            if !s.starts_with(&format!("第{line}行"))
+                || s.ends_with(['？', '?'])
+                || s.contains("||")
+                || s.contains(&format!("第{}行", self.second_exit - 1))
+                || ["不", "没有", "并非", "错误", "误以为", "“", "「"]
+                    .iter()
+                    .any(|w| s.contains(w))
+            {
+                continue;
+            }
+            if ["短路取到条件为真", "短路为真", "短路得到真", "短路求值为真"]
+                .iter()
+                .any(|w| s.contains(w))
+            {
+                return Some(format!("第 {line} 行的 && 只有左边为假才短路，此时整个条件为假。若条件成立，两边都已求值。"));
+            }
+        }
+        None
+    }
+
+    pub(in crate::code2book) fn example(&self) -> (String, String, String) {
+        let Self {
+            first_exit,
+            left,
+            negated,
+            lookup_line,
+            lookup,
+            second_exit,
+            value,
+            limit,
+            pointer,
+            call,
+        } = self;
+        (
+            format!("假设 {left} 返回假，{value} 大于 {limit}，而 {lookup} 返回 NULL。程序会检查 {pointer} 是否为空吗？"),
+            format!("不会。第 {lookup_line} 行已经取到了 {pointer}，但程序没有检查它是否为空，就在第 {second_exit} 行返回了 {call} 的结果。"),
+            format!("第 {} 行的左边为假，跳过 {negated}，所以没有在第 {first_exit} 行返回。接着执行 {lookup}。到了第 {} 行，光凭 {value} 超限就知道整个条件成立，右边的判空可以跳过。换一个条件试试。若把 {value} 降到上限，程序就会查出 {pointer} 为空，仍在第 {second_exit} 行返回。再对照第一处返回，若 {left} 为真且 {negated} 为假，第 {first_exit} 行就已返回，连 {lookup} 都不会调用。",first_exit-1,second_exit-1)
+        )
+    }
+
+    pub(in crate::code2book) fn exercise(&self) -> (String, String) {
+        (format!("已执行到第 {} 行，若 {} 恰好等于 {}，且 {} 为 NULL，会在哪里返回？",self.second_exit-1,self.value,self.limit,self.pointer),
+        format!("第 {} 行返回 {}。相等不算超过上限，所以还要判空。此时 {} 为 NULL，第二个条件成立。",self.second_exit,self.call,self.pointer))
+    }
+
+    pub(in crate::code2book) fn render(&self, md: &mut String, html: &mut String) {
+        let Self {
+            first_exit: a,
+            left,
+            negated,
+            lookup_line,
+            lookup,
+            second_exit: b,
+            value,
+            limit,
+            pointer,
+            call,
+        } = self;
+        let title = "两处返回，究竟走哪一处？";
+        let intro=format!("第 {} 行先看 {left}。它为假时跳过 {negated}，直接往下走。只有前者为真、后者为假，才会在第 {a} 行返回。",a-1);
+        let caption=format!("第 {lookup_line} 行先调用 {lookup}。第 {} 行即使发现 {value} 超过 {limit}，省去的也只是检查 {pointer} 是否为空。两处返回交回的都是 {call} 的结果。",b-1);
+        let labels = [
+            format!("第 {} 行条件成立？", a - 1),
+            format!("第 {lookup_line} 行调用 {lookup}"),
+            format!("{value} 超过上限？"),
+            format!("{pointer} 为空？"),
+            "继续执行，结果待定".into(),
+        ];
+        let _ = writeln!(md, "\n### {title}\n\n{intro}\n\n```mermaid\nflowchart TD");
+        let _ = write!(
+            html,
+            r##"<h3>{title}</h3><p>{intro}</p><figure style="margin:1em 0;overflow:auto"><svg viewBox="0 0 540 330" style="width:100%;min-width:380px;font:15px system-ui;text-anchor:middle;fill:#183a57" role="img" aria-label="{title}"><title>{title}</title>"##
+        );
+        for (i, label) in labels.iter().enumerate() {
+            let y = 24 + i * 70;
+            let _ = write!(
+                html,
+                r##"<rect x="4" y="{}" width="310" height="42" rx="8" fill="#e1edfc"/><text x="159" y="{}">{label}</text>"##,
+                y - 21,
+                y + 5
+            );
+            if i == 4 {
+                break;
+            }
+            let edge = if i == 1 { "" } else { "|\"否\"|" };
+            let _ = writeln!(
+                md,
+                "    step{i}[\"{label}\"] -->{edge} step{}[\"{}\"]",
+                i + 1,
+                labels[i + 1]
+            );
+            let _ = write!(
+                html,
+                r##"<path d="M159 {}v21m-5 0h10l-5 6z" stroke="#45698b"/>"##,
+                y + 21
+            );
+            if i == 1 {
+                continue;
+            }
+            let n = if i == 0 { a } else { b };
+            let _ = writeln!(md, "    step{i} -->|\"是\"| ret{n}[\"第 {n} 行返回\"]");
+            let _ = write!(
+                html,
+                r##"<text x="181" y="{}">否</text><path d="M314 {y}h68m0 -5v10l6 -5z" stroke="#45698b"/><text x="350" y="{}">是</text><rect x="390" y="{}" width="146" height="42" rx="8" fill="#d9f4e9"/><text x="463" y="{}">第 {n} 行返回</text>"##,
+                y + 40,
+                y - 6,
+                y - 21,
+                y + 5
+            );
+        }
+        let _ = writeln!(md, "```\n\n{caption}\n");
+        let _ = write!(
+            html,
+            "</svg><figcaption>{caption}</figcaption></figure><table>"
+        );
+        let first = format!("第 {a} 行返回");
+        let second = format!("第 {b} 行返回");
+        for (i, row) in [
+            [
+                format!("第 {} 行条件", a - 1),
+                format!("{value} 超限？"),
+                format!("{pointer} 为空？"),
+                "下一步".into(),
+            ],
+            ["成立".into(), "未执行".into(), "未执行".into(), first],
+            ["不成立".into(), "是".into(), "跳过".into(), second.clone()],
+            ["不成立".into(), "否".into(), "是".into(), second],
+            ["不成立".into(), "否".into(), "否".into(), "继续执行".into()],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = writeln!(md, "| {} |", row.join(" | "));
+            if i == 0 {
+                md.push_str("| --- | --- | --- | --- |\n");
+            }
+            let tag = if i == 0 { "th" } else { "td" };
+            html.push_str("<tr>");
+            for cell in row {
+                let _ = write!(html, "<{tag}>{cell}</{tag}>");
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</table>");
+        md.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn material() -> Material {
+        let mut m = guard::tests::material();
+        m.code[4] = "if (unlikely((n > MAX) || ptr == NULL)) {".into();
+        m.code.insert(4, "state_t *ptr = fetch(false);".into());
+        m
+    }
+
+    #[test]
+    fn table_and_exercise_follow_pinned_sites() {
+        let m = material();
+        let c = chart(&m).unwrap();
+        let opening = guard::opening(&m).unwrap();
+        assert!(opening.contains("包括刚好相等"));
+        assert!(opening.contains("若 ptr 为 NULL，第 48 行同样返回 slow(n) 的结果"));
+        let (_, result, reason) = c.example();
+        assert!(result.contains("第 48 行返回了 slow(n) 的结果"));
+        assert!(reason.contains("跳过 initialized()"));
+        let (mut md, mut html) = Default::default();
+        c.render(&mut md, &mut html);
+        assert!(md.contains("| 不成立 | 是 | 跳过 | 第 48 行返回 |"));
+        assert!(md.contains("第 46 行先调用 fetch(false)"));
+        assert!(html.contains("第 44 行返回"));
+        assert_eq!(html.matches("<tr>").count(), 5);
+        let (q, a) = c.exercise();
+        assert!(q.contains("n 恰好等于 MAX"));
+        assert!(a.contains("第 48 行返回 slow(n)"));
+    }
+
+    #[test]
+    fn lookup_is_a_local_not_a_parameter() {
+        let m = material();
+        assert!(guard::conflict(&m, "指针存入形参 ptr。").is_some());
+        assert!(guard::conflict(&m, "指针存入形参 ptr_next。").is_none());
+        assert!(guard::conflict(&m, "指针存入局部变量 ptr。").is_none());
+    }
+
+    #[test]
+    fn short_circuit_truth_depends_on_the_operator() {
+        let m = material();
+        assert!(guard::conflict(
+            &m,
+            "第 43 行在 ready() 为真且 initialized() 为假时短路取到条件为真。"
+        )
+        .is_some());
+        for s in [
+            "第 47 行短路为真。",
+            "第 43 行短路为真吗？",
+            "第 43 行不会短路为真。",
+            "第 43 行左边为假时短路。",
+        ] {
+            assert!(guard::conflict(&m, s).is_none());
+        }
+    }
+
+    #[test]
+    fn cannot_join_unrelated_tests_or_skip_intervening_work() {
+        for (i, s) in [
+            (1, "if (ready() || unlikely(!initialized())) {"),
+            (4, "state_t *other = fetch(false);"),
+            (5, "if (unlikely((other > MAX) || ptr == NULL)) {"),
+            (5, "if (unlikely((n >= MAX) || ptr == NULL)) {"),
+            (6, "return other(n);"),
+        ] {
+            let mut m = material();
+            m.code[i] = s.into();
+            assert!(chart(&m).is_none(), "{s}");
+        }
+        let mut m = material();
+        m.code.insert(5, "mutate(ptr);".into());
+        assert!(chart(&m).is_none());
+    }
+}

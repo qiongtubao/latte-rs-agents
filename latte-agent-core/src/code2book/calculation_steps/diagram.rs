@@ -1,8 +1,10 @@
 //! Pick one reading task before prose generation. Rebuild the same choice
 //! from pinned material at publication and export. Never render model markup.
 use super::*;
+use callback::continuation::decision;
 
 enum Plan<'a> {
+    Guards(decision::Chart<'a>),
     Callback(&'a call_diagram::Routes),
     Origins {
         name: &'a str,
@@ -15,6 +17,9 @@ enum Plan<'a> {
 fn select(m: &Material) -> Plan<'_> {
     if let Some(routes) = call_diagram::drawable(m) {
         return Plan::Callback(routes);
+    }
+    if let Some(chart) = decision::chart(m) {
+        return Plan::Guards(chart);
     }
     // Only the primary function has an unambiguous file and line range here.
     // Prefer a downstream read over an update inside the loop itself.
@@ -49,6 +54,11 @@ fn select(m: &Material) -> Plan<'_> {
 
 pub(in crate::code2book) fn brief(m: &Material) -> Value {
     match select(m) {
+        Plan::Guards(chart) => json!({
+            "kind":"guard_exits", "source":m.source_path, "function":m.symbol,
+            "guards":chart, "focus":"分清先取值和随后判空，区分两次提前返回。",
+            "limit":"通过这两关仅代表继续执行。"
+        }),
         Plan::Callback(routes) => json!({
             "kind":"callback_returns", "question":m.question,
             "source":m.source_path, "function":m.symbol,
@@ -71,6 +81,10 @@ pub(in crate::code2book) fn brief(m: &Material) -> Value {
 
 pub(in crate::code2book) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
     match select(m) {
+        Plan::Guards(chart) => {
+            chart.render(md, html);
+            return true;
+        }
         Plan::Callback(_) => return call_diagram::render(m, md, html),
         Plan::Text => (),
         Plan::Origins { name, read, writes } => {

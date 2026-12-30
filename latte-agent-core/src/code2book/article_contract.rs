@@ -202,6 +202,15 @@ impl ArticleContract<'_> {
                     proof: Some(proof),
                 };
             }
+            ExampleBasis::Guards(proof) => {
+                if !matching_input { return ExampleOwnership::default(); }
+                return ExampleOwnership {
+                    input: Some("guard_exits"),
+                    result: Some("guard_exits"),
+                    reason: (draft["example_reason"] == example.example_reason).then_some("guard_exits"),
+                    proof: Some(proof),
+                };
+            }
             ExampleBasis::Decision(proof) => {
                 if !matching_input { return ExampleOwnership::default(); }
                 ("calculation_steps", "coverage.condition", proof)
