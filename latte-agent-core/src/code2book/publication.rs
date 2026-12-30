@@ -1875,6 +1875,59 @@ mod tests {
     }
 
     #[test]
+    fn callback_note_migration_only_reuses_authenticated_prose() {
+        let vars = article_repair::tests::fixture();
+        let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
+            "../../../config/workflows/code2book_write_article.toml"
+        )).unwrap();
+        let step = wf.steps.iter().find(|s| s.id == "write").unwrap();
+        let mut old: Value = decode(&vars["material"]).unwrap();
+        old["symbol"] = json!("dispatch");
+        old["code"] = json!([
+            "static inline void *", "dispatch(size_t n, void *(slow)(size_t)) {",
+            "if (ready() && !initialized()) {", "return slow(n);", "}",
+            "state_t *ptr = fetch(false);", "if (unlikely((n > MAX) || ptr == NULL)) {",
+            "return slow(n);", "}"
+        ]);
+        old["callback_ctx"] = json!({"targets":{}, "incoming":[{
+            "id":"a","origin":"entry","title":"入口",
+            "question":"在 dispatch 里，什么条件会让程序走到第 45 行，调用 slow？"
+        }]});
+        old["article_contract"] = json!({"article":"book/ch/lesson"});
+        let m: Material = decode(&old.to_string()).unwrap();
+        let plan = article_batches::note_plan(&m);
+        assert_eq!(plan.fixed.len(), 6);
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.notes = plan.lines.iter().map(|&line| (line, "手写的原始讲解".into())).collect();
+        draft.explanation = callback::guard::opening(&m).unwrap();
+        let deps = Dependencies::new();
+        let mut receipt = json!(draft);
+        receipt["_write_inputs"] = json!(input_digest("book", "lesson", &m, "old", &deps).unwrap());
+        receipt["_approval_sha256"] = json!(approval(&m, &draft).unwrap());
+        receipt["_blocks"] = article_batches::signatures(&old, &draft, step).unwrap();
+        receipt["_blocks"]["dependencies"] = json!(deps);
+        receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, &draft, &m).unwrap();
+        receipt["_review_seal"] = json!(seal(&receipt, &deps).unwrap());
+        let mut current = old.clone();
+        current["article_contract"]["read_only_note_lines"] = json!(plan.fixed.keys().collect::<Vec<_>>());
+        let seed = |r:&Value, p:&Value| article_batches::review_seed(r, p, step, &p.to_string(), None);
+        let mut expected = draft.clone();
+        expected.notes.extend(plan.fixed.clone());
+        article_contract::check_submission(&expected, &m).unwrap();
+        let Some(migration::Seed::Draft(raw)) = seed(&receipt, &current) else {
+            panic!("expected a new review of the unchanged prose")
+        };
+        assert_eq!(decode::<Value>(&raw).unwrap(), json!(expected));
+        for key in ["_review_seal", "explanation", "_approval_sha256"] {
+            let mut changed = receipt.clone();
+            changed[key] = json!("changed");
+            assert!(seed(&changed, &current).is_none());
+        }
+        current["question"] = json!("另一个问题");
+        assert!(seed(&receipt, &current).is_none());
+    }
+
+    #[test]
     fn pruned_exit_reuses_only_verified_text_and_never_its_verdict() {
         let vars = article_repair::tests::fixture();
         let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(

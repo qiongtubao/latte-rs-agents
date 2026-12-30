@@ -17,6 +17,7 @@ pub(super) struct NotePlan {
     pub(super) lines: Vec<usize>,
     pub(super) fixed: BTreeMap<usize, String>,
     call_lines: BTreeSet<usize>,
+    callback_lines: BTreeSet<usize>,
 }
 
 pub(super) fn note_plan(m: &Material) -> &NotePlan {
@@ -37,7 +38,18 @@ pub(super) fn note_plan(m: &Material) -> &NotePlan {
                 }
             }
         }
-        NotePlan { lines, fixed, call_lines }
+        let mut callback_lines = BTreeSet::new();
+        if let Some(chart) = callback::continuation::decision::chart(m) {
+            for (line, note) in chart.notes(m) {
+                if lines.binary_search(&line).is_ok() {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = fixed.entry(line) {
+                        slot.insert(note);
+                        callback_lines.insert(line);
+                    }
+                }
+            }
+        }
+        NotePlan { lines, fixed, call_lines, callback_lines }
     })
 }
 
@@ -667,6 +679,11 @@ pub(super) fn review_seed(
         !plan.matches_example(&draft.example_input, &draft.example_result, &draft.example_reason)
     }) {
         return None;
+    }
+    if restored.is_none() {
+        if let Some(seed) = refresh::callback_notes(receipt, payload, step, &draft, &m) {
+            return Some(seed);
+        }
     }
     // Use the writer's exact precedence. A stale engine-owned note cannot
     // be fixed by a prose patch, even when other fields also need repair.

@@ -1,6 +1,7 @@
 //! Two adjacent callback guards, separated by exactly one pointer lookup.
 //! Decline to join isolated return facts across any other instructions.
 use super::*;
+mod notes;
 
 #[derive(Serialize)]
 pub(in crate::code2book) struct Chart<'a> {
@@ -332,7 +333,7 @@ impl Chart<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn material() -> Material {
+    pub(super) fn material() -> Material {
         let mut m = guard::tests::material();
         m.code[4] = "if (unlikely((n > MAX) || ptr == NULL)) {".into();
         m.code.insert(4, "state_t *ptr = fetch(false);".into());

@@ -212,3 +212,46 @@ pub(super) fn candidate(
     }
     Some(migration::Seed::Draft(compact(&next).ok()?))
 }
+
+// The writer now owns some formerly authored rows. Replay the exact former
+// field inventory; reuse the text only, and require a new review and seal.
+pub(super) fn callback_notes(
+    receipt: &Value,
+    payload: &Value,
+    step: &crate::workflow::WorkflowStepDef,
+    draft: &Draft,
+    m: &Material,
+) -> Option<migration::Seed> {
+    let plan = note_plan(m);
+    let blocks = &receipt["_blocks"];
+    if plan.callback_lines.is_empty()
+        || m.experiment.is_some()
+        || blocks.get("review_sources").is_some()
+        || !blocks["paragraphs"]["entries"].is_object()
+        || !publication::verified_blocks(receipt).ok()?
+        || receipt["_approval_sha256"] != publication::approval(m, draft).ok()?
+    {
+        return None;
+    }
+    let mut previous = payload.clone();
+    let contract = previous["article_contract"].as_object_mut()?;
+    if contract.get("read_only_note_lines")? != &json!(plan.fixed.keys().collect::<Vec<_>>()) {
+        return None;
+    }
+    let old: Vec<_> = plan.fixed.keys().filter(|n| !plan.callback_lines.contains(n)).collect();
+    if old.is_empty() {
+        contract.remove("read_only_note_lines");
+    } else {
+        contract.insert("read_only_note_lines".into(), json!(old));
+    }
+    if signatures(&previous, draft, step).ok()?["framing"] != blocks["framing"] {
+        return None;
+    }
+    article_blocks::check_receipts(receipt, draft, m).ok()?;
+    let mut next = draft.clone();
+    for line in &plan.callback_lines {
+        *next.notes.get_mut(line)? = plan.fixed.get(line)?.clone();
+    }
+    article_contract::check_submission(&next, m).ok()?;
+    Some(migration::Seed::Draft(compact(&next).ok()?))
+}
