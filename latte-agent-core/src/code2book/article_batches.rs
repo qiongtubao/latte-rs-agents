@@ -606,11 +606,24 @@ fn signatures_for(
     Ok(json!({"notes":notes,"example":example,"body":body,"framing":framing}))
 }
 
-// Keep the normal repair authorization checks. Only a single writable
-// prose field can skip the writer, and only after full revalidation.
+// Keep normal repair authorization and full revalidation. A lookup fact
+// may be repeated in both the example and its matching source annotation.
 fn corrected_prose(draft: &Draft, m: &Material, failure: &article_repair::Failure) -> Option<String> {
-    let field = failure.single_field()?;
     let mut next = draft.clone();
+    if let Some(reason) = callback::continuation::decision::lookup_correction(m, None, &draft.example_reason) {
+        next.example_reason = reason;
+        for (&line, note) in &mut next.notes {
+            if let Some(fixed) = callback::continuation::decision::lookup_correction(m, Some(line), note) {
+                *note = fixed;
+            }
+        }
+        // published_repair already authorized the exact writable fields.
+        // Never carry an unrelated sibling change into local review.
+        polish::repaired_fields(draft, &next, m)?;
+        article_contract::check_submission(&next, m).ok()?;
+        return compact(&next).ok();
+    }
+    let field = failure.single_field()?;
     let text = match field {
         "example_input" => &mut next.example_input,
         "example_result" => &mut next.example_result,

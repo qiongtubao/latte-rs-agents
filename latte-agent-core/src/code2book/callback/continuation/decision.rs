@@ -70,6 +70,61 @@ pub(in crate::code2book) fn chart(m: &Material) -> Option<Chart<'_>> {
     })
 }
 
+// A bool literal at the call site alone doesn't define the callee's policy.
+// Limit replacement to one complete lookup clause, preserving surrounding prose.
+pub(in crate::code2book) fn lookup_correction(
+    m: &Material,
+    note_line: Option<usize>,
+    text: &str,
+) -> Option<String> {
+    if !text.contains("表示")
+        || !text.contains("调用")
+        || text.contains(['“', '”', '「', '」', '`', '？', '?'])
+    {
+        return None;
+    }
+    let chart = chart(m)?;
+    let line = chart.lookup_line;
+    let pointer = chart.pointer;
+    let lookup = chart.lookup;
+    let (callee, arg) = lookup.strip_suffix(')')?.split_once('(')?;
+    if arg.is_empty()
+        || note_line.is_some_and(|n| n != line)
+        || m.supporting_evidence
+            .iter()
+            .any(|e| e.source.symbol == callee)
+        || article_contract::locations::overlaps_other_file(m, line)
+    {
+        return None;
+    }
+    let ty = m.code[line - m.start_line].split_once('*')?.0.trim();
+    let prefix = if note_line.is_some() {
+        format!("调用 {lookup} ")
+    } else {
+        format!("第 {line} 行调用 {lookup} ")
+    };
+    let (before, tail) = text.split_once(&prefix)?;
+    if tail.contains(&prefix) || (note_line.is_some() && !before.is_empty()) {
+        return None;
+    }
+    let end = tail.find(['。', '；']).unwrap_or(tail.len());
+    let clause = &tail[..end];
+    let (action, policy) = clause.split_once('，')?;
+    if !action.starts_with(['取', '获'])
+        || !action.ends_with(pointer)
+        || !["参数", "传入"].iter().any(|p| {
+            let Some(rest) = policy.strip_prefix(&format!("{p} {arg} 表示")) else {
+                return false;
+            };
+            rest.trim_start_matches("此处") == "不触发分配"
+                || rest.trim_start_matches("此处") == format!("不触发分配，结果存入 {pointer}")
+        })
+    {
+        return None;
+    }
+    Some(format!("{before}{prefix}并将返回值存入局部指针 {pointer}（类型为 {ty} *）。接下来的判断可能用到这个指针{}", &tail[end..]))
+}
+
 impl Chart<'_> {
     pub(in crate::code2book) fn continuation(&self) -> String {
         let Self {
@@ -282,6 +337,36 @@ mod tests {
         m.code[4] = "if (unlikely((n > MAX) || ptr == NULL)) {".into();
         m.code.insert(4, "state_t *ptr = fetch(false);".into());
         m
+    }
+
+    #[test]
+    fn lookup_citations_use_the_declared_type_and_preserve_other_clauses() {
+        let mut m = material();
+        let note = "调用 fetch(false) 取得当前线程缓存指针并存入 ptr，参数 false 表示不触发分配。";
+        let reason="先执行判断。第 46 行调用 fetch(false) 获取状态 ptr，传入 false 表示此处不触发分配，结果存入 ptr；再判断大小。";
+        let repaired = lookup_correction(&m, None, reason).unwrap();
+        assert!(repaired.starts_with("先执行判断。第 46 行调用 fetch(false)"));
+        assert!(repaired.ends_with("；再判断大小。"));
+        assert!(!repaired.contains("不触发分配"));
+        assert!(lookup_correction(&m, None, &repaired).is_none());
+        let fixed = lookup_correction(&m, Some(46), note).unwrap();
+        assert!(fixed.contains("局部指针 ptr（类型为 state_t *）"));
+        assert!(lookup_correction(&m, Some(47), note).is_none());
+        assert!(lookup_correction(&m, None, &reason.repeat(2)).is_none());
+        assert!(lookup_correction(&m, None, &reason.replace("false 表示", "true 表示")).is_none());
+        assert!(lookup_correction(&m, Some(46), &format!("「{note}」")).is_none());
+        m.supporting_evidence.push(SupportingEvidence {
+            source: Source {
+                path: "state.c".into(),
+                symbol: "fetch".into(),
+                start: 1,
+                end: 3,
+                definition: None,
+            },
+            code: vec![],
+        });
+        assert!(lookup_correction(&m, Some(46), note).is_none());
+        assert!(lookup_correction(&m, None, reason).is_none());
     }
 
     #[test]

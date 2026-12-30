@@ -622,6 +622,9 @@ pub(super) fn check_example_prose(
     reason: &str,
     issues: &mut article_repair::Failure,
 ) {
+    if callback::continuation::decision::lookup_correction(material, None, reason).is_some() {
+        issues.add("example_reason", "调用处只证明传入的值、局部指针类型和赋值关系，不能据此推断是否分配。");
+    }
     if let Some(fix) = declaration::skipped_after_return(material, input, result) {
         issues.add("example_result", fix.reason);
     }
@@ -733,6 +736,9 @@ pub(super) fn structural_note(m: &Material, line: usize) -> Option<&'static str>
 }
 
 pub(super) fn note_error(m: &Material, line: usize, note: &str) -> Option<String> {
+    if callback::continuation::decision::lookup_correction(m, Some(line), note).is_some() {
+        return Some("按声明写出指针类型与赋值关系，避免从布尔实参推断被调函数的分配行为。".into());
+    }
     callback_claim(m, note)
         .or_else(|| return_facts::branches::article_conflict(m, note))
         .or_else(|| identifier_facts::position_conflict(m, None, Some(line), note))
