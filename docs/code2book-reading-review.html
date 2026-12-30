@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>读完能判断什么？从 Adler 的阅读规则倒推源码写作</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:820px;padding:5vw min(5vw,36px);background:#faf9f5;color:#202d35;font:17px/1.88 system-ui,sans-serif;overflow-wrap:anywhere}h1,h2,h3{line-height:1.4;text-wrap:balance}h1{font-size:clamp(28px,5vw,44px)}h2{margin-top:2.5em;border-top:1px solid #c8d4cd;padding-top:1em}b,strong,summary,a,small{color:#106759}small{letter-spacing:.07em}code,pre{font: .92em/1.7 monospace;background:#e8efeb;padding:.12em .25em;border-radius:4px}pre{padding:1em;white-space:pre-wrap}aside,article{padding:1px 5% 1em;background:white;border-left:4px solid #278075}summary{cursor:pointer;font-weight:bold}details{padding:.75em 0;border-bottom:1px solid #d5dad6}li{margin:.65em 0}nav{display:flex;flex-wrap:wrap;gap:1em}footer{margin-top:3em;font-size:14px;color:#58676b}svg{display:block;width:100%;margin:auto;max-width:550px} @media print{body{padding:0;font-size:11pt}details>*{display:block}h2,h3{break-after:avoid}}
+</style>
+<small>CODE2BOOK　/　阅读实验　01</small>
+<h1>读完能判断什么？</h1>
+<p>把一篇源码文章合上。给读者一个没见过的执行结果，他能解释它为什么可能发生吗？他能指出还缺什么证据吗？</p>
+<aside><p>先试一道题。两次调用 <code>je_malloc(64)</code> 都拿到了可用指针。小林说，“既然都成功了，两次肯定都没调用 <code>malloc_default</code>。”他能这样判断吗？</p></aside>
+<p>先保留你的答案。下面用同一道题检查文章、章节和审核流程。可以先读<a href="#demo">改写样稿</a>，再看设计理由。</p>
+<nav><a href="#book">阅读规则</a><a href="#audit">现稿诊断</a><a href="#demo">改写样稿</a><a href="#loop">工作流建议</a></nav>
+<h2 id="book">01　读者的动作，倒过来就是作者的责任</h2>
+<p>这份扫描件封面署 Adler 和 Van Doren，内页题名为 <i>How to Read a Book: A Guide to Reading the Great Books</i>，单署 Mortimer J. Adler，序言落款 1965 年 9 月。以下依据正文，第几页均指 PDF 页序。以下源码写作方法是我的推导。</p>
+<p>第 87 页，Adler 回忆自己曾把一本书的提纲直接发表出来，读者不买账。他由此区分了两项工作。读者要从成品中发现结构，作者要从结构出发，把它写成能让人一路读下去的文章。</p>
+<ol>
+<li><b>找出全书的统一问题，排出主次和先后</b>（第 78、87–88 页）。写书时先拟一道全书结束后能做的题。每章解决其中一个障碍，每篇写明读者多获得了哪一个判断依据。把标题遮住，检查读者能否说出各段为何接在一起。</li>
+<li><b>和作者在语境中取得一致的词义</b>（第 90 页）。先让读者看到一个会读错的地方，再给它命名。把 <code>&amp;malloc_default</code> 和 <code>fallback_alloc(size)</code> 放在一起，读者就有理由区分传地址和发起调用。</li>
+<li><b>换句话说，再自己举例</b>（第 106–108 页）。能重复术语仍可能误解它。作者提供一个例子，盲读者自行构造另一个满足相同规则的例子。固定一个结果，改变到达结果的路线，往往比把 64 换成 128 更能暴露误解。</li>
+<li><b>从结论找理由，分清前提和证据</b>（第 111–112 页）。写清哪一行能证明哪一步，哪一项只是推演的假设。问读者“如果删去这行，你还有把握吗？”</li>
+<li><b>核对哪些问题解决了，哪些还没解决</b>（第 112 页）。如果缺了答案就会读错本篇，立即补足。若读者已经能判断本篇结论，只是想深入下一层，留下具体问题并指明接续篇目。</li>
+<li><b>先理解，再提出有依据的批评</b>（第 112、123–126 页）。复述作者的结论后，分别检查缺少必要材料、事实有误、推理不成立、承诺没有兑现。指出哪一步受影响，避免笼统要求“再详细一点”。</li>
+</ol>
+<h2 id="audit">02　把这个标准用在当前这本书</h2>
+<h3>章首把一条可能的路线写成了必经路线</h3>
+<p>第一章目标要求读者说明如何依次经过 <code>malloc_default → imalloc → imalloc_body</code>。这三项分别在第 2、3、4 章。第一章实际五篇从入口讲到初始化、尺寸映射、事件阈值及缓存取用。直接返回的路径还会绕过这条调用链。</p>
+<p><b>建议改写第一章目标</b>　给定一笔请求和当时的线程状态，你能沿着 <code>imalloc_fastpath</code> 的判断顺序，指出它在哪一步转交给备用函数，或在哪里直接返回。资料不够时，你能说出还需要哪个条件。</p>
+<p><b>章末题</b>　两次请求大小相同，前面的检查都已通过。一次累计量恰好达到阈值，另一次低于阈值。哪次已经能判定要转交？另一次还要看什么？这道题需要综合前几篇，不应提前放到第一篇要求新手回答。</p>
+<details><summary>看章末题的判断依据</summary><p>达到阈值满足 <code>allocated_after &gt;= threshold</code>，会转交。低于阈值只说明能继续往下，还要看缓存取用是否成功。第一次简化取用没成功时，代码还会尝试 <code>cache_bin_alloc</code>。这时也不能提前宣布分配失败。</p></details>
+<h3>原自检能测实参，却漏掉了返回路径</h3>
+<p>原题问只改变 size，两个实参中哪个变化。真实盲读记录答对了，也正确读出了图里的两条路，随后追问何时才调用备用函数。这个追问包含两层。读者现在就要知道转交不等于分配失败。至于每个触发条件，可以分到后四篇。</p>
+<p>原文的“是否失败、是否改用这条慢路径”把结果与过程并列，容易造成误读。小结又两次说明谁决定调用。可以用省下的篇幅展示一条成功的备用路线。另一个细节是用 <code>je_malloc(64)</code> 表示调用。C 中的 <code>size=64</code> 是赋值表达式，容易让读者误以为存在命名实参。</p>
+<h2 id="demo">03　第一篇改写样稿</h2>
+<article>
+<h3>申请 64 字节，为什么写了 malloc_default，却可能一次也没调用它？</h3>
+<p>假设你在 <code>malloc_default</code> 的入口设了断点。程序调用 <code>je_malloc(64)</code>，拿到了内存，断点却没响。先别急着怀疑断点。看 <code>je_malloc</code> 最后这一行。</p>
+<pre>return imalloc_fastpath(size, &amp;malloc_default);</pre>
+<p>这行调用的是 <code>imalloc_fastpath</code>。它收到两样东西。第一样是请求大小 64，第二样是函数 <code>malloc_default</code> 的地址。这里的 <code>&amp;</code> 取出地址，到这一步还没有执行那个函数。</p>
+<p>这个地址交给了谁？顺着第二个实参往下看，在被调用的函数里，接收它的参数叫 <code>fallback_alloc</code>。它是个函数指针。看到下面两种返回语句，区别就清楚了。</p>
+<pre>// 从不同分支摘出的两行，不会依次执行
+return ret;                  // 已经取到内存，直接返回
+return fallback_alloc(size); // 调用传进来的函数，返回它的结果</pre>
+<p>假如快路径从缓存里取到了内存，就可以走第一行。断点没响，调用方照样拿到了指针。</p>
+<p>再看另一种可能。即使只申请 64 字节，如果这笔请求让线程的累计分配量达到事件阈值，快路径也会把工作交出去。此时第二行相当于调用 <code>malloc_default(64)</code>。假设它分配成功，断点会响，调用方同样能拿到指针。</p>
+<svg viewBox="0 0 480 246" role="img" aria-label="两种可能的成功过程，一条直接返回，另一条经过 malloc_default 后成功，最终都交给调用方">
+<defs><marker id="arr" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#46675d"/></marker></defs>
+<g fill="#e8efeb"><rect x="134" y="6" width="212" height="42" rx="8"/><rect x="5" y="96" width="218" height="50" rx="8"/><rect x="239" y="96" width="236" height="50" rx="8" fill="#fbecd5"/><rect x="80" y="196" width="320" height="42" rx="8"/></g>
+<g stroke="#46675d" fill="none" stroke-width="2" marker-end="url(#arr)"><path d="M220 48V67H114V95"/><path d="M260 48V67H357V95"/><path d="M114 146V173H210V195"/><path d="M357 146V173H270V195"/></g>
+<g text-anchor="middle" font-size="16" fill="#153d36"><text x="240" y="33">imalloc_fastpath</text><text x="114" y="127">缓存取到，直接返回</text><text x="357" y="127">调用 malloc_default 并成功</text><text x="240" y="223">je_malloc 把指针交回调用方</text></g></svg>
+<p>图里刻意选了两次成功的情况。备用函数也可能失败并返回 <code>NULL</code>。回头看最外面的 <code>return</code>，它把收到的结果原样交回去。走哪条路和最后是否成功，是两个不同的问题。</p>
+<details><summary>现在答开头那道题。两次都成功，能证明两次都绕过了备用函数吗？</summary><p>不能。直接取到内存、转交后分配成功，都能解释这个结果。想知道某一次究竟走了哪条路，可以记录这次调用是否执行到了 <code>fallback_alloc(size)</code>。只看最后的指针分不出来。</p></details>
+<p>下一篇把视线移到缓存之前。假如还没检查缓存就已经转交，那是哪一条判断让它提前离开的？</p>
+<small>这里是根据源码做的推演，没有实际运行调试器。调用点见 src/jemalloc.c 第 2818 行。形参、早期转交、阈值检查和直接返回见 jemalloc_internal_inlines_c.h 第 258–266、309、329 行。</small>
+</article>
+<h2 id="loop">04　让工作流检验读者学会了什么</h2>
+<p>以下是改造建议，尚未写入运行中的工作流。先利用现有的盲读、复审和追问记录。不要让每条规则变成公开小标题。</p>
+<ol>
+<li><b>拆书时检查承诺。</b> 为章节目标中的每个判断找出承担它的篇目。找不到时先判断目标是否写错，再考虑补任务。禁止用后面章节的内容冒充本章已讲过的前提。</li>
+<li><b>写前准备一个容易相信的错误解释。</b> 例如“调用备用函数说明分配失败”。列出能推翻它的具体执行情况、源码依据和需要假设的条件。先定推理顺序，再选择图、示例或文字。</li>
+<li><b>写后独立盲读。</b> 保留已有自检和读图。另做一次不提供标准答案、作者提纲和源码补充材料的测试。给出正文未直接作答的新情境，要求读者复述结论，指出依据，说明哪些情况仍无法确定。如果答案只重复题干，换例再试。不要让同一个角色一边出题一边看答案。</li>
+<li><b>审核时重建推理。</b> 复审者看到源码和盲读回答后，分别判断题目是否公平、正文证据是否够、读者是否推错。读者答错一次只能定位风险。确认缺口后才改对应段落，并用另一道等价题复测。答对但依据错误也要退回。</li>
+<li><b>让追问有落点。</b> “转交是否意味着失败”在本篇回答。“哪项检查先触发”交给下一篇。“为什么达到阈值就转交”交给讲阈值的篇目。后文需明确答到原问题，并附本篇证据后才能关闭。尚未发布的目标篇不能记为已解决。</li>
+</ol>
+<aside><p><b>留给复测的新题</b>　只记录到一次 <code>fallback_alloc(64)</code>，没记录返回值。能确定哪件事？还缺什么信息？</p>
+<details><summary>给复审者的参考答案</summary><p>在本文这条调用链里，能确认备用函数被调用。不能仅凭这条记录确定成功与否，也不能判断是哪个条件触发了转交。前者需要返回值，后者需要分支记录。若要检验真实读者，出题时请隐藏这段答案。</p></details></aside>
+<footer>核对范围包括本地扫描件的阅读规则相关章节、jemalloc 当前书目与第一章、第一篇发布稿、源码、code2book_write_article 工作流及运行记录 1798605727890000。样稿独立于已发布文章。</footer>
+</html>
