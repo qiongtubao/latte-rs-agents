@@ -274,7 +274,7 @@ impl ArticleContract<'_> {
             }
             if let Some((question, answer)) = article_batches::exercise_for(
                 m, draft["example_input"].as_str()?, draft["example_result"].as_str()?,
-                draft["example_reason"].as_str(),
+                draft["example_reason"].as_str(), draft["self_check"].as_str(),
             ) {
                 if draft["self_check"] == question && draft["answer"] == answer {
                     return Some("自测与答案由固定源码和主例共同生成，解释性修订请定位到正文。".into());

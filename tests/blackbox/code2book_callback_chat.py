@@ -85,6 +85,7 @@ class Writer(BaseHTTPRequestHandler):
         if page == "two":
             assert QUESTION not in prompt
         if "独立盲读" in prompt:
+            assert "段落目标" not in prompt
             assert "再次调用会发生变化吗？" in prompt
             for private in ["仍然得到相同的整数六十四", "int alloc(void)", "callback_ctx", PARKED, "followups"]:
                 assert private not in prompt, private
@@ -98,6 +99,7 @@ class Writer(BaseHTTPRequestHandler):
                         questions=[dict(quote="直接返回整数六十四", question="结果依赖外部状态吗？"),
                                    dict(quote="原文没有的句子", question="虚构的疑问会传递吗？")])
         if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt or "核查 target 从 before" in prompt:
+            assert "段落目标复核" in prompt
             assert "盲读记录" in prompt and "再次调用也返回六十四" in prompt
             assert "transfer_check" in prompt and "review_needed" in prompt and "只看调用次数变多" in prompt
             assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
@@ -117,11 +119,13 @@ class Writer(BaseHTTPRequestHandler):
                                    evidence_ids=[], suggestion="提问时明确谁收到返回值。"))
             return dict(summary="函数返回值是多少？", findings=[], advisories=advice)
         if "逐行解释固定版本" in prompt:
+            assert "段落目标" not in prompt
             result = dict(notes=[dict(line=1, text="直接返回整数常量六十四")])
             if page == "one":
                 result["reader_questions"] = [LOCAL]
             return result
         if "本批只写一个可复现" in prompt:
+            assert "段落目标 · 示例" in prompt and "段落目标 · 讲解" not in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             result = dict(example_input="调用不需要参数的函数 alloc()",
                         example_reason="函数体直接返回固定的整数六十四。",
@@ -132,9 +136,11 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
+            assert "段落目标 · 开场" in prompt and "小结：" in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？",
                         recap=OTHER_RECAP if (self.server.choice or "").startswith("mixed") else ANSWER)
+        assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
                     self_check="再次调用会发生变化吗？", answer="仍然得到相同的整数六十四。")

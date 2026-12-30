@@ -147,29 +147,26 @@ pub(super) fn exercise(m: &Material) -> Option<(String, String)> {
     ))
 }
 
-// On initial writing, link the exact return site once. Never displace
-// a writer's decisions or forward an incoming obligation again.
-pub(super) fn link_next(m: &Material, d: &mut Draft) {
-    if !entry_lesson(m) || d.followups.len() >= 4 || d.followups.iter().any(|q| q.answer.is_none())
-    {
-        return;
-    }
-    let Some((target, line)) = m
-        .callback_routes
-        .as_ref()
-        .and_then(|r| Some((r.next.as_ref()?, r.delegated)))
-    else {
-        return;
-    };
-    let Some((callee, _, callback)) = local_facts::forwarded_callback(m) else {
-        return;
-    };
-    let question = format!("在 {callee} 里，什么条件会让程序走到第 {line} 行，调用 {callback}？");
-    let item = callback::Followup {
-        question,
+// Reserve a separate slot only for a successor proven by the pinned
+// call and writing DAG. Author-supplied questions still have their own cap.
+pub(super) fn successor(m: &Material) -> Option<callback::Followup> {
+    if !entry_lesson(m) { return None; }
+    let routes = m.callback_routes.as_ref()?;
+    let target = routes.next.as_ref()?;
+    let line = routes.delegated;
+    let (callee, _, callback) = local_facts::forwarded_callback(m)?;
+    Some(callback::Followup {
+        question: format!("在 {callee} 里，什么条件会让程序走到第 {line} 行，调用 {callback}？"),
         target: Some(target.clone()),
         answer: None,
-    };
+    })
+}
+
+pub(super) fn link_next(m: &Material, d: &mut Draft) {
+    let Some(item) = successor(m) else { return };
+    if d.followups.iter().any(|q| q.target == item.target || q.question == item.question) {
+        return;
+    }
     d.followups.push(item);
     if callback::check_body(m, &d.followups, &d.explanation).is_err() {
         d.followups.pop();
@@ -392,6 +389,21 @@ mod tests {
         link_next(&m, &mut local);
         assert_eq!(local.followups.len(), 2);
         assert_eq!(local.followups[1].target.as_deref(), Some("later"));
+        let mut full = local.clone();
+        full.followups = (1..=4).map(|i| callback::Followup {
+            question: format!("第 {i} 步传入什么？"),
+            target: None,
+            answer: Some(d.explanation.clone()),
+        }).collect();
+        let authored = full.followups.clone();
+        link_next(&m, &mut full);
+        link_next(&m, &mut full);
+        assert_eq!(full.followups.len(), 5);
+        assert_eq!(full.followups[..4], authored);
+        assert_eq!(full.followups[4], d.followups[0]);
+        assert!(callback::check_body(&m, &full.followups, &full.explanation).is_ok());
+        full.followups[4].question = "可以多写一个问题吗？".into();
+        assert!(callback::check_body(&m, &full.followups, &full.explanation).is_err());
         let (page, _) = render_article(&m, &d);
         article_blocks::verify(&page, &m, &d).unwrap();
         assert!(page.contains("`return slow(size);`") && page.contains("`return ret;`"));

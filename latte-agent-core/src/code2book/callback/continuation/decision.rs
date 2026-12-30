@@ -258,7 +258,23 @@ impl Chart<'_> {
         )
     }
 
+    pub(in crate::code2book) fn framing(&self) -> (String, String) {
+        (format!("第 {} 行已经调用 {} 取到了 {}，为什么还可能跳过判空，直接返回？",
+            self.lookup_line, self.lookup, self.pointer),
+         format!("{} 大于 {} 时，|| 左边已经为真，右边的判空被跳过。条件成立，程序随即在第 {} 行提前返回 {} 的结果。",
+            self.value, self.limit, self.second_exit, self.call))
+    }
+
     pub(in crate::code2book) fn exercise(&self) -> (String, String) {
+        // The example already answers the equality + NULL case. Change
+        // just the pointer and ask about both evaluation and control flow.
+        (format!("已执行到第 {} 行，若 {} 恰好等于 {}，但 {} 非空，程序会怎样判断，接下来走哪条路？",
+            self.second_exit - 1, self.value, self.limit, self.pointer),
+         format!("相等不算超过上限，所以仍要比较 {} 与 NULL。指针非空，比较结果为假。程序跳过第 {} 行的返回语句，继续往下执行。此时还不能断定最终结果。",
+            self.pointer, self.second_exit))
+    }
+
+    pub(in crate::code2book) fn previous_exercise(&self) -> (String, String) {
         (format!("已执行到第 {} 行，若 {} 恰好等于 {}，且 {} 为 NULL，会在哪里返回？",self.second_exit-1,self.value,self.limit,self.pointer),
         format!("第 {} 行返回 {}。相等不算超过上限，所以还要判空。此时 {} 为 NULL，第二个条件成立。",self.second_exit,self.call,self.pointer))
     }
@@ -497,9 +513,28 @@ mod tests {
         assert!(md.contains("第 46 行先调用 fetch(false)"));
         assert!(html.contains("第 44 行返回"));
         assert_eq!(html.matches("<tr>").count(), 5);
+        let (opening, recap) = c.framing();
+        assert!(opening.contains("第 46 行") && opening.contains("fetch(false)"));
+        assert!(recap.contains("判空被跳过") && recap.contains("第 48 行提前返回 slow(n)"));
         let (q, a) = c.exercise();
+        assert_eq!(q.matches('？').count(), 1);
         assert!(q.contains("n 恰好等于 MAX"));
-        assert!(a.contains("第 48 行返回 slow(n)"));
+        assert!(q.contains("ptr 非空"));
+        assert!(a.contains("跳过第 48 行") && a.contains("比较结果为假"));
+        assert!(c.previous_exercise().1.contains("第 48 行返回 slow(n)"));
+    }
+
+    #[test]
+    fn existing_guard_exercises_stay_bound_to_their_own_answer() {
+        let mut m = material();
+        m.coverage = Some(decode(&json!({"stages":["branch"], "condition":"假设已到达判断", "observe":"是否返回"}).to_string()).unwrap());
+        let c = chart(&m).unwrap();
+        let (input, result, reason) = c.example();
+        let old = c.previous_exercise();
+        let get = |question| article_batches::exercise_for(&m, &input, &result, Some(&reason), question);
+        assert_eq!(get(None), Some(c.exercise()));
+        assert_eq!(get(Some(&old.0)), Some(old.clone()));
+        assert!(article_batches::exercise_for(&m, &input, &result, Some("另一个推演"), Some(&old.0)).is_none());
     }
 
     #[test]

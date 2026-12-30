@@ -38,6 +38,8 @@ pub(super) fn reader_context(
     let reports: Vec<_> = [
         attempt.and_then(|s| crate::code2book::reader::handoff(&page, s)),
         crate::code2book::points::handoff(vars),
+        vars.get("material").zip(vars.get("article_draft"))
+            .and_then(|(m, d)| crate::code2book::article_batches::review_goals(m, d)),
         vars.get("material").and_then(|s| crate::code2book::reader::counterexamples(s)),
     ].into_iter().flatten().collect();
     Ok((!reports.is_empty()).then(|| format!("\n{}", reports.join("\n"))))
