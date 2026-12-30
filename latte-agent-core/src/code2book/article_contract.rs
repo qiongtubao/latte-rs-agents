@@ -559,6 +559,21 @@ pub(super) fn check_example_prose(
     reason: &str,
     issues: &mut article_repair::Failure,
 ) {
+    // C argument position does not establish evaluation order. Limit this
+    // check to the two actual expressions of a proven forwarding call.
+    if let Some((_, value, callback)) = local_facts::forwarded_callback(material) {
+        let compact: String = reason.chars().filter(|c| !c.is_whitespace() && *c != '`').collect();
+        let address = format!("&{callback}");
+        for sentence in compact.split(['。', '！', '？']) {
+            let Some((first, second)) = sentence.split_once("再取") else { continue };
+            if (first.starts_with(&format!("先求{value}")) || first.starts_with(&format!("先取{value}")))
+                && (second.starts_with(&address) || second.starts_with(&format!("函数{callback}的地址")))
+            {
+                issues.add("example_reason", "这里能确定实参的位置，不能据此断定 C 的求值先后。请用第一个实参、第二个实参分别说明值和函数地址。");
+                break;
+            }
+        }
+    }
     for (field, text) in [("example_reason", reason), ("example_input", input), ("example_result", result)] {
         if material.experiment.is_some() && field != "example_reason" {
             continue;
@@ -797,6 +812,13 @@ mod tests {
         assert!(opening_error(&m, &draft).is_none());
         assert!(callback_claim(&m, "把局部变量 slow 的地址传入").is_some());
         assert!(callback_claim(&m, "slow 是函数，不是局部变量。").is_none());
+        let order = |text| {
+            let mut issue = article_repair::Failure::default();
+            check_example_prose(&m, "给定一个大小", "返回调用结果", text, &mut issue);
+            issue.finish()
+        };
+        assert!(order("先求 size 的值 64；再取函数 slow 的地址 &slow。").is_err());
+        assert!(order("第一个实参为 size，第二个实参为 &slow。").is_ok());
         let mut failure = article_repair::Failure::default();
         check_body_prose(&m, &BTreeMap::new(), "传入 &slow 就会立即调用 slow。",
             "哪个参数发生变化？", "只有第一个实参发生变化。", &mut failure);
