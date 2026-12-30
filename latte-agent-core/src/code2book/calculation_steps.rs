@@ -5,6 +5,7 @@ use tree_sitter::Node;
 pub(super) mod callers;
 pub(super) mod context;
 mod flow;
+pub(super) mod diagram;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Guide {
@@ -439,7 +440,7 @@ impl Guide {
 }
 
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) {
-    let illustrated = call_diagram::render(m, md, html);
+    let illustrated = diagram::render(m, md, html);
     for guide in &m.calculation_steps {
         if illustrated && guide.function == m.symbol && guide.steps.len() == 1
             && guide.caller_path.is_none() && guide.branch_line.is_none()

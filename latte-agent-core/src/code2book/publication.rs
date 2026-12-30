@@ -609,6 +609,7 @@ pub(super) fn publish(
         receipt["_blocks"]["calculation_steps"] = json!(material.calculation_steps);
     }
     receipt["_blocks"]["dependencies"] = json!(deps);
+    receipt["_blocks"]["diagram_plan"] = calculation_steps::diagram::brief(material);
     receipt["_blocks"]["paragraphs"] = article_blocks::receipts(&receipt, draft, material)?;
     receipt["_review_seal"] = json!(seal(&receipt, &deps)?);
     if let Some(record) = &material.experiment {
@@ -849,6 +850,11 @@ fn read_review(
         material.experiment = Some(record);
         material.branch_prediction = None;
         material.calculation_origins = None;
+    }
+    if let Some(plan) = saved["_blocks"].get("diagram_plan") {
+        if *plan != calculation_steps::diagram::brief(material) {
+            return Err(format!("{input} 图解规划与源码不符，请重新审核"));
+        }
     }
     let draft: Draft = decode(raw).map_err(|e| format!("{input}：{e}"))?;
     let signature = approval(material, &draft)?;

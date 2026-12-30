@@ -95,6 +95,10 @@ export async function openDocViewer(path: string, opts: { back?: boolean } = {})
       item.textContent = h.textContent ?? "";
       item.addEventListener("click", (e) => {
         e.preventDefault();
+        // A heading inside a collapsed source appendix has no scroll target.
+        for (let box = h.closest("details"); box; box = box.parentElement?.closest("details") ?? null) {
+          box.open = true;
+        }
         h.scrollIntoView({ behavior: "smooth", block: "start" });
       });
       tocEl.appendChild(item);

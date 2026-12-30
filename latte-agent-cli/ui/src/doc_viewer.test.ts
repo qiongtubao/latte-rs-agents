@@ -49,6 +49,18 @@ describe("doc_viewer", () => {
     expect(content.querySelector("h3")!.id).toMatch(/^doc-h-/);
   });
 
+  it("目录先展开源码附录再定位标题", async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, text: async () =>
+      "# 正文\n\n::: details 查看原文\n\n## 补充源码\n\n内容\n\n:::\n" });
+    await openDocViewer("docs/chapter.md");
+    const box = document.querySelector<HTMLDetailsElement>(".doc-viewer details")!;
+    expect(box.open).toBe(false);
+    const scroll = vi.fn(() => box.open);
+    box.querySelector("h4")!.scrollIntoView = scroll;
+    document.querySelector<HTMLElement>(".doc-viewer-toc .toc-h4")!.click();
+    expect(scroll).toHaveReturnedWith(true);
+  });
+
   it("接口失败时显示错误，不白屏", async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404, text: async () => "not found" });
     await openDocViewer(".latte/learn/none.md");

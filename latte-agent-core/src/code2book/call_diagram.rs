@@ -178,28 +178,36 @@ pub(super) fn opening(m: &Material) -> Option<(String, String)> {
     ))
 }
 
-pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
-    let Some((callee, value, callback)) = local_facts::forwarded_callback(m) else {
-        return false;
-    };
-    let Some(r) = &m.callback_routes else {
-        return false;
-    };
+pub(super) fn drawable(m: &Material) -> Option<&Routes> {
+    let (callee, value, callback) = local_facts::forwarded_callback(m)?;
+    let r = m.callback_routes.as_ref()?;
     let entry = &m.symbol;
     if [entry.as_str(), callee, value, callback]
         .iter()
         .any(|s| s.len() > 23 || !identifier(s) || !s.is_ascii())
     {
-        return false;
+        return None;
     }
     if callback.len() + value.len() > 24 {
-        return false;
+        return None;
     }
+    Some(r)
+}
+
+pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
+    let Some((callee, value, callback)) = local_facts::forwarded_callback(m) else {
+        return false;
+    };
+    let Some(r) = drawable(m) else {
+        return false;
+    };
+    let entry = &m.symbol;
     let title = "一次调用，两条返回路径";
     let caption = format!(
         "沿箭头只走一条路。{entry} 传出的 &{callback}，到了 {callee} 里就由第二个参数 {} 接收。",
         r.parameter
     );
+    let caption = escape(&caption);
     let source = format!(
         "{} · 第 {} 行直接返回，第 {} 行通过函数指针调用。",
         r.path, r.direct, r.delegated
@@ -306,6 +314,10 @@ mod tests {
         let (mut md, mut html) = (String::new(), String::new());
         assert!(!render(&m, &mut md, &mut html));
         m.callback_routes = Some(routes);
+        assert_eq!(
+            calculation_steps::diagram::brief(&m)["kind"],
+            "callback_returns"
+        );
         assert!(render(&m, &mut md, &mut html));
         assert!(md.contains("```mermaid") && md.contains("调用 fallback") && html.contains("<svg"));
         assert!(html.contains("第 4 行直接返回") && !html.contains("<script"));

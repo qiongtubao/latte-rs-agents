@@ -7314,6 +7314,7 @@ fn prepare_with_upstream(
     if let Some(proof) = article_batches::calculation_evidence(&material) {
         facts.insert("calculation_evidence", proof);
     }
+    facts.insert("diagram_plan", calculation_steps::diagram::brief(&material));
     let legacy = selected.and_then(legacy_check);
     let contract = article_contract::ArticleContract::new(
         &reference, &material, &facts, upstream, material.coverage.as_ref().or(legacy.as_ref()),
