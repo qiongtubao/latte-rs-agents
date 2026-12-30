@@ -131,3 +131,30 @@ it("跨章连读合并相同篇目，保留各跳转行并只复审对应两篇"
     expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,c");
   } finally { request.mockRestore(); }
 });
+
+it("短路演示区分逻辑与和逻辑或，不影响审核选择", async () => {
+  const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
+    revision: "abc", articles: [{ key: "a", report: { rows: [], warnings: [], short_circuit: [
+      { left: 3, right: 4, operator: "||" }, { left: 5, right: 6, operator: "&&" },
+      { left: 7, right: 8, operator: "|" },
+    ] } }],
+  });
+  try {
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/book1/README.md",
+      subtasks: [{ title: "章", subtasks: [{ title: "[a] 判断", task_type: "code2book_article" }] }] }],
+      "plan-workflow:code2book_plan:book1-1", vi.fn())!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    review.mount(box, document.createElement("button"), document.createElement("button"));
+    box.querySelectorAll<HTMLButtonElement>(".book-views button")[2].click();
+    await vi.waitFor(() => expect(box.querySelectorAll(".book-short-circuit")).toHaveLength(2));
+    const [or, and] = box.querySelectorAll(".book-short-circuit");
+    expect(or.textContent).toContain("继续求值第 4 行");
+    expect(and.textContent).toContain("跳过第 6 行");
+    for (const demo of [or, and]) demo.querySelector("button")!.click();
+    expect(or.textContent).toContain("跳过第 4 行");
+    expect(and.textContent).toContain("继续求值第 6 行");
+    expect(box.querySelector(".book-review-pick")!.getAttribute("aria-pressed")).toBe("false");
+  } finally { request.mockRestore(); }
+});

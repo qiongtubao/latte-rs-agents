@@ -120,6 +120,16 @@ pub(super) fn check(
         }
     }
     let c = graph_language(&source.path).ok()? == "c";
+    if c && (text.contains("求值") || text.contains("跳过")) && !EXPERIMENT_FILE.is_match(text) {
+        if let Some(reason) = lines.cwd.and_then(|cwd| {
+            let raw = lines.pinned(cwd, survey, &source.path).ok()?;
+            shared_statements::short_circuit::check(article, raw, text)
+        }) {
+            if !inherited_guard(survey, article) {
+                return Some(reason);
+            }
+        }
+    }
     if c && field.ends_with(".condition") {
         if observe.contains("返回") && observe.contains('E') {
             if let Some(reason) = lines.cwd.and_then(|cwd| {

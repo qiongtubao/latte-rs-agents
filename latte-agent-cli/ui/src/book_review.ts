@@ -12,6 +12,7 @@ type BranchReport = {
     path: string;
     report: null | {
       rows: { line: number; test: string; action: string; main: boolean; contrast: boolean }[];
+      short_circuit?: { left: number; right: number; operator: "&&" | "||" }[];
       warnings: string[];
       supplement: string | null;
     };
@@ -196,6 +197,31 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
               const cases = [row.main && "主例", row.contrast && "对照"].filter(Boolean);
               const label = cases.length ? cases.join("、") + "提及" : "待核实 · 未提及";
               line(item, label + " ｜ " + path + ":" + row.line + " " + row.test + " → " + row.action);
+            }
+            for (const { left, right, operator } of report.short_circuit ?? []) {
+              if (!["&&", "||"].includes(operator) || !Number.isSafeInteger(left)
+                || !Number.isSafeInteger(right) || left < 1 || right <= left) continue;
+              const demo = document.createElement("section");
+              demo.className = "book-short-circuit";
+              const heading = document.createElement("strong");
+              heading.textContent = "短路求值 · " + (operator === "||" ? "逻辑或 ||" : "逻辑与 &&");
+              const yes = button("左侧为真");
+              const no = button("左侧为假");
+              const result = document.createElement("div");
+              result.setAttribute("aria-live", "polite");
+              const show = (truth: boolean) => {
+                yes.setAttribute("aria-pressed", String(truth));
+                no.setAttribute("aria-pressed", String(!truth));
+                const evaluate = operator === "&&" ? truth : !truth;
+                result.textContent = "假设第 " + left + " 行为" + (truth ? "真" : "假") + "，"
+                  + (evaluate ? "继续求值第 " + right + " 行，结果取决于右侧。"
+                    : "跳过第 " + right + " 行，表达式已确定为" + (truth ? "真" : "假") + "。");
+              };
+              yes.onclick = () => show(true);
+              no.onclick = () => show(false);
+              show(false);
+              demo.append(heading, yes, no, result);
+              item.append(demo);
             }
             for (const warning of report.warnings) line(item, "待核实 · " + warning);
             if (report.supplement) line(item, "待核实 · " + report.supplement);

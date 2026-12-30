@@ -80,3 +80,7 @@
 }
 .book-reading-paths code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; background: #e8eff6; padding: 8px; }
 .book-reading-paths summary:has(+ code) { font: 12px/1.6 monospace; color: #536884; }
+.book-short-circuit { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: #f1f5f9; }
+.book-short-circuit strong { display: block; color: #18395b; }
+.book-short-circuit button { margin: 6px 6px 6px 0; padding: 5px 9px; font-size: 13px; border-radius: 6px; border: 1px solid #bfdbfe; background: white; color: #2456a6; cursor: pointer; }
+.book-short-circuit button[aria-pressed=true] { color: white; background: #1d4ed8; border-color: #1d4ed8; }

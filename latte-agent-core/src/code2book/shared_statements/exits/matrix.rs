@@ -66,16 +66,22 @@ fn inspect(a: &Article, raw: &str, function: Node<'_>) -> Option<Value> {
         add(line(exit), test, action, token);
     }
     let mut warnings = vec![];
+    let rules = short_circuit::rules(a, raw, function);
     for (label, c, o) in main
         .map(|m| ("主例", &m.condition, &m.observe))
         .into_iter()
         .chain(contrast.map(|m| ("对照", &m.condition, &m.observe)))
     {
+        for (slot, text) in [("条件", c), ("观察", o)] {
+            if let Some(reason) = short_circuit::conflict(&rules, text) {
+                warnings.push(format!("{label}{slot}：{reason}"));
+            }
+        }
         if let Some(reason) = missing_guard(a, raw, c, o) {
             warnings.push(format!("{label}：{reason}"));
         }
     }
-    Some(json!({"rows":rows,"warnings":warnings,"supplement":third_path(body,raw,&a.source)}))
+    Some(json!({"rows":rows,"short_circuit":rules,"warnings":warnings,"supplement":third_path(body,raw,&a.source)}))
 }
 
 pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
