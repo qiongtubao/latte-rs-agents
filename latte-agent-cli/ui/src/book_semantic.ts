@@ -52,6 +52,7 @@ function parsePlan(plan: Plan, book: string, samples: Sample[]) {
 }
 
 type Report = {
+  memory?: {status: "ok" | "fallback" | "local"; provider?: string; hits?: number} | null;
   focus?: Focus; role?: Role; origin?: string; recall?: Record<string,string>;
   book: string; key: string; provider: string; model: string; card: Copy;
   verdict: { label: Label; reading: string; field: keyof Copy; quote: string; reason: string; reference?: string; citation?: string };
@@ -212,6 +213,13 @@ export function semanticTrial(book: string, samples: Sample[], refer: (key: stri
         const cite = node("div", "核对依据　" + r.origin + " · " + source(v));
         cite.style.overflowWrap = "anywhere";
         item.append(cite);
+      }
+      if (itemFocus === "bridge" && r.memory) {
+        const {status, provider, hits} = r.memory;
+        const summary = status === "ok"
+          ? `书稿记忆 · ${provider} 命中 ${hits ?? 0} 条，仅用于排序`
+          : status === "fallback" ? "书稿记忆不可用，已改用本地前文" : "仅检索本地前文";
+        item.append(node("div", summary + ` · 选入 ${Object.keys(r.recall ?? {}).length} 条前文`));
       }
       if (itemFocus === "bridge" && r.recall && Object.keys(r.recall).length) {
         const memory = node("details");

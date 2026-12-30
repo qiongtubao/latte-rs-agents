@@ -172,7 +172,7 @@ class Editor(Writer):
         return dict(verdict="ok")
 
 
-def run(tmp, server):
+def fixture(tmp, server):
     home = tmp / "home"
     shutil.copytree(ROOT / "config/workflows", home / "workflows.d")
     models = tmp / "models.toml"
@@ -198,6 +198,11 @@ int serve(int x) { return route(x, &recover); }
     git("-c", "user.name=Demo", "-c", "user.email=test@example.invalid", "commit", "-qm", "demo")
     server.challenged = False
     server.cards = server.edits = server.reassessed = 0
+    return home, cwd, models
+
+
+def run(tmp, server):
+    home, cwd, models = fixture(tmp, server)
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, dict(os.environ, LATTE_HOME=str(home)), "/code2book paths=lib.c")
     assert server.cards == server.edits == server.reassessed == 1, result[-1800:]
     assert "plan-workflow:code2book_plan:" in result, result[-1800:]

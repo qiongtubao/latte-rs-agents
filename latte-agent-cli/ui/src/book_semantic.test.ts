@@ -119,7 +119,7 @@ it("技术和编辑审核只接受本角色的证据，转交意见保留证据"
   const request = vi.spyOn(getTransport(),"request").mockResolvedValueOnce({roles:[]})
     .mockResolvedValueOnce(["review"]).mockResolvedValueOnce({...report,role:"book_reader"})
     .mockResolvedValueOnce(report).mockResolvedValueOnce({...report,role:"book_editor",focus:"bridge"})
-    .mockResolvedValueOnce({...report,role:"book_editor",focus:"bridge",origin:"第一章",
+    .mockResolvedValueOnce({...report,role:"book_editor",focus:"bridge",origin:"第一章",memory:{status:"ok",provider:"sqlite",hits:3},
       verdict:{...verdict,reference:"previous",citation:"能辨认入口"}});
   const refer=vi.fn();
   const {view,load}=semanticTrial(book,[{key:"a",...card}],refer);
@@ -137,6 +137,7 @@ it("技术和编辑审核只接受本角色的证据，转交意见保留证据"
       expect(view.querySelector("article")).toBeNull();
       run.click();
       await vi.waitFor(()=>expect(view.querySelector("article")?.textContent).toContain(expected));
+      if (focus === "bridge") expect(view.textContent).toContain("sqlite 命中 3 条，仅用于排序 · 选入 0 条前文");
       view.querySelector<HTMLButtonElement>("article button")!.click();
       expect(refer).toHaveBeenLastCalledWith("a",expect.stringContaining(expected));
     }

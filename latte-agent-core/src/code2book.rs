@@ -53,7 +53,7 @@ pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
 mod recall;
-pub use recall::{index_memory, preview_memory};
+pub use recall::{index_memory, preview_memory, sync_memory};
 mod manuscript;
 pub use manuscript::{manuscript, Revision as ManuscriptRevision};
 mod routing;
@@ -7568,12 +7568,15 @@ pub(crate) fn article_resume(
     let root = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf());
     let _guard = publication::lock(&root, id)?;
-    let observed: Value = decode(loaded)?;
+    let mut observed: Value = decode(loaded)?;
     let base = publication::article_base(&root, id, chapter, article)?;
     if observed["_article_base"] != base {
         return Ok(ArticleResume::PublicationChanged);
     }
     let book = snapshot(&root, id)?;
+    if !recall::check_frozen(&root, id, &book, article, &mut observed) {
+        return Ok(ArticleResume::Reload);
+    }
     let (_, mut latest, _) = article_inputs(&root, topic, &book, workflow)?;
     latest["_article_base"] = json!(base);
     Ok(if observed == latest {
@@ -7831,6 +7834,8 @@ pub(crate) async fn execute(
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
+            drop(_guard);
+            let memory = recall::after_commit(cwd, wf_id).await;
             let next = book
                 .source_scope
                 .as_ref()
@@ -7838,7 +7843,7 @@ pub(crate) async fn execute(
                 .map(|_| format!("可用 `/code2book --continue {wf_id}` 重新核验待展开调用并尝试续卷。\n"))
                 .unwrap_or_default();
             Ok(format!(
-                "{summary}已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\n{next}BOOK_OUTLINE: {wf_id}"
+                "{summary}已保存大纲 `{wf_id}` · [{rel}]({rel})\n可用 `/book-plan {wf_id}` 单独生成看板提案。\n{next}{memory}BOOK_OUTLINE: {wf_id}"
             ))
         }
         Action::OutlineReference => {
@@ -7883,7 +7888,16 @@ pub(crate) async fn execute(
                 if !matches!(action, Action::LoadArticle) || raw != reference {
                     return Err("历史命令需要单独的文章引用".into());
                 }
-                return publication::history::execute(cwd, &book, &reference, request, workflow);
+                let restore = matches!(request, publication::history::Request::Restore(_));
+                let result = publication::history::execute(cwd, &book, &reference, request, workflow)?;
+                drop(_guard);
+                if restore {
+                    let memory = recall::after_commit(cwd, id).await;
+                    if !memory.is_empty() {
+                        return Ok(format!("{result}\n{memory}"));
+                    }
+                }
+                return Ok(result);
             }
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
             let polish_base = if polish::selection(topic).is_some() {
@@ -7917,6 +7931,12 @@ pub(crate) async fn execute(
             }
             if matches!(action, Action::LoadArticle) {
                 payload["_article_base"] = json!(publication::article_base(cwd, id, chapter, article)?);
+                drop(_guard);
+                if polish_base.is_none() && workflow.name == ARTICLE_WORKFLOW {
+                    if let Some(rows) = recall::writing(cwd, id, &book, article).await {
+                        payload["_reading_memory"] = rows;
+                    }
+                }
                 return encode(&payload);
             }
             let loaded = get("material")?;
@@ -7925,6 +7945,9 @@ pub(crate) async fn execute(
                 .and_then(|fields| fields.remove("_article_base"))
                 .ok_or("缺少本篇验收稿版本，请重新加载文章材料")?;
             let base = base.as_str().ok_or("本篇验收稿版本无效，请重新加载文章材料")?;
+            if !recall::check_frozen(cwd, id, &book, article, &mut observed) {
+                return Err("引用的前文小结已变化，请重新加载文章材料".into());
+            }
             if observed != payload {
                 return Err("写作期间源码、实验或上游文章发生变化，请重新加载文章材料".into());
             }
@@ -8025,8 +8048,10 @@ pub(crate) async fn execute(
             let previous = changed.as_ref().map(|(before, fields)| (base, before, fields.as_slice()));
             let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
+            drop(_guard);
+            let memory = recall::after_commit(cwd, id).await;
             Ok(format!(
-                "BOOK_ARTICLE: {md_path}\n已发布《{}》· [{md_path}]({md_path}){comparison}{advice}",
+                "BOOK_ARTICLE: {md_path}\n{memory}已发布《{}》· [{md_path}]({md_path}){comparison}{advice}",
                 material.title
             ))
         }

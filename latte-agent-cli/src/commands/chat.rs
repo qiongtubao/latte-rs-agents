@@ -903,6 +903,7 @@ impl ChatSession {
             }
             "/book-read" => {
                 let memory = match rest.as_slice() {
+                    [book, "sync"] => Some(latte_agent_core::code2book::sync_memory(&self.goal_cwd, book, false).await),
                     [book, "index"] => Some(latte_agent_core::code2book::index_memory(&self.goal_cwd, book).await),
                     [book, "recall", key] => Some(latte_agent_core::code2book::preview_memory(&self.goal_cwd, book, key).await),
                     _ => None,
@@ -3499,6 +3500,7 @@ fn print_help() {
          /book-outline <topic> Produce a reviewed code-to-book outline\n\
          /book-outline --migrate <id> Recheck a prior outline at HEAD as a new edition\n\
          /memory status | recall <query> | retain <id> <text>    Project memory without a model turn\n\
+         /book-read <id> sync    Send only changed summaries to project memory\n\
          /book-read <id> index   Send lesson summaries to the configured memory backend\n\
          /book-read <id> recall <key>   Preview bridge evidence without model calls\n\
          /book-read <id> plan    Preview automatic checks without model calls\n\

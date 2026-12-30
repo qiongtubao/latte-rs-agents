@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,7 @@ class Writer(BaseHTTPRequestHandler):
         if page == "two":
             assert QUESTION not in prompt
         if "独立盲读" in prompt:
+            assert "_reading_memory" not in prompt and "earlier_lessons" not in prompt
             assert "段落目标" not in prompt
             assert "再次调用会发生变化吗？" in prompt
             for private in ["仍然得到相同的整数六十四", "int alloc(void)", "callback_ctx", PARKED, "followups"]:
@@ -137,6 +139,9 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
+            if page == "three" and not self.server.choice:
+                assert "earlier_lessons" in prompt and "读懂返回值one" in prompt, prompt
+                self.server.bridges += 1
             assert "段落目标 · 开场" in prompt and "小结：" in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？",
@@ -207,7 +212,12 @@ def run(tmp, server):
     book = dict(schema_version=1, revision=git("rev-parse", "HEAD"), format="both",
                 review_sources={}, outline=dict(title="返回值", promise="阅读返回值", parts=[part]))
     (dest / "outline.json").write_text(json.dumps(book, ensure_ascii=False))
-    env = dict(os.environ, LATTE_HOME=str(home))
+    memory = tmp / "memory.toml"
+    db = tmp / "memory.sqlite"
+    memory.write_text(f'[backend]\ntype="sqlite"\npath="{db}"\n')
+    env = dict(os.environ, LATTE_HOME=str(home), LATTE_AGENT_MEMORY_CONFIG=str(memory),
+               LATTE_BOOK_MEMORY_AUTO="1")
+    server.bridges = 0
     server.attempts = server.triage = 0
     server.readers = []
     server.choice = None
@@ -217,6 +227,15 @@ def run(tmp, server):
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
+    assert server.bridges == 1
+    with sqlite3.connect(db) as store:
+        records = dict(store.execute("SELECT id,body FROM memories"))
+    assert set(records) == set(keys)
+    assert all(ANSWER in body and "已核验" in body for body in records.values())
+    state = dest / "memory.json"
+    before = state.stat().st_mtime_ns
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, "/book-read book sync")
+    assert '"receipt":"unchanged"' in result and state.stat().st_mtime_ns == before
     assert server.attempts == server.triage == 2
     assert server.readers == ["one", "two", "two", "three"]
     assert server.repaired == 1

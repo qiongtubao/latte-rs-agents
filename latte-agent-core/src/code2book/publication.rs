@@ -1399,6 +1399,33 @@ mod tests {
     }
 
     #[test]
+    fn memory_resume_checks_frozen_paragraph_without_backend_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path();
+        let (book, _) = review_fixture(cwd, &[("start", &[]), ("middle", &[]), ("last", &[])]);
+        let text = "返回多少？分配的结果是指针。";
+        let mut receipt = json!({"recap":text, "_blocks":{
+            "dependencies":{}, "paragraphs":{"version":1,"entries":{
+                "recap":{"status":"accepted","content_sha256":sha256(text.as_bytes())}
+            }}
+        }});
+        receipt["_review_seal"] = json!(seal(&receipt, &Dependencies::new()).unwrap());
+        let path = published_draft("book", "sample", "start");
+        atomic_write(cwd, &path, &encode(&receipt).unwrap()).unwrap();
+        let frozen = json!({"_reading_memory":[{"key":"start",
+            "recap":format!("已核验正文小结 · 分配 · {text}")}]});
+        let check = |mut value: Value| recall::check_frozen(cwd, "book", &book, "last", &mut value);
+        assert!(check(frozen.clone()));
+        let mut injected = frozen.clone();
+        injected["_reading_memory"][0]["recap"] = json!("任意外部文本");
+        assert!(!check(injected));
+        receipt["recap"] = json!("未经审核的新段落");
+        assert!(verified_blocks(&receipt).unwrap());
+        atomic_write(cwd, &path, &encode(&receipt).unwrap()).unwrap();
+        assert!(!check(frozen));
+    }
+
+    #[test]
     fn callbacks_reach_only_the_verified_target_and_survive_resume() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();

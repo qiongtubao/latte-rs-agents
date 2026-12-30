@@ -88,22 +88,118 @@ pub(super) async fn lookup(
     })
 }
 
-pub async fn index_memory(cwd: &Path, book: &str) -> Result<Value, String> {
+fn automatic() -> bool {
+    std::env::var("LATTE_BOOK_MEMORY_AUTO").as_deref() == Ok("1")
+        && std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").is_some()
+}
+
+// Serialize memory refreshes separately. Take a consistent snapshot under
+// the publication lock, but never hold that lock over backend I/O.
+async fn sync(project: &Path, book: &str, force: bool) -> Result<Value, String> {
+    if !key(book) {
+        return Err("无效的大纲 ID".into());
+    }
+    let path = format!(".latte/code2book/{book}/memory.json");
+    let lock = output_target(project, &format!(".latte/code2book/{book}/memory.lock"))?;
+    let _sync = latte_doc_core::lock_async(&lock, latte_doc_core::DEFAULT_WAIT, || false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (namespace, memory, records) = {
+        let file = output_target(
+            project,
+            &format!(".latte/code2book/{book}/publication.lock"),
+        )?;
+        let _read = latte_doc_core::lock_async(&file, latte_doc_core::DEFAULT_WAIT, || false)
+            .await
+            .map_err(|e| e.to_string())?;
+        if board_context::open(
+            project,
+            &format!(".latte/code2book/{book}/pending-publication.json"),
+        )?
+        .is_some()
+        {
+            return Err("发布尚未完成".into());
+        }
+        let saved: Book = board_context::read(project, &book_store(book))?.ok_or("大纲不存在")?;
+        if saved.schema_version != SCHEMA {
+            return Err("不支持的大纲版本".into());
+        }
+        let Some(memory) = configured(project, book, &saved).map_err(|e| e.to_string())? else {
+            if force {
+                return Err("请先设置 LATTE_AGENT_MEMORY_CONFIG 并启用记忆后端".into());
+            }
+            return Ok(json!({"receipt":"disabled"}));
+        };
+        let records = lessons(project, book, &saved.outline, None, false)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>();
+        (
+            namespace(book, &saved).map_err(|e| e.to_string())?,
+            memory,
+            records,
+        )
+    };
+    let mut checkpoint = if force {
+        Default::default()
+    } else {
+        board_context::read::<latte_agent_mem::Checkpoint>(project, &path)?.unwrap_or_default()
+    };
+    let (receipt, count) = match memory
+        .retain_changed(&records, &mut checkpoint)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        None => (json!("unchanged"), 0),
+        Some((receipt, n)) => {
+            atomic_write(project, &path, &encode(&checkpoint)?)?;
+            (json!(receipt), n)
+        }
+    };
+    Ok(
+        json!({"namespace":namespace,"provider":memory.provider,"records":records.len(),"changed":count,"receipt":receipt}),
+    )
+}
+
+pub(super) async fn after_commit(project: &Path, book: &str) -> String {
+    if !automatic() {
+        return String::new();
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        sync(project, book, false),
+    )
+    .await;
+    match result {
+        Ok(Ok(v)) if v["receipt"] == "disabled" => String::new(),
+        Ok(Ok(v)) => format!(
+            "书稿记忆 · {} · {} · {} 条变更\n",
+            v["provider"].as_str().unwrap_or_default(),
+            v["receipt"].as_str().unwrap_or_default(),
+            v["changed"]
+        ),
+        other => {
+            let reason = match other {
+                Ok(Err(e)) => e,
+                _ => "超时，写入结果待确认".into(),
+            };
+            tracing::warn!(book, %reason,"book memory refresh incomplete");
+            format!("书稿记忆未确认，{reason}。可用 /book-read {book} sync 检查并补同步。\n")
+        }
+    }
+}
+
+pub async fn sync_memory(cwd: &Path, book: &str, force: bool) -> Result<Value, String> {
     let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_owned());
-    let saved = snapshot(&project, book)?;
-    let memory = configured(&project, book, &saved)
-        .map_err(|e| e.to_string())?
-        .ok_or("请先设置 LATTE_AGENT_MEMORY_CONFIG 并启用记忆后端")?;
-    let records: Vec<_> = lessons(&project, book, &saved.outline, None)
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect();
-    let namespace = namespace(book, &saved).map_err(|e| e.to_string())?;
-    let receipt = memory.retain(&records).await.map_err(|e| e.to_string())?;
-    Ok(
-        json!({"namespace":namespace,"provider":memory.provider,"records":records.len(),"receipt":receipt}),
-    )
+    if !key(book) || board_context::open(&project, &book_store(book))?.is_none() {
+        return Err("无效或不存在的大纲".into());
+    }
+    sync(&project, book, force).await
+}
+
+pub async fn index_memory(cwd: &Path, book: &str) -> Result<Value, String> {
+    sync_memory(cwd, book, true).await
 }
 
 pub async fn preview_memory(cwd: &Path, book: &str, article: &str) -> Result<Value, String> {
@@ -140,6 +236,7 @@ fn lessons(
     book: &str,
     outline: &Outline,
     stop: Option<&str>,
+    verified_only: bool,
 ) -> Vec<(usize, Record)> {
     let mut hashes = BTreeMap::<String, String>::new();
     let mut rows = vec![];
@@ -154,7 +251,7 @@ fn lessons(
             break;
         }
 
-        let Some(step) = &a.reader else { continue };
+        let step = a.reader.as_ref();
         if !key(&a.key) || !key(&ch.key) {
             continue;
         }
@@ -165,7 +262,15 @@ fn lessons(
             let mut raw = vec![];
             file.take(2 * 1024 * 1024).read_to_end(&mut raw).ok()?;
             let data: Value = serde_json::from_slice(&raw).ok()?;
-            if !publication::verified_blocks(&data).ok()?
+            // The review seal authenticates the block manifest. Check the
+            // actual paragraph against that manifest before indexing it.
+            let summary = data["recap"].as_str()?;
+            let paragraphs = &data["_blocks"]["paragraphs"];
+            let entry = &paragraphs["entries"]["recap"];
+            if paragraphs["version"] != 1
+                || entry["status"] != "accepted"
+                || entry["content_sha256"] != publication::sha256(summary.as_bytes())
+                || !publication::verified_blocks(&data).ok()?
                 || !data["_blocks"]["dependencies"]
                     .as_object()?
                     .iter()
@@ -174,13 +279,17 @@ fn lessons(
                 return None;
             }
             hashes.insert(a.key.clone(), publication::sha256(&raw));
-            Some(data["recap"].as_str()?.chars().take(160).collect())
+            Some(summary.chars().take(160).collect())
         })();
         let text = match recap {
             Some(summary) if !summary.trim().is_empty() => {
                 format!("已核验正文小结 · {} · {}", a.title, summary)
             }
-            _ => format!("大纲目标，未核实正文 · {} · {}", a.title, step.goal),
+            _ if verified_only => continue,
+            _ => match step {
+                Some(step) => format!("大纲目标，未核实正文 · {} · {}", a.title, step.goal),
+                None => format!("大纲问题，未核实正文 · {} · {}", a.title, a.question),
+            },
         };
         rows.push((
             index,
@@ -191,6 +300,114 @@ fn lessons(
         ));
     }
     rows
+}
+
+// Memory can rank prior explanations, never supply their text. The frozen
+// selection is checked locally on resume and submission without a new query.
+fn candidates(
+    project: &Path,
+    book: &str,
+    outline: &Outline,
+    current: &Article,
+) -> Vec<(usize, Record)> {
+    let words = terms(&query(current));
+    let previous = outline_articles(outline)
+        .take_while(|r| r.key != current.key)
+        .last();
+    lessons(project, book, outline, Some(&current.key), true)
+        .into_iter()
+        .filter(|(_, r)| {
+            !previous.is_some_and(|p| p.key == r.id)
+                && !current.writing_dependencies().contains(&r.id)
+                && !current
+                    .reader
+                    .as_ref()
+                    .is_some_and(|step| step.from == r.id)
+                && words.intersection(&terms(&r.text)).take(2).count() == 2
+        })
+        .collect()
+}
+
+fn hint(r: &Record) -> Value {
+    json!({"key":r.id,"recap":r.text.chars().take(220).collect::<String>()})
+}
+
+pub(super) async fn writing(
+    project: &Path,
+    book: &str,
+    saved: &Book,
+    article: &str,
+) -> Option<Value> {
+    if !automatic() {
+        return None;
+    }
+    let current = outline_articles(&saved.outline).find(|r| r.key == article)?;
+    let mut rows = candidates(project, book, &saved.outline, current);
+    if rows.is_empty() {
+        return None;
+    }
+    let (hits, meta) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        lookup(project, book, saved, article),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if meta["status"] != "ok" {
+        return None;
+    }
+    let words = terms(&query(current));
+    let facts: Vec<_> = hits
+        .iter()
+        .filter(|h| h.record_id.is_none())
+        .map(|h| terms(&h.text))
+        .collect();
+    rows.sort_by_cached_key(|(index, r)| {
+        let tokens = terms(&r.text);
+        let direct = hits
+            .iter()
+            .position(|h| h.record_id.as_ref() == Some(&r.id));
+        let fact = facts
+            .iter()
+            .any(|f| f.intersection(&tokens).take(4).count() == 4);
+        std::cmp::Reverse((
+            direct.map(|n| hits.len() - n),
+            fact,
+            words.intersection(&tokens).count(),
+            *index,
+        ))
+    });
+    Some(Value::Array(
+        rows.iter().take(2).map(|(_, r)| hint(r)).collect(),
+    ))
+}
+
+pub(super) fn check_frozen(
+    project: &Path,
+    book: &str,
+    saved: &Book,
+    article: &str,
+    loaded: &mut Value,
+) -> bool {
+    let Some(value) = loaded
+        .as_object_mut()
+        .and_then(|v| v.remove("_reading_memory"))
+    else {
+        return true;
+    };
+    let Some(rows) = value
+        .as_array()
+        .filter(|rows| (1..=2).contains(&rows.len()))
+    else {
+        return false;
+    };
+    let Some(current) = outline_articles(&saved.outline).find(|r| r.key == article) else {
+        return false;
+    };
+    let allowed = candidates(project, book, &saved.outline, current);
+    let mut seen = BTreeSet::new();
+    rows.iter()
+        .all(|row| seen.insert(row["key"].as_str()) && allowed.iter().any(|(_, r)| hint(r) == *row))
 }
 
 pub(super) fn earlier(
@@ -215,7 +432,7 @@ pub(super) fn earlier(
         .filter(|h| h.record_id.is_none())
         .map(|h| terms(&h.text))
         .collect();
-    for (index, r) in lessons(project, book, outline, Some(&current.key)) {
+    for (index, r) in lessons(project, book, outline, Some(&current.key), false) {
         if Some(&r.id) == prev || r.id == reader.from {
             continue;
         }

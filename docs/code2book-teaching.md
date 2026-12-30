@@ -239,12 +239,29 @@ path = "/home/me/.config/latte/books.sqlite"
 在 Chat 里用实际大纲 ID 和篇目 key 替换以下占位符。
 
 ```text
+/book-read <id> sync
 /book-read <id> index
 /book-read <id> recall <key>
 /book-read <id> <key> <试读模型ID> bridge
 ```
 
-- index 是显式写入。每篇提交标题及核验过的正文小结，缺失时标注为未核实的大纲目标。返回 provider、namespace、条数及写入回执。Graphiti 的 queued 仅代表已入队，重复执行可能写入重复事件。
+- sync 只提交有变化的记录。第一次同步或更换存储位置时会建立新索引。
+- index 强制重新写入全部记录，适用于清空后端或丢失检查点。每篇提交标题及核验过的正文小结，缺失时标注为未核实的大纲目标。返回 provider、namespace、条数及写入回执。Graphiti 的 queued 仅代表已入队，重复执行可能写入重复事件。
 - recall 预览与 bridge 相同的前文证据，不调用试读模型。memory.hits 是后端原始命中数。最多三条本地前文进入 recall，跳过上篇、显式前置、本篇与后文。前置和上篇由 bridge 单独提供。后端内容仅影响排序，模型无法引用服务返回的任意文本。
 - memory.status 为 local 表示未启用，ok 表示检索完成，fallback 表示出错后回到原本的本地检索。写入失败会报告错误。
-- 项目根目录、大纲 ID、源码版本和目录内容共同决定隔离范围。修改目录后要重新索引，更新正文后也可手动刷新。外部 Agent 需要查看同一本书时，将 latte-memory 的项目参数设为该项目根目录，命名空间设为 index 返回的 namespace，建议只读。日常对话另用 agent 空间。
+- 项目根目录、大纲 ID、源码版本和目录内容共同决定隔离范围。未使用自动同步时，修改目录或正文后用 sync 更新。外部 Agent 需要查看同一本书时，将 latte-memory 的项目参数设为该项目根目录，命名空间设为 index 返回的 namespace，建议只读。日常对话另用 agent 空间。
+
+### 自动更新与写作衔接
+
+在设置 LATTE_AGENT_MEMORY_CONFIG 的同一进程环境中额外设置以下变量并重新启动 Chat 或 UI。默认关闭。此开关独立于通用对话的 LATTE_AGENT_MEMORY_WRITE，开启后即允许书稿向指定后端写入。
+
+```sh
+export LATTE_BOOK_MEMORY_AUTO=1
+```
+
+- 保存通过审核的大纲、发布文章或恢复历史版本后，自动同步本版书稿。未发表的篇目保留大纲目标，旧版目录缺少学习目标时只保存大纲问题。已发表篇目仅取有段落验收记录且内容、依赖校验通过的小结。前文失效时，下次同步将相关记录退回目录信息。
+- 书稿发布完成后释放发布锁，再单独串行同步。每次自动同步最多等待 8 秒。进度保存在 .latte/code2book/<id>/memory.json，包含存储位置、记录 ID 和正文的散列。后端失败不撤销已提交的书稿。Graphiti 追加事件，超时后应先核实是否已入队，再决定是否执行 sync。
+- 新写作任务最多等 3 秒检索。引擎只从本书已验收的较早篇目挑选相关小结，跳过上篇、直接学习前置和写作依赖。最多两条，每条含标题不超过 220 个字符，只供开场和小结批次参考。后端文本不能直接作为证据。缺少合格记录或检索失败时继续按原流程写作。
+- 本次选入的内容随写作材料保存。恢复、检查和发布时只核对冻结的小结及本地验收记录，不重新查询后端。若引用已失效，需重新加载材料。学习衔接试读报告另列后端命中数与实际选入数。
+
+离线验证使用 tests/blackbox/code2book_memory.py 和 tests/blackbox/code2book_callback_chat.py。前者验证 UI 重启、Chat 和后端切换，后者验证三篇文章的增量发布和衔接。
