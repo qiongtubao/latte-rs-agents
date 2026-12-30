@@ -129,3 +129,6 @@
 .book-trial button { margin: 6px 6px 0 0; padding: 6px 10px; cursor: pointer; border: 1px solid #bfdbfe; border-radius: 6px; color: #1d4ed8; background: #eff6ff; }
 .book-trial button[aria-pressed=true] { color: white; background: #1d4ed8; }
 .book-trial [role=status], .book-trial small { color: #92400e; }
+.book-semantic select { display: block; width: 100%; padding: 6px; margin-bottom: 6px; box-sizing: border-box; }
+.book-semantic > strong { display: block; margin-top: 8px; }
+.book-semantic article { padding: 10px; background: #f8fafc; border-radius: 8px; }

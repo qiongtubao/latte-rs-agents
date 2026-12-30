@@ -1,3 +1,4 @@
+import { semanticTrial } from "./book_semantic";
 import { readerTrial } from "./book_trial";
 import type { Sample } from "./book_assessment";
 import { evaluateCopy } from "./book_quality";
@@ -121,7 +122,7 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
     if (!cards.has(key)) creators.get(key)?.();
     cards.get(key)?.querySelector("textarea")?.focus();
   };
-  const trial = samples.length ? readerTrial(plan, samples, (key, reason) => {
+  const refer = (key: string, reason: string) => {
     if (!cards.has(key)) creators.get(key)?.();
     const card = cards.get(key)!;
     const note = card.querySelector("textarea")!;
@@ -132,8 +133,11 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
     }
     tab?.click();
     note.focus();
-  }) : undefined;
-  return { view, trial, attach(button: HTMLButtonElement) {
+  };
+  const trial = samples.length ? readerTrial(plan, samples, refer) : undefined;
+  const book = /^plan-workflow:code2book_plan:(wf-book_outline-[0-9]+)-/.exec(plan)?.[1];
+  const semantic = samples.length && book ? semanticTrial(book, samples, refer) : undefined;
+  return { view, trial, semantic, attach(button: HTMLButtonElement) {
     tab = button;
     refresh();
     if ([...records.values()].some(r => !r.accepted)) tab.click();

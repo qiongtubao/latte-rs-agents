@@ -162,7 +162,7 @@ function contents(books: ImportTask[], add: AddSelection, rename?: RenameTopic, 
 
 // Keep the original inputs mounted. Only the task list owns import state.
 export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelection,
-  branches?: { human?: { trial?: HTMLElement; view: HTMLElement; attach: (button: HTMLButtonElement) => void }; consistency?: HTMLElement; align?: AlignArticle; rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
+  branches?: { human?: { semantic?: { view: HTMLElement; load: () => void }; trial?: HTMLElement; view: HTMLElement; attach: (button: HTMLButtonElement) => void }; consistency?: HTMLElement; align?: AlignArticle; rename?: RenameTopic; table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
   const list = box.querySelector<HTMLElement>(".plan-import-list")!;
   const bar = element("div");
   bar.className = "book-views";
@@ -186,6 +186,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
         if (panel === list) panel.style.display = view === list ? "" : "none";
         else panel.hidden = panel !== view;
       }
+      if (branches?.human?.semantic?.view === view) branches.human.semantic.load();
       if (branches && (view === branches.table || view === branches.paths || view === branches.gaps || view === branches.consistency)) branches.load();
     };
     return tab;
@@ -198,6 +199,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
     if (branches.gaps) register("待补证", branches.gaps);
     if (branches.consistency) register("目录检查", branches.consistency);
     if (branches.human?.trial) register("独立试读", branches.human.trial);
+    if (branches.human?.semantic) register("模型试读", branches.human.semantic.view);
     if (branches.human) branches.human.attach(register("人工审核", branches.human.view));
   }
 }

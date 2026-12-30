@@ -1410,6 +1410,35 @@ fn board_book_outline(state: &AppState, id: &str) -> Result<String, (StatusCode,
     task.outline_path.ok_or((StatusCode::BAD_REQUEST, "书籍缺少大纲".into()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SemanticTrial {
+    key: String,
+    model: String,
+}
+
+// The role editor also lists disabled disk entries. Only offer models
+// the active resolver can actually build, without exposing credentials.
+pub(crate) async fn book_reader_models(State(state): State<AppState>) -> Json<Vec<String>> {
+    let backend = &state.backend;
+    let mut names: Vec<_> = backend.merged.read().models.models.iter()
+        .filter(|m| backend.resolver.build_model(&m.name).is_ok())
+        .map(|m| m.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    Json(names)
+}
+
+pub(crate) async fn book_semantic_trial(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<AppState>,
+    Json(input): Json<SemanticTrial>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    latte_agent_core::code2book::semantic_trial(
+        &state.backend.cwd, &state.backend.resolver, &id, &input.key, &input.model,
+    ).await.map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub(crate) async fn book_rejected_copy(
     axum::extract::Path(id): axum::extract::Path<String>,
     State(state): State<AppState>,

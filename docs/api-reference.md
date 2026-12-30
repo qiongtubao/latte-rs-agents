@@ -834,6 +834,14 @@ UI 上就是「保存到项目 / 保存到全局」两个按钮，共用这一�
 
 `report.rows` 仅列可识别的 C 顶层出口，`main` 和 `contrast` 表示观测文字提及对应名称，含否定句。空数组不保证分支完整。另有前提提示 `warnings` 和可选补充实验 `supplement`。接口不修改提案或看板。
 
+### `GET /api/books/reader-models`
+
+返回当前项目能解析且已启用的模型名数组。此请求不调用模型，也不验证提供商是否在线。
+
+### `POST /api/books/<id>/semantic-trial`
+
+用保存的大纲 ID 和请求体 `{"key":"lesson-1","model":"模型名"}` 发起一次独立试读。只接受篇目键和模型名。返回 `book`、`key`、`model`、`provider`、`card`（标题、问题、目标）和 `verdict`（label、reading、field、quote、reason）。label 取 clear、revise 或 unsure。调用失败或引文校验失败返回 400，不产生试读结论。不会创建任务或改变提案。
+
 ### `POST /api/tasks/import`
 
 批量导入任务（plan 工具批准后调用）。导入的任务一律进 `todo`，是否派发由用户在任务看板手动操作（不做自动调度）。

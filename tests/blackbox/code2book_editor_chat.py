@@ -14,6 +14,13 @@ from code2book_chat_e2e import call_chat, config
 
 class Editor(Writer):
     def reply(self, prompt):
+        if "只试读一张目录卡" in prompt:
+            assert [m["role"] for m in self.server.messages] == ["system", "user"]
+            content = self.server.messages[-1]["content"]
+            card = json.loads(content if isinstance(content, str) else content[0]["text"])
+            assert set(card) == {"title", "question", "goal"} and "lib.c" not in prompt
+            return dict(label="unsure", field="question", quote=card["question"],
+                        reading="我想知道数字会传给谁", reason="不知道入口在这里指谁")
         if "从一次真实操作中提炼读者" in prompt:
             self.server.cards += 1
             assert "读者起点" in prompt and "已学目标 {}" in prompt
@@ -193,6 +200,10 @@ int serve(int x) { return route(x, &recover); }
 
     server.gap_requests = 0
     before = path.read_bytes()
+    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
+                       dict(os.environ, LATTE_HOME=str(home)),
+                       f"/book-read {path.parent.name} lesson-1 deepseek-v4-flash")
+    assert '"label":"unsure"' in result and path.read_bytes() == before, result[-1800:]
     result = call_chat(ROOT / "target/debug/latte-agent", cwd, models,
                        dict(os.environ, LATTE_HOME=str(home)),
                        f"/code2book --review {path.parent.name} lesson-2,lesson-3 --auto-gap")

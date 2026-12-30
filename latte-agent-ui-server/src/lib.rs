@@ -763,6 +763,8 @@ fn build_router(state: AppState) -> Router {
         // 任务看板（docs/task-board-design.md §6）
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/import", post(import_tasks))
+        .route("/books/reader-models", get(book_reader_models))
+        .route("/books/:id/semantic-trial", post(book_semantic_trial))
         .route("/books/:id/rejected-copy", get(book_rejected_copy))
         .route("/books/:id/branches", get(book_branches))
         .route("/tasks/dispatch-ready", post(dispatch_ready))
