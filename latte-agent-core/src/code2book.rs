@@ -6904,11 +6904,19 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
         let _ = write!(md, "\n## 验证计划\n\n{condition}\n\n{target}\n");
         let _ = write!(html, "<h2>验证计划</h2><p>{condition}</p><p>{target}</p>");
     }
+    let opening = call_diagram::opening(m);
+    let mut appendix = (String::new(), String::new());
     for (heading, paragraphs) in article_blocks::published_sections(d, m) {
         let _ = write!(md, "\n## {heading}\n");
         let _ = write!(html, "<h2>{heading}</h2>");
         for paragraph in paragraphs {
             article_blocks::render(paragraph, &mut md, &mut html);
+        }
+        if heading == "先看一个具体问题" {
+            if let Some((statement, snippet)) = &opening {
+                md.push_str(statement);
+                html.push_str(snippet);
+            }
         }
         if heading == "实现为什么这样写" {
             calculation_steps::render(m, &mut md, &mut html);
@@ -6917,6 +6925,11 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
                 let _ = write!(md, "\n### 边界对照\n\n{note}\n");
                 let _ = write!(html, "<h3>边界对照</h3><p>{note}</p>");
             }
+            let (md, html) = if opening.is_some() {
+                (&mut appendix.0, &mut appendix.1)
+            } else {
+                (&mut md, &mut html)
+            };
             let _ = write!(
                 md,
                 "\n## 源码与中文注释\n\n`{source}`\n\n{note_guide}\n\n````{lang}\n{code}\n````\n"
@@ -6928,7 +6941,7 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
                 escape(&code)
             );
             if let Some(paths) = &m.argument_paths {
-                argument_paths::render(paths, &m.symbol, &mut md, &mut html);
+                argument_paths::render(paths, &m.symbol, md, html);
             }
             for evidence in &m.supporting_evidence {
                 let citation = format!(
@@ -6954,6 +6967,11 @@ fn render_article(m: &Material, d: &Draft) -> (String, String) {
                 );
             }
         }
+    }
+    if opening.is_some() {
+        let title = "展开核对原始代码、中文注释和行号";
+        let _ = write!(md, "\n::: details {title}\n{}\n:::\n", appendix.0);
+        let _ = write!(html, "<details><summary style=\"cursor:pointer\">{title}</summary>{}</details>", appendix.1);
     }
     (md, page(&m.title, &html))
 }

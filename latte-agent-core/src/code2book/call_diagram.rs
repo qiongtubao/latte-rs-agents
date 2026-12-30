@@ -80,22 +80,24 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
                         .collect::<String>()
                         == expected
                 {
-                    delegated = Some(line);
+                    delegated = Some((line, node.byte_range()));
                 } else if value.kind() == "identifier" {
-                    direct = Some(line);
+                    direct = Some((line, node.byte_range()));
                 }
             }
             _ => {}
         }
     }
+    let (direct, first) = direct?;
+    let (delegated, second) = delegated?;
     Some(Routes {
         path: source.path.clone(),
         parameter: name.into(),
         next: None,
-        direct: direct?,
-        delegated: delegated?,
-        direct_source: raw.lines().nth(direct? - 1)?.trim().to_owned(),
-        delegated_source: raw.lines().nth(delegated? - 1)?.trim().to_owned(),
+        direct,
+        delegated,
+        direct_source: raw[first].to_owned(),
+        delegated_source: raw[second].to_owned(),
     })
 }
 
@@ -151,6 +153,31 @@ pub(super) fn link_next(m: &Material, d: &mut Draft) {
     }
 }
 
+// Show the exact statement before introducing the vocabulary. The full
+// contiguous source and the reviewed line notes remain available below.
+pub(super) fn opening(m: &Material) -> Option<(String, String)> {
+    if !entry_lesson(m) {
+        return None;
+    }
+    let (&line, _) = m
+        .local_facts
+        .iter()
+        .find(|(_, f)| matches!(f, local_facts::Fact::CallbackReturn { .. }))?;
+    let statement = m.code.get(line.checked_sub(m.start_line)?)?.trim();
+    if statement.contains('`') || !statement.starts_with("return ") || !statement.ends_with(';') {
+        return None;
+    }
+    let label = format!("{} · 第 {line} 行", m.source_path);
+    Some((
+        format!("\n`{label}`\n\n````c\n{statement}\n````\n"),
+        format!(
+            "<small>{}</small><pre><code>{}</code></pre>",
+            escape(&label),
+            escape(statement)
+        ),
+    ))
+}
+
 pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
     let Some((callee, value, callback)) = local_facts::forwarded_callback(m) else {
         return false;
@@ -169,7 +196,10 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
         return false;
     }
     let title = "一次调用，两条返回路径";
-    let caption = format!("读图时只选一条路。{entry} 先传入函数地址，走后备路径时才通过 {} 调用 {callback}。两条路径的结果都经 {callee} 返回。", r.parameter);
+    let caption = format!(
+        "沿箭头只走一条路。{entry} 传出的 &{callback}，到了 {callee} 里就由第二个参数 {} 接收。",
+        r.parameter
+    );
     let source = format!(
         "{} · 第 {} 行直接返回，第 {} 行通过函数指针调用。",
         r.path, r.direct, r.delegated
@@ -217,6 +247,37 @@ flowchart TD
 <figcaption>{caption}</figcaption><small>{}</small></figure>"##,
         escape(&source)
     );
+    // Extract the return node alone, even for one-line conditionals.
+    // Avoid placing arbitrary comments or multi-line code in inline Markdown.
+    if entry_lesson(m)
+        && [&r.direct_source, &r.delegated_source].iter().all(|s| {
+            s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _();".contains(&b))
+        })
+    {
+        for (code, text) in [
+            (
+                &r.direct_source,
+                format!("已经有了结果，直接交回去。这一步没有调用 {callback}。"),
+            ),
+            (
+                &r.delegated_source,
+                format!(
+                    "执行到这里，才通过 {} 调用 {callback}，再交回它的结果。",
+                    r.parameter
+                ),
+            ),
+        ] {
+            let _ = writeln!(md, "\n`{code}`　{text}");
+            let _ = write!(
+                html,
+                "<p><code>{}</code>　{}</p>",
+                escape(code),
+                escape(&text)
+            );
+        }
+    }
     true
 }
 
@@ -279,6 +340,18 @@ mod tests {
         assert_eq!(local.followups[1].target.as_deref(), Some("later"));
         let (page, _) = render_article(&m, &d);
         article_blocks::verify(&page, &m, &d).unwrap();
+        assert!(page.contains("`return slow(size);`") && page.contains("`return ret;`"));
+        assert!(page.find("return dispatch").unwrap() < page.find("先认识这些词").unwrap());
+        assert!(page.find("小结与自检").unwrap() < page.find("::: details").unwrap());
+        assert!(article_blocks::verify(
+            &page.replacen("return dispatch", "return other", 1),
+            &m,
+            &d
+        )
+        .is_err());
+        let (_, html) = render_article(&m, &d);
+        assert!(html.contains("<details>") && html.contains("dispatch(size, &amp;fallback)"));
+        assert!(html.contains("</details>"));
         assert!(
             article_blocks::verify(&page.replace("调用 fallback", "调用 other"), &m, &d).is_err()
         );

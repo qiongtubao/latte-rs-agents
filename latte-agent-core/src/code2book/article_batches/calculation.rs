@@ -468,7 +468,7 @@ impl GeneratedTerms {
     pub(in crate::code2book) fn bind(m: &Material, terms: &mut BTreeMap<String, String>) {
         if let Some((callee, _, callback)) = local_facts::forwarded_callback(m) {
             if let Some(meaning) = terms.get_mut("函数指针") {
-                *meaning = format!("指向函数的指针。这里传给 {callee} 的是函数 {callback} 的地址，{callee} 可以在需要时通过它调用这个函数。");
+                *meaning = format!("可以用来调用某个函数的地址。这里的 &{callback} 让 {callee} 知道需要帮忙时该调用谁。单看这个地址，函数还没有执行。");
             }
         }
         if let Some(term) = Self::derive_for(m) {
