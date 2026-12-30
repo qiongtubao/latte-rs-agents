@@ -79,7 +79,7 @@ export function renderGaps(view: HTMLElement, groups: ReturnType<typeof readingG
       auto.textContent = "自动补证并复审";
       auto.onclick = () => update(keys, "--auto-gap");
       const help = document.createElement("div");
-      help.textContent = "仅使用本主题的固定引文起草答案。独立复审通过后生成新提案，依据不足时保留原问题。";
+      help.textContent = "从本篇引文出发，在固定版本中查找相关的 C 函数实现。独立复审通过后生成新提案，依据不足时保留原问题。";
       item.append(focus(keys, gap), auto, help, editor);
     }
     for (const key of keys) {

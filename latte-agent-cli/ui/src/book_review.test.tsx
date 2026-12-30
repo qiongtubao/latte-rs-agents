@@ -253,6 +253,7 @@ it("补证和重新打开均只提交当前主题，问题与答案可回看", a
         box.querySelector<HTMLButtonElement>(".book-gaps article > button")!.click();
         expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --reopen-gap");
       } else if (mode === "auto") {
+        expect(box.textContent).toContain("在固定版本中查找");
         box.querySelector<HTMLTextAreaElement>("textarea")!.value = "不要带入这段文字";
         box.querySelector<HTMLButtonElement>(".gap-auto")!.click();
         expect(submit).toHaveBeenCalledWith("/code2book --review book1 a,b --auto-gap");

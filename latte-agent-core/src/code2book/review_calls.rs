@@ -3,6 +3,8 @@
 use super::*;
 
 mod delegation;
+mod gap;
+pub(super) use gap::gap_helpers;
 pub(super) mod dispatch;
 
 const LIMIT: usize = 4096;

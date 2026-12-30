@@ -11,6 +11,7 @@ pub(crate) struct GapProposal {
     rounding_sites: BTreeSet<usize>,
     lookup_sites: std::collections::BTreeMap<usize, BTreeSet<String>>,
     conversion: bool,
+    discovered: BTreeMap<usize, Vec<Source>>,
 }
 
 pub(crate) enum GapResult {
@@ -78,7 +79,7 @@ fn claimed_tables(answer: &str) -> usize {
 const ROUNDING: &str = "先把请求的字节数按步长向上折算成步数，恰好整步时不多算一步。";
 
 impl GapProposal {
-    pub(crate) fn prepare(cwd: &Path, survey: &str) -> Result<Option<Self>, String> {
+    pub(crate) async fn prepare(cwd: &Path, survey: &str) -> Result<Option<Self>, String> {
         let survey: Survey = decode(survey)?;
         let Some(iter) = survey.iteration.filter(|i| i.auto_gap) else {
             return Ok(None);
@@ -94,6 +95,8 @@ impl GapProposal {
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
         let mut rows = Vec::new();
+        let mut discovered = BTreeMap::new();
+        let mut roots = Vec::new();
         let mut owners = Vec::new();
         let mut question = None;
         let mut rounding_sites = BTreeSet::new();
@@ -120,8 +123,45 @@ impl GapProposal {
                 owners.push(a.key.clone());
                 rows.push(row);
             }
+            roots.push((a, seen));
             if owners.last() != Some(&a.key) {
                 return Err(format!("{} 缺少可用引文，保留待补证问题", a.key));
+            }
+        }
+        // Original excerpts always have priority over speculative lookups.
+        for (a, known) in roots.into_iter().take(4) {
+            if budget == 0 {
+                break;
+            }
+            for group in review_calls::gap_helpers(cwd, &survey.revision, &a.source, &known).await {
+                let Some(bridge) = group.first() else {
+                    continue;
+                };
+                for source in &group {
+                    let Ok(code) = excerpt(cwd, &survey.revision, source) else {
+                        break;
+                    };
+                    let id = rows.len() + 1;
+                    let row = json!({"id":id,"article":a.key,"source":source,"code":code});
+                    let Some(left) = budget.checked_sub(compact(&row)?.len()) else {
+                        break;
+                    };
+                    budget = left;
+                    if rounded_lookup(&code) {
+                        rounding_sites.insert(id);
+                    }
+                    lookup_sites.insert(id, direct_tables(&code));
+                    discovered.insert(
+                        id,
+                        if source == bridge {
+                            vec![source.clone()]
+                        } else {
+                            vec![bridge.clone(), source.clone()]
+                        },
+                    );
+                    owners.push(a.key.clone());
+                    rows.push(row);
+                }
             }
         }
         let question = question.ok_or("没有待补证问题")?;
@@ -150,6 +190,7 @@ impl GapProposal {
             prompt.push_str(&format!("\n程序已从源码确定第一步并在答案前自动加上「{ROUNDING}」。answer 只写后续查表步骤，以「用步数查」开头，说明得到的编号以及编号的用途。不要重复取整过程、公式、配置或步长来源。citations 必须包括计算步数的引文和涉及的每张表。"));
         }
         Ok(Some(Self {
+            discovered,
             rounding_sites,
             lookup_sites,
             conversion,
@@ -241,6 +282,27 @@ impl GapProposal {
                     &self.keys,
                     &format!("--resolve-gap {answer}"),
                 )?;
+                // Keep only cited additions, including any intermediate call.
+                let mut retained: ReviewSources = seed
+                    .get(RETAINED_REVIEW_SOURCES)
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                for id in seen {
+                    if let Some(chain) = self.discovered.get(&id) {
+                        let entries = retained.entry(self.owners[id - 1].clone()).or_default();
+                        for source in chain {
+                            if !entries.contains(source) {
+                                entries.push(source.clone());
+                            }
+                        }
+                    }
+                }
+                if !retained.is_empty() {
+                    seed[RETAINED_REVIEW_SOURCES] = json!(retained);
+                }
                 encode(&seed).map(GapResult::Draft)
             }
         }
@@ -261,6 +323,7 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
         "_preserve":{"key":"value"}});
     let proposal = GapProposal {
         prompt: String::new(),
+        discovered: BTreeMap::new(),
         rounding_sites: BTreeSet::from([1, 3]),
         conversion: true,
         lookup_sites: [
@@ -318,6 +381,29 @@ fn scoped_answer_requires_complete_citations_and_cannot_grant_approval() {
         expected["parts"][0]["chapters"][0]["articles"][i]["topic"]["answer"] =
             json!(format!("{ROUNDING}{answer}"));
     }
+    assert_eq!(decode::<Value>(&draft).unwrap(), expected);
+
+    let mut proposal = proposal;
+    let helper = |symbol: &str| {
+        decode::<Source>(
+            &json!({
+                "path":"lib.h","symbol":symbol,"start":1,"end":2
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    proposal
+        .discovered
+        .insert(1, vec![helper("bridge"), helper("leaf")]);
+    proposal.discovered.insert(2, vec![helper("unrelated")]);
+    let GapResult::Draft(draft) = proposal
+        .apply(&json!({"answer":answer,"citations":[1,3]}).to_string())
+        .unwrap()
+    else {
+        panic!()
+    };
+    expected[RETAINED_REVIEW_SOURCES] = json!({"a":[helper("bridge"),helper("leaf")]});
     assert_eq!(decode::<Value>(&draft).unwrap(), expected);
 }
 

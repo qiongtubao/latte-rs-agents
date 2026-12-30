@@ -16566,7 +16566,7 @@ async fn run_workflow_serial(
                 && topic.trim().starts_with("--review ") && !vars.contains_key("outline_draft")
                 && topic.split_whitespace().nth(3) == Some("--auto-gap")
             {
-                match crate::code2book::GapProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)) {
+                match crate::code2book::GapProposal::prepare(&ctx.cwd, vars.get("survey").map_or("", String::as_str)).await {
                     Ok(Some(proposal)) => Some(Arc::new(proposal)),
                     Ok(None) => return WfOutcome::step_failed(&step.id, "缺少待补证主题"),
                     Err(e) => return WfOutcome::step_failed(&step.id, e),
