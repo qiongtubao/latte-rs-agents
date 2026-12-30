@@ -5,7 +5,7 @@ import "./task_context.css";
 type Article = {
   key: string; reference: string; title: string; question: string; after: string[];
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
-  suggestions: { target: string | null; suggestion: string }[];
+  suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
 };
 type BookContext = {
   question_audit?: {
@@ -182,7 +182,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         row(link(a), text(d.recap), text("输入 · " + d.input), text("结果 · " + d.result), terms);
       }
     } else {
-      for (const {a,s} of advice) row(link(a), element("small", s.target ?? "人工核对"), text(s.suggestion));
+      for (const {a,s} of advice) {
+        const reason = !s.target && s.manual_reason ? [text("核对原因 · " + s.manual_reason)] : [];
+        row(link(a), element("small", s.target ?? "人工核对"), ...reason, text(s.suggestion));
+      }
     }
     if (!list.childElementCount) list.append(text(query.value ? "没有匹配的记录" : empty));
     list.scrollTop = y;

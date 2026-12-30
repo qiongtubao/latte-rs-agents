@@ -231,7 +231,7 @@ pub(in crate::code2book) fn conflict(m: &Material, text: &str) -> Option<String>
     if let Some((_, fact)) = continuation::correction(m, text) {
         return Some(fact);
     }
-    if text.contains("短路") || text.contains("形参") {
+    if text.contains("短路") || text.contains("形参") || text.contains("只有") {
         if let Some(chart) = continuation::decision::chart(m) {
             if let Some(issue) = chart.prose_error(text) {
                 return Some(issue);

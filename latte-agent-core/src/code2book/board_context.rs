@@ -100,6 +100,8 @@ struct Suggestions {
 
 #[derive(Deserialize, Serialize)]
 struct Suggestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_reason: Option<String>,
     target: Option<String>,
     suggestion: String,
 }

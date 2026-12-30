@@ -408,6 +408,38 @@ pub(super) fn save(
     Ok(message)
 }
 
+// Reuse skips publication. Downgrade conflicting commands from older reviews
+// without reauthorizing any entry or changing the sealed article.
+pub(super) fn refresh_advice(cwd: &Path, reference: &str, m: &Material) -> Result<String, String> {
+    let path = path(reference)?;
+    let Some(raw) = publication::read_regular(cwd, &path)? else { return Ok(String::new()) };
+    let mut saved: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let (book, chapter, article) = article_ref(reference)?;
+    let (base, bytes) = publication::snapshot(cwd, book, chapter, article)?;
+    if saved["article"] != reference || saved["base"] != base {
+        return Ok(String::new());
+    }
+    let Some(bytes) = bytes else { return Ok(String::new()) };
+    let draft: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    for row in saved["entries"].as_array_mut().ok_or("建议列表格式无效")? {
+        let Some(key) = row["target"].as_str() else { continue };
+        let Some(Note::Scoped(p)) = saved_note(row) else { continue };
+        if let Some(reason) = article_findings::evidence::advice_conflict(m, &draft, key, &p.suggestion) {
+            row["target"] = Value::Null;
+            row["manual_reason"] = json!(reason);
+            count += 1;
+        }
+    }
+    if count == 0 { return Ok(String::new()); }
+    if publication::read_regular(cwd, &path)?.as_deref() != Some(raw.as_slice())
+        || publication::article_base(cwd, book, chapter, article)? != base {
+        return Err("建议或验收稿已变化".into());
+    }
+    atomic_write(cwd, &path, &encode(&saved)?)?;
+    Ok(format!("\n{count} 条旧建议与源码冲突，已转人工核对"))
+}
+
 pub(super) fn selected(
     cwd: &Path,
     topic: &str,
@@ -427,7 +459,8 @@ pub(super) fn selected(
         .and_then(|rows| rows.iter().find(|row| row["id"] == id))
         .ok_or("建议编号无效或已更新")?;
     if row["target"].is_null() {
-        return Err("建议涉及只读内容、引用未核实或未指定单个字段，需人工核对".into());
+        return Err(row["manual_reason"].as_str()
+            .unwrap_or("建议涉及只读内容、引用未核实或未指定单个字段，需人工核对").into());
     }
     let item = entry(
         reference,

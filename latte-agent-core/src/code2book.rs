@@ -7726,8 +7726,10 @@ pub(crate) async fn execute(
                 && !topic.trim().starts_with("--force ")
                 && publication::reuse(cwd, id, &book, chapter, article, &material, &inputs, &policy)?
             {
+                let advice = polish::refresh_advice(cwd, &reference, &material)
+                    .unwrap_or_else(|e| format!("\n可选建议未刷新，{e}"));
                 return Ok(format!(
-                    "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path})",
+                    "BOOK_ARTICLE: {md_path}\n输入未变，已复用验收稿《{}》· [{md_path}]({md_path}){advice}",
                     material.title
                 ));
             }

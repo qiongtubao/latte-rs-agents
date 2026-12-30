@@ -415,6 +415,9 @@ pub(in crate::code2book) fn advice_conflict(
     advice: &str,
 ) -> Option<String> {
     let (replacement, literal) = replacement_text(advice)?;
+    if let Some(reason) = callback::guard::conflict(m, replacement) {
+        return Some(reason);
+    }
     if let Some(reason) = points::retry_conflict(m, replacement) {
         return Some(reason);
     }

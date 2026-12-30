@@ -182,7 +182,30 @@ impl Chart<'_> {
                 }
             }
         }
-        self.short_circuit_error(text)
+        self.null_evaluation_error(text).or_else(|| self.short_circuit_error(text))
+    }
+
+    // For (value > limit || pointer == NULL), the left side alone decides
+    // whether the comparison runs. Its result cannot be its prerequisite.
+    fn null_evaluation_error(&self, text: &str) -> Option<String> {
+        if !text.contains("只有") { return None; }
+        static CLAIM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^只有(?:在)?([A-Za-z_]\w*?)(?:为|是|==)(?:NULL|空)(?:时)?[，,]?才(?:会|需要|要)?(?:真正)?(?:判空|比较一次|进行判空|检查是否为空|执行判空)$"
+            ).unwrap()
+        });
+        let compact: String = text.chars().filter(|c| !c.is_whitespace() && *c != '`').collect();
+        for clause in compact.split_inclusive(['。', '！', '；', ';', '？', '?']) {
+            if clause.ends_with(['？', '?']) { continue; }
+            let claim = clause.trim_end_matches(['。', '！', '；', ';']);
+            if CLAIM.captures(claim).is_some_and(|c| &c[1] == self.pointer) {
+                return Some(format!(
+                    "第 {} 行是否判空取决于 {} 是否超过 {}。恰好等于上限时，即使 {} 非空也会执行比较，结果为假。请区分是否比较和比较结果。",
+                    self.second_exit - 1, self.value, self.limit, self.pointer
+                ));
+            }
+        }
+        None
     }
 
     // Limit this check to affirmative claims about the first guard.
@@ -350,6 +373,61 @@ mod tests {
         m.code[4] = "if (unlikely((n > MAX) || ptr == NULL)) {".into();
         m.code.insert(4, "state_t *ptr = fetch(false);".into());
         m
+    }
+
+    #[test]
+    fn evaluation_is_independent_of_the_null_comparison_result() {
+        let mut m = material();
+        let advice = "可补一句：“超限时跳过判空；只有 ptr 为 NULL 时才需要真正比较一次。”";
+        let issue = guard::conflict(&m, advice).unwrap();
+        assert!(issue.contains("第 47 行") && issue.contains("非空也会执行比较"));
+        let check = |s: &str| article_findings::evidence::advice_conflict(
+            &m, &json!({}), "example_reason", s
+        );
+        assert_eq!(check(advice), Some(issue));
+        assert!(check("改为“只有 ptr 为空才会判空。”").is_some());
+        for ok in [
+            "只有 n 不超过 MAX 时才会判空。",
+            "只有 ptr 为 NULL 时才返回。",
+            "只有 ptr 为 NULL 时才会判空？",
+            "只有 next 为 NULL 时才会判空。",
+            "去掉“只有 ptr 为空才会判空。”",
+            "改为“等于上限时仍会判空。”，原句只有 ptr 为空才会判空。",
+        ] {
+            assert!(check(ok).is_none(), "{ok}");
+        }
+        m.code[5] = "if (unlikely((n >= MAX) || ptr == NULL)) {".into();
+        assert!(guard::conflict(&m, advice).is_none());
+    }
+
+    #[test]
+    fn cached_advice_can_only_lose_authority_on_the_same_publication() {
+        let m = material();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = ".latte/code2book/book/advisories/ch/lesson.json";
+        let reference = "book/ch/lesson";
+        let row = |advice: &str| json!({
+            "target":"example_reason",
+            "suggestion":format!("example_reason：原文「条件」 {advice} @test"),
+            "proposal":{"target":"example_reason","quote":"条件",
+                "suggestion":advice,"evidence_ids":["@test"]}
+        });
+        let bad = row("只有 ptr 为 NULL 时才需要真正比较一次。");
+        let good = row("只有 n 不超过 MAX 时才会判空。");
+        let mut saved = json!({"article":reference, "base":"old", "entries":[bad, good]});
+        atomic_write(cwd, &published_draft("book", "ch", "lesson"), "{}").unwrap();
+        let run = || polish::refresh_advice(cwd, reference, &m).unwrap();
+        atomic_write(cwd, path, &compact(&saved).unwrap()).unwrap();
+        assert_eq!(run(), "");
+        saved["base"] = json!(publication::sha256(b"{}"));
+        atomic_write(cwd, path, &compact(&saved).unwrap()).unwrap();
+        assert!(run().contains("1 条"));
+        let after: Value = decode(&std::fs::read_to_string(cwd.join(path)).unwrap()).unwrap();
+        assert!(after["entries"][0]["target"].is_null());
+        assert!(after["entries"][0]["manual_reason"].is_string());
+        assert_eq!(after["entries"][1], good);
+        assert_eq!(run(), "");
     }
 
     #[test]
