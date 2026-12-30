@@ -215,7 +215,7 @@ pub(super) fn candidate(
 
 // The writer now owns some formerly authored rows. Replay the exact former
 // field inventory; reuse the text only, and require a new review and seal.
-pub(super) fn callback_notes(
+pub(super) fn generated_notes(
     receipt: &Value,
     payload: &Value,
     step: &crate::workflow::WorkflowStepDef,
@@ -224,7 +224,7 @@ pub(super) fn callback_notes(
 ) -> Option<migration::Seed> {
     let plan = note_plan(m);
     let blocks = &receipt["_blocks"];
-    if plan.callback_lines.is_empty()
+    if (plan.callback_lines.is_empty() && plan.variadic_lines.is_empty())
         || m.experiment.is_some()
         || blocks.get("review_sources").is_some()
         || !blocks["paragraphs"]["entries"].is_object()
@@ -233,25 +233,36 @@ pub(super) fn callback_notes(
     {
         return None;
     }
-    let mut previous = payload.clone();
-    let contract = previous["article_contract"].as_object_mut()?;
-    if contract.get("read_only_note_lines")? != &json!(plan.fixed.keys().collect::<Vec<_>>()) {
-        return None;
-    }
-    let old: Vec<_> = plan.fixed.keys().filter(|n| !plan.callback_lines.contains(n)).collect();
-    if old.is_empty() {
-        contract.remove("read_only_note_lines");
-    } else {
-        contract.insert("read_only_note_lines".into(), json!(old));
-    }
-    if signatures(&previous, draft, step).ok()?["framing"] != blocks["framing"] {
+    let inventory = &payload["article_contract"]["read_only_note_lines"];
+    if inventory != &json!(plan.fixed.keys().collect::<Vec<_>>()) {
         return None;
     }
     article_blocks::check_receipts(receipt, draft, m).ok()?;
-    let mut next = draft.clone();
-    for line in &plan.callback_lines {
-        *next.notes.get_mut(line)? = plan.fixed.get(line)?.clone();
+    // Walk backward through known releases. Match the sealed signature
+    // before replacing only the rows introduced since that release.
+    let mut added = BTreeSet::new();
+    for group in [&plan.variadic_lines, &plan.callback_lines] {
+        if group.is_empty() {
+            continue;
+        }
+        added.extend(group.iter().copied());
+        let mut previous = payload.clone();
+        let contract = previous["article_contract"].as_object_mut()?;
+        let old: Vec<_> = plan.fixed.keys().filter(|n| !added.contains(*n)).collect();
+        if old.is_empty() {
+            contract.remove("read_only_note_lines");
+        } else {
+            contract.insert("read_only_note_lines".into(), json!(old));
+        }
+        if signatures(&previous, draft, step).ok()?["framing"] != blocks["framing"] {
+            continue;
+        }
+        let mut next = draft.clone();
+        for line in &added {
+            *next.notes.get_mut(line)? = plan.fixed.get(line)?.clone();
+        }
+        article_contract::check_submission(&next, m).ok()?;
+        return Some(migration::Seed::Draft(compact(&next).ok()?));
     }
-    article_contract::check_submission(&next, m).ok()?;
-    Some(migration::Seed::Draft(compact(&next).ok()?))
+    None
 }

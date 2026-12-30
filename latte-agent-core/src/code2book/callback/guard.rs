@@ -141,6 +141,31 @@ pub(in crate::code2book) fn proofs(m: &Material) -> Vec<Proof> {
         .collect()
 }
 
+// Recheck the objection before a sentence repair is allowed to replace a
+// required question/answer pair. An explanation gap belongs outside the pair.
+pub(in crate::code2book) fn review_conflict(
+    m: &Material, text: &str, quote: &str,
+) -> Option<String> {
+    if quote.is_empty() || !text.contains(quote) || text.find(quote) != text.rfind(quote) {
+        return None;
+    }
+    for f in m.callback_ctx.iter().flat_map(|ctx| &ctx.incoming) {
+        if !quote.contains(&f.question) { continue; }
+        let Some(proof) = derive(m, f) else { continue };
+        let pair = format!("{}{}", f.question, proof.answer);
+        if pair.contains(quote) && text.contains(&pair) {
+            return Some(format!(
+                "该引用属于固定的跨篇追问和已核实答句。请核对第 {} 行条件与第 {} 行返回，保留原问答。若另缺回调绑定依据，请核对后文，并将缺口定位在可编辑的解释部分。",
+                proof.guard, proof.exit
+            ));
+        }
+    }
+    if continuation::decision::chart(m)?.verified_null_check(quote) {
+        return Some("原句符合 || 短路规则。超过上限时跳过判空，不超过上限（含相等）时才判空。请核查是否误判了同义表达，其他矛盾需单独引用。".into());
+    }
+    None
+}
+
 pub(super) fn check(m: &Material, text: &str) -> Result<(), String> {
     for f in m.callback_ctx.iter().flat_map(|ctx| &ctx.incoming) {
         if let Some(proof) = derive(m, f) {

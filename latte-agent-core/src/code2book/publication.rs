@@ -1876,6 +1876,11 @@ mod tests {
 
     #[test]
     fn callback_note_migration_only_reuses_authenticated_prose() {
+        check_note_migration(false);
+        check_note_migration(true);
+    }
+
+    fn check_note_migration(previous_callbacks: bool) {
         let vars = article_repair::tests::fixture();
         let wf: crate::workflow::WorkflowDef = toml::from_str(include_str!(
             "../../../config/workflows/code2book_write_article.toml"
@@ -1889,6 +1894,10 @@ mod tests {
             "state_t *ptr = fetch(false);", "if (unlikely((n > MAX) || ptr == NULL)) {",
             "return slow(n);", "}"
         ]);
+        old["code"].as_array_mut().unwrap().push(json!(r#"TRACE("allocator.start", "bytes: %zu", n);"#));
+        old["macro_candidates"] = json!([{"call_lines":[51],
+            "source":{"path":"a.h","symbol":"TRACE","start":5,"end":5},
+            "code":["#define TRACE(key, ...) emit(key, __VA_ARGS__)"]}]);
         old["callback_ctx"] = json!({"targets":{}, "incoming":[{
             "id":"a","origin":"entry","title":"入口",
             "question":"在 dispatch 里，什么条件会让程序走到第 45 行，调用 slow？"
@@ -1896,9 +1905,15 @@ mod tests {
         old["article_contract"] = json!({"article":"book/ch/lesson"});
         let m: Material = decode(&old.to_string()).unwrap();
         let plan = article_batches::note_plan(&m);
-        assert_eq!(plan.fixed.len(), 6);
+        assert_eq!(plan.fixed.len(), 7);
         let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
         draft.notes = plan.lines.iter().map(|&line| (line, "手写的原始讲解".into())).collect();
+        if previous_callbacks {
+            let mut fixed = plan.fixed.clone();
+            assert!(fixed.remove(&51).is_some());
+            old["article_contract"]["read_only_note_lines"] = json!(fixed.keys().collect::<Vec<_>>());
+            draft.notes.extend(fixed);
+        }
         draft.explanation = callback::guard::opening(&m).unwrap();
         let deps = Dependencies::new();
         let mut receipt = json!(draft);

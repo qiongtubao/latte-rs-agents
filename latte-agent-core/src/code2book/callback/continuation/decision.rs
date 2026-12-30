@@ -127,6 +127,18 @@ pub(in crate::code2book) fn lookup_correction(
 }
 
 impl Chart<'_> {
+    // Only a complete, affirmative restatement of the verified OR guard.
+    // A longer claim may include a real error and needs its own review.
+    pub(in crate::code2book) fn verified_null_check(&self, quote: &str) -> bool {
+        let compact: String = quote.chars().filter(|c| !c.is_whitespace()).collect();
+        let clause = compact.trim_end_matches('。');
+        let clause = clause.strip_prefix("并且").unwrap_or(clause);
+        ["不超过", "未超过"].iter().any(|op| {
+            clause == format!("第{}行只有在{}{op}{}时才会比较{}与NULL",
+                self.second_exit - 1, self.value, self.limit, self.pointer)
+        })
+    }
+
     pub(in crate::code2book) fn continuation(&self) -> String {
         let Self {
             first_exit,
@@ -338,6 +350,26 @@ mod tests {
         m.code[4] = "if (unlikely((n > MAX) || ptr == NULL)) {".into();
         m.code.insert(4, "state_t *ptr = fetch(false);".into());
         m
+    }
+
+    #[test]
+    fn recheck_only_verified_callback_quotes_before_repair() {
+        let m = material();
+        let pair = guard::opening(&m).unwrap();
+        let question = &m.callback_ctx.as_ref().unwrap().incoming[0].question;
+        let claim = "并且第 47 行只有在 n 不超过 MAX 时才会比较 ptr 与 NULL";
+        let d = json!({"explanation":format!("{pair}{claim}。")});
+        let check = |quote: &str| article_findings::evidence::repair_conflict(
+            &m, &d, &format!("VERDICT: REJECT\nTARGETS: [\"explanation\"]\nexplanation：[FACT]「{quote}」「依据」影响：条件错误。建议：改为其他条件")
+        );
+        assert!(check(question).is_some());
+        assert!(check(claim).is_some());
+        for other in [claim.replace("不超过", "超过"), claim.replace("47", "48"),
+                      format!("{claim}，并立即返回")] {
+            assert!(guard::review_conflict(&m, &other, &other).is_none());
+        }
+        assert!(guard::review_conflict(&m, question, question).is_none());
+        assert!(guard::review_conflict(&m, &pair.repeat(2), question).is_none());
     }
 
     #[test]

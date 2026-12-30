@@ -167,10 +167,7 @@ fn definition(
     })
 }
 
-// The definition and invocation are separate evidence. Describe a single
-// guarded block as written, without assuming that this header was selected,
-// that a branch hint is transparent, or that a build removed the code.
-pub(super) fn guarded_note(m: &Material, line: usize) -> Option<String> {
+fn invocation_site(m: &Material, line: usize) -> Option<(&Candidate, String)> {
     let mut candidates = m
         .macro_candidates
         .iter()
@@ -179,14 +176,19 @@ pub(super) fn guarded_note(m: &Material, line: usize) -> Option<String> {
     if candidates.next().is_some() {
         return None;
     }
-    let name = &item.source.symbol;
     let site = m.code.get(line.checked_sub(m.start_line)?)?.trim();
     if site.len() > 180 || site.contains(['`', '#']) {
         return None;
     }
-    let invocation = format!("void f(void){{{site}}}");
-    let tree = return_facts::parse_c(&invocation)?;
-    let body = return_facts::definition(&tree, &invocation, "f")?.child_by_field_name("body")?;
+    Some((item, format!("void f(void){{{site}}}")))
+}
+
+fn invocation_args<'a>(
+    tree: &'a tree_sitter::Tree,
+    invocation: &str,
+    name: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    let body = return_facts::definition(tree, invocation, "f")?.child_by_field_name("body")?;
     let stmt = body.named_child(0)?;
     let call = stmt.named_child(0)?;
     if body.named_child_count() != 1
@@ -196,7 +198,64 @@ pub(super) fn guarded_note(m: &Material, line: usize) -> Option<String> {
     {
         return None;
     }
-    let args = call.child_by_field_name("arguments")?;
+    call.child_by_field_name("arguments")
+}
+
+// A single string key followed by a string and a value is common in
+// diagnostics. Describe argument binding, never the active expansion,
+// evaluation of the argument or the presence of output.
+pub(super) fn variadic_note(m: &Material, line: usize) -> Option<String> {
+    let (item, raw) = invocation_site(m, line)?;
+    let name = &item.source.symbol;
+    let definition = item.code.first()?.strip_prefix("#define")?.trim_start();
+    let (params, _) = definition
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .split_once(')')?;
+    let (key, rest) = params.split_once(',')?;
+    if !identifier(key.trim()) || rest.trim() != "..." {
+        return None;
+    }
+    let tree = return_facts::parse_c(&raw)?;
+    let args = invocation_args(&tree, &raw, name)?;
+    if args.named_child_count() != 3 {
+        return None;
+    }
+    let args = argument_paths::children(args)?;
+    let [first, second, value] = args.as_slice() else {
+        return None;
+    };
+    if first.kind() != "string_literal"
+        || second.kind() != "string_literal"
+        || value.kind() != "identifier"
+    {
+        return None;
+    }
+    let label = &raw[first.byte_range()];
+    let format = &raw[second.byte_range()];
+    let value = &raw[value.byte_range()];
+    if ![label, format].iter().all(|s| {
+        s.len() <= 64
+            && s.starts_with('"')
+            && s.ends_with('"')
+            && s[1..s.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " ._:%-".contains(c))
+    }) || !identifier(value)
+    {
+        return None;
+    }
+    Some(format!("本行给 {name} 传入 {label}、{format} 和 {value}。按候选宏定义，后两项是可变参数。仅凭调用处不能确定运行时是否有输出。"))
+}
+
+// The definition and invocation are separate evidence. Describe a single
+// guarded block as written, without assuming that this header was selected,
+// that a branch hint is transparent, or that a build removed the code.
+pub(super) fn guarded_note(m: &Material, line: usize) -> Option<String> {
+    let (item, invocation) = invocation_site(m, line)?;
+    let name = &item.source.symbol;
+    let tree = return_facts::parse_c(&invocation)?;
+    let args = invocation_args(&tree, &invocation, name)?;
     if args.named_child_count() != 1 {
         return None;
     }
@@ -344,6 +403,49 @@ pub(super) fn conflict(m: &Material, target: &str, text: &str) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variadic_notes_require_unique_definition_and_simple_arguments() {
+        let mut payload: Value = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        let site = r#"TRACE("allocator.start", "bytes: %zu", count);"#;
+        let candidate = json!({"call_lines":[42],"source":{"path":"a.h","symbol":"TRACE","start":5,"end":5},
+            "code":["#define TRACE(key, ...) emit(key, __VA_ARGS__)"]});
+        payload["code"] = json!([site]);
+        payload["macro_candidates"] = json!([candidate]);
+        let m: Material = decode(&payload.to_string()).unwrap();
+        let note = variadic_note(&m, 42).unwrap();
+        assert!(
+            note.contains("allocator.start")
+                && note.contains("bytes: %zu")
+                && note.contains("count")
+        );
+        assert!(note.contains("不能确定"));
+        assert!(article_contract::ArticleContract::fixed_note(
+            &m,
+            42,
+            &json!(note)
+        ));
+        for row in [
+            site.replace("count", "next()"),
+            site.replace("count", "count++"),
+            site.replace("TRACE", "other"),
+            site.replace("count", "count, x"),
+            site.replace("allocator.start", "a\"b"),
+            format!("{site} extra();"),
+        ] {
+            payload["code"] = json!([row]);
+            let m: Material = decode(&payload.to_string()).unwrap();
+            assert!(variadic_note(&m, 42).is_none(), "{row}");
+        }
+        payload["code"] = json!([site]);
+        payload["macro_candidates"] = json!([candidate, candidate]);
+        let m: Material = decode(&payload.to_string()).unwrap();
+        assert!(variadic_note(&m, 42).is_none());
+        payload["macro_candidates"] = json!([candidate]);
+        payload["macro_candidates"][0]["code"] = json!(["#define TRACE(a,b,c) emit(a,b,c)"]);
+        let m: Material = decode(&payload.to_string()).unwrap();
+        assert!(variadic_note(&m, 42).is_none());
+    }
 
     #[test]
     fn pinned_direct_calls_only_and_no_translation_unit_leak() {

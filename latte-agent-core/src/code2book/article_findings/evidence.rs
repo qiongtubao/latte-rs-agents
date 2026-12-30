@@ -395,6 +395,13 @@ fn replacement_text(advice: &str) -> Option<(&str, bool)> {
 }
 
 fn proposal_conflict(m: &Material, draft: &Value, target: &str, reason: &str) -> Option<String> {
+    if target == "explanation" && matches!(kind(reason), Kind::Fact) {
+        if let (Some(text), Some(quote)) = (draft[target].as_str(), revisions::quotes(reason).next()) {
+            if let Some(dispute) = callback::guard::review_conflict(m, text, quote) {
+                return Some(dispute);
+            }
+        }
+    }
     let (_, advice) = reason.rsplit_once("建议")?;
     advice_conflict(m, draft, target, advice)
 }
@@ -449,7 +456,7 @@ pub(in crate::code2book) fn advice_conflict(
 
 // Replayed repairs can reach the writer without a new reviewer turn.
 pub(in crate::code2book) fn repair_conflict(m: &Material, draft: &Value, raw: &str) -> Option<String> {
-    if !raw.contains("建议") {
+    if !raw.contains("建议") && !raw.contains("[FACT]") {
         return None;
     }
     parse(raw)?.iter().find_map(|f| proposal_conflict(m, draft, &f.target, &f.reason))
@@ -660,6 +667,7 @@ impl EvidenceReview {
         let material: Value = decode(vars.get("material").ok_or("缺少审阅材料")?)?;
         let draft: Value = decode(vars.get("article_draft").ok_or("缺少当前正文")?)?;
         let source = if response.contains("右移") || response.contains("建议")
+            || (material.get("callback_ctx").is_some() && response.contains("[FACT]"))
             || (items.len() > 1 && items.iter().any(|f| f.target.starts_with("notes.")))
         {
             Some(decode::<Material>(&vars["material"])?)

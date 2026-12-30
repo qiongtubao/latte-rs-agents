@@ -18,6 +18,7 @@ pub(super) struct NotePlan {
     pub(super) fixed: BTreeMap<usize, String>,
     call_lines: BTreeSet<usize>,
     callback_lines: BTreeSet<usize>,
+    variadic_lines: BTreeSet<usize>,
 }
 
 pub(super) fn note_plan(m: &Material) -> &NotePlan {
@@ -49,7 +50,18 @@ pub(super) fn note_plan(m: &Material) -> &NotePlan {
                 }
             }
         }
-        NotePlan { lines, fixed, call_lines, callback_lines }
+        let mut variadic_lines = BTreeSet::new();
+        if !m.macro_candidates.is_empty() {
+            for &line in &lines {
+                if let std::collections::btree_map::Entry::Vacant(slot) = fixed.entry(line) {
+                    if let Some(note) = macro_evidence::variadic_note(m, line) {
+                        slot.insert(note);
+                        variadic_lines.insert(line);
+                    }
+                }
+            }
+        }
+        NotePlan { lines, fixed, call_lines, callback_lines, variadic_lines }
     })
 }
 
@@ -681,7 +693,7 @@ pub(super) fn review_seed(
         return None;
     }
     if restored.is_none() {
-        if let Some(seed) = refresh::callback_notes(receipt, payload, step, &draft, &m) {
+        if let Some(seed) = refresh::generated_notes(receipt, payload, step, &draft, &m) {
             return Some(seed);
         }
     }
