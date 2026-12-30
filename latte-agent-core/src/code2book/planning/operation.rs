@@ -1460,7 +1460,8 @@ pub(in crate::code2book) fn cards_prompt(rows: &[Value], survey: &Survey, outlin
 已学目标 {}
 项目简介 {}
 证据 {}
-交稿前逐篇检查：title、reader.goal、text 不要抄含下划线的源码标识符，只允许 anchor 使用。第一篇若是 return 转交调用，只解释参数和返回值的传递，不解释失败条件、零值策略或内部选择。"#,json!(learned),json!(survey.project_intro),json!(guide))
+{}
+交稿前逐篇检查：title、reader.goal、text 不要抄含下划线的源码标识符，只允许 anchor 使用。第一篇若是 return 转交调用，只解释参数和返回值的传递，不解释失败条件、零值策略或内部选择。"#,json!(learned),json!(survey.project_intro),json!(guide),reader_copy::GUIDE)
 }
 
 pub(super) fn validate(survey: &Survey, outline: &Outline) -> Result<(), String> {

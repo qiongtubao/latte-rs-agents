@@ -33,7 +33,7 @@ pub(super) fn scan(outline: &Outline) -> Scan {
                 };
                 scan.checked += 1;
                 let mut focus = Vec::new();
-                let mut wording = Vec::new();
+                let mut wording = reader_copy::advice(outline, a);
                 // One member may legitimately cover a narrower numerical
                 // example. Don't assign a group-wide promise to each member.
                 let fields = [
