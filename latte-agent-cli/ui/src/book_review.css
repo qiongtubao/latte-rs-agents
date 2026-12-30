@@ -124,3 +124,8 @@
 .book-compare { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(220px,100%),1fr)); gap: 8px; }
 .book-compare article { background: white; padding: 10px; border: 1px solid #dfe6f2; }
 .book-human > details { margin: 12px 0; cursor: pointer; }
+.book-trial textarea { box-sizing: border-box; display: block; width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+.book-trial h3 { font-size: 18px; margin: 12px 0; }
+.book-trial button { margin: 6px 6px 0 0; padding: 6px 10px; cursor: pointer; border: 1px solid #bfdbfe; border-radius: 6px; color: #1d4ed8; background: #eff6ff; }
+.book-trial button[aria-pressed=true] { color: white; background: #1d4ed8; }
+.book-trial [role=status], .book-trial small { color: #92400e; }

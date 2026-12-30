@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "rows": [
+    {
+      "key": "sendmessage",
+      "title": "从 Chat 输入框到 sendMessage",
+      "question": "在 Chat 面板发送一条消息时，前端函数 sendMessage 发出的 HTTP 请求方法和路径是什么？动手发一条消息并抓到该请求即可验证",
+      "goal": "",
+      "label": "revise",
+      "reason": "标题直接点名内部函数，没有交代读者能观察的现象"
+    },
+    {
+      "key": "chat-send-handler",
+      "title": "服务端谁接住了这条请求",
+      "question": "上一条请求到达服务端后由哪个 axum handler 接住、解析出什么字段、又转交给哪个后端函数？对照 handlers.rs 与抓包结果验证",
+      "goal": "",
+      "label": "revise",
+      "reason": "把接收、解析和转交三个问题放在一起"
+    },
+    {
+      "key": "server-chat-send",
+      "title": "从 handler 到 SessionHandle 的派发",
+      "question": "api.rs 的 chat_send 如何用 session_id 解析出 SessionHandle 并触发执行？用上一章抓到的请求参数在代码里对上调用点验证",
+      "goal": "",
+      "label": "revise",
+      "reason": "一次出现多个内部名称，读者需要先理解会话标识"
+    },
+    {
+      "key": "events-sse",
+      "title": "SSE 订阅入口 events_sse",
+      "question": "浏览器的事件订阅落在服务端哪个路由上，它订阅的是哪个会话的 broadcast 通道？在浏览器 Network 面板找到该 SSE 连接并与代码对照验证",
+      "goal": "",
+      "label": "revise",
+      "reason": "订阅路由和通道混问，标题直接出现内部名称"
+    },
+    {
+      "key": "open-sse",
+      "title": "前端 openSse 如何消费事件",
+      "question": "前端 openSse 收到事件后如何驱动界面刷新，断线重连与 resyncHistory 兜底各自接住了什么结果？拔网或重启服务端观察界面表现验证",
+      "goal": "",
+      "label": "revise",
+      "reason": "界面刷新、重连和补偿机制混问"
+    }
+  ]
+}

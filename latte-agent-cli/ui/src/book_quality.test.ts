@@ -16,6 +16,12 @@ const cases: [string, Partial<Copy>, string[]][] = [
   ["混问", { question: "错误发生时，谁负责清理，随后会返回什么？" }, ["compound"]],
   ["同一组对象", { question: "会使用哪个缓存和哪个分配区？" }, []],
   ["对照", { question: "看哪一个标记，还是看哪一个返回值？" }, []],
+  ["问法复述", { title: "保存文件时，什么情况下会覆盖", question: "保存文件时，系统遇到什么情况会覆盖原件？" }, ["restatement"]],
+  ["具体例子", { title: "保存文件时，什么情况下会覆盖", question: "保存文件时，如果同名文件只读，什么情况会覆盖原件？" }, []],
+  ["条件模糊", { title: "流量超过某个值后怎么办" }, ["threshold"]],
+  ["给出含义", { title: "流量超过某个值后怎么办", question: "如果超过每月限额，还能继续下载吗？" }, []],
+  ["揭晓答案", { title: "为什么会跳过空行", question: "输入空白行时，会不会跳过空行？" }, ["leak"]],
+  ["不同结果", { title: "为什么会跳过空行", question: "读到最后一行，会不会关闭文件？" }, []],
   ["中性问句", {}, []],
   ["不同尝试", { question: "缓存已空时，上次取走的值还能用吗？" }, []],
   ["尚未取值", { question: "队列为空时，能否取出一个元素？" }, []],
@@ -50,5 +56,5 @@ it("整本书逐篇对照固定标注，报告漏报、误报和可复核的篇�
   console.info("jemalloc 24", JSON.stringify({ hit, miss, extra }));
   expect(jemalloc).toHaveLength(24);
   expect(extra).toEqual([]);
-  expect(hit).toEqual(expect.arrayContaining([18, 22, 23, 6, 7, 8, 10, 19, 20]));
+  expect(hit).toEqual(expect.arrayContaining([2, 4, 18, 22, 23, 6, 7, 8, 10, 19, 20, 21]));
 });

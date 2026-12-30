@@ -1,3 +1,5 @@
+import { readerTrial } from "./book_trial";
+import type { Sample } from "./book_assessment";
 import { evaluateCopy } from "./book_quality";
 import type { ImportTask } from "./api";
 import { readingEntry } from "./book_contents";
@@ -32,6 +34,7 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
   const records = new Map<string, Decision>();
   const cards = new Map<string, HTMLElement>();
   const creators = new Map<string, () => void>();
+  const samples: Sample[] = [];
   const tails = new Map<string, string>();
   let tab: HTMLButtonElement | undefined;
   function refresh() {
@@ -51,7 +54,9 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
     picker.add(new Option(label, key));
     const reasons: string[] = [];
     if (entry.question && goal) {
-      reasons.push(...evaluateCopy({ title, question, goal: goal.slice("学习目标　".length) }).map(i => i.reason));
+      const sample = { key, title, question, goal: goal.slice("学习目标　".length) };
+      samples.push(sample);
+      reasons.push(...evaluateCopy(sample).map(i => i.reason));
       const tail = question.split(/[，,]/).pop()!.replace(/[？?\s]/g, "");
       if (tail !== question.replace(/[？?\s]/g, "") && tail.length >= 8) {
         const signature = JSON.stringify([chapter, entry.question, tail]);
@@ -116,7 +121,19 @@ export function humanReview(plan: string, entries: Map<string, Entry>,
     if (!cards.has(key)) creators.get(key)?.();
     cards.get(key)?.querySelector("textarea")?.focus();
   };
-  return { view, attach(button: HTMLButtonElement) {
+  const trial = samples.length ? readerTrial(plan, samples, (key, reason) => {
+    if (!cards.has(key)) creators.get(key)?.();
+    const card = cards.get(key)!;
+    const note = card.querySelector("textarea")!;
+    // Keep an earlier human decision and its notes intact.
+    if (!note.readOnly && !note.value && reason) {
+      note.value = reason;
+      note.dispatchEvent(new Event("input"));
+    }
+    tab?.click();
+    note.focus();
+  }) : undefined;
+  return { view, trial, attach(button: HTMLButtonElement) {
     tab = button;
     refresh();
     if ([...records.values()].some(r => !r.accepted)) tab.click();
