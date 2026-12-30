@@ -28,6 +28,8 @@ struct Report {
     quote_a: String,
     quote_b: String,
     reason: String,
+    #[serde(default)]
+    paragraph_quote: String,
 }
 
 pub(in crate::code2book) fn pair(
@@ -108,6 +110,28 @@ fn reading(m: &Material, d: &Draft) -> String {
     text
 }
 
+// Offer exact excerpts from the actual reading view, never model summaries.
+// At most two unique clauses per line keep one long example from taking
+// every slot. IDs exist only in this comparison and are bound by pair_id.
+fn excerpts(side: &str, text: &str, other: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter(|line| !other.contains(line))
+        .flat_map(|line| {
+            line.split(['。', '，', '；', '？', '：'])
+                .map(str::trim)
+                .filter(|s| {
+                    (8..=96).contains(&s.chars().count())
+                        && !other.contains(s)
+                        && text.matches(s).count() == 1
+                })
+                .take(2)
+        })
+        .take(16)
+        .enumerate()
+        .map(|(i, s)| (format!("@{side}{}", i + 1), s.to_owned()))
+        .collect()
+}
+
 pub(in crate::code2book) fn article(
     m: &Material,
     before: &Draft,
@@ -122,11 +146,15 @@ pub(in crate::code2book) fn article(
         } else {
             (old, new, Side::B)
         };
-    let hash = publication::sha256(compact(&("article-pair-v1", base, after, &a, &b))?.as_bytes());
+    let mut anchors = excerpts("A", &a, &b);
+    anchors.extend(excerpts("B", &b, &a));
+    let hash = publication::sha256(
+        compact(&("article-pair-v2", base, after, &a, &b, &anchors))?.as_bytes(),
+    );
     let source = (m.code.iter().map(String::len).sum::<usize>() <= 4096).then_some(&m.code);
     Ok(Pair {
         candidate,
-        view: json!({"field":"whole_article","pair_id":&hash[..20],
+        view: json!({"field":"whole_article","pair_id":&hash[..20],"anchors":anchors,
         "question":m.question,"A":a,"B":b,"source":source,
         "diagram":calculation_steps::diagram::brief(m)}),
     })
@@ -145,15 +173,73 @@ fn repeated(text: &str) -> BTreeSet<String> {
 }
 
 impl Pair {
+    // A mixed verdict can nominate a single challenger paragraph, never
+    // authorize publication. Keep the rest of the verified incumbent intact.
+    pub(in crate::code2book) fn trial(
+        &self,
+        raw: &str,
+        before: &Draft,
+        after: &Draft,
+        m: &Material,
+    ) -> Option<String> {
+        if self.view["field"] != "whole_article" {
+            return None;
+        }
+        let r = self.verified(Some(raw)).ok()?;
+        let sides = [r.clarity, r.concision, r.teaching];
+        if !matches!(r.accuracy, Side::Tie)
+            || sides.contains(&Side::Unsure)
+            || !sides.contains(&self.candidate)
+            || !sides.iter().any(|&s| s != Side::Tie && s != self.candidate)
+        {
+            return None;
+        }
+        let quote = r.paragraph_quote.trim();
+        if !(8..=160).contains(&quote.chars().count())
+            || quote.chars().any(char::is_control)
+            || reading(m, after).matches(quote).count() != 1
+            || reading(m, before).contains(quote)
+        {
+            return None;
+        }
+        let revised = json!(after);
+        let mut merged = json!(before);
+        let key = ["introduction", "example_reason", "explanation", "recap"]
+            .into_iter()
+            .find(|k| revised[*k].as_str().is_some_and(|s| s.contains(quote)))?;
+        merged[key] = revised[key].clone();
+        if merged == revised {
+            return None;
+        }
+        let trial: Draft = serde_json::from_value(merged).ok()?;
+        check_change(before, &trial, key).ok()?;
+        article_contract::check_submission(&trial, m).ok()?;
+        Some(format!("{key}\n{}", compact(&trial).ok()?))
+    }
+
     // The publication path must never depend on the presence of a new
     // workflow step in a custom or resumed workflow. Missing means keep.
-    pub(in crate::code2book) fn decide(&self, raw: Option<&str>) -> Result<String, String> {
+    fn verified(&self, raw: Option<&str>) -> Result<Report, String> {
         if self.view["A"] == self.view["B"] {
             return Err("读者可见内容未变".into());
         }
-        let r: Report = decode(raw.ok_or("没有独立对比结果")?).map_err(|_| "对比结果不完整")?;
+        let mut r: Report = decode(raw.ok_or("没有独立对比结果")?).map_err(|_| "对比结果不完整")?;
         if self.view["pair_id"] != r.pair_id {
             return Err("对比记录与本次修订不匹配".into());
+        }
+        if let Some(anchors) = self.view["anchors"].as_object() {
+            for quote in [
+                &mut r.quote_a,
+                &mut r.quote_b,
+                &mut r.redundant_quote,
+                &mut r.paragraph_quote,
+            ] {
+                if let Some(exact) = anchors.get(quote.as_str()).and_then(Value::as_str) {
+                    *quote = exact.to_owned();
+                } else if quote.starts_with("@A") || quote.starts_with("@B") {
+                    return Err("对比引文编号不属于本次修订".into());
+                }
+            }
         }
         let a = self.view["A"].as_str().unwrap();
         let b = self.view["B"].as_str().unwrap();
@@ -186,6 +272,11 @@ impl Pair {
         if !repeated(new).is_subset(&repeated(old)) {
             return Err("修订新增了重复句".into());
         }
+        Ok(r)
+    }
+
+    pub(in crate::code2book) fn decide(&self, raw: Option<&str>) -> Result<String, String> {
+        let r = self.verified(raw)?;
         let mut gains = Vec::new();
         for (name, side) in [
             ("准确性", r.accuracy),
@@ -290,6 +381,55 @@ mod tests {
             .unwrap_err()
             .contains("重复"));
     }
+    #[test]
+    fn only_a_unique_challenger_quote_can_seed_a_mixed_trial() {
+        let m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
+        let mut old = draft();
+        old.introduction = "调用函数后会发生什么？".into();
+        let mut new = old.clone();
+        new.introduction = "哪个条件会让这个函数提前返回？".into();
+        new.recap = "根据入口参数判断。".into();
+        let p = article(&m, &old, &new, "base").unwrap();
+        let (win, lose, a, b) = if p.candidate == Side::A {
+            ("A", "B", &new, &old)
+        } else {
+            ("B", "A", &old, &new)
+        };
+        let report = json!({"pair_id":p.view["pair_id"], "accuracy":"Tie", "clarity":win,
+            "concision":"Tie", "teaching":lose, "quote_a":a.introduction,
+            "quote_b":b.introduction, "paragraph_quote":new.introduction,
+            "reason":"提问更清楚，小结遗漏了推导。"});
+        let trial = |r: &Value| p.trial(&r.to_string(), &old, &new, &m);
+        let mut numbered = report.clone();
+        numbered["quote_a"] = json!("@A1");
+        numbered["quote_b"] = json!("@B1");
+        numbered["paragraph_quote"] = json!(format!("@{win}1"));
+        assert!(trial(&numbered).is_some());
+        numbered["quote_a"] = json!("@B1");
+        assert!(trial(&numbered).is_none());
+        numbered["quote_a"] = json!("@A99");
+        assert!(trial(&numbered).is_none());
+        let seed = trial(&report).unwrap();
+        let (field, raw) = seed.split_once('\n').unwrap();
+        assert_eq!(field, "introduction");
+        let merged: Draft = decode(raw).unwrap();
+        assert_eq!(merged.introduction, new.introduction);
+        assert_eq!(merged.recap, old.recap);
+        for (key, value) in [
+            ("pair_id", "stale"),
+            ("accuracy", lose),
+            ("clarity", "Unsure"),
+            ("teaching", win),
+            ("paragraph_quote", &old.introduction),
+            ("paragraph_quote", "不属于新稿的引用内容"),
+            ("paragraph_quote", "提前返回"),
+        ] {
+            let mut bad = report.clone();
+            bad[key] = json!(value);
+            assert!(trial(&bad).is_none(), "{key}: {value}");
+        }
+    }
+
     fn draft() -> Draft {
         decode(&article_repair::tests::fixture()["article_draft"]).unwrap()
     }

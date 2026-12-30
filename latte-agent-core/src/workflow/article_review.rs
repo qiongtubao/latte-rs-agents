@@ -707,3 +707,57 @@ mod tests {
         assert!(replay(&mut EvidenceReview::default(), &vars, &digest, &saved).is_err());
     }
 }
+
+// One durable record replaces the draft and invalidates every downstream
+// decision. Use the same transition on resume, including after a crash
+// between selecting the paragraph and running the mechanical check.
+pub(super) fn start_trial(
+    record: &str,
+    vars: &mut HashMap<String, String>,
+    keyed: &mut HashMap<String, String>,
+    done: &mut std::collections::HashSet<&str>,
+) -> Result<(), String> {
+    let (field, draft) = record.split_once('\n').ok_or("缺少合并候选稿")?;
+    if vars.contains_key("paragraph_trial")
+        || !matches!(field, "introduction" | "example_reason" | "explanation" | "recap")
+    {
+        return Err("重复或无效的段落合并".into());
+    }
+    for (id, key) in [
+        ("check", "article_check"),
+        ("reader", "reader_attempt"),
+        ("points", "point_attempt"),
+        ("review", "article_review"),
+        ("compare", "polish_comparison"),
+        ("publish", "published_article"),
+    ] {
+        done.remove(id);
+        vars.remove(key);
+        keyed.remove(key);
+    }
+    vars.insert("paragraph_trial".into(), field.into());
+    vars.insert("article_draft".into(), draft.into());
+    keyed.insert("article_draft".into(), draft.into());
+    Ok(())
+}
+
+#[test]
+fn trial_replay_drops_prior_verdicts_and_cannot_repeat() {
+    let mut vars = HashMap::from([
+        ("material".into(), "fixed".into()),
+        ("article_draft".into(), "old".into()),
+        ("article_review".into(), "pass".into()),
+        ("polish_comparison".into(), "mixed".into()),
+        ("reader_attempt".into(), "old answer".into()),
+    ]);
+    let mut keyed = vars.clone();
+    let mut done = std::collections::HashSet::from(["write", "check", "reader", "review", "compare"]);
+    let record = "recap\nmerged";
+    start_trial(record, &mut vars, &mut keyed, &mut done).unwrap();
+    assert_eq!(done, std::collections::HashSet::from(["write"]));
+    assert_eq!(keyed.len(), 2);
+    assert_eq!(vars["article_draft"], "merged");
+    assert_eq!(vars["material"], "fixed");
+    assert_eq!(vars["paragraph_trial"], "recap");
+    assert!(start_trial(record, &mut vars, &mut keyed, &mut done).is_err());
+}

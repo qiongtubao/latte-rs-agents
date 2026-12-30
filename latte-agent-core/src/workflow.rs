@@ -16146,6 +16146,15 @@ async fn run_workflow_serial(
             jump.completed_prefix_end(wf, state, &rework_pending)
         });
         for (index, (step_id, output_key, output)) in state.completed.iter().enumerate() {
+            if wf.name == crate::code2book::ARTICLE_WORKFLOW && step_id == "paragraph_trial" {
+                if let Err(e) = article_review::start_trial(output, &mut vars, &mut keyed, &mut done_steps) {
+                    return WfOutcome::step_failed(step_id, e);
+                }
+                article_baseline = None;
+                revised_article_in_run = true;
+                last_output = vars["article_draft"].clone();
+                continue;
+            }
             let at = wf.steps.iter().position(|s| s.id == *step_id);
             let looping = at.is_some_and(|i| wf.steps[i].loop_until.is_some());
             let reusable = match (reservation, at) {
@@ -16576,6 +16585,24 @@ async fn run_workflow_serial(
                     Ok(output) => output,
                     Err(e) => return WfOutcome::step_failed(&step.id, e),
                 };
+                if wf.name == crate::code2book::ARTICLE_WORKFLOW
+                    && matches!(action, crate::code2book::Action::PublishArticle)
+                {
+                    if let Some(record) = output.strip_prefix(crate::code2book::PARAGRAPH_TRIAL) {
+                        if let Err(e) = article_review::start_trial(record, &mut vars, &mut keyed, &mut done_steps) {
+                            return WfOutcome::step_failed(&step.id, e);
+                        }
+                        save_progress!(ckpt.record_step("paragraph_trial", None, record));
+                        article_baseline = None;
+                        revised_article_in_run = true;
+                        last_output = vars["article_draft"].clone();
+                        let _ = ctx.event_tx.send(ChatEvent::Status {
+                            message: format!("整篇重写各有优劣，仅合并 {}，重新盲读、审核和比较", vars["paragraph_trial"]),
+                        });
+                        idx = wf.steps.iter().position(|s| s.id == "check").unwrap();
+                        continue;
+                    }
+                }
                 // Only the deterministic material loader can return a verified
                 // publication here. A model response never enters this branch.
                 if wf.name == crate::code2book::ARTICLE_WORKFLOW

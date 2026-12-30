@@ -23,6 +23,7 @@ REVISION = "调用者得到的返回值是整数六十四。"
 
 BAD_CLAIM = "第二次调用会返回整数零"
 FIXED_CLAIM = "再次调用仍得到六十四。"
+OTHER_RECAP = "还可以观察其他不带参数的调用。"
 NEW_OPENING = "不传参数调用 alloc()，调用方会拿到哪个整数？"
 
 
@@ -43,6 +44,15 @@ class Writer(BaseHTTPRequestHandler):
                 assert all(ANSWER in pair[k] and "小结与自检" in pair[k] for k in ("A", "B"))
                 assert all("_approval" not in pair[k] for k in ("A", "B"))
                 win = "A" if NEW_OPENING in pair["A"] else "B"
+                if self.server.choice.startswith("mixed"):
+                    other = "B" if win == "A" else "A"
+                    initial = OTHER_RECAP in pair[win]
+                    for side in ("A", "B"):
+                        assert pair["anchors"][f"@{side}1"] in pair[side].splitlines()[1]
+                    return dict(pair_id=pair["pair_id"], accuracy="Tie", concision="Tie", redundant_quote="",
+                                clarity=win, teaching=other if initial or self.server.choice == "mixed_keep" else "Tie",
+                                paragraph_quote=f"@{win}1", quote_a="@A1", quote_b="@B1",
+                                reason="开头更明确，小结另行核对。")
                 return dict(pair_id=pair["pair_id"], accuracy="Tie", concision="Tie", redundant_quote="", teaching="Tie",
                             clarity=win if self.server.choice == "better" else "Tie",
                             quote_a=pair["A"].splitlines()[1], quote_b=pair["B"].splitlines()[1],
@@ -99,6 +109,7 @@ class Writer(BaseHTTPRequestHandler):
                 return dict(summary="重复调用会改变结果吗？", advisories=[], findings=[
                     dict(target="example_reason", kind="FACT", quote=BAD_CLAIM,
                          evidence=code[1], impact="常量返回值不因次数改变", suggestion="修正第二次调用的结果")])
+            self.server.reviews += 1
             advice = []
             if page == "three" and not self.server.choice:
                 assert QUESTION in prompt and "单独核对跨篇追问" in prompt
@@ -122,7 +133,8 @@ class Writer(BaseHTTPRequestHandler):
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
-            return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？", recap=ANSWER)
+            return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？",
+                        recap=OTHER_RECAP if (self.server.choice or "").startswith("mixed") else ANSWER)
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
                     self_check="再次调用会发生变化吗？", answer="仍然得到相同的整数六十四。")
@@ -192,7 +204,7 @@ def run(tmp, server):
     server.attempts = server.triage = 0
     server.readers = []
     server.choice = None
-    server.comparisons = 0
+    server.comparisons = server.reviews = 0
     server.repaired = 0
     for page in keys:
         server.page = page
@@ -275,10 +287,23 @@ def run(tmp, server):
     server.choice = "tie"
     assert "已保留原稿" in write("--force")
     assert [f.read_bytes() for f in files] == original
+    for choice in ["mixed_keep", "mixed_accept"]:
+        server.choice = choice
+        counts = len(server.readers), server.reviews, server.comparisons
+        result = write("--force")
+        assert (len(server.readers), server.reviews, server.comparisons) == tuple(n+2 for n in counts), result[-1600:]
+        if choice == "mixed_keep":
+            assert "已保留原稿" in result and [f.read_bytes() for f in files] == original
+        else:
+            assert "段落合并 introduction改善了清晰度" in result, result[-1200:]
+            merged = json.loads(files[1].read_text())
+            assert merged["introduction"] == NEW_OPENING and merged["recap"] == ANSWER
+            assert merged["explanation"] == receipt["explanation"]
+    assert "已恢复历史稿" in write("--restore " + version.stem)
     server.choice = "better"
     assert "整篇重写改善了清晰度" in write("--force")
     assert NEW_OPENING in files[2].read_text()
-    assert server.comparisons == 5
+    assert server.comparisons == 9
 
 
 if __name__ == "__main__":
@@ -288,4 +313,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: question triage, blind reader isolation, quote checks, sentence repair, offline replay, callback, both formats polish, rewrite selection and history restore")
+    print("PASS: question triage, blind reader isolation, quote checks, sentence repair, offline replay, callback, both formats polish, mixed paragraph trials, rewrite selection and history restore")

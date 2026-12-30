@@ -7403,6 +7403,8 @@ pub(crate) fn article_resume(
     })
 }
 
+pub(crate) const PARAGRAPH_TRIAL: &str = "BOOK_PARAGRAPH_TRIAL: ";
+
 pub(crate) async fn execute(
     action: Action,
     wf_id: &str,
@@ -7763,12 +7765,18 @@ pub(crate) async fn execute(
             if let Err(issue) = checked {
                 return if matches!(action, Action::CheckArticle) { Ok(issue.rejection()) } else { Err(issue.reason()) };
             }
+            let trial = vars.get("paragraph_trial");
+            let mut incumbent = None;
             let pair = if let Some((before, field, _)) = &polish_base {
                 Some((format!("润色 {field}"), polish::compare::pair(&material, before, &draft, field, base)?))
             } else if topic.trim().starts_with("--force ") && base != "absent" {
                 publication::reusable_draft(cwd, id, &book, chapter, article, &material, &inputs, None)?
-                    .map(|(_, before)| polish::compare::article(&material, &before, &draft, base)
-                        .map(|pair| ("整篇重写".to_owned(), pair))).transpose()?
+                    .map(|(_, before)| {
+                        let pair = polish::compare::article(&material, &before, &draft, base)?;
+                        incumbent = Some(before);
+                        let name = trial.map_or_else(|| "整篇重写".to_owned(), |key| format!("段落合并 {key}"));
+                        Ok::<_, String>((name, pair))
+                    }).transpose()?
             } else { None };
             if matches!(action, Action::CheckArticle) {
                 return match pair {
@@ -7777,6 +7785,12 @@ pub(crate) async fn execute(
                 };
             }
             let reviewed = publication::require_review(get("article_review")?, loaded, get("article_draft")?)?;
+            if let Some(key) = trial {
+                let before = incumbent.as_ref().ok_or("段落合并缺少验收稿")?;
+                if polish::check_change(before, &draft, key).is_err() {
+                    return Ok(format!("BOOK_ARTICLE: {md_path}\n合并超出选定段落，已保留原稿。"));
+                }
+            }
             let mut comparison = String::new();
             if let Some((name, pair)) = pair {
                 if publication::article_base(cwd, id, chapter, article)? != base {
@@ -7784,7 +7798,19 @@ pub(crate) async fn execute(
                 }
                 match pair.decide(vars.get("polish_comparison").map(String::as_str)) {
                     Ok(gains) => comparison = format!("\n{name}改善了{gains}，其余维度未退步。"),
-                    Err(reason) => return Ok(format!("BOOK_ARTICLE: {md_path}\n{name}未采用，{reason}。已保留原稿《{}》· [{md_path}]({md_path})",material.title)),
+                    Err(reason) => {
+                        if trial.is_none() && workflow.name == ARTICLE_WORKFLOW
+                            && workflow.steps.iter().map(|s| s.id.as_str()).eq(
+                                ["evidence","write","check","reader","points","review","compare","publish"])
+                        {
+                            if let Some(proposal) = incumbent.as_ref().and_then(|before| {
+                                pair.trial(vars.get("polish_comparison")?, before, &draft, &material)
+                            }) {
+                                return Ok(format!("{PARAGRAPH_TRIAL}{proposal}"));
+                            }
+                        }
+                        return Ok(format!("BOOK_ARTICLE: {md_path}\n{name}未采用，{reason}。已保留原稿《{}》· [{md_path}]({md_path})",material.title));
+                    }
                 }
             }
             let mut blocks = workflow.steps.iter()
