@@ -3,6 +3,7 @@
 use super::*;
 use argument_paths::children;
 pub(in crate::code2book) mod matrix;
+mod trace;
 
 fn line(node: Node<'_>) -> usize {
     node.start_position().row + 1

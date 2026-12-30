@@ -17,7 +17,7 @@ function description(task: ImportTask) {
 
 // Reader headings accompany the individual tasks in the proposal. Older
 // proposals have just the question and experiment, and keep their flat view.
-function readingEntry(article: ImportTask) {
+export function readingEntry(article: ImportTask) {
   const text = description(article);
   const lines = text.split("\n");
   const topic = /^(阅读主题|旁读)　(.+)$/.exec(lines[1] ?? "");
@@ -101,7 +101,7 @@ function contents(books: ImportTask[], add: AddSelection) {
 
 // Keep the original inputs mounted. Only the task list owns import state.
 export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelection,
-  branches?: { table: HTMLElement; paths: HTMLElement; load: () => void }) {
+  branches?: { table: HTMLElement; gaps?: HTMLElement; paths: HTMLElement; load: () => void }) {
   const list = box.querySelector<HTMLElement>(".plan-import-list")!;
   const bar = element("div");
   bar.className = "book-views";
@@ -125,7 +125,7 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
         if (panel === list) panel.style.display = view === list ? "" : "none";
         else panel.hidden = panel !== view;
       }
-      if (branches && (view === branches.table || view === branches.paths)) branches.load();
+      if (branches && (view === branches.table || view === branches.paths || view === branches.gaps)) branches.load();
     };
   };
   register("任务列表", list);
@@ -133,5 +133,6 @@ export function bookViews(box: HTMLElement, books: ImportTask[], add: AddSelecti
   if (branches) {
     register("分支检查表", branches.table);
     register("跨章连读", branches.paths);
+    if (branches.gaps) register("待补证", branches.gaps);
   }
 }

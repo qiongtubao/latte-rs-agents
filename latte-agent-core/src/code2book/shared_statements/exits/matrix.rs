@@ -95,6 +95,7 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
             files.entry(&a.source.path).or_default().push(a);
         }
     }
+    let mut traces = BTreeMap::new();
     let mut reports = BTreeMap::new();
     for (path, articles) in files {
         let Ok(raw) = pinned_source_text(cwd, &book.revision, path, MAX_TARGET_SOURCE_BYTES) else {
@@ -108,13 +109,16 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
             else {
                 continue;
             };
+            if let Some(trace) = trace::collect(a, &raw, f) {
+                traces.insert(&a.key, trace);
+            }
             if let Some(report) = inspect(a, &raw, f) {
                 reports.insert(&a.key, report);
             }
         }
     }
     let articles=outline_articles(&book.outline).into_iter().map(|a|
-        json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key)})
+        json!({"key":a.key,"title":a.title,"path":a.source.path,"report":reports.get(&a.key),"trace":traces.get(&a.key)})
     ).collect::<Vec<_>>();
     Ok(json!({"revision":book.revision,"articles":articles,"paths":reading_paths::collect(cwd, &book)}))
 }
@@ -122,6 +126,21 @@ pub fn book_branch_report(cwd: &Path, id: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_only_includes_complete_named_calls_in_the_selected_window() {
+        let raw = "int run(int x) {\n before();\n /* fake() */ p->method(x); real(x);\n return later(\n x);\n}";
+        let mut a: Article = decode(&json!({"key":"x","title":"x","question":"x",
+            "source":{"path":"alloc.c","symbol":"run","start":3,"end":4},
+            "topic":{"question":"测试？","gap":"还缺什么？","aside":false}}).to_string()).unwrap();
+        let (sites, tree) = parse("alloc.c", raw).unwrap();
+        let f = defining_site(&sites, &a.source).unwrap().syntax_node(&tree).unwrap();
+        let trace = trace::collect(&a, raw, f).unwrap();
+        assert_eq!(trace["calls"], json!([{"symbol":"real","line":3}]));
+        assert_eq!(trace["excerpt"], "3   /* fake() */ p->method(x); real(x);\n4   return later(");
+        a.topic = None;
+        assert!(trace::collect(&a, raw, f).unwrap()["excerpt"].is_null());
+    }
+
     #[test]
     fn distinguishes_token_mentions_and_respects_excerpt() {
         let raw="void *allocate(int a) {\n if (bad(a)) return NULL;\n if (a) return aligned(a);\n return plain(a);\n}";

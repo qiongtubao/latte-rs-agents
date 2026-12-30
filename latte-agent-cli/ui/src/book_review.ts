@@ -1,3 +1,4 @@
+import { readingGaps, renderGaps, type Trace } from "./book_gaps";
 import type { ImportTask } from "./api";
 import "./book_review.css";
 import { bookViews } from "./book_contents";
@@ -10,6 +11,7 @@ type BranchReport = {
     key: string;
     title: string;
     path: string;
+    trace?: Trace | null;
     report: null | {
       rows: { line: number; test: string; action: string; main: boolean; contrast: boolean }[];
       short_circuit?: { left: number; right: number; operator: "&&" | "||" }[];
@@ -120,6 +122,31 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
       const paths = document.createElement("section");
       paths.className = "book-branches book-reading-paths";
       paths.setAttribute("aria-label", "跨章连读");
+      const groups = readingGaps(entries);
+      const gaps = groups.length ? document.createElement("section") : undefined;
+      if (gaps) {
+        gaps.className = "book-branches book-gaps";
+        gaps.setAttribute("aria-label", "待补证");
+      }
+      const focusGap = (keys: string[], gap: string) => {
+        const el = button("选本主题并填入审核重点");
+        el.onclick = () => {
+          if (busy) return;
+          const text = "请根据当前引文核对基础问题「" + gap + "」。指出能回答的部分及依据，证据不足时保留问题，不推测。";
+          if (!note.value.includes(text)) {
+            const next = [note.value, text].filter(Boolean).join("\n");
+            if (next.length > note.maxLength) {
+              status.textContent = "审核重点过长，请先精简后再添加。";
+              return;
+            }
+            note.value = next;
+          }
+          for (const key of keys) selected.add(key);
+          status.textContent = "已加入本主题，请确认审核重点和选中篇目，再提交局部审核。";
+          refresh();
+        };
+        return el;
+      };
       let loaded = false;
       const line = (parent: HTMLElement, text: string) => {
         const div = document.createElement("div");
@@ -130,6 +157,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
         if (loaded) return;
         loaded = true;
         paths.textContent = table.textContent = "正在读取固定版本源码…";
+        if (gaps) gaps.textContent = paths.textContent;
         try {
           const data = await getTransport().request<BranchReport>("GET", "/api/books/" + id + "/branches");
           if (data.articles.length !== all.size || new Set(data.articles.map(a => a.key)).size !== all.size || data.articles.some(a => !all.has(a.key))) {
@@ -146,6 +174,7 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
             pair.refs.set(path + " · 第 " + jump + " 行 → 第 " + label + " 行", guard ?? null);
             pairs.set(id, pair);
           }
+          if (gaps) renderGaps(gaps, groups, data, pick, focusGap);
           paths.replaceChildren();
           line(paths, pairs.size
             ? "先看分支，再看处理结果。篇名概括整篇，展开源码可核对具体条件。下列 " + pairs.size + " 组均为函数内直接跳转，连读不改变写作依赖。"
@@ -230,9 +259,10 @@ function scopedReview(tasks: ImportTask[], plan: string | undefined, submit: (co
         } catch (error) {
           loaded = false;
           paths.textContent = table.textContent = "检查失败，重新点击当前标签可重试。" + String(error);
+          if (gaps) gaps.textContent = paths.textContent;
         }
       };
-      bookViews(box, tasks, this.add, { table, paths, load });
+      bookViews(box, tasks, this.add, { table, paths, gaps, load });
       const start = async (scope: string) => {
         if (busy || importBtn.disabled || !scope) return;
         busy = importBtn.disabled = cancelBtn.disabled = true;

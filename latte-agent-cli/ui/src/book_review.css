@@ -69,18 +69,20 @@
 .book-contents .reading-topic > summary small { display: block; color: #854d0e; font-weight: 400; margin: 4px 0 2px 18px; }
 .book-contents .reading-topic > div { border-left: 2px solid #d5e0ec; padding-left: 10px; font-size: 13px; }
 .book-views { flex-wrap: wrap; }
-.book-reading-paths article { background: #f7fafc; border: 1px solid #dce5ef; border-radius: 9px; padding: 12px; }
-.book-reading-paths summary { cursor: pointer; color: #18395b; font-size: 14px; padding: 4px 0; }
-.book-reading-paths details[open] { margin-bottom: 6px; }
-.book-reading-paths article > div { color: #536884; margin: 4px 0 8px; }
-.book-reading-paths details > div { margin: 2px 0 6px; }
+:is(.book-reading-paths, .book-gaps) article { background: #f7fafc; border: 1px solid #dce5ef; border-radius: 9px; padding: 12px; }
+:is(.book-reading-paths, .book-gaps) summary { cursor: pointer; color: #18395b; font-size: 14px; padding: 4px 0; }
+:is(.book-reading-paths, .book-gaps) details[open] { margin-bottom: 6px; }
+:is(.book-reading-paths, .book-gaps) article > div { color: #536884; margin: 4px 0 8px; }
+:is(.book-reading-paths, .book-gaps) details > div { margin: 2px 0 6px; }
 @media (max-width: 560px) {
   .book-views { padding: 6px 8px; }
   .book-views button { padding: 6px; }
 }
-.book-reading-paths code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; background: #e8eff6; padding: 8px; }
-.book-reading-paths summary:has(+ code) { font: 12px/1.6 monospace; color: #536884; }
+:is(.book-reading-paths, .book-gaps) code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; background: #e8eff6; padding: 8px; }
+:is(.book-reading-paths, .book-gaps) summary:has(+ code) { font: 12px/1.6 monospace; color: #536884; }
 .book-short-circuit { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: #f1f5f9; }
 .book-short-circuit strong { display: block; color: #18395b; }
 .book-short-circuit button { margin: 6px 6px 6px 0; padding: 5px 9px; font-size: 13px; border-radius: 6px; border: 1px solid #bfdbfe; background: white; color: #2456a6; cursor: pointer; }
 .book-short-circuit button[aria-pressed=true] { color: white; background: #1d4ed8; border-color: #1d4ed8; }
+.book-gaps strong { font-size: 15px; color: #18395b; }
+.book-gaps article > button { border: 1px solid #bfdbfe; border-radius: 6px; color: #2456a6; background: white; padding: 6px 10px; cursor: pointer; margin-bottom: 6px; }

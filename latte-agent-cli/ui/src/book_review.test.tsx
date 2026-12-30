@@ -158,3 +158,39 @@ it("短路演示区分逻辑与和逻辑或，不影响审核选择", async () =
     expect(box.querySelector(".book-review-pick")!.getAttribute("aria-pressed")).toBe("false");
   } finally { request.mockRestore(); }
 });
+
+it("待补证按相邻主题归组，保留用户意见和关联篇选择边界", async () => {
+  const request = vi.spyOn(getTransport(), "request").mockResolvedValue({
+    revision: "abc", articles: ["a", "b", "c"].map(key => ({
+      key, title: key, path: "demo.c", report: null,
+      trace: { symbol: key, excerpt: "<img>", calls: key === "c" ? [{ symbol: "a", line: 42 }] : [] },
+    })),
+  });
+  try {
+    const articles = ["a", "b", "c"].map(key => ({
+      title: "[" + key + "] x", task_type: "code2book_article",
+      description: "@book-article x\n问题？\n阅读主题　怎样申请？" + (key === "c" ? "" : "\n待补证　需要几个参数？"),
+    }));
+    const submit = vi.fn().mockResolvedValue(undefined);
+    const review = bookReview([{ title: "book", task_type: "code2book_book",
+      description: "@book-index docs/books/book1/README.md",
+      subtasks: [{ title: "chapter", subtasks: articles }] }],
+      "plan-workflow:code2book_plan:book1-1", submit)!;
+    const box = document.createElement("div");
+    box.innerHTML = '<div class="plan-import-list"></div>';
+    review.mount(box, document.createElement("button"), document.createElement("button"));
+    const note = box.querySelector("textarea")!;
+    note.value = "核对返回值";
+    box.querySelectorAll<HTMLButtonElement>(".book-views button")[4].click();
+    await vi.waitFor(() => expect(box.querySelectorAll(".book-gaps article")).toHaveLength(1));
+    expect(box.querySelector(".book-gaps")!.textContent).toContain("c 第 42 行");
+    expect(box.querySelector(".book-gaps img")).toBeNull();
+    const focus = box.querySelector<HTMLButtonElement>(".book-gaps article > button")!;
+    focus.click();
+    focus.click();
+    expect(note.value.match(/需要几个参数/g)).toHaveLength(1);
+    expect(submit).not.toHaveBeenCalled();
+    box.querySelector<HTMLButtonElement>(".book-review button")!.click();
+    expect(submit).toHaveBeenCalledWith(expect.stringMatching(/^\/code2book --review book1 a,b 核对返回值 .*需要几个参数/));
+  } finally { request.mockRestore(); }
+});
