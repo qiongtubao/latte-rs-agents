@@ -34,7 +34,20 @@ class Writer(BaseHTTPRequestHandler):
                         decisions=[dict(answer=REVISION), dict(target=None), dict(target="three")])
         if page == "two":
             assert QUESTION not in prompt
+        if "独立盲读" in prompt:
+            assert "再次调用会发生变化吗？" in prompt
+            for private in ["仍然得到相同的整数六十四", "int alloc(void)", "callback_ctx", PARKED, "followups"]:
+                assert private not in prompt, private
+            self.server.readers.append(page)
+            if page == "two":
+                return dict(prediction="再次调用也返回六十四", reason="从固定数值推出", questions=[])
+            return dict(prediction="再次调用也返回六十四", reason="函数体直接返回固定数值",
+                        questions=[dict(quote="直接返回整数六十四", question="结果依赖外部状态吗？"),
+                                   dict(quote="原文没有的句子", question="虚构的疑问会传递吗？")])
         if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt:
+            assert "盲读记录" in prompt and "再次调用也返回六十四" in prompt
+            assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
+            assert "虚构的疑问" not in prompt
             if page == "three":
                 assert QUESTION in prompt and "单独核对跨篇追问" in prompt
             return dict(summary="函数返回值是多少？", findings=[], advisories=[])
@@ -118,11 +131,13 @@ def run(tmp, server):
     (dest / "outline.json").write_text(json.dumps(book, ensure_ascii=False))
     env = dict(os.environ, LATTE_HOME=str(home))
     server.attempts = server.triage = 0
+    server.readers = []
     for page in keys:
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
     assert server.attempts == server.triage == 2
+    assert server.readers == keys
     source = json.loads((dest / "published/ch/one.json").read_text())
     assert [f["question"] for f in source["followups"]] == [LOCAL, PARKED, QUESTION]
     assert source["followups"][0]["answer"] == REVISION
@@ -144,4 +159,4 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
-    print("PASS: collection, classification retry, local revision, deferred callback and both formats")
+    print("PASS: question triage, blind reader isolation, quote checks, callback and both formats")

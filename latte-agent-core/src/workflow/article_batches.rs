@@ -91,13 +91,17 @@ struct RejectedDraft {
 }
 
 fn rejected_draft(steps: &[(String, Option<String>, String)]) -> Option<BatchReceipt> {
+    let ((review, verdict, feedback), before) = steps.split_last()?;
+    let before = match before {
+        [rest @ .., (id, Some(key), _)] if id == "reader" && key == "reader_attempt" => rest,
+        _ => before,
+    };
     let [
         (load, input, material),
         ..,
         (write, output, draft),
         (check, checked, result),
-        (review, verdict, feedback),
-    ] = steps
+    ] = before
     else {
         return None;
     };
@@ -457,6 +461,11 @@ task = "材料 {{material}} 批次 {{article_batch}}"
         let again = previous_prefix(cwd, &id(3), topic).unwrap();
         assert!(restore_repair(&again, material).is_some());
         let mut steps = load_checkpoint(cwd, &id(1)).unwrap().completed;
+        let mut with_reader = steps.clone();
+        with_reader.insert(3, ("reader".into(), Some("reader_attempt".into()), "{}".into()));
+        let resumed = rejected_draft(&with_reader).unwrap();
+        assert_eq!(resumed.digest, saved[0].digest);
+        assert_eq!(resumed.response, saved[0].response);
         steps[3].2 = "VERDICT: PASS".into();
         assert!(rejected_draft(&steps).is_none());
         steps[3].2 = "VERDICT: REJECT\nTARGETS: [\"notes.99\"]".into();

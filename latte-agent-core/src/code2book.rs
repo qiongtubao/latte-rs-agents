@@ -16,6 +16,7 @@ pub(crate) use review::review_limit;
 mod address;
 mod board_context;
 mod callback;
+pub(crate) mod reader;
 pub use board_context::board_book_context;
 pub(crate) mod polish;
 mod review;

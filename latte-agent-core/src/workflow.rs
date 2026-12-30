@@ -17408,6 +17408,13 @@ async fn run_workflow_serial(
                         clean_prompt = numbered_prompt;
                     }
                 }
+                let reader_note = match article_review::reader_context(&wf.name, step, &step_vars, &mut clean_prompt) {
+                    Ok(note) => note,
+                    Err(error) => return WfOutcome::step_failed(&step.id, error),
+                };
+                if let Some(note) = &reader_note {
+                    clean_prompt.push_str(note);
+                }
                 if let Some(pin) = &slug_pin {
                     clean_prompt = format!(
                         "{clean_prompt}\n\n{}",
@@ -17573,6 +17580,9 @@ async fn run_workflow_serial(
                 {
                     crate::code2book::FramingReview::prepare(&ctx.cwd, topic, wf, step, article_baseline.as_ref(), &step_vars).await
                 } else { None };
+                if let (Some(review), Some(note)) = (&mut framing_review, &reader_note) {
+                    review.prompt.push_str(note);
+                }
                 if let Some(digest) = local_binding {
                     let saved = saved_review.filter(|_| !fresh_revision);
                     match article_review::begin_local(ckpt, saved, digest, &speaker,

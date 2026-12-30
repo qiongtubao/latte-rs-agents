@@ -11,6 +11,34 @@ pub(super) fn uses_bound_feedback(workflow: &str, step: &WorkflowStepDef) -> boo
         && step.output_key.as_deref() == Some("article_review")
 }
 
+// A scoped re-review replaces the normal prompt. Keep the same bounded
+// reader observation in both, without adding it to writer or evidence inputs.
+pub(super) fn reader_context(
+    workflow: &str,
+    step: &WorkflowStepDef,
+    vars: &HashMap<String, String>,
+    prompt: &mut String,
+) -> Result<Option<String>, String> {
+    if workflow != crate::code2book::ARTICLE_WORKFLOW {
+        return Ok(None);
+    }
+    let is_reader = step.output_key.as_deref() == Some("reader_attempt");
+    let attempt = vars.get("reader_attempt");
+    if !is_reader && !(uses_bound_feedback(workflow, step) && attempt.is_some()) {
+        return Ok(None);
+    }
+    let page = crate::code2book::reader::page(
+        vars.get("material").ok_or("盲读缺少文章材料")?,
+        vars.get("article_draft").ok_or("盲读缺少文章草稿")?,
+    )?;
+    if is_reader {
+        prompt.push_str(&format!("\n文章片段：{page}"));
+        return Ok(None);
+    }
+    Ok(attempt.and_then(|s| crate::code2book::reader::handoff(&page, s))
+        .map(|report| format!("\n{report}")))
+}
+
 pub(super) fn binding(
     topic: &str,
     step: &str,
@@ -30,6 +58,9 @@ pub(super) fn binding(
     ] {
         hash.update(&(value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
+    }
+    if let Some(attempt) = vars.get("reader_attempt") {
+        hash.update(&nested_input_digest("reader-v1", attempt));
     }
     hash.finish().as_ref().to_vec()
 }
