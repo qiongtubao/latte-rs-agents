@@ -13,6 +13,7 @@ pub(crate) enum EditorialProposal {
         key: String,
         changed: bool,
         infer_topic: bool,
+        prior_question: Option<String>,
     },
 }
 
@@ -133,11 +134,13 @@ impl EditorialProposal {
 只返回 JSON {{"title":"36字以内的文章标题","question":"60字以内只问一个具体问题，以？结尾","goal":"32字以内的陈述句，说明读者读完能做出的判断"}}。若依据不足或主题无关，返回 {{"missing":"具体原因"}}。
 {}
 读者与主题 {}
+本篇分工 {}
 同主题其他标题 {}
 本篇实验 {}
 固定引文 {}"#,
                             reader_copy::GUIDE,
-                            json!({"读者已经掌握":known,"阅读主题":brief}),
+                            json!({"读者已经掌握":known,"阅读主题":brief,"同主题先修篇":reader_copy::bridge(&outline,a)}),
+                            reader_copy::role(&outline, a),
                             json!(siblings),
                             json!(a.coverage),
                             compact(&evidence)?
@@ -151,6 +154,8 @@ impl EditorialProposal {
                         index,
                         count: iter.targets.len(),
                         infer_topic: iter.infer_topic,
+                        prior_question: reader_copy::prior_in_topic(&outline, a)
+                            .map(|prior| prior.question.clone()),
                         changed: outline != decode::<Outline>(iter.baseline(original))?,
                         seed,
                     });
@@ -209,6 +214,7 @@ impl EditorialProposal {
                 book,
                 changed,
                 infer_topic,
+                prior_question,
                 key,
                 ..
             } => {
@@ -266,6 +272,9 @@ impl EditorialProposal {
                         let mut reader: ReaderStep = decode(&compact(&a["reader"])?)?;
                         reader.goal = goal;
                         validate_copy(key, topic, &title, &question, &reader)?;
+                        if let Some(prior) = prior_question {
+                            reader_copy::check_question(prior, &question)?;
+                        }
                         a["title"] = json!(title);
                         a["question"] = json!(question);
                         a["reader"]["goal"] = json!(reader.goal);
@@ -292,6 +301,7 @@ fn rejects_scope_expansion_and_preserves_original_on_missing_evidence() {
         key: "a".into(),
         changed: false,
         infer_topic: false,
+        prior_question: Some("正数交给谁处理？".into()),
         location: (0, 0, 0),
         seed: json!({"parts":[{"chapters":[{"articles":[{"key":"a","topic":{"question":"数字交给谁？"},"reader":{"from":"base","goal":"能判断去向"}}]}]}]}),
     };
@@ -302,6 +312,7 @@ fn rejects_scope_expansion_and_preserves_original_on_missing_evidence() {
         ("key", "b"),
         ("goal", "读取 foo_bar"),
         ("question", "问什么？还有呢？"),
+        ("question", "正数交给谁处理？"),
         ("title", "foo_bar"),
         ("title", "什么情况下申请会被转交待定"),
     ] {

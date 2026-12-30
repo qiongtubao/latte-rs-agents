@@ -63,6 +63,8 @@ class Editor(Writer):
             assert "return -x;" in prompt
             if self.server.aligned:
                 assert "能判断负数是否交给备用函数" in prompt
+                assert "同主题先修篇" in prompt and "输入负三时为什么要调用备用函数？" in prompt
+                assert "负数和正数分别走哪条路？" not in prompt
                 if self.server.stop_batch:
                     self.server.aligned += 1
                     return dict(missing="缺少依据")
@@ -74,6 +76,8 @@ class Editor(Writer):
             assert json.dumps('模板 {"goal":"修订后的文字"}', ensure_ascii=False)[1:-1] in prompt
             assert "函数可以作为参数吗？" not in prompt
             assert "return -x;" in prompt and "核验标记583" in prompt
+            assert "输入负三时为什么要调用备用函数？" in prompt
+            assert "return fallback(x);" not in prompt
             self.server.copy_repairs += 1
             return dict(goal="能判断负数取反后的符号")
         if "逐项核销本篇的历史问题" in prompt:
@@ -90,6 +94,8 @@ class Editor(Writer):
                 self.server.alignment_reviews += 1
                 return dict(decision="pass", reason="两个参数都能从调用处核对。")
             if "能判断取反后是否得到零" in prompt:
+                assert "输入负三时为什么要调用备用函数？" in prompt
+                assert "return fallback(x);" not in prompt
                 return dict(decision="revise", changes=[
                     dict(quote="能判断取反后是否得到零", reason="核验标记583，负三取反得到正三，目标应聚焦结果的符号。")])
             assert ("能判断负数取反后的符号" in prompt and "return -x;" in prompt

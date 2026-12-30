@@ -2960,7 +2960,9 @@ impl OutlineReview {
             }
             if survey.iteration.as_ref().is_some_and(|i| i.align_topic) {
                 let mut copy = json!(selected);
-                for a in copy.as_array_mut().unwrap() {
+                for (a, article) in copy.as_array_mut().unwrap().iter_mut().zip(&selected) {
+                    a["本篇分工"] = json!(reader_copy::role(&outline, article));
+                    a["同主题先修篇"] = json!(reader_copy::bridge(&outline, article));
                     if a["topic"]["answer"].is_null() {
                         if let Some(topic) = a["topic"].as_object_mut() { topic.remove("gap"); }
                     }
@@ -3639,6 +3641,11 @@ impl OutlineReview {
                     }
                     return Err(format!("文章 {} 没有发生修订", article.key));
                 }
+            }
+        }
+        if let Some(iter) = alignment {
+            for a in outline_articles(&outline).filter(|a| iter.targets.contains(&a.key)) {
+                reader_copy::check_progress(&outline, a, &a.question)?;
             }
         }
         if !patches.is_empty() {
