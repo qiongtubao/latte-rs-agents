@@ -51,10 +51,11 @@ class Writer(BaseHTTPRequestHandler):
                         assert pair["anchors"][f"@{side}1"] in pair[side].splitlines()[1]
                     return dict(pair_id=pair["pair_id"], accuracy="Tie", concision="Tie", redundant_quote="",
                                 clarity=win, teaching=other if initial or self.server.choice == "mixed_keep" else "Tie",
-                                paragraph_quote=f"@{win}1", quote_a="@A1", quote_b="@B1",
+                                paragraph_a=pair["paragraphs"]["A"]["introduction"],
+                                paragraph_b=pair["paragraphs"]["B"]["introduction"], quote_a="@A1", quote_b="@B1",
                                 reason="开头更明确，小结另行核对。")
                 return dict(pair_id=pair["pair_id"], accuracy="Tie", concision="Tie", redundant_quote="", teaching="Tie",
-                            clarity=win if self.server.choice == "better" else "Tie",
+                            paragraph_a="", paragraph_b="", clarity=win if self.server.choice == "better" else "Tie",
                             quote_a=pair["A"].splitlines()[1], quote_b=pair["B"].splitlines()[1],
                             reason="开头明确了返回值由谁接收。")
             assert pair["field"] == "introduction" and "introduction" not in pair["context"]
@@ -63,7 +64,7 @@ class Writer(BaseHTTPRequestHandler):
             assert pair[winner] == NEW_OPENING
             loser = "B" if winner == "A" else "A"
             return dict(pair_id=pair["pair_id"], quote_a=pair["A"], quote_b=pair["B"],
-                        accuracy="Tie", clarity="Tie" if self.server.choice == "tie" else winner,
+                        accuracy="Tie", paragraph_a="", paragraph_b="", clarity="Tie" if self.server.choice == "tie" else winner,
                         redundant_quote=pair[winner] if self.server.choice == "worse" else "",
                         concision=loser if self.server.choice == "worse" else "Tie",
                         teaching="Tie", reason="提问明确了调用方拿到的值是整数。")

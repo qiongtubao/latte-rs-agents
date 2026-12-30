@@ -30,6 +30,10 @@ struct Report {
     reason: String,
     #[serde(default)]
     paragraph_quote: String,
+    #[serde(default)]
+    paragraph_a: Option<String>,
+    #[serde(default)]
+    paragraph_b: Option<String>,
 }
 
 pub(in crate::code2book) fn pair(
@@ -132,6 +136,40 @@ fn excerpts(side: &str, text: &str, other: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+const TRIAL_FIELDS: [&str; 4] = ["introduction", "example_reason", "explanation", "recap"];
+
+// Keep late sections selectable even when terms exhaust the general excerpt
+// budget. Index both sides identically without disclosing publication order.
+fn index_paragraphs(
+    side: &str,
+    text: &str,
+    other: &str,
+    draft: &Draft,
+    anchors: &mut BTreeMap<String, String>,
+) -> BTreeMap<&'static str, String> {
+    let fields = json!(draft);
+    let mut index = BTreeMap::new();
+    for field in TRIAL_FIELDS {
+        let Some(body) = fields[field].as_str() else {
+            continue;
+        };
+        let Some(quote) = excerpts(side, body, other)
+            .into_values()
+            .find(|q| text.matches(q).count() == 1)
+        else {
+            continue;
+        };
+        let id = anchors
+            .iter()
+            .find(|(_, q)| **q == quote)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| format!("@{side}_{field}"));
+        anchors.insert(id.clone(), quote);
+        index.insert(field, id);
+    }
+    index
+}
+
 pub(in crate::code2book) fn article(
     m: &Material,
     before: &Draft,
@@ -148,13 +186,20 @@ pub(in crate::code2book) fn article(
         };
     let mut anchors = excerpts("A", &a, &b);
     anchors.extend(excerpts("B", &b, &a));
+    let (da, db) = if candidate == Side::A {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    let pa = index_paragraphs("A", &a, &b, da, &mut anchors);
+    let pb = index_paragraphs("B", &b, &a, db, &mut anchors);
     let hash = publication::sha256(
         compact(&("article-pair-v2", base, after, &a, &b, &anchors))?.as_bytes(),
     );
     let source = (m.code.iter().map(String::len).sum::<usize>() <= 4096).then_some(&m.code);
     Ok(Pair {
         candidate,
-        view: json!({"field":"whole_article","pair_id":&hash[..20],"anchors":anchors,
+        view: json!({"field":"whole_article","pair_id":&hash[..20],"anchors":anchors,"paragraphs":{"A":pa,"B":pb},
         "question":m.question,"A":a,"B":b,"source":source,
         "diagram":calculation_steps::diagram::brief(m)}),
     })
@@ -194,7 +239,27 @@ impl Pair {
         {
             return None;
         }
-        let quote = r.paragraph_quote.trim();
+        // Old checkpoints contain a single nomination. Never infer one
+        // from the general comparison quotes or override an abstention.
+        let quote = match (&r.paragraph_a, &r.paragraph_b) {
+            (None, None) => r.paragraph_quote.trim(),
+            (Some(a), Some(b)) if r.paragraph_quote.is_empty() => {
+                let (side, id) = if self.candidate == Side::A {
+                    ("A", a)
+                } else {
+                    ("B", b)
+                };
+                if !self.view["paragraphs"][side]
+                    .as_object()?
+                    .values()
+                    .any(|v| v == id)
+                {
+                    return None;
+                }
+                self.view["anchors"][id].as_str()?
+            }
+            _ => return None,
+        };
         if !(8..=160).contains(&quote.chars().count())
             || quote.chars().any(char::is_control)
             || reading(m, after).matches(quote).count() != 1
@@ -204,7 +269,7 @@ impl Pair {
         }
         let revised = json!(after);
         let mut merged = json!(before);
-        let key = ["introduction", "example_reason", "explanation", "recap"]
+        let key = TRIAL_FIELDS
             .into_iter()
             .find(|k| revised[*k].as_str().is_some_and(|s| s.contains(quote)))?;
         merged[key] = revised[key].clone();
@@ -382,6 +447,23 @@ mod tests {
             .contains("重复"));
     }
     #[test]
+    fn late_paragraphs_remain_selectable_after_sixteen_excerpts() {
+        let mut d = draft();
+        d.recap = "调用方原样收到备用函数的结果。".into();
+        let mut text: String = (0..20)
+            .map(|i| format!("第{i}项不同的术语说明。\n"))
+            .collect();
+        text.push_str(&d.recap);
+        let mut anchors = excerpts("B", &text, "");
+        assert_eq!(anchors.len(), 16);
+        let index = index_paragraphs("B", &text, "", &d, &mut anchors);
+        assert_eq!(index["recap"], "@B_recap");
+        assert_eq!(anchors["@B_recap"], d.recap.trim_end_matches('。'));
+        assert!(!index.contains_key("explanation"));
+        assert!(index_paragraphs("B", &text, &d.recap, &d, &mut anchors).is_empty());
+    }
+
+    #[test]
     fn only_a_unique_challenger_quote_can_seed_a_mixed_trial() {
         let m: Material = decode(&article_repair::tests::fixture()["material"]).unwrap();
         let mut old = draft();
@@ -409,7 +491,23 @@ mod tests {
         assert!(trial(&numbered).is_none());
         numbered["quote_a"] = json!("@A99");
         assert!(trial(&numbered).is_none());
+        let mut both = report.clone();
+        both.as_object_mut().unwrap().remove("paragraph_quote");
+        both["paragraph_a"] = p.view["paragraphs"]["A"]["introduction"].clone();
+        both["paragraph_b"] = p.view["paragraphs"]["B"]["introduction"].clone();
         let seed = trial(&report).unwrap();
+        assert_eq!(trial(&both).as_ref(), Some(&seed));
+        let key = if win == "A" {
+            "paragraph_a"
+        } else {
+            "paragraph_b"
+        };
+        for bad in ["", "@A99", &format!("@{lose}1")] {
+            both[key] = json!(bad);
+            assert!(trial(&both).is_none());
+        }
+        both.as_object_mut().unwrap().remove(key);
+        assert!(trial(&both).is_none());
         let (field, raw) = seed.split_once('\n').unwrap();
         assert_eq!(field, "introduction");
         let merged: Draft = decode(raw).unwrap();
