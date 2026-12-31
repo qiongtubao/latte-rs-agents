@@ -46,7 +46,7 @@ impl Batch {
         let (id, task, schema) = if let Some(example) = &self.example {
             context["accepted"] = json!(example);
             context["questions"] = json!(self.questions);
-            ("dispatch","先用一句话交代入口接收请求并把参数转交给哪个负责处理请求的函数，首次出现就说明两者的具体职责。再用两句解释谁决定是否调用备用函数，对照直接返回和通过函数指针调用后返回。两条路径都传了地址。不要复述示例或推测触发条件。只解释必要的陌生词。",json!({"terms":{"函数指针":"白话释义"},"explanation":"讲解"}))
+            ("dispatch","先写入口接到什么请求、交给谁处理。接手的函数在选择分支前就收到了备用函数的地址。读者容易把收到地址看成已经调用。用这次调用讲清谁决定是否使用该地址，直接返回时省掉了什么，调用备用函数后又把结果返回给谁。分支不接收参数。不要把函数地址当成分配到的内存地址。别复述实参清单或猜测触发条件。只解释必要的陌生词。",json!({"terms":{"函数指针":"白话释义"},"explanation":"讲解"}))
         } else if let Some(args) = &self.arguments {
             context["accepted"] = json!(args);
             ("result","直接用一句话回答，不写“预期结果为”，点明外层原样返回谁的结果。若为内存分配，用非空指针和 NULL 说明两种可能。不要重复实参和分支，不声称实测。",json!({"example_result":"预期结果"}))

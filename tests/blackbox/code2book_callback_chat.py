@@ -36,6 +36,7 @@ class Writer(BaseHTTPRequestHandler):
     def reply(self, prompt):
         page = self.server.page
         if "分段语义审核" in prompt or "合稿覆盖审核" in prompt:
+            assert "写给第一次读这段代码的人" not in prompt
             assert self.server.sections and page == "one"
             def verdict(step, premise, result):
                 return dict(step=step, label="pass", premise=premise, result=result, reason="原文解释了调用和常量返回。")
@@ -59,6 +60,7 @@ class Writer(BaseHTTPRequestHandler):
             return dict(rows=[verdict(step,"调用这个无参函数时",
                                       "调用者拿到常量六十四" if step == 1 else "再次执行仍返回同一个常量")])
         if "独立比较同一字段" in prompt:
+            assert "写给第一次读这段代码的人" not in prompt
             assert self.server.choice
             self.server.comparisons += 1
             text = self.server.messages[-1]["content"]
@@ -94,13 +96,16 @@ class Writer(BaseHTTPRequestHandler):
                         concision=loser if self.server.choice == "worse" else "Tie",
                         teaching="Tie", reason="提问明确了调用方拿到的值是整数。")
         if "只修订待修字段" in prompt and page == "two":
+            assert "写给第一次读这段代码的人" in prompt
             assert "s2" in prompt and BAD_CLAIM in prompt, prompt[-800:]
             self.server.repaired += 1
             return dict(changes=[dict(target="example_reason", value=dict(s2=FIXED_CLAIM))])
         if "只修订待修字段" in prompt:
+            assert "写给第一次读这段代码的人" in prompt
             assert self.server.choice and page == "three"
             return dict(changes=[dict(target="introduction", value=NEW_OPENING)])
         if "完稿追问复核" in prompt:
+            assert "写给第一次读这段代码的人" not in prompt
             assert page == "one" and all(q in prompt for q in (QUESTION, LOCAL, PARKED))
             self.server.triage += 1
             if self.server.triage == 1:
@@ -113,6 +118,7 @@ class Writer(BaseHTTPRequestHandler):
         if page == "two":
             assert QUESTION not in prompt
         if "独立盲读" in prompt:
+            assert "写给第一次读这段代码的人" not in prompt
             if getattr(self.server,"reader_plan",False):
                 assert "结果依赖外部状态吗？" not in prompt
                 assert "能从返回语句说明结果的来源。" not in prompt
@@ -163,6 +169,7 @@ class Writer(BaseHTTPRequestHandler):
                                    evidence_ids=[], suggestion="提问时明确谁收到返回值。"))
             return dict(summary="函数返回值是多少？", findings=[], advisories=advice)
         if "篇内分步写作" in prompt:
+            assert "写给第一次读这段代码的人" in prompt
             assert self.server.sections and page == "one"
             step = 1 if "篇内分步写作 1/2" in prompt else 2
             assert ("返回结果是否变化" in prompt) == (step == 2)
@@ -185,6 +192,7 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL]
             return result
         if "本批只写一个可复现" in prompt:
+            assert "写给第一次读这段代码的人" in prompt
             assert "开场规划" in prompt and "resolve_in" in prompt
             assert "段落目标 · 示例" in prompt and "段落目标 · 讲解" not in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
@@ -197,6 +205,7 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
+            assert "写给第一次读这段代码的人" in prompt
             assert "teaching_plan" in prompt and f"{page}#claim" in prompt
             assert "source_inventory" in prompt and "a.c:1" in prompt
             if page=="two":

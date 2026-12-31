@@ -405,7 +405,8 @@ async fn checked_call<T>(
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<(T, Value), String> {
     tokio::time::timeout(std::time::Duration::from_secs(50), async {
-        let mut instruction = prompt.to_owned();
+        let prompt = crate::code2book::author::revision_prompt(role.0, prompt);
+        let mut instruction = prompt.clone();
         let mut corrected = false;
         loop {
             let (raw, name, _) = semantic::trial_call(
