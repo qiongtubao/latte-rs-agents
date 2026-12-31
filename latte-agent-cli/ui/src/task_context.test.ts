@@ -278,12 +278,16 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"repair_comprehension",step:"suggest",snapshot:"current",model:"reader",teacher:"judge",item:"T1",field:"explanation"});
   const pedagogy={model:"reader",checks:{
-    clarity:{label:"revise",quote:"备用位置",reason:"没说明去哪里再查。",fix:"举出具体的备用位置。"},
+    clarity:{label:"pass",quote:"第一次失败",reason:"取值动作明确。",fix:""},
+    additional:[{label:"revise",quote:"备用位置",reason:"没说明去哪里再查。",fix:"备用位置具体在哪里？"}],
+    optional_branches:["第一次失败"],
     focus:{label:"pass",quote:"第一次失败",reason:"围绕首次读取展开。",fix:""}}};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
     teaching:{points:[],comprehension:{...exam,snapshot:"checked",result,repair:{...repair,audit,pedagogy}}}}]});
   btn("独立试读本段")!.click();
-  await vi.waitFor(()=>expect(dialog.textContent).toContain("举出具体的备用位置。"));
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("读者疑问 · 备用位置具体在哪里？"));
+  expect(dialog.textContent).toContain("试读认为可后移 · 第一次失败");
+  expect(dialog.textContent).toContain("术语与动作 2/2 · 建议修改");
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
   Array.from(dialog.querySelectorAll("label")).find(l=>l.textContent?.includes("已核对教学"))!.querySelector("input")!.click();
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(false);

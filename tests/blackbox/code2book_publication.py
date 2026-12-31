@@ -37,9 +37,14 @@ class Editor(fixture.Writer):
             assert set(packet)=={"question","field","candidate"}
             assert packet["candidate"]==self.server.fixed["replacement"]
             assert "新题答案专用" not in prompt
-            quote="返回语句" if "上次输出未通过校验" in prompt else "候选外的句子"
-            return dict(clarity=dict(label="unsure",quote=quote,reason="无法判断是否学过这个术语。",fix="核对前文是否介绍。"),
-                        focus=dict(label="pass",quote="返回语句",reason="本段紧扣返回值展开。",fix=""))
+            if "只检查术语与动作" in prompt:
+                assert "只检查主线与旁支" not in prompt
+                quote="返回语句" if getattr(self.server,"bad_focus",False) or "上次输出未通过校验" in prompt else "候选外的句子"
+                return [dict(label="pass",quote="这个函数",reason="指向当前讨论的函数。",fix=""),
+                        dict(label="unsure",quote=quote,reason="无法判断是否学过这个术语。",fix="前文有介绍过这个术语吗？")]
+            assert "只检查主线与旁支" in prompt
+            quote="不在段落内" if getattr(self.server,"bad_focus",False) else "返回语句"
+            return dict(optional_branches=[],finding=dict(label="pass",quote=quote,reason="本段紧扣返回值展开。",fix=""))
         if "你是技术退回修订编辑" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -485,6 +490,11 @@ def check(tmp, server):
         assert server.audit=="supported"
         assert repair("pedagogy")["saved"]
         assert "教学试读" in repair("confirm",True)
+        previous_review=exam_token()
+        server.bad_focus=True
+        assert "主线" in repair("pedagogy",True)
+        assert exam_token()==previous_review
+        server.bad_focus=False
         changed=dict(server.patch,replacement=server.patch["replacement"].replace("这个函数","该函数"))
         assert changed!=server.patch and repair("retest",draft=changed)["saved"]
         assert "pedagogy" not in json.loads((root/"comprehension/ch/one.json").read_text())["repair"]

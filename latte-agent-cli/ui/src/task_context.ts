@@ -14,9 +14,10 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Iteration={quote?:string;replacement?:string;route:"technical"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
+type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
   repair?:{iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
-    pedagogy?:{model:string;checks:Record<"clarity"|"focus",{label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string}>};
+    pedagogy?:{model:string;checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
@@ -579,7 +580,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const resolve=button(reading===a.key?"正在复核…":"修正技术冲突并复测一次",
               ()=>void testUnderstanding(a,false,{step:"resolve_conflict",auditor:auditor||teacher||selected}));
             const report=plan.pedagogy;
-            const flagged=report&&Object.values(report.checks).some(f=>f.label!=="pass");
+            const terms=report?[report.checks.clarity,...(report.checks.additional??[])]:[];
+            const findings=report?[...terms,report.checks.focus]:[];
+            const flagged=findings.some(f=>f.label!=="pass");
             const acknowledge=document.createElement("input");
             acknowledge.type="checkbox";
             acknowledge.onchange=()=>update();
@@ -653,14 +656,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               for(const c of t.rows)detail.append(text(c.id+" · "+labels[c.label]+" · "+[c.reason,c.fix,c.warning].filter(Boolean).join(" ")));
               nodes.push(detail);
             });
-            if(!plan.existing&&models?.length)nodes.push(check,text("可选。初学者模型只看主问题和这一段，不看答案和已有评分。"));
+            if(!plan.existing&&models?.length)nodes.push(check,text("可选。初学者模型分两次独立检查术语和主线，只看主问题与本段，不看答案和已有评分。"));
             if(report){
               nodes.push(element("strong","教学试读 · "+report.model));
-              for(const key of ["clarity","focus"] as const){
-                const f=report.checks[key];
-                nodes.push(text((key==="clarity"?"术语与动作":"主线与旁支")+" · "+({pass:"通过",revise:"建议修改",unsure:"待核对"})[f.label]),
+              for(const [index,f] of findings.entries()){
+                const title=index===terms.length?"主线与旁支":terms.length===1?"术语与动作":"术语与动作 "+(index+1)+"/"+terms.length;
+                nodes.push(text(title+" · "+({pass:"通过",revise:"建议修改",unsure:"待核对"})[f.label]),
                   text("原句 · "+f.quote),text(f.reason));
-                if(f.fix)nodes.push(text("建议 · "+f.fix));
+                if(index===terms.length)for(const branch of report.checks.optional_branches??[]){
+                  nodes.push(text("试读认为可后移 · "+branch));
+                }
+                if(f.fix)nodes.push(text((/[?？]$/.test(f.fix.trim())?"读者疑问 · ":"建议 · ")+f.fix));
               }
               if(flagged&&!plan.existing){
                 const label=document.createElement("label");
