@@ -298,7 +298,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
-  type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
+  type FollowDiagnosis={kind:string;title:string;detail:string;steps:{label:string;actual:string;expected:string}[]};
+  type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;diagnosis?:FollowDiagnosis;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
   type ShortEdit={before:string;after:string;editor:string;saved:false;
     recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
@@ -616,11 +617,22 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                     if(follow.quote)item.append(text("复述原句 · "+follow.quote));
                     if(follow.error)item.append(text("追问未完成 · "+follow.error));
                     if(follow.rows){
-                      item.append(text("每组分别核对右侧求值结果和当前判断的去向。追问不改变原复述评分。"));
+                      item.append(text("先核对作答，再判断是否需要修改文章。追问保留原复述评分。"));
                       for(const row of follow.rows){
                         const verdict=({match:"一致",conflict:"冲突",unknown:"待核对"})[row.status];
                         item.append(text(row.question),text(`${verdict} · 追问作答「${row.actual}」 · 源码推导「${row.expected}」`),text("初学者解释 · "+row.reason));
-                      if(row.warning)item.append(text(row.warning));
+                        if(row.warning)item.append(text(row.warning));
+                        if(row.diagnosis){
+                          const diagnosis=element("details");
+                          diagnosis.open=row.status!=="match";
+                          diagnosis.append(element("summary","逐项核对 · "+row.diagnosis.title));
+                          if(row.diagnosis.detail)diagnosis.append(text(row.diagnosis.detail));
+                          for(const step of row.diagnosis.steps){
+                            const note=step.actual==="无法确定"?"待核对":step.actual===step.expected?"一致":"不一致";
+                            diagnosis.append(text(`${step.label} · ${note} · 作答「${step.actual}」 · 源码「${step.expected}」`));
+                          }
+                          item.append(diagnosis);
+                        }
                       }
                     }
                   }

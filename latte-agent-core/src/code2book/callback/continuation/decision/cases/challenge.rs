@@ -1,6 +1,7 @@
 // Generate one-factor contrasts from the same evaluator used for the guard
 // chart. The model sees the example, the retelling and the questions.
 use super::*;
+mod diagnosis;
 
 pub(in crate::code2book) struct Challenge {
     pub(in crate::code2book) focus: String,
@@ -12,6 +13,8 @@ pub(in crate::code2book) struct Challenge {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    evaluated: String,
+    condition: String,
     rhs: String,
     action: String,
     reason: String,
@@ -113,11 +116,13 @@ impl Challenge {
         }
         let mut rows = Vec::new();
         for ((question, rhs, returns), reply) in self.cases.iter().zip(replies) {
-            if !matches!(reply.rhs.as_str(), "跳过" | "真" | "假" | "无法确定")
+            if !matches!(reply.evaluated.as_str(), "执行" | "跳过" | "无法确定")
+                || !matches!(reply.condition.as_str(), "真" | "假" | "无法确定")
+                || !matches!(reply.rhs.as_str(), "跳过" | "真" | "假" | "无法确定")
                 || !matches!(reply.action.as_str(), "返回" | "继续" | "无法确定")
                 || !(2..=160).contains(&reply.reason.trim().chars().count())
             {
-                return Err("请核对 rhs、action 的用词和 reason 长度".into());
+                return Err("请核对 evaluated、rhs、condition、action 的用词和 reason 长度".into());
             }
             let right = match rhs {
                 None => "跳过",
@@ -132,19 +137,19 @@ impl Challenge {
                     self.operator
                 )
             });
+            let diagnosis = reply.diagnose(self.operator, right, action, warning.is_some());
             let status = if (reply.rhs != "无法确定" && reply.rhs != right)
                 || (reply.action != "无法确定" && reply.action != action)
             {
                 "conflict"
-            } else if warning.is_some() || reply.rhs == "无法确定" || reply.action == "无法确定"
-            {
+            } else if diagnosis["kind"] != "match" {
                 "unknown"
             } else {
                 "match"
             };
             rows.push(
                 json!({"question":question,"actual":format!("{} / {}",reply.rhs,reply.action),
-                "expected":format!("{right} / {action}"),"status":status,"reason":reply.reason,"warning":warning}),
+                "expected":format!("{right} / {action}"),"status":status,"reason":reply.reason,"warning":warning,"diagnosis":diagnosis}),
             );
         }
         Ok(json!(rows))
@@ -162,7 +167,7 @@ mod tests {
         let pair = c.challenge("取到了指针。空指针时要判空。", &[]);
         assert_eq!(pair.quote.as_deref(), Some("空指针时要判空。"));
         assert!(!pair.questions().to_string().contains("expected"));
-        let replies = r#"[{"rhs":"真","action":"返回","reason":"空指针"},{"rhs":"真","action":"返回","reason":"等于上限"},{"rhs":"假","action":"无法确定","reason":"尚不清楚"}]"#;
+        let replies = r#"[{"evaluated":"执行","condition":"真","rhs":"真","action":"返回","reason":"空指针"},{"evaluated":"执行","condition":"真","rhs":"真","action":"返回","reason":"等于上限"},{"evaluated":"执行","condition":"假","rhs":"假","action":"无法确定","reason":"尚不清楚"}]"#;
         let rows = pair.grade(replies).unwrap();
         assert_eq!(rows[0]["expected"], "跳过 / 返回");
         assert_eq!(rows[0]["status"], "conflict");
