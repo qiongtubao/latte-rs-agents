@@ -79,6 +79,47 @@ impl Chart<'_> {
         })
     }
 
+    // The source establishes the operator, not a build's numerical limit.
+    // Use the given sizes only as explicit hypotheses on opposite sides.
+    pub(in crate::code2book) fn paired_example(&self, input: &str) -> Option<String> {
+        let plan = self.shared_guard(input)?;
+        if plan.opening.is_empty() || plan.groups != ['②', '③'] {
+            return None;
+        }
+        let compact: String = input
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '`')
+            .collect();
+        if compact
+            .chars()
+            .filter(|c| ('①'..='⑳').contains(c))
+            .collect::<String>()
+            != "①②③"
+        {
+            return None;
+        }
+        let (_, rest) = compact.split_once('②')?;
+        let (second, third) = rest.split_once('③')?;
+        let value = |group: &str, tail: &str| {
+            let (_, rest) = group.split_once(&format!("），取{}=", self.value))?;
+            let n = rest.strip_suffix(&format!("且{}返回{tail}", self.lookup))?;
+            let size = n.parse::<u64>().ok()?;
+            (size.to_string() == n).then_some(size)
+        };
+        let large = value(second, "非NULL的指针；")?;
+        let small = value(third, "NULL。")?;
+        if small >= large {
+            return None;
+        }
+        let check = self.second_exit - 1;
+        let over = self.evaluate(false, false, Greater, false);
+        let within = self.evaluate(false, false, Equal, true);
+        if over.null_test.is_some() || within.null_test != Some(true) {
+            return None;
+        }
+        Some(format!("{}②{}第 {} 行取到非空指针。假设 {large} 大于 {}，第 {check} 行的 || 左边已经为真，就跳过右边的 {} == NULL。取过指针，并不表示检查过它。第 {} 行返回 {} 的结果。③同样到达第 {} 行，这次取到的是空指针。假设 {small} 不超过上限，第 {check} 行左边为假，才需要检查 {} == NULL。判空结果为真，所以也在第 {} 行返回 {} 的结果。",plan.opening,plan.lead,self.lookup_line,self.limit,self.pointer,over.exit?,self.call,self.lookup_line,self.pointer,within.exit?,self.call))
+    }
+
     // Keep an explicitly disjunctive input disjunctive. Only constrain the
     // numbered scenarios that state both paths or refer back to that pair.
     pub(in crate::code2book) fn shared_guard(&self, input: &str) -> Option<SharedGuard> {
@@ -119,7 +160,7 @@ impl Chart<'_> {
         } else {
             String::new()
         };
-        let lead=format!("第 {line} 行条件为假。{} 可能返回假，跳过 {}；也可能两个函数都返回真，右侧取反得到假。两种情况都会到达第 {} 行。",self.left,self.negated,self.lookup_line);
+        let lead=format!("第 {line} 行条件为假。只凭这个结果，看不出右侧是否执行。若 {} 返回假，就跳过 {}。若两个函数都返回真，右侧执行了，取反后为假。两种情况都会到达第 {} 行。",self.left,self.negated,self.lookup_line);
         let guide=format!("{labels} 各组只写从第 {} 行开始的步骤。不要提第一关、短路与否、第 {line} 行或两个谓词函数。系统会在 {first} 后自动插入这段说明「{lead}」。第二关用明确动作说明是否跳过判空。",self.lookup_line);
         Some(SharedGuard {
             groups,
@@ -134,6 +175,97 @@ impl Chart<'_> {
                 "第一次短路".into(),
             ],
         })
+    }
+
+    pub(in crate::code2book) fn check_recall(
+        &self,
+        condition: Option<&str>,
+        exit: Option<usize>,
+        paths: Option<&[(Option<bool>, Option<bool>)]>,
+    ) -> Value {
+        let expected = format!("{} && !{}", self.left, self.negated);
+        let expression = condition.unwrap_or_default().trim().trim_matches('`');
+        let mut why = String::new();
+        // Compare both the branch outcome and whether the RHS was reached.
+        // Never run reader code. Unsupported expressions need manual review.
+        static EXPR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^(!?)\s*([a-zA-Z_]\w*\(\))\s*(&&|\|\|)\s*(!?)\s*([a-zA-Z_]\w*\(\))$",
+            )
+            .unwrap()
+        });
+        let logic = EXPR.captures(expression).map(|cap| {
+            if cap[2] != self.left || cap[5] != self.negated {
+                why = "调用对象或顺序与源码不符".into();
+                return false;
+            }
+            for a in [false, true] {
+                for b in [false, true] {
+                    let left = a ^ (&cap[1] == "!");
+                    let reached = left == (&cap[3] == "&&");
+                    let result = if reached { b ^ (&cap[4] == "!") } else { left };
+                    let source = self.evaluate(a, b, Equal, false);
+                    let returns = source.exit == Some(self.first_exit);
+                    if reached != source.right.is_some() || result != returns {
+                        let action = |ran, ret| {
+                            format!(
+                                "{}右侧，{}",
+                                if ran { "执行" } else { "跳过" },
+                                if ret { "提前返回" } else { "继续" }
+                            )
+                        };
+                        why = format!(
+                            "假设 {} 返回 {a}，{} 若调用则返回 {b}。复述会{}，源码会{}。",
+                            self.left,
+                            self.negated,
+                            action(reached, result),
+                            action(source.right.is_some(), returns)
+                        );
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        let traces: BTreeSet<_> = self
+            .cases()
+            .filter(|c| c.exit != Some(self.first_exit))
+            .map(|c| (Some(c.left), c.right))
+            .collect();
+        let fmt = |rows: &[(Option<bool>, Option<bool>)]| {
+            let flag = |x| match x {
+                Some(true) => "真",
+                Some(false) => "假",
+                None => "未调用",
+            };
+            rows.iter()
+                .map(|&(a, b)| format!("{} / {}", flag(a), flag(b)))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let row = |title: &str, actual: String, key: String, ok: Option<bool>, note: &str| {
+            json!({
+                "title":title,"actual":actual,"expected":key,"status":match ok{Some(true)=>"match",Some(false)=>"conflict",None=>"unknown"},"note":note
+            })
+        };
+        json!([
+            row("判断条件", expression.into(), expected, logic, &why),
+            row(
+                "提前返回行",
+                exit.map(|n| n.to_string()).unwrap_or_default(),
+                self.first_exit.to_string(),
+                exit.map(|n| n == self.first_exit),
+                ""
+            ),
+            row(
+                "条件为假时的调用结果",
+                paths.map(fmt).unwrap_or_default(),
+                fmt(&traces.iter().copied().collect::<Vec<_>>()),
+                paths.map(|p| p.len() == traces.len()
+                    && p.iter().copied().collect::<BTreeSet<_>>() == traces),
+                "按函数出现顺序，记录取反前的值。"
+            )
+        ])
     }
 
     // Project the known observations onto all traces still possible. In
@@ -314,6 +446,64 @@ impl Chart<'_> {
 mod tests {
     use super::super::tests::material;
     use super::*;
+
+    #[test]
+    fn paired_example_separates_lookup_from_null_test_without_guessing_a_build_limit() {
+        let m = material();
+        let c = chart(&m).unwrap();
+        let input="①ready() 返回 true 且 initialized() 返回 false，在第 44 行返回 slow(n)；②第 43 行条件为假（ready() 为假，或为真且 initialized() 返回 true），取 n=9 且 fetch(false) 返回非 NULL 的指针；③第 43 行条件为假（同上两种之一），取 n=4 且 fetch(false) 返回 NULL。";
+        let s = c.paired_example(input).unwrap();
+        assert!(s.contains("假设 9 大于 MAX") && s.contains("跳过右边的 ptr == NULL"));
+        assert!(s.contains("假设 4 不超过上限") && s.contains("才需要检查 ptr == NULL"));
+        assert_eq!(s.matches("第 48 行返回 slow(n)").count(), 2);
+        for bad in [
+            input.replace("n=9", "n=4"),
+            input.replace("非 NULL", "NULL"),
+            input.replace("③", "④"),
+            input.replace("fetch(false)", "other()"),
+        ] {
+            assert!(c.paired_example(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn recall_compares_evaluation_not_just_the_return_line() {
+        let m = material();
+        let c = chart(&m).unwrap();
+        let paths = [(Some(true), Some(true)), (Some(false), None)];
+        let valid = c.check_recall(Some("ready() && !initialized()"), Some(44), Some(&paths));
+        assert!(valid
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["status"] == "match"));
+        let wrong = c.check_recall(
+            Some("!ready() || !initialized()"),
+            Some(43),
+            Some(&paths[..1]),
+        );
+        assert!(wrong
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["status"] == "conflict"));
+        assert!(wrong[0]["note"].as_str().unwrap().contains("假设"));
+        let unknown = c.check_recall(Some("unknown"), None, None);
+        assert!(unknown
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["status"] == "unknown"));
+        for bad in [
+            vec![paths[0], paths[0]],
+            vec![paths[0], (Some(false), Some(false))],
+        ] {
+            assert_eq!(
+                c.check_recall(None, None, Some(&bad))[2]["status"],
+                "conflict"
+            );
+        }
+    }
 
     #[test]
     fn only_a_proven_first_exit_can_supply_the_opening() {

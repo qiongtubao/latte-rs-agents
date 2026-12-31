@@ -299,6 +299,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
   type ShortEdit={before:string;after:string;editor:string;saved:false;
+    recall?:{error:string}|{model:string;answer:{retell:string};rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
@@ -597,6 +598,19 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(edit)item.append(text(`修改前 · ${edit.before.length} 字 · ${edit.before}`),
                 text(`修改后 · ${edit.after.length} 字 · ${edit.after}`),
                 text(`${edit.editor} · 仅预览，未经技术复审，未写入修订稿。`));
+              const recall=edit?.recall;
+              if(recall){
+                if("error" in recall)item.append(text("开放复述未完成 · "+recall.error));
+                else{
+                  item.append(text("开放复述 · "+recall.model),text(recall.answer.retell),
+                    text("以下只核对复述者还原的源码事实，文字解释仍需人工阅读。"));
+                  for(const fact of recall.rows){
+                    const verdict=({match:"一致",conflict:"冲突",unknown:"待核对"})[fact.status];
+                    item.append(text(`${verdict} · ${fact.title} · 复述「${fact.actual||"未作答"}」 · 源码「${fact.expected}」`));
+                    if(fact.note)item.append(text(fact.note));
+                  }
+                }
+              }
               const probe=edit?.probe;
               if(probe){
                 if("error" in probe)item.append(text("短路对照题未完成 · "+probe.error));
