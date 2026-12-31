@@ -5,7 +5,7 @@ use super::*;
 #[derive(Serialize)]
 pub(super) struct Concept {
     revision: String,
-    function: String,
+    pub(super) function: String,
     variable: String,
     pub(super) note: String,
     sources: Vec<Value>,

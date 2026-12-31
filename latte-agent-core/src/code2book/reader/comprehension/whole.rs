@@ -1,6 +1,7 @@
 //! Optional whole-page editorial review. Keep its input, verdict and receipts
 //! separate from the blind learner, the teacher and the publication gate.
 use super::*;
+mod blind;
 mod concept;
 mod retell;
 
@@ -476,9 +477,10 @@ pub(in crate::code2book) async fn preview(
         .as_ref()
         .filter(|_| field == "example_reason")
         .and_then(|c| concept::lookup(cwd, &m, &c.negated));
-    let (assessment, recall) = match (field, novice, chart.as_ref()) {
+    let (assessment, recall, blind) = match (field, novice, chart.as_ref()) {
         ("example_reason", Some(reader), Some(chart)) => {
-            let (closed, open) = tokio::join!(
+            let (blind, closed, open) = tokio::join!(
+                blind::compare(resolver, reader, &editor, &before, &d, concept.as_ref(), deadline),
                 probe(resolver, reader, &editor, &d, chart),
                 retell::run(
                     resolver,
@@ -495,15 +497,16 @@ pub(in crate::code2book) async fn preview(
             (
                 closed.unwrap_or_else(unavailable),
                 open.unwrap_or_else(unavailable),
+                blind,
             )
         }
-        _ => (Value::Null, Value::Null),
+        _ => (Value::Null, Value::Null, Value::Null),
     };
     if freeze()?.2 != inputs {
         return Err("写作依据已变化，请刷新".into());
     }
     Ok(
-        json!({"before":before,"after":after,"editor":editor,"saved":false,"probe":assessment,"recall":recall,"concept":concept}),
+        json!({"before":before,"after":after,"editor":editor,"saved":false,"probe":assessment,"recall":recall,"blind":blind,"concept":concept}),
     )
 }
 

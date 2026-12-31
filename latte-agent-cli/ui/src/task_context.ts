@@ -301,9 +301,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type FollowDiagnosis={kind:string;title:string;detail:string;steps:{label:string;actual:string;expected:string}[]};
   type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;diagnosis?:FollowDiagnosis;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
   type ShortEdit={before:string;after:string;editor:string;saved:false;
+    blind?:{model:string;function:string;before:BlindResult;after:BlindResult}|null;
     concept?:{note:string;revision:string;sources:{path:string;line:number;text:string}[]}|null;
     recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
+  type BlindResult={error:string}|{status:"match"|"unknown"|"conflict";answer:{scope:string;quote:string;reason:string}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
     if(reading||!teacher)return;
@@ -601,6 +603,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(edit)item.append(text(`修改前 · ${edit.before.length} 字 · ${edit.before}`),
                 text(`修改后 · ${edit.after.length} 字 · ${edit.after}`),
                 text(`${edit.editor} · 仅预览，未经技术复审，未写入修订稿。`));
+              if(edit?.blind){
+                const b=edit.blind;
+                item.append(text("无提示盲读 · "+b.model+" · "+b.function+" 检查的是谁的状态？"),
+                  text("每次只读输入和一版示例。请核对引文是否足以支持判断。"));
+                for(const key of ["before","after"] as const){
+                  const trial=b[key], label=key==="before"?"原示例":"精简示例";
+                  if("error" in trial){item.append(text(label+" · 未完成 · "+trial.error));continue;}
+                  const a=trial.answer;
+                  const verdict=trial.status==="conflict"?"与源码冲突":trial.status==="unknown"?"待核对":
+                    a.quote?"答案一致，依据待核对":"答对但缺少引文";
+                  item.append(text(label+" · "+a.scope+" · "+verdict),text("理由 · "+a.reason));
+                  if(a.quote)item.append(text("示例引文 · "+a.quote));
+                }
+              }
               if(edit?.concept){
                 item.append(text("概念说明 · "+edit.concept.note));
                 const refs=element("details");
@@ -614,6 +630,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(recall){
                 if("error" in recall)item.append(text("开放复述未完成 · "+recall.error));
                 else{
+                  if(edit.concept)item.append(text("以下复述可见概念说明，单独评分。"));
                   item.append(text("开放复述 · "+recall.model),text(recall.answer.retell),
                     text("以下只核对复述者还原的源码事实，文字解释仍需人工阅读。"));
                   for(const fact of recall.rows){
