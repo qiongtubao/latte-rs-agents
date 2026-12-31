@@ -287,25 +287,10 @@ pub async fn semantic_trial(
     focused_trial(cwd, resolver, book, article, model_id, "general").await
 }
 
-pub async fn focused_trial(
-    cwd: &Path,
-    resolver: &ModelResolver,
-    book: &str,
-    article: &str,
-    model_id: &str,
-    focus: &str,
-) -> Result<Value, String> {
-    let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
-        .unwrap_or_else(|_| cwd.to_owned());
-    let saved = snapshot(&project, book)?;
-    let (hits, memory) = if focus == "bridge" && lifecycle::enabled(&project,"semantic_bridge",None) {
-        super::recall::lookup(cwd, book, &saved, article).await?
-    } else {
-        (vec![], Value::Null)
-    };
-    let (input, prompt, evidence, origin) =
-        review_input(&project, book, &saved, article, focus, &hits)?;
-    let (role_id, role_name) = super::routing::perspective(focus);
+pub(super) async fn trial_call(
+    resolver: &ModelResolver, model_id: &str, role_id: &str, role_name: &str,
+    prompt: String, evidence: &Value,
+) -> Result<(String, Value, Value), String> {
     let model = resolver
         .resolve_id_or_name(model_id)
         .map_err(|_| "请指定已启用的试读模型")?;
@@ -336,7 +321,31 @@ pub async fn focused_trial(
     .await
     .map_err(|_| "试读超时，未产生结论")?
     .map_err(|_| "试读模型不可用，请检查模型配置后重试")?;
-    let mut verdict = validate(&evidence, &completion.content)?;
+    Ok((completion.content, json!(name), json!(provider)))
+}
+
+pub async fn focused_trial(
+    cwd: &Path,
+    resolver: &ModelResolver,
+    book: &str,
+    article: &str,
+    model_id: &str,
+    focus: &str,
+) -> Result<Value, String> {
+    let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
+        .unwrap_or_else(|_| cwd.to_owned());
+    let saved = snapshot(&project, book)?;
+    let (hits, memory) = if focus == "bridge" && lifecycle::enabled(&project,"semantic_bridge",None) {
+        super::recall::lookup(cwd, book, &saved, article).await?
+    } else {
+        (vec![], Value::Null)
+    };
+    let (input, prompt, evidence, origin) =
+        review_input(&project, book, &saved, article, focus, &hits)?;
+    let (role_id, role_name) = super::routing::perspective(focus);
+    let (content, name, provider) =
+        trial_call(resolver, model_id, role_id, role_name, prompt, &evidence).await?;
+    let mut verdict = validate(&evidence, &content)?;
     let mut origin = origin;
     if focus == "facts" {
         let id = verdict

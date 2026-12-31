@@ -9,7 +9,9 @@ type Article = {
     points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
     supplied?:Record<string,{point:string}>;
+    reading_snapshot?:string;
     blind_read?:{
+      supplemental?:boolean;model?:string;
       self_check:string;prediction:string;reason:string;diagram_status?:string;
       questions:{quote:string;question:string}[];
       transfer_check?:{status:string;task?:{question:string};case?:string;reasoning?:string;observation?:string;quote?:string};
@@ -101,6 +103,25 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const t = refs.get(a.reference);
     return t ? button(t.id + " · " + a.title, () => navigate(t)) : element("strong", a.title);
   }
+  let reading="", readingError="", selected="", models:string[]|undefined;
+  async function askReader(a:Article) {
+    if(reading)return;
+    reading=a.key;
+    readingError="";
+    draw();
+    try {
+      if(!models?.length){
+        models=await getTransport().request<string[]>("GET","/api/books/reader-models");
+        if(!models.length)readingError="暂无可用的盲读模型";
+      } else {
+        const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+        await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+          {action:"blind_read",snapshot:a.teaching!.reading_snapshot,model:selected});
+        if(dialog.open)await load();
+      }
+    } catch(e){readingError=String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
   function draw() {
     const y = list.scrollTop;
     const summary = book?.articles.filter(a => a.summary) ?? [];
@@ -153,14 +174,35 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
     } else if (active === "盲读复核") {
-      empty="暂无当前版本的盲读记录。首次写作通过验收后可在这里核对。";
+      empty="暂无可补测的已发布稿件或当前版本的盲读记录。";
+      const available=lessons.filter(a=>a.teaching?.reading_snapshot &&
+        !book?.memory?.some(m=>m.key===a.key&&m.state==="invalid"));
+      if(available.length){
+        list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
+        if(models?.length){
+          const select=element("select");
+          select.setAttribute("aria-label","补测模型");
+          select.add(new Option("选择盲读模型",""));
+          for(const name of models) select.add(new Option(name,name));
+          select.value=selected;
+          select.disabled=!!reading;
+          select.onchange=()=>{selected=select.value;draw()};
+          list.append(select);
+        }
+        for(const a of available){
+          const start=button(reading===a.key?"请求中…":models?.length?"补做盲读":"加载盲读模型",()=>void askReader(a));
+          start.disabled=!!reading||!!models?.length&&!selected;
+          row(link(a),text(a.question),start);
+        }
+      }
+      if(readingError||error)list.append(text(readingError||error));
       const flags:Record<string,string>={review_needed:"开放题，需判断推理",consistent:"选项与引文匹配",
         mismatch:"推理或路径需核对",unverified_quote:"引文未找到",incomplete:"记录不完整",matched:"图中路径覆盖完整"};
       for(const a of reads){
         const r=a.teaching!.blind_read!;
         const t=r.transfer_check;
         const nodes=[link(a),text("学习目标 · "+(a.teaching!.points[0]?.test||a.question)),
-          element("strong","模型盲读 · 未提供答案与源码"),text(r.self_check),text("预测 · "+r.prediction),text("理由 · "+r.reason)];
+          element("strong",(r.supplemental?"发布后补测 · "+r.model:"首次写作盲读")+" · 未提供答案与源码"),text(r.self_check),text("预测 · "+r.prediction),text("理由 · "+r.reason)];
         if(t){
           nodes.push(element("strong","换个情境 · "+(flags[t.status]||"待核对")));
           if(t.task?.question)nodes.push(text(t.task.question));
@@ -171,6 +213,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         }
         if(r.diagram_status)nodes.push(text("读图 · "+(flags[r.diagram_status]||"待核对")));
         for(const q of r.questions)nodes.push(text("「"+q.quote+"」 · "+q.question));
+        if(r.questions.length){
+          const related=(book.questions??[]).filter(q=>[a.key,a.reference].includes(q.origin)
+            && q.target && ![a.key,a.reference].includes(q.target));
+          if(related.length)nodes.push(element("strong","本篇已有跨篇追问 · 请核对是否涵盖上述疑问"));
+          for(const q of related){
+            const target=book.articles.find(x=>x.key===q.target||x.reference===q.target);
+            const stale=target&&book.memory?.some(m=>m.key===target.key&&m.state==="invalid");
+            nodes.push(text(q.question),element("small",(stale?"承接稿待复审":statuses[q.status]??q.status)+" · "),
+              target?link(target):element("span",q.target!));
+          }
+        }
         nodes.push(text("盲读记录仅供复核，不能证明读者已经掌握。"));
         row(...nodes);
       }

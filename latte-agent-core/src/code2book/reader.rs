@@ -1,6 +1,7 @@
 //! A novice attempts the exercise before the evidence reviewer sees the answer.
 //! Only reader-visible paragraphs and the rendered graph enter this separate call.
 use super::*;
+pub(super) mod supplement;
 
 // The author sees a goal, never the reader's held-out observation. The probe
 // and its answer key are derived independently of generated prose.
@@ -280,7 +281,11 @@ fn report(page: &Value, response: &str) -> Option<Value> {
 // permission to skip an editorial or source check.
 pub(super) fn outcome(m: &Material, d: &Draft, raw: &str) -> Option<Value> {
     let page = excerpt(m, d);
-    let mut row = report(&page, raw)?;
+    page_outcome(&page, raw)
+}
+
+fn page_outcome(page: &Value, raw: &str) -> Option<Value> {
+    let mut row = report(page, raw)?;
     let diagram = row["diagram_check"]["status"].clone();
     row.as_object_mut()?.remove("diagram_check");
     row["diagram_status"] = diagram;

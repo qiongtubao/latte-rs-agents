@@ -40,6 +40,8 @@ describe("root context", () => {
     expect(list.textContent).toContain("预测 · 返回相同");
     expect(list.textContent).toContain("引文未找到");
     expect(list.textContent).toContain("有无例外？");
+    expect(list.textContent).toContain("本篇已有跨篇追问");
+    expect(list.textContent).toContain("承接稿待复审");
     expect(list.textContent).not.toContain("已失效的旧预测");
     tabs[7].click();
     expect(list.textContent).toContain("2 篇主目标 · 0 项验证 · 1 条差异审核记录");
@@ -73,4 +75,32 @@ describe("root context", () => {
     list.querySelectorAll("button")[1].click();
     expect(open).toHaveBeenCalledWith("B");
   });
+});
+
+it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null),a=task("A","R");
+  const article={reference:"b/c/A",key:"A",title:"第一篇",question:"如何调用？",after:[],suggestions:[],summary:{}};
+  const book={book:"b",revision:"abc",planning:[]};
+  const lesson={points:[],reading_snapshot:"frozen"};
+  const result={self_check:"下一次呢？",prediction:"同样结果",reason:"常量",questions:[],supplemental:true,model:"reader"};
+  request.mockReset().mockResolvedValueOnce({...book,articles:[{...article,teaching:lesson}]})
+    .mockResolvedValueOnce(["reader"]).mockResolvedValueOnce(result)
+    .mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],blind_read:result}}]});
+  showTaskContext(root,[root,a],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("盲读复核")).toBeTruthy());
+  btn("盲读复核")!.click();
+  btn("加载盲读模型")!.click();
+  await vi.waitFor(()=>expect(btn("补做盲读")?.disabled).toBe(true));
+  const select=dialog.querySelector<HTMLSelectElement>('[aria-label="补测模型"]')!;
+  select.value="reader";
+  select.dispatchEvent(new Event("change"));
+  btn("补做盲读")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("发布后补测 · reader"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"blind_read",snapshot:"frozen",model:"reader"});
+  expect(btn("补做盲读")).toBeUndefined();
+  dialog.remove();
 });

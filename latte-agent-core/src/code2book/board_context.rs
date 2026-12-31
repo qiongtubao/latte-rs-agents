@@ -142,6 +142,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                     });
                 if current {
                     teaching=teaching::view(a,Some(&data));
+                    reader::supplement::attach(cwd, id, &chapter.key, &a.key, &raw, &mut teaching);
                     knowledge=blocks["knowledge"]["points"].clone();
                     hashes.insert(a.key.clone(), publication::dependency_version(&raw));
                 }

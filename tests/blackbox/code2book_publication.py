@@ -1,4 +1,5 @@
 """Offline publication test with an independent, deterministic review endpoint."""
+import hashlib
 import json
 import tomllib
 import os
@@ -18,6 +19,13 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "独立盲读" in prompt and "输出格式遵循以下 JSON Schema" in prompt:
+            assert "再次调用会发生变化吗？" in prompt
+            assert not any(token in prompt for token in ("int alloc(void)", "仍然得到相同的整数六十四",
+                           "followups", "callback_ctx", "reading_goal", "_blocks"))
+            return dict(prediction="调用结果相同",reason="函数直接返回常量",questions=[],
+                        transfer=dict(judgment="open",case="只看调用次数变多",reasoning="每次返回固定常量",
+                                      observation="检查函数调用次数",quote="直接返回固定的整数六十四"))
         if "你是书稿语义差异审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -144,6 +152,20 @@ def check(tmp, server):
         assert set(response["pending"])=={"two","three"},response
         assert states()==["confirmed","invalid","invalid"]
         assert "blind_read" not in json.loads((root/"published/ch/one.json").read_text())["_blocks"]["teaching"]
+        receipt=root/"published/ch/one.json"
+        frozen=(receipt.read_bytes(),page.read_bytes())
+        stamp=":".join(hashlib.sha256(raw).hexdigest() for raw in frozen)
+        query=dict(action="blind_read",model="deepseek-v4-flash",snapshot=stamp)
+        assert "刷新" in api(url+"/review",dict(query,snapshot="stale"),True)
+        page.write_bytes(frozen[1]+b"stale")
+        assert "刷新" in api(url+"/review",query,True)
+        page.write_bytes(frozen[1])
+        reading=api(url+"/review",query)
+        assert reading["supplemental"] and reading["prediction"]=="调用结果相同"
+        assert json.loads((root/"readings/ch/one.json").read_text())==reading
+        assert (receipt.read_bytes(),page.read_bytes())==frozen
+        assert "刷新" in api(url+"/review",query,True)
+        assert states()==["confirmed","invalid","invalid"]
         assert fixture.NEW_OPENING in api(url)["original"]
         pages=cwd/"docs/books/book/chapters/ch"
         assert fixture.NEW_OPENING in (pages/"one.html").read_text()
