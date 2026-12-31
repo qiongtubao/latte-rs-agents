@@ -129,6 +129,8 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), S
                     task["can_revise"] = json!(!plan.answers.contains_key(k));
                     if let Some(record) = b.audits.get(k) {
                         facts::project(cwd, view, t, &mut task, record);
+                    } else {
+                        facts::preflight(cwd, view, t, &mut task);
                     }
                 }
                 match state(view, k) {

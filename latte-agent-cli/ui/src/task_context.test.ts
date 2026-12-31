@@ -127,28 +127,34 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(dialog.textContent).toContain("本版本写作材料已包含该疑问");
   expect(btn("联合评估原问题")).toBeUndefined();
   const split={...plan,designer:"reader",snapshot:"refined",targets:[{...plan.targets[0],
+    preflight:{"B#example":{boundaries:["L1 · n >= limit · 两边相等时，此比较为真"],warning:"检查阈值"}},
     checks:{"B#example":{question:"调用返回什么？",criterion:"找出常量和返回语句的关系",basis:"原始目录条件"}}}]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[split]});
   btn("细化子问题")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("验收标准 · 找出常量和返回语句的关系"));
   expect(dialog.textContent).toContain("原始目录条件");
+  expect(dialog.textContent).toContain("源码预检 · L1 · n >= limit");
+  expect(dialog.textContent).toContain("需要核对 · 检查阈值");
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"split_question",question:0,snapshot:"assigned",model:"reader"});
   const audit={model:"reader",revision:"abc123",focus:{path:"a.c",start:1,end:1},
-    items:{"B#example":{label:"supported",reason:"返回语句给出固定值",quotes:[{line:1,text:"return 64;"}]}}};
-  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[{...split,targets:[{...split.targets[0],source_audit:audit,can_revise:true}]}]});
+    items:{"B#example":{label:"supported",boundaries:["L1 · n >= limit · 两边相等时，此比较为真"],reason:"返回语句给出固定值",quotes:[{line:1,text:"return 64;"}]}}};
+  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[{...split,targets:[{...split.targets[0],preflight:undefined,source_audit:audit,can_revise:true}]}]});
   btn("复核本篇源码")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("源码支持 · 返回语句给出固定值"));
   expect(dialog.textContent).toContain("L1  return 64;");
+  expect(dialog.textContent).toContain("L1 · n >= limit · 两边相等时，此比较为真");
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"audit_source",question:0,snapshot:"refined",target:"B",model:"reader"});
   btn("局部修订")!.click();
-  request.mockResolvedValueOnce({question:"调用后拿到哪个数？",criterion:"从返回语句找出结果。"});
+  request.mockResolvedValueOnce({question:"调用后拿到哪个数？",criterion:"从返回语句找出结果。",warning:"核对等号"});
   btn("生成本题建议")!.click();
   await vi.waitFor(()=>expect(dialog.querySelector("textarea")?.value).toBe("调用后拿到哪个数？"));
+  expect(dialog.textContent).toContain("建议需要修正 · 核对等号");
   const edited=dialog.querySelector("textarea")!;
   edited.value="实际拿到哪个数？";
   edited.dispatchEvent(new Event("input"));
+  expect(dialog.textContent).not.toContain("建议需要修正");
   request.mockRejectedValueOnce(new Error("未通过源码复核"));
   btn("复核并保存本题")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("未通过源码复核"));

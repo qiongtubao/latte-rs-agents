@@ -34,12 +34,12 @@ type Assessment = {snapshot:string;result?:{
 }};
 type SourceAudit = {
   model:string;revision:string;focus:{path:string;start:number;end:number};
-  items:Record<string,{label:"supported"|"conflict"|"unsure";reason:string;quotes:{line:number;text:string}[]}>;
+  items:Record<string,{boundaries?:string[];label:"supported"|"conflict"|"unsure";reason:string;quotes:{line:number;text:string}[]}>;
 };
 type ReaderPlan = {
   sufficient?:number; joint?:Assessment; can_split?:boolean;designer?:string;stale_checks?:boolean;
   origin:string; index:number; snapshot:string; verified:number; complete:boolean;
-  targets:{can_revise?:boolean;source_audit?:SourceAudit;source_blocked?:boolean;assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+  targets:{preflight?:Record<string,{boundaries:string[];warning:string|null}>;can_revise?:boolean;source_audit?:SourceAudit;source_blocked?:boolean;assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
 };
 type BookContext = {
   reader_plans?:ReaderPlan[];
@@ -123,7 +123,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const t = refs.get(a.reference);
     return t ? button(t.id + " · " + a.title, () => navigate(t)) : element("strong", a.title);
   }
-  type CheckDraft={question:string;criterion:string};
+  type CheckDraft={question:string;criterion:string;warning?:string};
   const drafts=new Map<string,CheckDraft>();
   let reading="", readingError="", selected="", models:string[]|undefined;
   async function askReader(a:Article,route=false) {
@@ -332,10 +332,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   source.append(element("summary","核对目录条件"),text(check.basis));
                   box.append(source);
                 }
+                const preflight=step.preflight?.[id];
+                if(preflight){
+                  for(const note of preflight.boundaries)box.append(text("源码预检 · "+note));
+                  if(preflight.warning)box.append(text("需要核对 · "+preflight.warning));
+                }
                 const finding=audit?.items[id];
                 if(finding){
                   const status={supported:"源码支持",conflict:"与源码冲突",unsure:"依据不足"};
                   box.append(text(status[finding.label]+" · "+finding.reason));
+                  for(const note of finding.boundaries??[])box.append(text("相等时核对 · "+note));
                   if(finding.quotes.length){
                     const code=element("details");
                     code.append(element("summary","查看源码 · "+finding.quotes.length+" 行"),
@@ -357,6 +363,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   }else{
                     const form=element("fieldset");
                     form.append(element("legend","仅修订本题 · 原目录条件保持不变"));
+                    const warning=draft.warning?text("建议需要修正 · "+draft.warning):undefined;
                     for(const field of ["question","criterion"] as const){
                       const label=element("label",field==="question"?"修订问题":"修订验收标准");
                       const input=element("textarea");
@@ -364,10 +371,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                       input.style.width="100%";
                       input.value=draft[field];
                       input.disabled=!!reading;
-                      input.oninput=()=>{draft[field]=input.value};
+                      input.oninput=()=>{draft[field]=input.value;delete draft.warning;warning?.remove()};
                       label.append(input);
                       form.append(label);
                     }
+                    if(warning)form.append(warning);
                     const params={target:step.key,check:id,model:selected};
                     const suggest=button(!models?.length?"加载修订模型":"生成本题建议",()=>{
                       if(!models?.length){void askReader(a);return}
@@ -375,7 +383,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                       void editPlan(a,i,plan.snapshot,"revise_check",params,v=>drafts.set(draftKey,v));
                     });
                     const save=button("复核并保存本题",()=>{
-                      void editPlan(a,i,plan.snapshot,"revise_check",{...params,draft});
+                      void editPlan(a,i,plan.snapshot,"revise_check",{...params,draft:{question:draft.question,criterion:draft.criterion}});
                     });
                     const cancel=button("取消修订",()=>{drafts.delete(draftKey);readingError="";draw()});
                     suggest.disabled=!!reading||!!models?.length&&!selected;
