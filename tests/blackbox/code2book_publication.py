@@ -18,9 +18,20 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是书稿语义差异审核员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            result={}
+            for name,point in packet["points"].items():
+                links={k:dict(relation="uses",quote=body["recap"],reason="后文也解释返回值。")
+                       for k,body in packet["readers"].items()}
+                if getattr(self.server,"selective",False) and "two" in links:
+                    links["two"].update(relation="independent",reason="本篇只依赖原函数返回值，不涉及有无入参。")
+                result[name]=dict(kind=getattr(self.server,"kind","changed"),reason="核对调用条件与结论。",links=links)
+            return dict(points=result)
         if "你是书稿技术复审员" in prompt:
             assert "int alloc(void) { return 64; }" in prompt
-            content=self.server.messages[-1]["content"]
+            content=json.loads(prompt)[-1]["content"]
             evidence=json.loads(content[0]["text"] if isinstance(content,list) else content)
             if evidence["article"].endswith("/two"):
                 assert evidence["prerequisites"]["recaps"]["one"] == fixture.ANSWER
@@ -160,15 +171,37 @@ def check(tmp, server):
             assert not published["pending"] and "已重新导出" in published["edition"],published
             assert states()==["confirmed"]*3
             assert [f.read_bytes() for f in downstream]==saved_receipts
+        # Pure wording changes preserve all previously validated downstream pages.
+        server.kind="equivalent"
+        edit=api(url)["revision"]
+        polished=fixture.NEW_OPENING.replace("拿到","得到")
+        edit["markdown"]=edit["markdown"].replace(fixture.NEW_OPENING,polished)
+        edit=api(url,edit)["revision"]
+        report=review("one",edit)
+        assert not report["local"] and not report["impact"],report
+        assert report["comparison"]["points"]["introduction.1"]["kind"]=="equivalent",report
+        assert "two" in report["comparison"]["exempt"]
+        assert not publish("one",edit,report["token"])["pending"]
+        assert states()==["confirmed"]*3
+        assert [f.read_bytes() for f in downstream]==saved_receipts
         # A concurrent body edit must never inherit the exercise exemption.
         edit=api(url)["revision"]
-        edit["markdown"]=edit["markdown"].replace(fixture.NEW_OPENING,first).replace("依旧得到","仍然得到")
+        edit["markdown"]=edit["markdown"].replace(polished,first).replace("依旧得到","仍然得到")
         edit=api(url,edit)["revision"]
         report=review("one",edit)
         assert not report["local"] and set(report["impact"])=={"two","three"},report
+        assert report["comparison"]["points"]["introduction.1"]["kind"]=="unsure",report
         assert {d["field"] for d in report["changes"]}=={"introduction","answer"}
-        assert set(publish("one",edit,report["token"])["pending"])=={"two","three"}
-        assert states()==["confirmed","invalid","invalid"]
+        # A fresh comparison supersedes the earlier proof. Article three also
+        # consumes one via a frozen memory, independently of article two.
+        server.kind="changed"
+        server.selective=True
+        scoped=review("one",edit)
+        assert scoped["comparison"]["exempt"]==["two"],scoped
+        assert set(scoped["impact"])=={"three"},scoped
+        publish("one",edit,report["token"],True)
+        assert set(publish("one",edit,scoped["token"])["pending"])=={"three"}
+        assert states()==["confirmed","confirmed","invalid"]
         print("PASS restart, proof, stale edits, publication, rechecks, local exercises and mixed edits")
     finally:
         p.terminate()

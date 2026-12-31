@@ -19,7 +19,7 @@ describe("root context", () => {
   it("separates planning history, writing questions and the current task tree", async () => {
     const root=task("R",null), a=task("A","R"), b=task("B","R");
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
-      articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[{target:null,manual_reason:"非空也会比较",suggestion:"旧建议"}],summary:null})),
+      articles:[a,b].map(t=>({knowledge:t===a?{"result.1":{kind:"changed",claim:{before:"总是成功",after:"可能失败"},reason:"范围发生变化",links:{B:{relation:"uses",quote:"必定成功",reason:"后文依赖原结论"}}}}:null,title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[{target:null,manual_reason:"非空也会比较",suggestion:"旧建议"}],summary:null})),
       memory:[{key:"A",state:"confirmed",text:"已确认小结",causes:[]},{key:"B",state:"invalid",causes:["A"]}],
       question_audit:{published:2,total:2,current:2,verified:1,assigned:0,unassigned:0,reopened:0,repeated:[]},
       questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用", evidence:{path:"src/helper.h",guard:10,exit:11,condition:"(ready() && !busy())",statement:"return fn(n);"}}]});
@@ -33,6 +33,10 @@ describe("root context", () => {
     const list=document.querySelector(".ctx-list")!;
     expect(list.textContent).not.toContain("OTHER");
     const tabs=document.querySelectorAll<HTMLButtonElement>(".ctx-tabs button");
+    tabs[7].click();
+    expect(list.textContent).toContain("结论变化");
+    expect(list.textContent).toContain("B · 使用该知识点");
+    expect(list.textContent).toContain("必定成功");
     tabs[5].click();
     expect(list.textContent).toContain("人工确认");
     tabs[6].click();

@@ -1,3 +1,4 @@
+import { pointDetails, type Comparison } from "./book_knowledge";
 import { getTransport } from "./transport";
 import { renderMarkdown, docDirname } from "./markdown";
 import { enhanceRenderedMarkdown } from "./codeblock";
@@ -62,6 +63,7 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
     answer:"自测答案", example_input:"示例输入", example_result:"示例结果", example_reason:"示例推演"
   };
   let local=false;
+  let spared:string[]=[];
   let token="";
   let busy=false;
   const clear=()=>{token="";publish.disabled=true;verdict.textContent="";};
@@ -77,9 +79,9 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
       status.textContent="请先保存当前修订稿。";return;
     }
     if(!reviewer.value){status.textContent="请选择技术复审模型。";return;}
-    clear();lock(true);status.textContent="正在核对正文与固定版本源码…";
+    clear();lock(true);status.textContent="正在核对源码、语义变化和后文引用…";
     try{
-      const data=await getTransport().request<{token:string|null;verdict:{label:string;reason:string;quote:string;line:string};impact:Record<string,string[]>;changes:Change[];local:boolean}>("POST",url+"/review",
+      const data=await getTransport().request<{token:string|null;verdict:{label:string;reason:string;quote:string;line:string};impact:Record<string,string[]>;changes:Change[];local:boolean;comparison?:Comparison|null}>("POST",url+"/review",
         {action:"review",base:current.base,version:current.version,model:reviewer.value});
       const v=data.verdict;
       token=data.token||"";
@@ -87,6 +89,18 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
       local=data.local;
       const scope=local?"本篇确认或自测修改，后文验收保持有效。":"发布后待复审 · "+(Object.keys(data.impact).join("、")||"无");
       verdict.textContent=[v.reason,v.quote?v.line+" · "+v.quote:"",scope].filter(Boolean).join("\n");
+      spared=(data.comparison?.exempt??[]).filter(key=>!(key in data.impact));
+      if(data.comparison){
+        verdict.append(element("h4","知识点依赖"));
+        if(spared.length) verdict.append(element("p","以下后文拟保留验收，请核对引文 · "+spared.join("、")));
+        for(const [name,point] of Object.entries(data.comparison.points)){
+          const details=pointDetails(name,point);
+          details.open=true;
+          verdict.append(details);
+        }
+      } else if(!local && Object.keys(data.impact).length){
+        verdict.append(element("p","未取得可用的知识点比较，按原依赖范围复审。"));
+      }
       for(const change of data.changes){
         const diff=element("details");
         diff.open=data.changes.length===1;
@@ -101,7 +115,7 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
     finally{lock(false);}
   };
   publish.onclick=async()=>{
-    if(!token || !current || !confirm(local?"本篇通过技术复审，确认发布并保留后文验收？":"将替换正式文章，更新整书目录，并标记受影响的后文。确认发布？"))return;
+    if(!token || !current || !confirm(spared.length?"确认发布并按知识点审核保留这些后文的验收？"+spared.join("、"):local?"本篇通过技术复审，确认发布并保留后文验收？":"将替换正式文章，更新整书目录，并标记受影响的后文。确认发布？"))return;
     lock(true);status.textContent="正在发布…";
     try{
       const data=await getTransport().request<{pending:Record<string,string[]>;memory:string;edition:string}>("POST",url+"/review",

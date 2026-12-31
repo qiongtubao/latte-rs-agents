@@ -135,6 +135,9 @@ struct Candidate {
     evidence: Value,
     review_path: String,
     impact: lifecycle::Queue,
+    packet: Value,
+    echoes: BTreeSet<String>,
+    dependency_version: String,
 }
 
 // Only delimited reader text may change. Rebuild the typed draft rather than
@@ -268,11 +271,35 @@ fn candidate(
             .iter()
             .all(|delta| matches!(delta["field"].as_str(), Some("self_check" | "answer")))
         && publication::verified_base(cwd, id, &book, ch, key, &material, &inputs, None)?.is_some();
+    let echoes = knowledge::echoes(cwd, id, &book, key, &evidence["changed"])?;
+    if !echoes.is_empty() {
+        proof["echoes"] = json!(echoes);
+    }
     let impact = if local {
+        if let Some(old) = prior["_blocks"].get("knowledge") {
+            proof["knowledge"] = old.clone();
+        }
         proof["dependency_version"] = json!(publication::dependency_version(&raw));
         lifecycle::Queue::new()
     } else {
-        lifecycle::affected(cwd, id, &book, key)?
+        lifecycle::scoped(cwd, id, &book, key, &BTreeSet::new(), &echoes)?
+    };
+    let packet = if !local
+        && !pending.contains_key(key)
+        && !impact.is_empty()
+        && publication::verified_base(cwd, id, &book, ch, key, &material, &inputs, None)?.is_some()
+    {
+        knowledge::packet(
+            cwd,
+            id,
+            &book,
+            key,
+            &impact,
+            &evidence["changed"],
+            &payload["point_plan"],
+        )?
+    } else {
+        Value::Null
     };
     let digest = publication::sha256(
         compact(&(
@@ -283,6 +310,8 @@ fn candidate(
             &impact,
             &pending,
             &local,
+            &packet,
+            &echoes,
         ))?
         .as_bytes(),
     );
@@ -298,6 +327,9 @@ fn candidate(
         evidence,
         review_path,
         impact,
+        packet,
+        echoes,
+        dependency_version: publication::dependency_version(&raw),
     })
 }
 
@@ -324,19 +356,30 @@ pub async fn editorial_action(
                 prepare(&base, version)?
             };
             // No file lock is held while a remote model is running.
-            let verdict = semantic::technical_review(resolver, &model, &item.evidence).await?;
+            let (verdict, mut comparison) = tokio::join!(
+                semantic::technical_review(resolver, &model, &item.evidence),
+                semantic::compare_points(resolver, &model, &item.packet)
+            );
+            let verdict = verdict?;
             let _lock = publication::lock(cwd, id)?;
             let fresh = prepare(&base, version)?;
             if fresh.digest != item.digest {
                 return Err("复审过程中内容有变，请重新复审".into());
             }
-            let token = publication::sha256(compact(&(&item.digest, &model, &verdict))?.as_bytes());
+            if !comparison.is_null() {
+                comparison["base"] = json!(item.original_receipt);
+                let exempt = serde_json::from_value(comparison["exempt"].clone())
+                    .map_err(|e| e.to_string())?;
+                item.impact = lifecycle::scoped(cwd, id, &item.book, key_, &exempt, &item.echoes)?;
+            }
+            let token = publication::sha256(
+                compact(&(&item.digest, &model, &verdict, &comparison))?.as_bytes(),
+            );
             let clear = verdict["label"] == "clear";
-            item.proof =
-                json!({"digest":item.digest,"model":model,"verdict":verdict,"token":token});
+            item.proof = json!({"digest":item.digest,"model":model,"verdict":verdict,"comparison":comparison,"token":token});
             atomic_write(cwd, &item.review_path, &encode(&item.proof)?)?;
             Ok(
-                json!({"verdict":verdict,"token":clear.then_some(token),"impact":item.impact,
+                json!({"verdict":verdict,"token":clear.then_some(token),"impact":item.impact,"comparison":comparison,
                     "changes":item.evidence["changed"],"local":fresh.proof.get("dependency_version").is_some()}),
             )
         }
@@ -356,6 +399,28 @@ pub async fn editorial_action(
                     || token.is_empty()
                 {
                     return Err("技术复审未通过或稿件、依赖已变化，请重新复审".into());
+                }
+                let comparison = &review["comparison"];
+                if !comparison.is_null() {
+                    let expected = publication::sha256(
+                        compact(&(
+                            &item.digest,
+                            &review["model"],
+                            &review["verdict"],
+                            comparison,
+                        ))?
+                        .as_bytes(),
+                    );
+                    if token != expected {
+                        return Err("差异审核已变化，请重新复审".into());
+                    }
+                    if comparison["exempt"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        item.proof["dependency_version"] = json!(item.dependency_version);
+                    }
+                    item.proof["knowledge"] = comparison.clone();
                 }
                 item.proof["manual"] = json!({"confirmed":true,"version":version,"review":review});
                 publication::publish(

@@ -144,7 +144,10 @@ it("人工正文修订使用独立接口，拒绝无意见的退回，冲突保�
 it("保存、技术复审与确认发布相互独立，改动使复审结果过期", async () => {
   const { getTransport } = await import("./transport");
   const revision={base:"abc",version:2,status:"draft",note:"",markdown:DOC};
-  const pass={token:"proof",local:false,changes:[{field:"introduction",before:"旧开头",after:"新开头"}],impact:{next:["one"]},verdict:{label:"clear",line:"L1",quote:"return 64;",reason:"源码匹配"}};
+  const comparison={exempt:["other"],points:{"dispatch.1":{kind:"changed",
+    claim:{before:"直接返回",after:"命中时直接返回"},reason:"新增命中条件",
+    links:{next:{relation:"uses",quote:"直接从缓存返回",reason:"后文使用该条件"}}}}};
+  const pass={token:"proof",local:false,comparison,changes:[{field:"introduction",before:"旧开头",after:"新开头"}],impact:{next:["one"]},verdict:{label:"clear",line:"L1",quote:"return 64;",reason:"源码匹配"}};
   const request=vi.spyOn(getTransport(),"request").mockResolvedValueOnce({original:DOC,revision})
     .mockResolvedValueOnce(["reviewer"]).mockResolvedValueOnce(pass)
     .mockResolvedValueOnce({...pass,token:"new"}).mockResolvedValueOnce({published:true,pending:{next:["one"]},memory:"",edition:""});
@@ -162,6 +165,9 @@ it("保存、技术复审与确认发布相互独立，改动使复审结果过�
     expect(btn("确认发布").disabled).toBe(false);
     expect(box.textContent).toContain("next 依赖 one");
     expect(box.textContent).toContain("原文 · 旧开头");
+    expect(box.textContent).toContain("结论变化 · dispatch.1");
+    expect(box.textContent).toContain("「直接从缓存返回」");
+    expect(box.textContent).toContain("拟保留验收，请核对引文 · other");
     expect(box.textContent).toContain("修订 · 新开头");
     box.querySelector("section textarea")!.dispatchEvent(new Event("input"));
     expect(btn("确认发布").disabled).toBe(true);

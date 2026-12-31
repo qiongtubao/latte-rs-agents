@@ -789,7 +789,7 @@ fn commit(
         pages.push(history::advice(cwd, pending, version)?);
     }
     pages.insert(0, (published_draft(id, chapter, article), receipt));
-    if let Some(queue) = lifecycle::stage_queue(cwd,id,book,chapter,article,&pages[0].1)? {
+    if let Some(queue) = lifecycle::stage_queue(cwd,id,book,chapter,article,&pages[0].1,pending.restore.is_some())? {
         pages.insert(0, queue);
     }
     pages.push(manifest);

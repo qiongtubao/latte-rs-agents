@@ -53,6 +53,7 @@ pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
 mod lifecycle;
+mod knowledge;
 pub use lifecycle::{memory_policy, MemoryPolicy};
 mod recall;
 pub use recall::book_lifecycle;

@@ -101,7 +101,14 @@ fn references(a: &Article, receipt: &Value) -> BTreeSet<String> {
     keys
 }
 
-pub(super) fn affected(cwd: &Path, id: &str, book: &Book, changed: &str) -> Result<Queue, String> {
+pub(super) fn scoped(
+    cwd: &Path,
+    id: &str,
+    book: &Book,
+    changed: &str,
+    exempt: &BTreeSet<String>,
+    echoes: &BTreeSet<String>,
+) -> Result<Queue, String> {
     let mut reached = BTreeSet::from([changed.to_owned()]);
     let mut result = Queue::new();
     for ch in chapters(book) {
@@ -110,10 +117,16 @@ pub(super) fn affected(cwd: &Path, id: &str, book: &Book, changed: &str) -> Resu
                 continue;
             }
             let raw = board_context::read::<Value>(cwd, &published_draft(id, &ch.key, &a.key))?;
-            let causes: BTreeSet<_> = references(a, raw.as_ref().unwrap_or(&Value::Null))
+            let mut causes: BTreeSet<_> = references(a, raw.as_ref().unwrap_or(&Value::Null))
                 .intersection(&reached)
                 .cloned()
                 .collect();
+            if echoes.contains(&a.key) {
+                causes.insert(changed.to_owned());
+            }
+            if exempt.contains(&a.key) {
+                causes.remove(changed);
+            }
             if !causes.is_empty() {
                 reached.insert(a.key.clone());
                 if raw.is_some() {
@@ -133,18 +146,38 @@ pub(super) fn stage_queue(
     ch: &str,
     key: &str,
     next: &str,
+    restoring: bool,
 ) -> Result<Option<(String, String)>, String> {
     let Some(old) = publication::read_regular(cwd, &published_draft(id, ch, key))? else {
         return Ok(None);
     };
-    if old == next.as_bytes()
-        || publication::dependency_version(&old) == publication::dependency_version(next.as_bytes())
+    if old == next.as_bytes() {
+        return Ok(None);
+    }
+    let receipt: Value = serde_json::from_str(next).map_err(|e| e.to_string())?;
+    let scope = &receipt["_blocks"]["knowledge"];
+    let selective = !restoring
+        && scope["base"] == publication::sha256(&old)
+        && publication::verified_blocks(&receipt)?;
+    if !restoring
+        && !selective
+        && publication::dependency_version(&old) == publication::dependency_version(next.as_bytes())
     {
         return Ok(None);
     }
     let mut pending = queue(cwd, id)?;
     pending.remove(key);
-    for (article, reasons) in affected(cwd, id, book, key)? {
+    let exempt = if selective {
+        serde_json::from_value(scope["exempt"].clone()).unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let echoes = if restoring {
+        BTreeSet::new()
+    } else {
+        serde_json::from_value(receipt["_blocks"]["echoes"].clone()).unwrap_or_default()
+    };
+    for (article, reasons) in scoped(cwd, id, book, key, &exempt, &echoes)? {
         pending.entry(article).or_default().extend(reasons);
     }
     Ok(Some((queue_path(id), encode(&pending)?)))
@@ -163,10 +196,11 @@ pub(super) fn require_ready(cwd: &Path, id: &str, book: &Book, key: &str) -> Res
         .ok_or("章节不存在")?;
     let prior = board_context::read::<Value>(cwd, &published_draft(id, &chapter.key, key))?
         .unwrap_or(Value::Null);
-    if let Some(prior) = references(a, &prior)
-        .iter()
-        .find(|k| pending.contains_key(*k))
-    {
+    let mut upstream = references(a, &prior);
+    if let Some(extra) = pending.get(key) {
+        upstream.extend(extra.iter().cloned())
+    }
+    if let Some(prior) = upstream.iter().find(|k| pending.contains_key(*k)) {
         return Err(format!("上游 {prior} 仍待复审，请先审阅上游文章"));
     }
     Ok(())
@@ -200,7 +234,11 @@ pub(super) fn recheck_inputs(
             }
             inputs.insert(
                 &a.key,
-                json!({"version":publication::sha256(&raw),"recap":receipt["recap"]}),
+                json!({"version":publication::sha256(&raw),"recap":receipt["recap"],
+                    "points":receipt["_blocks"]["knowledge"]["points"].as_object().map(|m|m.iter().filter_map(|(name,p)|{
+                        let link=&p["links"][key];
+                        (!link.is_null()).then(||json!({"name":name,"claim":p["claim"],"link":link}))
+                    }).collect::<Vec<_>>())}),
             );
         }
     }

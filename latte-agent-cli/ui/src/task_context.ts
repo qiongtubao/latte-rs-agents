@@ -1,8 +1,10 @@
+import { pointDetails, type KnowledgePoint } from "./book_knowledge";
 import type { TaskView } from "./api";
 import { getTransport } from "./transport";
 import "./task_context.css";
 
 type Article = {
+  knowledge?:Record<string,KnowledgePoint>|null;
   key: string; reference: string; title: string; question: string; after: string[];
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
   suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
@@ -99,6 +101,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     if (isBook) views.push(["拆分审核", book?.planning.filter(r => r.verdict === "reject").length],
       ["写作追问", book?.questions?.length], ["已发布", book && summary.length], ["审读建议", book && advice.length]);
     if (book?.memory) views.push(["书稿记忆",book.memory.length],["待复审",book.memory.filter(r=>r.state==="invalid").length]);
+    const points=book?.articles.flatMap(a=>Object.entries(a.knowledge??{}).map(([name,point])=>({a,name,point})))??[];
+    if(book) views.push(["知识点依赖",points.length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -133,6 +137,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if (active === "知识点依赖") {
+      empty="尚无已发布的知识点差异审核记录";
+      for(const {a,name,point} of points){
+        const detail=pointDetails(name,point,key=>book?.articles.find(x=>x.key===key)?.title||key);
+        detail.open=true;
+        row(link(a),text("发布时的审核记录"),detail);
+      }
     } else if (active === "书稿记忆" || active === "待复审") {
       const labels={planned:"计划讲解",explained:"已经讲解",confirmed:"人工确认",invalid:"已失效"};
       for(const r of book.memory||[]){
