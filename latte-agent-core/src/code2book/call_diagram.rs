@@ -14,6 +14,17 @@ pub(super) struct Routes {
     delegated_source: String,
 }
 
+impl Routes {
+    // analyze() requires a return through the callback with the callee's
+    // first parameter. Keep its actual name, which may differ at the call site.
+    pub(super) fn callback_hint(&self, callback: &str) -> String {
+        format!(
+            "接收参数并决定是否调用备用函数。{} 接收 &{callback}。若讲到调用 {callback}，按源码 {} 写清实际传入的参数和结果去向。不要猜测是否一定调用。",
+            self.parameter, self.delegated_source
+        )
+    }
+}
+
 pub(super) fn inventory(m: &Material, mut add: impl FnMut(&str, &str, usize, &str, &str)) {
     let (Some(r), Some((callee, _, callback))) =
         (&m.callback_routes, local_facts::forwarded_callback(m))

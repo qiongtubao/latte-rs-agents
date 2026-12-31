@@ -133,9 +133,9 @@ pub(super) fn packet_with_roles(
         return Err("源码证据为空或超过 36000 字节，请缩小审核范围".into());
     }
     let mut roles = BTreeMap::new();
-    if let (Some((callee, _, _)), Some(_)) = (local_facts::forwarded_callback(&m), &m.callback_routes) {
+    if let (Some((callee, _, callback)), Some(routes)) = (local_facts::forwarded_callback(&m), &m.callback_routes) {
         roles.insert(m.symbol.clone(), "接收请求并转交参数的入口".into());
-        roles.insert(callee.to_owned(), "接收参数并决定是否调用备用函数".into());
+        roles.insert(callee.to_owned(), routes.callback_hint(callback));
     }
     Ok((packet, roles))
 }

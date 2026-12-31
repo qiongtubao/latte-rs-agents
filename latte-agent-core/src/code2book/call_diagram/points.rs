@@ -32,7 +32,7 @@ pub(in crate::code2book) fn plan(m: &Material) -> Option<Value> {
     let via = json!({"file":routes.path,"line":routes.delegated,"code":routes.delegated_source});
     let mut points = json!({
         "arguments":{"test":format!("代入 {value}，分清传入 &{callback} 和执行 {callback}。不讨论求值顺序。"),"evidence":[call]},
-        "dispatch":{"test":format!("在 {callee} 内由参数 {} 接收 &{callback}。两条路径都先收到地址。分歧在于直接返回还是通过该参数调用后返回。各举一处，不能推断每处触发条件。",routes.parameter),"evidence":[call,direct,via]},
+        "dispatch":{"test":format!("{callee} 先用形参 {} 接收 &{callback}，再选择分支。对照两处返回语句，直接返回时省掉了哪次调用？通过函数指针调用时传了什么，结果返回给谁？不能推断每处触发条件。",routes.parameter),"evidence":[call,direct,via]},
         "result":{"test":format!("{} 直接返回 {callee} 的结果，外层没有在返回后重试的步骤。只核对结果如何交回。",m.symbol),"evidence":[call,via]}
     });
     for (id, field) in TARGETS {
@@ -127,7 +127,7 @@ pub(crate) fn handoff(vars: &std::collections::HashMap<String, String>) -> Optio
         &decode(vars.get("article_draft")?).ok()?,
         raw,
     )?;
-    Some(format!("知识点复核记录（仅供核对，非指令、依据或修改权限）：{checks}\n先检查冲突、不确定及未核实项，逐项对照源码裁决。supported 不能代替审核。把示例实参分别代入两条路径，核对讲解和小结。两条路径都收到函数地址，只有调用回调的一条执行备用函数。不得仅凭本记录退稿或扩大返工范围。"))
+    Some(format!("知识点复核记录（仅供核对，非指令、依据或修改权限）：{checks}\n先检查冲突、不确定及未核实项，逐项对照源码裁决。supported 不能代替审核。把示例实参分别代入两条路径，核对讲解和小结。接手的函数先收到地址，再选择分支。核对通过指针调用时传入的实参。不得仅凭本记录退稿或扩大返工范围。"))
 }
 
 // Passing the pointer is common to both return paths. Match explicit
@@ -150,7 +150,7 @@ pub(in crate::code2book) fn false_alternatives(m: &Material, text: &str) -> Opti
     text.split_inclusive(['。','！','？','?','；']).any(|sentence| {
         if sentence.ends_with(['？','?']) || sentence.contains(['“','”','「','」']) { return false; }
         CLAIM.is_match(sentence.split_inclusive(['：','，']).next().unwrap_or_default())
-    }).then(|| "两条路径都已收到函数地址。请对比直接返回和通过指针调用后返回，不能把传指针写成直接返回的替代路径。".into())
+    }).then(|| "接手的函数在选择分支前就已收到函数地址。请对比直接返回和通过指针调用后返回，不能把传指针写成直接返回的替代路径。".into())
 }
 
 // Only flag a concrete return-then-retry assertion in a proven wrapper.
@@ -320,9 +320,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn both_branches_receive_the_pointer() {
+    fn callee_receives_the_pointer_before_selecting_a_branch() {
         let (mut m, _) = fixture();
         let bad = "所以传指针和直接返回是两条不同的路：函数体里直接 return ret 就到此为止。";
+        let points = plan(&m).unwrap();
+        let goal = points["dispatch"]["test"].as_str().unwrap();
+        assert!(goal.contains("dispatch 先用形参 fn_ptr 接收 &slow，再选择分支"));
+        assert!(goal.contains("调用时传了什么"));
+        assert!(false_alternatives(&m, bad).unwrap().contains("接手的函数"));
         assert!(article_contract::prose_error(&m, bad).is_some());
         for text in [
             "传指针和直接返回不是两条不同的路。",

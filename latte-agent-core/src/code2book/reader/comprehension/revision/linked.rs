@@ -132,6 +132,11 @@ fn repeated_lead(lead: &str, body: &str, decision_owner: Option<&str>) -> Option
         }
     }
     let owner = decision_owner?;
+    if repeats_arguments(lead, body, owner) {
+        return Some(format!(
+            "正文已经列出传给 {owner} 的两个参数。引入只说明接到什么请求、谁先尝试处理，不列参数或地址。"
+        ));
+    }
     let decides = |text: &str| {
         let s = text
             .replace([' ', '`'], "")
@@ -153,6 +158,30 @@ fn repeated_lead(lead: &str, body: &str, decision_owner: Option<&str>) -> Option
         ));
     }
     None
+}
+
+// Compare an explicit transfer in the lead and the first body sentence.
+// Match the same input and recipient, allowing a prose name for &callback.
+fn repeats_arguments(lead: &str, body: &str, owner: &str) -> bool {
+    static TRANSFER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:把|将)([A-Za-z_][A-Za-z_0-9]*)(?:和|与|、)",
+            r"(&[A-Za-z_][A-Za-z_0-9]*|(?:备用|回调)函数的?地址)",
+            r"(?:都|一起)?(?:传给|交给|转交给|传入)([A-Za-z_][A-Za-z_0-9]*)"
+        ))
+        .unwrap()
+    });
+    let text = |s: &str| s.replace([' ', '`'], "");
+    let start = text(body.split('。').next().unwrap_or_default());
+    let lead = text(lead);
+    TRANSFER.captures_iter(&start).any(|b| {
+        &b[3] == owner
+            && TRANSFER.captures_iter(&lead).any(|a| {
+                &a[3] == owner
+                    && a[1] == b[1]
+                    && (a[2] == b[2] || !a[2].starts_with('&') || !b[2].starts_with('&'))
+            })
+    })
 }
 
 // A forwarded callback is received by the callee before that callee
@@ -374,5 +403,21 @@ fn callback_recipient_precedes_route_selection() {
         "无论走哪个分支，dispatch 都已收到地址。",
     ] {
         assert!(route_conflict(valid, owner).is_none());
+    }
+}
+
+#[test]
+fn same_arguments_can_be_repeated_in_plain_chinese() {
+    let body = "入口把 size 和 &slow 都交给 dispatch，接下来由它决定。";
+    let lead = "入口接收请求，把 size 和备用函数地址交给 dispatch，由它尝试快速分配。";
+    assert!(repeated_lead(lead, body, Some("dispatch")).is_some());
+    assert!(repeated_lead(lead, body, None).is_none());
+    for distinct in [
+        "入口把 size 和 &other 交给 dispatch。",
+        "入口把 size 和备用函数地址交给 dispatch_other。",
+        "入口把 count 和备用函数地址交给 dispatch。",
+        "入口接到请求，dispatch 先试着直接分配。",
+    ] {
+        assert!(repeated_lead(distinct, body, Some("dispatch")).is_none());
     }
 }
