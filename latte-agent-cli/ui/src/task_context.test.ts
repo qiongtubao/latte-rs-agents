@@ -134,6 +134,14 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(dialog.textContent).toContain("原始目录条件");
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"split_question",question:0,snapshot:"assigned",model:"reader"});
+  const audit={model:"reader",revision:"abc123",focus:{path:"a.c",start:1,end:1},
+    items:{"B#example":{label:"supported",reason:"返回语句给出固定值",quotes:[{line:1,text:"return 64;"}]}}};
+  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[{...split,targets:[{...split.targets[0],source_audit:audit}]}]});
+  btn("复核本篇源码")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("源码支持 · 返回语句给出固定值"));
+  expect(dialog.textContent).toContain("L1  return 64;");
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"audit_source",question:0,snapshot:"refined",target:"B",model:"reader"});
   const assessed={...split,sufficient:1,joint:{snapshot:"joint"},targets:[{...split.targets[0],
     assessment:{snapshot:"local2",result:{label:"sufficient",model:"reader",reason:"说明了返回依据",gap:"",checks:{"B#example":["E1"]},
       quotes:[{article:1,id:"E1",text:"函数体直接返回固定值。"}]}}}]};

@@ -19,6 +19,8 @@ pub(super) struct Item {
 pub(super) struct Breakdown {
     pub model: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audits: BTreeMap<String, facts::Record>,
     pub tasks: BTreeMap<String, BTreeMap<String, Item>>,
 }
 
@@ -66,7 +68,7 @@ pub(super) fn packet(view: &Value, targets: &[String], question: &Value) -> Resu
     Ok(json!({"question":question,"checks":checks}))
 }
 
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|t| !t.is_empty())
 }
@@ -209,6 +211,7 @@ pub(in crate::code2book) async fn run(
     plan.breakdown = Some(Breakdown {
         model: name.as_str().unwrap_or(model).into(),
         source: digest(&input)?,
+        audits: BTreeMap::new(),
         tasks,
     });
     atomic_write(cwd, &file, &encode(&plan)?)?;

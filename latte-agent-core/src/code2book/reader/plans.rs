@@ -2,6 +2,7 @@
 //! target changes the model's routing evidence. A new source invalidates it.
 use super::*;
 pub(in crate::code2book) mod assessment;
+pub(in crate::code2book) mod facts;
 pub(in crate::code2book) mod breakdown;
 
 #[derive(Serialize, Deserialize)]
@@ -68,7 +69,7 @@ fn grounded(data: &Value, q: &str) -> bool {
 
 fn handoff(origin: &Value, question: &Value, task: &Value) -> Value {
     let mut value = json!({"from":origin,"question":question,"scope":task["goal"]});
-    if let Some(checks) = task.get("checks") {
+    if let Some(checks) = task.get("checks").filter(|_| task["source_blocked"] != true) {
         value["checks"] = checks.clone();
     }
     value
@@ -125,6 +126,9 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), S
                 let mut task = json!({"key":k,"goal":t["question"],"status":"planned"});
                 if let Some(b) = active {
                     task["checks"] = json!(b.tasks.get(k));
+                    if let Some(record) = b.audits.get(k) {
+                        facts::project(cwd, view, t, &mut task, record);
+                    }
                 }
                 match state(view, k) {
                     "invalid" => task["status"] = json!("invalid"),

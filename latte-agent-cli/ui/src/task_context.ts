@@ -32,10 +32,14 @@ type Assessment = {snapshot:string;result?:{
   checks?:Record<string,string[]>;
   quotes:{id:string;article:number;text:string}[];
 }};
+type SourceAudit = {
+  model:string;revision:string;focus:{path:string;start:number;end:number};
+  items:Record<string,{label:"supported"|"conflict"|"unsure";reason:string;quotes:{line:number;text:string}[]}>;
+};
 type ReaderPlan = {
   sufficient?:number; joint?:Assessment; can_split?:boolean;designer?:string;stale_checks?:boolean;
   origin:string; index:number; snapshot:string; verified:number; complete:boolean;
-  targets:{assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+  targets:{source_audit?:SourceAudit;source_blocked?:boolean;assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
 };
 type BookContext = {
   reader_plans?:ReaderPlan[];
@@ -212,7 +216,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       const pendingRoutes=reads.filter(needsRoute);
       const assessable=book.reader_plans?.some(p=>p.targets.some(t=>t.assessment));
       const splittable=book.reader_plans?.some(p=>p.can_split);
-      if(available.length||pendingRoutes.length||assessable||splittable){
+      const auditable=book.reader_plans?.some(p=>p.targets.some(t=>t.checks));
+      if(available.length||pendingRoutes.length||assessable||splittable||auditable){
+        if(auditable)list.append(text("源码复核会向所选模型发送本篇子问题、目录条件及锁定版本的源码片段。不会发送正文或代替人工核验。"));
         if(splittable)list.append(text("细化时只发送原问题和目录中的教学目标、主例与对照要求。保存新标准后需重新评估受影响的回答。"));
         if(assessable)list.append(text("回答评估会发送原问题、目标和已发布正文选段。模型结论与人工核验分开记录。"));
         if(available.length)list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
@@ -301,6 +307,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               const target=book.articles.find(x=>x.key===step.key);
               if(!target)continue;
               nodes.push(text(progress[step.status]),link(target),text("本篇范围 · "+step.goal));
+              const audit=step.source_audit;
+              if(step.checks){
+                const run=button(reading===a.key?"请求中…":!models?.length?"加载源码复核模型":audit?"重新复核源码":"复核本篇源码",()=>{
+                  if(!models?.length){void askReader(a);return}
+                  void editPlan(a,i,plan.snapshot,"audit_source",{target:step.key,model:selected});
+                });
+                run.disabled=!!reading||!!models?.length&&!selected;
+                nodes.push(element("br"),run);
+                if(audit)nodes.push(text(audit.model+" · "+audit.revision.slice(0,10)+" · "+audit.focus.path+" L"+audit.focus.start+"–"+audit.focus.end));
+                if(step.source_blocked)nodes.push(text("源码依据有争议或已失效。暂停本篇自动评估，写作只沿用原问题和目标。请核对目录条件后重新复核。"));
+              }
               const checks=Object.entries(step.checks??{}).sort(([a],[b])=>Number(a.endsWith("#contrast"))-Number(b.endsWith("#contrast")));
               for(const [id,check] of checks){
                 const box=element("details");
@@ -311,6 +328,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   const source=element("details");
                   source.append(element("summary","核对目录条件"),text(check.basis));
                   box.append(source);
+                }
+                const finding=audit?.items[id];
+                if(finding){
+                  const status={supported:"源码支持",conflict:"与源码冲突",unsure:"依据不足"};
+                  box.append(text(status[finding.label]+" · "+finding.reason));
+                  if(finding.quotes.length){
+                    const code=element("details");
+                    code.append(element("summary","查看源码 · "+finding.quotes.length+" 行"),
+                      element("pre",finding.quotes.map(q=>"L"+q.line+"  "+q.text).join("\n")));
+                    box.append(code);
+                  }
                 }
                 const refs=step.assessment?.result?.checks?.[id];
                 if(refs)box.append(text(refs.length?"对应引文 · "+refs.join("、"):"未找到充分依据"));

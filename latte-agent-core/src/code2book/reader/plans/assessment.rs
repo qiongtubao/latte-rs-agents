@@ -224,7 +224,7 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) {
         let mut ready = 0;
         for i in 0..n {
             let task = &plan["targets"][i];
-            if !task["version"].is_string() {
+            if !task["version"].is_string() || task["source_blocked"] == true {
                 continue;
             }
             if let Ok(item) = show(cwd, view, plan, reference, task["key"].as_str()) {

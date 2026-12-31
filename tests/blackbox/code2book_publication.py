@@ -27,6 +27,13 @@ class Editor(fixture.Writer):
             assert "六十四" not in prompt and "_blocks" not in prompt
             return {k:dict(question=("首次调用返回什么？" if i==1 else "另一次调用返回什么？"),criterion="指出返回值与函数体中常量的关系。")
                     for i,k in enumerate(packet["checks"],1)}
+        if "你是独立的源码事实复核员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"revision","focus","checks","lines"}
+            assert packet["lines"]=={"1":"int alloc(void) { return 64; }"}
+            assert set(packet["checks"])=={"two#claim"}
+            return {"two#claim":dict(label=self.server.fact_label,reason="返回语句直接给出常量。",lines=[self.server.fact_line])}
         if "你是独立的读者问题审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -167,6 +174,16 @@ def check(tmp, server):
             assert api(url+"/review",split)["saved"]
             assert "变化" in api(url+"/review",split,True)
             assert "刷新" in api(url+"/review",old,True)
+            audit=dict(action="audit_source",target="two",model=split["model"],snapshot=token(),question=0)
+            server.fact_label="unsure"
+            server.fact_line=2
+            assert "范围外" in api(url+"/review",audit,True)
+            server.fact_line=1
+            assert api(url+"/review",audit)["items"]["two#claim"]["label"]=="unsure"
+            assert "变化" in api(url+"/review",audit,True)
+            assert "变化" in api(url+"/review",assess("two"),True)
+            server.fact_label="supported"
+            assert api(url+"/review",dict(audit,snapshot=token()))["items"]["two#claim"]["quotes"][0]["text"]=="int alloc(void) { return 64; }"
             server.omit_checks=True
             assert "逐项" in api(url+"/review",assess("two"),True)
             server.omit_checks=False
