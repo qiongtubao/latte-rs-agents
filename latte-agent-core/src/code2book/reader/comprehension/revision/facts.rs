@@ -7,7 +7,7 @@ omissions：是否删掉或弱化了必要条件、分支、失败情形或返�
 premise：edit.question 的场景与假设是否成立，不预设具体输入必走某条分支。
 answer：从代码独立推演后核对 edit.answer 的结论和理由。
 逐项检查 label 和 reason 是否一致。能成立且有源码支持用 supported；conflict 必须在 reason 说明具体不成立之处；unsure 必须说明缺哪项依据。只返回 JSON 对象，顶层恰有 changes、omissions、premise、answer 四个键。每项必须是一个对象，禁止数组。每项 {"label":"supported 或 conflict 或 unsure","reason":"8至100字中文，指出具体差异及理由","refs":["逐字复制 lines 的键"]}。所有断言有依据才用 supported，出现矛盾用 conflict，证据不足用 unsure。引用最相关的1至4个不同短键（例如 L001），只有 unsure 可无引用。涉及跨函数推断时须引用两处。不要编造行号。
-仅当 omissions 判 conflict 时额外提供 "basis":{"kind":"removed 或 exclusive 或 premise","quote":"逐字摘录受影响的完整短句"}。removed 从 before 引用确实被删去的限制，不能把只存在于源码中的另一条路径说成从原文删除。exclusive 从 edit.replacement 引用声称列全或排他的原句。“当甲成立时会返回”不是“仅当甲成立时才会返回”。premise 从 edit.replacement 引用遗漏同一分支必要前提的断言，并在理由中指出缺失的前提。无法定位时不要猜测。"#;
+仅当 omissions 判 conflict 时额外提供 "basis":{"kind":"removed 或 exclusive 或 premise","quote":"逐字摘录受影响的完整短句"}。removed 从 before 引用确实被删去的限制，不能把只存在于源码中的另一条路径说成从原文删除。exclusive 从 edit.replacement 引用声称列全或排他的原句，必须包含“只有”“仅当”“全部”“除此之外”等范围限定语。举出多个例子不等于穷举。“当甲成立时会返回”不是“仅当甲成立时才会返回”。premise 从 edit.replacement 引用遗漏同一分支必要前提的断言，并在理由中指出缺失的前提。无法定位时不要猜测。"#;
 const KEYS: [&str; 4] = ["changes", "omissions", "premise", "answer"];
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +136,45 @@ fn validate_basis(data: &Value, basis: &Basis) -> Result<(), String> {
             .is_some_and(|s| s.contains(quote))
     {
         return Err("所引原句仍在修订段中，不能认定已被删除".into());
+    }
+    Ok(())
+}
+
+// Require explicit scope for new exclusivity claims only. A failed
+// citation is sent back for correction, never converted into a pass.
+fn validate_new_basis(data: &Value, basis: &Basis) -> Result<(), String> {
+    validate_basis(data, basis)?;
+    if basis.kind == "exclusive"
+        && ![
+            "只有",
+            "只在",
+            "只会",
+            "只能",
+            "仅当",
+            "仅有",
+            "仅在",
+            "仅限",
+            "唯一",
+            "全部",
+            "所有",
+            "除此",
+            "其他情况",
+            "其余情况",
+            "否则",
+            "才会",
+            "一共",
+            "总共",
+            "无其他",
+            "没有其他",
+            "恰好",
+            "有且仅有",
+            "穷尽",
+            "列全",
+        ]
+        .iter()
+        .any(|marker| basis.quote.contains(marker))
+    {
+        return Err("exclusive 缺少明确限定范围的原话。列举示例并不表示穷举，请单独核对每个例子的必要前提，无法确定用 unsure".into());
     }
     Ok(())
 }
@@ -296,7 +335,7 @@ pub(super) async fn run(
                     .basis
                     .as_ref()
                     .ok_or_else(|| "遗漏冲突缺少 basis".to_string())
-                    .and_then(|b| validate_basis(data, b));
+                    .and_then(|b| validate_new_basis(data, b));
                 if let Err(problem) = check {
                     if retried {
                         return Err(problem);
@@ -379,4 +418,21 @@ fn omissions_must_cite_the_correct_version() {
     assert!(check("removed", "只在源码里的分支").is_err());
     assert!(check("exclusive", "只有一种返回路径").is_ok());
     assert!(check("premise", "满足两个条件才返回").is_err());
+}
+
+#[test]
+fn examples_alone_cannot_support_exclusivity() {
+    let data =
+        json!({"edit":{"replacement":"例如甲成立或乙成立时走备用路径。只有甲成立才会返回。"}});
+    let mut basis = Basis {
+        kind: "exclusive".into(),
+        quote: "例如甲成立或乙成立时走备用路径".into(),
+    };
+    assert!(validate_new_basis(&data, &basis).is_err());
+    assert!(validate_basis(&data, &basis).is_ok());
+    basis.kind = "premise".into();
+    assert!(validate_new_basis(&data, &basis).is_ok());
+    basis.kind = "exclusive".into();
+    basis.quote = "只有甲成立才会返回".into();
+    assert!(validate_new_basis(&data, &basis).is_ok());
 }

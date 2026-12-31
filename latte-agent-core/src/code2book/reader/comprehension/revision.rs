@@ -400,14 +400,17 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
-        "resolve_conflict" => {
+        "resolve_conflict" | "resolve_teaching" => {
             if input.state["repair"]["existing"] == true {
                 return Err("已有人工稿，请手动合并".into());
             }
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             verify(&plan)?;
             let evidence = facts::packet(cwd,id,ch,key,&plan)?;
-            conflict::propose(resolver, teacher, &evidence, &input.data["rubric"], &mut plan).await?;
+            conflict::propose(
+                resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
+                step == "resolve_teaching",
+            ).await?;
             plan
         }
         "pedagogy" => {
@@ -459,24 +462,30 @@ pub(in crate::code2book) async fn repair(
         &input.data,
         &plan,
     )?;
-    if step == "resolve_conflict" {
+    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching");
+    if auto_repair {
         let packet = facts::packet(cwd, id, ch, key, &plan)?;
         let audit = facts::run(resolver, auditor.unwrap_or(teacher), &packet).await?;
         conflict::require_supported(&audit.render(&packet)?)?;
         plan.audit = Some(audit);
     }
-    if matches!(step, "retest" | "resolve_conflict") {
+    if step == "retest" || auto_repair {
         let old = trial(&input.data, &plan, false)?;
         let new = trial(&input.data, &plan, true)?;
         let ((_, a), (_, b)) = tokio::try_join!(
             evaluate(resolver, &old, model, teacher, false),
             evaluate(resolver, &new, model, teacher, false)
         )?;
-        if step == "resolve_conflict" {
+        if auto_repair {
             conflict::require_passed("原题", &a)?;
             conflict::require_passed("新题", &b)?;
         }
         plan.trials = Some([a, b]);
+    }
+    if step == "resolve_teaching" {
+        plan.pedagogy = Some(
+            pedagogy::run(resolver, model, &input.data["page"]["question"], &plan).await?,
+        );
     }
     report.repair = Some(plan);
     let _lock = publication::lock(cwd, id)?;
@@ -490,10 +499,10 @@ pub(in crate::code2book) async fn repair(
     if let Some(p) = &report.repair {
         verify(p)?;
     }
-    if matches!(step, "resolve_conflict" | "pedagogy") && fresh.state["repair"]["existing"] == true {
+    if (auto_repair || step == "pedagogy") && fresh.state["repair"]["existing"] == true {
         return Err("复核期间已产生人工稿，请刷新后核对".into());
     }
-    if matches!(step, "audit" | "resolve_conflict") {
+    if step == "audit" || auto_repair {
         audit_view(
             cwd,
             id,
@@ -502,10 +511,17 @@ pub(in crate::code2book) async fn repair(
             report.repair.as_ref().ok_or("缺少修订稿")?,
         )?;
     }
+    if step == "resolve_teaching" {
+        let candidate = report.repair.as_ref().ok_or("缺少教学修订")?;
+        let review = candidate.pedagogy.as_ref().ok_or("缺少复读报告")?;
+        if review.flagged() {
+            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"issues":review.issues()}));
+        }
+    }
     if let Some(old) = fresh.previous.as_ref().filter(|r| r.repair.is_some()) {
         let had_trials = old.repair.as_ref().is_some_and(|p| p.trials.is_some());
         let had_review = old.repair.as_ref().is_some_and(|p| p.pedagogy.is_some());
-        if (matches!(step, "suggest" | "source" | "iterate" | "resolve_conflict")
+        if (auto_repair || matches!(step, "suggest" | "source" | "iterate")
             || (step == "pedagogy" && had_review)
             || (step == "retest" && had_trials))
             && hash(old)? != hash(report)?

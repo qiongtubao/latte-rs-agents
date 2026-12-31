@@ -31,10 +31,29 @@ class Editor(fixture.Writer):
                 quote="这是伪造的一条引文。"
                 status="explained"
             return {k:dict(label=status,reason="该示例给出了固定的返回数字。",citation=quote) for k in packet["checks"]}
+        if "你是教学试读修订编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert packet["candidate"]==self.server.fixed["replacement"]
+            assert packet["lines"] and "新题答案专用" not in prompt
+            assert len(packet["issues"])==1 and packet["issues"][0]["quote"]=="返回语句"
+            if "上次输出未通过校验" not in prompt:
+                return dict(quote="这个函数",replacement="该函数",reason="这里只改动无关文字。")
+            assert "完整的试读问题原文" in prompt
+            return dict(quote="返回语句",replacement="最后一行代码",reason="说明返回整数的具体位置。")
         if "你是独立教学试读员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             assert set(packet)=={"question","field","candidate"}
+            if "最后一行代码" in packet["candidate"]:
+                assert packet["candidate"]==self.server.taught["replacement"]
+                assert "前文有介绍过这个术语吗" not in prompt
+                passing=dict(label="pass",quote="最后一行代码",reason="说明了最后返回的数字。",fix="")
+                if "只检查术语与动作" in prompt:
+                    return [passing]
+                if not self.server.clear:
+                    passing.update(label="revise",fix="这里为什么要解释最后一行？")
+                return dict(optional_branches=[],finding=passing)
             assert packet["candidate"]==self.server.fixed["replacement"]
             assert "新题答案专用" not in prompt
             if "只检查术语与动作" in prompt:
@@ -62,7 +81,7 @@ class Editor(fixture.Writer):
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             assert set(packet)=={"revision","before","edit","lines"}
             assert "区分举例和穷举" in prompt
-            assert packet["edit"] in (self.server.patch,getattr(self.server,"fixed",None))
+            assert packet["edit"] in (self.server.patch,getattr(self.server,"fixed",None),getattr(self.server,"taught",None))
             source=next(k for k,v in packet["lines"].items() if "return 64" in v)
             checks={k:dict(label="supported",reason="函数直接返回常量六十四，没有附加条件。",refs=[source])
                     for k in ("changes","omissions","premise","answer")}
@@ -495,6 +514,21 @@ def check(tmp, server):
         assert "主线" in repair("pedagogy",True)
         assert exam_token()==previous_review
         server.bad_focus=False
+        server.taught=dict(server.fixed,replacement=server.fixed["replacement"].replace("返回语句","最后一行代码"))
+        server.clear=False
+        server.audit="unsure"
+        assert "技术复审未通过" in repair("resolve_teaching",True)
+        assert exam_token()==previous_review
+        server.audit="supported"
+        preview=repair("resolve_teaching")
+        assert not preview["saved"] and preview["preview"]==server.taught["replacement"]
+        assert preview["issues"][0]["kind"]=="focus" and exam_token()==previous_review
+        server.clear=True
+        assert repair("resolve_teaching")["saved"]
+        taught=json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert taught["edit"]==server.taught and taught["iteration"]["route"]=="teaching"
+        assert all(t["status"]=="pass" for t in taught["trials"]) and taught["audit"]
+        assert "教学试读已通过" in repair("resolve_teaching",True)
         changed=dict(server.patch,replacement=server.patch["replacement"].replace("这个函数","该函数"))
         assert changed!=server.patch and repair("retest",draft=changed)["saved"]
         assert "pedagogy" not in json.loads((root/"comprehension/ch/one.json").read_text())["repair"]

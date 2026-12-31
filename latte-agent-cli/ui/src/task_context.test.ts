@@ -289,6 +289,12 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(dialog.textContent).toContain("试读认为可后移 · 第一次失败");
   expect(dialog.textContent).toContain("术语与动作 2/2 · 建议修改");
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
+  request.mockResolvedValueOnce({saved:false,preview:"另一个候选段落。",issues:[
+    {kind:"clarity",quote:"候选段落",reason:"缺少具体位置。",question:"下一次查什么？"}]});
+  btn("按试读意见修订并复测一次")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("下一次查什么？"));
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"resolve_teaching",snapshot:"checked"});
+  expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   Array.from(dialog.querySelectorAll("label")).find(l=>l.textContent?.includes("已核对教学"))!.querySelector("input")!.click();
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(false);
   const area=dialog.querySelector("textarea")!;
@@ -296,6 +302,7 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   area.dispatchEvent(new Event("input"));
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
   expect(dialog.textContent).toContain("内容已修改，需重新复测");
+  expect(btn("按试读意见修订并复测一次")?.disabled).toBe(true);
 
 });
 

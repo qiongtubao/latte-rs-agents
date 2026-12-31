@@ -34,6 +34,25 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn optional_branches(&self) -> &[String] {
+        &self.checks.optional_branches
+    }
+
+    pub(super) fn issues(&self) -> Vec<Value> {
+        let c = &self.checks;
+        std::iter::once(("focus", &c.focus))
+            .chain(
+                std::iter::once(&c.clarity)
+                    .chain(&c.additional)
+                    .map(|f| ("clarity", f)),
+            )
+            .filter(|(_, f)| f.label != "pass")
+            .map(
+                |(kind, f)| json!({"kind":kind,"quote":f.quote,"reason":f.reason,"question":f.fix}),
+            )
+            .collect()
+    }
+
     pub(super) fn flagged(&self) -> bool {
         self.checks.clarity.label != "pass"
             || self.checks.focus.label != "pass"
