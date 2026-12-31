@@ -252,6 +252,27 @@ impl ModelResolver {
         self.snapshot().build_model(model_id)
     }
 
+    /// Return selectable names and role preferences from the same snapshot.
+    /// No API key expansion or circuit-breaker updates during catalog reads.
+    pub fn selection_catalog<const N: usize>(
+        &self,
+        roles: [&str; N],
+    ) -> (Vec<String>, [Vec<String>; N]) {
+        let snap = self.snapshot();
+        let mut names: Vec<_> = snap.models.keys()
+            .filter(|id| snap.selectable(id).is_ok())
+            .cloned()
+            .collect();
+        names.sort();
+        let chains = roles.map(|role| {
+            snap.role_model_chains.get(role).into_iter().flatten()
+                .filter(|id| names.binary_search(id).is_ok())
+                .cloned()
+                .collect()
+        });
+        (names, chains)
+    }
+
     /// 见 [`ResolverSnapshot::get_def`]（返回克隆值——快照随时可能被
     /// 热替换，借用无法安全返回）。
     pub fn get_def(&self, model_id: &str) -> Option<ModelDef> {
@@ -631,25 +652,7 @@ impl ResolverSnapshot {
     }
 
     pub fn build_model(&self, model_id: &str) -> AgentResult<Model> {
-        let def = self
-            .models
-            .get(model_id)
-            .ok_or_else(|| AgentError::ModelNotFound(model_id.into()))?;
-
-        let global_only = self.global_only.contains(&(def.provider.clone(), def.name.clone()));
-        if !crate::model_switch::enabled_for(def, global_only) {
-            return Err(AgentError::Config(format!("模型 {}/{} 已停用（enabled = false）", def.provider, def.name)));
-        }
-        let api_type = match def.api.as_str() {
-            "openai" | "openai-completions" => latte_ai::models::ApiType::OpenAiCompletions,
-            "anthropic" | "anthropic-messages" => latte_ai::models::ApiType::AnthropicMessages,
-            other => {
-                return Err(AgentError::Config(format!(
-                    "unsupported API type '{}' for model '{}'",
-                    other, def.name
-                )))
-            }
-        };
+        let (def, api_type) = self.selectable(model_id)?;
         // Resolve `${ENV_VAR}` placeholders. Unset variables become the
         // empty string: that's the "not configured here" marker. The
         // three-layer merge (global → project → CLI) decides whether an
@@ -682,6 +685,30 @@ impl ResolverSnapshot {
         crate::model_breaker::configure(&model, &def.retry_policy);
         Ok(model)
     }
+
+    fn selectable(&self, model_id: &str) -> AgentResult<(&ModelDef, latte_ai::models::ApiType)> {
+        let def = self
+            .models
+            .get(model_id)
+            .ok_or_else(|| AgentError::ModelNotFound(model_id.into()))?;
+
+        let global_only = self.global_only.contains(&(def.provider.clone(), def.name.clone()));
+        if !crate::model_switch::enabled_for(def, global_only) {
+            return Err(AgentError::Config(format!("模型 {}/{} 已停用（enabled = false）", def.provider, def.name)));
+        }
+        let api_type = match def.api.as_str() {
+            "openai" | "openai-completions" => latte_ai::models::ApiType::OpenAiCompletions,
+            "anthropic" | "anthropic-messages" => latte_ai::models::ApiType::AnthropicMessages,
+            other => {
+                return Err(AgentError::Config(format!(
+                    "unsupported API type '{}' for model '{}'",
+                    other, def.name
+                )))
+            }
+        };
+        Ok((def, api_type))
+    }
+
     /// Look up the raw `ModelDef` for a model id, returning the catalog
     /// entry unchanged. Used by callers that need fields `Model` doesn't
     /// surface (e.g. `timeout_secs` for the `delegate` tool's
@@ -1119,6 +1146,24 @@ mod tests {
             },
             roles: Default::default(),
         }
+    }
+
+    #[test]
+    fn selection_catalog_matches_admission_after_reload() {
+        let mut unsupported = test_model_def("unsupported", None);
+        unsupported.api = "unknown".into();
+        let mut disabled = test_model_def("off", None);
+        disabled.enabled = false;
+        let config = catalog_with(vec![unsupported, disabled, test_model_def("on", None)]);
+        let resolver = ModelResolver::from_config(&config).unwrap();
+        let (names, [missing]) = resolver.selection_catalog(["missing"]);
+        assert_eq!(names, ["on"]);
+        assert!(missing.is_empty());
+        for id in ["unsupported", "off", "on"] {
+            assert_eq!(names.iter().any(|name| name == id), resolver.build_model(id).is_ok());
+        }
+        resolver.reload_from_config(&catalog_with(vec![test_model_def("new", None)])).unwrap();
+        assert_eq!(resolver.selection_catalog([]).0, ["new"]);
     }
 
     /// reload 后代际递增，且后续解析看到新配置（改 api_key 场景：

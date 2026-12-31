@@ -1423,23 +1423,21 @@ pub(crate) struct SemanticTrial {
 pub(crate) async fn book_reader_models(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
-    let backend = &state.backend;
-    let mut names: Vec<_> = backend.merged.read().models.models.iter()
-        .filter(|m| backend.resolver.build_model(&m.name).is_ok())
-        .map(|m| m.name.clone()).collect();
-    names.sort();
-    names.dedup();
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Model switches consult the filesystem. Keep this off the async workers
+    // and never hold the merged config lock while checking individual models.
+    let resolver = state.backend.resolver.clone();
+    let (names, [readers, teachers]) = tokio::task::spawn_blocking(move || {
+        resolver.selection_catalog(["novice", "tutor"])
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法读取验收模型".into()))?;
     if query.get("roles").is_some_and(|v| v == "true") {
-        let preferred = |role: &str, exclude: Option<&str>| {
-            let (chain, _) = backend.resolver.role_model_assignment(role)?;
-            chain.into_iter().find(|name| names.contains(name) && Some(name.as_str()) != exclude)
-        };
-        let novice = preferred("novice", None);
-        let teacher = preferred("tutor", novice.as_deref());
-        return Json(serde_json::json!({"models":names,"novice":novice,"teacher":teacher}));
+        let novice = readers.first();
+        let teacher = teachers.iter().find(|name| Some(*name) != novice);
+        return Ok(Json(serde_json::json!({"models":names,"novice":novice,"teacher":teacher})));
     }
-    Json(serde_json::json!(names))
+    Ok(Json(serde_json::json!(names)))
 }
 
 pub(crate) async fn book_memory_policy(
