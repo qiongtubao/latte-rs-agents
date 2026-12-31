@@ -83,10 +83,10 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   const article={reference:"b/c/A",key:"A",title:"第一篇",question:"如何调用？",after:[],suggestions:[],summary:{}};
   const book={book:"b",revision:"abc",planning:[]};
   const lesson={points:[],reading_snapshot:"frozen"};
-  const result={self_check:"下一次呢？",prediction:"同样结果",reason:"常量",questions:[],supplemental:true,model:"reader"};
+  const result={self_check:"下一次呢？",prediction:"同样结果",reason:"常量",questions:[{quote:"值由函数决定",question:"何时会改变？"}],supplemental:true,model:"reader"};
   request.mockReset().mockResolvedValueOnce({...book,articles:[{...article,teaching:lesson}]})
     .mockResolvedValueOnce(["reader"]).mockResolvedValueOnce(result)
-    .mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],blind_read:result}}]});
+    .mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],blind_read:result,route_snapshot:"v2"}}]});
   showTaskContext(root,[root,a],vi.fn());
   const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
   const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
@@ -102,5 +102,18 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"blind_read",snapshot:"frozen",model:"reader"});
   expect(btn("补做盲读")).toBeUndefined();
+  const routing={model:"reader",rows:[{action:"later",reason:"后文介绍条件",missing:"调用条件改变",targets:["B"],
+    citations:[{id:"E1",article:"A",text:"当前结果固定"}]}]};
+  request.mockResolvedValueOnce(routing.rows).mockResolvedValueOnce({...book,articles:[
+    {...article,teaching:{points:[],blind_read:result,routing}},
+    {...article,key:"B",reference:"b/c/B",title:"后续篇目",summary:null}]});
+  btn("分流盲读追问")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("分流建议 · 后文承接"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"route_questions",snapshot:"v2",model:"reader"});
+  expect(dialog.textContent).toContain("尚需解释 · 调用条件改变");
+  expect(dialog.textContent).toContain("后续篇目");
+  expect(dialog.textContent).toContain("已有依据 E1 · 第一篇 · 「当前结果固定」");
+  expect(btn("分流盲读追问")).toBeUndefined();
   dialog.remove();
 });

@@ -10,6 +10,11 @@ type Article = {
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
     supplied?:Record<string,{point:string}>;
     reading_snapshot?:string;
+    route_snapshot?:string;
+    routing?:{model:string;rows:{
+      action:"local"|"later"|"manual"|"check";reason:string;missing:string;
+      targets:string[];citations:{id:string;article:string;text:string}[];
+    }[]};
     blind_read?:{
       supplemental?:boolean;model?:string;
       self_check:string;prediction:string;reason:string;diagram_status?:string;
@@ -104,7 +109,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     return t ? button(t.id + " · " + a.title, () => navigate(t)) : element("strong", a.title);
   }
   let reading="", readingError="", selected="", models:string[]|undefined;
-  async function askReader(a:Article) {
+  async function askReader(a:Article,route=false) {
     if(reading)return;
     reading=a.key;
     readingError="";
@@ -116,7 +121,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       } else {
         const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
         await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
-          {action:"blind_read",snapshot:a.teaching!.reading_snapshot,model:selected});
+          {action:route?"route_questions":"blind_read",
+            snapshot:route?a.teaching!.route_snapshot:a.teaching!.reading_snapshot,model:selected});
         if(dialog.open)await load();
       }
     } catch(e){readingError=String(e)}
@@ -177,8 +183,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       empty="暂无可补测的已发布稿件或当前版本的盲读记录。";
       const available=lessons.filter(a=>a.teaching?.reading_snapshot &&
         !book?.memory?.some(m=>m.key===a.key&&m.state==="invalid"));
-      if(available.length){
-        list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
+      const pendingRoutes=reads.filter(a=>a.teaching?.route_snapshot);
+      if(available.length||pendingRoutes.length){
+        if(available.length)list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
+        if(pendingRoutes.length)list.append(text("分流会向所选模型发送疑问、目录目标、已发布小结及已核验答案。建议不会自动关闭追问。"));
         if(models?.length){
           const select=element("select");
           select.setAttribute("aria-label","补测模型");
@@ -212,11 +220,33 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           if(t.quote)nodes.push(text("文中依据 · 「"+t.quote+"」"));
         }
         if(r.diagram_status)nodes.push(text("读图 · "+(flags[r.diagram_status]||"待核对")));
-        for(const q of r.questions)nodes.push(text("「"+q.quote+"」 · "+q.question));
+        const route=a.teaching!.routing;
+        const labels={local:"本篇补充",later:"后文承接",check:"核验已有答案",manual:"人工判断"};
+        for(const [i,q] of r.questions.entries()){
+          nodes.push(text("「"+q.quote+"」 · "+q.question));
+          const item=route?.rows[i];
+          if(item && route){
+            nodes.push(element("strong","分流建议 · "+labels[item.action]+" · "+route.model),text(item.reason));
+            for(const c of item.citations){
+              const evidence=book.articles.find(x=>x.key===c.article);
+              nodes.push(text("已有依据 "+c.id+" · "+(evidence?.title??c.article)+" · 「"+c.text+"」"));
+            }
+            if(item.missing)nodes.push(text("尚需解释 · "+item.missing));
+            for(const key of item.targets){
+              const target=book.articles.find(x=>x.key===key);
+              if(target)nodes.push(element("p",target.summary?"建议核对已发布篇目":"建议后续写作承接"),link(target));
+            }
+          }
+        }
+        if(a.teaching!.route_snapshot){
+          const routeBtn=button(reading===a.key?"请求中…":models?.length?"分流盲读追问":"加载分流模型",()=>void askReader(a,true));
+          routeBtn.disabled=!!reading||!!models?.length&&!selected;
+          nodes.push(routeBtn);
+        }
         if(r.questions.length){
           const related=(book.questions??[]).filter(q=>[a.key,a.reference].includes(q.origin)
             && q.target && ![a.key,a.reference].includes(q.target));
-          if(related.length)nodes.push(element("strong","本篇已有跨篇追问 · 请核对是否涵盖上述疑问"));
+          if(related.length)nodes.push(element("hr"),element("strong","本篇已有跨篇追问 · 请核对是否涵盖上述疑问"));
           for(const q of related){
             const target=book.articles.find(x=>x.key===q.target||x.reference===q.target);
             const stale=target&&book.memory?.some(m=>m.key===target.key&&m.state==="invalid");

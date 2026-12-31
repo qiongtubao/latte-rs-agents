@@ -112,6 +112,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorialAction {
+    RouteQuestions { snapshot: String, model: String },
     BlindRead { snapshot: String, model: String },
     Review {
         base: String,
@@ -348,6 +349,9 @@ pub async fn editorial_action(
     }
     let prepare = |base: &str, version| candidate(cwd, id, ch, key_, base, version);
     match action {
+        EditorialAction::RouteQuestions { snapshot, model } => {
+            reader::triage::run(cwd, resolver, id, ch, key_, &snapshot, &model).await
+        }
         EditorialAction::BlindRead { snapshot, model } => {
             reader::supplement::run(cwd, resolver, id, ch, key_, &snapshot, &model).await
         }

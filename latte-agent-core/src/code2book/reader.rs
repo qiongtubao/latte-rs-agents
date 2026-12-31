@@ -2,6 +2,7 @@
 //! Only reader-visible paragraphs and the rendered graph enter this separate call.
 use super::*;
 pub(super) mod supplement;
+pub(super) mod triage;
 
 // The author sees a goal, never the reader's held-out observation. The probe
 // and its answer key are derived independently of generated prose.

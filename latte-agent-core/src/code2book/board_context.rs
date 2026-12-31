@@ -107,6 +107,12 @@ struct Suggestion {
 }
 
 pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
+    let (mut view, manual) = projection(cwd, outline)?;
+    reader::triage::attach(cwd, &mut view, manual)?;
+    Ok(view)
+}
+
+pub(super) fn projection(cwd: &Path, outline: &str) -> Result<(Value,usize), String> {
     let id = board_book_id(outline)?;
     let book: Book = read(cwd, &book_store(id))?.ok_or("未找到书籍大纲")?;
     let dir = format!(".latte/code2book/{id}");
@@ -233,9 +239,9 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
         "unassigned":count("unassigned"),"reopened":count("reopened"),
         "repeated":repeated,
     });
-    Ok(
-        json!({"memory":recall::project_lessons(cwd,id,&book.outline,None),"question_audit":audit,"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
-    )
+    Ok((
+        json!({"memory":recall::project_lessons(cwd,id,&book.outline,None),"question_audit":audit,"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),manual
+    ))
 }
 
 #[cfg(test)]
