@@ -7,7 +7,7 @@
 import type { ChatEvent, SelfLoopEvent } from "./api";
 
 export interface ChatTransport {
-  request<T>(method: string, path: string, body?: unknown): Promise<T>;
+  request<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T>;
   /** 同 request，但返回原始文本（不 JSON.parse）。用于 TOML 等纯文本内容。 */
   requestText(method: string, path: string, body?: unknown): Promise<string>;
   /** Subscribe to the chat event stream of a session. Returns an

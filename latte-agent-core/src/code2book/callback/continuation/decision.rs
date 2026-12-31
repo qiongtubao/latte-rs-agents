@@ -183,7 +183,7 @@ impl Chart<'_> {
                 }
             }
         }
-        self.null_evaluation_error(text).or_else(|| self.short_circuit_error(text))
+        self.false_implies_skip(text).or_else(|| self.null_evaluation_error(text)).or_else(|| self.short_circuit_error(text))
     }
 
     // For (value > limit || pointer == NULL), the left side alone decides

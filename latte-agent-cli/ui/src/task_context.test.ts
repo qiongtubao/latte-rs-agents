@@ -603,11 +603,16 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   btn("整篇试读")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿第 7 行 · a --> b"));
   expect(dialog.textContent).toContain("建议 · 改为返回给入口");
-  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false});
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,probe:{model:"reader",reason:"两种可能",rows:[{question:"是否执行？",answer:"跳过",expected:"无法确定",passed:false}]}});
   btn("预览精简示例")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("未写入修订稿"));
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
-    {action:"preview_whole_edit",snapshot:"page2",field:"example_reason",model:"teacher"});
+    {action:"preview_whole_edit",snapshot:"page2",field:"example_reason",model:"teacher",novice:"reader"},110_000);
+  expect(dialog.textContent).toContain("误读 · 是否执行？ 作答「跳过」 · 源码推导「无法确定」");
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,probe:{error:"超时"}});
+  btn("预览精简示例")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("短路对照题未完成 · 超时"));
+  expect(dialog.textContent).not.toContain("源码推导「无法确定」");
   expect(btn("开始验收")).toBeTruthy();
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"whole_reading",snapshot:"page1",model:"reader"});

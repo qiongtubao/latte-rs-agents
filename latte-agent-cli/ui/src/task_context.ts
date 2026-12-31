@@ -298,7 +298,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
-  type ShortEdit={before:string;after:string;editor:string;saved:false};
+  type ShortEdit={before:string;after:string;editor:string;saved:false;
+    probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
     if(reading||!teacher)return;
@@ -307,8 +308,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     draw();
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      // Editing and the independent reader each have a 50-second budget.
       const edit=await getTransport().request<ShortEdit>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
-        {action:"preview_whole_edit",snapshot,model:teacher,field});
+        {action:"preview_whole_edit",snapshot,model:teacher,field,novice:selected},110_000);
       shortEdits.set(snapshot+field,edit);
     }catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
@@ -595,6 +597,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(edit)item.append(text(`修改前 · ${edit.before.length} 字 · ${edit.before}`),
                 text(`修改后 · ${edit.after.length} 字 · ${edit.after}`),
                 text(`${edit.editor} · 仅预览，未经技术复审，未写入修订稿。`));
+              const probe=edit?.probe;
+              if(probe){
+                if("error" in probe)item.append(text("短路对照题未完成 · "+probe.error));
+                else{
+                  item.append(text(`短路对照题 · ${probe.model} · 答对 ${probe.rows.filter(r=>r.passed).length}/${probe.rows.length}`));
+                  for(const q of probe.rows)item.append(text(`${q.passed?"答对":"误读"} · ${q.question} 作答「${q.answer}」 · 源码推导「${q.expected}」`));
+                  item.append(text(probe.reason));
+                }
+              }
             }
             panel.append(item);
           }
