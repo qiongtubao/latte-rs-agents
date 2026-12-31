@@ -5,6 +5,12 @@ import "./task_context.css";
 
 type Article = {
   knowledge?:Record<string,KnowledgePoint>|null;
+  teaching?:{
+    points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
+    prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
+    supplied?:Record<string,{point:string}>;
+    source:{path:string;start:number;end:number};
+  };
   key: string; reference: string; title: string; question: string; after: string[];
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
   suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
@@ -102,7 +108,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       ["写作追问", book?.questions?.length], ["已发布", book && summary.length], ["审读建议", book && advice.length]);
     if (book?.memory) views.push(["书稿记忆",book.memory.length],["待复审",book.memory.filter(r=>r.state==="invalid").length]);
     const points=book?.articles.flatMap(a=>Object.entries(a.knowledge??{}).map(([name,point])=>({a,name,point})))??[];
-    if(book) views.push(["知识点依赖",points.length]);
+    const lessons=book?.articles.filter(a=>a.teaching)??[];
+    if(book) views.push(["知识点依赖",lessons.length||points.length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -138,7 +145,37 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
     } else if (active === "知识点依赖") {
-      empty="尚无已发布的知识点差异审核记录";
+      empty="尚无知识点计划";
+      if(lessons.length && !query.value.trim()){
+        const checks=lessons.reduce((n,a)=>n+a.teaching!.points.filter(p=>p.field!=="recap").length,0);
+        list.append(text(lessons.length+" 篇主目标 · "+checks+" 项验证 · "+points.length+" 条差异审核记录"));
+      }
+      for(const a of lessons){
+        const plan=a.teaching!;
+        const state=book.memory?.find(m=>m.key===a.key)?.state;
+        const invalid=state==="invalid";
+        const status=invalid?"待复审":!a.summary?"计划讲解":plan.supplied?"已发布":"旧稿 · 未记录首次写作证据";
+        const nodes=[link(a),element("strong"," · "+status)];
+        for(const p of plan.points){
+          const main=p.field==="recap";
+          const goal=p.test.replace(/^本篇问答[：:]\s*/,"").replace("核对「核对","核对「");
+          const line=text((main?(goal.endsWith("？")?"主问题 · ":"读完能判断 · "):"验证 · ")+goal);
+          line.title=p.id;
+          nodes.push(line);
+          if(!invalid && p.excerpt)nodes.push(text((main?"小结 · ":"正文摘录 · ")+p.excerpt));
+          if(!invalid && p.check)nodes.push(text("专项审核 · "+({supported:"有依据",conflict:"有冲突",uncertain:"证据不足"}[p.check]||"未核验")));
+        }
+        for(const ref of plan.prerequisites){
+          const prior=book.articles.find(x=>x.key===ref.article);
+          const relation=ref.reading&&ref.writing?"阅读与写作先修":ref.reading?"阅读先修":"写作先修";
+          const handed=!invalid && plan.supplied?.[ref.article]?.point===ref.point;
+          nodes.push(element("span",relation+" · "),prior?link(prior):element("strong",ref.article));
+          nodes.push(text((handed?"写作时已提供小结 · ":"前置目标 · ")+(prior?.teaching?.points[0]?.test??prior?.question??ref.point)));
+        }
+        if(!plan.prerequisites.length)nodes.push(text("从基础编程开始"));
+        nodes.push(element("small",plan.source.path+" · "+plan.source.start+"–"+plan.source.end+" 行"));
+        row(...nodes);
+      }
       for(const {a,name,point} of points){
         const detail=pointDetails(name,point,key=>book?.articles.find(x=>x.key===key)?.title||key);
         detail.open=true;

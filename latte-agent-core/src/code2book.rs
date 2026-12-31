@@ -54,6 +54,7 @@ mod consistency;
 mod reader_copy;
 mod lifecycle;
 mod knowledge;
+mod teaching;
 pub use lifecycle::{memory_policy, MemoryPolicy};
 mod recall;
 pub use recall::book_lifecycle;
@@ -6136,7 +6137,7 @@ fn load_locked(cwd: &Path, book_id: &str) -> Result<Book, String> {
         if let Some(sources) = recover_review_sources(cwd, book_id, &book)? {
             book.review_sources = Some(sources);
             validate_book_materials(cwd, &book)?;
-            atomic_write(cwd, &book_store(book_id), &encode(&book)?)?;
+            atomic_write(cwd, &book_store(book_id), &teaching::snapshot(&book)?)?;
         }
     }
     Ok(book)
@@ -6337,6 +6338,14 @@ fn plan_tasks(book_id: &str, book: &Book, upgrade: bool, guides: &BTreeMap<Strin
             }
             if let Some(reader) = &article.reader {
                 let _ = write!(description, "\n学习目标　{}", escape(&reader.goal));
+            }
+            if upgrade && legacy.is_none() {
+                let _ = write!(description, "\n验收目标　用小结回答主问题，用示例说明判断依据。");
+                if let Some(r)=article.reader.as_ref().filter(|r|r.from!="base"){
+                    if let Some(prior)=outline_articles(&book.outline).find(|a|a.key==r.from){
+                        let _ = write!(description,"\n承接问题　{}",escape(&prior.question));
+                    }
+                }
             }
             let deps = if legacy.is_some() { &[][..] } else { article.writing_dependencies() };
             if let Some(c) = article.coverage.as_ref().or(legacy.as_ref()) {
@@ -7552,6 +7561,7 @@ fn prepare_with_upstream(
         payload["call_signatures"] = json!(material.call_signatures);
     }
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
+    if let Some(a) = selected { teaching::handoff(a, &mut payload); }
     Ok((material, payload, inputs, ArticlePolicy { dependencies, full: policy, local_digest }))
 }
 
@@ -7837,7 +7847,7 @@ pub(crate) async fn execute(
             let _guard = publication::lock_for_run(cwd, wf_id, ctx).await?;
             let rel = format!("docs/books/{wf_id}/OUTLINE.md");
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
-            atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
+            atomic_write(cwd, &book_store(wf_id), &teaching::snapshot(&book)?)?;
             drop(_guard);
             let memory = recall::after_commit(&ctx.cwd, cwd, wf_id, &workflow.name, workflow.use_memory).await;
             let next = book
@@ -8047,6 +8057,7 @@ pub(crate) async fn execute(
                     signatures["reader_check"] = read;
                 }
             }
+            teaching::record(&payload, &draft, signatures);
             if !reviewed.is_empty() {
                 signatures["review_sources"] = json!(reviewed);
             }

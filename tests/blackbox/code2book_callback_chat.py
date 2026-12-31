@@ -140,6 +140,9 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
+            assert "teaching_plan" in prompt and f"{page}#claim" in prompt
+            if page=="two":
+                assert "one#claim" in prompt and "point_ids" in prompt
             if self.server.memory != "enabled":
                 assert "earlier_lessons" not in prompt
             elif page == "three" and not self.server.choice:
@@ -234,6 +237,13 @@ def run(tmp, server):
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
+        record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
+        assert record["points"][0]["id"]==page+"#claim"
+        assert record["points"][0]["content_sha256"]==hashlib.sha256(ANSWER.encode()).hexdigest()
+        prior=keys[keys.index(page)-1] if page!="one" else None
+        assert set(record["supplied"])==({prior} if prior else set())
+        if prior:
+            assert record["supplied"][prior]["point"]==prior+"#claim"
     if server.memory == "enabled":
         assert server.bridges == 1
         with sqlite3.connect(db) as store:

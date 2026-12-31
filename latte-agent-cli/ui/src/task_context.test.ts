@@ -19,7 +19,9 @@ describe("root context", () => {
   it("separates planning history, writing questions and the current task tree", async () => {
     const root=task("R",null), a=task("A","R"), b=task("B","R");
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
-      articles:[a,b].map(t=>({knowledge:t===a?{"result.1":{kind:"changed",claim:{before:"总是成功",after:"可能失败"},reason:"范围发生变化",links:{B:{relation:"uses",quote:"必定成功",reason:"后文依赖原结论"}}}}:null,title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[{target:null,manual_reason:"非空也会比较",suggestion:"旧建议"}],summary:null})),
+      articles:[a,b].map(t=>({teaching:{source:{path:"demo.c",start:1,end:3},
+        points:[{id:t.id+"#claim",field:"recap",test:t.id==="A"?"判断返回值":"判断调用条件",excerpt:t.id==="A"?"整数六十四":"过期证据"}],
+        prerequisites:t.id==="A"?[]:[{article:"A",point:"A#claim",reading:true,writing:false}]},knowledge:t===a?{"result.1":{kind:"changed",claim:{before:"总是成功",after:"可能失败"},reason:"范围发生变化",links:{B:{relation:"uses",quote:"必定成功",reason:"后文依赖原结论"}}}}:null,title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[{target:null,manual_reason:"非空也会比较",suggestion:"旧建议"}],summary:null})),
       memory:[{key:"A",state:"confirmed",text:"已确认小结",causes:[]},{key:"B",state:"invalid",causes:["A"]}],
       question_audit:{published:2,total:2,current:2,verified:1,assigned:0,unassigned:0,reopened:0,repeated:[]},
       questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用", evidence:{path:"src/helper.h",guard:10,exit:11,condition:"(ready() && !busy())",statement:"return fn(n);"}}]});
@@ -34,6 +36,10 @@ describe("root context", () => {
     expect(list.textContent).not.toContain("OTHER");
     const tabs=document.querySelectorAll<HTMLButtonElement>(".ctx-tabs button");
     tabs[7].click();
+    expect(list.textContent).toContain("2 篇主目标 · 0 项验证 · 1 条差异审核记录");
+    expect(list.textContent).toContain("读完能判断 · 判断返回值");
+    expect(list.textContent).toContain("阅读先修");
+    expect(list.textContent).not.toContain("过期证据");
     expect(list.textContent).toContain("结论变化");
     expect(list.textContent).toContain("B · 使用该知识点");
     expect(list.textContent).toContain("必定成功");

@@ -63,6 +63,10 @@ def run(tmp, server):
                 state = wait(lambda: next((cwd / ".latte/code2book").glob("*/memory.json"), None))
                 assert len(json.loads(state.read_text())["records"]) == 3
                 book = state.parent.name
+                plan=json.loads((state.parent/"outline.json").read_text())["teaching_plan"]
+                assert len(plan)==3 and plan["lesson-2"]["points"][0]["id"]=="lesson-2#claim"
+                assert all(row["question"] and row["points"][0]["test"] for row in plan.values())
+                assert all("excerpt" not in p for row in plan.values() for p in row["points"])
                 wait(lambda: any(p["type"] == "PlanProposed" for p in
                                  api(f"chat/pending-prompts?id={sid}")))
             else:

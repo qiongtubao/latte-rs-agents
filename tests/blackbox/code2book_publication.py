@@ -21,6 +21,8 @@ class Editor(fixture.Writer):
         if "你是书稿语义差异审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            if "two" in packet["readers"]:
+                assert packet["handoff"]["two"]=="one#claim"
             result={}
             for name,point in packet["points"].items():
                 links={k:dict(relation="uses",quote=body["recap"],reason="后文也解释返回值。")

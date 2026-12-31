@@ -251,6 +251,7 @@ fn candidate(
     callback::check_body(&material, &draft.followups, &draft.explanation)?;
     let original_receipt = publication::sha256(&raw);
     let mut proof = json!({"evidence":policy.evidence()});
+    teaching::record(&payload,&draft,&mut proof);
     if let Some(keys) = prior["_blocks"].get("memory_sources") {
         proof["memory_sources"] = keys.clone();
     }

@@ -126,6 +126,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
             let name = format!("{}/{}", chapter.key, a.key);
             let mut draft = None;
             let mut knowledge=Value::Null;
+            let mut teaching=teaching::view(a,None);
             if let Some(mut file) = open(cwd, &published_draft(id, &chapter.key, &a.key))? {
                 use std::io::Read;
                 published.insert(a.key.clone());
@@ -140,6 +141,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                             .all(|(k, v)| hashes.get(k).is_some_and(|h| v == h))
                     });
                 if current {
+                    teaching=teaching::view(a,Some(&data));
                     knowledge=blocks["knowledge"]["points"].clone();
                     hashes.insert(a.key.clone(), publication::dependency_version(&raw));
                 }
@@ -191,7 +193,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
             let advice: Option<Suggestions> = read(cwd, &format!("{dir}/advisories/{name}.json"))?;
             articles.push(json!({
                 "reference":format!("{id}/{name}"),"key":a.key,"title":a.title,
-                "question":a.question,"after":a.after,"knowledge":knowledge,
+                "question":a.question,"after":a.after,"knowledge":knowledge,"teaching":teaching,
                 "summary":draft.map(|d|json!({"recap":d.recap,"terms":d.terms,
                     "input":d.example_input,"result":d.example_result})),
                 "suggestions":advice.map(|s|s.entries).unwrap_or_default()
