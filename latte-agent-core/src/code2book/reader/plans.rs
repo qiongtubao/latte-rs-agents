@@ -1,6 +1,7 @@
 //! An editor can keep a multi-lesson assignment even after publishing a
 //! target changes the model's routing evidence. A new source invalidates it.
 use super::*;
+pub(in crate::code2book) mod assessment;
 
 #[derive(Serialize, Deserialize)]
 struct Plan {

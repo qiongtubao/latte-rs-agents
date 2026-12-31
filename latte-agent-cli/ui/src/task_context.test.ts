@@ -118,16 +118,35 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   const active={...book,articles:[{...article,teaching:{points:[],blind_read:result}},
     {...article,key:"B",reference:"b/c/B",title:"后续篇目",summary:{recap:"函数体直接返回固定值。"}}]};
   const plan={origin:"A",index:0,snapshot:"assigned",verified:0,complete:false,
-    targets:[{key:"B",goal:"返回依据",status:"pending",supplied:true,version:"v3"}]};
+    targets:[{key:"B",goal:"返回依据",status:"pending",supplied:true,version:"v3",assessment:{snapshot:"local"}}]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[plan]});
   btn("加入写作计划")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("承接计划 · 已核验 0 / 1"));
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"assign_question",question:0,snapshot:"route"});
   expect(dialog.textContent).toContain("本版本写作材料已包含该疑问");
+  expect(btn("联合评估原问题")).toBeUndefined();
+  const assessed={...plan,sufficient:1,joint:{snapshot:"joint"},targets:[{...plan.targets[0],
+    assessment:{snapshot:"local2",result:{label:"sufficient",model:"reader",reason:"说明了返回依据",gap:"",
+      quotes:[{article:1,id:"E1",text:"函数体直接返回固定值。"}]}}}]};
+  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[assessed]});
+  btn("评估本篇回答")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("本篇评估 · 回答充分"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"assess_answer",question:0,snapshot:"local",target:"B",model:"reader"});
+  expect(dialog.textContent).toContain("核对原文 · 1 处");
+  const checked={...assessed,joint:{snapshot:"joint2",result:{label:"partial",model:"reader",
+    reason:"仍有未解释的边界",gap:"未说明条件变化",quotes:assessed.targets[0].assessment.result.quotes}}};
+  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[checked]});
+  btn("联合评估原问题")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("联合评估 · 覆盖不全"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"assess_answer",question:0,snapshot:"joint",target:null,model:"reader"});
+  expect(dialog.textContent).toContain("待补充 · 未说明条件变化");
+  expect(dialog.textContent).toContain("已核验 0 / 1");
   const prompt=vi.spyOn(window,"prompt").mockReturnValue("函数体直接返回固定值。");
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[
-    {...plan,verified:1,complete:true,targets:[{...plan.targets[0],status:"verified",quote:"函数体直接返回固定值。"}]}]});
+    {...checked,verified:1,complete:true,targets:[{...plan.targets[0],status:"verified",quote:"函数体直接返回固定值。"}]}]});
   btn("核验本篇回答")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("已核验 1 / 1 · 已完成"));
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",

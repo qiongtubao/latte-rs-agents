@@ -19,6 +19,21 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是独立的读者问题审核员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"articles","question","sources"}
+            assert all(set(row)=={"article","goal"} for row in packet["articles"])
+            assert not any(token in prompt for token in ("_blocks","verified","prediction","self_check","int alloc(void)"))
+            refs={}
+            for key,source in packet["sources"].items():
+                assert set(source)=={"article","text"}
+                refs[source["article"]]=key
+            if len(refs)==2:
+                assert "联合评估" in prompt
+                return dict(label="partial",reason="两篇都只解释了常量返回。",gap="没有对照外部状态变化。",refs=list(refs.values()))
+            assert "单篇评估" in prompt
+            return dict(label="sufficient",reason="函数体给出了返回依据。",gap="",refs=list(refs.values()))
         if "独立盲读" in prompt and "输出格式遵循以下 JSON Schema" in prompt:
             assert "再次调用会发生变化吗？" in prompt
             assert not any(token in prompt for token in ("int alloc(void)", "仍然得到相同的整数六十四",
@@ -114,6 +129,23 @@ def check(tmp, server):
                 raw=(root/f"published/ch/{target}.json").read_bytes()
                 return dict(action="review_answer",question=0,target=target,quote=quote,
                             snapshot=token(),version="obsolete" if stale else hashlib.sha256(raw).hexdigest())
+            def assess(target):
+                read=json.loads((root/"published/ch/one.json").read_text())["_blocks"]["teaching"]["blind_read"]
+                revision=json.loads((root/"outline.json").read_text())["revision"]
+                versions=[[k,verify(k,"")["version"],"函数返回多少？"] for k in ("two","three") if target in (None,k)]
+                scope=["assessment-v1",revision,"book/ch/one",read,0,target,versions]
+                raw=json.dumps(scope,ensure_ascii=False,separators=(",",":")).encode()
+                return dict(action="assess_answer",model="deepseek-v4-flash",question=0,
+                            target=target,snapshot=hashlib.sha256(raw).hexdigest())
+            before_plan=ledger.read_bytes()
+            assert "刷新" in api(url+"/review",dict(assess("two"),snapshot="old"),True)
+            two=api(url+"/review",assess("two"))
+            assert two["label"]=="sufficient" and two["quotes"][0]["text"]==fixture.ANSWER,two
+            assert "刷新" in api(url+"/review",assess(None),True)
+            assert api(url+"/review",assess("three"))["label"]=="sufficient"
+            joint=api(url+"/review",assess(None))
+            assert joint["label"]=="partial" and joint["gap"] and len(joint["quotes"])==2
+            assert ledger.read_bytes()==before_plan
             proof=verify("two",fixture.ANSWER)
             assert "连续原文" in api(url+"/review",verify("two","这段引文根本不存在。"),True)
             assert "最新有效" in api(url+"/review",verify("two",fixture.ANSWER,True),True)

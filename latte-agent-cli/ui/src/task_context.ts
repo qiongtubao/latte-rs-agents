@@ -27,9 +27,14 @@ type Article = {
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
   suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
 };
+type Assessment = {snapshot:string;result?:{
+  model:string;label:"sufficient"|"partial"|"unsure";reason:string;gap:string;
+  quotes:{id:string;article:number;text:string}[];
+}};
 type ReaderPlan = {
+  sufficient?:number; joint?:Assessment;
   origin:string; index:number; snapshot:string; verified:number; complete:boolean;
-  targets:{key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+  targets:{assessment?:Assessment;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
 };
 type BookContext = {
   reader_plans?:ReaderPlan[];
@@ -204,7 +209,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       const needsRoute=(a:Article)=>a.teaching?.route_snapshot && a.teaching.blind_read?.questions.some(
         (_,i)=>!book?.reader_plans?.some(p=>p.origin===a.key&&p.index===i));
       const pendingRoutes=reads.filter(needsRoute);
-      if(available.length||pendingRoutes.length){
+      const assessable=book.reader_plans?.some(p=>p.targets.some(t=>t.assessment));
+      if(available.length||pendingRoutes.length||assessable){
+        if(assessable)list.append(text("回答评估会发送原问题、目标和已发布正文选段。模型结论与人工核验分开记录。"));
         if(available.length)list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
         if(pendingRoutes.length)list.append(text("分流会向所选模型发送疑问、目录目标、已发布小结及已核验答案。建议不会自动关闭追问。"));
         if(models?.length){
@@ -246,6 +253,33 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           nodes.push(text("「"+q.quote+"」 · "+q.question));
           const plan=book.reader_plans?.find(p=>p.origin===a.key&&p.index===i);
           if(plan){
+            const assess=(item:Assessment,key?:string)=>{
+              const verdict=item.result;
+              const scope=key?"本篇":"联合";
+              if(verdict){
+                const result={sufficient:"回答充分",partial:"覆盖不全",unsure:"无法判断"};
+                const detail=element("details");
+                detail.open=true;
+                detail.append(element("summary",scope+"评估 · "+result[verdict.label]+" · "+verdict.model),text(verdict.reason));
+                if(verdict.gap)detail.append(text("待补充 · "+verdict.gap));
+                const citations=element("details");
+                citations.append(element("summary",`核对原文 · ${verdict.quotes.length} 处`));
+                for(const q of verdict.quotes){
+                  const article=key??plan.targets[q.article-1]?.key;
+                  const title=book?.articles.find(t=>t.key===article)?.title;
+                  citations.append(text(q.id+" · "+(title??article)+" · 「"+q.text+"」"));
+                }
+                if(verdict.quotes.length)detail.append(citations);
+                nodes.push(detail);
+              }
+              const label=key?"评估本篇回答":"联合评估原问题";
+              const run=button(reading===a.key?"请求中…":!models?.length?"加载评估模型":(verdict?"重新":"")+label,()=>{
+                if(!models?.length)void askReader(a);
+                else void editPlan(a,i,item.snapshot,"assess_answer",{model:selected,target:key??null});
+              });
+              run.disabled=!!reading||!!models?.length&&!selected;
+              nodes.push(run,element("br"));
+            };
             const progress={planned:"待写作",pending:"已发布，待核验",invalid:"稿件待复审",verified:"已人工核验",reopened:"稿件已更新，重新核验"};
             nodes.push(element("strong",`承接计划 · 已核验 ${plan.verified} / ${plan.targets.length}${plan.complete?" · 已完成":""}`));
             for(const step of plan.targets){
@@ -253,6 +287,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(!target)continue;
               nodes.push(text(progress[step.status]),link(target),text("本篇范围 · "+step.goal));
               if(step.supplied)nodes.push(text("本版本写作材料已包含该疑问。"));
+              if(step.assessment)assess(step.assessment,step.key);
               if(step.quote)nodes.push(text("已核验原文 · 「"+step.quote+"」"));
               if(step.version){
                 const done=step.status==="verified";
@@ -265,6 +300,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 nodes.push(answer);
               }
             }
+            if(plan.joint){
+              nodes.push(element("hr"),element("strong","联合检查原问题"));
+              assess(plan.joint);
+              if(plan.complete&&plan.joint.result&&plan.joint.result.label!=="sufficient")
+                nodes.push(text("人工核验已完成，联合评估仍有疑问，请核对上述缺口。"));
+            }
+            else if(plan.sufficient!==undefined)nodes.push(text(`单篇评估充分 ${plan.sufficient} / ${plan.targets.length}。全部充分后可联合检查原问题。`));
             const cancel=button("撤销承接计划",()=>{
               if(window.confirm("撤销该问题的承接安排和人工核验记录？已发布文章保持不变。"))
                 void editPlan(a,i,plan.snapshot,"cancel_question");
