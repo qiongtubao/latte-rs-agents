@@ -14,7 +14,7 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Comprehension={
-  repair?:{origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
@@ -22,7 +22,7 @@ type Comprehension={
   result?:{status:UnderstandingLabel;novice:string;teacher:string;question:string;exercise:string;
     learner:{retell:string;response:string;stuck:string};
     rows:{id:string;warning?:string;dispute?:string;goal:string|{term:string;action:string};label:UnderstandingLabel;
-      reason:string;fix:string;quotes:{field:string;text:string}[]}[]};
+      reason:string;fix:string;quotes:{field:string;text:string;related?:string[]}[]}[]};
 };
 type Article = {
   section_review?:SectionReview;
@@ -496,6 +496,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           nodes.push(text("初学者 · "+r.novice+"　教师 · "+r.teacher),text("主问题 · "+r.question),
             text("复述 · "+r.learner.retell),text("练习 · "+r.exercise),text("作答 · "+r.learner.response));
           if(r.learner.stuck)nodes.push(text("读者卡点 · "+r.learner.stuck));
+          const goalName=(id:string)=>{
+            const goal=r.rows.find(c=>c.id===id)?.goal;
+            return typeof goal==="object"?goal.term:id==="exercise"?"练习应用":id==="retell"?"复述理解":id;
+          };
           for(const check of r.rows){
             const detail=element("details");
             detail.open=check.label!=="pass"||!!check.warning||!!check.dispute;
@@ -510,7 +514,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               const quote=element("details");
               quote.append(element("summary","核对原文 · "+(fields[q.field]||"术语解释")),text(q.text));
               if((flagged||check.label!=="pass")&&models?.length){
-                const suggest=button("生成本段修订与新题",()=>void testUnderstanding(a,false,{step:"suggest",item:check.id,field:q.field}));
+                if(q.related?.length)quote.append(text("一并修订 · "+q.related.map(goalName).join("、")));
+                const suggest=button(q.related?.length?"合并修订本段 "+(1+q.related.length)+" 项并生成新题":"生成本段修订与新题",()=>void testUnderstanding(a,false,{step:"suggest",item:check.id,field:q.field}));
                 suggest.disabled=!!reading||!selected;
                 quote.append(suggest);
               }
@@ -522,6 +527,12 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           if(plan){
             const draft=edits.get(exam.snapshot!)||{...plan.edit};
             const passed=plan.trials?.length===2&&plan.trials.every(t=>t.status==="pass");
+            const blockers=plan.trials?.flatMap((t,i)=>{
+              if(t.status==="pass")return [];
+              const issues=t.rows.filter(c=>c.label!=="pass"||c.warning||c.dispute).map(c=>goalName(c.id));
+              const cause=t.learner.stuck.trim()?"读者卡点 · "+t.learner.stuck:issues.join("、");
+              return [(i?"新题":"原题")+"复测未通过 · "+(cause||labels[t.status])];
+            });
             const audit=plan.audit;
             const review=button(audit?"重新审核技术事实差异":"审核技术事实差异",()=>void testUnderstanding(a,false,{step:"audit"}));
             const confirm=button("人工确认并转入修订稿",()=>void testUnderstanding(a,false,{step:"confirm"}));
@@ -530,10 +541,22 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               const dirty=JSON.stringify(draft)!==JSON.stringify(plan!.edit);
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
               confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
-              hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?"原题和新题均通过后方可确认。":!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
+              hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?(blockers?.join("　")||"原题和新题均通过后方可确认。"):!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
             const heading=element("strong","局部修订 · "+(plan.origin?.at||plan.item)+" · "+(fields[plan.field]||plan.field));
             heading.dataset.repair=a.key;nodes.push(heading);
+            if(plan.related?.length){
+              for(const id of [plan.item,...plan.related]){
+                const check=r.rows.find(c=>c.id===id);
+                nodes.push(text("同段修订 · "+goalName(id)+" · "+(check?.fix||check?.reason||"")));
+                if(plan.trials){
+                  nodes.push(text(plan.trials.map((t,i)=>{
+                    const row=t.rows.find(c=>c.id===id);
+                    return (i?"新题":"原题")+" · "+(!row||row.warning||row.dispute?"需核对":labels[row.label]);
+                  }).join("　")));
+                }
+              }
+            }
             if(plan.origin){
               const {code,claim}=plan.origin;
               nodes.push(element("code",code),text("核验依据 · "+claim.finding.reason));

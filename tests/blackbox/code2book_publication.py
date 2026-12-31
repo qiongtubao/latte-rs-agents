@@ -51,8 +51,12 @@ class Editor(fixture.Writer):
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             if packet.get("priority"):
+                assert packet["same_block"] == []
                 assert packet["priority"]["level"] in ("support","core")
                 assert packet["field"]=="example_result" and packet["check"]["at"]=="a.c:1"
+            else:
+                assert [c["id"] for c in packet["same_block"]] == ["exercise"]
+                assert packet["same_block"][0]["fix"] == "说明多次调用如何应用。"
             assert "explanation" in prompt
             return self.server.patch
         if "你是只写过简单程序的初学者" in prompt or "你是独立的理解验收教师" in prompt:
@@ -77,6 +81,7 @@ class Editor(fixture.Writer):
                 return {"bad":"missing fields"}
             checks={k:dict(label="pass",reason="能从固定的返回语句推导结果。",fix="",refs=[self.server.exam_ref]) for k in packet["rubric"]}
             if getattr(self.server,"needs_edit",False):
+                checks["exercise"].update(label="revise",fix="说明多次调用如何应用。")
                 checks["retell"].update(label="revise",fix="解释固定返回值的含义。")
             return checks
         if "你是入门读物的教学编辑" in prompt:
@@ -359,6 +364,9 @@ def check(tmp, server):
         assert "修订依据" in repair("confirm",True)
         assert "问题项" in repair("suggest",True,item="retell",field="recap")
         assert repair("suggest",item="retell",field="explanation")["saved"]
+        grouped=json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert grouped["related"] == ["exercise"]
+        assert any(row["repair"] for row in api(url+"/review",dict(history,snapshot=exam_token())))
         assert "均通过" in repair("confirm",True)
         assert "重复" in repair("retest",True,draft=dict(server.patch,question=bad["exercise"]))
         assert repair("retest",draft=server.patch)["saved"]
@@ -368,6 +376,8 @@ def check(tmp, server):
         frozen=exam_token()
         assert repair("retest",draft=server.patch)["saved"]
         assert server.roles.count("teacher")==server.roles.count("novice")==2
+        prior=api(url+"/review",dict(history,snapshot=exam_token()))
+        assert any(row["retest"] and row["retest"]["trials"][0]["status"]=="revise" for row in prior)
         assert "刷新" in api(url+"/review",dict(exam,action="repair_comprehension",snapshot=frozen,step="confirm"),True)
         assert "技术事实" in repair("confirm",True)
         server.audit="invalid"

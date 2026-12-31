@@ -63,7 +63,8 @@ pub(in crate::code2book) fn history(
         }).collect::<Vec<_>>();
         rows.push(json!({"at":time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
             "same":same,"same_answer":hash(&old.learner)?==hash(&now.learner)?,
-            "novice":old.novice,"teacher":old.teacher,"learner":old.learner,"checks":checks,"repair":old.repair.is_some()}));
+            "novice":old.novice,"teacher":old.teacher,"learner":old.learner,"checks":checks,"repair":old.repair.is_some(),
+            "retest":old.repair.as_ref().and_then(revision::trial_summary)}));
     }
     Ok(Value::Array(rows))
 }

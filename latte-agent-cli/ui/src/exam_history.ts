@@ -4,6 +4,7 @@ type Attempt = {retell:string; response:string; stuck:string};
 type Entry = {
   at:number; same:boolean; same_answer:boolean; novice:string; teacher:string;
   learner:Attempt; repair:boolean;
+  retest?:{field:string;trials:{status:string;stuck:string}[]}|null;
   checks:{id:string; term?:string; label:string; reason:string; dispute?:string; next?:string}[];
 };
 
@@ -34,6 +35,10 @@ export function examHistory(reference:string, snapshot:string, current:Attempt, 
         add(detail,"strong",!row.same?"材料或验收要求已变化，不能按编号比较得分。":
           row.same_answer?"相同材料、相同作答，可核对教师判断。":"相同材料、不同作答，需区分读者表现和教师判断。");
         if(row.repair)add(detail,"p","该报告含局部修订方案。");
+        row.retest?.trials.forEach((trial,index)=>{
+          add(detail,"p",(index?"新题":"原题")+"复测 · "+labels[trial.status]+
+            (trial.stuck?" · 读者卡点 · "+trial.stuck:""));
+        });
         for(const [k,name] of [["retell","复述"],["response","作答"],["stuck","卡点"]] as const){
           if(!row.learner[k]&&!current[k])continue;
           add(detail,"p","旧"+name+" · "+(row.learner[k]||"无"));

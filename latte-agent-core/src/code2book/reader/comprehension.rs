@@ -259,6 +259,7 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
     if let Some(record) = &previous {
         if record.stamp == stamp {
             state["result"] = render(&data, record)?;
+            revision::group_quotes(&mut state["result"]);
             if let Some(plan) = &record.repair {
                 let saved = manuscript::manuscript(cwd, id, ch, key, None)?;
                 let rev = &saved["revision"];

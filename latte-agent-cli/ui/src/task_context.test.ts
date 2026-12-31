@@ -234,7 +234,8 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   const book={book:"b",revision:"abc",planning:[],articles:[article]};
   const result={status:"revise",novice:"reader",teacher:"judge",question:"第一次没找到怎么办？",exercise:"还有机会吗？",
     learner:{retell:"第一次没有取到。",response:"不确定还能不能取。",stuck:"没找到后续判断。"},
-    rows:[{id:"T1",goal:{term:"缓存",action:"introduce"},label:"revise",reason:"缺少再次尝试的说明。",fix:"在第一次失败后补充第二步。",quotes:[{field:"explanation",text:"先从手边取一次。"}]}]};
+    rows:[{id:"T1",goal:{term:"缓存",action:"introduce"},label:"revise",reason:"缺少再次尝试的说明。",fix:"在第一次失败后补充第二步。",quotes:[{field:"explanation",text:"先从手边取一次。",related:["T2"]}]},
+      {id:"T2",goal:{term:"备用位置",action:"introduce"},label:"revise",reason:"缺少具体指代。",fix:"交代备用位置的含义。",quotes:[{field:"explanation",text:"先从手边取一次。",related:["T1"]}]}]};
   request.mockReset().mockResolvedValueOnce(book).mockResolvedValueOnce(["reader","judge"]).mockResolvedValueOnce(result)
     .mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],comprehension:{...exam,result}}}]});
   showTaskContext(root,[root],vi.fn());
@@ -256,12 +257,15 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"check_comprehension",snapshot:"current",model:"reader",teacher:"judge"});
   const edit={replacement:"第一次失败后再查备用位置。",question:"如果备用也没有呢？",answer:"不能从缓存中取到。"};
-  const trial={...result,status:"pass",rows:[]};
-  const repair={item:"T1",field:"explanation",before:"先从手边取一次。",edit,trials:[trial,trial]};
+  const trial={...result,status:"pass",rows:result.rows.map(c=>({...c,label:"pass"}))};
+  const repair={item:"T1",related:["T2"],field:"explanation",before:"先从手边取一次。",edit,trials:[trial,trial]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
     teaching:{points:[],comprehension:{...exam,snapshot:"latest",result,repair}}}]});
-  btn("生成本段修订")!.click();
+  expect(dialog.textContent).toContain("一并修订 · 备用位置");
+  btn("合并修订本段 2 项")!.click();
   await vi.waitFor(()=>expect(btn("审核技术事实差异")?.disabled).toBe(false));
+  expect(dialog.textContent).toContain("同段修订 · 备用位置");
+  expect(dialog.textContent).toContain("原题 · 通过　新题 · 通过");
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
   const audit={passed:true,model:"judge",revision:"abc",rows:[{key:"changes",label:"supported",reason:"再次尝试有源码依据",quotes:[{at:"a.c:3",code:"return retry();"}]}]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
