@@ -82,7 +82,7 @@ pub(in super::super) fn parse(raw: &str, data: &Value) -> Result<Vec<Check>, Str
         .collect()
 }
 
-pub(super) async fn run(
+pub(in super::super) async fn run(
     resolver: &crate::model_resolver::ModelResolver,
     model: &str,
     page: &Value,

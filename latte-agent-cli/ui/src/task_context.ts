@@ -13,7 +13,7 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
   rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
-type Iteration={quote?:string;replacement?:string;proof?:{quote:string};reviewer?:string;route:"plain"|"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
+type Iteration={quote?:string;replacement?:string;proof?:{quote:string};reviewer?:string;basis?:string;previous?:{question:string;answer:{quote:string}}[];route:"aligned"|"plain"|"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
   repair?:{can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
@@ -295,7 +295,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
       const result=await getTransport().request<TeachingPreview|{saved:true}>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
         {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:repair?.step==="source"?claimModel:repair?.step==="audit"?auditor||teacher||selected:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
-      if((repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening")&&result?.saved===false){
+      if((repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening")&&result?.saved===false){
         teachingPreviews.set(exam.snapshot!,result);
         return;
       }
@@ -304,7 +304,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       }
       if(dialog.open)await load();
     }catch(e){
-      if(repair?.step==="resolve_conflict"||(repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"))technicalErrors.set(exam.snapshot!,String(e));
+      if(repair?.step==="resolve_conflict"||(repair?.step==="resolve_teaching"||repair?.step==="rephrase_opening"||repair?.step==="align_opening"))technicalErrors.set(exam.snapshot!,String(e));
       else readingError=String(e);
     }
     finally{
@@ -592,6 +592,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const findings=report?[...terms,report.checks.focus]:[];
             const localFlag=findings.some(f=>f.label!=="pass");
             const flagged=localFlag||!!report?.answers?.some(c=>c.answer.label!=="pass");
+            const align=button(reading===a.key?"正在复核…":"按目录主问题重写开场",
+              ()=>void testUnderstanding(a,false,{step:"align_opening",auditor:auditor||teacher||selected}));
             const plain=button(reading===a.key?"正在复核…":"用白话改写开场并复测",
               ()=>void testUnderstanding(a,false,{step:"rephrase_opening",auditor:auditor||teacher||selected}));
             const teach=button(reading===a.key?"正在复核…":plan.opening_late?"精简开场并复测一次":"按试读意见修订并复测一次",
@@ -610,7 +612,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               improve.disabled=!!reading||dirty||!selected||plan!.existing;
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
               check.disabled=!!reading||dirty||!selected;
-              plain.disabled=teach.disabled=!!reading||dirty||!selected||!!plan!.warning;
+              align.disabled=plain.disabled=teach.disabled=!!reading||dirty||!selected||!!plan!.warning;
               confirm.disabled=!!(flagged&&!acknowledge.checked)||!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
               hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?(blockers?.join("　")||"原题和新题均通过后方可确认。"):!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":flagged&&!acknowledge.checked?"教学试读有待核对项，请修改后复测或人工核对意见。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
@@ -618,10 +620,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             heading.dataset.repair=a.key;nodes.push(heading);
             const decision=iterationAdvice.get(exam.snapshot!)||plan.iteration;
             if(decision){
-              const actions={plain:"白话开场已通过原意核对、技术复审、两题复测和独立试读",teaching:"教学修订已通过技术复审、两题复测和独立试读",technical:"技术修订已通过复审与两题复测",local:"本篇补充",bridge:"后文承接",reread:"建议重读，保留原稿",manual:"请人工核对，保留原稿"};
+              const actions={aligned:"主问题开场已通过正文核对、技术复审、两题复测和独立试读",plain:"白话开场已通过原意核对、技术复审、两题复测和独立试读",teaching:"教学修订已通过技术复审、两题复测和独立试读",technical:"技术修订已通过复审与两题复测",local:"本篇补充",bridge:"后文承接",reread:"建议重读，保留原稿",manual:"请人工核对，保留原稿"};
               nodes.push(text(actions[decision.route]+" · "+decision.model+" · "+decision.reason));
+              if(decision.route==="aligned"){
+                nodes.push(text("目录主问题 · "+decision.basis),text("正文依据 · "+decision.proof?.quote));
+                for(const check of decision.previous??[])nodes.push(text("原开场 · "+check.question),text("正文仍有回答 · "+check.answer.quote));
+              }
               if(decision.route==="plain"&&decision.proof)nodes.push(text("原意核对 · "+decision.reviewer+" · 正文依据 · "+decision.proof.quote));
-              if(decision.route==="plain"||decision.route==="technical"||decision.route==="teaching"){
+              if(decision.route==="aligned"||decision.route==="plain"||decision.route==="technical"||decision.route==="teaching"){
                 nodes.push(text("修改前 · "+decision.quote),text("修改后 · "+decision.replacement));
               }
               const target=decision.target&&book?.articles.find(row=>row.key===decision.target);
@@ -700,7 +706,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               }
             }
             if(plan.can_rephrase&&!plan.existing&&models?.length&&passed&&audit?.passed){
-              nodes.push(plain,text("用动作替代代码名。核对原意和正文依据，再做技术复审、两题复测和独立试读。全部通过才替换候选，仍需人工确认。"));
+              nodes.push(align,text("开场偏题时，改问目录主问题。另行核对正文能否回答原开场，保留原题和新题。"));
+              nodes.push(plain,text("保留原开场的意思，用动作替代代码名。核对原意和正文依据，再做技术复审、两题复测和独立试读。全部通过才替换候选，仍需人工确认。"));
             }
             const preview=teachingPreviews.get(exam.snapshot!);
             if(preview){

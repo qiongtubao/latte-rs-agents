@@ -1202,11 +1202,7 @@ impl Batch {
                 }
                 facts["reading_goal"] = json!(reader::goal(&calculation_steps::diagram::brief(m)));
                 if call_diagram::entry_lesson(m) {
-                    if let Some((callee, value, callback)) = local_facts::forwarded_callback(m) {
-                        facts["opening_focus"] = json!(format!(
-                            "开场聚焦一个疑问，例如看到 &{callback} 是否意味着执行了它。区分两处调用。调用者把 {value} 传给 {}，是 {} 将 &{callback} 传给 {callee}。小结直接回答开场。", m.symbol, m.symbol
-                        ));
-                    }
+                    facts["opening_focus"] = json!(self.goals.opening);
                 }
                 if callback::continuation::decision::chart(m).is_some() {
                     facts["opening_focus"] = json!("围绕示例问一个问题。超限时先由 || 短路跳过判空，再执行提前返回。不要把这两步写成互斥选择。不要提写作批次、审核或生成过程。");

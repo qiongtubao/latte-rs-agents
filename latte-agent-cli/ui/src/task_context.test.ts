@@ -281,9 +281,10 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
     {action:"repair_comprehension",step:"suggest",snapshot:"current",model:"reader",teacher:"judge",item:"T1",field:"explanation"});
   request.mockResolvedValueOnce({saved:false,preview:"第一处没找到，还会去哪里找？",issues:[
     {kind:"payoff",quote:"哪里找",reason:"正文缺少位置。",question:"下一处在哪？"}]});
-  btn("用白话改写开场并复测")!.click();
+  expect(btn("用白话改写开场并复测")?.disabled).toBe(false);
+  btn("按目录主问题重写开场")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
-  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"rephrase_opening",snapshot:"audited",teacher:"judge",model:"reader"});
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
   expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   const pedagogy={model:"reader",answers:[{question:"没找到后还会再查吗？",
     answer:{label:"pass",field:"explanation",quote:"第一次失败后再查备用位置。",reason:"后文说明了如何再次查找。"}}],checks:{

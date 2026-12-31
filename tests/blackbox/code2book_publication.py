@@ -520,6 +520,7 @@ def check(tmp, server):
         assert repair("audit")["saved"]
         assert server.audit=="supported"
         assert "开场" in repair("rephrase_opening",True)
+        assert "开场" in repair("align_opening",True)
         assert repair("pedagogy")["saved"]
         assert "教学试读" in repair("confirm",True)
         previous_review=exam_token()

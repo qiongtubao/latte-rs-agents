@@ -450,15 +450,15 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
-        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" => {
+        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening" => {
             if input.state["repair"]["existing"] == true {
                 return Err("已有人工稿，请手动合并".into());
             }
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             verify(&plan)?;
             let (evidence, roles) = facts::packet_with_roles(cwd,id,ch,key,&plan)?;
-            if step == "rephrase_opening" {
-                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan).await?;
+            if matches!(step, "rephrase_opening" | "align_opening") {
+                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan, step == "align_opening").await?;
             } else {
                 conflict::propose(
                     resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
@@ -516,7 +516,7 @@ pub(in crate::code2book) async fn repair(
         &input.data,
         &plan,
     )?;
-    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching" | "rephrase_opening");
+    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening");
     if auto_repair {
         let packet = facts::packet(cwd, id, ch, key, &plan)?;
         let audit = facts::run(resolver, auditor.unwrap_or(teacher), &packet).await?;
@@ -536,7 +536,7 @@ pub(in crate::code2book) async fn repair(
         }
         plan.trials = Some([a, b]);
     }
-    if matches!(step, "resolve_teaching" | "rephrase_opening") {
+    if matches!(step, "resolve_teaching" | "rephrase_opening" | "align_opening") {
         plan.pedagogy = Some(
             pedagogy::run(resolver, model, &input.data, &plan).await?,
         );
@@ -565,7 +565,7 @@ pub(in crate::code2book) async fn repair(
             report.repair.as_ref().ok_or("缺少修订稿")?,
         )?;
     }
-    if matches!(step, "resolve_teaching" | "rephrase_opening") {
+    if matches!(step, "resolve_teaching" | "rephrase_opening" | "align_opening") {
         let candidate = report.repair.as_ref().ok_or("缺少教学修订")?;
         let review = candidate.pedagogy.as_ref().ok_or("缺少复读报告")?;
         if review.flagged() {

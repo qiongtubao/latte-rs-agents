@@ -514,7 +514,7 @@ fn opening_error(m: &Material, d: &Draft) -> Option<String> {
         let ambiguous = compact.contains(&format!("{}(", m.symbol))
             && ["时传入", "时传入的"].iter().any(|prefix| compact.contains(&format!("){prefix}&{callback}")));
         if trailing_answer || ambiguous {
-            return Some(format!("只保留一个问句，把答案留给正文。分清调用者传给 {} 的参数和它交给 {callee} 的地址。可写「{} 把 &{callback} 传给 {callee} 时，{callback} 就执行了吗？」", m.symbol, m.symbol));
+            return Some(format!("只保留一个问句，把答案留给正文。分清调用者传给 {} 的参数和它交给 {callee} 的地址。围绕目录主问题，从一次请求的转交和返回提问。", m.symbol));
         }
     }
     let parts = d.introduction.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
