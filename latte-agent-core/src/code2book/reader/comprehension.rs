@@ -63,11 +63,12 @@ fn material(row: &Value, draft: &Value) -> Result<Value, String> {
             sections.insert(format!("term{}", i + 1), format!("{term} · {s}"));
         }
     }
+    let prompt = teaching::reader_question(row);
     let question = ready["result"]["question"]
         .as_str()
-        .or_else(|| row["question"].as_str())
+        .or_else(|| prompt.as_str())
         .ok_or("缺少主问题")?;
-    let mut rubric = json!({"retell":row["question"],"exercise":draft["self_check"]});
+    let mut rubric = json!({"retell":prompt,"exercise":draft["self_check"]});
     for (i, item) in ready["result"]["items"]
         .as_array()
         .into_iter()
@@ -440,6 +441,13 @@ use revision::{Repair, patch, receipt};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_question_does_not_disclose_the_outline_answer(){
+        let row=json!({"title":"条件","question":"何时返回？隐藏答案。","teaching":{"scope":{"question":"何时返回？"}}});
+        let data=material(&row,&json!({"explanation":"讲解","self_check":"练习","answer":"参考"})).unwrap();
+        assert_eq!(data["page"]["question"],"何时返回？");
+        assert!(!data.to_string().contains("隐藏答案"));
+    }
     fn sample() -> (Value, Report) {
         let row = json!({"title":"条件","question":"何时返回？","teaching":{"readiness":{"result":{"question":"什么时候停下来？","items":[{"term":"逻辑与","action":"introduce","reason":"私有提示"}]}}}});
         let draft = json!({"self_check":"一项真就够吗？","answer":"参考答案不可见","_blocks":{"private":"隐藏"},"explanation":"两项都为真才返回。"});

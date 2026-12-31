@@ -1,6 +1,8 @@
 //! A lesson has one reader outcome. Examples and source-specific checks
 //! support that outcome. Scheduling alone never authorizes a prior claim.
 use super::*;
+mod scope;
+pub(super) use scope::analyze as writing_scope;
 
 fn target(a: &Article) -> &str {
     a.reader
@@ -41,24 +43,36 @@ pub(super) fn plan(a: &Article) -> Value {
             );
         }
     }
-    json!({"question":a.question,"source":a.source,"prerequisites":prerequisites,"points":checks})
+    let mut plan = json!({"question":a.question,"source":a.source,"prerequisites":prerequisites,"points":checks});
+    if let Some(scope) = writing_scope(a) {
+        plan["points"][0]["test"] = scope["main"].clone();
+        plan["scope"] = scope;
+    }
+    plan
 }
 
 // Store the derived projection with the outline in the same atomic write.
 // Always derive it again on read, including for books created before this field.
 pub(super) fn snapshot(book: &Book) -> Result<String, String> {
     let mut data = json!(book);
-    data["teaching_plan"] = json!(outline_articles(&book.outline)
-        .map(|a| (&a.key, plan(a)))
-        .collect::<BTreeMap<_, _>>());
+    data["teaching_plan"] = json!(
+        outline_articles(&book.outline)
+            .map(|a| (&a.key, plan(a)))
+            .collect::<BTreeMap<_, _>>()
+    );
     encode(&data)
 }
 
 pub(super) fn handoff(a: &Article, payload: &mut Value) {
     let mut lesson = plan(a);
+    if let Some(question) = lesson.pointer("/scope/question").cloned() {
+        lesson["question"] = question;
+    }
     // Keep preceding lesson material out of local example and body passes.
     lesson.as_object_mut().unwrap().remove("prerequisites");
-    lesson["guide"]=json!("本篇只教一个判断。用示例和正文说明判断依据，小结回答主问题。计划不是源码证据，未验证的前提不要当成结论，编号不写进正文。");
+    lesson["guide"] = json!(
+        "本篇只教一个判断。用示例和正文说明判断依据，小结回答主问题。计划不是源码证据，未验证的前提不要当成结论，编号不写进正文。"
+    );
     payload["teaching_plan"] = lesson;
     if let Some(upstream) = payload["article_contract"]["upstream"].as_object_mut() {
         let ids = upstream
@@ -114,8 +128,9 @@ pub(super) fn record(payload: &Value, draft: &Draft, blocks: &mut Value) {
     }
     blocks["teaching"] = json!({"points":points,"supplied":supplied});
     if let Some(inventory) = plan.get("source_inventory") {
-        blocks["teaching"]["inventory_mentions"] = source_inventory::mentions(inventory,&text);
-        blocks["teaching"]["inventory_hash"] = json!(publication::sha256(inventory.to_string().as_bytes()));
+        blocks["teaching"]["inventory_mentions"] = source_inventory::mentions(inventory, &text);
+        blocks["teaching"]["inventory_hash"] =
+            json!(publication::sha256(inventory.to_string().as_bytes()));
     }
     if let Some(items) = plan.get("reader_terms") {
         blocks["teaching"]["reader_terms"] = items.clone();
@@ -123,6 +138,15 @@ pub(super) fn record(payload: &Value, draft: &Draft, blocks: &mut Value) {
     if let Some(incoming) = plan.get("reader_handoff") {
         blocks["teaching"]["reader_handoff"] = incoming.clone();
     }
+}
+
+pub(super) fn reader_question(row: &Value) -> &Value {
+    // Splitting the writer's checks alone must not change the reader input
+    // or invalidate a prior assessment just by removing the legacy prefix.
+    let original = row["question"].as_str().unwrap_or_default();
+    row.pointer("/teaching/scope/question")
+        .filter(|q| q.is_string() && original.strip_prefix("本篇问答：") != q.as_str())
+        .unwrap_or(&row["question"])
 }
 
 pub(super) fn view(a: &Article, receipt: Option<&Value>) -> Value {

@@ -25,6 +25,7 @@ type Comprehension={
 type Article = {
   knowledge?:Record<string,KnowledgePoint>|null;
   teaching?:{
+    scope?:{main:string;question:string;checks:string[];reasons:string[]};
     points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
     supplied?:Record<string,{point:string}>;
@@ -775,6 +776,23 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       if(lessons.length && !query.value.trim()){
         const checks=lessons.reduce((n,a)=>n+a.teaching!.points.filter(p=>p.field!=="recap").length,0);
         list.append(text(lessons.length+" 篇主目标 · "+checks+" 项验证 · "+points.length+" 条差异审核记录"));
+      }
+      const flagged=lessons.filter(a=>a.teaching?.scope);
+      if(flagged.length){
+        list.append(text("写作前检查 · "+flagged.length+" 篇建议梳理主问题。分步用于同一篇的写作，不改变看板依赖。"));
+        for(const a of flagged){
+          const scope=a.teaching!.scope!;
+          const detail=element("details");
+          detail.append(element("summary",a.title+" · "+scope.reasons.join(" · ")),link(a),
+            text("写作主线 · "+scope.main));
+          for(const [index,check] of scope.checks.entries()){
+            if(check!==scope.main||scope.checks.length>1)detail.append(text("分步核对 "+(index+1)+" · "+check));
+          }
+          const original=element("details");
+          original.append(element("summary","查看原始目录问题"),text(a.question));
+          detail.append(original);
+          list.append(detail);
+        }
       }
       for(const a of lessons){
         const plan=a.teaching!;

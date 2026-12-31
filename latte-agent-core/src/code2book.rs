@@ -7732,7 +7732,10 @@ pub(crate) async fn execute(
                     }
                 }
                 let mut risks = Vec::new();
-                if article.question.matches(['？', '?']).count() > 1 {
+                if let Some(scope) = teaching::writing_scope(article) {
+                    entry["writing_scope"] = scope;
+                    risks.push("核对写作主线和分步建议，移出题目中的答案，保留必要条件。独立问题才拆篇，同一判断的对照留在本篇");
+                } else if article.question.matches(['？', '?']).count() > 1 {
                     risks.push("含多个问题，核对是否需要拆成独立文章");
                 }
                 if kind != "definition" && kind != "body_range" {

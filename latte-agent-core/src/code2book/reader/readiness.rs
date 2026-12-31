@@ -70,11 +70,11 @@ fn packet(view: &Value, i: usize) -> Value {
         .map(|a| {
             (
                 a["key"].as_str().unwrap(),
-                json!({"title":a["title"],"goal":a["question"]}),
+                json!({"title":a["title"],"goal":teaching::reader_question(a)}),
             )
         })
         .collect::<BTreeMap<_, _>>();
-    json!({"title":row["title"],"goal":row["question"],"prior":prior,"pending":pending,"later":later})
+    json!({"title":row["title"],"goal":teaching::reader_question(row),"prior":prior,"pending":pending,"later":later})
 }
 
 fn mentions(row: &Value, term: &str) -> bool {
@@ -284,6 +284,25 @@ pub(in crate::code2book) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keeps_editorial_answers_out_of_current_and_later_questions(){
+        let mut view=book();
+        view["articles"][3]["question"]=json!("何时返回？隐藏答案。");
+        view["articles"][3]["teaching"]["scope"]=json!({"question":"何时返回？"});
+
+        for index in [1,3] {
+            let data=packet(&view,index).to_string();
+            assert!(data.contains("何时返回？") && !data.contains("隐藏答案"));
+        }
+    }
+    #[test]
+    fn writer_only_steps_do_not_expire_reader_snapshots(){
+        let mut view=book();
+        view["articles"][3]["question"]=json!("本篇问答：何时返回；否则做什么？");
+        let before=packet(&view,1);
+        view["articles"][3]["teaching"]["scope"]=json!({"question":"何时返回；否则做什么？"});
+        assert_eq!(before,packet(&view,1));
+    }
     fn book() -> Value {
         json!({"revision":"r1","articles":[
             {"key":"a","reference":"book/ch/a","title":"基础","summary":{"terms":{"缓存":"保存上次结果的地方"},"recap":"提到阈值"}},
