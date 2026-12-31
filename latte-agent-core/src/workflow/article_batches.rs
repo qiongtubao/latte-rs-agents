@@ -217,6 +217,9 @@ impl Writing {
     // Distinguish an intentional partial checkpoint from a legacy complete
     // batch that fails a newer validator. Never reinterpret the latter.
     fn receipt_digest(mut digest: Vec<u8>, next: &Batch, raw: &str) -> Vec<u8> {
+        if next.has_section_receipt() {
+            digest.extend(nested_input_digest("article-section-v1", raw));
+        }
         if next.retrying_notes() {
             digest.extend(nested_input_digest("article-partial-notes-v1", raw));
         }
@@ -230,7 +233,9 @@ impl Writing {
         speaker: &str,
     ) -> String {
         let instruction = self.batch.instruction();
-        let prompt = if let Some(body) = self.batch.callback_body() {
+        let prompt = if let Some(task) = self.batch.section_prompt() {
+            task
+        } else if let Some(body) = self.batch.callback_body() {
             body
         } else if self.batch.notes_only() || self.batch.framing_only() || self.batch.writing_point() {
             instruction
@@ -244,6 +249,7 @@ impl Writing {
                 _ => vars.get(key).map(String::as_str),
             })
         };
+        let prompt = self.batch.join_sections(prompt);
         self.digest = nested_input_digest(&prompt, speaker);
         self.digest.extend_from_slice(&self.binding);
         prompt
@@ -308,6 +314,67 @@ task = "材料 {{material}} 批次 {{article_batch}}"
 
     fn notes(lines: impl IntoIterator<Item = usize>) -> String {
         json!({"notes":lines.into_iter().map(|line|json!({"line":line,"text":"释放当前对象"})).collect::<Vec<_>>()}).to_string()
+    }
+
+    #[test]
+    fn section_receipts_bind_quotes_and_resume_only_pending_checks() {
+        let wf = workflow();
+        let step = &wf.steps[0];
+        let mut vars = vars(2);
+        let mut payload: serde_json::Value = serde_json::from_str(&vars["material"]).unwrap();
+        payload["teaching_plan"] =
+            json!({"scope":{"checks":["如何释放？","否则何时释放？"],"ranges":[[40,40],[41,41]]}});
+        vars.insert("material".into(), payload.to_string());
+        let start = |saved: &[BatchReceipt]| Writing::start(step, &vars, "writer", saved).unwrap();
+        let (mut state, _) = start(&[]);
+        let mut saved = Vec::new();
+        let text = "验证当前返回值与源码是否一致";
+        let example = json!({"example_input":text,"example_result":text,"example_reason":text});
+        let first = json!({"step":1,"line":40,"quote":"free(x);","condition":"第一次调用时","explanation":"释放当前对象。"});
+        for raw in [notes([40, 41]), example.to_string(), first.to_string()] {
+            let Progress::Continue(_, receipt, _) = state.advance(&raw, step, &vars, "writer").unwrap()
+            else {
+                panic!()
+            };
+            saved.push(receipt);
+        }
+        let (mut resumed, prompt) = start(&saved);
+        assert!(prompt.contains("篇内分步写作 2/2") && !prompt.contains("释放当前对象。"));
+        assert_eq!(resumed.index, 3);
+        let mut bad = first.clone();
+        bad["step"] = json!(2);
+        assert!(
+            resumed
+                .advance(&bad.to_string(), step, &vars, "writer")
+                .err()
+                .unwrap()
+                .contains("range")
+        );
+        bad["line"] = json!(41);
+        assert!(
+            resumed
+                .advance(&bad.to_string(), step, &vars, "writer")
+                .err()
+                .unwrap()
+                .contains("相同")
+        );
+        assert_eq!(resumed.index, 3);
+        bad["explanation"] = json!("另一路径也释放对象。");
+        let Progress::Continue(_, receipt, joined) = resumed
+            .advance(&bad.to_string(), step, &vars, "writer")
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            joined.contains("篇内合稿")
+                && joined.contains("释放当前对象。")
+                && joined.contains("另一路径也释放对象。")
+        );
+        saved.push(receipt);
+        assert_eq!(start(&saved).1, joined);
+        saved[2].response = saved[2].response.replace("释放当前对象", "改变本段措辞");
+        assert_eq!(start(&saved).0.index, 2);
     }
 
     #[test]

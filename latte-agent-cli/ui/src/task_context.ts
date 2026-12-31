@@ -785,6 +785,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           const detail=element("details");
           detail.append(element("summary",a.title+" · "+scope.reasons.join(" · ")),link(a),
             text("写作主线 · "+scope.main));
+          if(scope.checks.length>=2&&scope.checks.length<=4){
+            detail.append(text("首次写作计划 · "+scope.checks.length+" 段分别起草，逐段核对源码引文后合稿。已通过的分步可在中断后恢复。"));
+          }else if(scope.checks.length>4){
+            detail.append(text("核对项超过 4 个，本篇按整篇起草。建议先复核目录范围。"));
+          }
           for(const [index,check] of scope.checks.entries()){
             if(check!==scope.main||scope.checks.length>1)detail.append(text("分步核对 "+(index+1)+" · "+check));
           }

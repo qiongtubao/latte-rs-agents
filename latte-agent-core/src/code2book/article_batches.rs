@@ -96,6 +96,7 @@ mod refresh;
 pub(super) use refresh::RetiredLines;
 mod windows;
 mod point_writing;
+mod sections;
 
 const NOTE_BATCH: usize = 8;
 
@@ -431,6 +432,7 @@ pub(crate) struct Batch {
     notes: BTreeMap<usize, String>,
     note_retry: BTreeMap<usize, String>,
     arguments: Option<point_writing::Arguments>,
+    sections: Vec<sections::Section>,
     example: Option<Example>,
     teaching_plan: Option<Value>,
     reading_memory: Option<Value>,
@@ -910,6 +912,7 @@ impl Batch {
             notes,
             note_retry: BTreeMap::new(),
             arguments: None,
+            sections: Vec::new(),
             example: None,
             teaching_plan: payload.get("teaching_plan").cloned(),
             reading_memory: payload.get("_reading_memory").cloned(),
@@ -1364,6 +1367,7 @@ impl Batch {
             let final_draft = callback::classify(&self.material, draft, &self.questions, raw)?;
             return Ok(Output::Complete(compact(&final_draft)?));
         }
+        if let Some(result) = self.take_section(raw) { return result; }
         let mut questions = self.questions.clone();
         let cleaned;
         let raw = if self.collecting() && raw.contains("reader_questions") {

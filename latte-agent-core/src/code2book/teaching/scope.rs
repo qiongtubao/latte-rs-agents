@@ -11,6 +11,7 @@ fn asks(s: &str) -> bool {
         "能否",
         "为什么",
         "什么",
+        "多少",
         "会不会",
         "吗",
         "怎样",
@@ -109,6 +110,7 @@ pub(in crate::code2book) fn analyze(a: &Article) -> Option<Value> {
         .first()
         .cloned()
         .unwrap_or_else(|| question.clone());
+    let mut citations = Vec::new();
     if checkpoints.len() == 1 {
         static RANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"([0-9]+)\s*[-–—至]\s*([0-9]+)\s*行").unwrap()
@@ -135,6 +137,7 @@ pub(in crate::code2book) fn analyze(a: &Article) -> Option<Value> {
                 main = "哪些检查会执行，执行时又凭什么判断它们能通过？".into();
                 question = PAIR.replace(&question, "前后两组断言").into_owned();
             }
+            citations = ranges.clone();
             checkpoints = ranges
                 .into_iter()
                 .map(|(lo, hi)| {
@@ -153,7 +156,9 @@ pub(in crate::code2book) fn analyze(a: &Article) -> Option<Value> {
     if let Some(reader) = &a.reader {
         main = reader.goal.clone();
     }
-    Some(json!({"main":main,"question":question,"checks":checkpoints,"reasons":reasons}))
+    Some(
+        json!({"main":main,"question":question,"checks":checkpoints,"reasons":reasons,"ranges":citations}),
+    )
 }
 
 #[cfg(test)]
@@ -190,6 +195,13 @@ mod tests {
     fn keeps_shared_conditions_and_distinct_questions() {
         assert!(scope("若 x 为真；否则走哪条分支？").is_none());
         assert!(scope("x ? a : b 返回什么？").is_none());
+        assert_eq!(
+            scope("函数返回多少；再次调用时返回结果是否变化？").unwrap()["checks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             scope("假设未初始化。如何返回？答案：直接返回。").unwrap()["question"],
             "假设未初始化。如何返回？"

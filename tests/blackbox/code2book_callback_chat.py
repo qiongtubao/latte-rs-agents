@@ -137,6 +137,17 @@ class Writer(BaseHTTPRequestHandler):
                 advice.append(dict(target="introduction", quote="调用 alloc() 时会得到多少",
                                    evidence_ids=[], suggestion="提问时明确谁收到返回值。"))
             return dict(summary="函数返回值是多少？", findings=[], advisories=advice)
+        if "篇内分步写作" in prompt:
+            assert self.server.sections and page == "one"
+            step = 1 if "篇内分步写作 1/2" in prompt else 2
+            assert ("返回结果是否变化" in prompt) == (step == 2)
+            assert "调用者拿到常量六十四" not in prompt
+            self.server.section_calls.append(step)
+            quote = "int alloc(void) { return 64; }"
+            if step == 2 and self.server.section_calls.count(2) == 1:
+                quote = "return 0;"
+            return dict(step=step,line=1,quote=quote,condition="调用这个无参函数时",
+                        explanation="调用者拿到常量六十四。" if step == 1 else "再次执行仍返回同一个常量。")
         if "逐行解释固定版本" in prompt:
             assert "段落目标" not in prompt
             result = dict(notes=[dict(line=1, text="直接返回整数常量六十四")])
@@ -176,6 +187,8 @@ class Writer(BaseHTTPRequestHandler):
                 assert ("初学者术语提示" in prompt)==(page=="two")
                 assert "先修测试私有理由" not in prompt
             self.server.handoffs.add(page)
+        if page == "one" and getattr(self.server, "sections", False):
+            assert "篇内合稿" in prompt and "调用者拿到常量六十四" in prompt and "再次执行仍返回同一个常量" in prompt
         assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
@@ -237,6 +250,9 @@ def run(tmp, server):
         articles.append(dict(key=key, title="读懂返回值" + key, question="函数返回多少？",
                              after=deps, write_after=deps,
                              source=dict(path="a.c", symbol="alloc", start=1, end=1)))
+    if getattr(server, "sections", False):
+        server.section_calls = []
+        articles[0]["question"] = "函数返回多少；再次调用时返回结果是否变化？"
     chapter = dict(key="ch", title="入口", goal="验证返回值", articles=articles)
     part = dict(title="函数", goal="理解调用", chapters=[chapter])
     book = dict(schema_version=1, revision=git("rev-parse", "HEAD"), format="both",
@@ -264,6 +280,8 @@ def run(tmp, server):
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
         record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
         assert len(record["inventory_hash"])==64
+        if page == "one" and getattr(server, "sections", False):
+            assert server.section_calls == [1,2,2], server.section_calls
         read=record["blind_read"]
         if page=="one" and getattr(server,"reader_plan",False):
             # Seed a confirmed assignment before either target has been written.
@@ -428,7 +446,9 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser()
         parser.add_argument("--memory", choices=("enabled", "empty", "absent", "broken"), default="enabled")
         parser.add_argument("--reader-plan",action="store_true")
+        parser.add_argument("--sections",action="store_true")
         args=parser.parse_args()
+        server.sections=args.sections
         server.memory=args.memory
         server.reader_plan=args.reader_plan
         threading.Thread(target=server.serve_forever, daemon=True).start()

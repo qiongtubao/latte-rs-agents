@@ -17834,6 +17834,7 @@ async fn run_workflow_serial(
                         dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
                     } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
+                        if let Some(label) = batch.section_label() { dispatch.unit_label = Some(label); }
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
                         dispatch.article_binding = Some(repair.binding());
