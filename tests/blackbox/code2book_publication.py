@@ -101,17 +101,37 @@ class Editor(fixture.Writer):
             source=next(k for k,v in packet["lines"].items() if "return 64" in v)
             checks={k:dict(label="supported",reason="函数直接返回常量六十四，没有附加条件。",refs=[source])
                     for k in ("changes","omissions","premise","answer")}
+            if self.server.audit=="partial":
+                self.server.audit="complete_partial"
+                checks["changes"]["label"]="conflict"
+                del checks["premise"]
+                checks["answer"]=[checks["answer"]]
+                return checks
+            if self.server.audit=="complete_partial":
+                assert "本次只提交 premise、answer" in prompt
+                self.server.audit="supported"
+                return {k:checks[k] for k in ("premise","answer")}
+            if self.server.audit=="overwrite":
+                self.server.audit="overwrite_retry"
+                checks["changes"]["label"]="conflict"
+                del checks["answer"]
+                return checks
+            if self.server.audit=="overwrite_retry":
+                return checks
             if self.server.audit=="retry":
                 self.server.audit="correct_array"
                 checks["changes"]=[checks["changes"]]
                 return checks
             if self.server.audit=="correct_array":
-                assert "changes 必须是单个对象" in prompt
+                assert "changes 必须是单个对象" in prompt and "本次只提交 changes" in prompt
                 self.server.audit="supported"
+                return {"changes":checks["changes"]}
             if self.server.audit=="body":
                 checks["omissions"]["label"]="conflict"
                 if "前次校验失败" in prompt:
+                    assert "本次只提交 omissions" in prompt
                     checks["omissions"]["basis"]=dict(kind="premise",quote="返回语句")
+                    return {"omissions":checks["omissions"]}
                 else:
                     checks["omissions"]["basis"]=dict(kind="removed",quote="不存在的原句")
                 return checks
@@ -499,6 +519,13 @@ def check(tmp, server):
             assert repair("audit")["saved"]
             assert "技术事实" in repair("confirm",True)
             assert "人工核对" in repair("resolve_conflict",True)
+        server.audit="overwrite"
+        prior_token=exam_token()
+        assert "范围" in repair("audit",True)
+        assert exam_token()==prior_token
+        server.audit="partial"
+        assert repair("audit")["saved"] and server.audit=="supported"
+        assert "技术事实" in repair("confirm",True)
         server.audit="body"
         assert repair("audit")["saved"]
         server.fixed=dict(server.patch,replacement=server.patch["replacement"].replace("返回语句","这个函数的返回语句"))
