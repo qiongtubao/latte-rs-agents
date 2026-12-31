@@ -2,22 +2,31 @@
 
 Latte 通过同级仓库 latte-rs-agent-mem 的 Rust API 读写记忆。Chat、UI 和工作流共用工具管理器。无需另起 MCP 服务。默认不开启，按需调用，不会自动保存整段对话或每轮拼接历史记录。
 
+## 查找配置
+
+默认先读当前工作目录下的 `.latte/memory.toml`，找不到、无法读取或 TOML 解析失败时再读全局配置。全局目录使用模型配置同一规则，优先使用 `$LATTE_HOME/memory.toml`，未设置 LATTE_HOME 时使用 `~/.latte/memory.toml`。不向上遍历父目录，也不合并多份配置。Git 仓库根目录仅用于划分记忆空间。
+
+- 没有配置时不启动记忆引擎。空文件、仅含注释、空的 [backend] 或 type = "off" 表示明确关闭，即使有全局配置也不会继续查找。
+- 兼容原有 LATTE_AGENT_MEMORY_CONFIG。非空时只读它指定的绝对路径；恢复默认查找时取消该环境变量。
+- 选定后端后，如果缺少凭据或服务不可用，不会把同一批内容改发给其他后端。普通 Chat、UI 和书稿流程仍可运行。主动调用记忆工具时会报告不可用或读写错误。
+- 启用前请核对项目配置。QMD 能指定本地程序，HTTP 配置能指定远程地址与鉴权环境变量。查看陌生项目时，可将 LATTE_AGENT_MEMORY_CONFIG 指向自己控制的空文件。
+
 ## 本机启用
 
-第一次使用时在受信任的个人配置目录新建 memory.toml。以下命令使用 SQLite，不覆盖已有配置。
+下面的示例创建全局 SQLite 配置，已有配置会保留。项目需要独立配置时，可以在当前目录的 .latte/memory.toml 写入同样的 TOML 格式，数据库路径使用绝对路径。
 
 ```sh
-export LATTE_AGENT_MEMORY_CONFIG="$HOME/.config/latte/memory.toml"
-mkdir -p "$HOME/.config/latte"
-if [ ! -e "$LATTE_AGENT_MEMORY_CONFIG" ]; then
+memory_dir="${LATTE_HOME:-$HOME/.latte}"
+mkdir -p "$memory_dir"
+if [ ! -e "$memory_dir/memory.toml" ]; then
     (umask 077
-     printf '[backend]\ntype = "sqlite"\npath = "%s"\n' "$HOME/.config/latte/agent.sqlite" > "$LATTE_AGENT_MEMORY_CONFIG")
+     printf '[backend]\ntype = "sqlite"\npath = "%s"\n' "$memory_dir/agent.sqlite" > "$memory_dir/memory.toml")
 fi
 export LATTE_AGENT_MEMORY_WRITE=1
 latte-agent chat
 ```
 
-UI 用同一环境启动 latte-agent ui。修改配置或权限后重启对应进程。取消 LATTE_AGENT_MEMORY_WRITE 后通用记忆只读。取消 LATTE_AGENT_MEMORY_CONFIG 或把后端设为 off 可关闭集成。路径必须为绝对路径。不要加载陌生项目提供的配置，QMD 配置能指定本地程序，HTTP 配置能指定远程地址与鉴权环境变量。
+UI 用同一环境启动 latte-agent ui。修改配置或权限后重启对应进程。取消 LATTE_AGENT_MEMORY_WRITE 后通用记忆只读。配置文件中的路径不会自动展开 ~ 或环境变量。
 
 ## 验证跨会话读取
 
@@ -41,7 +50,7 @@ status 显示当前 runner 的工具权限，检索或写入时才会验证后�
 Codex、oh-my-pi、deepseek-harness 启动 latte-memory 时，用与 Latte 相同的配置路径、Git 主工作区根目录和 agent 命名空间。非 Git 项目使用当前工作目录。MCP 客户端写权限由自己的 --write 参数控制。
 
 ```sh
-latte-memory "$LATTE_AGENT_MEMORY_CONFIG" /absolute/project/root agent
+latte-memory "$memory_dir/memory.toml" /absolute/project/root agent
 ```
 
 [code2book 衔接审核](code2book-teaching.md#可选的学习衔接记忆)使用独立的书稿空间，通用对话不会混入书稿证据。显式的 `/book-read <id> index` 是独立的手动索引操作，不受通用 memory_retain 写入开关控制。

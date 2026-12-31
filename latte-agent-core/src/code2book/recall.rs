@@ -71,12 +71,22 @@ pub(super) async fn lookup(
         Ok(None) => return Ok((vec![], json!({"status":"local"}))),
         Err(e) => return Ok((vec![], json!({"status":"fallback","error":e.to_string()}))),
     };
+    Ok(search(&memory, saved, a).await)
+}
+
+async fn search(memory: &Memory, saved: &Book, a: &Article) -> (Vec<Hit>, Value) {
     let search = if memory.provider == "qmd" {
         qmd_phrase(&saved.outline, a).unwrap_or_else(|| query(a))
     } else {
         query(a)
     };
-    Ok(match memory.recall(&search, 12).await {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        memory.recall(&search, 12),
+    )
+    .await
+    .unwrap_or(Err(Error::Timeout));
+    match result {
         Ok(hits) => {
             let meta = json!({"status":"ok","provider":memory.provider,"hits":hits.len()});
             (hits, meta)
@@ -85,20 +95,22 @@ pub(super) async fn lookup(
             vec![],
             json!({"status":"fallback","provider":memory.provider,"error":e.to_string()}),
         ),
-    })
+    }
 }
 
 fn automatic() -> bool {
     std::env::var("LATTE_BOOK_MEMORY_AUTO").as_deref() == Ok("1")
-        && std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").is_some()
 }
 
 // Serialize memory refreshes separately. Take a consistent snapshot under
 // the publication lock, but never hold that lock over backend I/O.
-async fn sync(project: &Path, book: &str, force: bool) -> Result<Value, String> {
+async fn sync(cwd: &Path, project: &Path, book: &str, force: bool) -> Result<Value, String> {
     if !key(book) {
         return Err("无效的大纲 ID".into());
     }
+    let Some(config) = crate::project_memory::load(cwd).map_err(|e| e.to_string())? else {
+        return Ok(json!({"receipt":"disabled","changed":0}));
+    };
     let path = format!(".latte/code2book/{book}/memory.json");
     let lock = output_target(project, &format!(".latte/code2book/{book}/memory.lock"))?;
     let _sync = latte_doc_core::lock_async(&lock, latte_doc_core::DEFAULT_WAIT, || false)
@@ -124,21 +136,15 @@ async fn sync(project: &Path, book: &str, force: bool) -> Result<Value, String> 
         if saved.schema_version != SCHEMA {
             return Err("不支持的大纲版本".into());
         }
-        let Some(memory) = configured(project, book, &saved).map_err(|e| e.to_string())? else {
-            if force {
-                return Err("请先设置 LATTE_AGENT_MEMORY_CONFIG 并启用记忆后端".into());
-            }
-            return Ok(json!({"receipt":"disabled"}));
-        };
+        let scope = namespace(book, &saved).map_err(|e| e.to_string())?;
+        let memory = crate::project_memory::open(config, project, &scope)
+            .map_err(|e| e.to_string())?
+            .ok_or("记忆后端未配置")?;
         let records = lessons(project, book, &saved.outline, None, false)
             .into_iter()
             .map(|(_, r)| r)
             .collect::<Vec<_>>();
-        (
-            namespace(book, &saved).map_err(|e| e.to_string())?,
-            memory,
-            records,
-        )
+        (scope, memory, records)
     };
     let mut checkpoint = if force {
         Default::default()
@@ -161,13 +167,13 @@ async fn sync(project: &Path, book: &str, force: bool) -> Result<Value, String> 
     )
 }
 
-pub(super) async fn after_commit(project: &Path, book: &str) -> String {
+pub(super) async fn after_commit(cwd: &Path, project: &Path, book: &str) -> String {
     if !automatic() {
         return String::new();
     }
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        sync(project, book, false),
+        sync(cwd, project, book, false),
     )
     .await;
     match result {
@@ -195,7 +201,7 @@ pub async fn sync_memory(cwd: &Path, book: &str, force: bool) -> Result<Value, S
     if !key(book) || board_context::open(&project, &book_store(book))?.is_none() {
         return Err("无效或不存在的大纲".into());
     }
-    sync(&project, book, force).await
+    sync(cwd, &project, book, force).await
 }
 
 pub async fn index_memory(cwd: &Path, book: &str) -> Result<Value, String> {
@@ -206,7 +212,7 @@ pub async fn preview_memory(cwd: &Path, book: &str, article: &str) -> Result<Val
     let project = crate::task_worktree::TaskWorktree::resolve_repo_root(cwd)
         .unwrap_or_else(|_| cwd.to_owned());
     let saved = snapshot(&project, book)?;
-    let (hits, meta) = lookup(&project, book, &saved, article).await?;
+    let (hits, meta) = lookup(cwd, book, &saved, article).await?;
     let a = outline_articles(&saved.outline)
         .find(|a| a.key == article)
         .ok_or("原提案没有该篇目")?;
@@ -333,6 +339,7 @@ fn hint(r: &Record) -> Value {
 }
 
 pub(super) async fn writing(
+    cwd: &Path,
     project: &Path,
     book: &str,
     saved: &Book,
@@ -342,17 +349,12 @@ pub(super) async fn writing(
         return None;
     }
     let current = outline_articles(&saved.outline).find(|r| r.key == article)?;
+    let memory = configured(cwd, book, saved).ok()??;
     let mut rows = candidates(project, book, &saved.outline, current);
     if rows.is_empty() {
         return None;
     }
-    let (hits, meta) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        lookup(project, book, saved, article),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let (hits, meta) = search(&memory, saved, current).await;
     if meta["status"] != "ok" {
         return None;
     }

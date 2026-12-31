@@ -17,11 +17,13 @@ from code2book_editor_chat import Editor, ROOT, call_chat, fixture
 def run(tmp, server):
     home, cwd, models = fixture(tmp, server)
     binary = ROOT / "target/debug/latte-agent"
-    cfg = tmp / "memory.toml"
+    cfg = cwd / ".latte/memory.toml"
+    cfg.parent.mkdir(exist_ok=True)
     db = tmp / "db.sqlite"
     cfg.write_text(f'[backend]\ntype="sqlite"\npath="{db}"\n')
-    env = dict(os.environ, LATTE_HOME=str(home), LATTE_AGENT_MEMORY_CONFIG=str(cfg),
+    env = dict(os.environ, LATTE_HOME=str(home),
                LATTE_BOOK_MEMORY_AUTO="1", NO_PROXY="localhost,127.0.0.1")
+    env.pop("LATTE_AGENT_MEMORY_CONFIG", None)
     (tmp / "static").mkdir()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -78,9 +80,21 @@ def run(tmp, server):
 
     assert sync()["changed"] == 0
     before = state.read_bytes()
+    lock = state.with_suffix(".lock")
+    lock.unlink()
+    (home / "memory.toml").write_text(cfg.read_text())
+    cfg.write_text("# opt out for this project\n")
+    assert sync()["receipt"] == "disabled"
+    assert not lock.exists() and state.read_bytes() == before
+    preview = call_chat(binary, cwd, models, env, f"/book-read {book} recall lesson-2")
+    assert '"status":"local"' in preview
+    cfg.unlink()
+    assert sync()["changed"] == 0
     cfg.write_text(f'[backend]\ntype="sqlite"\npath="{tmp}/missing/file"\n')
     call_chat(binary, cwd, models, env, f"/book-read {book} sync", expect_failure=True)
     assert state.read_bytes() == before
+    preview = call_chat(binary, cwd, models, env, f"/book-read {book} recall lesson-2")
+    assert '"status":"fallback"' in preview
     cfg.write_text(f'[backend]\ntype="sqlite"\npath="{tmp}/other.sqlite"\n')
     assert sync()["changed"] == 3
     with sqlite3.connect(db) as store:

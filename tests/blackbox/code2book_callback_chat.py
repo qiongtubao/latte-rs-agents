@@ -1,4 +1,5 @@
 """Run after cargo build -p latte-agent-cli. No remote model or user book required."""
+import argparse
 import hashlib
 import json
 import os
@@ -139,7 +140,9 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL, PARKED]  # repeated question
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
-            if page == "three" and not self.server.choice:
+            if self.server.memory != "enabled":
+                assert "earlier_lessons" not in prompt
+            elif page == "three" and not self.server.choice:
                 assert "earlier_lessons" in prompt and "读懂返回值one" in prompt, prompt
                 self.server.bridges += 1
             assert "段落目标 · 开场" in prompt and "小结：" in prompt
@@ -212,11 +215,15 @@ def run(tmp, server):
     book = dict(schema_version=1, revision=git("rev-parse", "HEAD"), format="both",
                 review_sources={}, outline=dict(title="返回值", promise="阅读返回值", parts=[part]))
     (dest / "outline.json").write_text(json.dumps(book, ensure_ascii=False))
-    memory = tmp / "memory.toml"
+    memory = cwd / ".latte/memory.toml"
     db = tmp / "memory.sqlite"
-    memory.write_text(f'[backend]\ntype="sqlite"\npath="{db}"\n')
-    env = dict(os.environ, LATTE_HOME=str(home), LATTE_AGENT_MEMORY_CONFIG=str(memory),
-               LATTE_BOOK_MEMORY_AUTO="1")
+    if server.memory == "broken":
+        db = tmp / "absent/memory.sqlite"
+    if server.memory != "absent":
+        memory.write_text("" if server.memory == "empty" else
+                          f'[backend]\ntype="sqlite"\npath="{db}"\n')
+    env = dict(os.environ, LATTE_HOME=str(home), LATTE_BOOK_MEMORY_AUTO="1")
+    env.pop("LATTE_AGENT_MEMORY_CONFIG", None)
     server.bridges = 0
     server.attempts = server.triage = 0
     server.readers = []
@@ -227,15 +234,20 @@ def run(tmp, server):
         server.page = page
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
-    assert server.bridges == 1
-    with sqlite3.connect(db) as store:
-        records = dict(store.execute("SELECT id,body FROM memories"))
-    assert set(records) == set(keys)
-    assert all(ANSWER in body and "已核验" in body for body in records.values())
-    state = dest / "memory.json"
-    before = state.stat().st_mtime_ns
-    result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, "/book-read book sync")
-    assert '"receipt":"unchanged"' in result and state.stat().st_mtime_ns == before
+    if server.memory == "enabled":
+        assert server.bridges == 1
+        with sqlite3.connect(db) as store:
+            records = dict(store.execute("SELECT id,body FROM memories"))
+        assert set(records) == set(keys)
+        assert all(ANSWER in body and "已核验" in body for body in records.values())
+        state = dest / "memory.json"
+        before = state.stat().st_mtime_ns
+        result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, "/book-read book sync")
+        assert '"receipt":"unchanged"' in result and state.stat().st_mtime_ns == before
+    else:
+        assert not db.exists() and not (dest / "memory.json").exists()
+        if server.memory != "broken":
+            assert not (dest / "memory.lock").exists()
     assert server.attempts == server.triage == 2
     assert server.readers == ["one", "two", "two", "three"]
     assert server.repaired == 1
@@ -334,6 +346,9 @@ def run(tmp, server):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Writer) as server:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--memory", choices=("enabled", "empty", "absent", "broken"), default="enabled")
+        server.memory = parser.parse_args().memory
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), server)

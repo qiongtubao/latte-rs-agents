@@ -7835,7 +7835,7 @@ pub(crate) async fn execute(
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
             drop(_guard);
-            let memory = recall::after_commit(cwd, wf_id).await;
+            let memory = recall::after_commit(&ctx.cwd, cwd, wf_id).await;
             let next = book
                 .source_scope
                 .as_ref()
@@ -7892,7 +7892,7 @@ pub(crate) async fn execute(
                 let result = publication::history::execute(cwd, &book, &reference, request, workflow)?;
                 drop(_guard);
                 if restore {
-                    let memory = recall::after_commit(cwd, id).await;
+                    let memory = recall::after_commit(&ctx.cwd, cwd, id).await;
                     if !memory.is_empty() {
                         return Ok(format!("{result}\n{memory}"));
                     }
@@ -7933,7 +7933,7 @@ pub(crate) async fn execute(
                 payload["_article_base"] = json!(publication::article_base(cwd, id, chapter, article)?);
                 drop(_guard);
                 if polish_base.is_none() && workflow.name == ARTICLE_WORKFLOW {
-                    if let Some(rows) = recall::writing(cwd, id, &book, article).await {
+                    if let Some(rows) = recall::writing(&ctx.cwd, cwd, id, &book, article).await {
                         payload["_reading_memory"] = rows;
                     }
                 }
@@ -8049,7 +8049,7 @@ pub(crate) async fn execute(
             let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             drop(_guard);
-            let memory = recall::after_commit(cwd, id).await;
+            let memory = recall::after_commit(&ctx.cwd, cwd, id).await;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n{memory}已发布《{}》· [{md_path}]({md_path}){comparison}{advice}",
                 material.title

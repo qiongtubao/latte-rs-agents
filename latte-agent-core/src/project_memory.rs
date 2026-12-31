@@ -13,18 +13,78 @@ use std::{path::Path, sync::Arc};
 const RECALL: &str = "memory_recall";
 const RETAIN: &str = "memory_retain";
 
+// Configuration is scoped to the caller's working directory. Storage keys
+// still use the canonical repository root, shared by linked worktrees.
+fn read_config(path: &Path) -> Result<Option<Config>, Error> {
+    let meta = std::fs::metadata(path).map_err(|_| Error::Config)?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err(Error::Config);
+    }
+    let raw = std::fs::read_to_string(path).map_err(|_| Error::Config)?;
+    let table = toml::from_str::<toml::Table>(&raw).map_err(|_| Error::Config)?;
+    if table.is_empty()
+        || table
+            .get("backend")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|b| b.is_empty())
+    {
+        return Ok(None);
+    }
+    let config: Config = toml::Value::Table(table)
+        .try_into()
+        .map_err(|_| Error::Config)?;
+    Ok((!matches!(config.backend, latte_agent_mem::Backend::Off)).then_some(config))
+}
+
+fn discover(cwd: &Path, global: Option<&Path>) -> Result<Option<Config>, Error> {
+    let local = cwd.join(".latte/memory.toml");
+    let mut invalid = false;
+    for path in std::iter::once(local).chain(global.map(|root| root.join("memory.toml"))) {
+        match path.try_exists() {
+            Ok(false) => continue,
+            Ok(true) => {
+                if let Ok(config) = read_config(&path) {
+                    // Empty and explicitly disabled files shadow the global file.
+                    return Ok(config);
+                }
+            }
+            Err(_) => {}
+        }
+        tracing::warn!(path = %path.display(), "skipping unreadable or invalid memory configuration");
+        invalid = true;
+    }
+    if invalid {
+        Err(Error::Config)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn load(cwd: &Path) -> Result<Option<Config>, Error> {
+    if let Some(path) = std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").filter(|p| !p.is_empty()) {
+        let path = Path::new(&path);
+        if !path.is_absolute() {
+            return Err(Error::Config);
+        }
+        return read_config(path);
+    }
+    discover(
+        cwd,
+        crate::global_config::GlobalConfig::global_dir().as_deref(),
+    )
+}
+
 pub(crate) fn configured(
     cwd: &Path,
     namespace: impl FnOnce() -> Result<String, Error>,
 ) -> Result<Option<Memory>, Error> {
-    let Some(path) = std::env::var_os("LATTE_AGENT_MEMORY_CONFIG") else {
+    let Some(config) = load(cwd)? else {
         return Ok(None);
     };
-    let config = Config::load(Path::new(&path))?;
     open(config, cwd, &namespace()?)
 }
 
-fn open(config: Config, cwd: &Path, namespace: &str) -> Result<Option<Memory>, Error> {
+pub(crate) fn open(config: Config, cwd: &Path, namespace: &str) -> Result<Option<Memory>, Error> {
     let root = TaskWorktree::resolve_repo_root(cwd).unwrap_or_else(|_| cwd.to_owned());
     let root = root.canonicalize().map_err(|_| Error::Config)?;
     config.open(root.to_str().ok_or(Error::Config)?, namespace)
@@ -35,7 +95,9 @@ fn writable() -> bool {
 }
 
 pub(crate) fn grants(role: &str, tools: &mut Vec<String>) {
-    if role == "manager" && std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").is_some() {
+    // These are permissions only. register() resolves the actual runner's
+    // cwd and attaches nothing when there is no active configuration.
+    if role == "manager" {
         for name in [RECALL, RETAIN] {
             if (name == RECALL || writable()) && !tools.iter().any(|t| t == name) {
                 tools.push(name.to_owned());
@@ -173,7 +235,7 @@ pub(crate) async fn command(
         _ => return Err("用法 /memory status | recall <关键词> | retain <ID> <事实>".into()),
     };
     let tm = tm.filter(|tm| tm.has(name)).ok_or_else(|| {
-        format!("{name} 未启用。检查 LATTE_AGENT_MEMORY_CONFIG、角色权限及只读模式。写入还需 LATTE_AGENT_MEMORY_WRITE=1")
+        format!("{name} 未启用。检查 .latte/memory.toml、角色权限及只读模式。写入还需 LATTE_AGENT_MEMORY_WRITE=1")
     })?;
     tm.execute(name, input, None)
         .await

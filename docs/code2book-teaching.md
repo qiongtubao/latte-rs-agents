@@ -234,7 +234,7 @@ type = "sqlite"
 path = "/home/me/.config/latte/books.sqlite"
 ```
 
-启动 Chat 或 UI 服务的进程需设置 LATTE_AGENT_MEMORY_CONFIG，值为受信任配置的绝对路径。不要指向不受信任的项目文件。启用 HTTP 后端后，衔接试读和召回预览会把当前标题、问题与学习目标发给服务。其他审核角色不检索记忆。
+Chat 和 UI 共用[记忆配置加载规则](project-memory.md#查找配置)。默认先查当前目录的 `.latte/memory.toml`，再查全局 `$LATTE_HOME/memory.toml` 或 `~/.latte/memory.toml`。项目文件为空时直接关闭，无需配置环境变量。启用 HTTP 后端后，衔接试读和召回预览会把当前标题、问题与学习目标发给服务。其他审核角色不检索记忆。
 
 在 Chat 里用实际大纲 ID 和篇目 key 替换以下占位符。
 
@@ -253,7 +253,7 @@ path = "/home/me/.config/latte/books.sqlite"
 
 ### 自动更新与写作衔接
 
-在设置 LATTE_AGENT_MEMORY_CONFIG 的同一进程环境中额外设置以下变量并重新启动 Chat 或 UI。默认关闭。此开关独立于通用对话的 LATTE_AGENT_MEMORY_WRITE，开启后即允许书稿向指定后端写入。
+已有有效记忆配置时，设置以下变量并重新启动 Chat 或 UI。未配置时即使打开此开关也会跳过同步，不创建记忆锁或检查点。默认关闭。此开关独立于通用对话的 LATTE_AGENT_MEMORY_WRITE，开启后即允许书稿向指定后端写入。
 
 ```sh
 export LATTE_BOOK_MEMORY_AUTO=1

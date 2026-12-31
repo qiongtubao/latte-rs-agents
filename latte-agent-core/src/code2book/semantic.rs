@@ -299,7 +299,7 @@ pub async fn focused_trial(
         .unwrap_or_else(|_| cwd.to_owned());
     let saved = snapshot(&project, book)?;
     let (hits, memory) = if focus == "bridge" {
-        super::recall::lookup(&project, book, &saved, article).await?
+        super::recall::lookup(cwd, book, &saved, article).await?
     } else {
         (vec![], Value::Null)
     };

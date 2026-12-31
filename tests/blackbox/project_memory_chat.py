@@ -147,9 +147,9 @@ tools = ["read"]
             return next(json.loads(l) for l in out.splitlines() if l.startswith("{"))
 
         assert not chat("status")["recall"]
-        path = tmp / "memory.toml"
+        path = home / ".latte/memory.toml"
+        path.parent.mkdir(exist_ok=True)
         path.write_text(f'[backend]\ntype="sqlite"\npath="{tmp / "memory.db"}"\n')
-        env["LATTE_AGENT_MEMORY_CONFIG"] = str(path)
         assert chat("status") == dict(namespace="agent", recall=True, retain=False)
         call_chat(binary, repo, models, env, "/memory retain x forbidden", expect_failure=True)
         env["LATTE_AGENT_MEMORY_WRITE"] = "1"
@@ -158,7 +158,23 @@ tools = ["read"]
         assert chat("recall 缓存")["hits"][0]["text"] == "先解释 缓存命中"
         assert chat("recall 缓存", other)["hits"] == []
         assert chat("recall forbidden")["hits"] == []
-        print("PASS project memory: disabled, readonly, persist, project isolation")
+        local = repo / ".latte/memory.toml"
+        local.parent.mkdir(exist_ok=True)
+        for disabled in ("", "  # disabled \n", "[backend]\n", '[backend]\ntype="off"'):
+            local.write_text(disabled)
+            assert not chat("status")["recall"]
+        local.write_text("invalid TOML")
+        assert chat("recall 缓存")["hits"][0]["id"] == "rule"
+        local.write_text(f'[backend]\ntype="sqlite"\npath="{tmp / "local.db"}"\n')
+        assert chat("recall 缓存")["hits"] == []
+        assert chat("recall 缓存", nested)["hits"][0]["id"] == "rule"
+        env["LATTE_AGENT_MEMORY_CONFIG"] = str(path)
+        assert chat("recall 缓存")["hits"][0]["id"] == "rule"
+        del env["LATTE_AGENT_MEMORY_CONFIG"]
+        local.unlink()
+        del env["LATTE_HOME"]
+        assert chat("recall 缓存")["hits"][0]["id"] == "rule"
+        print("PASS project memory: cwd/global/override, empty/off, readonly, persist, project isolation")
         if args.mcp:
             check_mcp(args.mcp, path, repo, chat)
         if args.ui:
