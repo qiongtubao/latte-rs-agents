@@ -98,7 +98,10 @@ class Writer(BaseHTTPRequestHandler):
                             quote="直接返回固定的整数六十四")
             self.server.readers.append(page)
             if page == "two":
-                return dict(transfer=transfer, prediction="再次调用也返回六十四", reason="从固定数值推出", questions=[])
+                questions=[] if self.server.repaired else [
+                    dict(quote="直接返回固定的整数六十四",question="数值固定吗？"),
+                    dict(quote=BAD_CLAIM,question="为什么再次调用就改变了？")]
+                return dict(transfer=transfer, prediction="再次调用也返回六十四", reason="从固定数值推出", questions=questions)
             return dict(transfer=transfer, prediction="再次调用也返回六十四", reason="函数体直接返回固定数值",
                         questions=[dict(quote="直接返回整数六十四", question="结果依赖外部状态吗？"),
                                    dict(quote="原文没有的句子", question="虚构的疑问会传递吗？")])
@@ -109,6 +112,11 @@ class Writer(BaseHTTPRequestHandler):
             assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
             assert "虚构的疑问" not in prompt
             if page == "two" and not self.server.repaired:
+                if "盲读定点复核" not in prompt:
+                    self.server.missed += 1
+                    return dict(summary="函数返回值是多少？", findings=[], advisories=[])
+                self.server.challenged += 1
+                assert "示例推演" in prompt and "数值固定吗？" in prompt
                 text = prompt.replace(chr(92) + '"', '"')
                 code = re.search(r'"(@[0-9a-f]+)"\s*:\s*"code:L1"', text)
                 assert code and BAD_CLAIM in prompt, text[-1500:]
@@ -232,6 +240,7 @@ def run(tmp, server):
     server.readers = []
     server.choice = None
     server.comparisons = server.reviews = 0
+    server.missed = server.challenged = 0
     server.repaired = 0
     for page in keys:
         server.page = page
@@ -264,6 +273,7 @@ def run(tmp, server):
         if server.memory != "broken":
             assert not (dest / "memory.lock").exists()
     assert server.attempts == server.triage == 2
+    assert server.missed == server.challenged == 1, (server.missed, server.challenged)
     assert server.readers == ["one", "two", "two", "three"]
     assert server.repaired == 1
     repaired = json.loads((dest / "published/ch/two.json").read_text())

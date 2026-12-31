@@ -407,3 +407,68 @@ mod tests {
         assert!(!report.contains("臆造问题") && !report.contains("REJECT"));
     }
 }
+
+// Only a confirmed reviewer finding may authorize a rewrite. A grounded
+// reading problem can request one second look at an otherwise passing draft.
+pub(crate) fn challenge(material: &str, draft: &str, attempt: &str) -> Option<String> {
+    let page = page(material, draft).ok()?;
+    let read = report(&page, attempt)?;
+    focus(&page, &read)
+}
+
+fn focus(page: &Value, read: &Value) -> Option<String> {
+    if read["diagram_check"]["status"] == "mismatch" {
+        return Some("读图路径与图中箭头不一致，核对正文是否把分支写成顺序，或遗漏必要前提".into());
+    }
+    let transfer = &read["transfer_check"];
+    if transfer["status"] == "mismatch" {
+        return Some(format!("迁移判断与可推断范围冲突，核对是否把必要条件当作充分条件。引文段落 {}", transfer["paragraphs"]));
+    }
+    let questions = read["questions"].as_array()?;
+    let [a, b] = questions.as_slice() else { return None };
+    if a["question"] == b["question"] || a["paragraphs"] != b["paragraphs"] {
+        return None;
+    }
+    let [field] = a["paragraphs"].as_array()?.as_slice() else { return None };
+    let id = field.as_str()?;
+    // Require two unambiguous, non-overlapping anchors. Never interpolate
+    // model-generated questions or terms into the instruction.
+    let text = page["paragraphs"][id].as_str()?;
+    let span = |q: &Value| {
+        let quote = q["quote"].as_str()?.trim();
+        if quote.chars().filter(|c| c.is_alphanumeric()).count() < 4 {return None}
+        let start = text.find(quote)?;
+        (text.rfind(quote)? == start).then_some(start..start+quote.len())
+    };
+    let (x, y) = (span(a)?, span(b)?);
+    if x.start < y.end && y.start < x.end {return None}
+    let label = match id {
+        "introduction" => "开场",
+        "explanation" => "正文讲解",
+        "example_input" => "示例输入",
+        "example_reason" => "示例推演",
+        "self_check" => "自测问题",
+        _ if id.starts_with("terms.") => "术语解释",
+        _ => return None,
+    };
+    Some(format!("{label}中两处不同原文引发追问，核对两句话的前提、因果与结果能否同时成立"))
+}
+
+#[test]
+fn blind_challenge_requires_grounded_signals_on_the_same_page() {
+    let page = json!({"paragraphs":{"explanation":"函数返回固定值。再次调用结果改变。","introduction":"调用会怎样？"}});
+    let mut result=json!({"prediction":"改变","reason":"前后不一致","questions":[
+        {"quote":"函数返回固定值","question":"能改变吗？"},
+        {"quote":"再次调用结果改变","question":"何时变化？"}]});
+    let check=|v:&Value|focus(&page,&report(&page,&v.to_string()).unwrap());
+    assert!(check(&result).unwrap().contains("正文讲解"));
+    for quote in ["函数返回固定值","返回固定值","不存在的引文","调用会怎样"] {
+        result["questions"][1]["quote"]=json!(quote);
+        assert!(check(&result).is_none());
+    }
+    assert!(focus(&page,&json!({"diagram_check":{"status":"mismatch"}})).is_some());
+    assert!(focus(&page,&json!({"transfer_check":{"status":"mismatch","paragraphs":["explanation"]}})).is_some());
+    for status in ["incomplete","unverified_quote","consistent","review_needed"] {
+        assert!(focus(&page,&json!({"transfer_check":{"status":status}})).is_none());
+    }
+}

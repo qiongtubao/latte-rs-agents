@@ -17717,6 +17717,7 @@ async fn run_workflow_serial(
                 } else {
                     full_prompt.clone()
                 };
+                let mut blind_rechecked = false;
                 let mut local_pending = framing_review.is_some();
                 let mut attempt: u32 = 0;
                 let clock = Arc::new(SpeakerClock::default());
@@ -18907,6 +18908,22 @@ async fn run_workflow_serial(
                             }
                         }
                         let rejected = parse_verdict_field(&response, "VERDICT", &["REJECT"]).is_ok();
+                        // A reader may misunderstand a correct article. Check the same
+                        // snapshot once more without granting any new editing scope.
+                        if !blind_rechecked && attempt == 0 && step.max_retries > 0
+                            && dispute_index == 0 && framing_review.is_none()
+                            && finding_evidence.track_disputes && reader_note.is_some()
+                            && parse_verdict_field(&response, "VERDICT", &["PASS"]).is_ok()
+                        {
+                            if let Some(reason) = article_review::blind_challenge(&step_vars) {
+                                blind_rechecked = true;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: format!("盲读定点复核 · {reason}"),
+                                });
+                                prompt = format!("{full_prompt}\n盲读定点复核 · {reason}。仅复核这次盲读暴露的问题。读者误解本身不能证明文章有错。用原文和固定源码检验，排除误读后允许通过。只有证实事实矛盾或缺少必要推导时，按原格式定位最小待修字段。");
+                                continue;
+                            }
+                        }
                         // An out-of-scope claim is not a malformed verdict.
                         // Require a fresh decision on the full evidence before
                         // permitting any edit to a previously accepted field.

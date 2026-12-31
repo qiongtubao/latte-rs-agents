@@ -45,6 +45,14 @@ pub(super) fn reader_context(
     Ok((!reports.is_empty()).then(|| format!("\n{}", reports.join("\n"))))
 }
 
+pub(super) fn blind_challenge(vars: &HashMap<String, String>) -> Option<String> {
+    crate::code2book::reader::challenge(
+        vars.get("material")?,
+        vars.get("article_draft")?,
+        vars.get("reader_attempt")?,
+    )
+}
+
 pub(super) fn binding(
     topic: &str,
     step: &str,
