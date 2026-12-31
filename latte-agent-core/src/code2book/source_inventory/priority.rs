@@ -75,7 +75,7 @@ pub(in crate::code2book) fn assign(
             )
         } else if matches!(
             kind,
-            "传参与返回" | "直接返回" | "回调返回" | "返回" | "判断"
+            "传参与返回" | "直接返回" | "回调返回" | "返回" | "判断" | "跳转"
         ) {
             ("core", "决定本段的分支或返回结果。", None)
         } else if named_write

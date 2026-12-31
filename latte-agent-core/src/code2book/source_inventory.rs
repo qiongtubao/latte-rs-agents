@@ -87,6 +87,11 @@ impl List {
                     )
                 })
             }
+            "goto_statement" if n.child_by_field_name("label").is_some() => Some((
+                "跳转",
+                n,
+                "执行到此处才跳到指定标签。这里只证明跳转目标，标签后的处理需另查源码。",
+            )),
             "return_statement" if !known.contains(&(line, "返回")) => {
                 Some(("返回", n, "只有执行到这条语句，才按此处的表达式返回。"))
             }
@@ -122,7 +127,7 @@ impl List {
             let start = node.start_position().row + 1;
             if start >= src.start && node.end_position().row < src.end && !node.has_error() {
                 let mut detail = note.to_owned();
-                if matches!(kind, "写入" | "返回" | "调用") {
+                if matches!(kind, "写入" | "返回" | "调用" | "跳转") {
                     let mut child = node;
                     while let Some(parent) = child.parent() {
                         if parent.kind() == "if_statement" {
@@ -391,6 +396,20 @@ mod tests {
             list.walk(child, &src, &code, &BTreeSet::new());
         }
         list
+    }
+
+    #[test]
+    fn guarded_goto_proves_a_destination_without_claiming_its_outcome() {
+        let raw = "int pick(int x) {\n if (bad(x)) {\n  goto label_oom;\n }\n return 0;\nlabel_oom: return -1;\n}";
+        let all = rows(raw, 2, 4);
+        let jump = all.iter().find(|r| r["kind"] == "跳转").unwrap();
+        assert_eq!(jump["code"], "goto label_oom;");
+        let note = jump["note"].as_str().unwrap();
+        assert!(note.contains("第 2 行判断成立") && note.contains("另查源码"));
+        assert!(!all.iter().any(|r| r["kind"] == "返回"));
+        let isolated = rows(raw, 3, 3);
+        assert_eq!(isolated[0]["id"], jump["id"]);
+        assert!(!isolated[0]["note"].as_str().unwrap().contains("第 2 行"));
     }
 
     #[test]
