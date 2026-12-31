@@ -288,10 +288,15 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
   const whole={saved:false,preview:"请求怎样返回？",body_before:"旧讲解。",lead:"整段候选讲解。",
     blueprint:{goal:"请求怎样返回？",scene:"一次请求",reader:"基础编程",misconception:"误以为一定成功",
-      questions:["请求交给谁？","返回给谁？"],later:"缓存清理",earlier:[{key:"lesson-1",recap:"前文提过一次请求"}]},issues:[]};
+      questions:["请求交给谁？","返回给谁？"],later:"缓存清理",earlier:[{key:"lesson-1",recap:"前文提过一次请求",bridge:{
+        transfer:{path:"a.c",line:4,code:"return send(n, &slow);"},
+        receive:{path:"b.h",line:6,code:"send(int n, int (*fn)(int))"},
+        invoke:{path:"b.h",line:12,code:"return fn(n);"}}}]},issues:[]};
   request.mockResolvedValueOnce(whole);
   btn("按教学设计重写整段")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("教学设计与问题链 · 2 步"));
+  expect(dialog.textContent).toContain("调用并返回 · b.h 第 12 行");
+  expect(dialog.textContent).toContain("return send(n, &slow);");
   expect(dialog.textContent).toContain("前文提过一次请求");
   expect(dialog.textContent).not.toContain("选择关联原句");
   const wholeBox=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value===whole.lead)!;

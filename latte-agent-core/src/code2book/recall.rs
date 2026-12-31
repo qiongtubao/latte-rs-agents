@@ -1,6 +1,7 @@
 //! Read only earlier lessons in this book. Do not mix in other projects,
 //! global chat history, unreviewed manual drafts or future learning goals.
 use super::*;
+mod bridge;
 use crate::project_memory::ProjectMemory;
 use latte_agent_mem::{AgentMemory, Error, Hit, Memory, Record};
 
@@ -225,7 +226,13 @@ pub async fn preview_memory(cwd: &Path, book: &str, article: &str) -> Result<Val
         .collect();
     let enabled = lifecycle::enabled(&project, ARTICLE_WORKFLOW, None);
     let writing = if enabled && meta["status"] == "ok" {
-        rank_writing(candidates(&project, book, &saved.outline, a), a, &hits)
+        rank_writing(
+            &project,
+            &saved,
+            candidates(&project, book, &saved.outline, a),
+            a,
+            &hits,
+        )
     } else {
         None
     };
@@ -488,7 +495,7 @@ pub(super) async fn writing(
     if meta["status"] != "ok" {
         return None;
     }
-    rank_writing(rows, current, &hits)
+    rank_writing(project, saved, rows, current, &hits)
 }
 
 // Two overlapping letter pairs in unrelated identifiers (malloc / alloc)
@@ -511,7 +518,13 @@ fn shares_topic(query: &str, prior: &str) -> bool {
         .any(|w| prior.contains(&w.iter().collect::<String>()))
 }
 
-fn rank_writing(mut rows: Vec<(usize, Record)>, current: &Article, hits: &[Hit]) -> Option<Value> {
+fn rank_writing(
+    project: &Path,
+    saved: &Book,
+    mut rows: Vec<(usize, Record)>,
+    current: &Article,
+    hits: &[Hit],
+) -> Option<Value> {
     let topic = format!("{} {}", current.source.symbol, query(current));
     rows.retain(|(_, r)| shares_topic(&topic, &r.text));
     if rows.is_empty() {
@@ -539,7 +552,10 @@ fn rank_writing(mut rows: Vec<(usize, Record)>, current: &Article, hits: &[Hit])
         ))
     });
     Some(Value::Array(
-        rows.iter().take(2).map(|(_, r)| hint(r)).collect(),
+        rows.iter()
+            .take(2)
+            .map(|(_, r)| bridge::enrich(project, saved, current, hint(r)))
+            .collect(),
     ))
 }
 
@@ -570,7 +586,10 @@ pub(super) fn check_frozen(
     rows.iter().all(|row| {
         seen.insert(row["key"].as_str())
             && allowed.iter().any(|(_, r)| {
-                if hint(r) == *row {
+                if hint(r) == *row
+                    || (row.get("bridge").is_some()
+                        && bridge::enrich(project, saved, current, hint(r)) == *row)
+                {
                     return true;
                 }
                 // Previously frozen summaries used 160 characters and 220 overall.

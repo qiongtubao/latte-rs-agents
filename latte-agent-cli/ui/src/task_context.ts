@@ -24,7 +24,8 @@ function combineExplanation(before:string,first?:Clarification,second?:Clarifica
   }
   return body+before.slice(cursor);
 }
-type Blueprint={goal:string;scene:string;reader:string;misconception:string;questions:string[];later:string;earlier?:{key:string;recap:string}[]};
+type SourceSite={path:string;line:number;code:string};
+type Blueprint={goal:string;scene:string;reader:string;misconception:string;questions:string[];later:string;earlier?:{key:string;recap:string;bridge?:{transfer:SourceSite;receive:SourceSite;invoke:SourceSite}}[]};
 type LessonEdit={replacement:string;question:string;answer:string};
 type Iteration={quote?:string;replacement?:string;proof?:{quote:string};reviewer?:string;basis?:string;previous?:{question:string;answer:{quote:string}}[];route:"aligned"|"plain"|"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type Ruling={level:"answered"|"wording"|"block"|"unsure";reason:string;field:string;evidence:string;retell:string};
@@ -633,7 +634,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 text("主问题 · "+plan.goal),text("示例起点 · "+plan.scene),text(plan.reader),
                 text("容易误解 · "+plan.misconception),questions,text("后续再讲 · "+plan.later));
               if(!plan.earlier?.length)box.append(text("本次没有引用前文小结。"));
-              for(const item of plan.earlier??[])box.append(text("前文 · "+item.key+" · "+item.recap));
+              for(const item of plan.earlier??[]){
+                box.append(text("前文 · "+item.key+" · "+item.recap));
+                if(item.bridge){
+                  const {transfer,receive,invoke}=item.bridge;
+                  for(const [label,site] of [["传入地址",transfer],["接收参数",receive],["调用并返回",invoke]] as const)
+                    box.append(text(label+" · "+site.path+" 第 "+site.line+" 行"),element("code",site.code));
+                }
+              }
               nodes.push(box);
             };
             const whole=button(reading===a.key?"正在复核…":"按教学设计重写整段",

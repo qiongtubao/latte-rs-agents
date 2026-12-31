@@ -15,6 +15,10 @@ pub(super) struct Routes {
 }
 
 impl Routes {
+    pub(super) fn invocation(&self) -> (usize, &str) {
+        (self.delegated, &self.delegated_source)
+    }
+
     // analyze() requires a return through the callback with the callee's
     // first parameter. Keep its actual name, which may differ at the call site.
     pub(super) fn callback_hint(&self, callback: &str) -> String {
@@ -71,6 +75,10 @@ pub(super) fn resolve(cwd: &Path, book: &Book, m: &Material) -> Option<Routes> {
 }
 
 fn analyze(raw: &str, source: &Source) -> Option<Routes> {
+    analyze_returns(raw, source, false).map(|(routes, _)| routes)
+}
+
+pub(super) fn analyze_returns(raw: &str, source: &Source, scoped: bool) -> Option<(Routes, usize)> {
     let sites = symbols::index("c", raw).ok()?;
     let site = defining_site(&sites, source)?;
     let tree = source_snapshot::parse("c", raw)?;
@@ -83,6 +91,7 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
     if arg.kind() != "identifier" {
         return None;
     }
+    let formal_line = second.start_position().row + 1;
     let second = second.child_by_field_name("declarator")?;
     static CALLBACK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\s*\**\s*\(\s*\*?\s*([A-Za-z_]\w*)\s*\)\s*\(").unwrap()
@@ -92,7 +101,21 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
         .get(1)?
         .as_str();
     let expected = format!("{}({})", name, &raw[arg.byte_range()]);
-    let mut pending = vec![function.child_by_field_name("body")?];
+    let body = function.child_by_field_name("body")?;
+    if scoped {
+        // A rebind, local shadow or escaped callback makes the link uncertain.
+        let mut nodes = vec![body];
+        while let Some(n) = nodes.pop() {
+            if n.kind() == "identifier" && &raw[n.byte_range()] == name {
+                let parent = n.parent()?;
+                if parent.kind() != "call_expression" || parent.child_by_field_name("function")? != n {
+                    return None;
+                }
+            }
+            nodes.extend(argument_paths::children(n)?);
+        }
+    }
+    let mut pending = vec![body];
     let (mut direct, mut delegated) = (None, None);
     while let Some(node) = pending.pop() {
         match node.kind() {
@@ -108,7 +131,12 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
                         .collect::<String>()
                         == expected
                 {
-                    delegated = Some((line, node.byte_range()));
+                    if !scoped || (source.start <= line && node.end_position().row < source.end) {
+                        if scoped && delegated.is_some() {
+                            return None;
+                        }
+                        delegated = Some((line, node.byte_range()));
+                    }
                 } else if value.kind() == "identifier" {
                     direct = Some((line, node.byte_range()));
                 }
@@ -118,7 +146,7 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
     }
     let (direct, first) = direct?;
     let (delegated, second) = delegated?;
-    Some(Routes {
+    Some((Routes {
         path: source.path.clone(),
         parameter: name.into(),
         next: None,
@@ -126,7 +154,7 @@ fn analyze(raw: &str, source: &Source) -> Option<Routes> {
         delegated,
         direct_source: raw[first].to_owned(),
         delegated_source: raw[second].to_owned(),
-    })
+    }, formal_line))
 }
 
 // Do not turn a chapter-wide itinerary into promises in the introduction

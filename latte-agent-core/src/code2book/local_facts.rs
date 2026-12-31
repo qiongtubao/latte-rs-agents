@@ -422,7 +422,7 @@ pub(super) fn collect(m: &Material, raw: &str) -> Option<BTreeMap<usize, Fact>> 
 
 // Bind only an unambiguous single-statement wrapper. An address expression
 // alone cannot tell a function from a local variable or a function pointer.
-fn callback_return(
+pub(super) fn callback_return(
     raw: &str,
     function: Node<'_>,
     body: Node<'_>,
