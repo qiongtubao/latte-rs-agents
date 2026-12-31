@@ -112,6 +112,8 @@ def check(tmp, server):
         rev=api(url,rev)["revision"]
         publish("one",rev,token,True)
         result=review("one",rev)
+        assert not result["local"]
+        assert result["changes"]==[dict(field="introduction",before=first,after=fixture.NEW_OPENING)]
         assert set(result["impact"])=={"two","three"},result
         assert api(url)["original"]==before
         p.terminate()
@@ -139,7 +141,35 @@ def check(tmp, server):
         assert "已重新导出" in final["edition"],final
         assert states()==["confirmed"]*3
         assert json.loads((root/"rechecks.json").read_text())=={}
-        print("PASS policy restart, immutable proof, stale edits, human publication, transitive impact, re-review")
+        # Re-confirming an unchanged page and updating an exercise must not
+        # expire other articles or rewrite their approval receipts.
+        downstream=[root/"published/ch"/f"{k}.json" for k in ("two","three")]
+        saved_receipts=[f.read_bytes() for f in downstream]
+        for field in (None, "self_check", "answer"):
+            edit=api(url)["revision"]
+            if field:
+                pattern=f"<!-- latte:block {field} -->\n"
+                left,right=edit["markdown"].split(pattern,1)
+                text,end=right.split("\n<!-- latte:end -->",1)
+                edit["markdown"]=left+pattern+text.replace("再次调用", "再调用一次").replace("仍然得到","依旧得到")+"\n<!-- latte:end -->"+end
+            edit=api(url,edit)["revision"]
+            report=review("one",edit)
+            assert report["local"] and not report["impact"],report
+            assert [d["field"] for d in report["changes"]]==([field] if field else [])
+            published=publish("one",edit,report["token"])
+            assert not published["pending"] and "已重新导出" in published["edition"],published
+            assert states()==["confirmed"]*3
+            assert [f.read_bytes() for f in downstream]==saved_receipts
+        # A concurrent body edit must never inherit the exercise exemption.
+        edit=api(url)["revision"]
+        edit["markdown"]=edit["markdown"].replace(fixture.NEW_OPENING,first).replace("依旧得到","仍然得到")
+        edit=api(url,edit)["revision"]
+        report=review("one",edit)
+        assert not report["local"] and set(report["impact"])=={"two","three"},report
+        assert {d["field"] for d in report["changes"]}=={"introduction","answer"}
+        assert set(publish("one",edit,report["token"])["pending"])=={"two","three"}
+        assert states()==["confirmed","invalid","invalid"]
+        print("PASS restart, proof, stale edits, publication, rechecks, local exercises and mixed edits")
     finally:
         p.terminate()
         p.wait(timeout=10)

@@ -134,6 +134,7 @@ struct Candidate {
     digest: String,
     evidence: Value,
     review_path: String,
+    impact: lifecycle::Queue,
 }
 
 // Only delimited reader text may change. Rebuild the typed draft rather than
@@ -143,7 +144,7 @@ fn apply_edit(
     edited: &str,
     m: &Material,
     d: &mut Draft,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<Value>, String> {
     let mut rebuilt = original.to_string();
     let mut changed = Vec::new();
     for paragraph in article_blocks::published_sections(d, m)
@@ -206,7 +207,7 @@ fn apply_edit(
             }
         }
         rebuilt = rebuilt.replacen(&format!("{start}{old}"), &format!("{start}{new}"), 1);
-        changed.push(id);
+        changed.push(json!({"field":id,"before":old,"after":new}));
     }
     if rebuilt != edited {
         return Err("只能编辑 latte:block 与 latte:end 之间的正文。请保留标题、源码、行号、图解和段落标记。".into());
@@ -259,7 +260,20 @@ fn candidate(
         "recheck_upstream":lifecycle::recheck_inputs(cwd,id,&book,key)?,
         "callbacks":payload["callback_ctx"],"supporting":material.supporting_evidence,
         "question":material.question,"revision":book.revision});
-    let impact = lifecycle::affected(cwd, id, &book, key)?;
+    // Only the two local exercise fields are outside the downstream contract.
+    // Bind to the original accepted draft; never waive a queued recheck.
+    let pending = lifecycle::queue(cwd, id)?;
+    let local = !pending.contains_key(key)
+        && changed
+            .iter()
+            .all(|delta| matches!(delta["field"].as_str(), Some("self_check" | "answer")))
+        && publication::verified_base(cwd, id, &book, ch, key, &material, &inputs, None)?.is_some();
+    let impact = if local {
+        proof["dependency_version"] = json!(publication::dependency_version(&raw));
+        lifecycle::Queue::new()
+    } else {
+        lifecycle::affected(cwd, id, &book, key)?
+    };
     let digest = publication::sha256(
         compact(&(
             &inputs,
@@ -267,7 +281,8 @@ fn candidate(
             &rev,
             &evidence,
             &impact,
-            &lifecycle::queue(cwd, id)?,
+            &pending,
+            &local,
         ))?
         .as_bytes(),
     );
@@ -282,6 +297,7 @@ fn candidate(
         digest,
         evidence,
         review_path,
+        impact,
     })
 }
 
@@ -320,7 +336,8 @@ pub async fn editorial_action(
                 json!({"digest":item.digest,"model":model,"verdict":verdict,"token":token});
             atomic_write(cwd, &item.review_path, &encode(&item.proof)?)?;
             Ok(
-                json!({"verdict":verdict,"token":clear.then_some(token),"impact":lifecycle::affected(cwd,id,&item.book,key_)?}),
+                json!({"verdict":verdict,"token":clear.then_some(token),"impact":item.impact,
+                    "changes":item.evidence["changed"],"local":fresh.proof.get("dependency_version").is_some()}),
             )
         }
         EditorialAction::Publish {

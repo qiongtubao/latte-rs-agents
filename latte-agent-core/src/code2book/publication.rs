@@ -98,6 +98,23 @@ pub(super) fn require_review(receipt: &str, material: &str, draft: &str) -> Resu
 
 type Dependencies = BTreeMap<String, String>;
 
+// A human review can update a local exercise without changing anything
+// consumed by later articles. Keep history and concurrent edits on raw hashes.
+pub(super) fn dependency_version(raw: &[u8]) -> String {
+    if let Ok(receipt) = serde_json::from_slice::<Value>(raw) {
+        let blocks = &receipt["_blocks"];
+        if let Some(version) = blocks["dependency_version"].as_str() {
+            if version.len() == 64 && version.bytes().all(|b| b.is_ascii_hexdigit())
+                && blocks["manual"]["confirmed"] == true
+                && verified_blocks(&receipt).unwrap_or(false)
+            {
+                return version.to_owned();
+            }
+        }
+    }
+    sha256(raw)
+}
+
 fn dependencies(cwd: &Path, id: &str, book: &Book, key: &str) -> Result<Dependencies, String> {
     let article = outline_articles(&book.outline)
         .find(|a| a.key == key)
@@ -114,7 +131,7 @@ fn dependencies(cwd: &Path, id: &str, book: &Book, key: &str) -> Result<Dependen
                     "文章 {key} 需要上游验收稿 {dep}：{e}，请运行 /book-write --incremental {id}"
                 )
             })?;
-            dependencies.insert(dep.clone(), sha256(&bytes));
+            dependencies.insert(dep.clone(), dependency_version(&bytes));
         }
     }
     Ok(dependencies)
@@ -204,7 +221,7 @@ impl VerifiedPages {
         check_dependency_seal(id, &article.key, &receipt, &self.dependencies(article)?)?;
         let (draft, digest) = read_review(input, material, raw, &receipt, purpose)?;
         let signed = receipt["_approval_sha256"] == digest;
-        self.0.insert(article.key.clone(), sha256(raw.as_bytes()));
+        self.0.insert(article.key.clone(), dependency_version(raw.as_bytes()));
         Ok((draft, digest, signed))
     }
 }
@@ -309,7 +326,7 @@ pub(super) fn verify_prefix(
         check_dependency_seal(id, &article.key, &receipt, &policy.dependencies)?;
         let draft = authenticate(&raw, &receipt, &m)?;
         article_contract::check_submission(&draft, &m).map_err(|_| stale())?;
-        pages.0.insert(article.key.clone(), sha256(raw.as_bytes()));
+        pages.0.insert(article.key.clone(), dependency_version(raw.as_bytes()));
         for item in &draft.followups {
             if let Some(target) = &item.target {
                 incoming.entry(target.clone()).or_default().push(callback::Incoming::from(article, item));

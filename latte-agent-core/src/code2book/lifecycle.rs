@@ -137,7 +137,9 @@ pub(super) fn stage_queue(
     let Some(old) = publication::read_regular(cwd, &published_draft(id, ch, key))? else {
         return Ok(None);
     };
-    if old == next.as_bytes() {
+    if old == next.as_bytes()
+        || publication::dependency_version(&old) == publication::dependency_version(next.as_bytes())
+    {
         return Ok(None);
     }
     let mut pending = queue(cwd, id)?;

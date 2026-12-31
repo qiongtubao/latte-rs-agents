@@ -56,6 +56,12 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
   reviewer.add(new Option("选择技术复审模型",""));
   const verdict=element("div");
   verdict.style.whiteSpace="pre-wrap";
+  type Change = {field:string;before:string;after:string};
+  const names:Record<string,string>={
+    introduction:"开篇", explanation:"正文", recap:"小结", self_check:"自测问题",
+    answer:"自测答案", example_input:"示例输入", example_result:"示例结果", example_reason:"示例推演"
+  };
+  let local=false;
   let token="";
   let busy=false;
   const clear=()=>{token="";publish.disabled=true;verdict.textContent="";};
@@ -73,17 +79,29 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
     if(!reviewer.value){status.textContent="请选择技术复审模型。";return;}
     clear();lock(true);status.textContent="正在核对正文与固定版本源码…";
     try{
-      const data=await getTransport().request<{token:string|null;verdict:{label:string;reason:string;quote:string;line:string};impact:Record<string,string[]>}>("POST",url+"/review",
+      const data=await getTransport().request<{token:string|null;verdict:{label:string;reason:string;quote:string;line:string};impact:Record<string,string[]>;changes:Change[];local:boolean}>("POST",url+"/review",
         {action:"review",base:current.base,version:current.version,model:reviewer.value});
       const v=data.verdict;
       token=data.token||"";
       status.textContent=token?"复审通过，请核对后确认发布。":v.label==="unsure"?"证据不足，请补充后复审。":"技术复审退回，请修改。";
-      verdict.textContent=[v.reason,v.quote?v.line+" · "+v.quote:"","发布后待复审 · "+(Object.keys(data.impact).join("、")||"无")].filter(Boolean).join("\n");
+      local=data.local;
+      const scope=local?"本篇确认或自测修改，后文验收保持有效。":"发布后待复审 · "+(Object.keys(data.impact).join("、")||"无");
+      verdict.textContent=[v.reason,v.quote?v.line+" · "+v.quote:"",scope].filter(Boolean).join("\n");
+      for(const change of data.changes){
+        const diff=element("details");
+        diff.open=data.changes.length===1;
+        diff.append(element("summary",names[change.field]||"术语解释"),
+          element("p","原文 · "+change.before),element("p","修订 · "+change.after));
+        verdict.append(diff);
+      }
+      for(const [key,causes] of Object.entries(data.impact)){
+        verdict.append(element("div",key+" 依赖 "+causes.join("、")));
+      }
     }catch(e){status.textContent="复审失败，原文未变。"+String(e);}
     finally{lock(false);}
   };
   publish.onclick=async()=>{
-    if(!token || !current || !confirm("将替换正式文章，更新整书目录，并标记受影响的后文。确认发布？"))return;
+    if(!token || !current || !confirm(local?"本篇通过技术复审，确认发布并保留后文验收？":"将替换正式文章，更新整书目录，并标记受影响的后文。确认发布？"))return;
     lock(true);status.textContent="正在发布…";
     try{
       const data=await getTransport().request<{pending:Record<string,string[]>;memory:string;edition:string}>("POST",url+"/review",

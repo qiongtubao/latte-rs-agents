@@ -139,7 +139,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                             .all(|(k, v)| hashes.get(k).is_some_and(|h| v == h))
                     });
                 if current {
-                    hashes.insert(a.key.clone(), publication::sha256(&raw));
+                    hashes.insert(a.key.clone(), publication::dependency_version(&raw));
                 }
                 if let Some(cb) = blocks.get("callbacks") {
                     let valid = current

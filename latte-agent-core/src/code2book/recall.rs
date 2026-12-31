@@ -374,7 +374,7 @@ pub(super) fn project_lessons(
                 return None;
             }
             confirmed = data["_blocks"]["manual"]["confirmed"] == true;
-            hashes.insert(a.key.clone(), publication::sha256(&raw));
+            hashes.insert(a.key.clone(), publication::dependency_version(&raw));
             Some(summary.chars().take(160).collect())
         })();
         let (state, text) = match recap {
