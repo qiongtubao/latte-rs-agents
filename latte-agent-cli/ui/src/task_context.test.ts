@@ -102,7 +102,7 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"blind_read",snapshot:"frozen",model:"reader"});
   expect(btn("补做盲读")).toBeUndefined();
-  const routing={model:"reader",rows:[{action:"later",reason:"后文介绍条件",missing:"调用条件改变",targets:["B"],
+  const routing={snapshot:"route",model:"reader",rows:[{action:"later",reason:"后文介绍条件",missing:"调用条件改变",targets:["B"],
     citations:[{id:"E1",article:"A",text:"当前结果固定"}]}]};
   request.mockResolvedValueOnce(routing.rows).mockResolvedValueOnce({...book,articles:[
     {...article,teaching:{points:[],blind_read:result,routing}},
@@ -115,5 +115,23 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(dialog.textContent).toContain("后续篇目");
   expect(dialog.textContent).toContain("已有依据 E1 · 第一篇 · 「当前结果固定」");
   expect(btn("分流盲读追问")).toBeUndefined();
+  const active={...book,articles:[{...article,teaching:{points:[],blind_read:result}},
+    {...article,key:"B",reference:"b/c/B",title:"后续篇目",summary:{recap:"函数体直接返回固定值。"}}]};
+  const plan={origin:"A",index:0,snapshot:"assigned",verified:0,complete:false,
+    targets:[{key:"B",goal:"返回依据",status:"pending",supplied:true,version:"v3"}]};
+  request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[plan]});
+  btn("加入写作计划")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("承接计划 · 已核验 0 / 1"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"assign_question",question:0,snapshot:"route"});
+  expect(dialog.textContent).toContain("本版本写作材料已包含该疑问");
+  const prompt=vi.spyOn(window,"prompt").mockReturnValue("函数体直接返回固定值。");
+  request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[
+    {...plan,verified:1,complete:true,targets:[{...plan.targets[0],status:"verified",quote:"函数体直接返回固定值。"}]}]});
+  btn("核验本篇回答")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("已核验 1 / 1 · 已完成"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"review_answer",question:0,snapshot:"assigned",target:"B",version:"v3",quote:"函数体直接返回固定值。"});
+  prompt.mockRestore();
   dialog.remove();
 });

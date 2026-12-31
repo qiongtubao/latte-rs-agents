@@ -105,6 +105,25 @@ def check(tmp, server):
         policy = {"default":False,"workflows":{"manual_publish":True,"code2book_write_article":False}}
         assert api("memory-policy",policy)["policy"] == policy
         url = "book/manuscript/ch/one"
+        if getattr(server,"reader_plan",False):
+            ledger=root/"reader-plans/ch/one/0.json"
+            def token():
+                encoded=json.dumps(json.loads(ledger.read_text()),ensure_ascii=False,separators=(",",":"))
+                return hashlib.sha256(encoded.encode()).hexdigest()
+            def verify(target,quote,stale=False):
+                raw=(root/f"published/ch/{target}.json").read_bytes()
+                return dict(action="review_answer",question=0,target=target,quote=quote,
+                            snapshot=token(),version="obsolete" if stale else hashlib.sha256(raw).hexdigest())
+            proof=verify("two",fixture.ANSWER)
+            assert "连续原文" in api(url+"/review",verify("two","这段引文根本不存在。"),True)
+            assert "最新有效" in api(url+"/review",verify("two",fixture.ANSWER,True),True)
+            assert api(url+"/review",proof)["saved"]
+            assert "计划已变化" in api(url+"/review",proof,True)
+            assert api(url+"/review",verify("three",fixture.ANSWER))["saved"]
+            assert set(json.loads(ledger.read_text())["answers"])=={"two","three"}
+            assert api(url+"/review",verify("two",""))["saved"]
+            assert set(json.loads(ledger.read_text())["answers"])=={"three"}
+            assert states()==["explained"]*3
         saved = api(url)
         rev = saved["revision"]
         before = saved["original"]
@@ -253,6 +272,7 @@ def check(tmp, server):
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),Editor) as server:
         server.memory="enabled"
+        server.reader_plan=True
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
             fixture.run(Path(tmp),server)

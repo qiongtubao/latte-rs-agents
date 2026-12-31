@@ -61,6 +61,7 @@ impl Batch {
             prompt.push_str(" 可另附 reader_questions 中文问句数组，全篇最多四问，每句以？结尾。");
         }
         if id == "dispatch" {
+            prompt.push_str(&self.reader_handoff());
             if let Some(ctx) = m
                 .callback_ctx
                 .as_ref()

@@ -88,6 +88,8 @@ class Writer(BaseHTTPRequestHandler):
         if page == "two":
             assert QUESTION not in prompt
         if "独立盲读" in prompt:
+            if getattr(self.server,"reader_plan",False):
+                assert "结果依赖外部状态吗？" not in prompt
             assert "_reading_memory" not in prompt and "earlier_lessons" not in prompt
             assert "段落目标" not in prompt
             assert "再次调用会发生变化吗？" in prompt
@@ -109,7 +111,10 @@ class Writer(BaseHTTPRequestHandler):
             assert "段落目标复核" in prompt and "目录学习目标" in prompt
             assert "盲读记录" in prompt and "再次调用也返回六十四" in prompt
             assert "transfer_check" in prompt and "review_needed" in prompt and "只看调用次数变多" in prompt
-            assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
+            visible=prompt.replace(chr(92)+'"', '"')
+            if getattr(self.server,"reader_plan",False):
+                visible=re.sub(r'"reader_handoff"\s*:\s*\[[^]]*\]',"",visible)
+            assert ("结果依赖外部状态吗？" in visible) == (page != "two")
             assert "虚构的疑问" not in prompt
             if page == "two" and not self.server.repaired:
                 if "盲读定点复核" not in prompt:
@@ -160,6 +165,9 @@ class Writer(BaseHTTPRequestHandler):
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？",
                         recap=OTHER_RECAP if (self.server.choice or "").startswith("mixed") else ANSWER)
+        if getattr(self.server,"reader_plan",False) and page in ("two","three"):
+            assert "承接前文读者疑问" in prompt and "结果依赖外部状态吗？" in prompt, prompt[-900:]
+            self.server.handoffs.add(page)
         assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
         body = dict(terms={"返回值": "交给调用方的计算结果"}, explanation=ANSWER,
@@ -248,6 +256,17 @@ def run(tmp, server):
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
         record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
         read=record["blind_read"]
+        if page=="one" and getattr(server,"reader_plan",False):
+            # Seed a confirmed assignment before either target has been written.
+            goals=[[f"book/ch/{a['key']}",a["title"],a["question"]] for a in articles[1:]]
+            scope=[book["revision"],"book/ch/one",read,0,goals]
+            digest=hashlib.sha256(json.dumps(scope,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+            plan=dest/"reader-plans/ch/one/0.json"
+            plan.parent.mkdir(parents=True)
+            plan.write_text(json.dumps(dict(scope=digest,targets=["two","three"],answers={})))
+            server.handoffs=set()
+        if page!="one" and getattr(server,"reader_plan",False):
+            assert record["reader_handoff"]==[{"from":"one","question":"结果依赖外部状态吗？","scope":"函数返回多少？"}]
         assert read["prediction"]=="再次调用也返回六十四"
         assert read["transfer_check"]["status"]=="review_needed"
         assert "虚构的疑问" not in str(read)
@@ -258,6 +277,8 @@ def run(tmp, server):
         assert set(record["supplied"])==({prior} if prior else set())
         if prior:
             assert record["supplied"][prior]["point"]==prior+"#claim"
+    if getattr(server,"reader_plan",False):
+        assert server.handoffs=={"two","three"}
     if server.memory == "enabled":
         assert server.bridges == 1
         with sqlite3.connect(db) as store:
@@ -373,7 +394,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Writer) as server:
         parser = argparse.ArgumentParser()
         parser.add_argument("--memory", choices=("enabled", "empty", "absent", "broken"), default="enabled")
-        server.memory = parser.parse_args().memory
+        parser.add_argument("--reader-plan",action="store_true")
+        args=parser.parse_args()
+        server.memory=args.memory
+        server.reader_plan=args.reader_plan
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             run(Path(tmp), server)

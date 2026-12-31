@@ -7592,6 +7592,7 @@ pub(crate) fn article_resume(
         return Ok(ArticleResume::Reload);
     }
     let (_, mut latest, _) = article_inputs(&root, topic, &book, workflow)?;
+    reader::plans::inject(&root, id, article, &mut latest)?;
     latest["_article_base"] = json!(base);
     Ok(if observed == latest {
         ArticleResume::Continue
@@ -7918,6 +7919,7 @@ pub(crate) async fn execute(
             }
             lifecycle::require_ready(cwd, id, &book, article)?;
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
+            reader::plans::inject(cwd, id, article, &mut payload)?;
             if let Some(changes) = lifecycle::recheck_inputs(cwd, id, &book, article)? {
                 payload["_recheck_upstream"] = changes;
             }

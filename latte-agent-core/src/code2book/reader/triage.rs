@@ -174,7 +174,7 @@ pub(in crate::code2book) fn attach(
         if let Ok(Some(record)) = board_context::read::<Value>(cwd, &file) {
             if record["snapshot"] == snapshot {
                 if let Ok(rows) = validate(&p, &record["result"]) {
-                    a["teaching"]["routing"] = json!({"model":record["model"],"rows":rows});
+                    a["teaching"]["routing"] = json!({"model":record["model"],"rows":rows,"snapshot":snapshot});
                     continue;
                 }
             }

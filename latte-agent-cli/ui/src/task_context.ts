@@ -11,7 +11,7 @@ type Article = {
     supplied?:Record<string,{point:string}>;
     reading_snapshot?:string;
     route_snapshot?:string;
-    routing?:{model:string;rows:{
+    routing?:{snapshot:string;model:string;rows:{
       action:"local"|"later"|"manual"|"check";reason:string;missing:string;
       targets:string[];citations:{id:string;article:string;text:string}[];
     }[]};
@@ -27,7 +27,12 @@ type Article = {
   summary: null | { recap: string; input: string; result: string; terms: Record<string, string> };
   suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
 };
+type ReaderPlan = {
+  origin:string; index:number; snapshot:string; verified:number; complete:boolean;
+  targets:{key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+};
 type BookContext = {
+  reader_plans?:ReaderPlan[];
   memory?: {key:string;state:"planned"|"explained"|"confirmed"|"invalid";causes:string[];text:string}[];
   question_audit?: {
     published: number; total: number; current: number; verified: number;
@@ -128,6 +133,19 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
+  async function editPlan(a:Article,index:number,snapshot:string,action:string,extra={}){
+    if(reading)return;
+    reading=a.key;
+    readingError="";
+    draw();
+    try{
+      const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+        {action,snapshot,question:index,...extra});
+      if(dialog.open)await load();
+    }catch(e){readingError=String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
   function draw() {
     const y = list.scrollTop;
     const summary = book?.articles.filter(a => a.summary) ?? [];
@@ -183,7 +201,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       empty="暂无可补测的已发布稿件或当前版本的盲读记录。";
       const available=lessons.filter(a=>a.teaching?.reading_snapshot &&
         !book?.memory?.some(m=>m.key===a.key&&m.state==="invalid"));
-      const pendingRoutes=reads.filter(a=>a.teaching?.route_snapshot);
+      const needsRoute=(a:Article)=>a.teaching?.route_snapshot && a.teaching.blind_read?.questions.some(
+        (_,i)=>!book?.reader_plans?.some(p=>p.origin===a.key&&p.index===i));
+      const pendingRoutes=reads.filter(needsRoute);
       if(available.length||pendingRoutes.length){
         if(available.length)list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
         if(pendingRoutes.length)list.append(text("分流会向所选模型发送疑问、目录目标、已发布小结及已核验答案。建议不会自动关闭追问。"));
@@ -224,6 +244,35 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         const labels={local:"本篇补充",later:"后文承接",check:"核验已有答案",manual:"人工判断"};
         for(const [i,q] of r.questions.entries()){
           nodes.push(text("「"+q.quote+"」 · "+q.question));
+          const plan=book.reader_plans?.find(p=>p.origin===a.key&&p.index===i);
+          if(plan){
+            const progress={planned:"待写作",pending:"已发布，待核验",invalid:"稿件待复审",verified:"已人工核验",reopened:"稿件已更新，重新核验"};
+            nodes.push(element("strong",`承接计划 · 已核验 ${plan.verified} / ${plan.targets.length}${plan.complete?" · 已完成":""}`));
+            for(const step of plan.targets){
+              const target=book.articles.find(x=>x.key===step.key);
+              if(!target)continue;
+              nodes.push(text(progress[step.status]),link(target),text("本篇范围 · "+step.goal));
+              if(step.supplied)nodes.push(text("本版本写作材料已包含该疑问。"));
+              if(step.quote)nodes.push(text("已核验原文 · 「"+step.quote+"」"));
+              if(step.version){
+                const done=step.status==="verified";
+                const answer=button(done?"撤回本篇核验":"核验本篇回答",()=>{
+                  const quote=done?"":window.prompt("确认该篇已回答分配范围内的问题。请粘贴讲解、示例推演或小结中的连续原文（6 至 480 字）。",target.summary?.recap??"")?.trim();
+                  if(quote===undefined||(!done&&!quote))return;
+                  void editPlan(a,i,plan.snapshot,"review_answer",{target:step.key,version:step.version,quote});
+                });
+                answer.disabled=!!reading;
+                nodes.push(answer);
+              }
+            }
+            const cancel=button("撤销承接计划",()=>{
+              if(window.confirm("撤销该问题的承接安排和人工核验记录？已发布文章保持不变。"))
+                void editPlan(a,i,plan.snapshot,"cancel_question");
+            });
+            cancel.disabled=!!reading;
+            nodes.push(element("hr"),cancel);
+            continue;
+          }
           const item=route?.rows[i];
           if(item && route){
             nodes.push(element("strong","分流建议 · "+labels[item.action]+" · "+route.model),text(item.reason));
@@ -236,9 +285,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               const target=book.articles.find(x=>x.key===key);
               if(target)nodes.push(element("p",target.summary?"建议核对已发布篇目":"建议后续写作承接"),link(target));
             }
+            if(item.action==="later"){
+              const assign=button("加入写作计划",()=>void editPlan(a,i,route.snapshot,"assign_question"));
+              assign.disabled=!!reading;
+              nodes.push(text("加入后，后文写作将收到这条疑问。每篇发布后分别核验。"),assign);
+            }
           }
         }
-        if(a.teaching!.route_snapshot){
+        if(needsRoute(a)){
           const routeBtn=button(reading===a.key?"请求中…":models?.length?"分流盲读追问":"加载分流模型",()=>void askReader(a,true));
           routeBtn.disabled=!!reading||!!models?.length&&!selected;
           nodes.push(routeBtn);
