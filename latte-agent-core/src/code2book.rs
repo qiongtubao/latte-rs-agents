@@ -28,6 +28,7 @@ mod review_evidence;
 mod macro_evidence;
 mod local_facts;
 mod source_inventory;
+pub(crate) mod section_review;
 mod shared_statements;
 pub use shared_statements::exits::matrix::book_branch_report;
 pub(crate) mod source_snapshot;

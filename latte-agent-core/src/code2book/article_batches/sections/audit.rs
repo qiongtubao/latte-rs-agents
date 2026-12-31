@@ -32,6 +32,48 @@ struct Report {
 }
 
 impl Batch {
+    pub(crate) fn manual_item(&self) -> Result<Value, String> {
+        let reason = self.section_stop().ok_or("审核未暂停")?;
+        let target = self.audit.pending.as_ref().ok_or("缺少待复核稿")?;
+        let checks = &self.teaching_plan.as_ref().ok_or("缺少教学计划")?["scope"]["checks"];
+        let rows = match target {
+            Candidate::Section(s) => std::slice::from_ref(s),
+            Candidate::Joined(_) => self.sections.as_slice(),
+        };
+        let items = rows
+            .iter()
+            .map(|s| json!({"question":checks[s.step-1],"evidence":s}))
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"reason":reason,"source":self.material.source_path,"checks":items,"passages":self.passages(target)}),
+        )
+    }
+
+    pub(crate) fn apply_manual(&self, raw: &str) -> Result<Output, String> {
+        let edit: section_review::Edit = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        edit.validate(&self.manual_item()?["passages"])?;
+        let mut next = self.clone();
+        next.audit = Audit::default();
+        match self.audit.pending.as_ref().ok_or("缺少待复核稿")? {
+            Candidate::Section(s) => {
+                let mut row = s.clone();
+                row.condition = edit.condition.ok_or("缺少执行前提")?;
+                row.explanation = edit.explanation;
+                let task = next.section().ok_or("分段已变化")?;
+                next.validate_section(task, &compact(&row)?)
+            }
+            Candidate::Joined(text) => {
+                let mut draft: Draft = decode(text)?;
+                draft.explanation = edit.explanation;
+                article_contract::check_submission(&draft, &self.material)
+                    .map_err(|e| e.rejection())?;
+                callback::check_body(&self.material, &draft.followups, &draft.explanation)?;
+                next.hold_candidate(Candidate::Joined(compact(&draft)?));
+                Ok(Output::Next(Arc::new(next)))
+            }
+        }
+    }
+
     pub(crate) fn reviewing_sections(&self) -> bool {
         self.audit.pending.is_some()
     }
@@ -54,6 +96,7 @@ impl Batch {
     fn hold_candidate(&mut self, candidate: Candidate) {
         if let Some(feedback) = &self.audit.feedback {
             if feedback["previous"] == self.passages(&candidate) {
+                self.audit.pending = Some(candidate);
                 self.audit.stopped =
                     Some("退回后正文没有变化，停止重复送审。请人工复核，未发布。".to_owned());
                 return;
@@ -176,6 +219,7 @@ impl Batch {
             .or_else(|| report.rows.iter().find(|r| r.label == "revise"))
         {
             if issue.label == "unsure" || self.audit.feedback.is_some() {
+                next.audit.pending = Some(target.clone());
                 next.audit.stopped = Some(format!(
                     "第 {} 项需要人工复核，未发布。{}",
                     issue.step, issue.reason

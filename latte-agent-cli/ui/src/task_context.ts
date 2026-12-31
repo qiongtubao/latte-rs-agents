@@ -1,3 +1,4 @@
+import { sectionEditor, type SectionReview } from "./section_review";
 import { pointDetails, type KnowledgePoint } from "./book_knowledge";
 import type { TaskView } from "./api";
 import { getTransport } from "./transport";
@@ -23,6 +24,7 @@ type Comprehension={
       reason:string;fix:string;quotes:{field:string;text:string}[]}[]};
 };
 type Article = {
+  section_review?:SectionReview;
   knowledge?:Record<string,KnowledgePoint>|null;
   teaching?:{
     scope?:{main:string;question:string;checks:string[];reasons:string[]};
@@ -148,6 +150,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   }
   type CheckDraft={question:string;criterion:string;warning?:string};
   const drafts=new Map<string,CheckDraft>();
+  const editors=new Map<string,HTMLElement>();
   let teacher="",auditor="";
   let reading="", readingError="", selected="", models:string[]|undefined;
   const focusOnly=new Set<string>();
@@ -247,6 +250,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const exams=lessons.filter(a=>a.teaching?.comprehension);
     if(book)views.push(["理解验收",exams.filter(a=>a.teaching?.comprehension?.result).length]);
     if(book)views.push(["源码事实清单",lessons.length]);
+    const paused=book?.articles.filter(a=>a.section_review)??[];
+    if(book)views.push(["写作复核",paused.filter(a=>!a.section_review?.submitted).length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -281,6 +286,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if(active==="写作复核"){
+      empty="目前没有退回的分段或合稿";
+      for(const a of paused){
+        const item=a.section_review!;
+        let panel=editors.get(a.reference);
+        if(!panel){
+          panel=sectionEditor(a.reference,item,next=>{a.section_review=next});
+          editors.set(a.reference,panel);
+        }
+        row(link(a),panel);
+      }
     } else if(active==="源码事实清单"){
       list.append(text("按篇读取目录锁定的源码。语句只说明执行到这里会发生什么。注释和修订引用可供核对，不能证明整篇正确。"));
       if(readingError)list.append(text(readingError));
@@ -934,6 +950,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     draw();
     try {
       inventories.clear();
+      editors.clear();
       book = await getTransport().request<BookContext>("GET", "/api/tasks/" + encodeURIComponent(root.id) + "/book-context");
     } catch (e) { error = "书籍上下文读取失败 · " + String(e); }
     if (dialog.open) draw();

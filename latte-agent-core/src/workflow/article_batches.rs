@@ -204,7 +204,7 @@ impl Writing {
             if !receipt.digest.starts_with(&state.digest) {
                 break;
             }
-            let Ok(Output::Next(next)) = state.batch.accept(&receipt.response) else {
+            let Ok(Output::Next(next)) = state.receive(&receipt.response) else {
                 break;
             };
             if Self::receipt_digest(state.digest.clone(), &next, &receipt.response) != receipt.digest {
@@ -259,6 +259,16 @@ impl Writing {
         prompt
     }
 
+    // A stopped batch is never dispatched to a model. Only the stored
+    // edit supplied by the workflow (or its verified receipt) can advance it.
+    fn receive(&self, raw: &str) -> Result<Output, String> {
+        if self.batch.section_stop().is_some() {
+            self.batch.apply_manual(raw)
+        } else {
+            self.batch.accept(raw)
+        }
+    }
+
     pub fn advance(
         &mut self,
         raw: &str,
@@ -266,7 +276,7 @@ impl Writing {
         vars: &HashMap<String, String>,
         speaker: &str,
     ) -> Result<Progress, String> {
-        match self.batch.accept(raw)? {
+        match self.receive(raw)? {
             Output::Complete(draft) => Ok(Progress::Complete(draft)),
             Output::Next(next) => {
                 let index = self.index;
@@ -343,6 +353,28 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             saved.push(receipt);
         }
         let pass=|n:usize,quote:&str|json!({"rows":[{"step":n,"label":"pass","premise":"第一次调用时","result":quote,"reason":"前提和结果均有依据。"}]}).to_string();
+        {
+            let mut replay = saved.clone();
+            let (mut blocked, _) = start(&replay);
+            let unsure = json!({"rows":[{"step":1,"label":"unsure","premise":"","result":"","reason":"需要核对调用前提。"}]});
+            let Progress::Continue(_, receipt, _) = blocked
+                .advance(&unsure.to_string(), step, &vars, "writer").unwrap()
+            else { panic!() };
+            replay.push(receipt);
+            let (mut blocked, _) = start(&replay);
+            assert!(blocked.batch.section_stop().is_some());
+            let mut edit = json!({"condition":"第一次调用时","explanation":"释放当前对象。"});
+            assert!(blocked.advance(&edit.to_string(), step, &vars, "writer").is_err());
+            edit["explanation"] = json!("释放当前调用传入的对象。");
+            let Progress::Continue(_, receipt, review) = blocked
+                .advance(&edit.to_string(), step, &vars, "writer").unwrap()
+            else { panic!() };
+            assert!(review.contains("分段语义审核 · 第 1 段"));
+            assert!(review.contains("释放当前调用传入的对象。"));
+            assert!(review.contains("free(x);"));
+            replay.push(receipt);
+            assert_eq!(start(&replay).1, review);
+        }
         let (mut reviewing, prompt)=start(&saved);
         assert!(prompt.contains("分段语义审核 · 第 1 段"));
         assert!(reviewing.advance(&pass(1,"不存在的引文"),step,&vars,"writer").is_err());

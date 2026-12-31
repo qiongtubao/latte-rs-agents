@@ -17761,6 +17761,32 @@ async fn run_workflow_serial(
                 let mut attempted_field_selection = false;
                 let mut retried_repair_format = false;
                 loop {
+                    if let Some(state) = writing.as_mut().filter(|w| w.batch.section_stop().is_some()) {
+                        let edit = match crate::code2book::section_review::exchange(
+                            &ctx.cwd, topic, wf_id, ctx.session_id.as_deref(), &state.batch,
+                            state.index, step_vars.get("material").map(String::as_str).unwrap_or_default(),
+                        ) {
+                            Ok(Some(raw)) => raw,
+                            Ok(None) => return WfOutcome::step_failed(&step.id,
+                                state.batch.section_stop().unwrap_or("待人工复核")),
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        };
+                        match state.advance(&edit, step, &step_vars, &speaker) {
+                            Ok(article_batches::Progress::Continue(index, receipt, next)) => {
+                                save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
+                                clock.advance_batch();
+                                clean_prompt = next;
+                                full_prompt = clean_prompt.clone();
+                                prompt = full_prompt.clone();
+                                attempt = 0;
+                                let _ = ctx.event_tx.send(ChatEvent::Status {
+                                    message: "人工修订已通过结构检查，重新送审。".to_owned(),
+                                });
+                            }
+                            Ok(_) => return WfOutcome::step_failed(&step.id, "人工修订必须重新送审"),
+                            Err(error) => return WfOutcome::step_failed(&step.id, error),
+                        }
+                    }
                     // require_plan_submit 的 step：每次尝试都用一个新的
                     // PlanStage，避免上一次尝试的成功状态污染本次判定。
                     let plan_stage: Option<crate::controller::SharedPlanStage> =
@@ -17836,9 +17862,6 @@ async fn run_workflow_serial(
                         dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
                     } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
-                        if let Some(reason) = batch.section_stop() {
-                            return WfOutcome::step_failed(&step.id, reason);
-                        }
                         if batch.reviewing_sections() { dispatch.speaker = state.reviewer.clone(); }
                         if let Some(label) = batch.section_label() { dispatch.unit_label = Some(label); }
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
@@ -18611,8 +18634,8 @@ async fn run_workflow_serial(
                             Ok(article_batches::Progress::Complete(draft)) => response = draft,
                             Ok(article_batches::Progress::Continue(index, receipt, next)) => {
                                 save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
-                                if let Some(reason) = state.batch.section_stop() {
-                                    return WfOutcome::step_failed(&step.id, reason);
+                                if state.batch.section_stop().is_some() {
+                                    continue;
                                 }
                                 clock.advance_batch();
                                 clean_prompt = next;
