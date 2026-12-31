@@ -197,7 +197,13 @@ impl Concept {
                     "当前线程的初始化",
                 ]
                 .iter()
-                .any(|k| s.contains(k))
+                .any(|k| {
+                    s.match_indices(k).any(|(at, _)| {
+                        // Negation applies to this occurrence, not the whole sentence.
+                        let prefix = s[..at].trim_end();
+                        !["而非", "而非各", "而非每个"].iter().any(|n| prefix.ends_with(n))
+                    })
+                })
         });
         let status = match claim {
             Some("线程私有") => "conflict",
@@ -264,6 +270,18 @@ mod tests {
         assert_eq!(
             c.grade(Some("共享"), "不是线程私有的初始化标志。")["status"],
             "match"
+        );
+        assert_eq!(
+            c.grade(Some("共享"), "两线程共享 state，ready() 读取的就是这个变量，而非各线程私有状态。")["status"],
+            "match"
+        );
+        assert_eq!(
+            c.grade(Some("共享"), "ready() 读取线程私有状态，而非共享状态。")["status"],
+            "unknown"
+        );
+        assert_eq!(
+            c.grade(Some("共享"), "ready() 读取 state 而非各线程私有状态，但 state 是线程私有的。")["status"],
+            "unknown"
         );
         assert_eq!(c.grade(Some("线程私有"), "")["status"], "conflict");
         save("more.c", "flag_t state = other;\n");
