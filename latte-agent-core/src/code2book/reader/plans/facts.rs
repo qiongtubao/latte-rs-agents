@@ -176,6 +176,7 @@ pub(super) fn project(cwd: &Path, view: &Value, row: &Value, task: &mut Value, r
     }
 }
 
+mod revision;
 pub(in crate::code2book) async fn run(
     cwd: &Path,
     resolver: &crate::model_resolver::ModelResolver,
@@ -186,13 +187,14 @@ pub(in crate::code2book) async fn run(
     token: &str,
     target: &str,
     model: &str,
+    edit: Option<(&str, Option<&Value>)>,
 ) -> Result<Value, String> {
     let reference = format!("{id}/{ch}/{key}");
     let file = path(&reference, index);
-    let freeze = || -> Result<(Plan, Value), String> {
+    let freeze = || -> Result<(Plan, Value, Value), String> {
         let (mut view, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
         attach(cwd, &mut view)?;
-        let plan: Plan = board_context::read(cwd, &file)?.ok_or("找不到承接计划")?;
+        let mut plan: Plan = board_context::read(cwd, &file)?.ok_or("找不到承接计划")?;
         if digest(&plan)? != token {
             return Err("承接计划已变化，请刷新".into());
         }
@@ -214,12 +216,65 @@ pub(in crate::code2book) async fn run(
             .iter()
             .find(|t| t["key"] == target)
             .ok_or("承接篇目不存在")?;
-        Ok((plan, packet(cwd, &view, row, task)?))
+        let mut data = packet(cwd, &view, row, task)?;
+        let prior = task["source_audit"]["items"].clone();
+        if let Some((check, draft)) = edit {
+            if task["can_revise"] != true {
+                return Err("请先撤回本篇人工核验".into());
+            }
+            if data["checks"].get(check).is_none() {
+                return Err("子问题不属于本篇".into());
+            }
+            if let Some(draft) = draft {
+                let item = revision::validate(&data, check, draft, task, current)?;
+                data["checks"][check] = json!(item);
+                let b = plan.breakdown.as_mut().ok_or("请先细化子问题")?;
+                b.tasks
+                    .get_mut(target)
+                    .ok_or("缺少本篇子问题")?
+                    .insert(check.into(), item);
+                // Even a previously blocked task may be restored by this edit.
+                let entry = view["reader_plans"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|p| p["origin"] == key && p["index"] == index)
+                    .unwrap();
+                let t = entry["targets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|t| t["key"] == target)
+                    .unwrap();
+                t["checks"] = data["checks"].clone();
+                t["source_blocked"] = json!(false);
+                handoffs(&view, target)?;
+                if compact(&data)?.len() > 24000 {
+                    return Err("修订后超出源码复核材料上限".into());
+                }
+            } else {
+                data["selected"] = json!(check);
+                // Keep the wider article goal and sibling cases out of the
+                // rewrite request. They invite merging the two exercises.
+                let selected = data["checks"][check].clone();
+                data["checks"] = json!({(check):selected});
+                data["previous"] = task["source_audit"]["items"][check].clone();
+            }
+        }
+        Ok((plan, data, prior))
     };
     let input = {
         let _lock = publication::lock(cwd, id)?;
         freeze()?.1
     };
+    if let Some((_, None)) = edit {
+        let suggested = revision::suggest(resolver, model, &input).await?;
+        let _lock = publication::lock(cwd, id)?;
+        if freeze()?.1 != input {
+            return Err("生成期间材料已变化，请刷新".into());
+        }
+        return Ok(suggested);
+    }
     let (raw, name, _) = semantic::trial_call(
         resolver,
         model,
@@ -236,7 +291,10 @@ pub(in crate::code2book) async fn run(
     };
     let report = render(&input, &record)?;
     let _lock = publication::lock(cwd, id)?;
-    let (mut plan, fresh) = freeze()?;
+    let (mut plan, fresh, prior) = freeze()?;
+    if let Some((check, Some(_))) = edit {
+        revision::require_support(&report, check, &prior)?;
+    }
     if fresh != input {
         return Err("复核期间源码或题目变化".into());
     }

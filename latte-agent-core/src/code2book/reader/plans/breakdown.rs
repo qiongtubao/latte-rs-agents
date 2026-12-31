@@ -78,7 +78,10 @@ fn teaching_len(text: &str) -> usize {
     text.chars().count() - tokens(text).map(|t| t.len() - 1).sum::<usize>()
 }
 
-fn parse(input: &Value, raw: &str) -> Result<BTreeMap<String, BTreeMap<String, Item>>, String> {
+pub(super) fn parse(
+    input: &Value,
+    raw: &str,
+) -> Result<BTreeMap<String, BTreeMap<String, Item>>, String> {
     let mut result: BTreeMap<String, Item> =
         decode(raw).map_err(|_| "拆分结果不是要求的子问题格式")?;
     let mut tasks = BTreeMap::<String, BTreeMap<String, Item>>::new();
@@ -122,7 +125,11 @@ fn parse(input: &Value, raw: &str) -> Result<BTreeMap<String, BTreeMap<String, I
         let test = point["test"].as_str().ok_or("缺少目录依据")?;
         for word in tokens(&item.question).chain(tokens(&item.criterion)) {
             if !tokens(goal).any(|s| s == word)
-                && (word.chars().all(|c| c.is_ascii_digit()) || !tokens(test).any(|s| s == word))
+                && (word.chars().all(|c| c.is_ascii_digit())
+                    || (!tokens(test).any(|s| s == word)
+                        && !point["source_names"]
+                            .as_array()
+                            .is_some_and(|names| names.iter().any(|name| name == word))))
             {
                 return Err(format!(
                     "{id} 引入了目录未授权的数字或标识符 {word}，请保留原始条件"
@@ -203,6 +210,7 @@ pub(in crate::code2book) async fn run(
         .find(|p| p["origin"] == key && p["index"] == index)
         .unwrap();
     for target in edited["targets"].as_array_mut().unwrap() {
+        target["source_blocked"] = json!(false);
         target["checks"] = json!(tasks.get(target["key"].as_str().unwrap()));
     }
     for k in &plan.targets {

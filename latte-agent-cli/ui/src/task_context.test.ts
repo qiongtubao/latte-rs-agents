@@ -136,12 +136,27 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
     {action:"split_question",question:0,snapshot:"assigned",model:"reader"});
   const audit={model:"reader",revision:"abc123",focus:{path:"a.c",start:1,end:1},
     items:{"B#example":{label:"supported",reason:"返回语句给出固定值",quotes:[{line:1,text:"return 64;"}]}}};
-  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[{...split,targets:[{...split.targets[0],source_audit:audit}]}]});
+  request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[{...split,targets:[{...split.targets[0],source_audit:audit,can_revise:true}]}]});
   btn("复核本篇源码")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("源码支持 · 返回语句给出固定值"));
   expect(dialog.textContent).toContain("L1  return 64;");
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"audit_source",question:0,snapshot:"refined",target:"B",model:"reader"});
+  btn("局部修订")!.click();
+  request.mockResolvedValueOnce({question:"调用后拿到哪个数？",criterion:"从返回语句找出结果。"});
+  btn("生成本题建议")!.click();
+  await vi.waitFor(()=>expect(dialog.querySelector("textarea")?.value).toBe("调用后拿到哪个数？"));
+  const edited=dialog.querySelector("textarea")!;
+  edited.value="实际拿到哪个数？";
+  edited.dispatchEvent(new Event("input"));
+  request.mockRejectedValueOnce(new Error("未通过源码复核"));
+  btn("复核并保存本题")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("未通过源码复核"));
+  expect(dialog.querySelector("textarea")?.value).toBe("实际拿到哪个数？");
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"revise_check",question:0,snapshot:"refined",target:"B",check:"B#example",model:"reader",
+     draft:{question:"实际拿到哪个数？",criterion:"从返回语句找出结果。"}});
+  btn("取消修订")!.click();
   const assessed={...split,sufficient:1,joint:{snapshot:"joint"},targets:[{...split.targets[0],
     assessment:{snapshot:"local2",result:{label:"sufficient",model:"reader",reason:"说明了返回依据",gap:"",checks:{"B#example":["E1"]},
       quotes:[{article:1,id:"E1",text:"函数体直接返回固定值。"}]}}}]};

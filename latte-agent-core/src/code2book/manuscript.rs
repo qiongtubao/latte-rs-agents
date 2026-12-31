@@ -112,6 +112,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorialAction {
+    ReviseCheck { question: usize, snapshot: String, target: String, check: String, model: String, draft: Option<Value> },
     AuditSource { question: usize, snapshot: String, target: String, model: String },
     SplitQuestion { question: usize, snapshot: String, model: String },
     AssessAnswer { question: usize, snapshot: String, target: Option<String>, model: String },
@@ -355,8 +356,11 @@ pub async fn editorial_action(
     }
     let prepare = |base: &str, version| candidate(cwd, id, ch, key_, base, version);
     match action {
+        EditorialAction::ReviseCheck { question, snapshot, target, check, model, draft } => {
+            reader::plans::facts::run(cwd, resolver, id, ch, key_, question, &snapshot, &target, &model, Some((&check, draft.as_ref()))).await
+        }
         EditorialAction::AuditSource { question, snapshot, target, model } => {
-            reader::plans::facts::run(cwd, resolver, id, ch, key_, question, &snapshot, &target, &model).await
+            reader::plans::facts::run(cwd, resolver, id, ch, key_, question, &snapshot, &target, &model, None).await
         }
         EditorialAction::SplitQuestion { question, snapshot, model } => {
             reader::plans::breakdown::run(cwd, resolver, id, ch, key_, question, &snapshot, &model).await

@@ -27,6 +27,12 @@ class Editor(fixture.Writer):
             assert "六十四" not in prompt and "_blocks" not in prompt
             return {k:dict(question=("首次调用返回什么？" if i==1 else "另一次调用返回什么？"),criterion="指出返回值与函数体中常量的关系。")
                     for i,k in enumerate(packet["checks"],1)}
+        if "你是面向初学者的技术编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert packet["selected"]=="two#claim" and packet["previous"]["label"]=="unsure"
+            assert "three#claim" not in prompt and "_blocks" not in prompt
+            return dict(question="调用后能拿到哪个数？",criterion="能从返回语句找到对应的常量。")
         if "你是独立的源码事实复核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -182,7 +188,21 @@ def check(tmp, server):
             assert api(url+"/review",audit)["items"]["two#claim"]["label"]=="unsure"
             assert "变化" in api(url+"/review",audit,True)
             assert "变化" in api(url+"/review",assess("two"),True)
+            before=ledger.read_bytes()
+            revise=dict(audit,action="revise_check",check="two#claim",snapshot=token())
+            draft=api(url+"/review",revise)
+            assert ledger.read_bytes()==before
+            assert "不属于" in api(url+"/review",dict(revise,check="three#claim"),True)
+            assert "仅能" in api(url+"/review",dict(revise,draft=dict(draft,basis="替换")),True)
+            assert "未保存" in api(url+"/review",dict(revise,draft=draft),True)
+            assert ledger.read_bytes()==before
             server.fact_label="supported"
+            assert api(url+"/review",dict(revise,draft=draft))["items"]["two#claim"]["label"]=="supported"
+            changed=json.loads(ledger.read_text())["breakdown"]["tasks"]
+            original=json.loads(before)["breakdown"]["tasks"]
+            assert changed["three"]==original["three"]
+            assert changed["two"]["two#claim"]==dict(draft,basis=original["two"]["two#claim"]["basis"])
+            assert "变化" in api(url+"/review",dict(revise,draft=draft),True)
             assert api(url+"/review",dict(audit,snapshot=token()))["items"]["two#claim"]["quotes"][0]["text"]=="int alloc(void) { return 64; }"
             server.omit_checks=True
             assert "逐项" in api(url+"/review",assess("two"),True)
@@ -194,6 +214,7 @@ def check(tmp, server):
             assert "最新有效" in api(url+"/review",verify("two",fixture.ANSWER,True),True)
             assert api(url+"/review",proof)["saved"]
             assert "人工核验" in api(url+"/review",dict(split,snapshot=token()),True)
+            assert "人工核验" in api(url+"/review",dict(revise,snapshot=token(),draft=draft),True)
             assert "计划已变化" in api(url+"/review",proof,True)
             assert api(url+"/review",verify("three",fixture.ANSWER))["saved"]
             assert set(json.loads(ledger.read_text())["answers"])=={"two","three"}

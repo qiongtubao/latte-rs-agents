@@ -39,7 +39,7 @@ type SourceAudit = {
 type ReaderPlan = {
   sufficient?:number; joint?:Assessment; can_split?:boolean;designer?:string;stale_checks?:boolean;
   origin:string; index:number; snapshot:string; verified:number; complete:boolean;
-  targets:{source_audit?:SourceAudit;source_blocked?:boolean;assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+  targets:{can_revise?:boolean;source_audit?:SourceAudit;source_blocked?:boolean;assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
 };
 type BookContext = {
   reader_plans?:ReaderPlan[];
@@ -123,6 +123,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const t = refs.get(a.reference);
     return t ? button(t.id + " · " + a.title, () => navigate(t)) : element("strong", a.title);
   }
+  type CheckDraft={question:string;criterion:string};
+  const drafts=new Map<string,CheckDraft>();
   let reading="", readingError="", selected="", models:string[]|undefined;
   async function askReader(a:Article,route=false) {
     if(reading)return;
@@ -143,16 +145,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
-  async function editPlan(a:Article,index:number,snapshot:string,action:string,extra={}){
+  async function editPlan(a:Article,index:number,snapshot:string,action:string,extra={},preview?:(v:CheckDraft)=>void){
     if(reading)return;
     reading=a.key;
     readingError="";
     draw();
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
-      await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+      const result=await getTransport().request<CheckDraft>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
         {action,snapshot,question:index,...extra});
-      if(dialog.open)await load();
+      if(preview)preview(result);
+      else if(dialog.open)await load();
     }catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
@@ -338,6 +341,49 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                     code.append(element("summary","查看源码 · "+finding.quotes.length+" 行"),
                       element("pre",finding.quotes.map(q=>"L"+q.line+"  "+q.text).join("\n")));
                     box.append(code);
+                  }
+                }
+                if(step.can_revise){
+                  const draftKey=JSON.stringify([plan.snapshot,id]);
+                  const draft=drafts.get(draftKey);
+                  if(!draft){
+                    const start=button("局部修订",()=>{
+                      drafts.set(draftKey,{question:check.question,criterion:check.criterion});
+                      readingError="";
+                      draw();
+                    });
+                    start.disabled=!!reading;
+                    box.append(start);
+                  }else{
+                    const form=element("fieldset");
+                    form.append(element("legend","仅修订本题 · 原目录条件保持不变"));
+                    for(const field of ["question","criterion"] as const){
+                      const label=element("label",field==="question"?"修订问题":"修订验收标准");
+                      const input=element("textarea");
+                      input.rows=field==="question"?2:4;
+                      input.style.width="100%";
+                      input.value=draft[field];
+                      input.disabled=!!reading;
+                      input.oninput=()=>{draft[field]=input.value};
+                      label.append(input);
+                      form.append(label);
+                    }
+                    const params={target:step.key,check:id,model:selected};
+                    const suggest=button(!models?.length?"加载修订模型":"生成本题建议",()=>{
+                      if(!models?.length){void askReader(a);return}
+                      if((draft.question!==check.question||draft.criterion!==check.criterion)&&!window.confirm("用新建议替换输入框中的草稿？"))return;
+                      void editPlan(a,i,plan.snapshot,"revise_check",params,v=>drafts.set(draftKey,v));
+                    });
+                    const save=button("复核并保存本题",()=>{
+                      void editPlan(a,i,plan.snapshot,"revise_check",{...params,draft});
+                    });
+                    const cancel=button("取消修订",()=>{drafts.delete(draftKey);readingError="";draw()});
+                    suggest.disabled=!!reading||!!models?.length&&!selected;
+                    save.disabled=!!reading||!selected;
+                    cancel.disabled=!!reading;
+                    form.append(text("建议只填入草稿。保存前会重新复核本篇源码，已发布正文保持不变。"),suggest,save,cancel);
+                    if(readingError)form.append(text(readingError));
+                    box.append(form);
                   }
                 }
                 const refs=step.assessment?.result?.checks?.[id];

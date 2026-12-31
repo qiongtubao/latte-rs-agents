@@ -2,8 +2,8 @@
 //! target changes the model's routing evidence. A new source invalidates it.
 use super::*;
 pub(in crate::code2book) mod assessment;
-pub(in crate::code2book) mod facts;
 pub(in crate::code2book) mod breakdown;
+pub(in crate::code2book) mod facts;
 
 #[derive(Serialize, Deserialize)]
 struct Plan {
@@ -126,6 +126,7 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), S
                 let mut task = json!({"key":k,"goal":t["question"],"status":"planned"});
                 if let Some(b) = active {
                     task["checks"] = json!(b.tasks.get(k));
+                    task["can_revise"] = json!(!plan.answers.contains_key(k));
                     if let Some(record) = b.audits.get(k) {
                         facts::project(cwd, view, t, &mut task, record);
                     }
