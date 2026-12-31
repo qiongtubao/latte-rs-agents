@@ -102,10 +102,6 @@ async fn search(memory: &Memory, saved: &Book, a: &Article) -> (Vec<Hit>, Value)
     }
 }
 
-fn automatic() -> bool {
-    std::env::var("LATTE_BOOK_MEMORY_AUTO").as_deref() == Ok("1")
-}
-
 // Serialize memory refreshes separately. Take a consistent snapshot under
 // the publication lock, but never hold that lock over backend I/O.
 async fn sync(cwd: &Path, project: &Path, book: &str, force: bool) -> Result<Value, String> {
@@ -169,8 +165,14 @@ async fn sync(cwd: &Path, project: &Path, book: &str, force: bool) -> Result<Val
     )
 }
 
-pub(super) async fn after_commit(cwd: &Path, project: &Path, book: &str) -> String {
-    if !automatic() {
+pub(super) async fn after_commit(
+    cwd: &Path,
+    project: &Path,
+    book: &str,
+    workflow: &str,
+    flag: Option<bool>,
+) -> String {
+    if !lifecycle::enabled(project, workflow, flag) {
         return String::new();
     }
     let result = tokio::time::timeout(
@@ -246,6 +248,61 @@ fn lessons(
     stop: Option<&str>,
     verified_only: bool,
 ) -> Vec<(usize, Record)> {
+    project_lessons(project, book, outline, stop)
+        .into_iter()
+        .filter(|r| !verified_only || matches!(r.state, "explained" | "confirmed"))
+        .map(|r| {
+            (
+                r.index,
+                Record {
+                    id: r.key,
+                    text: r.text,
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+pub(super) struct LessonState {
+    index: usize,
+    chapter: String,
+    key: String,
+    title: String,
+    state: &'static str,
+    text: String,
+    causes: BTreeSet<String>,
+}
+
+pub fn book_lifecycle(project: &Path, book: &str) -> Result<Value, String> {
+    if !key(book) {
+        return Err("无效大纲".into());
+    }
+    let _guard = publication::lock(project, book)?;
+    let saved = snapshot(project, book)?;
+    if board_context::open(
+        project,
+        &format!(".latte/code2book/{book}/pending-publication.json"),
+    )?
+    .is_some()
+    {
+        return Err("发布尚未完成".into());
+    }
+    lifecycle::queue(project, book)?;
+    Ok(json!({"lessons":project_lessons(project,book,&saved.outline,None)}))
+}
+
+pub(super) fn project_lessons(
+    project: &Path,
+    book: &str,
+    outline: &Outline,
+    stop: Option<&str>,
+) -> Vec<LessonState> {
+    let pending = lifecycle::queue(project, book);
+    let manifest = board_context::read::<BTreeMap<String, String>>(
+        project,
+        &format!(".latte/code2book/{book}/page-hashes.json"),
+    );
     let mut hashes = BTreeMap::<String, String>::new();
     let mut rows = vec![];
     for (index, (ch, a)) in outline
@@ -264,9 +321,36 @@ fn lessons(
             continue;
         }
         let path = published_draft(book, &ch.key, &a.key);
+        let mut exists = true;
+        let mut confirmed = false;
+        let mut causes = pending
+            .as_ref()
+            .ok()
+            .and_then(|q| q.get(&a.key))
+            .cloned()
+            .unwrap_or_default();
         let recap = (|| -> Option<String> {
             use std::io::Read;
-            let file = board_context::open(project, &path).ok()??;
+            let Some(file) = board_context::open(project, &path).ok()? else {
+                exists = false;
+                return None;
+            };
+            if !causes.is_empty() || pending.is_err() {
+                return None;
+            }
+            if let Some(pages) = manifest.as_ref().ok()? {
+                let md = paths(book, &ch.key, &a.key).0;
+                let mut bytes = Vec::new();
+                board_context::open(project, &md)
+                    .ok()??
+                    .take(2 * 1024 * 1024)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if pages.get(&md) != Some(&publication::sha256(&bytes)) {
+                    causes.insert("磁盘正文与验收版本不一致".into());
+                    return None;
+                }
+            }
             let mut raw = vec![];
             file.take(2 * 1024 * 1024).read_to_end(&mut raw).ok()?;
             let data: Value = serde_json::from_slice(&raw).ok()?;
@@ -286,26 +370,45 @@ fn lessons(
             {
                 return None;
             }
+            if summary.trim().is_empty() {
+                return None;
+            }
+            confirmed = data["_blocks"]["manual"]["confirmed"] == true;
             hashes.insert(a.key.clone(), publication::sha256(&raw));
             Some(summary.chars().take(160).collect())
         })();
-        let text = match recap {
-            Some(summary) if !summary.trim().is_empty() => {
-                format!("已核验正文小结 · {} · {}", a.title, summary)
+        let (state, text) = match recap {
+            Some(summary) if confirmed => (
+                "confirmed",
+                format!("人工确认 · 已核验正文小结 · {} · {}", a.title, summary),
+            ),
+            Some(summary) => (
+                "explained",
+                format!("已核验正文小结 · {} · {}", a.title, summary),
+            ),
+            None if exists => {
+                if causes.is_empty() {
+                    causes.insert("正文验收记录或前文版本已失效".into());
+                }
+                ("invalid", format!("已失效，禁止引用 · {}", a.title))
             }
-            _ if verified_only => continue,
-            _ => match step {
-                Some(step) => format!("大纲目标，未核实正文 · {} · {}", a.title, step.goal),
-                None => format!("大纲问题，未核实正文 · {} · {}", a.title, a.question),
-            },
+            None => (
+                "planned",
+                match step {
+                    Some(step) => format!("大纲目标，未核实正文 · {} · {}", a.title, step.goal),
+                    None => format!("大纲问题，未核实正文 · {} · {}", a.title, a.question),
+                },
+            ),
         };
-        rows.push((
+        rows.push(LessonState {
             index,
-            Record {
-                id: a.key.clone(),
-                text,
-            },
-        ));
+            chapter: ch.key.clone(),
+            key: a.key.clone(),
+            title: a.title.clone(),
+            state,
+            text,
+            causes,
+        });
     }
     rows
 }
@@ -346,8 +449,9 @@ pub(super) async fn writing(
     book: &str,
     saved: &Book,
     article: &str,
+    flag: Option<bool>,
 ) -> Option<Value> {
-    if !automatic() {
+    if !lifecycle::enabled(project, ARTICLE_WORKFLOW, flag) {
         return None;
     }
     let current = outline_articles(&saved.outline).find(|r| r.key == article)?;
@@ -436,7 +540,15 @@ pub(super) fn earlier(
         .filter(|h| h.record_id.is_none())
         .map(|h| terms(&h.text))
         .collect();
-    for (index, r) in lessons(project, book, outline, Some(&current.key), false) {
+    for row in project_lessons(project, book, outline, Some(&current.key)) {
+        if row.state == "invalid" {
+            continue;
+        }
+        let index = row.index;
+        let r = Record {
+            id: row.key,
+            text: row.text,
+        };
         if Some(&r.id) == prev || r.id == reader.from {
             continue;
         }
@@ -486,10 +598,14 @@ fn memory_is_bounded_and_excludes_future_direct_and_adjacent_lessons() {
     let a = &outline.parts[0].chapters[0].articles;
     assert_eq!(qmd_phrase(&outline, &a[7]).as_deref(), Some("缓存取值"));
     assert!(qmd_phrase(&outline, &a[0]).is_none());
+    let states = project_lessons(dir.path(), "demo", &outline, None);
+    assert_eq!(states[5].state, "invalid");
+    assert_eq!(states[4].state, "planned");
+    assert!(!states[5].text.contains("未经审核"));
     let found = earlier(dir.path(), "demo", &outline, &a[7], &[]);
     assert_eq!(
         found.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-        ["earlier-lesson-5", "earlier-lesson-4", "earlier-lesson-3"]
+        ["earlier-lesson-4", "earlier-lesson-3", "earlier-lesson-1"]
     );
     assert!(found
         .iter()

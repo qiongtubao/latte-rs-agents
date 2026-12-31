@@ -8,6 +8,7 @@ type Article = {
   suggestions: { target: string | null; suggestion: string; manual_reason?: string }[];
 };
 type BookContext = {
+  memory?: {key:string;state:"planned"|"explained"|"confirmed"|"invalid";causes:string[];text:string}[];
   question_audit?: {
     published: number; total: number; current: number; verified: number;
     assigned: number; unassigned: number; reopened: number; repeated: string[];
@@ -97,6 +98,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const views: [string,number | undefined][] = [["任务列表", family.length]];
     if (isBook) views.push(["拆分审核", book?.planning.filter(r => r.verdict === "reject").length],
       ["写作追问", book?.questions?.length], ["已发布", book && summary.length], ["审读建议", book && advice.length]);
+    if (book?.memory) views.push(["书稿记忆",book.memory.length],["待复审",book.memory.filter(r=>r.state==="invalid").length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -131,6 +133,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if (active === "书稿记忆" || active === "待复审") {
+      const labels={planned:"计划讲解",explained:"已经讲解",confirmed:"人工确认",invalid:"已失效"};
+      for(const r of book.memory||[]){
+        if(active==="待复审" && r.state!=="invalid")continue;
+        const article=book.articles.find(a=>a.key===r.key);
+        if(!article)continue;
+        const causes=r.causes.map(k=>book?.articles.find(a=>a.key===k)?.title||k);
+        row(element("strong",labels[r.state]+" · "),link(article),text(causes.length?"需复审，相关前文或原因 · "+causes.join("、"):r.text));
+      }
+      empty="没有待复审的文章";
     } else if (active === "拆分审核") {
       empty = "当前大纲没有拆分审核记录";
       book.planning.forEach((r, i) => row(element("strong", (i+1) + " · " +

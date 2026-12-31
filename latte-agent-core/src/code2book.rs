@@ -52,10 +52,13 @@ mod iteration;
 pub use iteration::manual::rejected_copy;
 mod consistency;
 mod reader_copy;
+mod lifecycle;
+pub use lifecycle::{memory_policy, MemoryPolicy};
 mod recall;
+pub use recall::book_lifecycle;
 pub use recall::{index_memory, preview_memory, sync_memory};
 mod manuscript;
-pub use manuscript::{manuscript, Revision as ManuscriptRevision};
+pub use manuscript::{editorial_action, EditorialAction, manuscript, Revision as ManuscriptRevision};
 mod routing;
 pub use routing::{reading_plan, ReadingPlan};
 mod semantic;
@@ -7835,7 +7838,7 @@ pub(crate) async fn execute(
             publication::initialize_pages(cwd, wf_id, &book, &rel)?;
             atomic_write(cwd, &book_store(wf_id), &encode(&book)?)?;
             drop(_guard);
-            let memory = recall::after_commit(&ctx.cwd, cwd, wf_id).await;
+            let memory = recall::after_commit(&ctx.cwd, cwd, wf_id, &workflow.name, workflow.use_memory).await;
             let next = book
                 .source_scope
                 .as_ref()
@@ -7889,17 +7892,24 @@ pub(crate) async fn execute(
                     return Err("历史命令需要单独的文章引用".into());
                 }
                 let restore = matches!(request, publication::history::Request::Restore(_));
+                if restore && lifecycle::queue(cwd, id)?.contains_key(article) {
+                    return Err("该篇仍待复审，不能直接恢复历史验收稿".into());
+                }
                 let result = publication::history::execute(cwd, &book, &reference, request, workflow)?;
                 drop(_guard);
                 if restore {
-                    let memory = recall::after_commit(&ctx.cwd, cwd, id).await;
+                    let memory = recall::after_commit(&ctx.cwd, cwd, id, &workflow.name, workflow.use_memory).await;
                     if !memory.is_empty() {
                         return Ok(format!("{result}\n{memory}"));
                     }
                 }
                 return Ok(result);
             }
+            lifecycle::require_ready(cwd, id, &book, article)?;
             let (material, mut payload, inputs, policy) = prepare_article(cwd, topic, &book, workflow)?;
+            if let Some(changes) = lifecycle::recheck_inputs(cwd, id, &book, article)? {
+                payload["_recheck_upstream"] = changes;
+            }
             let polish_base = if polish::selection(topic).is_some() {
                 let (_, before) = publication::verified_base(cwd, id, &book, chapter, article, &material, &inputs, None)?
                     .ok_or("当前验收稿已过期，请先更新文章")?;
@@ -7933,7 +7943,7 @@ pub(crate) async fn execute(
                 payload["_article_base"] = json!(publication::article_base(cwd, id, chapter, article)?);
                 drop(_guard);
                 if polish_base.is_none() && workflow.name == ARTICLE_WORKFLOW {
-                    if let Some(rows) = recall::writing(&ctx.cwd, cwd, id, &book, article).await {
+                    if let Some(rows) = recall::writing(&ctx.cwd, cwd, id, &book, article, workflow.use_memory).await {
                         payload["_reading_memory"] = rows;
                     }
                 }
@@ -7945,6 +7955,8 @@ pub(crate) async fn execute(
                 .and_then(|fields| fields.remove("_article_base"))
                 .ok_or("缺少本篇验收稿版本，请重新加载文章材料")?;
             let base = base.as_str().ok_or("本篇验收稿版本无效，请重新加载文章材料")?;
+            let memory_sources = observed["_reading_memory"].as_array().map(|rows|
+                rows.iter().filter_map(|row| row["key"].as_str().map(str::to_owned)).collect::<Vec<_>>());
             if !recall::check_frozen(cwd, id, &book, article, &mut observed) {
                 return Err("引用的前文小结已变化，请重新加载文章材料".into());
             }
@@ -8021,6 +8033,12 @@ pub(crate) async fn execute(
                 .map(|step| article_batches::signatures(&payload, &draft, step))
                 .transpose()?;
             let signatures = blocks.get_or_insert_with(|| json!({}));
+            if let Some(changes) = payload.get("_recheck_upstream") {
+                signatures["rechecked_after"] = json!(publication::sha256(compact(changes)?.as_bytes()));
+            }
+            if let Some(keys) = memory_sources {
+                signatures["memory_sources"] = json!(keys);
+            }
             signatures["evidence"] = policy.evidence();
             if let Some(checks) = vars.get("point_attempt").and_then(|raw| points::checked(&material, &draft, raw)) {
                 signatures["point_checks"] = checks;
@@ -8049,7 +8067,7 @@ pub(crate) async fn execute(
             let advice = polish::save(cwd, &reference, &draft, vars, previous)
                 .unwrap_or_else(|e| format!("\n可选建议保存失败：{e}"));
             drop(_guard);
-            let memory = recall::after_commit(&ctx.cwd, cwd, id).await;
+            let memory = recall::after_commit(&ctx.cwd, cwd, id, &workflow.name, workflow.use_memory).await;
             Ok(format!(
                 "BOOK_ARTICLE: {md_path}\n{memory}已发布《{}》· [{md_path}]({md_path}){comparison}{advice}",
                 material.title

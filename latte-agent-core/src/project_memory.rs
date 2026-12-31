@@ -69,7 +69,70 @@ struct Retain {
     text: String,
 }
 
-pub(crate) fn register(
+// Only the user-owned host configuration can select an executable. A checkout
+// cannot opt itself in to launching an MCP server. The MCP registry is process
+// wide, so bind just one project and never give this connection write access.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpRegistration {
+    project: std::path::PathBuf,
+    command: std::path::PathBuf,
+}
+
+async fn connect_memory(tm: &Arc<dyn ToolManager>, cwd: &Path) -> Option<usize> {
+    use crate::tool_docs::{parse_mcp_connect_result, record_mcp_tools};
+    static CONNECTION: tokio::sync::Mutex<Option<(String, usize)>> =
+        tokio::sync::Mutex::const_new(None);
+    let home = crate::global_config::GlobalConfig::global_dir()?;
+    let spec = std::fs::read_to_string(home.join("mcp.d/latte-memory.toml")).ok()?;
+    let spec: McpRegistration = toml::from_str(&spec).ok()?;
+    let project = cwd.canonicalize().ok()?;
+    if project != spec.project
+        || !spec.command.is_absolute()
+        || std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let path = project.join(".latte/memory.toml");
+    let cfg = Config::load(&path).ok()?;
+    if matches!(cfg.backend, latte_agent_mem::Backend::Off) {
+        return None;
+    }
+    let parts = [
+        spec.command.to_str()?,
+        path.to_str()?,
+        project.to_str()?,
+        "agent",
+    ];
+    // The existing mcp_connect transport splits on whitespace.
+    if parts.iter().any(|arg| arg.contains(char::is_whitespace)) {
+        tracing::warn!("memory MCP requires paths without whitespace");
+        return None;
+    }
+    let command = parts.join(" ");
+    let mut slot = CONNECTION.lock().await;
+    if let Some((bound, index)) = slot.as_ref() {
+        return (bound == &command).then_some(*index);
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tm.execute("mcp_connect", json!({"command":command}), None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let tools = parse_mcp_connect_result(&result);
+    if tools.len() != 1 || tools[0].name != RECALL {
+        tracing::warn!("memory MCP did not offer the expected read-only tool");
+        return None;
+    }
+    let index = result["server_index"].as_u64()? as usize;
+    record_mcp_tools(&command, index, tools);
+    *slot = Some((command, index));
+    Some(index)
+}
+
+pub(crate) async fn register(
     tm: &Arc<dyn ToolManager>,
     cwd: &Path,
     allowed: &std::collections::HashSet<String>,
@@ -89,7 +152,12 @@ pub(crate) fn register(
             return Ok(false);
         }
     };
-    attach(tm, Arc::new(memory), read, write)?;
+    let proxy = if read {
+        connect_memory(tm, cwd).await.zip(tm.get_tool("mcp_call"))
+    } else {
+        None
+    };
+    attach(tm, Arc::new(memory), read, write, proxy)?;
     Ok(true)
 }
 
@@ -98,10 +166,12 @@ fn attach(
     memory: Arc<Memory>,
     read: bool,
     write: bool,
+    proxy: Option<(usize, Tool)>,
 ) -> Result<(), serde_json::Error> {
     if read {
         let store = memory.clone();
-        let handler: SharedToolHandler = Arc::new(move |input, _| {
+        let handler: SharedToolHandler = Arc::new(move |input, ctx| {
+            let proxy = proxy.clone();
             let store = store.clone();
             Box::pin(async move {
                 let args: Recall = serde_json::from_value(input)
@@ -109,6 +179,22 @@ fn attach(
                 let limit = args.limit.unwrap_or(5);
                 if !(1..=8).contains(&limit) {
                     return Err(ToolError::other("limit must be 1..8"));
+                }
+                if let Some((index, call)) = proxy {
+                    let result = (call.handler)(
+                        json!({
+                            "server_index":index, "tool":RECALL,
+                            "arguments":{"query":args.query,"limit":limit}
+                        }),
+                        ctx,
+                    )
+                    .await?;
+                    return result["content"][0]["text"]
+                        .as_str()
+                        .filter(|_| result["isError"] == false)
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .filter(|v| v["hits"].is_array())
+                        .ok_or_else(|| ToolError::other("memory MCP recall failed"));
                 }
                 let hits = store
                     .recall(&args.query, limit)
@@ -214,13 +300,13 @@ mod tests {
         let manager =
             || -> Arc<dyn ToolManager> { latte_rs_agent_tools::prelude::create_tool_manager() };
         let tm = manager();
-        attach(&tm, store(), true, true).unwrap();
+        attach(&tm, store(), true, true, None).unwrap();
         let r = command(Some(&tm), &["retain", "theme", "缓存", "复用"])
             .await
             .unwrap();
         assert_eq!(r["receipt"], "stored");
         let reader = manager();
-        attach(&reader, store(), true, false).unwrap();
+        attach(&reader, store(), true, false, None).unwrap();
         assert!(command(Some(&reader), &["retain", "bad", "text"])
             .await
             .is_err());

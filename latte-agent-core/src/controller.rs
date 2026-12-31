@@ -5442,7 +5442,7 @@ pub async fn build_tool_manager_at(
         keep.insert("code_graph".into());
     }
 
-    let memory = crate::project_memory::register(&mgr, cwd, &keep)?;
+    let memory = crate::project_memory::register(&mgr, cwd, &keep).await?;
     // Bind project tools after caching the process-wide pool. Apply the
     // same per-tool allowlist to CLI, Web, and workflow runners.
     let docs = ["doc_graph_scan", "doc_graph_context", "doc_write", "doc_index"]

@@ -1329,6 +1329,7 @@ export interface StepForm {
 }
 
 export interface WorkflowForm {
+  use_memory?: boolean | null;
   name: string;
   description: string;
   command?: string | null;
@@ -1337,6 +1338,7 @@ export interface WorkflowForm {
 }
 
 export interface WorkflowDetail {
+  use_memory?: boolean | null;
   name: string;
   description: string;
   max_rounds: number | null;

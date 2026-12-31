@@ -1430,6 +1430,35 @@ pub(crate) async fn book_reader_models(State(state): State<AppState>) -> Json<Ve
     Json(names)
 }
 
+pub(crate) async fn book_memory_policy(
+    method: axum::http::Method, State(state): State<AppState>,
+    change: Option<Json<latte_agent_core::code2book::MemoryPolicy>>,
+) -> Result<Json<serde_json::Value>, (StatusCode,String)> {
+    if (method == axum::http::Method::POST) != change.is_some() {
+        return Err((StatusCode::BAD_REQUEST,"请使用 POST 提交书稿记忆设置".into()));
+    }
+    latte_agent_core::code2book::memory_policy(&state.backend.cwd,change.map(|Json(p)|p))
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST,e))
+}
+
+pub(crate) async fn book_lifecycle(
+    axum::extract::Path(book): axum::extract::Path<String>, State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode,String)> {
+    let cwd=state.backend.cwd.clone();
+    tokio::task::spawn_blocking(move || latte_agent_core::code2book::book_lifecycle(&cwd,&book))
+        .await.map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"无法读取书稿状态".into()))?
+        .map(Json).map_err(|e|(StatusCode::BAD_REQUEST,e))
+}
+
+pub(crate) async fn book_editorial_action(
+    axum::extract::Path((book,ch,key)): axum::extract::Path<(String,String,String)>,
+    State(state): State<AppState>,
+    Json(action): Json<latte_agent_core::code2book::EditorialAction>,
+) -> Result<Json<serde_json::Value>, (StatusCode,String)> {
+    latte_agent_core::code2book::editorial_action(&state.backend.cwd,&state.backend.resolver,&book,&ch,&key,action)
+        .await.map(Json).map_err(|e|(StatusCode::BAD_REQUEST,e))
+}
+
 pub(crate) async fn book_manuscript(
     method: axum::http::Method,
     axum::extract::Path((book, chapter, article)): axum::extract::Path<(String,String,String)>,

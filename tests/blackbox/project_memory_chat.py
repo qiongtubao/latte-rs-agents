@@ -68,7 +68,7 @@ class Reader(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def check_ui(binary, repo, models, env):
+def check_ui(binary, repo, models, env, mcp=None):
     tmp = models.parent
     (tmp / "static").mkdir()
     with socket.socket() as sock:
@@ -104,9 +104,23 @@ def check_ui(binary, repo, models, env):
                 time.sleep(.15)
             else:
                 raise AssertionError("memory_recall missing from tool panel")
+            if mcp:
+                servers = api("tools")["mcp_servers"]
+                assert servers == [f"{mcp} {repo}/.latte/memory.toml {repo} agent"], servers
+                def tool(name, **args):
+                    result = api("tools/test", dict(tool_id=name, args=args))
+                    assert result["ok"], result
+                    return json.loads(result["response"])
+                assert tool("mcp_list")["count"] == 1
+                call = tool("mcp_call", server_index=0, tool="memory_recall",
+                            arguments={"query": "缓存"})
+                assert json.loads(call["content"][0]["text"])["hits"][0]["id"] == "rule"
             sid = api("sessions", {})["session_id"]
             api("chat/send", dict(session_id=sid, message="请查询有关缓存的项目记忆"))
             assert server.received.wait(20), "missing read-only tool result"
+            if mcp:
+                assert tool("mcp_list")["count"] == 1
+                print("PASS persistent MCP registration and single connection")
             print("PASS UI recall from CLI session")
         finally:
             proc.terminate()
@@ -178,7 +192,16 @@ tools = ["read"]
         if args.mcp:
             check_mcp(args.mcp, path, repo, chat)
         if args.ui:
-            check_ui(binary, repo, models, env)
+            if args.mcp:
+                mcp = args.mcp.resolve()
+                spec = path.parent / "mcp.d" / "latte-memory.toml"
+                spec.parent.mkdir()
+                spec.write_text(f'project = "{repo}"\ncommand = "{mcp}"\n')
+                local.write_text(path.read_text())
+                assert chat("recall 缓存")["hits"][0]["id"] == "rule"
+                check_ui(binary, repo, models, env, mcp)
+            else:
+                check_ui(binary, repo, models, env)
 
 
 if __name__ == "__main__":

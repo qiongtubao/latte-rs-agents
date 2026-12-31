@@ -40,7 +40,7 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
   note.style.cssText="width:100%;box-sizing:border-box";
   const decision=element("select");
   decision.setAttribute("aria-label","正文审核状态");
-  for (const [k,v] of Object.entries({draft:"修订中",revise:"要求修改",accepted:"人工确认"})) decision.add(new Option(v,k));
+  for (const [k,v] of Object.entries({draft:"修订中",revise:"要求修改",accepted:"建议通过（未发布）"})) decision.add(new Option(v,k));
   const preview=action("预览修订稿"), save=action("保存修订稿"), download=action("下载 Markdown");
   const rendered=element("div");
   rendered.hidden=true;
@@ -50,7 +50,50 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
   pre.style.whiteSpace="pre-wrap";
   source.append(element("summary","对照原文"),pre);
   let current:Revision|undefined;
-  const pending=()=>{ status.textContent="有未保存的修改，关闭前请保存或下载。"; };
+  const review=action("技术复审"), publish=action("确认发布");
+  const reviewer=element("select");
+  reviewer.setAttribute("aria-label","技术复审模型");
+  reviewer.add(new Option("选择技术复审模型",""));
+  const verdict=element("div");
+  verdict.style.whiteSpace="pre-wrap";
+  let token="";
+  let busy=false;
+  const clear=()=>{token="";publish.disabled=true;verdict.textContent="";};
+  reviewer.onchange=clear;
+  clear();
+  function lock(value:boolean){
+    busy=value;
+    for(const control of [area,note,decision,save,reviewer,review])control.disabled=value;
+    publish.disabled=value||!token;
+  }
+  review.onclick=async()=>{
+    if(!current?.version || area.value!==current.markdown || note.value!==current.note || decision.value!==current.status){
+      status.textContent="请先保存当前修订稿。";return;
+    }
+    if(!reviewer.value){status.textContent="请选择技术复审模型。";return;}
+    clear();lock(true);status.textContent="正在核对正文与固定版本源码…";
+    try{
+      const data=await getTransport().request<{token:string|null;verdict:{label:string;reason:string;quote:string;line:string};impact:Record<string,string[]>}>("POST",url+"/review",
+        {action:"review",base:current.base,version:current.version,model:reviewer.value});
+      const v=data.verdict;
+      token=data.token||"";
+      status.textContent=token?"复审通过，请核对后确认发布。":v.label==="unsure"?"证据不足，请补充后复审。":"技术复审退回，请修改。";
+      verdict.textContent=[v.reason,v.quote?v.line+" · "+v.quote:"","发布后待复审 · "+(Object.keys(data.impact).join("、")||"无")].filter(Boolean).join("\n");
+    }catch(e){status.textContent="复审失败，原文未变。"+String(e);}
+    finally{lock(false);}
+  };
+  publish.onclick=async()=>{
+    if(!token || !current || !confirm("将替换正式文章，更新整书目录，并标记受影响的后文。确认发布？"))return;
+    lock(true);status.textContent="正在发布…";
+    try{
+      const data=await getTransport().request<{pending:Record<string,string[]>;memory:string;edition:string}>("POST",url+"/review",
+        {action:"publish",base:current.base,version:current.version,token});
+      token="";busy=false;
+      status.textContent="发布完成，已更新目录。待复审 "+Object.keys(data.pending).length+" 篇。"+data.edition+data.memory+"请关闭并重新打开文章。";
+      open.disabled=true;
+    }catch(e){clear();lock(false);status.textContent="未确认发布结果，请刷新核对。"+String(e);}
+  };
+  const pending=()=>{ clear(); status.textContent="有未保存的修改，关闭前请保存或下载。"; };
   area.oninput=()=>{ decision.value="draft"; pending(); };
   note.oninput=decision.onchange=pending;
   preview.onclick=()=>{
@@ -75,13 +118,13 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
       status.textContent="请填写正文，要求修改时还需填写审核意见。"; return;
     }
     const edit={...current,markdown:area.value,note:note.value,status:decision.value};
-    save.disabled=area.disabled=note.disabled=decision.disabled=true;
+    clear();lock(true);
     try {
       const result=await getTransport().request<Saved>("POST",url,edit);
       current=result.revision;
       status.textContent="修订稿已保存 · 版本 "+current.version+"，已发布原文保持不变。";
     } catch(e) { status.textContent="保存失败，编辑内容已保留。"+String(e); }
-    finally { save.disabled=area.disabled=note.disabled=decision.disabled=false; }
+    finally {lock(false);}
   };
   open.onclick=async()=>{
     panel.hidden=!panel.hidden;
@@ -99,12 +142,17 @@ export function attachManuscript(view: HTMLElement, path: string, original: stri
       note.value=current.note;
       decision.value=current.status;
       status.textContent=current.version?"已恢复版本 "+current.version:"从已发布原文开始修订。";
-      panel.append(element("p","保存到本项目的独立修订稿。人工确认不会替换原文，也不会进入整书导出。"),
-        source,area,rendered,note,decision,save,preview,download);
+      void getTransport().request<string[]>("GET","/api/books/reader-models").then(models=>{
+        for(const name of models)reviewer.add(new Option(name,name));
+        if(!models.length)status.textContent="未配置复审模型，可先保存草稿。";
+      }).catch(()=>{status.textContent="模型列表不可用，仍可保存修订。";});
+      panel.append(element("p","只改 latte:block 和 latte:end 之间的正文，保留标记和段首标签。先保存，再选择模型核对正文与源码。确认发布后才能用于整书。"),
+        source,area,rendered,note,decision,save,preview,download,element("hr"),reviewer,review,publish,verdict,status);
     } catch(e) {status.textContent="读取失败。"+String(e);}
     finally { open.disabled=false; }
   };
   view.addEventListener("beforeclose",e=>{
+    if(busy){e.preventDefault();return;}
     if (current && (area.value!==current.markdown || note.value!==current.note || decision.value!==current.status)
       && !confirm("有未保存的修订，确定放弃并关闭？")) e.preventDefault();
   });

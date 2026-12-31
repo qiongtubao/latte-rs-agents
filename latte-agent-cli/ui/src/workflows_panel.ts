@@ -1,3 +1,4 @@
+import { bookMemorySettings } from "./book_memory";
 // Workflow 管理面板：下拉菜单选中一个 workflow → 表单编辑（含步骤卡片列表）
 // → 保存写回项目层 `.latte/workflows/`（全局 workflow 保存时自动复制为项目副本）。
 //
@@ -449,6 +450,9 @@ export function mountWorkflowsPanel(opts: { container: UIBinding }): WorkflowsPa
     ));
     form.appendChild(makeRow("command（斜杠命令，如 /plan）", "text", "wf-command", current?.command ?? "", "可选：触发该 workflow 的斜杠命令"));
 
+    if (current && (current.name.startsWith("code2book") || current.name === "book_outline")) {
+      form.append(bookMemorySettings(current.use_memory));
+    }
     // 步骤编辑器
     const stepsWrap = document.createElement("div");
     stepsWrap.className = "workflow-steps";
@@ -747,6 +751,7 @@ export function mountWorkflowsPanel(opts: { container: UIBinding }): WorkflowsPa
       name,
       description: fieldValue(form, "wf-description"),
       command: cmdRaw || null,
+      use_memory: currentDetail?.use_memory,
       max_rounds: roundsNum !== null && Number.isFinite(roundsNum) ? roundsNum : null,
       steps: stepsWrap ? collectSteps(stepsWrap) : [],
     };

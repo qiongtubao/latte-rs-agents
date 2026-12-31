@@ -1,0 +1,156 @@
+"""Offline publication test with an independent, deterministic review endpoint."""
+import json
+import tomllib
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.error import HTTPError
+from http.server import ThreadingHTTPServer
+
+import code2book_callback_chat as fixture
+
+
+class Editor(fixture.Writer):
+    def reply(self, prompt):
+        if "你是书稿技术复审员" in prompt:
+            assert "int alloc(void) { return 64; }" in prompt
+            content=self.server.messages[-1]["content"]
+            evidence=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            if evidence["article"].endswith("/two"):
+                assert evidence["prerequisites"]["recaps"]["one"] == fixture.ANSWER
+                assert evidence["recheck_upstream"]["one"]["recap"] == fixture.ANSWER
+            return dict(label=self.server.verdict, line="L1", quote=self.server.quote,
+                        reason="函数体直接返回六十四，与正文说明一致。")
+        return super().reply(prompt)
+
+
+def check(tmp, server):
+    cwd = tmp / "checkout"
+    root = cwd / ".latte/code2book/book"
+    binary = fixture.ROOT / "target/debug/latte-agent"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    env = dict(os.environ, LATTE_HOME=str(tmp / "home"), NO_PROXY="127.0.0.1,localhost")
+    env.pop("LATTE_AGENT_MEMORY_CONFIG", None)
+    env.pop("LATTE_BOOK_MEMORY_AUTO", None)
+    def api(path, body=None, reject=False):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/books/"+path,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"content-type":"application/json"})
+        try:
+            r = json.load(client.open(req, timeout=15))
+        except HTTPError as error:
+            reason = error.read().decode()
+            if reject and error.code == 400:
+                return reason
+            raise AssertionError(reason)
+        assert not reject, r
+        return r
+
+    def states():
+        return [r["state"] for r in api("book/lifecycle")["lessons"]]
+
+    def session():
+        p = subprocess.Popen([binary,"ui","--port",str(port),"--static-dir",tmp/"static",
+            "--models-config",tmp/"models.toml","--agents-config",tmp/"agents.toml",
+            "--model-id","deepseek-v4-flash"],cwd=cwd,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
+        for _ in range(90):
+            try:
+                if api("memory-policy"):
+                    return p
+            except OSError:
+                time.sleep(.15)
+        p.terminate()
+        raise AssertionError("UI startup failed")
+
+    (tmp / "static").mkdir()
+    p = session()
+    try:
+        assert states() == ["explained"]*3
+        policy = {"default":False,"workflows":{"manual_publish":True,"code2book_write_article":False}}
+        assert api("memory-policy",policy)["policy"] == policy
+        url = "book/manuscript/ch/one"
+        saved = api(url)
+        rev = saved["revision"]
+        before = saved["original"]
+        page=cwd/"docs/books/book/chapters/ch/one.md"
+        page.write_text(before+"unreviewed")
+        assert states()[0]=="invalid"
+        page.write_text(before)
+        first = before.split("<!-- latte:block introduction -->\n")[1].split("\n")[0]
+        rev["markdown"] = before.replace(first,"源码被改",1).replace("return 64;", "return 99;")
+        rev = api(url,rev)["revision"]
+        def review(key,rev,reject=False):
+            return api(f"book/manuscript/ch/{key}/review",dict(action="review",model="deepseek-v4-flash",
+                base=rev["base"],version=rev["version"]),reject)
+        def publish(key,rev,token,reject=False):
+            return api(f"book/manuscript/ch/{key}/review",dict(action="publish",token=token,
+                base=rev["base"],version=rev["version"]),reject)
+        assert "标记" in review("one",rev,True)
+        rev["markdown"]=before.replace(first,fixture.NEW_OPENING,1)
+        rev["status"]="accepted"
+        rev=api(url,rev)["revision"]
+        assert states()==["explained"]*3
+        assert api(url)["original"]==before
+        publish("one",rev,"forged",True)
+        server.verdict="unsure"
+        server.quote="未定位"
+        assert not review("one",rev)["token"]
+        server.verdict="clear"
+        assert "引证" in review("one",rev,True)
+        server.quote="int alloc(void) { return 64; }"
+        token=review("one",rev)["token"]
+        rev["note"]="已核对原文"
+        rev=api(url,rev)["revision"]
+        publish("one",rev,token,True)
+        result=review("one",rev)
+        assert set(result["impact"])=={"two","three"},result
+        assert api(url)["original"]==before
+        p.terminate()
+        p.wait(timeout=10)
+        p=session()
+        assert api("memory-policy")["policy"]==policy
+        response=publish("one",rev,result["token"])
+        assert set(response["pending"])=={"two","three"},response
+        assert states()==["confirmed","invalid","invalid"]
+        assert fixture.NEW_OPENING in api(url)["original"]
+        pages=cwd/"docs/books/book/chapters/ch"
+        assert fixture.NEW_OPENING in (pages/"one.html").read_text()
+        publish("one",rev,result["token"],True)
+        with sqlite3.connect(tomllib.loads((cwd/".latte/memory.toml").read_text())["backend"]["path"]) as store:
+            rows=dict(store.execute("SELECT id,body FROM memories"))
+            assert "人工确认" in rows["one"] and "已失效" in rows["two"] and "已失效" in rows["three"],rows
+        for key in ["three","two","three"]:
+            target="book/manuscript/ch/"+key
+            child=api(target)["revision"]
+            child=api(target,child)["revision"]
+            if key=="three" and states()[1]=="invalid":
+                assert "上游" in review(key,child,True)
+                continue
+            final=publish(key,child,review(key,child)["token"])
+        assert "已重新导出" in final["edition"],final
+        assert states()==["confirmed"]*3
+        assert json.loads((root/"rechecks.json").read_text())=={}
+        print("PASS policy restart, immutable proof, stale edits, human publication, transitive impact, re-review")
+    finally:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),Editor) as server:
+        server.memory="enabled"
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            fixture.run(Path(tmp),server)
+            check(Path(tmp),server)
+        finally:
+            server.shutdown()

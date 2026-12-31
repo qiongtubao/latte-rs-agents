@@ -279,6 +279,7 @@ pub(super) fn verify_prefix(
 ) -> Result<(), String> {
     let index = article_index(book)?;
     let mut pages = VerifiedPages::default();
+    let pending = lifecycle::queue(cwd,id)?;
     let mut recaps = BTreeMap::<&str, String>::new();
     let mut incoming = BTreeMap::<String, Vec<callback::Incoming>>::new();
     let mut ordered = chapters(book).flat_map(|ch| ch.articles.iter().map(move |a| (ch, a)));
@@ -287,6 +288,7 @@ pub(super) fn verify_prefix(
         if *topic != format!("{id}/{}/{}", chapter.key, article.key) {
             return Err(format!("续跑文章顺序与大纲不符：{topic}"));
         }
+        if pending.contains_key(&article.key){return Err(format!("{} 待复审，请从该篇重新开始",article.key));}
         let deps = pages.dependencies(article)?;
         let mut upstream = article_contract::Upstream::default();
         if !deps.is_empty() {
@@ -535,6 +537,7 @@ pub(super) fn reuse(
     inputs: &str,
     policy: &ArticlePolicy,
 ) -> Result<bool, String> {
+    if lifecycle::queue(cwd,id)?.contains_key(article) { return Ok(false); }
     let Some((receipt, draft)) = reusable_draft(cwd, id, book, chapter, article, m, inputs, Some(policy))? else {
         return Ok(false);
     };
@@ -769,6 +772,9 @@ fn commit(
         pages.push(history::advice(cwd, pending, version)?);
     }
     pages.insert(0, (published_draft(id, chapter, article), receipt));
+    if let Some(queue) = lifecycle::stage_queue(cwd,id,book,chapter,article,&pages[0].1)? {
+        pages.insert(0, queue);
+    }
     pages.push(manifest);
     // Keep unchanged pages and approval receipts stable on incremental runs.
     // Check ancestors before reading so a symlink cannot bypass staging.
@@ -1006,6 +1012,10 @@ struct Edition {
 
 impl Edition {
     fn assemble(cwd: &Path, id: &str, book: &Book) -> Result<Self, String> {
+        let pending = lifecycle::queue(cwd,id)?;
+        if !pending.is_empty() {
+            return Err(format!("以下篇目仍待复审：{}",pending.keys().cloned().collect::<Vec<_>>().join("、")));
+        }
         goal_facts::validate_saved(cwd, book)?;
         let mut edition = Self::default();
         let mut pages = VerifiedPages::default();
@@ -1098,6 +1108,7 @@ fn preview_html(cwd: &Path, topic: &str) -> Result<String, String> {
     let _guard = lock(cwd, id)?;
     let book = load_locked(cwd, id)?;
     recover(cwd, id, &book)?;
+    if lifecycle::queue(cwd,id)?.contains_key(key){return Err("该篇仍待复审".into());}
     let mut m = material(cwd, topic, &book)?;
     let article = *article_index(&book)?.get(key).ok_or("找不到文章")?;
     let (upstream, deps) = check_upstream(cwd, id, &book, key)?;

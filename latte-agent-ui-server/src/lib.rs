@@ -763,6 +763,9 @@ fn build_router(state: AppState) -> Router {
         // 任务看板（docs/task-board-design.md §6）
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/import", post(import_tasks))
+        .route("/books/memory-policy", get(book_memory_policy).post(book_memory_policy))
+        .route("/books/:id/lifecycle", get(book_lifecycle))
+        .route("/books/:id/manuscript/:chapter/:article/review", post(book_editorial_action))
         .route("/books/reader-models", get(book_reader_models))
         .route("/books/:id/manuscript/:chapter/:article", get(book_manuscript).post(book_manuscript))
         .route("/books/:id/reading-plan", get(book_reading_plan))

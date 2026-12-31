@@ -55,6 +55,9 @@ pub const RESERVED_OUTPUT_KEYS: &[&str] = &["topic", "step_id", "speaker", "lear
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowDef {
     pub name: String,
+    /// Optional book-memory policy. Inherited by nested book workflows.
+    #[serde(default)]
+    pub use_memory: Option<bool>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -5192,6 +5195,7 @@ fn run_nested_workflow(
     parent_failure: Option<CheckpointFailure>,
     ctx: WorkflowRunContext,
     source_dir: Option<PathBuf>,
+    parent_memory: Option<bool>,
     output_from: Option<String>,
     export: std::collections::BTreeMap<String, String>,
     // 发起本次嵌套的那个 run 的 `wf_id`。仅当 `ctx.root_wf_id` 为
@@ -5237,6 +5241,10 @@ fn run_nested_workflow(
             format!("nested workflow '{name}': {e}. available workflows: {available}")
         })?;
         wf.source_dir = source_dir;
+        wf.use_memory = match parent_memory {
+            Some(false) => Some(false),
+            other => wf.use_memory.or(other),
+        };
         let nested_ctx = WorkflowRunContext {
             // 两种预算都按整棵嵌套树计，原样继承而不是新建。
             dispatch_budget: ctx.dispatch_budget.clone(),
@@ -17043,6 +17051,7 @@ async fn run_workflow_serial(
                     parent_failure,
                     ctx.clone(),
                     wf.source_dir.clone(),
+                    wf.use_memory,
                     step.output_from.clone(),
                     step.export.clone(),
                     wf_id.to_string(),
@@ -19687,6 +19696,7 @@ async fn run_dag_step(
             inp.resume_failure.clone(),
             ctx,
             inp.wf.source_dir.clone(),
+            inp.wf.use_memory,
             step.output_from.clone(),
             step.export.clone(),
             inp.wf_id.clone(),

@@ -116,6 +116,18 @@ impl UiCmd {
             }
         });
         // 4. 起 server（库里完成 bind，端口 0 时 handle.addr 是真实端口）。
+        // Discover the optional project MCP before the first tool panel request.
+        if latte_agent_core::global_config::GlobalConfig::global_dir()
+            .is_some_and(|home| home.join("mcp.d/latte-memory.toml").is_file())
+        {
+            let root = cwd.as_deref().unwrap_or_else(|| std::path::Path::new("."));
+            if let Err(error) =
+                latte_agent_core::controller::build_tool_manager_at(root, &["memory_recall".into()])
+                    .await
+            {
+                eprintln!("[ui] memory MCP unavailable: {error}");
+            }
+        }
         let handle = latte_agent_ui_server::spawn(UiServerConfig {
             bind: SocketAddr::from(([0, 0, 0, 0], self.port)),
             static_dir: self.static_dir.as_ref().map(PathBuf::from),

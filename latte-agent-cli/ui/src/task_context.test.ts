@@ -20,6 +20,7 @@ describe("root context", () => {
     const root=task("R",null), a=task("A","R"), b=task("B","R");
     request.mockResolvedValue({book:"b",revision:"abc", planning:[{stage:"check",verdict:"reject",detail:"规划错误"}],
       articles:[a,b].map(t=>({title:t.title,key:t.id,reference:"b/c/"+t.id,question:"教学目标",after:[],suggestions:[{target:null,manual_reason:"非空也会比较",suggestion:"旧建议"}],summary:null})),
+      memory:[{key:"A",state:"confirmed",text:"已确认小结",causes:[]},{key:"B",state:"invalid",causes:["A"]}],
       question_audit:{published:2,total:2,current:2,verified:1,assigned:0,unassigned:0,reopened:0,repeated:[]},
       questions:[{id:"Q1",origin:"A",target:"B",question:"如何调用",status:"verified",answer:"通过函数指针调用", evidence:{path:"src/helper.h",guard:10,exit:11,condition:"(ready() && !busy())",statement:"return fn(n);"}}]});
     const open=vi.fn();
@@ -32,6 +33,11 @@ describe("root context", () => {
     const list=document.querySelector(".ctx-list")!;
     expect(list.textContent).not.toContain("OTHER");
     const tabs=document.querySelectorAll<HTMLButtonElement>(".ctx-tabs button");
+    tabs[5].click();
+    expect(list.textContent).toContain("人工确认");
+    tabs[6].click();
+    expect(list.textContent).toContain("已失效");
+    expect(list.textContent).toContain("相关前文或原因 · A");
     tabs[1].click();
     expect(list.textContent).toContain("规划错误");
     expect(list.textContent).not.toContain("如何调用");

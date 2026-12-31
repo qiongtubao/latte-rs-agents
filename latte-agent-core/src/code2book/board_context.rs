@@ -110,6 +110,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
     let id = board_book_id(outline)?;
     let book: Book = read(cwd, &book_store(id))?.ok_or("未找到书籍大纲")?;
     let dir = format!(".latte/code2book/{id}");
+    let pending = lifecycle::queue(cwd,id)?;
     let mut articles = Vec::new();
     let mut questions: Option<Vec<Question>> = read(cwd, &format!("{dir}/context/questions.json"))?;
     // External records are display-only. Never match them to engine receipts.
@@ -132,7 +133,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
                 let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 let d: Summary = serde_json::from_value(data.clone()).map_err(|e| e.to_string())?;
                 let blocks = &data["_blocks"];
-                let current = publication::verified_blocks(&data)?
+                let current = !pending.contains_key(&a.key) && publication::verified_blocks(&data)?
                     && blocks["dependencies"].as_object().is_some_and(|deps| {
                         deps.iter()
                             .all(|(k, v)| hashes.get(k).is_some_and(|h| v == h))
@@ -228,7 +229,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
         "repeated":repeated,
     });
     Ok(
-        json!({"question_audit":audit,"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
+        json!({"memory":recall::project_lessons(cwd,id,&book.outline,None),"question_audit":audit,"book":id,"revision":book.revision,"articles":articles,"questions":questions,"planning":planning_reviews(cwd,id)?}),
     )
 }
 

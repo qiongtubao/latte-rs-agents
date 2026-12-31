@@ -96,6 +96,7 @@ pub struct WorkflowForm {
     pub command: Option<String>,
     #[serde(default)]
     pub max_rounds: Option<usize>,
+    pub use_memory: Option<bool>,
     #[serde(default)]
     pub steps: Vec<StepForm>,
 }
@@ -106,6 +107,7 @@ pub struct WorkflowDetail {
     pub name: String,
     pub description: String,
     pub max_rounds: Option<usize>,
+    pub use_memory: Option<bool>,
     pub steps: Vec<StepForm>,
     pub source: WorkflowSource,
     pub file_path: String,
@@ -269,6 +271,7 @@ pub fn form_from_def(wf: &WorkflowDef) -> WorkflowForm {
         name: wf.name.clone(),
         description: wf.description.clone(),
         max_rounds: wf.max_rounds,
+        use_memory: wf.use_memory,
         steps: wf.steps.iter().map(step_to_form).collect(),
         command: wf.command.clone(),
     }
@@ -281,6 +284,7 @@ pub fn def_from_form(form: &WorkflowForm) -> WorkflowDef {
         command: form.command.clone(),
         description: form.description.clone(),
         max_rounds: form.max_rounds,
+        use_memory: form.use_memory,
         // 编辑器试运行不落暂存（保存走 toml 原文，不经此函数，
         // 不会丢 toml 里的 staging = true）。
         staging: false,
@@ -449,6 +453,7 @@ pub fn get(cwd: &Path, name: &str) -> Result<WorkflowDetail, String> {
             name: form.name,
             description: form.description,
             max_rounds: form.max_rounds,
+            use_memory: form.use_memory,
             steps: form.steps,
             source,
             file_path: path.display().to_string(),
@@ -475,6 +480,11 @@ fn fill_doc(doc: &mut toml_edit::DocumentMut, form: &WorkflowForm) {
         None => {
             doc.remove("command");
         }
+    }
+    if let Some(enabled) = form.use_memory {
+        doc["use_memory"] = value(enabled);
+    } else {
+        doc.remove("use_memory");
     }
     match form.max_rounds {
         Some(r) => {
@@ -839,6 +849,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             max_rounds: None,
+            use_memory: None,
             steps: vec![StepForm {
                 id: "s1".into(),
                 description: String::new(),
@@ -907,6 +918,7 @@ mod tests {
             name: "wf".into(),
             description: String::new(),
             max_rounds: None,
+            use_memory: None,
             steps: vec![
                 StepForm {
                     id: "a".into(),
