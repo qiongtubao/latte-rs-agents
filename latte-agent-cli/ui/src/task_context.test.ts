@@ -291,10 +291,13 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
       questions:["请求交给谁？","返回给谁？"],later:"缓存清理",earlier:[{key:"lesson-1",recap:"前文提过一次请求",bridge:{
         transfer:{path:"a.c",line:4,code:"return send(n, &slow);"},
         receive:{path:"b.h",line:6,code:"send(int n, int (*fn)(int))"},
+        preceding_attempt:{path:"b.h",line:7,code:"ret = first(n);\nif (ret) return ret;"},
         invoke:{path:"b.h",line:12,code:"return fn(n);"}}}]},issues:[]};
   request.mockResolvedValueOnce(whole);
   btn("按教学设计重写整段")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("教学设计与问题链 · 2 步"));
+  expect(dialog.textContent).toContain("前一次尝试 · b.h 第 7 行");
+  expect(dialog.textContent).toContain("ret = first(n);\nif (ret) return ret;");
   expect(dialog.textContent).toContain("调用并返回 · b.h 第 12 行");
   expect(dialog.textContent).toContain("return send(n, &slow);");
   expect(dialog.textContent).toContain("前文提过一次请求");

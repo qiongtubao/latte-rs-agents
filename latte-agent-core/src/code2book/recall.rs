@@ -586,11 +586,18 @@ pub(super) fn check_frozen(
     rows.iter().all(|row| {
         seen.insert(row["key"].as_str())
             && allowed.iter().any(|(_, r)| {
-                if hint(r) == *row
-                    || (row.get("bridge").is_some()
-                        && bridge::enrich(project, saved, current, hint(r)) == *row)
-                {
+                if hint(r) == *row {
                     return true;
+                }
+                if let Some(proof) = row.get("bridge") {
+                    let mut expected = bridge::enrich(project, saved, current, hint(r));
+                    // A previously frozen link may predate the optional preceding attempt.
+                    if proof.get("preceding_attempt").is_none() {
+                        if let Some(obj) = expected.get_mut("bridge").and_then(Value::as_object_mut) {
+                            obj.remove("preceding_attempt");
+                        }
+                    }
+                    return expected == *row;
                 }
                 // Previously frozen summaries used 160 characters and 220 overall.
                 let (prefix, summary) = r.text.rsplit_once(" · ").unwrap_or(("", &r.text));

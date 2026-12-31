@@ -42,6 +42,36 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Audit IDs are ordinals in this exact draft, even for repeated prose.
+    pub fn numbered<'a>(
+        text: &str,
+        findings: impl Iterator<Item = (usize, &'a str)>,
+    ) -> Option<Self> {
+        let spans = ranges(text)?;
+        let mut edits = BTreeMap::new();
+        for (id, reason) in findings {
+            let span = spans.get(id.checked_sub(1)?)?;
+            let start = span.end - text[span.clone()].trim_start().len();
+            let edit = Edit {
+                range: start..span.end,
+                reason: reason.into(),
+            };
+            if edits.insert(id, edit).is_some() {
+                return None;
+            }
+        }
+        (!edits.is_empty()).then(|| Self {
+            before: text.into(),
+            edits,
+        })
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = (usize, &str, &str)> {
+        self.edits
+            .iter()
+            .map(|(id, edit)| (*id, &self.before[edit.range.clone()], edit.reason.as_str()))
+    }
+
     pub fn verified<'a>(text: &str, reasons: impl Iterator<Item = &'a str>) -> Option<Self> {
         let spans = ranges(text)?;
         let mut edits = BTreeMap::<usize, Edit>::new();
@@ -349,6 +379,22 @@ impl Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_repairs_are_atomic_even_with_identical_sentences() {
+        let before = "重复的句子。  重复的句子。保留这一句。待改句。";
+        let plan = Plan::numbered(before, [(2, "重复"), (4, "错误")].into_iter()).unwrap();
+        let edits = json!({"s2":"第二句已修订。", "s4":"末句已修订。"});
+        let after = plan.apply(&edits).unwrap();
+        assert_eq!(
+            after,
+            "重复的句子。  第二句已修订。保留这一句。末句已修订。"
+        );
+        assert_eq!(plan.recover(&after), Some(edits));
+        assert!(plan.apply(&json!({"s2":"第二句已修订。"})).is_err());
+        assert!(Plan::numbered(before, [(2, "重复"), (2, "重复")].into_iter()).is_none());
+        assert!(Plan::numbered(before, [(5, "越界")].into_iter()).is_none());
+    }
 
     #[test]
     fn prose_fact_repair_keeps_other_sentences_and_replays_assembled_fields() {

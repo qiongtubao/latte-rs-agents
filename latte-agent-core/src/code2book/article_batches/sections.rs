@@ -59,6 +59,9 @@ impl Batch {
     }
 
     pub(crate) fn section_label(&self) -> Option<String> {
+        if self.patching_sentences() {
+            return Some("合稿局部修订".into());
+        }
         if self.reviewing_sections() {
             return self.audit_label();
         }
@@ -76,6 +79,9 @@ impl Batch {
     }
 
     pub(crate) fn section_prompt(&self) -> Option<String> {
+        if let Some(prompt) = self.patch_prompt() {
+            return Some(prompt);
+        }
         if self.reviewing_sections() {
             return self.audit_prompt();
         }
@@ -102,6 +108,9 @@ impl Batch {
     }
 
     pub(super) fn take_section(&self, raw: &str) -> Option<Result<Output, Rejection>> {
+        if self.patching_sentences() {
+            return Some(self.accept_patch(raw).map_err(Into::into));
+        }
         if self.reviewing_sections() {
             return Some(self.accept_audit(raw).map_err(Into::into));
         }
@@ -164,6 +173,9 @@ impl Batch {
     }
 
     pub(crate) fn join_sections(&self, mut prompt: String) -> String {
+        if self.patching_sentences() {
+            return prompt;
+        }
         if !self.reviewing_sections()
             && self.composing()
             && !self.sections.is_empty()

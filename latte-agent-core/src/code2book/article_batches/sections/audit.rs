@@ -2,10 +2,13 @@
 //! has checked it. Never treat a valid negative judgment as malformed JSON.
 use super::*;
 mod facts;
+mod patch;
 
 #[derive(Clone, Default)]
 pub(in crate::code2book::article_batches) struct Audit {
     pending: Option<Candidate>,
+    patch: Option<patch::Patch>,
+    changes: Option<Value>,
     feedback: Option<Value>,
     stopped: Option<String>,
 }
@@ -184,6 +187,9 @@ impl Batch {
                 &sites,
             );
             data["callback_sites"] = json!(sites);
+            if let Some(changes) = &self.audit.changes {
+                data["changes"] = changes.clone();
+            }
             return Some(sheet.prompt(&self.audit_label()?, data));
         }
         Some(format!(
@@ -255,7 +261,7 @@ impl Batch {
             .map(|v| (v.label.as_str(), format!("第 {} 项：{}", v.step, v.reason)))
             .collect::<Vec<_>>();
         let mut feedback = json!({"previous":passages,"review":report.rows});
-        if let Some(sheet) = sheet {
+        if let Some(sheet) = &sheet {
             let findings = report.facts.as_ref().ok_or("缺少逐句事实审核 facts")?;
             sheet.check(findings, issues.is_empty())?;
             let coverage_count = issues.len();
@@ -292,6 +298,27 @@ impl Batch {
                 next.audit.stopped = Some(format!("需要人工复核，未发布。{}", reasons.join("\n")));
             } else {
                 next.audit.feedback = Some(feedback);
+                if let (Candidate::Joined(original), Some(sheet), Some(findings)) =
+                    (target, sheet, &report.facts)
+                {
+                    if findings.iter().any(|f| f.label == "revise") {
+                        let text = passages["explanation"].as_str().ok_or("缺少讲解")?;
+                        if let Some(plan) = sentence::Plan::numbered(
+                            text,
+                            findings
+                                .iter()
+                                .filter(|f| f.label == "revise")
+                                .map(|f| (f.id, f.reason.as_str())),
+                        ) {
+                            next.audit.patch = Some(patch::Patch::new(original, plan, &sheet));
+                        } else {
+                            next.audit.pending = Some(target.clone());
+                            next.audit.stopped =
+                                Some("无法准确定位待改句，请人工复核，未发布。".into());
+                        }
+                        return Ok(Output::Next(Arc::new(next)));
+                    }
+                }
                 if matches!(target, Candidate::Joined(_)) {
                     next.body = None;
                     next.triage = None;
@@ -443,6 +470,64 @@ task="材料 {{material}} 批次 {{article_batch}}"
             batch.accept_audit(&verdict.to_string()),
             Ok(Output::Complete(_))
         ));
+    }
+
+    #[test]
+    fn local_patch_preserves_siblings_and_requires_full_recheck() {
+        let mut batch = joined();
+        batch.reading_memory = Some(json!([{"bridge":{"invoke":{"code":"return cb(n);"}}}]));
+        let vars = article_repair::tests::fixture();
+        batch.material = Arc::new(decode(&vars["material"]).unwrap());
+        let mut draft: Draft = decode(&vars["article_draft"]).unwrap();
+        draft.explanation =
+            "先判断是否提前返回。  只有条件成立才会继续执行。最后再检查这次请求的结果。".into();
+        batch.audit.pending = Some(Candidate::Joined(compact(&draft).unwrap()));
+        let mut report = json!({
+            "rows":[
+                {"step":1,"label":"pass","premise":1,"result":1,"reason":"已经说明前提。"},
+                {"step":2,"label":"revise","premise":2,"result":2,"reason":"分支条件写反了。"}],
+            "facts":[
+                {"id":1,"label":"pass","refs":[4],"reason":"判断先于释放。"},
+                {"id":2,"label":"revise","refs":[4],"reason":"条件成立会提前返回。"},
+                {"id":3,"label":"pass","refs":[3],"reason":"交代了调用结果。"}]});
+        let Output::Next(edit) = batch.accept(&report.to_string()).unwrap() else {
+            panic!()
+        };
+        assert!(!edit.reviewing_sections());
+        let prompt = edit.join_sections(edit.section_prompt().unwrap());
+        assert!(!prompt.contains("篇内合稿"));
+        let data: Value = serde_json::from_str(prompt.split_once("材料：").unwrap().1).unwrap();
+        assert_eq!(data["template"], json!([{"id":2,"text":"修订后的一句。"}]));
+        let patch = json!([{"id":2,"text":"只有条件不成立才会继续执行。"}]);
+        for invalid in [
+            json!([]),
+            json!([patch[0], patch[0]]),
+            json!([{"id":1,"text":"不能改动前一句。"}]),
+            json!([{"id":2,"text":"变成两句。不能接受。"}]),
+            json!([{"id":2,"text":"只有条件成立才会继续执行。"}]),
+        ] {
+            assert!(edit.accept(&invalid.to_string()).is_err());
+        }
+        let Output::Next(review) = edit.accept(&patch.to_string()).unwrap() else {
+            panic!()
+        };
+        assert!(review.reviewing_sections());
+        let prompt = review.section_prompt().unwrap();
+        let data: Value = serde_json::from_str(prompt.split_once("材料：").unwrap().1).unwrap();
+        assert_eq!(data["changes"][0]["before"], "只有条件成立才会继续执行。");
+        assert_eq!(data["sentences"][1]["text"], patch[0]["text"]);
+        let Output::Next(stop) = review.accept(&report.to_string()).unwrap() else {
+            panic!()
+        };
+        assert!(stop.section_stop().is_some());
+        report["rows"][1]["label"] = json!("pass");
+        report["facts"][1]["label"] = json!("pass");
+        let Output::Complete(result) = review.accept(&report.to_string()).unwrap() else {
+            panic!()
+        };
+        draft.explanation =
+            "先判断是否提前返回。  只有条件不成立才会继续执行。最后再检查这次请求的结果。".into();
+        assert_eq!(result, compact(&draft).unwrap());
     }
 
     #[test]
