@@ -181,6 +181,7 @@ pub(super) async fn run(
         plan.edit.replacement = d.replacement;
         plan.iteration = Some(note.clone());
         plan.audit = None;
+        plan.pedagogy = None;
         plan.trials = None;
         if let Some(problem) = warning(plan) {
             return Err(problem);

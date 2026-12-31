@@ -122,6 +122,7 @@ pub(super) async fn propose(
     );
     plan.trials = None;
     plan.audit = None;
+    plan.pedagogy = None;
     Ok(())
 }
 

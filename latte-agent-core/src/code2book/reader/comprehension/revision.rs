@@ -1,5 +1,6 @@
 use super::*;
 mod facts;
+mod pedagogy;
 mod conflict;
 mod iterate;
 
@@ -23,6 +24,8 @@ pub(super) struct Repair {
     trials: Option<[Value; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<facts::Audit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pedagogy: Option<pedagogy::Review>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Value>,
 }
@@ -292,6 +295,11 @@ pub(in crate::code2book) async fn repair(
             if input.state["repair"]["audit"]["passed"] != true {
                 return Err("需先通过技术事实差异审核".into());
             }
+            if plan.pedagogy.as_ref().is_some_and(|r| r.flagged())
+                && !draft.as_ref().is_some_and(|d| d["acknowledge_pedagogy"] == true)
+            {
+                return Err("请先人工核对教学试读意见".into());
+            }
             let saved = manuscript::manuscript(cwd, id, ch, key, None)?;
             return manuscript::stage_lesson(
                 cwd,
@@ -372,6 +380,7 @@ pub(in crate::code2book) async fn repair(
                 edit: decode(&raw).map_err(|_| "修订输出无效")?,
                 trials: None,
                 audit: None,
+                pedagogy: None,
                 origin: origin.clone(),
             }
         }
@@ -401,6 +410,17 @@ pub(in crate::code2book) async fn repair(
             conflict::propose(resolver, teacher, &evidence, &input.data["rubric"], &mut plan).await?;
             plan
         }
+        "pedagogy" => {
+            let mut plan = report.repair.take().ok_or("缺少修订方案")?;
+            if input.state["repair"]["existing"] == true {
+                return Err("已有人工稿，请手动合并".into());
+            }
+            verify(&plan)?;
+            plan.pedagogy = Some(
+                pedagogy::run(resolver, model, &input.data["page"]["question"], &plan).await?,
+            );
+            plan
+        }
         "audit" => {
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             if let Some(problem) = warning(&plan) {
@@ -420,8 +440,10 @@ pub(in crate::code2book) async fn repair(
         "retest" => {
             let mut plan = report.repair.take().ok_or("请先生成局部修订")?;
             let previous_edit = hash(&plan.edit)?;
+            let previous_text = plan.edit.replacement.clone();
             plan.edit = serde_json::from_value(draft.ok_or("缺少待复测内容")?)
                 .map_err(|_| "复测参数无效")?;
+            if plan.edit.replacement != previous_text { plan.pedagogy = None; }
             if hash(&plan.edit)? != previous_edit { plan.iteration = None; }
             if let Some(problem) = warning(&plan) {
                 return Err(problem);
@@ -468,7 +490,7 @@ pub(in crate::code2book) async fn repair(
     if let Some(p) = &report.repair {
         verify(p)?;
     }
-    if step == "resolve_conflict" && fresh.state["repair"]["existing"] == true {
+    if matches!(step, "resolve_conflict" | "pedagogy") && fresh.state["repair"]["existing"] == true {
         return Err("复核期间已产生人工稿，请刷新后核对".into());
     }
     if matches!(step, "audit" | "resolve_conflict") {
@@ -482,7 +504,10 @@ pub(in crate::code2book) async fn repair(
     }
     if let Some(old) = fresh.previous.as_ref().filter(|r| r.repair.is_some()) {
         let had_trials = old.repair.as_ref().is_some_and(|p| p.trials.is_some());
-        if (matches!(step, "suggest" | "source" | "iterate" | "resolve_conflict") || (step == "retest" && had_trials))
+        let had_review = old.repair.as_ref().is_some_and(|p| p.pedagogy.is_some());
+        if (matches!(step, "suggest" | "source" | "iterate" | "resolve_conflict")
+            || (step == "pedagogy" && had_review)
+            || (step == "retest" && had_trials))
             && hash(old)? != hash(report)?
         {
             archive(cwd, id, ch, key, old)?;

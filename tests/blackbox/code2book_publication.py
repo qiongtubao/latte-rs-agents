@@ -31,6 +31,15 @@ class Editor(fixture.Writer):
                 quote="这是伪造的一条引文。"
                 status="explained"
             return {k:dict(label=status,reason="该示例给出了固定的返回数字。",citation=quote) for k in packet["checks"]}
+        if "你是独立教学试读员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"question","field","candidate"}
+            assert packet["candidate"]==self.server.fixed["replacement"]
+            assert "新题答案专用" not in prompt
+            quote="返回语句" if "上次输出未通过校验" in prompt else "候选外的句子"
+            return dict(clarity=dict(label="unsure",quote=quote,reason="无法判断是否学过这个术语。",fix="核对前文是否介绍。"),
+                        focus=dict(label="pass",quote="返回语句",reason="本段紧扣返回值展开。",fix=""))
         if "你是技术退回修订编辑" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -474,11 +483,20 @@ def check(tmp, server):
         server.audit="retry"
         assert repair("audit")["saved"]
         assert server.audit=="supported"
+        assert repair("pedagogy")["saved"]
+        assert "教学试读" in repair("confirm",True)
+        changed=dict(server.patch,replacement=server.patch["replacement"].replace("这个函数","该函数"))
+        assert changed!=server.patch and repair("retest",draft=changed)["saved"]
+        assert "pedagogy" not in json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert repair("retest",draft=server.patch)["saved"]
+        assert repair("pedagogy")["saved"]
         assert repair("retest",draft=server.patch)["saved"]
         assert "技术事实" in repair("confirm",True)
         assert repair("audit")["saved"]
-        assert repair("confirm")["staged"]
-        assert "已有人工修订" in repair("confirm",True)
+        assert "教学试读" in repair("confirm",True)
+        ack={"acknowledge_pedagogy":True}
+        assert repair("confirm",draft=ack)["staged"]
+        assert "已有人工修订" in repair("confirm",True,draft=ack)
         assert api(url)["revision"]["markdown"].count(server.patch["replacement"])==1
         assert server.patch["replacement"] not in api(url)["original"]
         saved = api(url)
