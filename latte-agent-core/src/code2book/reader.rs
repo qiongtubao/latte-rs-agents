@@ -2,6 +2,7 @@
 //! Only reader-visible paragraphs and the rendered graph enter this separate call.
 use super::*;
 pub(super) mod plans;
+pub(super) mod readiness;
 pub(super) mod supplement;
 pub(super) mod triage;
 

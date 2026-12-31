@@ -272,14 +272,14 @@ pub(in crate::code2book) fn inject(
     key: &str,
     payload: &mut Value,
 ) -> Result<(), String> {
-    if !cwd
-        .join(format!(".latte/code2book/{id}/reader-plans"))
-        .is_dir()
+    let dir=cwd.join(format!(".latte/code2book/{id}"));
+    if !dir.join("reader-plans").is_dir() && !dir.join("reader-readiness").is_dir()
     {
         return Ok(());
     }
     let (mut view, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
     attach(cwd, &mut view)?;
+    readiness::inject(cwd,&view,key,payload);
     let incoming = handoffs(&view, key)?;
     if !incoming.is_empty() {
         payload["teaching_plan"]["reader_handoff"] = json!(incoming);

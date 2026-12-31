@@ -192,3 +192,30 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   prompt.mockRestore();
   dialog.remove();
 });
+
+it("先修试读区分待讲目标和前文解释，绑定当前材料",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const readiness={snapshot:"input1",prior:[],pending:["A"]};
+  const teaching={points:[],prerequisites:[],source:{path:"a.c",start:1,end:3},readiness};
+  const article={reference:"b/c/B",key:"B",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:null,teaching};
+  const result={question:"手边没找到，还能再找一次吗？",items:[{term:"缓存",action:"introduce",article:"",reason:"先解释手边存放的内容。"}]};
+  const book={book:"b",revision:"abc",planning:[],articles:[article]};
+  request.mockReset().mockResolvedValueOnce(book).mockResolvedValueOnce(["reader"]).mockResolvedValueOnce({saved:true})
+    .mockResolvedValueOnce({...book,articles:[{...article,teaching:{...teaching,readiness:{...readiness,result,model:"reader"}}}]});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("知识点依赖")).toBeTruthy());
+  btn("知识点依赖")!.click();
+  expect(dialog.textContent).toContain("尚无有效讲解 1 篇");
+  btn("加载先修试读模型")!.click();
+  await vi.waitFor(()=>expect(btn("先修试读")?.disabled).toBe(true));
+  const select=dialog.querySelector<HTMLSelectElement>('[aria-label="先修试读模型"]')!;
+  select.value="reader";
+  select.dispatchEvent(new Event("change"));
+  btn("先修试读")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("本篇简释 · 缓存"));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/B/review",
+    {action:"check_readiness",snapshot:"input1",model:"reader"});
+});

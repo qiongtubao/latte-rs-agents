@@ -9,6 +9,8 @@ type Article = {
     points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
     supplied?:Record<string,{point:string}>;
+    readiness?:{snapshot:string;supplied?:boolean;prior:string[];pending:string[];stale?:boolean;model?:string;
+      result?:{question:string;items:{term:string;action:"recall"|"introduce"|"defer"|"unsure";article:string;reason:string}[]}};
     reading_snapshot?:string;
     route_snapshot?:string;
     routing?:{snapshot:string;model:string;rows:{
@@ -126,7 +128,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type CheckDraft={question:string;criterion:string;warning?:string};
   const drafts=new Map<string,CheckDraft>();
   let reading="", readingError="", selected="", models:string[]|undefined;
-  async function askReader(a:Article,route=false) {
+  async function askReader(a:Article,route=false,readiness=false) {
     if(reading)return;
     reading=a.key;
     readingError="";
@@ -138,6 +140,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       } else {
         const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
         await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+          readiness?{action:"check_readiness",snapshot:a.teaching!.readiness!.snapshot,model:selected}:
           {action:route?"route_questions":"blind_read",
             snapshot:route?a.teaching!.route_snapshot:a.teaching!.reading_snapshot,model:selected});
         if(dialog.open)await load();
@@ -467,6 +470,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       }
     } else if (active === "知识点依赖") {
       empty="尚无知识点计划";
+      if(lessons.some(a=>a.teaching?.readiness)){
+        list.append(text("先修试读只发送本篇标题和主问题、有效阅读先修的术语与小结、尚未讲解的先修标题和后文目录。建议供后续写作参考，不改动已发布文章。"));
+        if(models?.length){
+          const select=element("select");
+          select.setAttribute("aria-label","先修试读模型");
+          select.add(new Option("选择先修试读模型",""));
+          for(const name of models)select.add(new Option(name,name));
+          select.value=selected;
+          select.disabled=!!reading;
+          select.onchange=()=>{selected=select.value;draw()};
+          list.append(select);
+        }
+        if(readingError)list.append(text(readingError));
+      }
       if(lessons.length && !query.value.trim()){
         const checks=lessons.reduce((n,a)=>n+a.teaching!.points.filter(p=>p.field!=="recap").length,0);
         list.append(text(lessons.length+" 篇主目标 · "+checks+" 项验证 · "+points.length+" 条差异审核记录"));
@@ -477,6 +494,36 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         const invalid=state==="invalid";
         const status=invalid?"待复审":!a.summary?"计划讲解":plan.supplied?"已发布":"旧稿 · 未记录首次写作证据";
         const nodes=[link(a),element("strong"," · "+status)];
+        const readiness=plan.readiness;
+        if(readiness){
+          const run=button(reading===a.key?"试读中…":!models?.length?"加载先修试读模型":readiness.result?"重新试读先修知识":"先修试读",()=>void askReader(a,false,true));
+          run.disabled=!!reading||!!models?.length&&!selected;
+          nodes.push(text(`阅读先修 · 有效材料 ${readiness.prior.length} 篇 · 尚无有效讲解 ${readiness.pending.length} 篇`),run);
+          if(readiness.pending.length){
+            const missing=element("details");
+            missing.append(element("summary","哪些先修篇目还不能引用？"));
+            for(const k of readiness.pending){
+              const prev=lessons.find(r=>r.key===k);
+              if(prev)missing.append(element("br"),link(prev));
+            }
+            nodes.push(missing);
+          }
+          if(readiness.stale)nodes.push(text("试读材料已变化，旧建议已停用。"));
+          if(readiness.result){
+            if(a.summary)nodes.push(text(readiness.supplied?"本版写作材料已包含这些术语提示。":"本版没有使用这组提示的记录。"));
+            nodes.push(text("初学者追问 · "+readiness.result.question+" · "+readiness.model));
+            const labels={recall:"前文回顾",introduce:"本篇简释",defer:"留给后文",unsure:"待判断"};
+            for(const item of readiness.result.items){
+              nodes.push(text(labels[item.action]+" · "+item.term+" · "+item.reason));
+              const ref=lessons.find(r=>r.key===item.article);
+              if(ref){
+                nodes.push(link(ref));
+                if(item.action==="recall")nodes.push(text("前文释义 · "+ref.summary?.terms[item.term]));
+                if(item.action==="defer")nodes.push(text("后文目标 · "+ref.question));
+              }
+            }
+          }
+        }
         for(const p of plan.points){
           const main=p.field==="recap";
           const goal=p.test.replace(/^本篇问答[：:]\s*/,"").replace("核对「核对","核对「");

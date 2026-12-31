@@ -91,6 +91,7 @@ class Writer(BaseHTTPRequestHandler):
             if getattr(self.server,"reader_plan",False):
                 assert "结果依赖外部状态吗？" not in prompt
                 assert "能从返回语句说明结果的来源。" not in prompt
+                assert "reader_terms" not in prompt and "先修测试私有理由" not in prompt
             assert "_reading_memory" not in prompt and "earlier_lessons" not in prompt
             assert "段落目标" not in prompt
             assert "再次调用会发生变化吗？" in prompt
@@ -170,6 +171,9 @@ class Writer(BaseHTTPRequestHandler):
             assert "承接前文读者疑问" in prompt and "结果依赖外部状态吗？" in prompt, prompt[-900:]
             for k,items in self.server.checks.items():
                 assert (items[f"{k}#claim"]["question"] in prompt)==(k==page)
+            if self.server.memory=="absent":
+                assert ("初学者术语提示" in prompt)==(page=="two")
+                assert "先修测试私有理由" not in prompt
             self.server.handoffs.add(page)
         assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
@@ -269,6 +273,15 @@ def run(tmp, server):
             seed=dict(scope=digest,targets=["two","three"],answers={})
             server.checks={}
             if server.memory=="absent":
+                first=json.loads((dest/"published/ch/one.json").read_text())
+                prior=dict(one=dict(title=articles[0]["title"],terms=first["terms"],recap=first["recap"]))
+                later=dict(three=dict(title=articles[2]["title"],goal=articles[2]["question"]))
+                data=dict(title=articles[1]["title"],goal=articles[1]["question"],prior=prior,pending={},later=later)
+                stamp=hashlib.sha256(json.dumps([book["revision"],"book/ch/two",data],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+                file=dest/"reader-readiness/ch/two.json"
+                file.parent.mkdir(parents=True)
+                advice=dict(question="函数会交回什么？",items=[dict(term="返回值",action="recall",article="one",reason="先修测试私有理由")])
+                file.write_text(json.dumps(dict(stamp=stamp,model="tester",advice=advice)))
                 goal="函数返回多少？"
                 checks={f"{k}#claim":dict(target=k,goal=goal,test=goal) for k in sorted(seed["targets"])}
                 packet=dict(question="结果依赖外部状态吗？",checks=checks)
@@ -283,6 +296,8 @@ def run(tmp, server):
             if server.checks:
                 expected["checks"]=server.checks[page]
             assert record["reader_handoff"]==[expected]
+            if server.memory=="absent":
+                assert record.get("reader_terms")==([dict(term="返回值",action="recall")] if page=="two" else None)
         assert read["prediction"]=="再次调用也返回六十四"
         assert read["transfer_check"]["status"]=="review_needed"
         assert "虚构的疑问" not in str(read)

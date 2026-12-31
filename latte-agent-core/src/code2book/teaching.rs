@@ -113,6 +113,9 @@ pub(super) fn record(payload: &Value, draft: &Draft, blocks: &mut Value) {
         }
     }
     blocks["teaching"] = json!({"points":points,"supplied":supplied});
+    if let Some(items) = plan.get("reader_terms") {
+        blocks["teaching"]["reader_terms"] = items.clone();
+    }
     if let Some(incoming) = plan.get("reader_handoff") {
         blocks["teaching"]["reader_handoff"] = incoming.clone();
     }
@@ -134,6 +137,9 @@ pub(super) fn view(a: &Article, receipt: Option<&Value>) -> Value {
             result["points"] = json!(rows);
             result["supplied"] = record["supplied"].clone();
             result["blind_read"] = record["blind_read"].clone();
+            if let Some(items) = record.get("reader_terms") {
+                result["reader_terms"] = items.clone();
+            }
         }
     }
     result
