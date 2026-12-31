@@ -13,81 +13,31 @@ use std::{path::Path, sync::Arc};
 const RECALL: &str = "memory_recall";
 const RETAIN: &str = "memory_retain";
 
-// Configuration is scoped to the caller's working directory. Storage keys
-// still use the canonical repository root, shared by linked worktrees.
-fn read_config(path: &Path) -> Result<Option<Config>, Error> {
-    let meta = std::fs::metadata(path).map_err(|_| Error::Config)?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
-        return Err(Error::Config);
-    }
-    let raw = std::fs::read_to_string(path).map_err(|_| Error::Config)?;
-    let table = toml::from_str::<toml::Table>(&raw).map_err(|_| Error::Config)?;
-    if table.is_empty()
-        || table
-            .get("backend")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|b| b.is_empty())
-    {
-        return Ok(None);
-    }
-    let config: Config = toml::Value::Table(table)
-        .try_into()
-        .map_err(|_| Error::Config)?;
-    Ok((!matches!(config.backend, latte_agent_mem::Backend::Off)).then_some(config))
+/// A host binding. The memory crate owns file selection and backend setup.
+/// The agent supplies its global directory and shared Git worktree identity.
+pub(crate) struct ProjectMemory {
+    config: Config,
+    root: std::path::PathBuf,
 }
 
-fn discover(cwd: &Path, global: Option<&Path>) -> Result<Option<Config>, Error> {
-    let local = cwd.join(".latte/memory.toml");
-    let mut invalid = false;
-    for path in std::iter::once(local).chain(global.map(|root| root.join("memory.toml"))) {
-        match path.try_exists() {
-            Ok(false) => continue,
-            Ok(true) => {
-                if let Ok(config) = read_config(&path) {
-                    // Empty and explicitly disabled files shadow the global file.
-                    return Ok(config);
-                }
-            }
-            Err(_) => {}
-        }
-        tracing::warn!(path = %path.display(), "skipping unreadable or invalid memory configuration");
-        invalid = true;
+impl ProjectMemory {
+    pub(crate) fn discover(cwd: &Path) -> Result<Option<Self>, Error> {
+        let global = crate::global_config::GlobalConfig::global_dir();
+        let Some(config) = Config::discover(cwd, global.as_deref())? else {
+            return Ok(None);
+        };
+        let root = TaskWorktree::resolve_repo_root(cwd).unwrap_or_else(|_| cwd.to_owned());
+        Ok(Some(Self {
+            config,
+            root: root.canonicalize().map_err(|_| Error::Config)?,
+        }))
     }
-    if invalid {
-        Err(Error::Config)
-    } else {
-        Ok(None)
+
+    pub(crate) fn open(self, namespace: &str) -> Result<Memory, Error> {
+        self.config
+            .open(self.root.to_str().ok_or(Error::Config)?, namespace)?
+            .ok_or(Error::Config)
     }
-}
-
-pub(crate) fn load(cwd: &Path) -> Result<Option<Config>, Error> {
-    if let Some(path) = std::env::var_os("LATTE_AGENT_MEMORY_CONFIG").filter(|p| !p.is_empty()) {
-        let path = Path::new(&path);
-        if !path.is_absolute() {
-            return Err(Error::Config);
-        }
-        return read_config(path);
-    }
-    discover(
-        cwd,
-        crate::global_config::GlobalConfig::global_dir().as_deref(),
-    )
-}
-
-pub(crate) fn configured(
-    cwd: &Path,
-    namespace: impl FnOnce() -> Result<String, Error>,
-) -> Result<Option<Memory>, Error> {
-    let Some(config) = load(cwd)? else {
-        return Ok(None);
-    };
-    open(config, cwd, &namespace()?)
-}
-
-pub(crate) fn open(config: Config, cwd: &Path, namespace: &str) -> Result<Option<Memory>, Error> {
-    let root = TaskWorktree::resolve_repo_root(cwd).unwrap_or_else(|_| cwd.to_owned());
-    let root = root.canonicalize().map_err(|_| Error::Config)?;
-    config.open(root.to_str().ok_or(Error::Config)?, namespace)
 }
 
 fn writable() -> bool {
@@ -129,7 +79,9 @@ pub(crate) fn register(
     if !read && !write {
         return Ok(false);
     }
-    let memory = match configured(cwd, || Ok("agent".into())) {
+    let memory = match ProjectMemory::discover(cwd)
+        .and_then(|binding| binding.map(|store| store.open("agent")).transpose())
+    {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(false),
         Err(e) => {
@@ -249,13 +201,16 @@ mod tests {
     #[tokio::test]
     async fn manager_scopes_tools_and_respects_readonly() {
         let d = tempfile::tempdir().unwrap();
-        let db = || Config {
-            backend: Backend::Sqlite {
-                path: d.path().join("store"),
+        let db = || ProjectMemory {
+            root: d.path().to_owned(),
+            config: Config {
+                backend: Backend::Sqlite {
+                    path: d.path().join("store"),
+                },
+                timeout_ms: None,
             },
-            timeout_ms: None,
         };
-        let store = || Arc::new(open(db(), d.path(), "agent").unwrap().unwrap());
+        let store = || Arc::new(db().open("agent").unwrap());
         let manager =
             || -> Arc<dyn ToolManager> { latte_rs_agent_tools::prelude::create_tool_manager() };
         let tm = manager();
@@ -277,7 +232,7 @@ mod tests {
         ] {
             assert!(reader.execute(RECALL, bad, None).await.is_err());
         }
-        let other = open(db(), d.path(), "book").unwrap().unwrap();
+        let other = db().open("book").unwrap();
         assert!(other.recall("缓存", 1).await.unwrap().is_empty());
         assert_eq!(
             crate::controller::plan_mode_filter_tools(&[RECALL.into(), RETAIN.into()]),

@@ -1,6 +1,7 @@
 //! Read only earlier lessons in this book. Do not mix in other projects,
 //! global chat history, unreviewed manual drafts or future learning goals.
 use super::*;
+use crate::project_memory::ProjectMemory;
 use latte_agent_mem::{AgentMemory, Error, Hit, Memory, Record};
 
 fn namespace(book: &str, saved: &Book) -> Result<String, Error> {
@@ -13,7 +14,10 @@ fn namespace(book: &str, saved: &Book) -> Result<String, Error> {
 }
 
 fn configured(project: &Path, book: &str, saved: &Book) -> Result<Option<Memory>, Error> {
-    crate::project_memory::configured(project, || namespace(book, saved))
+    let Some(store) = ProjectMemory::discover(project)? else {
+        return Ok(None);
+    };
+    store.open(&namespace(book, saved)?).map(Some)
 }
 
 fn query(a: &Article) -> String {
@@ -108,7 +112,7 @@ async fn sync(cwd: &Path, project: &Path, book: &str, force: bool) -> Result<Val
     if !key(book) {
         return Err("无效的大纲 ID".into());
     }
-    let Some(config) = crate::project_memory::load(cwd).map_err(|e| e.to_string())? else {
+    let Some(store) = ProjectMemory::discover(cwd).map_err(|e| e.to_string())? else {
         return Ok(json!({"receipt":"disabled","changed":0}));
     };
     let path = format!(".latte/code2book/{book}/memory.json");
@@ -137,9 +141,7 @@ async fn sync(cwd: &Path, project: &Path, book: &str, force: bool) -> Result<Val
             return Err("不支持的大纲版本".into());
         }
         let scope = namespace(book, &saved).map_err(|e| e.to_string())?;
-        let memory = crate::project_memory::open(config, project, &scope)
-            .map_err(|e| e.to_string())?
-            .ok_or("记忆后端未配置")?;
+        let memory = store.open(&scope).map_err(|e| e.to_string())?;
         let records = lessons(project, book, &saved.outline, None, false)
             .into_iter()
             .map(|(_, r)| r)

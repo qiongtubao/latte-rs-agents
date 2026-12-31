@@ -2,6 +2,16 @@
 
 Latte 通过同级仓库 latte-rs-agent-mem 的 Rust API 读写记忆。Chat、UI 和工作流共用工具管理器。无需另起 MCP 服务。默认不开启，按需调用，不会自动保存整段对话或每轮拼接历史记录。
 
+## 配置归属
+
+| 归属 | 负责内容 |
+|---|---|
+| latte-rs-agent-mem 的 src/config.rs | memory.toml 查找、解析、启停、后端选择、存储路径、凭据与后端超时 |
+| Latte Agent | 当前工作目录、全局配置目录、Git 工作区归属、角色授权和 LATTE_AGENT_MEMORY_WRITE |
+| code2book | 书稿命名空间、LATTE_BOOK_MEMORY_AUTO、检索预算、前文核验和同步时机 |
+
+修改后端字段时只需更新记忆库的配置实现。Agent 的写入权限与工作流开关不从项目 memory.toml 读取。
+
 ## 查找配置
 
 默认先读当前工作目录下的 `.latte/memory.toml`，找不到、无法读取或 TOML 解析失败时再读全局配置。全局目录使用模型配置同一规则，优先使用 `$LATTE_HOME/memory.toml`，未设置 LATTE_HOME 时使用 `~/.latte/memory.toml`。不向上遍历父目录，也不合并多份配置。Git 仓库根目录仅用于划分记忆空间。
