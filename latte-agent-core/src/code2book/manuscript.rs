@@ -122,6 +122,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorialAction {
+    SourceInventory { revision: String },
     RepairComprehension { snapshot: String, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
     CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
@@ -369,6 +370,7 @@ pub async fn editorial_action(
     }
     let prepare = |base: &str, version| candidate(cwd, id, ch, key_, base, version);
     match action {
+        EditorialAction::SourceInventory { revision } => source_inventory::view(cwd,id,ch,key_,&revision),
         EditorialAction::RepairComprehension { snapshot,model,teacher,step,item,field,draft } => {
             reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft).await
         }

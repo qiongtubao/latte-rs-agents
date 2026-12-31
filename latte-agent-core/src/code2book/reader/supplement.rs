@@ -5,7 +5,7 @@ fn path(id: &str, ch: &str, key: &str) -> String {
     format!(".latte/code2book/{id}/readings/{ch}/{key}.json")
 }
 
-pub(super) fn snapshot(
+pub(in crate::code2book) fn snapshot(
     cwd: &Path,
     id: &str,
     ch: &str,

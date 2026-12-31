@@ -3,6 +3,8 @@ import type { TaskView } from "./api";
 import { getTransport } from "./transport";
 import "./task_context.css";
 
+type SourceInventory={revision:string;parsed:boolean;omitted:number;supplied?:boolean;stale?:boolean;
+  rows:{id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Comprehension={
@@ -143,6 +145,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   const drafts=new Map<string,CheckDraft>();
   let teacher="",auditor="";
   let reading="", readingError="", selected="", models:string[]|undefined;
+  const inventories=new Map<string,SourceInventory>();
+  async function sourceFacts(a:Article){
+    if(reading||!book)return;
+    const revision=book.revision;
+    reading=a.key;readingError="";draw();
+    try{
+      const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      const data=await getTransport().request<SourceInventory>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+        {action:"source_inventory",revision});
+      if(book.revision===data.revision)inventories.set(a.reference,data);
+      else readingError="目录版本变化，请重新打开。";
+    }catch(e){readingError=String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
   async function askReader(a:Article,route=false,readiness=false) {
     if(reading)return;
     reading=a.key;
@@ -214,6 +230,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     if(book) views.push(["盲读复核",reads.length]);
     const exams=lessons.filter(a=>a.teaching?.comprehension);
     if(book)views.push(["理解验收",exams.filter(a=>a.teaching?.comprehension?.result).length]);
+    if(book)views.push(["源码事实清单",lessons.length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -248,6 +265,34 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if(active==="源码事实清单"){
+      list.append(text("按篇读取目录锁定的源码。语句只说明执行到这里会发生什么。注释和修订引用可供核对，不能证明整篇正确。"));
+      if(readingError)list.append(text(readingError));
+      const names:Record<string,string>={changes:"新增与改写",omissions:"遗漏条件",premise:"新题前提",answer:"参考答案"};
+      for(const a of lessons){
+        const data=inventories.get(a.reference);
+        const load=button(reading===a.key?"提取中…":data?"重新提取":"提取源码事实",()=>void sourceFacts(a));
+        load.disabled=!!reading;
+        const nodes=[link(a),element("span","　"),load];
+        if(data){
+          const state=data.stale?"原稿已失效，不展示旧注释":data.supplied?"写作材料已记录本清单":data.supplied===false?"按当前目录补查，原稿未记录此清单":"写作前预览";
+          nodes.push(text(data.revision.slice(0,12)+" · "+data.rows.length+" 项 · "+state));
+          if(!data.parsed||!data.rows.length)nodes.push(text("只展示能定位的事实，未识别的语句需人工核对。"));
+          if(data.omitted)nodes.push(text("另有 "+data.omitted+" 项超出清单长度限制。"));
+          const audit=a.teaching?.comprehension?.repair?.audit;
+          const fields:Record<string,string>={introduction:"开场",example_input:"示例输入",example_reason:"推演",example_result:"结果",explanation:"讲解",recap:"小结",self_check:"练习",answer:"答案"};
+          for(const fact of data.rows){
+            const detail=element("details");
+            const matches=audit?.revision===data.revision?audit.rows.filter(r=>r.quotes.some(q=>q.at===fact.at)):[];
+            detail.append(element("summary",fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
+            if(fact.annotation)detail.append(text("发布稿行注释 · "+fact.annotation));
+            for(const [field,words] of Object.entries(fact.mentions??{}))detail.append(text("同名标识符 · "+fields[field]+" · "+words.join("、")));
+            for(const r of matches)detail.append(text("修订审核引用 · "+names[r.key]+" · "+r.reason));
+            nodes.push(detail);
+          }
+        }
+        row(...nodes);
+      }
     } else if(active==="理解验收"){
       const labels={pass:"通过",misread:"读者误读",revise:"正文需修订",unsure:"待判断"};
       const fields:Record<string,string>={introduction:"开场",explanation:"讲解",example_input:"示例输入",example_reason:"示例推演",example_result:"示例结果",recap:"小结"};
@@ -773,6 +818,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     error = "";
     draw();
     try {
+      inventories.clear();
       book = await getTransport().request<BookContext>("GET", "/api/tasks/" + encodeURIComponent(root.id) + "/book-context");
     } catch (e) { error = "书籍上下文读取失败 · " + String(e); }
     if (dialog.open) draw();

@@ -274,3 +274,24 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(dialog.textContent).toContain("内容已修改，需重新复测");
 
 });
+
+it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const audit={revision:"abc",rows:[{key:"changes",reason:"检查返回值",quotes:[{at:"a.c:3"}]}]};
+  const article={reference:"b/c/A",key:"A",title:"入口",question:"返回什么？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:{repair:{audit}}}};
+  request.mockReset().mockResolvedValueOnce({book:"b",revision:"abc",planning:[],articles:[article]})
+    .mockResolvedValueOnce({revision:"abc",parsed:true,omitted:0,supplied:false,
+      rows:[{kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",annotation:"结果固定"}]});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("源码事实清单")).toBeTruthy());
+  btn("源码事实清单")!.click();
+  expect(request).toHaveBeenCalledTimes(1);
+  btn("提取源码事实")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿行注释 · 结果固定"));
+  expect(dialog.textContent).toContain("按当前目录补查");
+  expect(dialog.textContent).toContain("修订审核引用 · 新增与改写 · 检查返回值");
+  expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",{action:"source_inventory",revision:"abc"});
+});

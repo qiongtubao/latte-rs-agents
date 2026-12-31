@@ -27,6 +27,7 @@ mod prose;
 mod review_evidence;
 mod macro_evidence;
 mod local_facts;
+mod source_inventory;
 mod shared_statements;
 pub use shared_statements::exits::matrix::book_branch_report;
 pub(crate) mod source_snapshot;
@@ -7561,7 +7562,13 @@ fn prepare_with_upstream(
         payload["call_signatures"] = json!(material.call_signatures);
     }
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
-    if let Some(a) = selected { teaching::handoff(a, &mut payload); }
+    if let Some(a) = selected {
+        teaching::handoff(a, &mut payload);
+        let inventory = source_inventory::build(cwd, &material, &a.source);
+        if inventory["rows"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            payload["teaching_plan"]["source_inventory"] = inventory;
+        }
+    }
     Ok((material, payload, inputs, ArticlePolicy { dependencies, full: policy, local_digest }))
 }
 

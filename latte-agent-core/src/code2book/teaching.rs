@@ -113,6 +113,10 @@ pub(super) fn record(payload: &Value, draft: &Draft, blocks: &mut Value) {
         }
     }
     blocks["teaching"] = json!({"points":points,"supplied":supplied});
+    if let Some(inventory) = plan.get("source_inventory") {
+        blocks["teaching"]["inventory_mentions"] = source_inventory::mentions(inventory,&text);
+        blocks["teaching"]["inventory_hash"] = json!(publication::sha256(inventory.to_string().as_bytes()));
+    }
     if let Some(items) = plan.get("reader_terms") {
         blocks["teaching"]["reader_terms"] = items.clone();
     }

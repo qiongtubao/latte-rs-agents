@@ -156,6 +156,7 @@ class Writer(BaseHTTPRequestHandler):
             return result
         if "只写入门文章的开场" in prompt or "只写开场" in prompt:
             assert "teaching_plan" in prompt and f"{page}#claim" in prompt
+            assert "source_inventory" in prompt and "a.c:1" in prompt
             if page=="two":
                 assert "one#claim" in prompt and "point_ids" in prompt
             if self.server.memory != "enabled":
@@ -262,6 +263,7 @@ def run(tmp, server):
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
         record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
+        assert len(record["inventory_hash"])==64
         read=record["blind_read"]
         if page=="one" and getattr(server,"reader_plan",False):
             # Seed a confirmed assignment before either target has been written.

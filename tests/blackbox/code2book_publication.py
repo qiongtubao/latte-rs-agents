@@ -188,6 +188,12 @@ def check(tmp, server):
         policy = {"default":False,"workflows":{"manual_publish":True,"code2book_write_article":False}}
         assert api("memory-policy",policy)["policy"] == policy
         url = "book/manuscript/ch/one"
+        req=dict(action="source_inventory",revision=json.loads((root/"outline.json").read_text())["revision"])
+        assert "版本" in api(url+"/review",dict(req,revision="old"),True)
+        inventory=api(url+"/review",req)
+        assert inventory["supplied"] and inventory["parsed"], inventory
+        assert any(r["at"]=="a.c:1" and "return 64" in r["code"] and r.get("annotation") for r in inventory["rows"]),inventory
+        assert api(url+"/review",req)==inventory
         def exam_token():
             def sha(value):
                 return hashlib.sha256(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
@@ -334,6 +340,8 @@ def check(tmp, server):
         before = saved["original"]
         page=cwd/"docs/books/book/chapters/ch/one.md"
         page.write_text(before+"unreviewed")
+        stale=api(url+"/review",req)
+        assert stale["stale"] and not any("annotation" in r for r in stale["rows"])
         assert states()[0]=="invalid"
         page.write_text(before)
         first = before.split("<!-- latte:block introduction -->\n")[1].split("\n")[0]

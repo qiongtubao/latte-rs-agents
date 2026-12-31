@@ -14,6 +14,22 @@ pub(super) struct Routes {
     delegated_source: String,
 }
 
+pub(super) fn inventory(m: &Material, mut add: impl FnMut(&str, &str, usize, &str, &str)) {
+    let (Some(r), Some((callee, _, callback))) =
+        (&m.callback_routes, local_facts::forwarded_callback(m))
+    else {
+        return;
+    };
+    add(
+        "直接返回", &r.path, r.direct, &r.direct_source,
+        &format!("{callee} 的一处直接返回。不能从调用点断定会走这里。"),
+    );
+    add(
+        "回调返回", &r.path, r.delegated, &r.delegated_source,
+        &format!("{callee} 的形参 {} 接收 &{callback}，执行到此处才通过它调用并返回结果。", r.parameter),
+    );
+}
+
 pub(super) fn resolve(cwd: &Path, book: &Book, m: &Material) -> Option<Routes> {
     let (callee, _, _) = local_facts::forwarded_callback(m)?;
     let mut candidates = outline_articles(&book.outline)
