@@ -32,6 +32,7 @@ type Ruling={level:"answered"|"wording"|"block"|"unsure";reason:string;field:str
 type Decision={arbitration?:{model:string;rulings:Record<string,Ruling>};arbitration_error?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
+  whole?:{snapshot?:string;error?:string;model?:string;rows?:{title:string;label:"pass"|"revise"|"unsure";reason:string;fix:string;quotes:{line:number;text:string}[]}[]};
   repair?:{lead?:{blueprint?:Blueprint;text:string;before:string;clarify?:Clarification;companion?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     pedagogy?:Decision&{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
@@ -297,6 +298,22 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
+  async function readWhole(a:Article,snapshot:string){
+    if(reading||!selected)return;
+    reading=a.key;
+    readingError="";
+    draw();
+    try{
+      const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+        {action:"whole_reading",snapshot,model:selected});
+      if(dialog.open)await load();
+    }catch(e){readingError=String(e)}
+    finally{
+      reading="";
+      if(dialog.open)draw();
+    }
+  }
   async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;auditor?:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit|PairDraft|{opening:string;explanation:string}|{acknowledge_pedagogy:true}}){
     const exam=a.teaching!.comprehension!;
     if(reading)return;
@@ -536,6 +553,28 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         const r=exam.result;
         const nodes=[link(a),element("strong"," · "+(r?labels[r.status]:exam.stale?"版本变化，需重新验收":exam.unavailable?"暂不可用":"未验收"))];
         if(exam.unavailable){row(...nodes,text(exam.unavailable));continue}
+        const whole=exam.whole;
+        if(whole?.error)nodes.push(text("整篇试读暂不可用 · "+whole.error));
+        if(whole?.snapshot&&models?.length){
+          const read=button(whole.rows?"重新整篇试读":"整篇试读",()=>void readWhole(a,whole.snapshot!));
+          read.disabled=!!reading||!selected;
+          nodes.push(read,text("初学者模型按发布稿顺序读完整篇，含练习答案和图表文字。结果单独保存，不影响理解验收。"));
+        }
+        if(whole?.rows){
+          const rows=whole.rows;
+          const panel=element("details");
+          panel.open=!!models?.length;
+          panel.append(element("summary",`整篇试读报告 · ${whole.model} · ${rows.filter(v=>v.label==="revise").length} 项建议修改 · ${rows.filter(v=>v.label==="unsure").length} 项待核对`));
+          for(const row of rows){
+            const item=element("details");
+            item.open=row.label!=="pass";
+            item.append(element("summary",({pass:"通过",revise:"建议修改",unsure:"待核对"}[row.label])+" · "+row.title),text(row.reason));
+            if(row.fix)item.append(text("建议 · "+row.fix));
+            for(const q of row.quotes)item.append(text("发布稿第 "+q.line+" 行 · "+q.text));
+            panel.append(item);
+          }
+          nodes.push(panel);
+        }
         const stale = a.teaching?.readiness?.stale;
         const label = refreshing===a.key?"更新先修中…":reading===a.key?"验收中…":!models?.length?"加载验收模型":
           stale?"更新先修并验收":r?"重新验收":"开始验收";

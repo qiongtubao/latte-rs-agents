@@ -210,17 +210,8 @@ fn route_conflict(text: &str, owner: Option<&str>) -> Option<String> {
     let owner = owner?;
     for clause in text.split(['。', '！', '？', '，', '；', '：', '\n']) {
         let compact = clause.replace([' ', '`'], "");
-        let subject = ["两条路径", "两个分支", "两种路径", "两个路径", "两条分支"]
-            .iter()
-            .find_map(|s| compact.strip_prefix(s));
-        if let Some(action) = subject {
-            let action = action.trim_start_matches(['都', '各', '自', '会', '已', '先']);
-            let action = action.strip_prefix("只是").unwrap_or(action).trim_start_matches('先');
-            if (action.starts_with("收到") || action.starts_with("接收") || action.starts_with("拿到"))
-                && (action.contains("地址") || action.contains("函数指针"))
-            {
-                return Some(format!("请改写「{clause}」所在的原句。接收地址的是 {owner}，先收参数，再选分支。请明确结果返回给谁。"));
-            }
+        if super::super::branch_as_receiver(&compact) {
+            return Some(format!("请改写「{clause}」所在的原句。接收地址的是 {owner}，先收参数，再选分支。请明确结果返回给谁。"));
         }
         if crate::learn_cite::contains_word(clause, owner)
             && ["在必要时接手", "必要时才接手", "需要时才接手"]

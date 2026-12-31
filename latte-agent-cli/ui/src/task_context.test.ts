@@ -583,3 +583,27 @@ it("协同修订保留初审意见，证据充分的设问可转人工确认",as
   expect(dialog.textContent).toContain(clarity.reason);
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(false);
 });
+
+it("整篇试读只发送独立版本和初学者模型，保留复述结果",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const exam={snapshot:"current",terms:1,whole:{snapshot:"page1"}};
+  const article={reference:"b/c/A",key:"A",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:exam}};
+  const book={book:"b",revision:"abc",planning:[],articles:[article]};
+  const whole={snapshot:"page2",model:"reader",rows:[{title:"图文一致",label:"revise",reason:"箭头指错对象",fix:"改为返回给入口",quotes:[{line:7,text:"a --> b"}]}]};
+  request.mockReset().mockResolvedValueOnce(book).mockResolvedValueOnce({models:["reader","teacher"],novice:"reader",teacher:"teacher"})
+    .mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],comprehension:{...exam,whole}}}]});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  btn("加载验收模型")!.click();
+  await vi.waitFor(()=>expect(btn("整篇试读")?.disabled).toBe(false));
+  btn("整篇试读")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿第 7 行 · a --> b"));
+  expect(dialog.textContent).toContain("建议 · 改为返回给入口");
+  expect(btn("开始验收")).toBeTruthy();
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"whole_reading",snapshot:"page1",model:"reader"});
+});

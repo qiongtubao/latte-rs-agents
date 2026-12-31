@@ -279,7 +279,7 @@ pub(super) fn render(m: &Material, md: &mut String, html: &mut String) -> bool {
     let entry = &m.symbol;
     let title = "一次调用，两条返回路径";
     let caption = format!(
-        "沿箭头只走一条路。{entry} 传出的 &{callback}，到了 {callee} 里就由第二个参数 {} 接收。",
+        "从 {callee} 出发，一次只沿一条路走。哪条路会通过 {} 调用 {callback}？",
         r.parameter
     );
     let caption = escape(&caption);
@@ -297,7 +297,7 @@ flowchart TD
     entry["{entry}"] -->|"{value}, &{callback}"| dispatch["{callee}"]
     dispatch --> direct["直接返回已有结果"]
     dispatch -->|"需要后备处理"| invoke["调用 {callback}"]
-    direct --> result["将结果交回调用方"]
+    direct --> result["{entry} 将结果交回调用方"]
     invoke --> result
     classDef normal fill:#e7f6f0,stroke:#16745f,color:#103a31
     classDef fallback fill:#fff3dd,stroke:#b67418,color:#6b400c
@@ -395,6 +395,10 @@ mod tests {
         );
         assert!(render(&m, &mut md, &mut html));
         assert!(md.contains("```mermaid") && md.contains("调用 fallback") && html.contains("<svg"));
+        for output in [&md,&html] {
+            assert!(output.contains("哪条路会通过 slow 调用 fallback？"));
+            assert!(output.contains("alloc 将结果交回调用方"));
+        }
         assert!(html.contains("第 4 行直接返回") && !html.contains("<script"));
         let mut d: Draft = decode(&article_repair::tests::fixture()["article_draft"]).unwrap();
         m.coverage = Some(
