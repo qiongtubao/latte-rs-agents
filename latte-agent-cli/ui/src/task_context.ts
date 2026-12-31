@@ -32,7 +32,7 @@ type Ruling={level:"answered"|"wording"|"block"|"unsure";reason:string;field:str
 type Decision={arbitration?:{model:string;rulings:Record<string,Ruling>};arbitration_error?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
-  whole?:{snapshot?:string;error?:string;model?:string;rows?:{title:string;label:"pass"|"revise"|"unsure";reason:string;fix:string;quotes:{line:number;text:string}[]}[]};
+  whole?:{snapshot?:string;error?:string;model?:string;rows?:{target?:"example_reason"|"explanation";title:string;label:"pass"|"revise"|"unsure";reason:string;fix:string;quotes:{line:number;text:string}[]}[]};
   repair?:{lead?:{blueprint?:Blueprint;text:string;before:string;clarify?:Clarification;companion?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     pedagogy?:Decision&{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
@@ -298,6 +298,21 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
+  type ShortEdit={before:string;after:string;editor:string;saved:false};
+  const shortEdits=new Map<string,ShortEdit>();
+  async function previewEdit(a:Article,snapshot:string,field:string){
+    if(reading||!teacher)return;
+    reading=a.key;
+    readingError="";
+    draw();
+    try{
+      const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      const edit=await getTransport().request<ShortEdit>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+        {action:"preview_whole_edit",snapshot,model:teacher,field});
+      shortEdits.set(snapshot+field,edit);
+    }catch(e){readingError=String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
   async function readWhole(a:Article,snapshot:string){
     if(reading||!selected)return;
     reading=a.key;
@@ -571,6 +586,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             item.append(element("summary",({pass:"通过",revise:"建议修改",unsure:"待核对"}[row.label])+" · "+row.title),text(row.reason));
             if(row.fix)item.append(text("建议 · "+row.fix));
             for(const q of row.quotes)item.append(text("发布稿第 "+q.line+" 行 · "+q.text));
+            if(row.target&&whole.snapshot&&models?.length){
+              const field=row.target,snapshot=whole.snapshot;
+              const preview=button(field==="explanation"?"预览删除末句":"预览精简示例",()=>void previewEdit(a,snapshot,field));
+              preview.disabled=!!reading||!teacher;
+              item.append(preview);
+              const edit=shortEdits.get(snapshot+field);
+              if(edit)item.append(text(`修改前 · ${edit.before.length} 字 · ${edit.before}`),
+                text(`修改后 · ${edit.after.length} 字 · ${edit.after}`),
+                text(`${edit.editor} · 仅预览，未经技术复审，未写入修订稿。`));
+            }
             panel.append(item);
           }
           nodes.push(panel);

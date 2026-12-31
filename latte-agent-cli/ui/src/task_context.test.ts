@@ -590,7 +590,7 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   const exam={snapshot:"current",terms:1,whole:{snapshot:"page1"}};
   const article={reference:"b/c/A",key:"A",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:exam}};
   const book={book:"b",revision:"abc",planning:[],articles:[article]};
-  const whole={snapshot:"page2",model:"reader",rows:[{title:"图文一致",label:"revise",reason:"箭头指错对象",fix:"改为返回给入口",quotes:[{line:7,text:"a --> b"}]}]};
+  const whole={snapshot:"page2",model:"reader",rows:[{title:"图文一致",label:"revise",reason:"箭头指错对象",fix:"改为返回给入口",quotes:[{line:7,text:"a --> b"}]},{title:"重复",target:"example_reason",label:"revise",reason:"重复讲解",fix:"简化",quotes:[{line:8,text:"示例"}]}]};
   request.mockReset().mockResolvedValueOnce(book).mockResolvedValueOnce({models:["reader","teacher"],novice:"reader",teacher:"teacher"})
     .mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],comprehension:{...exam,whole}}}]});
   showTaskContext(root,[root],vi.fn());
@@ -603,6 +603,11 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   btn("整篇试读")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿第 7 行 · a --> b"));
   expect(dialog.textContent).toContain("建议 · 改为返回给入口");
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false});
+  btn("预览精简示例")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("未写入修订稿"));
+  expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"preview_whole_edit",snapshot:"page2",field:"example_reason",model:"teacher"});
   expect(btn("开始验收")).toBeTruthy();
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"whole_reading",snapshot:"page1",model:"reader"});
