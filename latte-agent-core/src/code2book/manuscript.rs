@@ -37,6 +37,16 @@ pub fn manuscript(
     } else {
         None
     };
+    locked(cwd, book, chapter, article, edit)
+}
+
+fn locked(
+    cwd: &Path,
+    book: &str,
+    chapter: &str,
+    article: &str,
+    edit: Option<Revision>,
+) -> Result<Value, String> {
     let mut original = String::new();
     board_context::open(cwd, &paths(book, chapter, article).0)?
         .ok_or("正文尚未生成")?
@@ -112,6 +122,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorialAction {
+    RepairComprehension { snapshot: String, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
     CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
     ReviseCheck { question: usize, snapshot: String, target: String, check: String, model: String, draft: Option<Value> },
@@ -358,6 +369,9 @@ pub async fn editorial_action(
     }
     let prepare = |base: &str, version| candidate(cwd, id, ch, key_, base, version);
     match action {
+        EditorialAction::RepairComprehension { snapshot,model,teacher,step,item,field,draft } => {
+            reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft).await
+        }
         EditorialAction::CheckComprehension { snapshot, model, teacher, regrade } => {
             reader::comprehension::run(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,regrade).await
         }
@@ -501,4 +515,25 @@ pub async fn editorial_action(
             Ok(json!({"published":true,"pending":impact,"memory":memory,"edition":edition}))
         }
     }
+}
+
+// Caller holds the publication lock and has revalidated the assessment snapshot.
+pub(super) fn stage_lesson(
+    cwd: &Path,
+    id: &str,
+    ch: &str,
+    key: &str,
+    markdown: String,
+    note: String,
+) -> Result<Value, String> {
+    let saved = manuscript(cwd, id, ch, key, None)?;
+    let mut rev: Revision =
+        serde_json::from_value(saved["revision"].clone()).map_err(|e| e.to_string())?;
+    if rev.version != 0 {
+        return Err("已有人工修订，请在修订页手动合并，未覆盖原稿".into());
+    }
+    rev.markdown = markdown;
+    rev.note = note;
+    locked(cwd, id, ch, key, Some(rev))?;
+    Ok(json!({"staged":true}))
 }

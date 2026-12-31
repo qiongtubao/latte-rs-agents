@@ -19,22 +19,33 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是局部修订编辑" in prompt:
+            assert "explanation" in prompt
+            return self.server.patch
         if "你是只写过简单程序的初学者" in prompt or "你是独立的理解验收教师" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             if "你是只写过简单程序的初学者" in prompt:
                 assert set(packet)=={"title","question","exercise","sections"}
                 assert "仍然得到相同的整数六十四" not in prompt and "_blocks" not in prompt
+                assert "新题答案专用" not in prompt
                 self.server.roles.append("novice")
                 return dict(retell="函数交回同一个数字。",response="再次调用也不会发生变化。",stuck="")
             assert set(packet)=={"page","reference","learner","rubric"}
             assert packet["learner"]["response"]=="再次调用也不会发生变化。"
-            assert "仍然得到相同的整数六十四" in packet["reference"]
+            if packet["page"]["exercise"]=="如果调用三次会怎样？":
+                assert packet["reference"]=="新题答案专用，仍得到六十四。"
+                assert packet["rubric"]["exercise"]==packet["page"]["exercise"]
+            else:
+                assert "仍然得到相同的整数六十四" in packet["reference"]
             self.server.roles.append("teacher")
             if self.server.exam_ref=="retry":
                 self.server.exam_ref="explanation"
                 return {"bad":"missing fields"}
-            return {k:dict(label="pass",reason="能从固定的返回语句推导结果。",fix="",refs=[self.server.exam_ref]) for k in packet["rubric"]}
+            checks={k:dict(label="pass",reason="能从固定的返回语句推导结果。",fix="",refs=[self.server.exam_ref]) for k in packet["rubric"]}
+            if getattr(self.server,"needs_edit",False):
+                checks["retell"].update(label="revise",fix="解释固定返回值的含义。")
+            return checks
         if "你是入门读物的教学编辑" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -264,6 +275,29 @@ def check(tmp, server):
             assert api(url+"/review",verify("two",""))["saved"]
             assert set(json.loads(ledger.read_text())["answers"])=={"three"}
             assert states()==["explained"]*3
+        server.exam_ref="explanation"
+        server.needs_edit=True
+        server.patch=dict(replacement="返回语句直接交回整数六十四，每次调用结果都相同。",question="如果调用三次会怎样？",answer="新题答案专用，仍得到六十四。")
+        bad=api(url+"/review",dict(exam,snapshot=exam_token()))
+        assert bad["status"]=="revise"
+        def repair(step,fail=False,**args):
+            return api(url+"/review",dict(exam,action="repair_comprehension",snapshot=exam_token(),step=step,**args),fail)
+        assert "问题项" in repair("suggest",True,item="retell",field="recap")
+        assert repair("suggest",item="retell",field="explanation")["saved"]
+        assert "均通过" in repair("confirm",True)
+        assert "重复" in repair("retest",True,draft=dict(server.patch,question=bad["exercise"]))
+        assert repair("retest",draft=server.patch)["saved"]
+        assert "均通过" in repair("confirm",True)
+        server.needs_edit=False
+        server.roles=[]
+        frozen=exam_token()
+        assert repair("retest",draft=server.patch)["saved"]
+        assert server.roles.count("teacher")==server.roles.count("novice")==2
+        assert "刷新" in api(url+"/review",dict(exam,action="repair_comprehension",snapshot=frozen,step="confirm"),True)
+        assert repair("confirm")["staged"]
+        assert "已有人工修订" in repair("confirm",True)
+        assert api(url)["revision"]["markdown"].count(server.patch["replacement"])==1
+        assert server.patch["replacement"] not in api(url)["original"]
         saved = api(url)
         rev = saved["revision"]
         before = saved["original"]

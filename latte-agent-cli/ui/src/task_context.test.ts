@@ -249,4 +249,19 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(dialog.textContent).toContain("核对原文 · 讲解");
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"check_comprehension",snapshot:"current",model:"reader",teacher:"judge"});
+  const edit={replacement:"第一次失败后再查备用位置。",question:"如果备用也没有呢？",answer:"不能从缓存中取到。"};
+  const trial={...result,status:"pass",rows:[]};
+  const repair={item:"T1",field:"explanation",before:"先从手边取一次。",edit,trials:[trial,trial]};
+  request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
+    teaching:{points:[],comprehension:{...exam,snapshot:"latest",result,repair}}}]});
+  btn("生成本段修订")!.click();
+  await vi.waitFor(()=>expect(btn("人工确认并转入修订稿")?.disabled).toBe(false));
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"repair_comprehension",step:"suggest",snapshot:"current",model:"reader",teacher:"judge",item:"T1",field:"explanation"});
+  const area=dialog.querySelector("textarea")!;
+  area.value+="再解释。";
+  area.dispatchEvent(new Event("input"));
+  expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
+  expect(dialog.textContent).toContain("内容已修改，需重新复测");
+
 });

@@ -25,6 +25,8 @@ struct Check {
 }
 #[derive(Serialize, Deserialize)]
 struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair: Option<Repair>,
     stamp: String,
     novice: String,
     teacher: String,
@@ -234,6 +236,7 @@ struct Input {
     stamp: String,
     file: String,
     state: Value,
+    previous: Option<Report>,
 }
 fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
     let reference = row["reference"].as_str().ok_or("篇目缺失")?;
@@ -250,9 +253,19 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
     let file = path(id, ch, key);
     let previous: Option<Report> = board_context::read(cwd, &file)?;
     let mut state = json!({"snapshot":hash(&(&stamp,&previous))?,"terms":data["rubric"].as_object().unwrap().len()-2});
-    if let Some(record) = previous {
+    if let Some(record) = &previous {
         if record.stamp == stamp {
-            state["result"] = render(&data, &record)?;
+            state["result"] = render(&data, record)?;
+            if let Some(plan) = &record.repair {
+                let saved = manuscript::manuscript(cwd, id, ch, key, None)?;
+                let rev = &saved["revision"];
+                state["repair"] = json!(plan);
+                state["repair"]["warning"] = json!(revision::warning(plan));
+                state["repair"]["existing"] = json!(rev["version"] != 0);
+                state["repair"]["staged"] = json!(
+                    rev["note"] == receipt(plan)? && rev["markdown"] == patch(&saved, &data, plan)?
+                );
+            }
         } else {
             state["stale"] = json!(true);
         }
@@ -262,6 +275,7 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
         stamp,
         file,
         state,
+        previous,
     })
 }
 
@@ -288,27 +302,44 @@ pub(in crate::code2book) async fn run(
     teacher: &str,
     regrade: bool,
 ) -> Result<Value, String> {
-    let reference = format!("{id}/{ch}/{key}");
-    let freeze = || -> Result<Input, String> {
-        let (mut view, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
-        let i = view["articles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|a| a["reference"] == reference)
-            .ok_or("未找到篇目")?;
-        let (_, readiness) = readiness::inspect(cwd, &view, i)?;
-        view["articles"][i]["teaching"]["readiness"] = readiness;
-        let input = inspect(cwd, &view["articles"][i])?;
-        if input.state["snapshot"] != token {
-            return Err("正文、试读目标或验收记录已变化，请刷新".into());
-        }
-        Ok(input)
-    };
+    let freeze = || current(cwd, id, ch, key, token);
     let input = {
         let _lock = publication::lock(cwd, id)?;
         freeze()?
     };
+    let (report, result) = evaluate(resolver, &input, model, teacher, regrade).await?;
+    let _lock = publication::lock(cwd, id)?;
+    let fresh = freeze()?;
+    atomic_write(cwd, &fresh.file, &encode(&report)?)?;
+    Ok(result)
+}
+
+fn current(cwd: &Path, id: &str, ch: &str, key: &str, token: &str) -> Result<Input, String> {
+    let reference = format!("{id}/{ch}/{key}");
+
+    let (mut view, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
+    let i = view["articles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|a| a["reference"] == reference)
+        .ok_or("未找到篇目")?;
+    let (_, readiness) = readiness::inspect(cwd, &view, i)?;
+    view["articles"][i]["teaching"]["readiness"] = readiness;
+    let input = inspect(cwd, &view["articles"][i])?;
+    if input.state["snapshot"] != token {
+        return Err("正文、试读目标或验收记录已变化，请刷新".into());
+    }
+    Ok(input)
+}
+
+async fn evaluate(
+    resolver: &crate::model_resolver::ModelResolver,
+    input: &Input,
+    model: &str,
+    teacher: &str,
+    regrade: bool,
+) -> Result<(Report, Value), String> {
     let (learner, novice) = if regrade {
         let last = input
             .state
@@ -370,6 +401,7 @@ pub(in crate::code2book) async fn run(
                 .map_err(|_| "教师输出格式无效".to_string())
                 .and_then(|checks| {
                     let report = Report {
+                        repair: None,
                         stamp: input.stamp.clone(),
                         novice: novice.clone(),
                         teacher: name.as_str().unwrap_or(teacher).into(),
@@ -396,11 +428,12 @@ pub(in crate::code2book) async fn run(
     })
     .await
     .map_err(|_| "教师判读超时，原记录未改变")??;
-    let _lock = publication::lock(cwd, id)?;
-    let fresh = freeze()?;
-    atomic_write(cwd, &fresh.file, &encode(&report)?)?;
-    Ok(result)
+    Ok((report, result))
 }
+
+mod revision;
+pub(in crate::code2book) use revision::repair;
+use revision::{Repair, patch, receipt};
 
 #[cfg(test)]
 mod tests {
@@ -426,6 +459,7 @@ mod tests {
         (
             data,
             Report {
+                repair: None,
                 disputes: BTreeMap::new(),
                 novice: "reader".into(),
                 teacher: "judge".into(),
