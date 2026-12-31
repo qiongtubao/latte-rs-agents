@@ -306,7 +306,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   type BlindResult={error:string}|{status:"match"|"unknown"|"conflict";answer:{scope:string;quote:string;reason:string}};
+  type BoundaryRow={question:string;answer:{verdict:string;reason:string;quote:string};expected:string;why:string;
+    status:"match"|"unknown"|"conflict"|"unsubstantiated"};
   type ScopeRepair={error:string}|{example:string;addition:string;original:BlindResult;question:string;
+    boundary?:{error:string}|{rows:BoundaryRow[]};
     transfer:{error:string}|{status:"match"|"unknown"|"conflict";expected:string[];answer:{returns:string[];quote:string;reason:string}}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
@@ -637,7 +640,22 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   renderTrial("原题复测",repair.original);
                   item.append(text("新题 · "+repair.question));
                   renderTrial("新题复测",repair.transfer);
-                  item.append(text("请人工核对两题的理由和引文。补写未写入修订稿。"));
+                  const boundary=repair.boundary;
+                  if(boundary && "error" in boundary)item.append(text("推理边界未完成 · "+boundary.error));
+                  else if(boundary){
+                    const details=element("details");
+                    const count=boundary.rows.filter(r=>r.status==="match").length;
+                    details.open=count!==boundary.rows.length;
+                    details.append(element("summary", "推理边界 · 选项一致且有引文 "+count+"/"+boundary.rows.length));
+                    for(const row of boundary.rows){
+                      const label={match:"选项一致",unknown:"没读懂",conflict:"选项冲突",unsubstantiated:"选项一致但缺少引文"}[row.status];
+                      details.append(text(row.question),text(label+" · 作答「"+row.answer.verdict+"」 · 预期「"+row.expected+"」"),
+                        text("读者理由 · "+row.answer.reason),text("核对依据 · "+row.why));
+                      if(row.answer.quote)details.append(text("读者引文 · "+row.answer.quote));
+                    }
+                    item.append(details);
+                  }
+                  item.append(text("请人工核对理由和引文能否支持结论。补写未写入修订稿。"));
                 }
               }
               if(edit?.concept){
