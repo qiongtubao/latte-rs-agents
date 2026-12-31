@@ -385,3 +385,40 @@ it("使用角色默认模型，改选初学者后避免教师和初学者重复"
   expect(Array.from(select("教师").options).map(o=>o.value)).not.toContain("judge");
   dialog.remove();
 });
+
+it.each(["local","manual","changed"])("按复测卡点迭代一次 · %s",async mode=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const learner={retell:"返回固定的值。",response:"返回值不会改变。",stuck:"为什么不会改变？"};
+  const result={status:"unsure",learner,rows:[],novice:"reader",teacher:"judge"};
+  const edit={replacement:"直接返回常量。",question:"下一次呢？",answer:"仍是同一个常量。"};
+  const plan={item:"retell",field:"explanation",before:"返回六十四。",edit,trials:[result,result]};
+  const next={...edit,replacement:"直接返回一枚常量，参数不会影响它。"};
+  const book=(snapshot:string)=>({revision:"abc",book:"b",planning:[],articles:[{reference:"b/c/A",key:"A",
+    title:"返回值",question:"返回多少？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:{
+      snapshot,terms:0,result,repair:snapshot==="old"?plan:{...plan,edit:next,trials:null}
+    }}}]});
+  request.mockReset().mockResolvedValueOnce(book("old"))
+    .mockResolvedValueOnce({models:["reader","judge"],novice:"reader",teacher:"judge"});
+  if(mode==="manual")request.mockResolvedValueOnce({saved:false,advice:{route:"manual",reason:"缺少源码依据",model:"judge"}});
+  else request.mockResolvedValueOnce({saved:true,snapshot:"new"}).mockResolvedValueOnce(book(mode==="local"?"new":"other"))
+    .mockRejectedValueOnce(new Error("offline"));
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(name:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(name));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  btn("加载验收模型")!.click();
+  await vi.waitFor(()=>expect(btn("按卡点修订")?.disabled).toBe(false));
+  const box=dialog.querySelector("textarea")!;
+  box.value="已修改";box.dispatchEvent(new Event("input"));
+  expect(btn("按卡点修订")!.disabled).toBe(true);
+  box.value=edit.replacement;box.dispatchEvent(new Event("input"));
+  btn("按卡点修订")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain(
+    mode==="manual"?"缺少源码依据":mode==="changed"?"候选稿已变化":"候选段已保存，复测未完成"));
+  const posts=request.mock.calls.filter(([verb])=>verb==="POST").map(c=>c[2]);
+  expect(posts.map(p=>p.step)).toEqual(mode==="local"?["iterate","retest"]:["iterate"]);
+  if(mode==="local")expect(posts[1]).toMatchObject({snapshot:"new",draft:next,model:"reader",teacher:"judge"});
+  dialog.remove();
+});

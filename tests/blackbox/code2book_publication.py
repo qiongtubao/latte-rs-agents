@@ -47,6 +47,21 @@ class Editor(fixture.Writer):
             else:
                 checks["answer"]["label"]=self.server.audit
             return checks
+        if "你是复测卡点编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert packet["candidate"]==self.server.patch["replacement"]
+            assert len(packet["feedback"])==2 and packet["lines"] and "two" in packet["later"]
+            assert all(t["issues"] for t in packet["feedback"])
+            assert "新题答案专用" not in prompt
+            route=self.server.route
+            if route=="bridge" and "上次输出未通过校验" not in prompt:
+                return dict(route=route,reason="补充返回常量的含义。",target="two",replacement="如图所示，返回常量。")
+            if route=="bridge":
+                assert "没有提供图解依据" in prompt
+            return dict(route=route,reason="补充返回常量的含义。",
+                        target="two" if route=="bridge" else "",
+                        replacement=packet["candidate"]+"重复调用也不会改变常量。" if route=="bridge" else "")
         if "你是局部修订编辑" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -66,6 +81,11 @@ class Editor(fixture.Writer):
                 assert set(packet)=={"title","question","exercise","sections"}
                 assert "仍然得到相同的整数六十四" not in prompt and "_blocks" not in prompt
                 assert "新题答案专用" not in prompt
+                if getattr(self.server,"short_answer",False):
+                    if "上次输出未通过校验" not in prompt:
+                        return dict(retell="函数交回同一个数字。",response="是",stuck="")
+                    assert "response 有 1 字" in prompt
+                    self.server.short_answer=False
                 self.server.roles.append("novice")
                 return dict(retell="函数交回同一个数字。",response="再次调用也不会发生变化。",stuck="")
             assert set(packet)=={"page","reference","learner","rubric"}
@@ -251,7 +271,9 @@ def check(tmp, server):
         server.roles=[]
         exam=dict(action="check_comprehension",snapshot=exam_token(),model="deepseek-v4-flash",teacher="deepseek-v4-flash")
         server.exam_ref="explanation"
+        server.short_answer=True
         assert api(url+"/review",exam)["status"]=="pass"
+        assert not server.short_answer
         assert "刷新" in api(url+"/review",exam,True)
         saved_exam=exam_token()
         server.exam_ref="retry"
@@ -371,11 +393,26 @@ def check(tmp, server):
         assert "重复" in repair("retest",True,draft=dict(server.patch,question=bad["exercise"]))
         assert repair("retest",draft=server.patch)["saved"]
         assert "均通过" in repair("confirm",True)
+        previous=exam_token()
+        for server.route in ("reread","manual"):
+            advice=repair("iterate")
+            assert not advice["saved"] and advice["advice"]["route"]==server.route
+            assert exam_token()==previous
+        server.route="bridge"
+        updated=repair("iterate")
+        assert updated["snapshot"]==exam_token()!=previous
+        plan=json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert not plan["trials"] and not plan.get("audit")
+        assert plan["iteration"]["target"]=="two"
+        assert plan["edit"]["answer"]==server.patch["answer"] and plan["edit"]["question"]==server.patch["question"]
+        assert "先完成" in repair("iterate",True)
+        server.patch=plan["edit"]
         server.needs_edit=False
         server.roles=[]
         frozen=exam_token()
         assert repair("retest",draft=server.patch)["saved"]
         assert server.roles.count("teacher")==server.roles.count("novice")==2
+        assert "已通过" in repair("iterate",True)
         prior=api(url+"/review",dict(history,snapshot=exam_token()))
         assert any(row["retest"] and row["retest"]["trials"][0]["status"]=="revise" for row in prior)
         assert "刷新" in api(url+"/review",dict(exam,action="repair_comprehension",snapshot=frozen,step="confirm"),True)

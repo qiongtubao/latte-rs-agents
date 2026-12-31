@@ -94,13 +94,25 @@ fn material(row: &Value, draft: &Value) -> Result<Value, String> {
     Ok(data)
 }
 
+// Treat only complete, unambiguous no-issue responses as an empty field.
+// Never strip negation from a longer explanation of a misconception.
+fn normalize_stuck(attempt: &mut Attempt) {
+    let literal = attempt.stuck.trim().trim_end_matches(['。', '.', '！', '!']);
+    if matches!(literal, "" | "无" | "没有" | "没有困惑" | "没有卡点" | "没有，能跟上" | "能跟上") {
+        attempt.stuck.clear();
+    }
+}
+
 fn valid_attempt(a: &Attempt) -> Result<(), String> {
-    if [&a.retell, &a.response]
-        .iter()
-        .any(|s| !(6..=420).contains(&s.trim().chars().count()))
-        || a.stuck.chars().count() > 240
-    {
-        return Err("初学者复述、作答或困惑长度无效".into());
+    for (field, text, min, max) in [
+        ("retell", a.retell.trim(), 6, 420),
+        ("response", a.response.trim(), 6, 420),
+        ("stuck", a.stuck.as_str(), 0, 240),
+    ] {
+        let len = text.chars().count();
+        if !(min..=max).contains(&len) {
+            return Err(format!("{field} 有 {len} 字，应为 {min} 至 {max} 字"));
+        }
     }
     Ok(())
 }
@@ -364,6 +376,35 @@ fn current(cwd: &Path, id: &str, ch: &str, key: &str, token: &str) -> Result<Inp
     Ok(input)
 }
 
+// Correction shares the initial deadline and evidence. Never re-send a
+// transport failure, or include another role's answer in the follow-up.
+async fn checked_call<T>(
+    resolver: &crate::model_resolver::ModelResolver,
+    model: &str,
+    role: (&str, &str),
+    prompt: &str,
+    packet: &Value,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<(T, Value), String> {
+    tokio::time::timeout(std::time::Duration::from_secs(50), async {
+        let mut instruction = prompt.to_owned();
+        let mut corrected = false;
+        loop {
+            let (raw, name, _) = semantic::trial_call(
+                resolver, model, role.0, role.1, instruction, packet,
+            ).await?;
+            match parse(&raw) {
+                Ok(value) => return Ok((value, name)),
+                Err(problem) if !corrected => {
+                    instruction = format!("{prompt}\n上次输出未通过校验：{problem}。请根据同一份材料重新输出完整 JSON。");
+                    corrected = true;
+                }
+                Err(problem) => return Err(format!("{}（{}）校验失败：{problem}", role.1, model)),
+            }
+        }
+    }).await.map_err(|_|format!("{}（{}）超时，未产生结论",role.1,model))?
+}
+
 async fn evaluate(
     resolver: &crate::model_resolver::ModelResolver,
     input: &Input,
@@ -383,16 +424,15 @@ async fn evaluate(
             last["novice"].as_str().ok_or("缺少读者角色")?.to_owned(),
         )
     } else {
-        let (raw, novice, _) = semantic::trial_call(
-            resolver,
-            model,
-            "book_novice_retell",
-            "初学者复述",
-            NOVICE.into(),
-            &input.data["page"],
-        )
-        .await?;
-        let learner: Attempt = decode(&raw).map_err(|_| "初学者输出格式无效")?;
+        let (learner, novice) = checked_call(
+            resolver, model, ("book_novice_retell", "初学者复述"), NOVICE,
+            &input.data["page"], |raw| {
+                let mut attempt: Attempt = decode(raw).map_err(|_| "初学者输出格式无效")?;
+                normalize_stuck(&mut attempt);
+                valid_attempt(&attempt)?;
+                Ok(attempt)
+            },
+        ).await?;
         (learner, novice.as_str().unwrap_or(model).to_owned())
     };
     valid_attempt(&learner)?;
@@ -499,6 +539,21 @@ mod tests {
         assert_eq!(data["page"]["question"],"何时返回？");
         assert!(!data.to_string().contains("隐藏答案"));
     }
+    #[test]
+    fn absence_of_confusion_requires_a_whole_reply_match() {
+        let (_,mut report) = sample();
+        for text in ["没有，能跟上。","无","没有困惑！"] {
+            report.learner.stuck=text.into();
+            normalize_stuck(&mut report.learner);
+            assert!(report.learner.stuck.is_empty());
+        }
+        for text in ["没有看懂","没有，能跟上。但为什么调用？","无从判断"] {
+            report.learner.stuck=text.into();
+            normalize_stuck(&mut report.learner);
+            assert_eq!(report.learner.stuck,text);
+        }
+    }
+
     fn sample() -> (Value, Report) {
         let row = json!({"title":"条件","question":"何时返回？","teaching":{"readiness":{"result":{"question":"什么时候停下来？","items":[{"term":"逻辑与","action":"introduce","reason":"私有提示"}]}}}});
         let draft = json!({"self_check":"一项真就够吗？","answer":"参考答案不可见","_blocks":{"private":"隐藏"},"explanation":"两项都为真才返回。"});

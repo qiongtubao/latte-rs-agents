@@ -13,8 +13,9 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
   rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
+type Iteration={route:"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type Comprehension={
-  repair?:{related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
@@ -242,6 +243,37 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     }
   }
   const edits=new Map<string,LessonEdit>();
+  const iterationAdvice=new Map<string,Iteration>();
+  async function iterate(a:Article){
+    const exam=a.teaching?.comprehension;
+    if(reading||!selected||!exam?.snapshot)return;
+    const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+    const url=`/api/books/${id}/manuscript/${ch}/${key}/review`;
+    const roles={action:"repair_comprehension",model:selected,teacher:teacher||selected};
+    reading=a.key;
+    readingError="";
+    iterationAdvice.delete(exam.snapshot);
+    draw();
+    let saved=false;
+    try{
+      const result=await getTransport().request<{saved:boolean;snapshot?:string;advice?:Iteration}>(
+        "POST",url,{...roles,step:"iterate",snapshot:exam.snapshot});
+      if(!result.saved){
+        if(result.advice)iterationAdvice.set(exam.snapshot,result.advice);
+        return;
+      }
+      saved=true;
+      if(!dialog.open)return;
+      await load();
+      if(!dialog.open||error)return;
+      const next=book?.articles.find(row=>row.reference===a.reference)?.teaching?.comprehension;
+      if(!result.snapshot||result.snapshot!==next?.snapshot||!next.repair||next.repair.trials||next.repair.existing)
+        throw new Error("候选稿已变化，请刷新后核对。");
+      await getTransport().request("POST",url,{...roles,step:"retest",snapshot:result.snapshot,draft:next.repair.edit});
+      if(dialog.open)await load();
+    }catch(e){readingError=(saved?"候选段已保存，复测未完成。":"分流失败，未替换候选。")+String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
   async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit}){
     const exam=a.teaching!.comprehension!;
     if(reading)return;
@@ -537,14 +569,23 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const review=button(audit?"重新审核技术事实差异":"审核技术事实差异",()=>void testUnderstanding(a,false,{step:"audit"}));
             const confirm=button("人工确认并转入修订稿",()=>void testUnderstanding(a,false,{step:"confirm"}));
             const hint=text("");
+            const improve=button("按卡点修订并复测一次",()=>void iterate(a));
             function update(){
               const dirty=JSON.stringify(draft)!==JSON.stringify(plan!.edit);
+              improve.disabled=!!reading||dirty||!selected||plan!.existing;
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
               confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
               hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?(blockers?.join("　")||"原题和新题均通过后方可确认。"):!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
             const heading=element("strong","局部修订 · "+(plan.origin?.at||plan.item)+" · "+(fields[plan.field]||plan.field));
             heading.dataset.repair=a.key;nodes.push(heading);
+            const decision=iterationAdvice.get(exam.snapshot!)||plan.iteration;
+            if(decision){
+              const actions={local:"本篇补充",bridge:"后文承接",reread:"建议重读，保留原稿",manual:"请人工核对，保留原稿"};
+              nodes.push(text(actions[decision.route]+" · "+decision.model+" · "+decision.reason));
+              const target=decision.route==="bridge"&&book?.articles.find(row=>row.key===decision.target);
+              if(target)nodes.push(link(target));
+            }
             if(plan.related?.length){
               for(const id of [plan.item,...plan.related]){
                 const check=r.rows.find(c=>c.id===id);
@@ -576,6 +617,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               const retest=button("复测原题与新题",()=>void testUnderstanding(a,false,{step:"retest",draft}));
               retest.disabled=!!reading||!selected;
               nodes.push(retest);
+              if(plan.trials&&!passed&&!plan.existing){
+                nodes.push(improve,text("只改当前段，保留两道题和答案。若建议重读或人工判断，将停止并保留原方案。"));
+              }
             }
             plan.trials?.forEach((t,i)=>{
               const detail=element("details");
