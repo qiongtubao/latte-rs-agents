@@ -125,7 +125,7 @@ pub enum EditorialAction {
     CheckSourceClaims { revision: String, snapshot: String, model: String, fact: Option<String> },
     SaveSectionEdit { snapshot:String, condition:Option<String>, explanation:String },
     SourceInventory { revision: String },
-    RepairComprehension { snapshot: String, claim_snapshot: Option<String>, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
+    RepairComprehension { auditor: Option<String>, snapshot: String, claim_snapshot: Option<String>, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
     ComprehensionHistory { snapshot: String },
     CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
@@ -377,8 +377,8 @@ pub async fn editorial_action(
             source_inventory::claims::run(cwd,resolver,id,ch,key_,&revision,&snapshot,&model,fact.as_deref()).await,
         EditorialAction::SaveSectionEdit {snapshot,condition,explanation} => section_review::save(cwd,id,ch,key_,&snapshot,section_review::Edit{condition,explanation}),
         EditorialAction::SourceInventory { revision } => source_inventory::view(cwd,id,ch,key_,&revision),
-        EditorialAction::RepairComprehension { snapshot,claim_snapshot,model,teacher,step,item,field,draft } => {
-            reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft,claim_snapshot.as_deref()).await
+        EditorialAction::RepairComprehension { auditor,snapshot,claim_snapshot,model,teacher,step,item,field,draft } => {
+            reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft,claim_snapshot.as_deref(),auditor.as_deref()).await
         }
         EditorialAction::ComprehensionHistory { snapshot } =>
             reader::comprehension::history(cwd, id, ch, key_, &snapshot),

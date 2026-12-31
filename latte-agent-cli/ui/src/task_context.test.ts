@@ -422,3 +422,42 @@ it.each(["local","manual","changed"])("按复测卡点迭代一次 · %s",async 
   if(mode==="local")expect(posts[1]).toMatchObject({snapshot:"new",draft:next,model:"reader",teacher:"judge"});
   dialog.remove();
 });
+
+it.each(["omissions","answer","unsure"])("仅正文技术冲突可自动复核 · %s", async kind=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const learner={retell:"返回固定的值。",response:"返回值不会改变。",stuck:""};
+  const result={status:"pass",learner,rows:[],novice:"reader",teacher:"judge"};
+  const edit={replacement:"只有一个返回条件。",question:"下一次呢？",answer:"仍是同一个常量。"};
+  const finding={key:kind==="answer"?"answer":"omissions",label:kind==="unsure"?"unsure":"conflict",
+    reason:"缺少另一个分支",quotes:[],basis:kind==="omissions"?{kind:"exclusive",quote:edit.replacement}:null};
+  const repair={item:"retell",field:"explanation",before:"返回六十四。",edit,trials:[result,result],
+    audit:{model:"judge",revision:"abc",passed:false,rows:[finding]}};
+  const book={revision:"abc",book:"b",planning:[],articles:[{reference:"b/c/A",key:"A",title:"返回值",
+    question:"返回多少？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:{
+      snapshot:"old",terms:0,result,repair}}}]};
+  request.mockReset().mockResolvedValueOnce(book)
+    .mockResolvedValueOnce({models:["reader","judge","reviewer"],novice:"reader",teacher:"judge"})
+    .mockRejectedValueOnce(new Error("复测未通过，保留原方案"));
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(name:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(name));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  btn("加载验收模型")!.click();
+  await vi.waitFor(()=>expect(btn("重新审核技术事实差异")).toBeTruthy());
+  if(kind==="omissions"){
+    expect(dialog.textContent).toContain("穷举表述 · 只有一个返回条件");
+    const auditor=dialog.querySelector<HTMLSelectElement>('[aria-label="技术审核模型"]')!;
+    auditor.value="reviewer";
+    auditor.dispatchEvent(new Event("change"));
+    btn("修正技术冲突")!.click();
+    await vi.waitFor(()=>expect(dialog.textContent).toContain("复测未通过，保留原方案"));
+    expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"resolve_conflict",snapshot:"old",model:"reader",teacher:"judge",auditor:"reviewer"});
+    const box=dialog.querySelector("textarea")!;
+    expect(box.value).toBe(edit.replacement);
+    box.value="自己修改";box.dispatchEvent(new Event("input"));
+    expect(btn("修正技术冲突")?.disabled).toBe(true);
+  }else expect(btn("修正技术冲突")).toBeUndefined();
+  dialog.remove();
+});

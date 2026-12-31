@@ -1,5 +1,6 @@
 use super::*;
 mod facts;
+mod conflict;
 mod iterate;
 
 #[derive(Serialize, Deserialize)]
@@ -253,6 +254,7 @@ pub(in crate::code2book) async fn repair(
     field: &str,
     draft: Option<Value>,
     claim_snapshot: Option<&str>,
+    auditor: Option<&str>,
 ) -> Result<Value, String> {
     let freeze = || current(cwd, id, ch, key, token);
     let verify = |plan: &Repair| -> Result<(), String> {
@@ -389,6 +391,16 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
+        "resolve_conflict" => {
+            if input.state["repair"]["existing"] == true {
+                return Err("已有人工稿，请手动合并".into());
+            }
+            let mut plan = report.repair.take().ok_or("缺少修订方案")?;
+            verify(&plan)?;
+            let evidence = facts::packet(cwd,id,ch,key,&plan)?;
+            conflict::propose(resolver, teacher, &evidence, &input.data["rubric"], &mut plan).await?;
+            plan
+        }
         "audit" => {
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             if let Some(problem) = warning(&plan) {
@@ -425,13 +437,23 @@ pub(in crate::code2book) async fn repair(
         &input.data,
         &plan,
     )?;
-    if step == "retest" {
+    if step == "resolve_conflict" {
+        let packet = facts::packet(cwd, id, ch, key, &plan)?;
+        let audit = facts::run(resolver, auditor.unwrap_or(teacher), &packet).await?;
+        conflict::require_supported(&audit.render(&packet)?)?;
+        plan.audit = Some(audit);
+    }
+    if matches!(step, "retest" | "resolve_conflict") {
         let old = trial(&input.data, &plan, false)?;
         let new = trial(&input.data, &plan, true)?;
         let ((_, a), (_, b)) = tokio::try_join!(
             evaluate(resolver, &old, model, teacher, false),
             evaluate(resolver, &new, model, teacher, false)
         )?;
+        if step == "resolve_conflict" {
+            conflict::require_passed("原题", &a)?;
+            conflict::require_passed("新题", &b)?;
+        }
         plan.trials = Some([a, b]);
     }
     report.repair = Some(plan);
@@ -446,7 +468,10 @@ pub(in crate::code2book) async fn repair(
     if let Some(p) = &report.repair {
         verify(p)?;
     }
-    if step == "audit" {
+    if step == "resolve_conflict" && fresh.state["repair"]["existing"] == true {
+        return Err("复核期间已产生人工稿，请刷新后核对".into());
+    }
+    if matches!(step, "audit" | "resolve_conflict") {
         audit_view(
             cwd,
             id,
@@ -457,7 +482,7 @@ pub(in crate::code2book) async fn repair(
     }
     if let Some(old) = fresh.previous.as_ref().filter(|r| r.repair.is_some()) {
         let had_trials = old.repair.as_ref().is_some_and(|p| p.trials.is_some());
-        if (matches!(step, "suggest" | "source" | "iterate") || (step == "retest" && had_trials))
+        if (matches!(step, "suggest" | "source" | "iterate" | "resolve_conflict") || (step == "retest" && had_trials))
             && hash(old)? != hash(report)?
         {
             archive(cwd, id, ch, key, old)?;

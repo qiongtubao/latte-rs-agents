@@ -31,17 +31,41 @@ class Editor(fixture.Writer):
                 quote="这是伪造的一条引文。"
                 status="explained"
             return {k:dict(label=status,reason="该示例给出了固定的返回数字。",citation=quote) for k in packet["checks"]}
+        if "你是技术退回修订编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert packet["candidate"]==self.server.patch["replacement"]
+            assert packet["protected"]==[] and packet["field"]=="explanation"
+            assert len(packet["conflicts"])==1 and packet["conflicts"][0]["key"]=="omissions"
+            assert packet["conflicts"][0]["quotes"][0]["at"]=="a.c:1"
+            assert "新题答案专用" not in prompt
+            if "上次输出未通过校验" not in prompt:
+                return dict(quote="不存在的整段",replacement="某个常量",reason="核对本篇的常量来源。")
+            assert "准确引用唯一" in prompt
+            return dict(quote="返回语句",replacement="这个函数的返回语句",reason="明确常量来自哪个函数。")
         if "你是修订事实差异审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             assert set(packet)=={"revision","before","edit","lines"}
-            assert packet["edit"]==self.server.patch
+            assert "区分举例和穷举" in prompt
+            assert packet["edit"] in (self.server.patch,getattr(self.server,"fixed",None))
             source=next(k for k,v in packet["lines"].items() if "return 64" in v)
             checks={k:dict(label="supported",reason="函数直接返回常量六十四，没有附加条件。",refs=[source])
                     for k in ("changes","omissions","premise","answer")}
             if self.server.audit=="retry":
+                self.server.audit="correct_array"
+                checks["changes"]=[checks["changes"]]
+                return checks
+            if self.server.audit=="correct_array":
+                assert "changes 必须是单个对象" in prompt
                 self.server.audit="supported"
-                return {"changes":"invalid finding"}
+            if self.server.audit=="body":
+                checks["omissions"]["label"]="conflict"
+                if "前次校验失败" in prompt:
+                    checks["omissions"]["basis"]=dict(kind="premise",quote="返回语句")
+                else:
+                    checks["omissions"]["basis"]=dict(kind="removed",quote="不存在的原句")
+                return checks
             if self.server.audit=="invalid":
                 checks["changes"]["refs"]=["missing.c:999"]
             else:
@@ -87,7 +111,7 @@ class Editor(fixture.Writer):
                     assert "response 有 1 字" in prompt
                     self.server.short_answer=False
                 self.server.roles.append("novice")
-                return dict(retell="函数交回同一个数字。",response="再次调用也不会发生变化。",stuck="")
+                return dict(retell="函数交回同一个数字。",response="再次调用也不会发生变化。",stuck=None)
             assert set(packet)=={"page","reference","learner","rubric"}
             assert packet["learner"]["response"]=="再次调用也不会发生变化。"
             if packet["page"]["exercise"]=="如果调用三次会怎样？":
@@ -425,6 +449,28 @@ def check(tmp, server):
             server.audit=verdict
             assert repair("audit")["saved"]
             assert "技术事实" in repair("confirm",True)
+            assert "人工核对" in repair("resolve_conflict",True)
+        server.audit="body"
+        assert repair("audit")["saved"]
+        server.fixed=dict(server.patch,replacement=server.patch["replacement"].replace("返回语句","这个函数的返回语句"))
+        before_fix=exam_token()
+        server.roles=[]
+        assert "技术复审未通过" in repair("resolve_conflict",True)
+        assert not server.roles and exam_token()==before_fix
+        server.audit="supported"
+        server.needs_edit=True
+        assert "复测未通过" in repair("resolve_conflict",True)
+        assert exam_token()==before_fix
+        server.needs_edit=False
+        server.roles=[]
+        assert repair("resolve_conflict")["saved"]
+        assert server.roles.count("teacher")==server.roles.count("novice")==2
+        fixed=json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert fixed["edit"]==server.fixed and fixed["iteration"]["route"]=="technical"
+        assert fixed["iteration"]["target"]=="two" and fixed["audit"]
+        assert all(t["status"]=="pass" for t in fixed["trials"])
+        assert "已通过" in repair("resolve_conflict",True)
+        server.patch=server.fixed
         server.audit="retry"
         assert repair("audit")["saved"]
         assert server.audit=="supported"

@@ -13,11 +13,11 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
   rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
-type Iteration={route:"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
+type Iteration={quote?:string;replacement?:string;route:"technical"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type Comprehension={
   repair?:{iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     audit?:{passed:boolean;error?:string;model:string;revision:string;
-      rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
+      rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
   snapshot?:string;unavailable?:string;terms:number;stale?:boolean;previous_repair?:boolean;
   result?:{status:UnderstandingLabel;novice:string;teacher:string;question:string;exercise:string;
@@ -274,12 +274,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     }catch(e){readingError=(saved?"候选段已保存，复测未完成。":"分流失败，未替换候选。")+String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
-  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit}){
+  const technicalErrors=new Map<string,string>();
+  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;auditor?:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit}){
     const exam=a.teaching!.comprehension!;
     if(reading)return;
     if(!models?.length&&repair?.step!=="confirm"){await askReader(a);return}
     if(exam.repair&&(!repair||repair.step==="suggest"||repair.step==="source")&&!window.confirm("此操作会替换当前局部方案和复测记录。继续吗？"))return;
     if(repair?.step==="confirm"&&!window.confirm("已核对原段、修订、两道题和作答，确认转入人工修订稿？仍需技术复审和发布确认。"))return;
+    technicalErrors.delete(exam.snapshot!);
     reading=a.key;
     readingError="";
     draw();
@@ -291,7 +293,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         active="理解验收";query.value="";selected=selected||claimModel;
       }
       if(dialog.open)await load();
-    }catch(e){readingError=String(e)}
+    }catch(e){
+      if(repair?.step==="resolve_conflict")technicalErrors.set(exam.snapshot!,String(e));
+      else readingError=String(e);
+    }
     finally{
       reading="";
       if(dialog.open){
@@ -567,11 +572,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             });
             const audit=plan.audit;
             const review=button(audit?"重新审核技术事实差异":"审核技术事实差异",()=>void testUnderstanding(a,false,{step:"audit"}));
+            const rejected=audit?.rows?.filter(row=>row.label!=="supported")||[];
+            const canResolve=passed&&!plan.existing&&!audit?.error&&!audit?.passed&&rejected.length>0&&
+              rejected.every(row=>row.label==="conflict"&&["changes","omissions"].includes(row.key));
+            const resolve=button(reading===a.key?"正在复核…":"修正技术冲突并复测一次",
+              ()=>void testUnderstanding(a,false,{step:"resolve_conflict",auditor:auditor||teacher||selected}));
             const confirm=button("人工确认并转入修订稿",()=>void testUnderstanding(a,false,{step:"confirm"}));
             const hint=text("");
             const improve=button("按卡点修订并复测一次",()=>void iterate(a));
             function update(){
               const dirty=JSON.stringify(draft)!==JSON.stringify(plan!.edit);
+              resolve.disabled=!!reading||dirty||!selected||!canResolve;
               improve.disabled=!!reading||dirty||!selected||plan!.existing;
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
               confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
@@ -581,9 +592,12 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             heading.dataset.repair=a.key;nodes.push(heading);
             const decision=iterationAdvice.get(exam.snapshot!)||plan.iteration;
             if(decision){
-              const actions={local:"本篇补充",bridge:"后文承接",reread:"建议重读，保留原稿",manual:"请人工核对，保留原稿"};
+              const actions={technical:"技术修订已通过复审与两题复测",local:"本篇补充",bridge:"后文承接",reread:"建议重读，保留原稿",manual:"请人工核对，保留原稿"};
               nodes.push(text(actions[decision.route]+" · "+decision.model+" · "+decision.reason));
-              const target=decision.route==="bridge"&&book?.articles.find(row=>row.key===decision.target);
+              if(decision.route==="technical"){
+                nodes.push(text("修改前 · "+decision.quote),text("修改后 · "+decision.replacement));
+              }
+              const target=decision.target&&book?.articles.find(row=>row.key===decision.target);
               if(target)nodes.push(link(target));
             }
             if(plan.related?.length){
@@ -639,10 +653,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 const detail=element("details");
                 detail.open=f.label!=="supported";
                 detail.append(element("summary",titles[f.key]+" · "+({supported:"有依据",conflict:"冲突",unsure:"证据不足"})[f.label]),text(f.reason));
+                if(f.basis)detail.append(text(({removed:"被删原文",exclusive:"穷举表述",premise:"缺少前提的断言"})[f.basis.kind]+" · "+f.basis.quote));
                 for(const q of f.quotes)detail.append(text(q.at),element("code",q.code));
                 nodes.push(detail);
               }
             }
+            if(canResolve&&models?.length){
+              nodes.push(resolve,text("只修改一处原文。技术复审和两题复测都通过后才替换候选，仍需人工确认。"));
+            }
+            const failure=technicalErrors.get(exam.snapshot!);
+            if(failure)nodes.push(text(failure));
             update();nodes.push(hint);
             if(!plan.existing)nodes.push(confirm);
           }
