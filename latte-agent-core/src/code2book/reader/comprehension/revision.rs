@@ -620,7 +620,7 @@ pub(in crate::code2book) async fn repair(
             }
         }
         if !issues.is_empty() {
-            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"body_before":candidate.lead.as_ref().map(|l|&l.before),"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"issues":issues,
+            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"body_before":candidate.lead.as_ref().map(|l|&l.before),"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"companion":candidate.lead.as_ref().and_then(|l|l.companion.as_ref()),"issues":issues,
                 "decisions":{"introduction":review.decision(),
                     "explanation":candidate.lead.as_ref().and_then(|l|l.review.as_ref()).map(|r|r.decision())}}));
         }

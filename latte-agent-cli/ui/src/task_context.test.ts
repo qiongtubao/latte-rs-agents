@@ -286,7 +286,7 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   btn("按目录主问题重写开场")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
-  request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",body_before:"先找原位置。查那里。",
+  request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",body_before:"入口开始查询。先找原位置。查那里。",
     decisions:{introduction:{arbitration:{model:"judge",rulings:{"还会去哪里找":{level:"answered",reason:"后文已解答。",field:"explanation",evidence:"后面会再查备用位置",retell:"下一次查备用位置"}}}},
       explanation:{arbitration_error:"缺少有效引文"}},clarify:{quote:"查那里",replacement:"查备用位置"},issues:[
     {field:"explanation",kind:"clarity",quote:"最近的位置",reason:"缺少具体对象。",question:"哪一个位置？"}]});
@@ -304,13 +304,25 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   const sentence=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="先找原位置。")!;
   sentence.value="先查看当前桶。";
   sentence.dispatchEvent(new Event("input"));
+  const other=Array.from(dialog.querySelectorAll("select")).find(s=>s.parentElement?.textContent?.startsWith("选择关联原句"))!;
+  other.value="先找原位置。";
+  other.dispatchEvent(new Event("change"));
+  expect(btn("复测这两段试改")!.disabled).toBe(true);
+  expect(dialog.textContent).toContain("两处原句重叠");
+  other.value="查那里。";
+  other.dispatchEvent(new Event("change"));
+  const related=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="查那里。")!;
+  related.value="没找到再查备用位置。";
+  related.dispatchEvent(new Event("input"));
+  expect(btn("复测这两段试改")!.disabled).toBe(false);
+  expect(dialog.textContent).toContain("入口开始查询。先查看当前桶。没找到再查备用位置。");
   const leadBox=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="先从最近的位置取。")!;
   leadBox.value="先查当前线程的缓存。";
   leadBox.dispatchEvent(new Event("input"));
   request.mockRejectedValueOnce(new Error("模拟依据不足"));
   btn("复测这两段试改")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("模拟依据不足"));
-  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",draft:{lead:leadBox.value,opening:"还会去哪里找？",clarify:{quote:"先找原位置。",replacement:sentence.value}}});
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",draft:{lead:leadBox.value,opening:"还会去哪里找？",clarify:{quote:"先找原位置。",replacement:sentence.value},companion:{quote:"查那里。",replacement:related.value}}});
   expect(Array.from(dialog.querySelectorAll("textarea")).some(t=>t.value===leadBox.value)).toBe(true);
   expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   const pedagogy={model:"reader",answers:[{question:"没找到后还会再查吗？",

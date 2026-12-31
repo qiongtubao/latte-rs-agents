@@ -45,6 +45,7 @@ struct RevisionInput {
     opening: String,
     lead: String,
     clarify: Option<linked::Clarification>,
+    companion: Option<linked::Clarification>,
 }
 
 pub(super) async fn propose(
@@ -81,7 +82,7 @@ pub(super) async fn propose(
     if step == "pair_opening" {
         let lead = if let Some(value) = draft {
             let edit: RevisionInput = serde_json::from_value(value)
-                .map_err(|_| "协同修订只可修改开场、讲解引入和一处澄清")?;
+                .map_err(|_| "协同修订只可修改开场、讲解引入和最多两处澄清")?;
             supplied = Some(edit.opening);
             let lead = linked::Lead {
                 before: page["sections"]["explanation"]
@@ -90,9 +91,11 @@ pub(super) async fn propose(
                     .into(),
                 text: edit.lead.trim().into(),
                 clarify: edit.clarify,
+                companion: edit.companion,
                 review: None,
             };
             lead.validate(&plan.field, data)?;
+            linked::check_routes(&lead, &roles)?;
             lead
         } else {
             linked::generate(resolver, teacher, data, &roles, plan).await?
@@ -198,11 +201,9 @@ fn require_same(check: &payoff::Check, candidate: &str) -> Result<(), String> {
 #[test]
 fn single_plain_question() {
     assert!(validate_question("申请 64 字节时，交出函数地址就执行了它吗？").is_ok());
-    assert!(
-        validate_question("调用函数时传入 x 吗？")
-            .unwrap_err()
-            .contains("第 9 个字符 'x'")
-    );
+    assert!(validate_question("调用函数时传入 x 吗？")
+        .unwrap_err()
+        .contains("第 9 个字符 'x'"));
     for s in [
         "调用 malloc 了吗？",
         "调用（备用函数）了吗？",

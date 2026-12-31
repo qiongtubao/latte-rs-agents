@@ -13,13 +13,24 @@ type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omit
   rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type Clarification={quote:string;replacement:string};
+function combineExplanation(before:string,first?:Clarification,second?:Clarification){
+  const spans=[first,second].filter((c):c is Clarification=>!!c)
+    .map(c=>({...c,start:before.indexOf(c.quote)})).sort((a,b)=>a.start-b.start);
+  let body="",cursor=0;
+  for(const {start,quote,replacement} of spans){
+    if(start<cursor||!quote||before.indexOf(quote,start+quote.length)!==-1)return null;
+    body+=before.slice(cursor,start)+replacement;
+    cursor=start+quote.length;
+  }
+  return body+before.slice(cursor);
+}
 type LessonEdit={replacement:string;question:string;answer:string};
 type Iteration={quote?:string;replacement?:string;proof?:{quote:string};reviewer?:string;basis?:string;previous?:{question:string;answer:{quote:string}}[];route:"aligned"|"plain"|"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type Ruling={level:"answered"|"wording"|"block"|"unsure";reason:string;field:string;evidence:string;retell:string};
 type Decision={arbitration?:{model:string;rulings:Record<string,Ruling>};arbitration_error?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
-  repair?:{lead?:{text:string;before:string;clarify?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{lead?:{text:string;before:string;clarify?:Clarification;companion?:Clarification;review?:Decision&{model:string}};can_rephrase?:boolean;opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     pedagogy?:Decision&{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
@@ -280,8 +291,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     }catch(e){readingError=(saved?"候选段已保存，复测未完成。":"分流失败，未替换候选。")+String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
-  type PairDraft={opening:string;lead:string;clarify?:Clarification};
-  type TeachingPreview={body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
+  type PairDraft={opening:string;lead:string;clarify?:Clarification;companion?:Clarification};
+  type TeachingPreview={body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
   async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;auditor?:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit|PairDraft|{acknowledge_pedagogy:true}}){
@@ -630,9 +641,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const hint=text("");
             const improve=button("按卡点修订并复测一次",()=>void iterate(a));
             let retryPair:HTMLButtonElement|undefined;
+            let invalidPair=false;
             function update(){
               const dirty=JSON.stringify(draft)!==JSON.stringify(plan!.edit);
-              if(retryPair)retryPair.disabled=!!reading||dirty||!selected||!!plan!.warning;
+              if(retryPair)retryPair.disabled=invalidPair||!!reading||dirty||!selected||!!plan!.warning;
               resolve.disabled=!!reading||dirty||!selected||!canResolve;
               improve.disabled=!!reading||dirty||!selected||plan!.existing;
               review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
@@ -676,12 +688,12 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(claim.disagreement)nodes.push(text("此前判断 · "+claim.disagreement));
             }
             if(plan.lead){
-              const {text:lead,before,clarify}=plan.lead;
-              const body=clarify?before.replace(clarify.quote,()=>clarify.replacement):before;
+              const {text:lead,before,clarify,companion}=plan.lead;
+              const body=combineExplanation(before,clarify,companion);
               nodes.push(element("strong","协同修订 · 开场和讲解"),text("讲解新增 · "+lead));
-              if(clarify)nodes.push(text("原句 · "+clarify.quote),text("改为 · "+clarify.replacement));
+              for(const change of [clarify,companion])if(change)nodes.push(text("原句 · "+change.quote),text("改为 · "+change.replacement));
               nodes.push(
-                text("完整讲解 · "+lead+body),text("讲解试读 · "+plan.lead.review?.model+" · 已通过"),
+                text(body===null?"讲解原句无法定位，请重新加载":"完整讲解 · "+lead+body),text("讲解试读 · "+plan.lead.review?.model+" · 已通过"),
                 text("两段一起转入人工稿，转入后可继续编辑。"));
             }
             nodes.push(text("原段 · "+plan.before));
@@ -742,7 +754,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               }
             }
             if(plan.can_rephrase&&!plan.existing&&models?.length&&passed&&audit?.passed){
-              nodes.push(pair,text("按目录主问题重写开场，在讲解前补充角色说明，必要时澄清原讲解中的一处歧义。两段共同复审、复测，分别试读，全部通过才替换候选。"));
+              nodes.push(pair,text("按目录主问题重写开场，在讲解前补充角色说明，必要时一起澄清原讲解中最多两处关联歧义。两段共同复审、复测，分别试读，全部通过才替换候选。"));
               nodes.push(align,text("开场偏题时，改问目录主问题。另行核对正文能否回答原开场，保留原题和新题。"));
               nodes.push(plain,text("保留原开场的意思，用动作替代代码名。核对原意和正文依据，再做技术复审、两题复测和独立试读。全部通过才替换候选，仍需人工确认。"));
             }
@@ -752,13 +764,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               showDecision("开场",preview.decisions?.introduction);
               showDecision("讲解",preview.decisions?.explanation);
               if(preview.lead)nodes.push(text("讲解试加 · "+preview.lead));
-              if(preview.clarify)nodes.push(text("原句 · "+preview.clarify.quote),text("试改 · "+preview.clarify.replacement));
+              for(const change of [preview.clarify,preview.companion]){
+                if(change)nodes.push(text("原句 · "+change.quote),text("试改 · "+change.replacement));
+              }
               for(const issue of preview.issues){
                 nodes.push(text((issue.field==="explanation"?"讲解 · ":"")+(issue.kind==="payoff"?"开场设问":issue.kind==="focus"?"主线与旁支":"术语与动作")+" · "+issue.quote),text(issue.reason),text(issue.question));
               }
               if(preview.lead&&plan.can_rephrase&&!plan.existing&&models?.length){
                 const edited=preview.edited??={opening:preview.preview,lead:preview.lead,
-                  clarify:preview.clarify?{...preview.clarify}:undefined};
+                  clarify:preview.clarify?{...preview.clarify}:undefined,
+                  companion:preview.companion?{...preview.companion}:undefined};
                 const input=(title:string,value:string,set:(next:string)=>void)=>{
                   const label=element("label",title),box=element("textarea");
                   box.rows=3;box.value=value;box.disabled=!!reading;
@@ -766,45 +781,57 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                   label.append(box);nodes.push(label);
                 };
                 nodes.push(text("以下是临时试改，刷新会丢失。修改后重新审核两段，原候选仍在上方。"));
+                const combined=element("p","");
+                const refreshPair=()=>{
+                  if(!preview.body_before)return;
+                  const body=combineExplanation(preview.body_before,edited.clarify,edited.companion);
+                  invalidPair=body===null;
+                  combined.textContent=body===null?"两处原句重叠或无法唯一定位，请重新选择。":"试改后完整讲解 · "+edited.lead+body;
+                  update();
+                };
                 input("试改开场",edited.opening,v=>edited.opening=v);
-                input("试改讲解引入",edited.lead,v=>edited.lead=v);
-                if(preview.body_before){
-                  const original=preview.body_before;
-                  const label=element("label","选择讲解原句（可选）");
-                  const select=element("select");
-                  select.disabled=!!reading;
-                  const choices=new Set<string>();
-                  if(edited.clarify)choices.add(edited.clarify.quote);
-                  for(const q of [...preview.issues.filter(i=>i.field==="explanation").map(i=>i.quote),
-                    ...original.split(/(?<=。)/u)]){
-                    const quote=q.trim();
-                    if(quote.length>=3&&quote.length<=120&&quote!==original&&original.split(quote).length===2
-                      &&!/[。！？\n]/u.test(quote.replace(/。$/u,"")))choices.add(quote);
+                input("试改讲解引入",edited.lead,v=>{edited.lead=v;refreshPair()});
+                nodes.push(text("可同时澄清两处。请从同一段原文选择不重叠的短语或句子，保留其余内容。"));
+                for(const key of ["clarify","companion"] as const){
+                  const title=key==="clarify"?"试改替换句":"关联替换句";
+                  if(preview.body_before){
+                    const original=preview.body_before;
+                    const label=element("label",key==="clarify"?"选择讲解原句（可选）":"选择关联原句（可选）");
+                    const select=element("select");
+                    select.disabled=!!reading;
+                    const choices=new Set<string>();
+                    if(edited[key])choices.add(edited[key].quote);
+                    for(const q of [...preview.issues.filter(i=>i.field==="explanation").map(i=>i.quote),
+                      ...original.split(/(?<=。)/u),...original.split(/[；：。]/u)]){
+                      const quote=q.trim();
+                      if(quote.length>=3&&quote.length<=120&&quote!==original&&original.split(quote).length===2
+                        &&!/[。！？\n]/u.test(quote.replace(/。$/u,"")))choices.add(quote);
+                    }
+                    select.add(new Option("此处不修改",""));
+                    for(const q of choices)select.add(new Option(q,q));
+                    select.value=edited[key]?.quote??"";
+                    const replacement=element("textarea");
+                    const editLabel=element("label",title);
+                    replacement.rows=4;
+                    replacement.disabled=!!reading;
+                    replacement.value=edited[key]?.replacement??"";
+                    editLabel.hidden=!edited[key];
+                    replacement.oninput=()=>{const current=edited[key];if(current)current.replacement=replacement.value;refreshPair()};
+                    select.onchange=()=>{
+                      const quote=select.value;
+                      edited[key]=quote?{quote,replacement:quote}:undefined;
+                      replacement.value=quote;
+                      editLabel.hidden=!quote;refreshPair();
+                    };
+                    label.append(select);editLabel.append(replacement);nodes.push(label,editLabel);
+                  }else if(edited[key]){
+                    const change=edited[key];
+                    input(title,change.replacement,v=>change.replacement=v);
                   }
-                  select.add(new Option("保留原讲解，只加引入",""));
-                  for(const q of choices)select.add(new Option(q,q));
-                  select.value=edited.clarify?.quote??"";
-                  const replacement=element("textarea");
-                  const editLabel=element("label","试改替换句");
-                  replacement.rows=4;
-                  replacement.disabled=!!reading;
-                  replacement.value=edited.clarify?.replacement??"";
-                  editLabel.hidden=!edited.clarify;
-                  replacement.oninput=()=>{if(edited.clarify)edited.clarify.replacement=replacement.value};
-                  select.onchange=()=>{
-                    const quote=select.value;
-                    edited.clarify=quote?{quote,replacement:quote}:undefined;
-                    replacement.value=quote;
-                    editLabel.hidden=!quote;
-                  };
-                  label.append(select);editLabel.append(replacement);nodes.push(label,editLabel);
-                }else if(edited.clarify){
-                  const change=edited.clarify;
-                  input("试改替换句",change.replacement,v=>change.replacement=v);
                 }
                 retryPair=button("复测这两段试改",()=>void testUnderstanding(a,false,
                   {step:"pair_opening",draft:edited,auditor:auditor||teacher||selected}));
-                nodes.push(retryPair);
+                nodes.push(combined,retryPair);refreshPair();
               }
             }
             if(!plan.lead&&passed&&!plan.existing&&models?.length)nodes.push(review);
