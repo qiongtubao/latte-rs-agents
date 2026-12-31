@@ -17,7 +17,7 @@ type Comprehension={
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
-  snapshot?:string;unavailable?:string;terms:number;stale?:boolean;
+  snapshot?:string;unavailable?:string;terms:number;stale?:boolean;previous_repair?:boolean;
   result?:{status:UnderstandingLabel;novice:string;teacher:string;question:string;exercise:string;
     learner:{retell:string;response:string;stuck:string};
     rows:{id:string;warning?:string;dispute?:string;goal:string|{term:string;action:string};label:UnderstandingLabel;
@@ -188,6 +188,44 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       }
     } catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
+  }
+  let refreshing = "";
+  async function refreshExam(a: Article) {
+    const readiness = a.teaching?.readiness;
+    if (reading || !selected || !readiness?.stale || !book) return;
+    const revision = book.revision;
+    const model = selected;
+    const judge = teacher || model;
+    const [id,ch,key] = a.reference.split("/").map(encodeURIComponent);
+    const url = `/api/books/${id}/manuscript/${ch}/${key}/review`;
+    reading = refreshing = a.key;
+    readingError = "";
+    draw();
+    try {
+      await getTransport().request("POST", url, {
+        action:"check_readiness", snapshot:readiness.snapshot, model
+      });
+      if (!dialog.open) return;
+      await load();
+      if (!dialog.open || error) return;
+      const current = book.articles.find(row => row.reference === a.reference)?.teaching;
+      const exam = current?.comprehension;
+      if (book.revision !== revision || !current?.readiness?.result || !exam?.snapshot)
+        throw new Error("材料已变化或不可用，请刷新后核对。");
+      // Restoring the rubric can make the original report valid again.
+      if (exam.result) return;
+      refreshing = "";
+      draw();
+      await getTransport().request("POST", url, {
+        action:"check_comprehension", snapshot:exam.snapshot, model, teacher:judge
+      });
+      if (dialog.open) await load();
+    } catch (e) {
+      readingError = (refreshing ? "先修试读未完成。" : "先修已更新，验收未完成。") + String(e);
+    } finally {
+      reading = refreshing = "";
+      if (dialog.open) draw();
+    }
   }
   const edits=new Map<string,LessonEdit>();
   async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit}){
@@ -420,8 +458,17 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         const r=exam.result;
         const nodes=[link(a),element("strong"," · "+(r?labels[r.status]:exam.stale?"版本变化，需重新验收":exam.unavailable?"暂不可用":"未验收"))];
         if(exam.unavailable){row(...nodes,text(exam.unavailable));continue}
-        const run=button(reading===a.key?"验收中…":!models?.length?"加载验收模型":r?"重新验收":"开始验收",()=>void testUnderstanding(a));
+        const stale = a.teaching?.readiness?.stale;
+        const label = refreshing===a.key?"更新先修中…":reading===a.key?"验收中…":!models?.length?"加载验收模型":
+          stale?"更新先修并验收":r?"重新验收":"开始验收";
+        const run=button(label,()=>void (stale && models?.length ? refreshExam(a) : testUnderstanding(a)));
         run.disabled=!!reading||!!models?.length&&!selected;
+        if(exam.previous_repair)nodes.push(text("旧验收含局部修订方案，重新验收成功后将归档旧记录。"));
+        if(stale){
+          nodes.push(text("先修试读已失效。将先更新术语要求，再补做缺失的验收。已有有效结果会保留。"),run);
+          row(...nodes);
+          continue;
+        }
         nodes.push(text("主问题复述 · 独立练习 · "+(exam.terms?exam.terms+" 项术语要求":"无有效先修试读，仅检查复述和练习")),run);
         if(r){
           if(models?.length){

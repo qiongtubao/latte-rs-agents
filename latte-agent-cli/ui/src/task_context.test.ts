@@ -324,3 +324,36 @@ it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
     {action:"check_source_claims",revision:"abc",snapshot:"s1",model:"reviewer"});
 
 });
+
+it.each(["fresh","restored","failed"])("更新失效先修后按最新材料决定是否验收 %s", async mode=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const article={reference:"b/c/A",key:"A",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:{}};
+  const context=(fresh:boolean)=>({book:"b",revision:"abc",planning:[],articles:[{...article,teaching:{
+    points:[],readiness:{snapshot:"ready",stale:!fresh,prior:[],pending:[],result:fresh?{items:[]}:undefined},
+    comprehension:{snapshot:fresh?"new":"old",terms:1,stale:!fresh,previous_repair:!fresh,
+      result:fresh&&mode==="restored"?{status:"pass",learner:{},rows:[]}:undefined}
+  }}]});
+  request.mockReset().mockResolvedValueOnce(context(false)).mockResolvedValueOnce(["reader"]);
+  if(mode==="failed")request.mockRejectedValueOnce(new Error("offline"));
+  else request.mockResolvedValueOnce({}).mockResolvedValueOnce(context(true))
+    .mockResolvedValueOnce({}).mockResolvedValueOnce(context(true));
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(name:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(name));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  expect(dialog.textContent).toContain("归档旧记录");
+  btn("加载验收模型")!.click();
+  await vi.waitFor(()=>expect(btn("更新先修并验收")).toBeTruthy());
+  const select=dialog.querySelector<HTMLSelectElement>('[aria-label="初学者模型"]')!;
+  select.value="reader";
+  select.dispatchEvent(new Event("change"));
+  btn("更新先修并验收")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain(
+    mode==="failed"?"offline":mode==="restored"?"重新验收":"开始验收"));
+  const posts=request.mock.calls.filter(([verb])=>verb==="POST").map(call=>call[2]);
+  expect(posts).toEqual([{action:"check_readiness",snapshot:"ready",model:"reader"},
+    ...(mode==="fresh"?[{action:"check_comprehension",snapshot:"new",model:"reader",teacher:"reader"}]:[])]);
+  dialog.remove();
+});

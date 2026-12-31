@@ -271,6 +271,7 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
             }
         } else {
             state["stale"] = json!(true);
+            state["previous_repair"] = json!(record.repair.is_some());
         }
     }
     Ok(Input {
@@ -313,8 +314,28 @@ pub(in crate::code2book) async fn run(
     let (report, result) = evaluate(resolver, &input, model, teacher, regrade).await?;
     let _lock = publication::lock(cwd, id)?;
     let fresh = freeze()?;
+    // A changed rubric hides the old repair in the board. Preserve it before
+    // replacing its parent report. Identical retries use the same archive.
+    if let Some(previous) = &fresh.previous {
+        if previous.stamp != fresh.stamp || previous.repair.is_some() {
+            archive(cwd, id, ch, key, previous)?;
+        }
+    }
     atomic_write(cwd, &fresh.file, &encode(&report)?)?;
     Ok(result)
+}
+
+fn archive(cwd: &Path, id: &str, ch: &str, key: &str, report: &Report) -> Result<(), String> {
+    let digest = hash(report)?;
+    let file = format!(".latte/code2book/{id}/comprehension-history/{ch}/{key}/{digest}.json");
+    atomic_write(cwd, &file, &encode(report)?)
+}
+
+fn require_current_readiness(state: &Value) -> Result<(), String> {
+    if state["stale"] == true {
+        return Err("先修试读已失效，请先更新试读，避免遗漏术语要求".into());
+    }
+    Ok(())
 }
 
 fn current(cwd: &Path, id: &str, ch: &str, key: &str, token: &str) -> Result<Input, String> {
@@ -328,6 +349,7 @@ fn current(cwd: &Path, id: &str, ch: &str, key: &str, token: &str) -> Result<Inp
         .position(|a| a["reference"] == reference)
         .ok_or("未找到篇目")?;
     let (_, readiness) = readiness::inspect(cwd, &view, i)?;
+    require_current_readiness(&readiness)?;
     view["articles"][i]["teaching"]["readiness"] = readiness;
     let input = inspect(cwd, &view["articles"][i])?;
     if input.state["snapshot"] != token {
@@ -441,6 +463,26 @@ use revision::{Repair, patch, receipt};
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_readiness_cannot_silently_drop_terms() {
+        assert!(require_current_readiness(&json!({"stale":true})).is_err());
+        assert!(require_current_readiness(&json!({})).is_ok());
+        assert!(require_current_readiness(&json!({"result":{"items":[]}})).is_ok());
+    }
+
+    #[test]
+    fn repeated_archive_preserves_a_single_complete_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, report) = sample();
+        for _ in 0..2 {
+            archive(dir.path(), "book", "ch", "one", &report).unwrap();
+        }
+        let folder = dir.path().join(".latte/code2book/book/comprehension-history/ch/one");
+        assert_eq!(folder.read_dir().unwrap().count(), 1);
+        let file = folder.join(format!("{}.json", hash(&report).unwrap()));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), encode(&report).unwrap());
+    }
+
     #[test]
     fn fallback_question_does_not_disclose_the_outline_answer(){
         let row=json!({"title":"条件","question":"何时返回？隐藏答案。","teaching":{"scope":{"question":"何时返回？"}}});
