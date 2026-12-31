@@ -479,7 +479,7 @@ pub(in crate::code2book) async fn preview(
         .and_then(|c| concept::lookup(cwd, &m, &c.negated));
     let (assessment, recall, blind) = match (field, novice, chart.as_ref()) {
         ("example_reason", Some(reader), Some(chart)) => {
-            let (blind, closed, open) = tokio::join!(
+            let (mut blind, closed, open) = tokio::join!(
                 blind::compare(resolver, reader, &editor, &before, &d, concept.as_ref(), deadline),
                 probe(resolver, reader, &editor, &d, chart),
                 retell::run(
@@ -493,6 +493,9 @@ pub(in crate::code2book) async fn preview(
                     concept.as_ref()
                 )
             );
+            if let Some(c) = concept.as_ref() {
+                blind::repair(resolver, reader, &mut blind, &mut d, &m, c, deadline).await;
+            }
             let unavailable = |e: String| json!({"error":e});
             (
                 closed.unwrap_or_else(unavailable),

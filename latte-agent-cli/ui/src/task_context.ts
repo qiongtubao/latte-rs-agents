@@ -301,11 +301,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type FollowDiagnosis={kind:string;title:string;detail:string;steps:{label:string;actual:string;expected:string}[]};
   type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;diagnosis?:FollowDiagnosis;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
   type ShortEdit={before:string;after:string;editor:string;saved:false;
-    blind?:{model:string;function:string;before:BlindResult;after:BlindResult}|null;
+    blind?:{model:string;function:string;before:BlindResult;after:BlindResult;repair?:ScopeRepair}|null;
     concept?:{note:string;revision:string;sources:{path:string;line:number;text:string}[]}|null;
     recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   type BlindResult={error:string}|{status:"match"|"unknown"|"conflict";answer:{scope:string;quote:string;reason:string}};
+  type ScopeRepair={error:string}|{example:string;addition:string;original:BlindResult;question:string;
+    transfer:{error:string}|{status:"match"|"unknown"|"conflict";expected:string[];answer:{returns:string[];quote:string;reason:string}}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
     if(reading||!teacher)return;
@@ -615,6 +617,27 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                     a.quote?"答案一致，依据待核对":"答对但缺少引文";
                   item.append(text(label+" · "+a.scope+" · "+verdict),text("理由 · "+a.reason));
                   if(a.quote)item.append(text("示例引文 · "+a.quote));
+                }
+                const repair=b.repair;
+                if(repair && "error" in repair)item.append(text("补写未完成 · "+repair.error));
+                else if(repair){
+                  item.append(text("首次出现处补写 · "+repair.addition));
+                  const full=element("details");
+                  full.append(element("summary","查看补写后示例 · 仅预览"),text(repair.example));
+                  item.append(full);
+                  const renderTrial=(label:string,result:BlindResult|Exclude<ScopeRepair,{error:string}>["transfer"])=>{
+                    if("error" in result){item.append(text(label+"未完成 · "+result.error));return;}
+                    const a=result.answer;
+                    const answer="scope" in a?a.scope:a.returns.join(" → ");
+                    const expected="expected" in result?result.expected.join(" → "):"共享";
+                    const grade=result.status==="unknown"?"待核对":result.status==="conflict"?"与源码冲突":"答案一致";
+                    item.append(text(label+" · "+grade+" · 作答「"+answer+"」 · 预期「"+expected+"」"),
+                      text("作答理由 · "+a.reason),text(a.quote?"复测引文 · "+a.quote:"缺少引文，请人工核对"));
+                  };
+                  renderTrial("原题复测",repair.original);
+                  item.append(text("新题 · "+repair.question));
+                  renderTrial("新题复测",repair.transfer);
+                  item.append(text("请人工核对两题的理由和引文。补写未写入修订稿。"));
                 }
               }
               if(edit?.concept){

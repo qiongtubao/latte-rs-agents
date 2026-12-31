@@ -6,7 +6,9 @@ use super::*;
 pub(super) struct Concept {
     revision: String,
     pub(super) function: String,
-    variable: String,
+    pub(super) variable: String,
+    #[serde(skip)]
+    pub(super) state: String,
     pub(super) note: String,
     sources: Vec<Value>,
 }
@@ -166,6 +168,7 @@ fn evidence(cwd: &Path, revision: &str, path: &str, name: &str) -> Option<Concep
         revision: revision.into(),
         function,
         variable: var,
+        state,
         note,
         sources: vec![json!({"path":path,"line":line,"text":body}), decl, def],
     })
