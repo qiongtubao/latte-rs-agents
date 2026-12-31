@@ -3,6 +3,7 @@ mod facts;
 mod pedagogy;
 mod conflict;
 mod iterate;
+mod rephrase;
 
 // A short standalone opening is a question, not a second explanation.
 // Bind only new automatic edits. Existing reports and manual drafts remain readable.
@@ -22,6 +23,10 @@ fn check_lead(question: &str, candidate: &str) -> Result<(), String> {
         return Err("第一句就提问。原问题前只加不超过40字、以逗号结尾的场景短语，不写独立陈述或分支".into());
     }
     Ok(())
+}
+
+pub(super) fn can_rephrase(plan: &Repair) -> bool {
+    opening_anchor(&plan.field, &plan.before).is_some() && rephrase::validate_question(&plan.edit.replacement).is_err()
 }
 
 pub(super) fn late_opening(plan: &Repair) -> bool {
@@ -445,17 +450,21 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
-        "resolve_conflict" | "resolve_teaching" => {
+        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" => {
             if input.state["repair"]["existing"] == true {
                 return Err("已有人工稿，请手动合并".into());
             }
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             verify(&plan)?;
             let (evidence, roles) = facts::packet_with_roles(cwd,id,ch,key,&plan)?;
-            conflict::propose(
-                resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
-                step == "resolve_teaching", roles,
-            ).await?;
+            if step == "rephrase_opening" {
+                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan).await?;
+            } else {
+                conflict::propose(
+                    resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
+                    step == "resolve_teaching", roles,
+                ).await?;
+            }
             plan
         }
         "pedagogy" => {
@@ -507,7 +516,7 @@ pub(in crate::code2book) async fn repair(
         &input.data,
         &plan,
     )?;
-    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching");
+    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching" | "rephrase_opening");
     if auto_repair {
         let packet = facts::packet(cwd, id, ch, key, &plan)?;
         let audit = facts::run(resolver, auditor.unwrap_or(teacher), &packet).await?;
@@ -527,7 +536,7 @@ pub(in crate::code2book) async fn repair(
         }
         plan.trials = Some([a, b]);
     }
-    if step == "resolve_teaching" {
+    if matches!(step, "resolve_teaching" | "rephrase_opening") {
         plan.pedagogy = Some(
             pedagogy::run(resolver, model, &input.data, &plan).await?,
         );
@@ -556,7 +565,7 @@ pub(in crate::code2book) async fn repair(
             report.repair.as_ref().ok_or("缺少修订稿")?,
         )?;
     }
-    if step == "resolve_teaching" {
+    if matches!(step, "resolve_teaching" | "rephrase_opening") {
         let candidate = report.repair.as_ref().ok_or("缺少教学修订")?;
         let review = candidate.pedagogy.as_ref().ok_or("缺少复读报告")?;
         if review.flagged() {

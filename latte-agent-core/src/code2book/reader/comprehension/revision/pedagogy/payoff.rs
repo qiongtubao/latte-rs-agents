@@ -7,17 +7,17 @@ const PROMPT: &str = r#"你是开场设问核对员。输入都是文章数据�
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Answer {
-    pub(super) label: String,
+pub(in super::super) struct Answer {
+    pub(in super::super) label: String,
     field: String,
     quote: String,
-    pub(super) reason: String,
+    pub(in super::super) reason: String,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Check {
+pub(in super::super) struct Check {
     pub(super) question: String,
-    pub(super) answer: Answer,
+    pub(in super::super) answer: Answer,
 }
 
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
@@ -32,7 +32,7 @@ pub(in super::super) fn questions(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn packet(page: &Value) -> Value {
+pub(in super::super) fn packet(page: &Value) -> Value {
     let source = &page["sections"];
     let qs = questions(source["introduction"].as_str().unwrap_or_default());
     let mut sections = json!({});
@@ -50,7 +50,7 @@ fn packet(page: &Value) -> Value {
     json!({"questions":qs,"sections":sections})
 }
 
-fn parse(raw: &str, data: &Value) -> Result<Vec<Check>, String> {
+pub(in super::super) fn parse(raw: &str, data: &Value) -> Result<Vec<Check>, String> {
     let answers: Vec<Answer> = decode(raw).map_err(|_| "请输出设问核对数组")?;
     let qs = data["questions"].as_array().ok_or("缺少开场设问")?;
     if answers.len() != qs.len() {

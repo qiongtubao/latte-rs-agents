@@ -271,7 +271,7 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
   const audit={passed:true,model:"judge",revision:"abc",rows:[{key:"changes",label:"supported",reason:"再次尝试有源码依据",quotes:[{at:"a.c:3",code:"return retry();"}]}]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
-    teaching:{points:[],comprehension:{...exam,snapshot:"audited",result,repair:{...repair,audit}}}}]});
+    teaching:{points:[],comprehension:{...exam,snapshot:"audited",result,repair:{...repair,audit,field:"introduction",before:"没找到后还会再查吗？",can_rephrase:true}}}}]});
   btn("审核技术事实差异")!.click();
   await vi.waitFor(()=>expect(btn("人工确认并转入修订稿")?.disabled).toBe(false));
   expect(dialog.textContent).toContain("return retry();");
@@ -279,6 +279,12 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
     {action:"repair_comprehension",step:"audit",snapshot:"latest",model:"reader",teacher:"judge"});
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"repair_comprehension",step:"suggest",snapshot:"current",model:"reader",teacher:"judge",item:"T1",field:"explanation"});
+  request.mockResolvedValueOnce({saved:false,preview:"第一处没找到，还会去哪里找？",issues:[
+    {kind:"payoff",quote:"哪里找",reason:"正文缺少位置。",question:"下一处在哪？"}]});
+  btn("用白话改写开场并复测")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"rephrase_opening",snapshot:"audited",teacher:"judge",model:"reader"});
+  expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   const pedagogy={model:"reader",answers:[{question:"没找到后还会再查吗？",
     answer:{label:"pass",field:"explanation",quote:"第一次失败后再查备用位置。",reason:"后文说明了如何再次查找。"}}],checks:{
     clarity:{label:"pass",quote:"第一次失败",reason:"取值动作明确。",fix:""},
