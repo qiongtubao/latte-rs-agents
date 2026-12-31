@@ -1,6 +1,7 @@
 //! Evaluate only the two guard shapes recognized by chart(). These are
 //! symbolic cases, not a claim that every input occurs in a particular build.
 use super::*;
+mod challenge;
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 #[derive(Clone, Copy, Debug)]
@@ -114,10 +115,15 @@ impl Chart<'_> {
         let check = self.second_exit - 1;
         let over = self.evaluate(false, false, Greater, false);
         let within = self.evaluate(false, false, Equal, true);
-        if over.null_test.is_some() || within.null_test != Some(true) {
+        let boundary = self.evaluate(false, false, Equal, false);
+        if over.null_test.is_some()
+            || within.null_test != Some(true)
+            || boundary.null_test != Some(false)
+            || boundary.exit.is_some()
+        {
             return None;
         }
-        Some(format!("{}②{}第 {} 行取到非空指针。假设 {large} 大于 {}，第 {check} 行的 || 左边已经为真，就跳过右边的 {} == NULL。取过指针，并不表示检查过它。第 {} 行返回 {} 的结果。③同样到达第 {} 行，这次取到的是空指针。假设 {small} 不超过上限，第 {check} 行左边为假，才需要检查 {} == NULL。判空结果为真，所以也在第 {} 行返回 {} 的结果。",plan.opening,plan.lead,self.lookup_line,self.limit,self.pointer,over.exit?,self.call,self.lookup_line,self.pointer,within.exit?,self.call))
+        Some(format!("{}②{}第 {} 行取到非空指针。第 {check} 行按从左到右的顺序判断 {} > {} || {} == NULL。假设 {large} 超过上限，左边为真，跳过判空。返回调用结果不保证分配成功。第 {} 行返回 {} 的结果。③同样到达第 {} 行，这次取到的是空指针。假设 {small} 不超过上限，第 {check} 行左边为假，才需要检查 {} == NULL。判空结果为真，所以也在第 {} 行返回 {} 的结果。换成恰好等于上限且指针非空呢？两项比较都为假，跳过第 {} 行继续执行。此时还不能断定分配成功。",plan.opening,plan.lead,self.lookup_line,self.value,self.limit,self.pointer,over.exit?,self.call,self.lookup_line,self.pointer,within.exit?,self.call,self.second_exit))
     }
 
     // Keep an explicitly disjunctive input disjunctive. Only constrain the
@@ -453,9 +459,14 @@ mod tests {
         let c = chart(&m).unwrap();
         let input="①ready() 返回 true 且 initialized() 返回 false，在第 44 行返回 slow(n)；②第 43 行条件为假（ready() 为假，或为真且 initialized() 返回 true），取 n=9 且 fetch(false) 返回非 NULL 的指针；③第 43 行条件为假（同上两种之一），取 n=4 且 fetch(false) 返回 NULL。";
         let s = c.paired_example(input).unwrap();
-        assert!(s.contains("假设 9 大于 MAX") && s.contains("跳过右边的 ptr == NULL"));
+        assert!(
+            s.contains("假设 9 超过上限")
+                && s.contains("n > MAX || ptr == NULL")
+                && s.contains("跳过判空")
+        );
         assert!(s.contains("假设 4 不超过上限") && s.contains("才需要检查 ptr == NULL"));
         assert_eq!(s.matches("第 48 行返回 slow(n)").count(), 2);
+        assert!(s.contains("两项比较都为假，跳过第 48 行继续执行"));
         for bad in [
             input.replace("n=9", "n=4"),
             input.replace("非 NULL", "NULL"),

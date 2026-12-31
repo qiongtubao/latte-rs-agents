@@ -298,8 +298,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type TeachingPreview={blueprint?:Blueprint;body_before?:string;decisions?:Record<string,Decision>;edited?:PairDraft;saved:false;preview:string;lead?:string;clarify?:Clarification;companion?:Clarification;issues:{field?:string;kind:string;quote:string;reason:string;question:string}[]};
   const teachingPreviews=new Map<string,TeachingPreview>();
   const technicalErrors=new Map<string,string>();
+  type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
   type ShortEdit={before:string;after:string;editor:string;saved:false;
-    recall?:{error:string}|{model:string;answer:{retell:string};rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
+    recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   const shortEdits=new Map<string,ShortEdit>();
   async function previewEdit(a:Article,snapshot:string,field:string){
@@ -309,7 +310,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     draw();
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
-      // Editing and the independent reader each have a 50-second budget.
+      // The follow-up shares the original 100-second preview budget.
       const edit=await getTransport().request<ShortEdit>("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
         {action:"preview_whole_edit",snapshot,model:teacher,field,novice:selected},110_000);
       shortEdits.set(snapshot+field,edit);
@@ -608,6 +609,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                     const verdict=({match:"一致",conflict:"冲突",unknown:"待核对"})[fact.status];
                     item.append(text(`${verdict} · ${fact.title} · 复述「${fact.actual||"未作答"}」 · 源码「${fact.expected}」`));
                     if(fact.note)item.append(text(fact.note));
+                  }
+                  const follow=recall.follow;
+                  if(follow){
+                    item.append(text("反例追问 · "+follow.focus));
+                    if(follow.quote)item.append(text("复述原句 · "+follow.quote));
+                    if(follow.error)item.append(text("追问未完成 · "+follow.error));
+                    if(follow.rows){
+                      item.append(text("每组分别核对右侧求值结果和当前判断的去向。追问不改变原复述评分。"));
+                      for(const row of follow.rows){
+                        const verdict=({match:"一致",conflict:"冲突",unknown:"待核对"})[row.status];
+                        item.append(text(row.question),text(`${verdict} · 追问作答「${row.actual}」 · 源码推导「${row.expected}」`),text("初学者解释 · "+row.reason));
+                      if(row.warning)item.append(text(row.warning));
+                      }
+                    }
                   }
                 }
               }

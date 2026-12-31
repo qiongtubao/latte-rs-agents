@@ -381,6 +381,7 @@ pub(in crate::code2book) async fn preview(
         let (m, _, inputs, _) = prepare_article(cwd, &format!("{id}/{ch}/{key}"), &book, &wf)?;
         Ok((draft, m, inputs, row.clone()))
     };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
     let (mut d, m, inputs, row) = freeze()?;
     let chart = callback::continuation::decision::chart(&m);
     let (before, after, editor) = if field == "explanation" {
@@ -474,7 +475,7 @@ pub(in crate::code2book) async fn preview(
         ("example_reason", Some(reader), Some(chart)) => {
             let (closed, open) = tokio::join!(
                 probe(resolver, reader, &editor, &d, chart),
-                retell::run(resolver, reader, &editor, &d, &m, chart)
+                retell::run(resolver, reader, &editor, &d, &m, deadline, chart)
             );
             let unavailable = |e: String| json!({"error":e});
             (

@@ -603,7 +603,7 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   btn("整篇试读")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿第 7 行 · a --> b"));
   expect(dialog.textContent).toContain("建议 · 改为返回给入口");
-  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,recall:{model:"reader",answer:{retell:"左侧为假时继续判断"},rows:[{title:"判断条件",actual:"a || b",expected:"a && b",status:"conflict",note:"左侧为假时跳过右侧"}]},probe:{model:"reader",reason:"两种可能",rows:[{question:"是否执行？",answer:"跳过",expected:"无法确定",passed:false}]}});
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,recall:{model:"reader",answer:{retell:"左侧为假时继续判断"},follow:{focus:"右侧是否执行？",quote:"左侧为假时继续判断",rows:[{question:"假设左侧为假",status:"match",actual:"跳过 / 继续",expected:"跳过 / 继续",reason:"左侧已决定结果"},{question:"第二题",status:"unknown",actual:"真 / 返回",expected:"真 / 返回",reason:"|| 左侧",warning:"核对运算符"}]},rows:[{title:"判断条件",actual:"a || b",expected:"a && b",status:"conflict",note:"左侧为假时跳过右侧"}]},probe:{model:"reader",reason:"两种可能",rows:[{question:"是否执行？",answer:"跳过",expected:"无法确定",passed:false}]}});
   btn("预览精简示例")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("未写入修订稿"));
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
@@ -611,6 +611,14 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   expect(dialog.textContent).toContain("误读 · 是否执行？ 作答「跳过」 · 源码推导「无法确定」");
   expect(dialog.textContent).toContain("冲突 · 判断条件 · 复述「a || b」 · 源码「a && b」");
   expect(dialog.textContent).toContain("左侧为假时跳过右侧");
+  expect(dialog.textContent).toContain("一致 · 追问作答「跳过 / 继续」");
+  expect(dialog.textContent).toContain("复述原句 · 左侧为假时继续判断");
+  expect(dialog.textContent).toContain("核对运算符");
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,recall:{model:"reader",answer:{retell:"原复述仍在"},rows:[],follow:{focus:"是否判空",error:"超时"}}});
+  btn("预览精简示例")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("追问未完成 · 超时"));
+  expect(dialog.textContent).toContain("原复述仍在");
+  expect(dialog.textContent).not.toContain("一致 · 追问作答");
   request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,recall:{error:"无响应"},probe:{error:"超时"}});
   btn("预览精简示例")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("短路对照题未完成 · 超时"));
