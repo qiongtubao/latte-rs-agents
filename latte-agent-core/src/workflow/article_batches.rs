@@ -163,6 +163,7 @@ pub(super) enum Progress {
 
 pub(super) struct Writing {
     pub batch: Arc<Batch>,
+    pub reviewer: String,
     pub index: usize,
     digest: Vec<u8>,
     binding: Vec<u8>,
@@ -176,7 +177,7 @@ impl Writing {
         speaker: &str,
         saved: &[BatchReceipt],
     ) -> Result<(Self, String), String> {
-        Self::start_with_prior(step, vars, speaker, saved, None)
+        Self::start_with_prior(step, vars, speaker, saved, None, "reviewer")
     }
 
     pub fn start_with_prior(
@@ -185,11 +186,13 @@ impl Writing {
         speaker: &str,
         saved: &[BatchReceipt],
         prior: Option<crate::code2book::article_batches::Prior>,
+        reviewer: &str,
     ) -> Result<(Self, String), String> {
         let material = vars.get("material").ok_or("分批写作缺少文章材料")?;
         let batch = Batch::start(material, step, prior)?;
         let mut state = Self {
             batch,
+            reviewer: reviewer.to_owned(),
             index: 0,
             digest: Vec::new(),
             // The compact notes prompt omits most of the material. Bind
@@ -250,7 +253,8 @@ impl Writing {
             })
         };
         let prompt = self.batch.join_sections(prompt);
-        self.digest = nested_input_digest(&prompt, speaker);
+        let role = if self.batch.reviewing_sections() { &self.reviewer } else { speaker };
+        self.digest = nested_input_digest(&prompt, role);
         self.digest.extend_from_slice(&self.binding);
         prompt
     }
@@ -338,9 +342,17 @@ task = "材料 {{material}} 批次 {{article_batch}}"
             };
             saved.push(receipt);
         }
+        let pass=|n:usize,quote:&str|json!({"rows":[{"step":n,"label":"pass","premise":"第一次调用时","result":quote,"reason":"前提和结果均有依据。"}]}).to_string();
+        let (mut reviewing, prompt)=start(&saved);
+        assert!(prompt.contains("分段语义审核 · 第 1 段"));
+        assert!(reviewing.advance(&pass(1,"不存在的引文"),step,&vars,"writer").is_err());
+        let Progress::Continue(_,receipt,_)=reviewing.advance(&pass(1,"释放当前对象"),step,&vars,"writer").unwrap() else{panic!()};
+        saved.push(receipt);
+        let (changed,_) = Writing::start_with_prior(step,&vars,"writer",&saved,None,"another_reviewer").unwrap();
+        assert_eq!(changed.index,3);
         let (mut resumed, prompt) = start(&saved);
         assert!(prompt.contains("篇内分步写作 2/2") && !prompt.contains("释放当前对象。"));
-        assert_eq!(resumed.index, 3);
+        assert_eq!(resumed.index, 4);
         let mut bad = first.clone();
         bad["step"] = json!(2);
         assert!(
@@ -358,14 +370,20 @@ task = "材料 {{material}} 批次 {{article_batch}}"
                 .unwrap()
                 .contains("相同")
         );
-        assert_eq!(resumed.index, 3);
+        assert_eq!(resumed.index, 4);
         bad["explanation"] = json!("另一路径也释放对象。");
-        let Progress::Continue(_, receipt, joined) = resumed
+        let Progress::Continue(_, receipt, audit) = resumed
             .advance(&bad.to_string(), step, &vars, "writer")
             .unwrap()
         else {
             panic!()
         };
+        saved.push(receipt);
+        assert!(audit.contains("分段语义审核 · 第 2 段"));
+        assert!(!audit.contains("释放当前对象。"));
+        let Progress::Continue(_, receipt, joined) = resumed
+            .advance(&pass(2,"另一路径也释放对象"), step, &vars, "writer")
+            .unwrap() else { panic!() };
         assert!(
             joined.contains("篇内合稿")
                 && joined.contains("释放当前对象。")

@@ -17573,7 +17573,9 @@ async fn run_workflow_serial(
                 }
                 let mut writing = None;
                 if let Some((saved, prior, imported)) = article_start {
-                    let (state, next) = match article_batches::Writing::start_with_prior(step, &step_vars, &speaker, saved, prior) {
+                    let reviewer = wf.steps.iter().find(|s| s.id == "review")
+                        .and_then(|s| s.role.as_deref()).unwrap_or("reviewer");
+                    let (state, next) = match article_batches::Writing::start_with_prior(step, &step_vars, &speaker, saved, prior, reviewer) {
                         Ok(value) => value,
                         Err(error) => return WfOutcome::step_failed(&step.id, error),
                     };
@@ -17834,6 +17836,10 @@ async fn run_workflow_serial(
                         dispatch.result_check = Some(Arc::new(move |text| proposal.apply(text).map(drop).map_err(Into::into)));
                     } else if let Some(state) = &writing {
                         let batch = state.batch.clone();
+                        if let Some(reason) = batch.section_stop() {
+                            return WfOutcome::step_failed(&step.id, reason);
+                        }
+                        if batch.reviewing_sections() { dispatch.speaker = state.reviewer.clone(); }
                         if let Some(label) = batch.section_label() { dispatch.unit_label = Some(label); }
                         dispatch.result_check = Some(Arc::new(move |text| batch.accept_checked(text).map(drop)));
                     } else if let Some(repair) = article_patch.clone() {
@@ -18605,13 +18611,20 @@ async fn run_workflow_serial(
                             Ok(article_batches::Progress::Complete(draft)) => response = draft,
                             Ok(article_batches::Progress::Continue(index, receipt, next)) => {
                                 save_progress!(ckpt.accept_unit(&UnitStream::Draft, index, receipt));
+                                if let Some(reason) = state.batch.section_stop() {
+                                    return WfOutcome::step_failed(&step.id, reason);
+                                }
                                 clock.advance_batch();
                                 clean_prompt = next;
                                 full_prompt = clean_prompt.clone();
                                 prompt = full_prompt.clone();
                                 attempt = 0;
                                 let _ = ctx.event_tx.send(ChatEvent::Status {
-                                    message: if state.batch.retrying_notes() {
+                                    message: if state.batch.reviewing_sections() {
+                                        "已保存候选稿，等待审核。".to_owned()
+                                    } else if state.batch.has_section_feedback() {
+                                        "审核已退回，保留通过的分段，按反馈修订。".to_owned()
+                                    } else if state.batch.retrying_notes() {
                                         format!("文章第 {} 批已保留校验通过的讲解，仅重试未通过的行", state.index)
                                     } else {
                                         format!("文章第 {} 批通过机械校验，继续写作", state.index)

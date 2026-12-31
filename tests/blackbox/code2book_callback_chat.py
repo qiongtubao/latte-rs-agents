@@ -35,6 +35,29 @@ class Writer(BaseHTTPRequestHandler):
 
     def reply(self, prompt):
         page = self.server.page
+        if "分段语义审核" in prompt or "合稿覆盖审核" in prompt:
+            assert self.server.sections and page == "one"
+            def verdict(step, premise, result):
+                return dict(step=step, label="pass", premise=premise, result=result, reason="原文解释了调用和常量返回。")
+            if "合稿覆盖审核" in prompt:
+                self.server.audits.append("merged")
+                assert REVISION in prompt and "再次调用会发生变化吗" not in prompt
+                if getattr(self.server, "uncertain", False):
+                    return dict(rows=[dict(step=i, label="unsure", premise="", result="", reason="当前引文缺少必要条件。") for i in [1,2]])
+                if self.server.audits.count("merged") == 1:
+                    return dict(rows=[verdict(1,"调用不需要参数的函数",REVISION),
+                                      dict(step=2, label="revise", premise="", result="", reason="合稿遗漏了再次调用时的结果。")])
+                assert FIXED_CLAIM in prompt
+                return dict(rows=[verdict(1,"调用不需要参数的函数",REVISION),
+                                  verdict(2,"调用不需要参数的函数",FIXED_CLAIM)])
+            step = 1 if "第 1 段" in prompt else 2
+            self.server.audits.append(step)
+            if step == 2 and self.server.audits.count(2) == 1:
+                assert "返回值会变成零" in prompt
+                return dict(rows=[dict(step=2, label="revise", premise="", result="返回值会变成零",
+                                       reason="源码返回常量，不能推断第二次返回零。")])
+            return dict(rows=[verdict(step,"调用这个无参函数时",
+                                      "调用者拿到常量六十四" if step == 1 else "再次执行仍返回同一个常量")])
         if "独立比较同一字段" in prompt:
             assert self.server.choice
             self.server.comparisons += 1
@@ -82,8 +105,10 @@ class Writer(BaseHTTPRequestHandler):
             self.server.triage += 1
             if self.server.triage == 1:
                 return dict(decisions=[dict(answer=ANSWER)])  # omit two questions
-            assert "逐项回答全部" in prompt
-            return dict(explanation=REVISION + ANSWER,
+            if self.server.triage == 2:
+                assert "逐项回答全部" in prompt
+            extra = FIXED_CLAIM if self.server.triage == 3 else ""
+            return dict(explanation=REVISION + ANSWER + extra,
                         decisions=[dict(answer=REVISION), dict(target=None), dict(target="three")])
         if page == "two":
             assert QUESTION not in prompt
@@ -146,6 +171,11 @@ class Writer(BaseHTTPRequestHandler):
             quote = "int alloc(void) { return 64; }"
             if step == 2 and self.server.section_calls.count(2) == 1:
                 quote = "return 0;"
+            if step == 2 and self.server.section_calls.count(2) == 2:
+                return dict(step=step,line=1,quote=quote,condition="调用这个无参函数时",
+                            explanation="再次执行时返回值会变成零。")
+            if step == 2 and self.server.section_calls.count(2) == 3:
+                assert "不能推断第二次返回零" in prompt
             return dict(step=step,line=1,quote=quote,condition="调用这个无参函数时",
                         explanation="调用者拿到常量六十四。" if step == 1 else "再次执行仍返回同一个常量。")
         if "逐行解释固定版本" in prompt:
@@ -188,6 +218,8 @@ class Writer(BaseHTTPRequestHandler):
                 assert "先修测试私有理由" not in prompt
             self.server.handoffs.add(page)
         if page == "one" and getattr(self.server, "sections", False):
+            if "merged" in self.server.audits:
+                assert "合稿遗漏了再次调用时的结果" in prompt
             assert "篇内合稿" in prompt and "调用者拿到常量六十四" in prompt and "再次执行仍返回同一个常量" in prompt
         assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
@@ -195,6 +227,8 @@ class Writer(BaseHTTPRequestHandler):
                     self_check="再次调用会发生变化吗？", answer="仍然得到相同的整数六十四。")
         if page == "one":
             assert LOCAL in prompt and PARKED in prompt
+            if "merged" in getattr(self.server, "audits", []):
+                body["explanation"] += FIXED_CLAIM
             body["followups"] = [dict(target="three", question=QUESTION)]
         if page == "three":
             assert QUESTION in prompt
@@ -252,6 +286,7 @@ def run(tmp, server):
                              source=dict(path="a.c", symbol="alloc", start=1, end=1)))
     if getattr(server, "sections", False):
         server.section_calls = []
+        server.audits = []
         articles[0]["question"] = "函数返回多少；再次调用时返回结果是否变化？"
     chapter = dict(key="ch", title="入口", goal="验证返回值", articles=articles)
     part = dict(title="函数", goal="理解调用", chapters=[chapter])
@@ -276,12 +311,22 @@ def run(tmp, server):
     server.repaired = 0
     for page in keys:
         server.page = page
+        if getattr(server, "uncertain", False):
+            result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env,
+                               f"/book-write book/ch/{page}", expect_failure=True)
+            assert "需要人工复核，未发布" in result and server.audits == [1,2,2,"merged"], result[-900:]
+            assert not (dest / f"published/ch/{page}.json").exists()
+            assert not (cwd / f"docs/books/book/chapters/ch/{page}.md").exists()
+            return
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
         record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
         assert len(record["inventory_hash"])==64
         if page == "one" and getattr(server, "sections", False):
-            assert server.section_calls == [1,2,2], server.section_calls
+            assert result.count("delegate reviewer: 分段语义审核") == 3
+            assert result.count("delegate reviewer: 合稿覆盖审核") == 2
+            assert server.section_calls == [1,2,2,2], server.section_calls
+            assert server.audits == [1,2,2,"merged","merged"], server.audits
         read=record["blind_read"]
         if page=="one" and getattr(server,"reader_plan",False):
             # Seed a confirmed assignment before either target has been written.
@@ -344,7 +389,8 @@ def run(tmp, server):
         assert not db.exists() and not (dest / "memory.json").exists()
         if server.memory != "broken":
             assert not (dest / "memory.lock").exists()
-    assert server.attempts == server.triage == 2
+    assert server.attempts == 2
+    assert server.triage == (3 if getattr(server,"sections",False) else 2)
     assert server.missed == server.challenged == 1, (server.missed, server.challenged)
     assert server.readers == ["one", "two", "two", "three"]
     assert server.repaired == 1
@@ -447,8 +493,10 @@ if __name__ == "__main__":
         parser.add_argument("--memory", choices=("enabled", "empty", "absent", "broken"), default="enabled")
         parser.add_argument("--reader-plan",action="store_true")
         parser.add_argument("--sections",action="store_true")
+        parser.add_argument("--uncertain",action="store_true")
         args=parser.parse_args()
-        server.sections=args.sections
+        server.uncertain=args.uncertain
+        server.sections=args.sections or args.uncertain
         server.memory=args.memory
         server.reader_plan=args.reader_plan
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -456,4 +504,7 @@ if __name__ == "__main__":
             run(Path(tmp), server)
         finally:
             server.shutdown()
+    if args.uncertain:
+        print("PASS: uncertain coverage stops publication")
+        sys.exit(0)
     print("PASS: question triage, blind reader isolation, quote checks, sentence repair, offline replay, callback, both formats polish, mixed paragraph trials, rewrite selection and history restore")

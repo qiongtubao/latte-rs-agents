@@ -433,6 +433,7 @@ pub(crate) struct Batch {
     note_retry: BTreeMap<usize, String>,
     arguments: Option<point_writing::Arguments>,
     sections: Vec<sections::Section>,
+    audit: sections::Audit,
     example: Option<Example>,
     teaching_plan: Option<Value>,
     reading_memory: Option<Value>,
@@ -913,6 +914,7 @@ impl Batch {
             note_retry: BTreeMap::new(),
             arguments: None,
             sections: Vec::new(),
+            audit: sections::Audit::default(),
             example: None,
             teaching_plan: payload.get("teaching_plan").cloned(),
             reading_memory: payload.get("_reading_memory").cloned(),
@@ -1363,11 +1365,16 @@ impl Batch {
     }
 
     pub(crate) fn accept_checked(&self, raw: &str) -> Result<Output, Rejection> {
+        if let Some(reason) = self.section_stop() { return Err(reason.to_owned().into()); }
+        if let Some(result) = self.take_section(raw) { return result; }
+        self.accept_draft(raw).map(|out| self.hold_joined(out))
+    }
+
+    fn accept_draft(&self, raw: &str) -> Result<Output, Rejection> {
         if let Some(draft) = &self.triage {
             let final_draft = callback::classify(&self.material, draft, &self.questions, raw)?;
             return Ok(Output::Complete(compact(&final_draft)?));
         }
-        if let Some(result) = self.take_section(raw) { return result; }
         let mut questions = self.questions.clone();
         let cleaned;
         let raw = if self.collecting() && raw.contains("reader_questions") {

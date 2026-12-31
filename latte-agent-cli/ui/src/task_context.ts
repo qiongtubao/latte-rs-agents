@@ -786,7 +786,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           detail.append(element("summary",a.title+" · "+scope.reasons.join(" · ")),link(a),
             text("写作主线 · "+scope.main));
           if(scope.checks.length>=2&&scope.checks.length<=4){
-            detail.append(text("首次写作计划 · "+scope.checks.length+" 段分别起草，逐段核对源码引文后合稿。已通过的分步可在中断后恢复。"));
+            detail.append(text("首次写作计划 · "+scope.checks.length+" 段分别起草，逐段核对源码引文和解释。合稿再逐项检查前提与结论。语义审核退回时限修一次，证据不足或修后仍未通过则停止，需人工复核。"));
           }else if(scope.checks.length>4){
             detail.append(text("核对项超过 4 个，本篇按整篇起草。建议先复核目录范围。"));
           }

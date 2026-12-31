@@ -49,6 +49,7 @@ describe("root context", () => {
     expect(list.textContent).toContain("读完能判断 · 判断返回值");
     expect(list.textContent).toContain("写作前检查 · 1 篇");
     expect(list.textContent).toContain("首次写作计划 · 2 段分别起草");
+    expect(list.textContent).toContain("合稿再逐项检查前提与结论");
     expect(list.textContent).toContain("分步核对 2 · 如何返回？");
     expect(list.textContent).toContain("查看原始目录问题");
     expect(list.textContent).toContain("阅读先修");
