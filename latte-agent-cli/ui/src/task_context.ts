@@ -309,6 +309,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type BoundaryRow={question:string;answer:{verdict:string;reason:string;quote:string};expected:string;why:string;
     status:"match"|"unknown"|"conflict"|"unsubstantiated"};
   type ScopeRepair={error:string}|{example:string;addition:string;original:BlindResult;question:string;
+    consistency?:{reader:string;teacher:string;question:string;evidence:string;answer?:string;error?:string;
+      report?:{rows:{text:string;claims:string[]}[];issues:string[]}};
     boundary?:{error:string}|{rows:BoundaryRow[]};
     transfer:{error:string}|{status:"match"|"unknown"|"conflict";expected:string[];answer:{returns:string[];quote:string;reason:string}}};
   const shortEdits=new Map<string,ShortEdit>();
@@ -653,6 +655,23 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                         text("读者理由 · "+row.answer.reason),text("核对依据 · "+row.why));
                       if(row.answer.quote)details.append(text("读者引文 · "+row.answer.quote));
                     }
+                    item.append(details);
+                  }
+                  const open=repair.consistency;
+                  if(open){
+                    const details=element("details");
+                    const issues=open.report?.issues;
+                    const label=!issues?"未完成":issues.length?issues.length+" 项待核对":"未发现已标注主张冲突";
+                    details.open=!issues||issues.length>0;
+                    details.append(element("summary","开放回答一致性 · "+label),
+                      text("初学者 "+open.reader+" · 逐句标注 "+open.teacher),text(open.question));
+                    if(open.answer)details.append(text("独立回答 · "+open.answer));
+                    if(open.error)details.append(text("核对未完成 · "+open.error));
+                    for(const issue of issues??[])details.append(text("请核对 · "+issue));
+                    for(const row of open.report?.rows??[]){
+                      details.append(text("原句 · "+row.text),text("教师标注 · "+(row.claims.join("、")||"未提取主张")));
+                    }
+                    details.append(text("补写依据 · "+open.evidence),text("这里只检查状态归属和返回值。请对照下方源码，核对教师标注是否符合原意。"));
                     item.append(details);
                   }
                   item.append(text("请人工核对理由和引文能否支持结论。补写未写入修订稿。"));

@@ -205,6 +205,7 @@ fn boundary_rows(raw: &str, example: &str, questions: &[String; 3]) -> Result<Va
 pub(super) async fn repair(
     resolver: &crate::model_resolver::ModelResolver,
     reader: &str,
+    teacher: &str,
     report: &mut Value,
     d: &mut Draft,
     m: &Material,
@@ -253,10 +254,12 @@ pub(super) async fn repair(
         &packet,
         |raw| boundary_rows(raw, &example, &questions),
     );
-    let (same, novel, boundary) = tokio::join!(
+    let open = consistency::run(resolver, reader, teacher, &example, &addition, c, deadline);
+    let (same, novel, boundary, open) = tokio::join!(
         tokio::time::timeout_at(deadline, same),
         tokio::time::timeout_at(deadline, novel),
-        tokio::time::timeout_at(deadline, boundary)
+        tokio::time::timeout_at(deadline, boundary),
+        open
     );
     let original = match same {
         Ok(Ok((a, name))) if name == reader => {
@@ -278,7 +281,7 @@ pub(super) async fn repair(
         Ok(Err(e)) => json!({"error":e}),
         Err(_) => json!({"error":"推理边界复测超时"}),
     };
-    report["repair"] = json!({"boundary":boundary,"example":example,"addition":addition,"original":original,"question":question,"transfer":transfer});
+    report["repair"] = json!({"consistency":open,"boundary":boundary,"example":example,"addition":addition,"original":original,"question":question,"transfer":transfer});
 }
 
 #[cfg(test)]
