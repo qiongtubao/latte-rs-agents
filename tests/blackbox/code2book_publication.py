@@ -19,6 +19,22 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是修订事实差异审核员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"revision","before","edit","lines"}
+            assert packet["edit"]==self.server.patch
+            source=next(k for k,v in packet["lines"].items() if "return 64" in v)
+            checks={k:dict(label="supported",reason="函数直接返回常量六十四，没有附加条件。",refs=[source])
+                    for k in ("changes","omissions","premise","answer")}
+            if self.server.audit=="retry":
+                self.server.audit="supported"
+                return {"changes":"invalid finding"}
+            if self.server.audit=="invalid":
+                checks["changes"]["refs"]=["missing.c:999"]
+            else:
+                checks["answer"]["label"]=self.server.audit
+            return checks
         if "你是局部修订编辑" in prompt:
             assert "explanation" in prompt
             return self.server.patch
@@ -294,6 +310,21 @@ def check(tmp, server):
         assert repair("retest",draft=server.patch)["saved"]
         assert server.roles.count("teacher")==server.roles.count("novice")==2
         assert "刷新" in api(url+"/review",dict(exam,action="repair_comprehension",snapshot=frozen,step="confirm"),True)
+        assert "技术事实" in repair("confirm",True)
+        server.audit="invalid"
+        before_audit=exam_token()
+        assert "不存在" in repair("audit",True)
+        assert before_audit==exam_token()
+        for verdict in ("conflict","unsure"):
+            server.audit=verdict
+            assert repair("audit")["saved"]
+            assert "技术事实" in repair("confirm",True)
+        server.audit="retry"
+        assert repair("audit")["saved"]
+        assert server.audit=="supported"
+        assert repair("retest",draft=server.patch)["saved"]
+        assert "技术事实" in repair("confirm",True)
+        assert repair("audit")["saved"]
         assert repair("confirm")["staged"]
         assert "已有人工修订" in repair("confirm",True)
         assert api(url)["revision"]["markdown"].count(server.patch["replacement"])==1

@@ -260,6 +260,8 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
                 let saved = manuscript::manuscript(cwd, id, ch, key, None)?;
                 let rev = &saved["revision"];
                 state["repair"] = json!(plan);
+                state["repair"]["audit"] = revision::audit_view(cwd, id, ch, key, plan)
+                    .unwrap_or_else(|e| json!({"passed":false,"error":e}));
                 state["repair"]["warning"] = json!(revision::warning(plan));
                 state["repair"]["existing"] = json!(rev["version"] != 0);
                 state["repair"]["staged"] = json!(

@@ -1,4 +1,5 @@
 use super::*;
+mod facts;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +15,21 @@ pub(super) struct Repair {
     before: String,
     edit: Edit,
     trials: Option<[Value; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit: Option<facts::Audit>,
+}
+
+pub(super) fn audit_view(
+    cwd: &Path,
+    id: &str,
+    ch: &str,
+    key: &str,
+    plan: &Repair,
+) -> Result<Value, String> {
+    let Some(audit) = &plan.audit else {
+        return Ok(Value::Null);
+    };
+    audit.render(&facts::packet(cwd, id, ch, key, plan)?)
 }
 
 pub(super) fn receipt(plan: &Repair) -> Result<String, String> {
@@ -199,6 +215,9 @@ pub(in crate::code2book) async fn repair(
             {
                 return Err("原题与新题均通过后才能确认".into());
             }
+            if input.state["repair"]["audit"]["passed"] != true {
+                return Err("需先通过技术事实差异审核".into());
+            }
             let saved = manuscript::manuscript(cwd, id, ch, key, None)?;
             return manuscript::stage_lesson(
                 cwd,
@@ -240,7 +259,24 @@ pub(in crate::code2book) async fn repair(
                 before: before.into(),
                 edit: decode(&raw).map_err(|_| "修订输出无效")?,
                 trials: None,
+                audit: None,
             }
+        }
+        "audit" => {
+            let mut plan = report.repair.take().ok_or("缺少修订方案")?;
+            if let Some(problem) = warning(&plan) {
+                return Err(problem);
+            }
+            if !plan
+                .trials
+                .as_ref()
+                .is_some_and(|t| t.iter().all(|v| v["status"] == "pass"))
+            {
+                return Err("请先完成两题复测并通过".into());
+            }
+            let packet = facts::packet(cwd, id, ch, key, &plan)?;
+            plan.audit = Some(facts::run(resolver, teacher, &packet).await?);
+            plan
         }
         "retest" => {
             let mut plan = report.repair.take().ok_or("请先生成局部修订")?;
@@ -250,6 +286,7 @@ pub(in crate::code2book) async fn repair(
                 return Err(problem);
             }
             plan.trials = None;
+            plan.audit = None;
             plan
         }
         _ => return Err("未知修订操作".into()),
@@ -271,6 +308,15 @@ pub(in crate::code2book) async fn repair(
     report.repair = Some(plan);
     let _lock = publication::lock(cwd, id)?;
     let fresh = freeze()?;
+    if step == "audit" {
+        audit_view(
+            cwd,
+            id,
+            ch,
+            key,
+            report.repair.as_ref().ok_or("缺少修订稿")?,
+        )?;
+    }
     atomic_write(cwd, &fresh.file, &encode(report)?)?;
     Ok(json!({"saved":true}))
 }

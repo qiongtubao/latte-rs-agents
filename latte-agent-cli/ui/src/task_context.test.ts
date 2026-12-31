@@ -255,7 +255,16 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
     teaching:{points:[],comprehension:{...exam,snapshot:"latest",result,repair}}}]});
   btn("生成本段修订")!.click();
+  await vi.waitFor(()=>expect(btn("审核技术事实差异")?.disabled).toBe(false));
+  expect(btn("人工确认并转入修订稿")?.disabled).toBe(true);
+  const audit={passed:true,model:"judge",revision:"abc",rows:[{key:"changes",label:"supported",reason:"再次尝试有源码依据",quotes:[{at:"a.c:3",code:"return retry();"}]}]};
+  request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...book,articles:[{...article,
+    teaching:{points:[],comprehension:{...exam,snapshot:"audited",result,repair:{...repair,audit}}}}]});
+  btn("审核技术事实差异")!.click();
   await vi.waitFor(()=>expect(btn("人工确认并转入修订稿")?.disabled).toBe(false));
+  expect(dialog.textContent).toContain("return retry();");
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"repair_comprehension",step:"audit",snapshot:"latest",model:"reader",teacher:"judge"});
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"repair_comprehension",step:"suggest",snapshot:"current",model:"reader",teacher:"judge",item:"T1",field:"explanation"});
   const area=dialog.querySelector("textarea")!;

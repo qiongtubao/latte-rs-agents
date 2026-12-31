@@ -6,7 +6,7 @@ pub(crate) mod points;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Routes {
     path: String,
-    parameter: String,
+    pub(super) parameter: String,
     next: Option<String>,
     direct: usize,
     delegated: usize,

@@ -7,6 +7,8 @@ type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Comprehension={
   repair?:{warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+    audit?:{passed:boolean;error?:string;model:string;revision:string;
+      rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
   snapshot?:string;unavailable?:string;terms:number;stale?:boolean;
   result?:{status:UnderstandingLabel;novice:string;teacher:string;question:string;exercise:string;
@@ -139,7 +141,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   }
   type CheckDraft={question:string;criterion:string;warning?:string};
   const drafts=new Map<string,CheckDraft>();
-  let teacher="";
+  let teacher="",auditor="";
   let reading="", readingError="", selected="", models:string[]|undefined;
   async function askReader(a:Article,route=false,readiness=false) {
     if(reading)return;
@@ -174,7 +176,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
       await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
-        {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
+        {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:repair?.step==="audit"?auditor||teacher||selected:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
       if(dialog.open)await load();
     }catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
@@ -252,14 +254,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
       list.append(text("初学者只看正文选段和问题，独立复述并做练习。教师另看参考答案和先修要求，逐项核对。结果不会改动正文或代替人工核验。"));
       if(!exams.length)list.append(text("暂无已发布的文章。"));
       if(models?.length){
-        for(const name of ["初学者","教师"]){
+        for(const name of ["初学者","教师","技术审核"]){
           const select=element("select");
           select.setAttribute("aria-label",name+"模型");
-          select.add(new Option(name==="初学者"?"请选择":"沿用初学者模型",""));
+          select.add(new Option(name==="初学者"?"请选择":name==="教师"?"沿用初学者模型":"沿用教师模型",""));
           for(const m of models)select.add(new Option(m,m));
-          select.value=name==="初学者"?selected:teacher;
+          select.value=name==="初学者"?selected:name==="教师"?teacher:auditor;
           select.disabled=!!reading;
-          select.onchange=()=>{if(name==="初学者")selected=select.value;else teacher=select.value;draw()};
+          select.onchange=()=>{if(name==="初学者")selected=select.value;else if(name==="教师")teacher=select.value;else auditor=select.value;draw()};
           const label=element("label",name+" ");
           label.append(select);
           list.append(label);
@@ -309,12 +311,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           if(plan){
             const draft=edits.get(exam.snapshot!)||{...plan.edit};
             const passed=plan.trials?.length===2&&plan.trials.every(t=>t.status==="pass");
+            const audit=plan.audit;
+            const review=button(audit?"重新审核技术事实差异":"审核技术事实差异",()=>void testUnderstanding(a,false,{step:"audit"}));
             const confirm=button("人工确认并转入修订稿",()=>void testUnderstanding(a,false,{step:"confirm"}));
             const hint=text("");
             function update(){
               const dirty=JSON.stringify(draft)!==JSON.stringify(plan!.edit);
-              confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing;
-              hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:passed?"两题通过，请核对新题、参考答案与作答后确认。":"原题和新题均通过后方可确认。";
+              review.disabled=!!reading||dirty||!passed||!!plan!.warning||!(auditor||teacher||selected);
+              confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
+              hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?"原题和新题均通过后方可确认。":!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
             nodes.push(element("strong","局部修订 · "+plan.item+" · "+(fields[plan.field]||plan.field)),text("原段 · "+plan.before));
             for(const [key,name] of [["replacement","修订后"],["question","迁移新题"],["answer","新题参考答案"]] as const){
@@ -340,6 +345,19 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               for(const c of t.rows)detail.append(text(c.id+" · "+labels[c.label]+" · "+[c.reason,c.fix,c.warning].filter(Boolean).join(" ")));
               nodes.push(detail);
             });
+            if(passed&&!plan.existing&&models?.length)nodes.push(review);
+            if(audit?.error)nodes.push(text(audit.error));
+            else if(audit){
+              nodes.push(element("strong","技术事实差异 · "+audit.model+" · "+audit.revision.slice(0,12)));
+              const titles:Record<string,string>={changes:"新增与改写",omissions:"遗漏条件",premise:"新题前提",answer:"参考答案"};
+              for(const f of audit.rows){
+                const detail=element("details");
+                detail.open=f.label!=="supported";
+                detail.append(element("summary",titles[f.key]+" · "+({supported:"有依据",conflict:"冲突",unsure:"证据不足"})[f.label]),text(f.reason));
+                for(const q of f.quotes)detail.append(text(q.at),element("code",q.code));
+                nodes.push(detail);
+              }
+            }
             update();nodes.push(hint);
             if(!plan.existing)nodes.push(confirm);
           }
