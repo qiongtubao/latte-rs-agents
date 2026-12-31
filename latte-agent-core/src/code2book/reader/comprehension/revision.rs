@@ -4,6 +4,7 @@ mod pedagogy;
 mod conflict;
 mod iterate;
 mod rephrase;
+mod linked;
 
 // A short standalone opening is a question, not a second explanation.
 // Bind only new automatic edits. Existing reports and manual drafts remain readable.
@@ -26,7 +27,7 @@ fn check_lead(question: &str, candidate: &str) -> Result<(), String> {
 }
 
 pub(super) fn can_rephrase(plan: &Repair) -> bool {
-    opening_anchor(&plan.field, &plan.before).is_some() && rephrase::validate_question(&plan.edit.replacement).is_err()
+    plan.lead.is_none() && opening_anchor(&plan.field, &plan.before).is_some() && rephrase::validate_question(&plan.edit.replacement).is_err()
 }
 
 pub(super) fn late_opening(plan: &Repair) -> bool {
@@ -57,6 +58,8 @@ struct Edit {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Repair {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead: Option<linked::Lead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iteration: Option<Value>,
     item: String,
@@ -244,6 +247,15 @@ pub(super) fn patch(saved: &Value, data: &Value, p: &Repair) -> Result<String, S
             p.edit.replacement.clone(),
         )
     };
+    let updated = replace_block(original, &id, &old, &new)?;
+    if let Some(lead) = &p.lead {
+        lead.validate(&p.field, data)?;
+        return replace_block(&updated, "explanation", &lead.before, &lead.full());
+    }
+    Ok(updated)
+}
+
+fn replace_block(original:&str,id:&str,old:&str,new:&str)->Result<String,String> {
     let start = format!("<!-- latte:block {id} -->\n");
     let (_, rest) = original
         .split_once(&start)
@@ -270,6 +282,10 @@ pub(super) fn patch(saved: &Value, data: &Value, p: &Repair) -> Result<String, S
 fn trial(data: &Value, plan: &Repair, new: bool) -> Result<Input, String> {
     let mut data = data.clone();
     data["page"]["sections"][&plan.field] = json!(plan.edit.replacement);
+    if let Some(lead) = &plan.lead {
+        lead.validate(&plan.field, &data)?;
+        data["page"]["sections"]["explanation"] = json!(lead.full());
+    }
     if new {
         data["page"]["exercise"] = json!(plan.edit.question);
         data["rubric"]["exercise"] = json!(plan.edit.question);
@@ -339,6 +355,12 @@ pub(in crate::code2book) async fn repair(
             if input.state["repair"]["audit"]["passed"] != true {
                 return Err("需先通过技术事实差异审核".into());
             }
+            if let Some(lead) = &plan.lead {
+                if !lead.review.as_ref().is_some_and(|r|!r.flagged())
+                    || !plan.pedagogy.as_ref().is_some_and(|r|!r.flagged()) {
+                    return Err("开场和讲解须同时通过独立试读".into());
+                }
+            }
             if plan.pedagogy.as_ref().is_some_and(|r| r.flagged())
                 && !draft.as_ref().is_some_and(|d| d["acknowledge_pedagogy"] == true)
             {
@@ -357,7 +379,12 @@ pub(in crate::code2book) async fn repair(
         input
     };
     let report = input.previous.as_mut().ok_or("验收缺失")?;
+    if report.repair.as_ref().is_some_and(|p|p.lead.is_some()) && !matches!(step,"suggest"|"source") {
+        return Err("协同修订已整体验收，请确认后在人工稿中修改，或重新生成局部修订".into());
+    }
     let mut iteration_basis = None;
+    let opening = matches!(step, "rephrase_opening" | "align_opening" | "pair_opening");
+    let teaching = opening || step == "resolve_teaching";
     let mut plan = match step {
         "suggest" | "source" => {
             let source = if step == "source" {
@@ -422,6 +449,7 @@ pub(in crate::code2book) async fn repair(
                     Ok(edit)
                 }).await?;
             Repair {
+                lead: None,
                 iteration: None,
                 item: item.into(),
                 related,
@@ -450,15 +478,15 @@ pub(in crate::code2book) async fn repair(
             iteration_basis = Some(packet);
             plan
         }
-        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening" => {
+        "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening" | "pair_opening" => {
             if input.state["repair"]["existing"] == true {
                 return Err("已有人工稿，请手动合并".into());
             }
             let mut plan = report.repair.take().ok_or("缺少修订方案")?;
             verify(&plan)?;
             let (evidence, roles) = facts::packet_with_roles(cwd,id,ch,key,&plan)?;
-            if matches!(step, "rephrase_opening" | "align_opening") {
-                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan, step == "align_opening").await?;
+            if opening {
+                rephrase::propose(resolver, teacher, model, &evidence, &input.data, roles, &mut plan, step, draft).await?;
             } else {
                 conflict::propose(
                     resolver, teacher, &evidence, &input.data["rubric"], &mut plan,
@@ -516,7 +544,7 @@ pub(in crate::code2book) async fn repair(
         &input.data,
         &plan,
     )?;
-    let auto_repair = matches!(step, "resolve_conflict" | "resolve_teaching" | "rephrase_opening" | "align_opening");
+    let auto_repair = teaching || step == "resolve_conflict";
     if auto_repair {
         let packet = facts::packet(cwd, id, ch, key, &plan)?;
         let audit = facts::run(resolver, auditor.unwrap_or(teacher), &packet).await?;
@@ -536,10 +564,19 @@ pub(in crate::code2book) async fn repair(
         }
         plan.trials = Some([a, b]);
     }
-    if matches!(step, "resolve_teaching" | "rephrase_opening" | "align_opening") {
-        plan.pedagogy = Some(
-            pedagogy::run(resolver, model, &input.data, &plan).await?,
-        );
+    if teaching {
+        if let Some(lead) = &plan.lead {
+            let page = trial(&input.data, &plan, false)?.data;
+            let full = lead.full();
+            let (opening, body) = tokio::try_join!(
+                pedagogy::run(resolver, model, &input.data, &plan),
+                pedagogy::section(resolver, model, &page["page"], "explanation", &full, false)
+            )?;
+            plan.pedagogy = Some(opening);
+            if let Some(lead) = &mut plan.lead { lead.review = Some(body); }
+        } else {
+            plan.pedagogy = Some(pedagogy::run(resolver, model, &input.data, &plan).await?);
+        }
     }
     report.repair = Some(plan);
     let _lock = publication::lock(cwd, id)?;
@@ -565,11 +602,19 @@ pub(in crate::code2book) async fn repair(
             report.repair.as_ref().ok_or("缺少修订稿")?,
         )?;
     }
-    if matches!(step, "resolve_teaching" | "rephrase_opening" | "align_opening") {
+    if teaching {
         let candidate = report.repair.as_ref().ok_or("缺少教学修订")?;
         let review = candidate.pedagogy.as_ref().ok_or("缺少复读报告")?;
-        if review.flagged() {
-            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"issues":review.issues()}));
+        let mut issues = review.issues();
+        if let Some(lead) = &candidate.lead {
+            let body = lead.review.as_ref().ok_or("缺少讲解试读")?;
+            for mut issue in body.issues() {
+                issue["field"] = json!("explanation");
+                issues.push(issue);
+            }
+        }
+        if !issues.is_empty() {
+            return Ok(json!({"saved":false,"preview":candidate.edit.replacement,"lead":candidate.lead.as_ref().map(|l|&l.text),"clarify":candidate.lead.as_ref().and_then(|l|l.clarify.as_ref()),"issues":issues}));
         }
     }
     if let Some(old) = fresh.previous.as_ref().filter(|r| r.repair.is_some()) {

@@ -101,13 +101,17 @@ pub(super) fn packet_with_roles(
     }
     let mut packet =
         json!({"revision":book.revision,"before":p.before,"edit":p.edit,"lines":lines});
+    if let Some(lead) = &p.lead {
+        packet["before"] = json!(format!("开场：{}\n讲解：{}",p.before,lead.before));
+        packet["edit"]["replacement"] = json!(format!("开场：{}\n讲解：{}",p.edit.replacement,lead.full()));
+    }
     if let (Some((callee, _, callback)), Some(routes)) =
         (local_facts::forwarded_callback(&m), &m.callback_routes)
     {
         let parameter = &routes.parameter;
         if parameter != callback {
             for (key, value) in [("changes", &p.edit.replacement), ("answer", &p.edit.answer)] {
-                if attributes_address(value, parameter) {
+                if attributes_address(value, parameter) || (key=="changes" && p.lead.as_ref().is_some_and(|l| attributes_address(&l.full(), parameter))) {
                     let refs: Vec<_> = lines
                         .iter()
                         .filter(|(_, s)| {

@@ -200,9 +200,15 @@ pub(super) async fn run(
 ) -> Result<Review, String> {
     let candidate = &plan.edit.replacement;
     let input = trial(data, plan, false)?;
-    let page = &input.data["page"];
-    let packet = json!({"question":page["question"],"field":plan.field,"candidate":candidate});
-    let duty = match plan.field.as_str(){
+    section(resolver,model,&input.data["page"],&plan.field,candidate,true).await
+}
+
+pub(super) async fn section(
+    resolver: &crate::model_resolver::ModelResolver, model:&str, page:&Value,
+    field:&str, candidate:&str, check_answers:bool,
+) -> Result<Review, String> {
+    let packet = json!({"question":page["question"],"field":field,"candidate":candidate});
+    let duty = match field {
         "introduction"=>"开场只需让读者明白要解决什么。设问是否在后文解答由另一个检查负责。不要把设问的两个备选答案当作歧义，不要求开场提前回答。仅对陈述中的歧义或问题本身指代不清提出疑问。",
         "example_input"=>"示例输入负责给出起点与已知条件，无需在这里给出结果。",
         "example_reason"=>"示例推演要说明从条件到动作的因果步骤。",
@@ -213,7 +219,7 @@ pub(super) async fn run(
     let clarity_prompt = format!("{COMMON}\n{duty}\n{CLARITY}");
     let focus_prompt = format!("{COMMON}\n{duty}\n{FOCUS}");
     let (answers, (mut findings, reader), (focus, reviewer)) = tokio::try_join!(
-        payoff::run(resolver, model, page),
+        async { if check_answers { payoff::run(resolver, model, page).await } else { Ok(vec![]) } },
         checked_call(
             resolver,
             model,
@@ -228,7 +234,7 @@ pub(super) async fn run(
             ("book_focus_review", "主线试读"),
             &focus_prompt,
             &packet,
-            |raw| focus(raw, candidate, plan.field == "introduction")
+            |raw| focus(raw, candidate, field == "introduction")
         )
     )?;
     if reader != reviewer {

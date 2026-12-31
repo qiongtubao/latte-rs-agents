@@ -282,9 +282,25 @@ it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
   request.mockResolvedValueOnce({saved:false,preview:"第一处没找到，还会去哪里找？",issues:[
     {kind:"payoff",quote:"哪里找",reason:"正文缺少位置。",question:"下一处在哪？"}]});
   expect(btn("用白话改写开场并复测")?.disabled).toBe(false);
+  expect(btn("协同修订开场和讲解")?.disabled).toBe(false);
   btn("按目录主问题重写开场")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("下一处在哪？"));
   expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"align_opening",snapshot:"audited",teacher:"judge",model:"reader"});
+  request.mockResolvedValueOnce({saved:false,preview:"还会去哪里找？",lead:"先从最近的位置取。",clarify:{quote:"查那里",replacement:"查备用位置"},issues:[
+    {field:"explanation",kind:"clarity",quote:"最近的位置",reason:"缺少具体对象。",question:"哪一个位置？"}]});
+  btn("协同修订开场和讲解")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("讲解试加 · 先从最近的位置取。"));
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",snapshot:"audited"});
+  expect(dialog.textContent).toContain("讲解 · 术语与动作");
+  expect(dialog.textContent).toContain("试改 · 查备用位置");
+  const leadBox=Array.from(dialog.querySelectorAll("textarea")).find(t=>t.value==="先从最近的位置取。")!;
+  leadBox.value="先查当前线程的缓存。";
+  leadBox.dispatchEvent(new Event("input"));
+  request.mockRejectedValueOnce(new Error("模拟依据不足"));
+  btn("复测这两段试改")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("模拟依据不足"));
+  expect(request.mock.calls.at(-1)![2]).toMatchObject({step:"pair_opening",draft:{lead:leadBox.value,opening:"还会去哪里找？"}});
+  expect(Array.from(dialog.querySelectorAll("textarea")).some(t=>t.value===leadBox.value)).toBe(true);
   expect(dialog.querySelector("textarea")!.value).toBe(edit.replacement);
   const pedagogy={model:"reader",answers:[{question:"没找到后还会再查吗？",
     answer:{label:"pass",field:"explanation",quote:"第一次失败后再查备用位置。",reason:"后文说明了如何再次查找。"}}],checks:{
