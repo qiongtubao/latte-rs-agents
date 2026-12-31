@@ -11,6 +11,7 @@ const LIMIT: usize = 24;
 struct List {
     rows: Vec<Value>,
     omitted: usize,
+    spans: Vec<(usize, std::ops::Range<usize>)>,
 }
 impl List {
     fn push(&mut self, kind: &str, path: &str, line: usize, code: &str, note: &str) {
@@ -29,6 +30,35 @@ impl List {
         }
         self.rows
             .push(json!({"id":&id[..16],"kind":kind,"at":at,"code":code,"note":note}));
+    }
+
+    // Only group calls whose syntax lies inside a retained statement. In
+    // particular, a call in an if body is not part of the guard.
+    fn containers(&self) -> Containers {
+        let mut result = Containers::new();
+        for (i, call) in &self.spans {
+            if self.rows[*i]["kind"] != "调用" {
+                continue;
+            }
+            if let Some((j, _)) = self
+                .spans
+                .iter()
+                .filter(|(j, outer)| {
+                    matches!(
+                        self.rows[*j]["kind"].as_str(),
+                        Some("判断" | "返回" | "写入")
+                    ) && outer.start <= call.start
+                        && outer.end >= call.end
+                })
+                .min_by_key(|(_, outer)| outer.len())
+            {
+                result.insert(
+                    self.rows[*i]["id"].as_str().unwrap().to_owned(),
+                    self.rows[*j]["id"].as_str().unwrap().to_owned(),
+                );
+            }
+        }
+        result
     }
 
     fn walk(&mut self, n: Node<'_>, src: &Source, raw: &str, known: &BTreeSet<(usize, &str)>) {
@@ -114,7 +144,11 @@ impl List {
                         child = parent;
                     }
                 }
+                let index = self.rows.len();
                 self.push(kind, &src.path, start, &raw[node.byte_range()], &detail);
+                if self.rows.len() > index {
+                    self.spans.push((index, node.byte_range()));
+                }
             }
         }
         let mut cursor = n.walk();
@@ -124,7 +158,8 @@ impl List {
     }
 }
 
-pub(super) fn build(cwd: &Path, m: &Material, src: &Source) -> Value {
+type Containers = std::collections::BTreeMap<String, String>;
+pub(super) fn build(cwd: &Path, m: &Material, src: &Source) -> (Value, Containers) {
     use local_facts::Fact::*;
     let mut list = List::default();
     let mut known = BTreeSet::new();
@@ -171,6 +206,7 @@ pub(super) fn build(cwd: &Path, m: &Material, src: &Source) -> Value {
     }
     // The pinned revision belongs to the outer article payload. Keep it out of
     // this content projection so unrelated commits do not defeat migration.
+    let containers = list.containers();
     list.rows.sort_by_key(|r| {
         r["at"]
             .as_str()
@@ -178,7 +214,10 @@ pub(super) fn build(cwd: &Path, m: &Material, src: &Source) -> Value {
             .map(|(path, n)| (path != src.path, n.parse::<usize>().unwrap_or_default()))
             .unwrap_or_default()
     });
-    json!({"rows":list.rows,"omitted":list.omitted,"parsed":parsed})
+    (
+        json!({"rows":list.rows,"omitted":list.omitted,"parsed":parsed}),
+        containers,
+    )
 }
 
 // A lexical index only. An identifier match is not a semantic verdict.
@@ -262,9 +301,9 @@ fn locked(
         .ok_or("目录缺少本篇")?;
     let src = &article.source;
     let m = material(cwd, &reference, &book)?;
-    let mut data = build(cwd, &m, src);
+    let (mut data, containers) = build(cwd, &m, src);
     let digest = publication::sha256(compact(&data)?.as_bytes());
-    priority::assign(&book, article, &mut data);
+    priority::assign(&book, article, &mut data, &containers);
     let ranked_digest = publication::sha256(compact(&data)?.as_bytes());
     data["revision"] = json!(book.revision);
     if let Some(raw) = publication::read_regular(cwd, &published_draft(id, ch, key))? {
@@ -305,6 +344,35 @@ fn locked(
 mod tests {
     use super::*;
     fn rows(raw: &str, start: usize, end: usize) -> Vec<Value> {
+        parsed_list(raw, start, end).rows
+    }
+
+    #[test]
+    fn only_calls_in_retained_expressions_share_a_teaching_point() {
+        let raw = "int pick(int x) {
+ if (check(
+ x)) log(x);
+ return f(x);
+}";
+        let list = parsed_list(raw, 1, 5);
+        let groups = list.containers();
+        let kind = |r: &Value| {
+            groups.get(r["id"].as_str().unwrap()).map(|id| {
+                list.rows.iter().find(|p| p["id"] == *id).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+            })
+        };
+        let parents: Vec<_> = list
+            .rows
+            .iter()
+            .filter(|r| r["kind"] == "调用")
+            .map(kind)
+            .collect();
+        assert_eq!(parents, [Some("判断"), None, Some("返回")]);
+        assert!(parsed_list(raw, 2, 2).containers().is_empty());
+    }
+    fn parsed_list(raw: &str, start: usize, end: usize) -> List {
         let src = Source {
             symbol: "pick".into(),
             path: "pick.c".into(),
@@ -322,7 +390,7 @@ mod tests {
         for child in function.named_children(&mut function.walk()) {
             list.walk(child, &src, &code, &BTreeSet::new());
         }
-        list.rows
+        list
     }
 
     #[test]

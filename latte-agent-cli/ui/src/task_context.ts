@@ -6,7 +6,7 @@ import "./task_context.css";
 const claimLabels={explained:"已解释",missing:"遗漏",wrong:"解释错误",unsupported:"超出证据",deferred:"留到后文",unsure:"待判断"};
 type Claim={model:string;disagreement?:string;finding:{label:keyof typeof claimLabels;field:string;quote:string;reason:string}};
 const focusLabels={core:"核心",support:"辅助",later:"后续展开",incidental:"可略过"};
-type FactFocus={level:keyof typeof focusLabels;reason:string;target?:string};
+type FactFocus={level:keyof typeof focusLabels;reason:string;target?:string;parent?:string};
 type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omitted:number;supplied?:boolean;stale?:boolean;
   rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
@@ -149,6 +149,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   const drafts=new Map<string,CheckDraft>();
   let teacher="",auditor="";
   let reading="", readingError="", selected="", models:string[]|undefined;
+  const focusOnly=new Set<string>();
   const inventories=new Map<string,SourceInventory>();
   let claimModel="";
   async function sourceFacts(a:Article,check?:{snapshot:string;fact?:string}){
@@ -304,14 +305,21 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           if(data.omitted)nodes.push(text("另有 "+data.omitted+" 项超出清单长度限制。"));
           const snapshot=data.claim_snapshot;
           const core=data.rows.filter(f=>f.priority?.level==="core");
+          const issue=(f:SourceInventory["rows"][number])=>f.claim && (f.claim.disagreement||
+            ["wrong","unsupported","missing","unsure"].includes(f.claim.finding.label)||
+            (f.priority?.level==="core"&&f.claim.finding.label!=="explained"));
+          const focused=focusOnly.has(a.reference);
           if(data.rows.some(f=>f.priority)){
             nodes.push(text(Object.entries(focusLabels).map(([k,v])=>v+" "+data.rows.filter(f=>f.priority?.level===k).length).join(" · ")));
+            nodes.push(button(focused?"显示全部事实":"只看核心与争议",()=>{
+              if(focused)focusOnly.delete(a.reference);else focusOnly.add(a.reference);
+              draw();
+            }));
             if(snapshot)nodes.push(text("核心已解释 "+core.filter(f=>f.claim?.finding.label==="explained"&&!f.claim.disagreement).length+" / "+core.length));
           }
           if(snapshot&&data.rows.length){
             const checked=data.rows.filter(f=>f.claim);
-            const issues=checked.filter(f=>f.claim!.disagreement||["wrong","unsupported","missing"].includes(f.claim!.finding.label)||
-              (f.priority?.level==="core"&&f.claim!.finding.label!=="explained"));
+            const issues=checked.filter(issue);
             nodes.push(text("正文核验 "+checked.length+" / "+data.rows.length+" · 需核对 "+issues.length+" 项"));
             if(!models?.length){
               const loadModels=button("加载正文核验模型",()=>void askReader(a));
@@ -324,6 +332,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           const audit=a.teaching?.comprehension?.repair?.audit;
           const fields:Record<string,string>={introduction:"开场",example_input:"示例输入",example_reason:"推演",example_result:"结果",explanation:"讲解",recap:"小结",self_check:"练习",answer:"答案"};
           for(const fact of data.rows){
+            if(focused&&fact.priority&&fact.priority.level!=="core"&&!issue(fact))continue;
             const detail=element("details");
             const matches=audit?.revision===data.revision?audit.rows.filter(r=>r.quotes.some(q=>q.at===fact.at)):[];
             const claim=fact.claim;
@@ -332,6 +341,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             detail.append(element("summary",(focus?focusLabels[focus.level]+" · ":"")+(finding?(claim?.disagreement?"有分歧 · ":"")+claimLabels[finding.label]+" · ":"")+fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
             if(focus){
               detail.append(text("编辑建议 · "+focus.reason));
+              const parent=data.rows.find(r=>r.id===focus.parent);
+              if(parent)detail.append(text("合并讲解 · "+parent.kind+" · "+parent.at),element("code",parent.code));
               const target=lessons.find(x=>x.key===focus.target);
               if(target)detail.append(text("建议承接篇目 · 尚需核对是否已登记"),link(target));
             }
