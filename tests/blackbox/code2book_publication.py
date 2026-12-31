@@ -38,6 +38,8 @@ class Editor(fixture.Writer):
             if evidence["article"].endswith("/two"):
                 assert evidence["prerequisites"]["recaps"]["one"] == fixture.ANSWER
                 assert evidence["recheck_upstream"]["one"]["recap"] == fixture.ANSWER
+            if self.server.quote=="int alloc(void) { return 64; }":
+                return dict(label=self.server.verdict, reference="L1",reason="函数体直接返回六十四。")
             return dict(label=self.server.verdict, line="L1", quote=self.server.quote,
                         reason="函数体直接返回六十四，与正文说明一致。")
         return super().reply(prompt)
@@ -125,6 +127,7 @@ def check(tmp, server):
         rev=api(url,rev)["revision"]
         publish("one",rev,token,True)
         result=review("one",rev)
+        assert result["verdict"]["quote"]==server.quote
         assert not result["local"]
         assert result["changes"]==[dict(field="introduction",before=first,after=fixture.NEW_OPENING)]
         assert set(result["impact"])=={"two","three"},result
@@ -136,6 +139,7 @@ def check(tmp, server):
         response=publish("one",rev,result["token"])
         assert set(response["pending"])=={"two","three"},response
         assert states()==["confirmed","invalid","invalid"]
+        assert "blind_read" not in json.loads((root/"published/ch/one.json").read_text())["_blocks"]["teaching"]
         assert fixture.NEW_OPENING in api(url)["original"]
         pages=cwd/"docs/books/book/chapters/ch"
         assert fixture.NEW_OPENING in (pages/"one.html").read_text()

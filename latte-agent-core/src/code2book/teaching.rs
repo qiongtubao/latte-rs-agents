@@ -130,6 +130,7 @@ pub(super) fn view(a: &Article, receipt: Option<&Value>) -> Value {
             }
             result["points"] = json!(rows);
             result["supplied"] = record["supplied"].clone();
+            result["blind_read"] = record["blind_read"].clone();
         }
     }
     result

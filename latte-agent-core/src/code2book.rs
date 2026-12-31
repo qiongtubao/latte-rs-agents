@@ -8058,6 +8058,9 @@ pub(crate) async fn execute(
                 }
             }
             teaching::record(&payload, &draft, signatures);
+            if let Some(read) = vars.get("reader_attempt").and_then(|raw| reader::outcome(&material, &draft, raw)) {
+                signatures["teaching"]["blind_read"] = read;
+            }
             if !reviewed.is_empty() {
                 signatures["review_sources"] = json!(reviewed);
             }

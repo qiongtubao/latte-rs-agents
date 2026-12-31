@@ -242,7 +242,7 @@ fn trace(graph: &str, result: &Value) -> Value {
 
 // A question is a lead, never evidence or a verdict. Discard invented quotes
 // even on replay, and never forward the model's raw response.
-pub(crate) fn handoff(page: &Value, response: &str) -> Option<String> {
+fn report(page: &Value, response: &str) -> Option<Value> {
     let result: Value = decode(response).ok()?;
     let prediction = result["prediction"].as_str()?;
     let reasoning = result["reason"].as_str()?;
@@ -270,9 +270,29 @@ pub(crate) fn handoff(page: &Value, response: &str) -> Option<String> {
     if page.get("probe").is_some() {
         report["transfer_check"] = transfer_check(page, &result);
     }
-    let mut instruction = "";
     if let Some(graph) = page["diagram"].as_str() {
         report["diagram_check"] = trace(graph, &result);
+    }
+    Some(report)
+}
+
+// Keep only the sanitized reader view. This is diagnostic evidence, not
+// permission to skip an editorial or source check.
+pub(super) fn outcome(m: &Material, d: &Draft, raw: &str) -> Option<Value> {
+    let page = excerpt(m, d);
+    let mut row = report(&page, raw)?;
+    let diagram = row["diagram_check"]["status"].clone();
+    row.as_object_mut()?.remove("diagram_check");
+    row["diagram_status"] = diagram;
+    row["self_check"] = page["paragraphs"]["self_check"].clone();
+    row["view_sha256"] = json!(publication::sha256(compact(&page).ok()?.as_bytes()));
+    Some(row)
+}
+
+pub(crate) fn handoff(page: &Value, response: &str) -> Option<String> {
+    let report=report(page,response)?;
+    let mut instruction = "";
+    if page["diagram"].is_string(){
         instruction="逐项对照 diagram_check 的读图复述、图中箭头、正文和源码。matched 只说明路径覆盖，不保证理解正确。漏读、逆向、串联分支或缺失复述时先区分读者误解和文章矛盾。只对可由源码证明的错误定位具体原句和可修改字段，不得编辑图、把读者误读当作证据或要求作者逐节点照抄。";
     }
     let focus = match page["probe"]["kind"].as_str() {

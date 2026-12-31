@@ -9,6 +9,11 @@ type Article = {
     points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
     supplied?:Record<string,{point:string}>;
+    blind_read?:{
+      self_check:string;prediction:string;reason:string;diagram_status?:string;
+      questions:{quote:string;question:string}[];
+      transfer_check?:{status:string;task?:{question:string};case?:string;reasoning?:string;observation?:string;quote?:string};
+    }|null;
     source:{path:string;start:number;end:number};
   };
   key: string; reference: string; title: string; question: string; after: string[];
@@ -110,6 +115,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const points=book?.articles.flatMap(a=>Object.entries(a.knowledge??{}).map(([name,point])=>({a,name,point})))??[];
     const lessons=book?.articles.filter(a=>a.teaching)??[];
     if(book) views.push(["知识点依赖",lessons.length||points.length]);
+    const reads=lessons.filter(a=>a.teaching?.blind_read &&
+      !book?.memory?.some(m=>m.key===a.key&&m.state==="invalid"));
+    if(book) views.push(["盲读复核",reads.length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -144,6 +152,28 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if (active === "盲读复核") {
+      empty="暂无当前版本的盲读记录。首次写作通过验收后可在这里核对。";
+      const flags:Record<string,string>={review_needed:"开放题，需判断推理",consistent:"选项与引文匹配",
+        mismatch:"推理或路径需核对",unverified_quote:"引文未找到",incomplete:"记录不完整",matched:"图中路径覆盖完整"};
+      for(const a of reads){
+        const r=a.teaching!.blind_read!;
+        const t=r.transfer_check;
+        const nodes=[link(a),text("学习目标 · "+(a.teaching!.points[0]?.test||a.question)),
+          element("strong","模型盲读 · 未提供答案与源码"),text(r.self_check),text("预测 · "+r.prediction),text("理由 · "+r.reason)];
+        if(t){
+          nodes.push(element("strong","换个情境 · "+(flags[t.status]||"待核对")));
+          if(t.task?.question)nodes.push(text(t.task.question));
+          if(t.case)nodes.push(text("情境 · "+t.case));
+          if(t.reasoning)nodes.push(text("推理 · "+t.reasoning));
+          if(t.observation)nodes.push(text("还需观察 · "+t.observation));
+          if(t.quote)nodes.push(text("文中依据 · 「"+t.quote+"」"));
+        }
+        if(r.diagram_status)nodes.push(text("读图 · "+(flags[r.diagram_status]||"待核对")));
+        for(const q of r.questions)nodes.push(text("「"+q.quote+"」 · "+q.question));
+        nodes.push(text("盲读记录仅供复核，不能证明读者已经掌握。"));
+        row(...nodes);
+      }
     } else if (active === "知识点依赖") {
       empty="尚无知识点计划";
       if(lessons.length && !query.value.trim()){

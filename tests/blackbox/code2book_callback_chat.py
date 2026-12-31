@@ -103,7 +103,7 @@ class Writer(BaseHTTPRequestHandler):
                         questions=[dict(quote="直接返回整数六十四", question="结果依赖外部状态吗？"),
                                    dict(quote="原文没有的句子", question="虚构的疑问会传递吗？")])
         if "用只写过简单程序的读者视角审读" in prompt or "审阅开场" in prompt or "核查 target 从 before" in prompt:
-            assert "段落目标复核" in prompt
+            assert "段落目标复核" in prompt and "目录学习目标" in prompt
             assert "盲读记录" in prompt and "再次调用也返回六十四" in prompt
             assert "transfer_check" in prompt and "review_needed" in prompt and "只看调用次数变多" in prompt
             assert ("结果依赖外部状态吗？" in prompt) == (page != "two")
@@ -238,6 +238,11 @@ def run(tmp, server):
         result = call_chat(ROOT / "target/debug/latte-agent", cwd, models, env, f"/book-write book/ch/{page}")
         assert (dest / f"published/ch/{page}.json").exists(), result[-900:]
         record=json.loads((dest / f"published/ch/{page}.json").read_text())["_blocks"]["teaching"]
+        read=record["blind_read"]
+        assert read["prediction"]=="再次调用也返回六十四"
+        assert read["transfer_check"]["status"]=="review_needed"
+        assert "虚构的疑问" not in str(read)
+        assert bool(read["questions"])==(page!="two")
         assert record["points"][0]["id"]==page+"#claim"
         assert record["points"][0]["content_sha256"]==hashlib.sha256(ANSWER.encode()).hexdigest()
         prior=keys[keys.index(page)-1] if page!="one" else None
