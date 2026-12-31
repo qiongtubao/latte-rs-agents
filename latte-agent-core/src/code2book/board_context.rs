@@ -112,6 +112,7 @@ pub fn board_book_context(cwd: &Path, outline: &str) -> Result<Value, String> {
     reader::plans::attach(cwd, &mut view)?;
     reader::plans::assessment::attach(cwd, &mut view);
     reader::readiness::attach(cwd,&mut view);
+    reader::comprehension::attach(cwd,&mut view);
     Ok(view)
 }
 

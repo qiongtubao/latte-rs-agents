@@ -162,7 +162,7 @@ fn hints(items: &[Value]) -> Value {
     )
 }
 
-fn inspect(cwd: &Path, view: &Value, i: usize) -> Result<(Value, Value), String> {
+pub(super) fn inspect(cwd: &Path, view: &Value, i: usize) -> Result<(Value, Value), String> {
     let reference = view["articles"][i]["reference"]
         .as_str()
         .ok_or("缺少篇目标识")?;

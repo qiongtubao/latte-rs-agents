@@ -3,6 +3,14 @@ import type { TaskView } from "./api";
 import { getTransport } from "./transport";
 import "./task_context.css";
 
+type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
+type Comprehension={
+  snapshot?:string;unavailable?:string;terms:number;stale?:boolean;
+  result?:{status:UnderstandingLabel;novice:string;teacher:string;question:string;exercise:string;
+    learner:{retell:string;response:string;stuck:string};
+    rows:{id:string;warning?:string;dispute?:string;goal:string|{term:string;action:string};label:UnderstandingLabel;
+      reason:string;fix:string;quotes:{field:string;text:string}[]}[]};
+};
 type Article = {
   knowledge?:Record<string,KnowledgePoint>|null;
   teaching?:{
@@ -11,6 +19,7 @@ type Article = {
     supplied?:Record<string,{point:string}>;
     readiness?:{snapshot:string;supplied?:boolean;prior:string[];pending:string[];stale?:boolean;model?:string;
       result?:{question:string;items:{term:string;action:"recall"|"introduce"|"defer"|"unsure";article:string;reason:string}[]}};
+    comprehension?:Comprehension;
     reading_snapshot?:string;
     route_snapshot?:string;
     routing?:{snapshot:string;model:string;rows:{
@@ -127,6 +136,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   }
   type CheckDraft={question:string;criterion:string;warning?:string};
   const drafts=new Map<string,CheckDraft>();
+  let teacher="";
   let reading="", readingError="", selected="", models:string[]|undefined;
   async function askReader(a:Article,route=false,readiness=false) {
     if(reading)return;
@@ -146,6 +156,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         if(dialog.open)await load();
       }
     } catch(e){readingError=String(e)}
+    finally{reading="";if(dialog.open)draw()}
+  }
+  async function testUnderstanding(a:Article,regrade=false){
+    if(reading)return;
+    if(!models?.length){await askReader(a);return}
+    reading=a.key;
+    readingError="";
+    draw();
+    try{
+      const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
+      await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
+        {action:"check_comprehension",snapshot:a.teaching!.comprehension!.snapshot,model:selected,teacher:teacher||selected,...(regrade?{regrade:true}:{})});
+      if(dialog.open)await load();
+    }catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
   async function editPlan(a:Article,index:number,snapshot:string,action:string,extra={},preview?:(v:CheckDraft)=>void){
@@ -179,6 +203,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     const reads=lessons.filter(a=>a.teaching?.blind_read &&
       !book?.memory?.some(m=>m.key===a.key&&m.state==="invalid"));
     if(book) views.push(["盲读复核",reads.length]);
+    const exams=lessons.filter(a=>a.teaching?.comprehension);
+    if(book)views.push(["理解验收",exams.filter(a=>a.teaching?.comprehension?.result).length]);
     tabs.replaceChildren();
     for (const [name,count] of views) {
       const tab = button(name + (count == null ? "" : " " + count), () => {
@@ -213,6 +239,63 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     } else if (!book) {
       list.append(text(error || "正在读取书籍上下文…"));
       if (error) list.append(button("重试", load));
+    } else if(active==="理解验收"){
+      const labels={pass:"通过",misread:"读者误读",revise:"正文需修订",unsure:"待判断"};
+      const fields:Record<string,string>={introduction:"开场",explanation:"讲解",example_input:"示例输入",example_reason:"示例推演",example_result:"示例结果",recap:"小结"};
+      list.append(text("初学者只看正文选段和问题，独立复述并做练习。教师另看参考答案和先修要求，逐项核对。结果不会改动正文或代替人工核验。"));
+      if(!exams.length)list.append(text("暂无已发布的文章。"));
+      if(models?.length){
+        for(const name of ["初学者","教师"]){
+          const select=element("select");
+          select.setAttribute("aria-label",name+"模型");
+          select.add(new Option(name==="初学者"?"请选择":"沿用初学者模型",""));
+          for(const m of models)select.add(new Option(m,m));
+          select.value=name==="初学者"?selected:teacher;
+          select.disabled=!!reading;
+          select.onchange=()=>{if(name==="初学者")selected=select.value;else teacher=select.value;draw()};
+          const label=element("label",name+" ");
+          label.append(select);
+          list.append(label);
+        }
+      }
+      if(error||readingError)list.append(text(readingError||error));
+      for(const a of exams){
+        const exam=a.teaching!.comprehension!;
+        const r=exam.result;
+        const nodes=[link(a),element("strong"," · "+(r?labels[r.status]:exam.stale?"版本变化，需重新验收":exam.unavailable?"暂不可用":"未验收"))];
+        if(exam.unavailable){row(...nodes,text(exam.unavailable));continue}
+        const run=button(reading===a.key?"验收中…":!models?.length?"加载验收模型":r?"重新验收":"开始验收",()=>void testUnderstanding(a));
+        run.disabled=!!reading||!!models?.length&&!selected;
+        nodes.push(text("主问题复述 · 独立练习 · "+(exam.terms?exam.terms+" 项术语要求":"无有效先修试读，仅检查复述和练习")),run);
+        if(r){
+          if(models?.length){
+            const retry=button("仅教师重评",()=>void testUnderstanding(a,true));
+            retry.disabled=!!reading||!(teacher||selected);
+            nodes.push(retry);
+          }
+          nodes.push(text("初学者 · "+r.novice+"　教师 · "+r.teacher),text("主问题 · "+r.question),
+            text("复述 · "+r.learner.retell),text("练习 · "+r.exercise),text("作答 · "+r.learner.response));
+          if(r.learner.stuck)nodes.push(text("读者卡点 · "+r.learner.stuck));
+          for(const check of r.rows){
+            const detail=element("details");
+            detail.open=check.label!=="pass"||!!check.warning||!!check.dispute;
+            const title=typeof check.goal==="string"?(check.id==="exercise"?"练习应用":"复述理解"):check.goal.term;
+            const flagged=check.warning||check.dispute;
+            detail.append(element("summary",(flagged?"需核对":labels[check.label])+" · "+title));
+            if(check.warning)detail.append(text("反例检查 · "+check.warning));
+            if(check.dispute)detail.append(text(check.dispute));
+            detail.append(text("教师判断 · "+labels[check.label]+" · "+check.reason));
+            if(check.fix)detail.append(text((check.label==="misread"?"重读提示 · ":check.label==="unsure"?"核对建议 · ":"修改建议 · ")+check.fix));
+            for(const q of check.quotes){
+              const quote=element("details");
+              quote.append(element("summary","核对原文 · "+(fields[q.field]||"术语解释")),text(q.text));
+              detail.append(quote);
+            }
+            nodes.push(detail);
+          }
+        }
+        row(...nodes);
+      }
     } else if (active === "盲读复核") {
       empty="暂无可补测的已发布稿件或当前版本的盲读记录。";
       const available=lessons.filter(a=>a.teaching?.reading_snapshot &&

@@ -219,3 +219,34 @@ it("先修试读区分待讲目标和前文解释，绑定当前材料",async()=
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/B/review",
     {action:"check_readiness",snapshot:"input1",model:"reader"});
 });
+
+it("理解验收按角色请求，展示独立作答和局部建议",async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const exam={snapshot:"current",terms:1};
+  const article={reference:"b/c/A",key:"A",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:{},teaching:{points:[],comprehension:exam}};
+  const book={book:"b",revision:"abc",planning:[],articles:[article]};
+  const result={status:"revise",novice:"reader",teacher:"judge",question:"第一次没找到怎么办？",exercise:"还有机会吗？",
+    learner:{retell:"第一次没有取到。",response:"不确定还能不能取。",stuck:"没找到后续判断。"},
+    rows:[{id:"T1",goal:{term:"缓存",action:"introduce"},label:"revise",reason:"缺少再次尝试的说明。",fix:"在第一次失败后补充第二步。",quotes:[{field:"explanation",text:"先从手边取一次。"}]}]};
+  request.mockReset().mockResolvedValueOnce(book).mockResolvedValueOnce(["reader","judge"]).mockResolvedValueOnce(result)
+    .mockResolvedValueOnce({...book,articles:[{...article,teaching:{points:[],comprehension:{...exam,result}}}]});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  btn("加载验收模型")!.click();
+  await vi.waitFor(()=>expect(btn("开始验收")?.disabled).toBe(true));
+  for(const [role,m] of [["初学者","reader"],["教师","judge"]]){
+    const select=dialog.querySelector<HTMLSelectElement>('[aria-label="'+role+'模型"]')!;
+    select.value=m;
+    select.dispatchEvent(new Event("change"));
+  }
+  btn("开始验收")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("读者卡点 · 没找到后续判断。"));
+  expect(dialog.textContent).toContain("修改建议 · 在第一次失败后补充第二步。");
+  expect(dialog.textContent).toContain("核对原文 · 讲解");
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"check_comprehension",snapshot:"current",model:"reader",teacher:"judge"});
+});

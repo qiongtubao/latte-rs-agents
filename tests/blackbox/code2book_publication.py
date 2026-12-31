@@ -19,6 +19,22 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是只写过简单程序的初学者" in prompt or "你是独立的理解验收教师" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            if "你是只写过简单程序的初学者" in prompt:
+                assert set(packet)=={"title","question","exercise","sections"}
+                assert "仍然得到相同的整数六十四" not in prompt and "_blocks" not in prompt
+                self.server.roles.append("novice")
+                return dict(retell="函数交回同一个数字。",response="再次调用也不会发生变化。",stuck="")
+            assert set(packet)=={"page","reference","learner","rubric"}
+            assert packet["learner"]["response"]=="再次调用也不会发生变化。"
+            assert "仍然得到相同的整数六十四" in packet["reference"]
+            self.server.roles.append("teacher")
+            if self.server.exam_ref=="retry":
+                self.server.exam_ref="explanation"
+                return {"bad":"missing fields"}
+            return {k:dict(label="pass",reason="能从固定的返回语句推导结果。",fix="",refs=[self.server.exam_ref]) for k in packet["rubric"]}
         if "你是入门读物的教学编辑" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -145,6 +161,33 @@ def check(tmp, server):
         policy = {"default":False,"workflows":{"manual_publish":True,"code2book_write_article":False}}
         assert api("memory-policy",policy)["policy"] == policy
         url = "book/manuscript/ch/one"
+        def exam_token():
+            def sha(value):
+                return hashlib.sha256(json.dumps(value,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+            raw=(root/"published/ch/one.json").read_bytes()
+            d=json.loads(raw)
+            md=(cwd/"docs/books/book/chapters/ch/one.md").read_bytes()
+            version=hashlib.sha256(raw).hexdigest()+":"+hashlib.sha256(md).hexdigest()
+            sections={k:d[k] for k in ("introduction","explanation","example_input","example_reason","example_result","recap") if d.get(k)}
+            for i,(term,definition) in enumerate(d["terms"].items(),1):
+                sections["term"+str(i)]=term+" · "+definition
+            page=dict(title="读懂返回值one",question="函数返回多少？",sections=dict(sorted(sections.items())),exercise=d["self_check"])
+            data=dict(page=page,reference=d["answer"],rubric=dict(retell=page["question"],exercise=page["exercise"]))
+            stamp=sha(["teach-back-v1","book/ch/one",version,data])
+            saved=root/"comprehension/ch/one.json"
+            return sha([stamp,json.loads(saved.read_text()) if saved.exists() else None])
+        server.roles=[]
+        exam=dict(action="check_comprehension",snapshot=exam_token(),model="deepseek-v4-flash",teacher="deepseek-v4-flash")
+        server.exam_ref="explanation"
+        assert api(url+"/review",exam)["status"]=="pass"
+        assert "刷新" in api(url+"/review",exam,True)
+        saved_exam=exam_token()
+        server.exam_ref="retry"
+        assert api(url+"/review",dict(exam,snapshot=saved_exam,regrade=True))["status"]=="pass"
+        assert server.roles==["novice","teacher","teacher","teacher"]
+        server.exam_ref="answer"
+        assert "正文以外" in api(url+"/review",dict(exam,snapshot=saved_exam),True)
+        assert exam_token()==saved_exam and server.roles==["novice","teacher","teacher","teacher","novice","teacher","teacher"]
         if getattr(server,"reader_plan",False):
             ledger=root/"reader-plans/ch/one/0.json"
             def token():

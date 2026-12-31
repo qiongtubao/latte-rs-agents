@@ -1,6 +1,7 @@
 //! A novice attempts the exercise before the evidence reviewer sees the answer.
 //! Only reader-visible paragraphs and the rendered graph enter this separate call.
 use super::*;
+pub(super) mod comprehension;
 pub(super) mod plans;
 pub(super) mod readiness;
 pub(super) mod supplement;

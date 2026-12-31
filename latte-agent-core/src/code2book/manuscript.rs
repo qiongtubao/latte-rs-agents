@@ -112,6 +112,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorialAction {
+    CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
     ReviseCheck { question: usize, snapshot: String, target: String, check: String, model: String, draft: Option<Value> },
     AuditSource { question: usize, snapshot: String, target: String, model: String },
@@ -357,6 +358,9 @@ pub async fn editorial_action(
     }
     let prepare = |base: &str, version| candidate(cwd, id, ch, key_, base, version);
     match action {
+        EditorialAction::CheckComprehension { snapshot, model, teacher, regrade } => {
+            reader::comprehension::run(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,regrade).await
+        }
         EditorialAction::CheckReadiness { snapshot, model } => {
             reader::readiness::run(cwd,resolver,id,ch,key_,&snapshot,&model).await
         }
