@@ -17,7 +17,7 @@ type Iteration={quote?:string;replacement?:string;route:"technical"|"teaching"|"
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
   repair?:{iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
-    pedagogy?:{model:string;checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
+    pedagogy?:{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
@@ -589,7 +589,8 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const report=plan.pedagogy;
             const terms=report?[report.checks.clarity,...(report.checks.additional??[])]:[];
             const findings=report?[...terms,report.checks.focus]:[];
-            const flagged=findings.some(f=>f.label!=="pass");
+            const localFlag=findings.some(f=>f.label!=="pass");
+            const flagged=localFlag||!!report?.answers?.some(c=>c.answer.label!=="pass");
             const teach=button(reading===a.key?"正在复核…":"按试读意见修订并复测一次",
               ()=>void testUnderstanding(a,false,{step:"resolve_teaching",auditor:auditor||teacher||selected}));
             const acknowledge=document.createElement("input");
@@ -666,7 +667,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               for(const c of t.rows)detail.append(text(c.id+" · "+labels[c.label]+" · "+[c.reason,c.fix,c.warning].filter(Boolean).join(" ")));
               nodes.push(detail);
             });
-            if(!plan.existing&&models?.length)nodes.push(check,text("可选。初学者模型分两次独立检查术语和主线，只看主问题与本段，不看答案和已有评分。"));
+            if(!plan.existing&&models?.length)nodes.push(check,text("可选。术语与主线分别试读本段。开场有设问时，另查讲解、示例和小结，不看练习答案或已有评分。"));
             if(report){
               nodes.push(element("strong","教学试读 · "+report.model));
               for(const [index,f] of findings.entries()){
@@ -678,14 +679,20 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 }
                 if(f.fix)nodes.push(text((/[?？]$/.test(f.fix.trim())?"读者疑问 · ":"建议 · ")+f.fix));
               }
+              for(const {question,answer} of report.answers??[]){
+                nodes.push(element("strong","开场设问 · "+({pass:"已回答",revise:"未回答",unsure:"待核对"})[answer.label]),text(question));
+                if(answer.quote)nodes.push(text((fields[answer.field]||answer.field)+"原文 · "+answer.quote));
+                nodes.push(text(answer.reason));
+              }
               if(flagged&&!plan.existing){
-                if(models?.length&&passed&&audit?.passed){
+                if(!localFlag)nodes.push(text("请核对讲解、示例或小结中的解答，保留开场设问。"));
+                if(localFlag&&models?.length&&passed&&audit?.passed){
                   nodes.push(teach,text("只改本段一处。技术复审、两题复测和独立试读全部通过后才替换候选。"));
                   const preview=teachingPreviews.get(exam.snapshot!);
                   if(preview){
                     nodes.push(element("strong","试读仍有疑问，未替换候选"),text("本次试改 · "+preview.preview));
                     for(const issue of preview.issues){
-                      nodes.push(text((issue.kind==="focus"?"主线与旁支":"术语与动作")+" · "+issue.quote),text(issue.reason),text(issue.question));
+                      nodes.push(text((issue.kind==="payoff"?"开场设问":issue.kind==="focus"?"主线与旁支":"术语与动作")+" · "+issue.quote),text(issue.reason),text(issue.question));
                     }
                   }
                 }

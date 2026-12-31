@@ -41,6 +41,18 @@ class Editor(fixture.Writer):
                 return dict(quote="这个函数",replacement="该函数",reason="这里只改动无关文字。")
             assert "完整的试读问题原文" in prompt
             return dict(quote="返回语句",replacement="最后一行代码",reason="说明返回整数的具体位置。")
+        if "你是开场设问核对员" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"questions","sections"} and len(packet["questions"])==1
+            assert set(packet["sections"]) <= {"explanation","example_input","example_reason","example_result","recap"}
+            assert "新题答案专用" not in prompt
+            section=packet["sections"]["explanation"]
+            assert section in (self.server.fixed["replacement"],getattr(self.server,"taught",{}).get("replacement"))
+            if getattr(self.server,"missing_answer",False):
+                return [dict(label="revise",field="",quote="",reason="后文没有回应设问。")]
+            quote=section if "上次输出未通过校验" in prompt else "伪造的解答。"
+            return [dict(label="pass",field="explanation",quote=quote,reason="讲解明确给出了返回值。")]
         if "你是独立教学试读员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
@@ -529,6 +541,13 @@ def check(tmp, server):
         assert taught["edit"]==server.taught and taught["iteration"]["route"]=="teaching"
         assert all(t["status"]=="pass" for t in taught["trials"]) and taught["audit"]
         assert "教学试读已通过" in repair("resolve_teaching",True)
+        answer=taught["pedagogy"]["answers"][0]["answer"]
+        assert answer["quote"]==server.taught["replacement"] and answer["label"]=="pass"
+        server.missing_answer=True
+        assert repair("pedagogy")["saved"]
+        assert "教学试读" in repair("confirm",True)
+        assert "核对后文解答" in repair("resolve_teaching",True)
+        server.missing_answer=False
         changed=dict(server.patch,replacement=server.patch["replacement"].replace("这个函数","该函数"))
         assert changed!=server.patch and repair("retest",draft=changed)["saved"]
         assert "pedagogy" not in json.loads((root/"comprehension/ch/one.json").read_text())["repair"]

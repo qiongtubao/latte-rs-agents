@@ -420,7 +420,7 @@ pub(in crate::code2book) async fn repair(
             }
             verify(&plan)?;
             plan.pedagogy = Some(
-                pedagogy::run(resolver, model, &input.data["page"]["question"], &plan).await?,
+                pedagogy::run(resolver, model, &input.data, &plan).await?,
             );
             plan
         }
@@ -484,7 +484,7 @@ pub(in crate::code2book) async fn repair(
     }
     if step == "resolve_teaching" {
         plan.pedagogy = Some(
-            pedagogy::run(resolver, model, &input.data["page"]["question"], &plan).await?,
+            pedagogy::run(resolver, model, &input.data, &plan).await?,
         );
     }
     report.repair = Some(plan);
