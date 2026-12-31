@@ -32,7 +32,11 @@ fn material(cwd: &Path, view: &Value, plan: &Value, target: Option<&str>) -> Res
             return Err("请先完成发布和复审".into());
         }
         let article = articles.len() + 1;
-        articles.push(json!({"article":article,"goal":step["goal"]}));
+        let mut scope = json!({"article":article,"goal":step["goal"]});
+        if let Some(checks) = step.get("checks") {
+            scope["checks"] = checks.clone();
+        }
+        articles.push(scope);
         for field in ["explanation", "example_reason", "recap"] {
             let Some(s) = data[field].as_str() else {
                 continue;
@@ -66,9 +70,25 @@ struct Verdict {
     reason: String,
     gap: String,
     refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    checks: BTreeMap<String, Vec<String>>,
 }
 
 fn validate(packet: &Value, v: &Verdict) -> Result<Value, String> {
+    // Collect evidence once. A model should not have to repeat each ID in
+    // both a check and a summary list. Every ID still resolves below.
+    let goals = packet["articles"].as_array().unwrap();
+    let mut evidence = v.refs.clone();
+    if goals.len() == 1 && goals[0]["checks"].is_object() {
+        for id in v.checks.values().flatten() {
+            if !evidence.contains(id) {
+                evidence.push(id.clone());
+                if evidence.len() > 16 {
+                    return Err("逐项引用合计超过 16 条".into());
+                }
+            }
+        }
+    }
     let gap = v.gap.trim().chars().count();
     if !matches!(v.label.as_str(), "sufficient" | "partial" | "unsure")
         || !(4..=400).contains(&v.reason.trim().chars().count())
@@ -78,14 +98,14 @@ fn validate(packet: &Value, v: &Verdict) -> Result<Value, String> {
             !(4..=300).contains(&gap)
         })
         || v.refs.len() > 8
-        || (v.label != "unsure" && v.refs.is_empty())
+        || (v.label != "unsure" && evidence.is_empty())
     {
         return Err("评估结论、缺口或引证不完整".into());
     }
     let mut cited = BTreeSet::new();
     let mut articles = BTreeSet::new();
     let mut quotes = vec![];
-    for id in &v.refs {
+    for id in &evidence {
         let source = &packet["sources"][id];
         let index = source["article"].as_u64().ok_or("引证不在本次正文选段中")?;
         if !cited.insert(id) {
@@ -97,7 +117,24 @@ fn validate(packet: &Value, v: &Verdict) -> Result<Value, String> {
     if v.label == "sufficient" && articles.len() != packet["articles"].as_array().unwrap().len() {
         return Err("充分结论缺少部分承接篇目的依据".into());
     }
-    Ok(json!({"label":v.label,"reason":v.reason,"gap":v.gap,"quotes":quotes}))
+    if goals.len() == 1 {
+        if let Some(items) = goals[0]["checks"].as_object() {
+            if v.checks.len() != items.len() {
+                return Err("缺少逐项验收依据".into());
+            }
+            for id in items.keys() {
+                let refs = v.checks.get(id).ok_or("子问题编号不匹配")?;
+                if (v.label == "sufficient" && refs.is_empty())
+                    || refs.len() > 8
+                    || refs.iter().any(|r| !cited.contains(r))
+                    || refs.iter().collect::<BTreeSet<_>>().len() != refs.len()
+                {
+                    return Err(format!("{id} 的验收依据缺失或无效"));
+                }
+            }
+        }
+    }
+    Ok(json!({"label":v.label,"reason":v.reason,"gap":v.gap,"quotes":quotes,"checks":v.checks}))
 }
 
 fn file(reference: &str, index: usize, target: Option<&str>) -> String {
@@ -114,7 +151,10 @@ fn stamp(view: &Value, plan: &Value, target: Option<&str>) -> Result<String, Str
         .unwrap()
         .iter()
         .filter(|t| target.is_none_or(|k| t["key"] == k))
-        .map(|t| (&t["key"], &t["version"], &t["goal"]))
+        .map(|t| match t.get("checks") {
+            Some(checks) => json!([t["key"], t["version"], t["goal"], checks]),
+            None => json!([t["key"], t["version"], t["goal"]]),
+        })
         .collect::<Vec<_>>();
     let origin = view["articles"]
         .as_array()
@@ -177,6 +217,9 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) {
             continue;
         };
         let reference = origin["reference"].as_str().unwrap();
+        if plan["stale_checks"] == true {
+            continue;
+        }
         let n = plan["targets"].as_array().unwrap().len();
         let mut ready = 0;
         for i in 0..n {
@@ -246,12 +289,23 @@ pub(in crate::code2book) async fn run(
         let _lock = publication::lock(cwd, id)?;
         freeze()?
     };
+    let mut instruction = prompt(target.is_none());
+    if let Some(checks) = packet["articles"][0]["checks"]
+        .as_object()
+        .filter(|_| packet["articles"].as_array().unwrap().len() == 1)
+    {
+        let shape = checks
+            .keys()
+            .map(|k| (k, vec!["E编号"]))
+            .collect::<BTreeMap<_, _>>();
+        instruction.push_str(&format!("\n还必须在输出 JSON 顶层增加 checks 对象，格式 {}。先将子问题和 criterion 与原始目录条件 basis 对照，若有概念替换、漏掉前提或把示例值当作上限，判 unsure 并指出问题。basis 只规定范围，不能当作回答依据。逐一核对每个子问题和 criterion。每项列出直接支持它的原文编号，顶层 refs 填空数组，系统自动汇总各项引文，主例与对照各自选最关键的 2 至 4 处，每项上限 8 处，不要引用所有相关句。未覆盖的项填空数组，并在 gap 说明。只有每一项都充分且有引证时才可判 sufficient。",json!(shape)));
+    }
     let (raw, name, _) = semantic::trial_call(
         resolver,
         model,
         "book_answer_reader",
         "回答充分性审核",
-        prompt(target.is_none()),
+        instruction,
         &packet,
     )
     .await?;
@@ -279,7 +333,49 @@ mod tests {
             reason: "说明两种回退条件".into(),
             gap: String::new(),
             refs: vec!["E1".into(), "E2".into()],
+            checks: BTreeMap::new(),
         }
+    }
+    #[test]
+    fn single_check_refs_are_grounded_even_without_duplicate_top_level_refs() {
+        let p = json!({"articles":[{"checks":{"x":{},"y":{}}}],"sources":{"E1":{"article":1,"text":"当前原文"}}});
+        let mut v = good();
+        v.refs.clear();
+        v.checks.insert("x".into(), vec!["E1".into()]);
+        v.checks.insert("y".into(), vec!["E1".into()]);
+        assert_eq!(
+            validate(&p, &v).unwrap()["quotes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        for bad in [vec![], vec!["E9"], vec!["E1", "E1"]] {
+            v.checks
+                .insert("x".into(), bad.into_iter().map(str::to_owned).collect());
+            assert!(validate(&p, &v).is_err());
+        }
+    }
+    #[test]
+    fn example_and_contrast_have_separate_citation_budgets() {
+        let mut p = json!({"articles":[{"checks":{"x":{},"y":{}}}],"sources":{}});
+        let ids = (1..=10).map(|i| format!("E{i}")).collect::<Vec<_>>();
+        for id in &ids {
+            p["sources"][id] = json!({"article":1,"text":id});
+        }
+        let mut v = good();
+        v.refs.clear();
+        v.checks.insert("x".into(), ids[..5].to_vec());
+        v.checks.insert("y".into(), ids[5..].to_vec());
+        assert_eq!(
+            validate(&p, &v).unwrap()["quotes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        v.checks.insert("x".into(), ids);
+        assert!(validate(&p, &v).is_err());
     }
     #[test]
     fn joint_needs_distinct_grounded_evidence_from_each_lesson() {

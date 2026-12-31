@@ -90,6 +90,7 @@ class Writer(BaseHTTPRequestHandler):
         if "独立盲读" in prompt:
             if getattr(self.server,"reader_plan",False):
                 assert "结果依赖外部状态吗？" not in prompt
+                assert "能从返回语句说明结果的来源。" not in prompt
             assert "_reading_memory" not in prompt and "earlier_lessons" not in prompt
             assert "段落目标" not in prompt
             assert "再次调用会发生变化吗？" in prompt
@@ -167,6 +168,8 @@ class Writer(BaseHTTPRequestHandler):
                         recap=OTHER_RECAP if (self.server.choice or "").startswith("mixed") else ANSWER)
         if getattr(self.server,"reader_plan",False) and page in ("two","three"):
             assert "承接前文读者疑问" in prompt and "结果依赖外部状态吗？" in prompt, prompt[-900:]
+            for k,items in self.server.checks.items():
+                assert (items[f"{k}#claim"]["question"] in prompt)==(k==page)
             self.server.handoffs.add(page)
         assert "段落目标 · 讲解" in prompt
         assert "本批只写本篇术语" in prompt or "本批只写术语" in prompt
@@ -263,10 +266,23 @@ def run(tmp, server):
             digest=hashlib.sha256(json.dumps(scope,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
             plan=dest/"reader-plans/ch/one/0.json"
             plan.parent.mkdir(parents=True)
-            plan.write_text(json.dumps(dict(scope=digest,targets=["two","three"],answers={})))
+            seed=dict(scope=digest,targets=["two","three"],answers={})
+            server.checks={}
+            if server.memory=="absent":
+                goal="函数返回多少？"
+                checks={f"{k}#claim":dict(target=k,goal=goal,test=goal) for k in sorted(seed["targets"])}
+                packet=dict(question="结果依赖外部状态吗？",checks=checks)
+                source=hashlib.sha256(json.dumps(packet,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+                for k,q in zip(seed["targets"],["返回值来自哪条语句？","重复调用会改变结果吗？"]):
+                    server.checks[k]={f"{k}#claim":dict(question=q,criterion="能从返回语句说明结果的来源。",basis=goal)}
+                seed["breakdown"]=dict(model="tester",source=source,tasks=server.checks)
+            plan.write_text(json.dumps(seed,ensure_ascii=False))
             server.handoffs=set()
         if page!="one" and getattr(server,"reader_plan",False):
-            assert record["reader_handoff"]==[{"from":"one","question":"结果依赖外部状态吗？","scope":"函数返回多少？"}]
+            expected={"from":"one","question":"结果依赖外部状态吗？","scope":"函数返回多少？"}
+            if server.checks:
+                expected["checks"]=server.checks[page]
+            assert record["reader_handoff"]==[expected]
         assert read["prediction"]=="再次调用也返回六十四"
         assert read["transfer_check"]["status"]=="review_needed"
         assert "虚构的疑问" not in str(read)

@@ -2,12 +2,15 @@
 //! target changes the model's routing evidence. A new source invalidates it.
 use super::*;
 pub(in crate::code2book) mod assessment;
+pub(in crate::code2book) mod breakdown;
 
 #[derive(Serialize, Deserialize)]
 struct Plan {
     scope: String,
     targets: Vec<String>,
     answers: BTreeMap<String, Answer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    breakdown: Option<breakdown::Breakdown>,
 }
 #[derive(Serialize, Deserialize)]
 struct Answer {
@@ -63,8 +66,12 @@ fn grounded(data: &Value, q: &str) -> bool {
             .any(|k| data[*k].as_str().is_some_and(|s| s.contains(q)))
 }
 
-fn handoff(origin: &Value, question: &Value, goal: &Value) -> Value {
-    json!({"from":origin,"question":question,"scope":goal})
+fn handoff(origin: &Value, question: &Value, task: &Value) -> Value {
+    let mut value = json!({"from":origin,"question":question,"scope":task["goal"]});
+    if let Some(checks) = task.get("checks") {
+        value["checks"] = checks.clone();
+    }
+    value
 }
 
 pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), String> {
@@ -91,23 +98,48 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), S
                 continue;
             }
             let mut tasks = vec![];
+            let mut active = plan.breakdown.as_ref();
+            if let Some(b) = active {
+                let input = breakdown::packet(view, &plan.targets, &q["question"])?;
+                if b.source != digest(&input)?
+                    || input["checks"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .any(|(id, point)| {
+                            b.tasks
+                                .get(point["target"].as_str().unwrap())
+                                .and_then(|items| items.get(id))
+                                .and_then(|item| item.basis.as_deref())
+                                != point["test"].as_str()
+                        })
+                {
+                    active = None
+                }
+            }
+            let stale = plan.breakdown.is_some() && active.is_none();
             for k in &plan.targets {
                 let Some(t) = rows.iter().find(|t| t["key"] == *k) else {
                     continue;
                 };
                 let mut task = json!({"key":k,"goal":t["question"],"status":"planned"});
+                if let Some(b) = active {
+                    task["checks"] = json!(b.tasks.get(k));
+                }
                 match state(view, k) {
                     "invalid" => task["status"] = json!("invalid"),
                     "confirmed" | "explained" => {
                         let (version, data) = evidence(cwd, t)?;
-                        let item = handoff(&a["key"], &q["question"], &t["question"]);
-                        task["supplied"] = json!(data["_blocks"]["teaching"]["reader_handoff"]
-                            .as_array()
-                            .is_some_and(|items| items.contains(&item)));
+                        let item = handoff(&a["key"], &q["question"], &task);
+                        task["supplied"] = json!(
+                            data["_blocks"]["teaching"]["reader_handoff"]
+                                .as_array()
+                                .is_some_and(|items| items.contains(&item))
+                        );
                         task["version"] = json!(version);
                         task["status"] = json!("pending");
                         if let Some(ans) = plan.answers.get(k) {
-                            if ans.version == version && grounded(&data, &ans.quote) {
+                            if !stale && ans.version == version && grounded(&data, &ans.quote) {
                                 task["status"] = json!("verified");
                                 task["quote"] = json!(ans.quote);
                             } else {
@@ -121,6 +153,7 @@ pub(in crate::code2book) fn attach(cwd: &Path, view: &mut Value) -> Result<(), S
             }
             let verified = tasks.iter().filter(|t| t["status"] == "verified").count();
             plans.push(json!({"origin":a["key"],"index":index,"question":q["question"],"targets":tasks,
+              "designer":active.map(|b|&b.model),"stale_checks":stale,"can_split":plan.answers.is_empty()||stale,
               "verified":verified,"complete":verified==plan.targets.len(),"snapshot":digest(&plan)?}));
         }
     }
@@ -174,12 +207,16 @@ pub(in crate::code2book) fn update(
             scope: scope(&view, i, index, &targets)?,
             targets,
             answers: BTreeMap::new(),
+            breakdown: None,
         }
     } else {
         let current = current
             .filter(|p| p["snapshot"] == *token)
             .ok_or("承接计划已变化，请刷新")?;
         let mut plan: Plan = board_context::read(cwd, &file)?.ok_or("承接计划不存在")?;
+        if current["stale_checks"] == true && matches!(action, ReviewAnswer { .. }) {
+            return Err("请先根据新目录重新细化问题".into());
+        }
         if let ReviewAnswer {
             target,
             version,
@@ -236,6 +273,14 @@ pub(in crate::code2book) fn inject(
     }
     let (mut view, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
     attach(cwd, &mut view)?;
+    let incoming = handoffs(&view, key)?;
+    if !incoming.is_empty() {
+        payload["teaching_plan"]["reader_handoff"] = json!(incoming);
+    }
+    Ok(())
+}
+
+fn handoffs(view: &Value, key: &str) -> Result<Vec<Value>, String> {
     let mut incoming = vec![];
     for p in view["reader_plans"].as_array().unwrap() {
         if let Some(task) = p["targets"]
@@ -244,16 +289,13 @@ pub(in crate::code2book) fn inject(
             .iter()
             .find(|t| t["key"] == key)
         {
-            incoming.push(handoff(&p["origin"], &p["question"], &task["goal"]));
+            incoming.push(handoff(&p["origin"], &p["question"], task));
         }
     }
-    if !incoming.is_empty() {
-        if compact(&incoming)?.len() > 8192 {
-            return Err("承接问题过多，请先整理本篇的盲读承接计划".into());
-        }
-        payload["teaching_plan"]["reader_handoff"] = json!(incoming);
+    if compact(&incoming)?.len() > 8192 {
+        return Err("承接问题过多，请先整理本篇的盲读承接计划".into());
     }
-    Ok(())
+    Ok(incoming)
 }
 
 #[cfg(test)]
@@ -273,6 +315,7 @@ mod tests {
             scope: scope(&view, 0, 0, &targets).unwrap(),
             targets,
             answers: BTreeMap::new(),
+            breakdown: None,
         };
         let file = path("book/ch/a", 0);
         let text = "缓存耗尽会转交备用函数。";

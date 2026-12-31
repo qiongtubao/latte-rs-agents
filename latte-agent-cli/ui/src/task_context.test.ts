@@ -117,7 +117,7 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(btn("分流盲读追问")).toBeUndefined();
   const active={...book,articles:[{...article,teaching:{points:[],blind_read:result}},
     {...article,key:"B",reference:"b/c/B",title:"后续篇目",summary:{recap:"函数体直接返回固定值。"}}]};
-  const plan={origin:"A",index:0,snapshot:"assigned",verified:0,complete:false,
+  const plan={origin:"A",index:0,can_split:true,snapshot:"assigned",verified:0,complete:false,
     targets:[{key:"B",goal:"返回依据",status:"pending",supplied:true,version:"v3",assessment:{snapshot:"local"}}]};
   request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[plan]});
   btn("加入写作计划")!.click();
@@ -126,8 +126,16 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
     {action:"assign_question",question:0,snapshot:"route"});
   expect(dialog.textContent).toContain("本版本写作材料已包含该疑问");
   expect(btn("联合评估原问题")).toBeUndefined();
-  const assessed={...plan,sufficient:1,joint:{snapshot:"joint"},targets:[{...plan.targets[0],
-    assessment:{snapshot:"local2",result:{label:"sufficient",model:"reader",reason:"说明了返回依据",gap:"",
+  const split={...plan,designer:"reader",snapshot:"refined",targets:[{...plan.targets[0],
+    checks:{"B#example":{question:"调用返回什么？",criterion:"找出常量和返回语句的关系",basis:"原始目录条件"}}}]};
+  request.mockResolvedValueOnce({saved:true}).mockResolvedValueOnce({...active,reader_plans:[split]});
+  btn("细化子问题")!.click();
+  await vi.waitFor(()=>expect(dialog.textContent).toContain("验收标准 · 找出常量和返回语句的关系"));
+  expect(dialog.textContent).toContain("原始目录条件");
+  expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
+    {action:"split_question",question:0,snapshot:"assigned",model:"reader"});
+  const assessed={...split,sufficient:1,joint:{snapshot:"joint"},targets:[{...split.targets[0],
+    assessment:{snapshot:"local2",result:{label:"sufficient",model:"reader",reason:"说明了返回依据",gap:"",checks:{"B#example":["E1"]},
       quotes:[{article:1,id:"E1",text:"函数体直接返回固定值。"}]}}}]};
   request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[assessed]});
   btn("评估本篇回答")!.click();
@@ -135,6 +143,7 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"assess_answer",question:0,snapshot:"local",target:"B",model:"reader"});
   expect(dialog.textContent).toContain("核对原文 · 1 处");
+  expect(dialog.textContent).toContain("对应引文 · E1");
   const checked={...assessed,joint:{snapshot:"joint2",result:{label:"partial",model:"reader",
     reason:"仍有未解释的边界",gap:"未说明条件变化",quotes:assessed.targets[0].assessment.result.quotes}}};
   request.mockResolvedValueOnce({}).mockResolvedValueOnce({...active,reader_plans:[checked]});
@@ -150,7 +159,7 @@ it("补测使用当前版本，读取持久化结果后移除按钮",async()=>{
   btn("核验本篇回答")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("已核验 1 / 1 · 已完成"));
   expect(request).toHaveBeenCalledWith("POST","/api/books/b/manuscript/c/A/review",
-    {action:"review_answer",question:0,snapshot:"assigned",target:"B",version:"v3",quote:"函数体直接返回固定值。"});
+    {action:"review_answer",question:0,snapshot:"refined",target:"B",version:"v3",quote:"函数体直接返回固定值。"});
   prompt.mockRestore();
   dialog.remove();
 });

@@ -29,12 +29,13 @@ type Article = {
 };
 type Assessment = {snapshot:string;result?:{
   model:string;label:"sufficient"|"partial"|"unsure";reason:string;gap:string;
+  checks?:Record<string,string[]>;
   quotes:{id:string;article:number;text:string}[];
 }};
 type ReaderPlan = {
-  sufficient?:number; joint?:Assessment;
+  sufficient?:number; joint?:Assessment; can_split?:boolean;designer?:string;stale_checks?:boolean;
   origin:string; index:number; snapshot:string; verified:number; complete:boolean;
-  targets:{assessment?:Assessment;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
+  targets:{assessment?:Assessment;checks?:Record<string,{question:string;criterion:string;basis?:string}>;key:string;goal:string;status:"planned"|"invalid"|"pending"|"verified"|"reopened";supplied?:boolean;version?:string;quote?:string}[];
 };
 type BookContext = {
   reader_plans?:ReaderPlan[];
@@ -210,7 +211,9 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         (_,i)=>!book?.reader_plans?.some(p=>p.origin===a.key&&p.index===i));
       const pendingRoutes=reads.filter(needsRoute);
       const assessable=book.reader_plans?.some(p=>p.targets.some(t=>t.assessment));
-      if(available.length||pendingRoutes.length||assessable){
+      const splittable=book.reader_plans?.some(p=>p.can_split);
+      if(available.length||pendingRoutes.length||assessable||splittable){
+        if(splittable)list.append(text("细化时只发送原问题和目录中的教学目标、主例与对照要求。保存新标准后需重新评估受影响的回答。"));
         if(assessable)list.append(text("回答评估会发送原问题、目标和已发布正文选段。模型结论与人工核验分开记录。"));
         if(available.length)list.append(text("补测只向所选模型发送已发布正文片段、图和问题。不改动原稿，也不补签首次验收。"));
         if(pendingRoutes.length)list.append(text("分流会向所选模型发送疑问、目录目标、已发布小结及已核验答案。建议不会自动关闭追问。"));
@@ -282,14 +285,41 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             };
             const progress={planned:"待写作",pending:"已发布，待核验",invalid:"稿件待复审",verified:"已人工核验",reopened:"稿件已更新，重新核验"};
             nodes.push(element("strong",`承接计划 · 已核验 ${plan.verified} / ${plan.targets.length}${plan.complete?" · 已完成":""}`));
+            if(plan.stale_checks)nodes.push(text("目录依据已变化或缺失，请重新细化后再核验。"));
+            if(plan.designer)nodes.push(text("写作前验收标准 · "+plan.designer));
+            if(plan.can_split){
+              const split=button(reading===a.key?"请求中…":!models?.length?"加载细化模型":plan.designer?"重新细化子问题":"细化子问题",()=>{
+                if(!models?.length){void askReader(a);return}
+                if(plan.stale_checks&&!window.confirm("目录条件已变化。重新细化将清除这条计划中已失效的人工核验记录，是否继续？"))return;
+                if(plan.designer&&!window.confirm("替换当前子问题及验收标准？变化的标准需要重新评估。"))return;
+                void editPlan(a,i,plan.snapshot,"split_question",{model:selected});
+              });
+              split.disabled=!!reading||!!models?.length&&!selected;
+              nodes.push(element("br"),split);
+            }
             for(const step of plan.targets){
               const target=book.articles.find(x=>x.key===step.key);
               if(!target)continue;
               nodes.push(text(progress[step.status]),link(target),text("本篇范围 · "+step.goal));
+              const checks=Object.entries(step.checks??{}).sort(([a],[b])=>Number(a.endsWith("#contrast"))-Number(b.endsWith("#contrast")));
+              for(const [id,check] of checks){
+                const box=element("details");
+                box.open=true;
+                const label=id.endsWith("#example")?"主例":id.endsWith("#contrast")?"对照":"子问题";
+                box.append(element("summary",label+" · "+check.question),text("验收标准 · "+check.criterion));
+                if(check.basis){
+                  const source=element("details");
+                  source.append(element("summary","核对目录条件"),text(check.basis));
+                  box.append(source);
+                }
+                const refs=step.assessment?.result?.checks?.[id];
+                if(refs)box.append(text(refs.length?"对应引文 · "+refs.join("、"):"未找到充分依据"));
+                nodes.push(box);
+              }
               if(step.supplied)nodes.push(text("本版本写作材料已包含该疑问。"));
               if(step.assessment)assess(step.assessment,step.key);
               if(step.quote)nodes.push(text("已核验原文 · 「"+step.quote+"」"));
-              if(step.version){
+              if(step.version&&!plan.stale_checks){
                 const done=step.status==="verified";
                 const answer=button(done?"撤回本篇核验":"核验本篇回答",()=>{
                   const quote=done?"":window.prompt("确认该篇已回答分配范围内的问题。请粘贴讲解、示例推演或小结中的连续原文（6 至 480 字）。",target.summary?.recap??"")?.trim();

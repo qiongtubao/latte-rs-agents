@@ -19,11 +19,19 @@ import code2book_callback_chat as fixture
 
 class Editor(fixture.Writer):
     def reply(self, prompt):
+        if "你是入门读物的教学编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            assert set(packet)=={"question","checks"}
+            assert set(packet["checks"])=={"two#claim","three#claim"}
+            assert "六十四" not in prompt and "_blocks" not in prompt
+            return {k:dict(question=("首次调用返回什么？" if i==1 else "另一次调用返回什么？"),criterion="指出返回值与函数体中常量的关系。")
+                    for i,k in enumerate(packet["checks"],1)}
         if "你是独立的读者问题审核员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             assert set(packet)=={"articles","question","sources"}
-            assert all(set(row)=={"article","goal"} for row in packet["articles"])
+            assert all(set(row) in ({"article","goal"},{"article","goal","checks"}) for row in packet["articles"])
             assert not any(token in prompt for token in ("_blocks","verified","prediction","self_check","int alloc(void)"))
             refs={}
             for key,source in packet["sources"].items():
@@ -33,7 +41,11 @@ class Editor(fixture.Writer):
                 assert "联合评估" in prompt
                 return dict(label="partial",reason="两篇都只解释了常量返回。",gap="没有对照外部状态变化。",refs=list(refs.values()))
             assert "单篇评估" in prompt
-            return dict(label="sufficient",reason="函数体给出了返回依据。",gap="",refs=list(refs.values()))
+            result=dict(label="sufficient",reason="函数体给出了返回依据。",gap="",refs=list(refs.values()))
+            if "checks" in packet["articles"][0] and not getattr(self.server,"omit_checks",False):
+                result["checks"]={k:result["refs"] for k in packet["articles"][0]["checks"]}
+                result["refs"]=[]
+            return result
         if "独立盲读" in prompt and "输出格式遵循以下 JSON Schema" in prompt:
             assert "再次调用会发生变化吗？" in prompt
             assert not any(token in prompt for token in ("int alloc(void)", "仍然得到相同的整数六十四",
@@ -133,6 +145,10 @@ def check(tmp, server):
                 read=json.loads((root/"published/ch/one.json").read_text())["_blocks"]["teaching"]["blind_read"]
                 revision=json.loads((root/"outline.json").read_text())["revision"]
                 versions=[[k,verify(k,"")["version"],"函数返回多少？"] for k in ("two","three") if target in (None,k)]
+                breakdown=json.loads(ledger.read_text()).get("breakdown")
+                if breakdown:
+                    for row in versions:
+                        row.append(breakdown["tasks"][row[0]])
                 scope=["assessment-v1",revision,"book/ch/one",read,0,target,versions]
                 raw=json.dumps(scope,ensure_ascii=False,separators=(",",":")).encode()
                 return dict(action="assess_answer",model="deepseek-v4-flash",question=0,
@@ -146,10 +162,21 @@ def check(tmp, server):
             joint=api(url+"/review",assess(None))
             assert joint["label"]=="partial" and joint["gap"] and len(joint["quotes"])==2
             assert ledger.read_bytes()==before_plan
+            split=dict(action="split_question",question=0,snapshot=token(),model="deepseek-v4-flash")
+            old=assess("two")
+            assert api(url+"/review",split)["saved"]
+            assert "变化" in api(url+"/review",split,True)
+            assert "刷新" in api(url+"/review",old,True)
+            server.omit_checks=True
+            assert "逐项" in api(url+"/review",assess("two"),True)
+            server.omit_checks=False
+            result=api(url+"/review",assess("two"))
+            assert list(result["checks"])==["two#claim"]
             proof=verify("two",fixture.ANSWER)
             assert "连续原文" in api(url+"/review",verify("two","这段引文根本不存在。"),True)
             assert "最新有效" in api(url+"/review",verify("two",fixture.ANSWER,True),True)
             assert api(url+"/review",proof)["saved"]
+            assert "人工核验" in api(url+"/review",dict(split,snapshot=token()),True)
             assert "计划已变化" in api(url+"/review",proof,True)
             assert api(url+"/review",verify("three",fixture.ANSWER))["saved"]
             assert set(json.loads(ledger.read_text())["answers"])=={"two","three"}
