@@ -56,7 +56,11 @@ class Editor(fixture.Writer):
         if "你是独立教学试读员" in prompt:
             content=json.loads(prompt)[-1]["content"]
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
-            assert set(packet)=={"question","field","candidate"}
+            expected={"question","field","candidate"}
+            if packet["field"]=="introduction" and "只检查主线与旁支" in prompt and "example_input" in packet:
+                assert isinstance(packet["example_input"],str)
+                expected.add("example_input")
+            assert set(packet)==expected
             if "最后一行代码" in packet["candidate"]:
                 assert packet["candidate"]==self.server.taught["replacement"]
                 assert "前文有介绍过这个术语吗" not in prompt

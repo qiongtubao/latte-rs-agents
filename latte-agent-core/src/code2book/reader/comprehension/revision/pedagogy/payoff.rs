@@ -54,7 +54,10 @@ pub(in super::super) fn parse(raw: &str, data: &Value) -> Result<Vec<Check>, Str
     let answers: Vec<Answer> = decode(raw).map_err(|_| "请输出设问核对数组")?;
     let qs = data["questions"].as_array().ok_or("缺少开场设问")?;
     if answers.len() != qs.len() {
-        return Err(format!("必须按原顺序回答全部 {} 个设问", qs.len()));
+        return Err(format!(
+            "输出了 {} 项，必须按 questions 原顺序恰好输出 {} 项。一个字符串里的多个问点共用一项，不能按逗号拆分",
+            answers.len(), qs.len()
+        ));
     }
     qs.iter()
         .zip(answers)
@@ -94,11 +97,15 @@ pub(in super::super) async fn run(
     if data["questions"].as_array().unwrap().len() > 6 {
         return Err("开场超过六个设问，请先精简".into());
     }
+    let prompt = format!(
+        "{PROMPT}\n本次 questions 数组共有 {} 个字符串，输出数组必须恰好有相同数量的对象。一个字符串即使同时问传参和返回，也只输出一个对象，在 reason 中逐一核对所有问点。任一问点缺少解答，整项不能通过。",
+        data["questions"].as_array().unwrap().len()
+    );
     let (checks, _) = checked_call(
         resolver,
         model,
         ("book_opening_payoff", "开场设问核对"),
-        PROMPT,
+        &prompt,
         &data,
         |raw| parse(raw, &data),
     )
@@ -126,4 +133,14 @@ fn same_question_requires_actual_body_evidence() {
     let unresolved = json!([{"label":"revise","field":"","quote":"","reason":"讲解只重复了问题"}]);
     assert!(parse(&unresolved.to_string(), &missing).is_ok());
     assert_eq!(questions("第一问？第二问?"), vec!["第一问？", "第二问?"]);
+}
+
+#[test]
+fn compound_question_requires_one_complete_verdict() {
+    let data = packet(&json!({"sections":{"introduction":"入口传给谁，又返回什么？","explanation":"入口把请求传给处理器，原样返回处理器的结果。"}}));
+    let answer = json!({"label":"pass","field":"explanation","quote":"入口把请求传给处理器，原样返回处理器的结果","reason":"后文说明接收者和返回结果"});
+    assert!(parse(&json!([answer]).to_string(), &data).is_ok());
+    let split = json!([answer,answer]);
+    let Err(error) = parse(&split.to_string(), &data) else { panic!("split verdicts accepted") };
+    assert!(error.contains("输出了 2 项") && error.contains("恰好输出 1 项"));
 }

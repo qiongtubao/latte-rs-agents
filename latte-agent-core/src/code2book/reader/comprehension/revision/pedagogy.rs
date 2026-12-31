@@ -210,6 +210,25 @@ pub(super) async fn run(
     section(resolver,model,&input.data["page"],&plan.field,candidate,true).await
 }
 
+// Opening focus needs the author's starting point. Keep the independent
+// clarity check blind to that context, including when both calls run together.
+const OPENING_FOCUS: &str = r#"只检查主线与旁支。question 是读者问题。example_input 若存在，是正文示例的起点，仅用来辨认场景，不能替开场补全指代。
+先对照两个问题各自要求读者回答什么。把一次请求、一个数量或一个对象换成变量，若仍是同一问，具体输入只是帮读者跟踪这次操作。即使删去后仍能作答，也不要因此判偏题或把它列为可选分支。一次操作的参数和结果可以一起追踪。
+若额外要求解释为什么选择这个数量、比较性能、推导内部策略等，则需要独立答案，即便沿用同一例子也应判 revise。若另列多个可删的分支条件，逐一摘录。不要用措辞或指代问题替代主线判断，这些交给另一次试读。
+只输出 {"optional_branches":["逐字引用 candidate 中可后移的独立分支条件"],"finding":单个判断对象}。没有可删分支填空数组，最多四个，按原文顺序引用，互不重叠，联合条件不可拆开。finding 判 revise 时引用引入新任务或旁支的文字，在 reason 中说明额外要求读者回答什么或哪些条件分散了主线。只从 candidate 摘录。"#;
+
+fn focus_input(page:&Value, packet:&Value, duty:&str) -> (String, Value) {
+    if packet["field"] != "introduction" {
+        return (format!("{COMMON}\n{duty}\n{FOCUS}"), packet.clone());
+    }
+    let mut scoped = packet.clone();
+    if let Some(scene) = page["sections"]["example_input"].as_str().map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 300) {
+        scoped["example_input"] = json!(scene);
+    }
+    (format!("{COMMON}\n{OPENING_FOCUS}"), scoped)
+}
+
 pub(super) async fn section(
     resolver: &crate::model_resolver::ModelResolver, model:&str, page:&Value,
     field:&str, candidate:&str, check_answers:bool,
@@ -224,10 +243,7 @@ pub(super) async fn section(
         _=>"讲解要交代条件、动作与结果的关系。"
     };
     let clarity_prompt = format!("{COMMON}\n{duty}\n{CLARITY}");
-    let scope = if field == "introduction" {
-        "开场只检查设问有没有偏离主问题或展开多余分支。谁、什么、怎样等疑问词代表读者要找的答案。指代与措辞由术语试读另查。若建议修改，指出变成了哪个不同的教学目标，或引用可移走的旁支。"
-    } else { duty };
-    let focus_prompt = format!("{COMMON}\n{scope}\n{FOCUS}");
+    let (focus_prompt, focus_packet) = focus_input(page, &packet, duty);
     let (answers, (mut findings, reader), (focus, reviewer)) = tokio::try_join!(
         async { if check_answers { payoff::run(resolver, model, page).await } else { Ok(vec![]) } },
         checked_call(
@@ -243,7 +259,7 @@ pub(super) async fn section(
             model,
             ("book_focus_review", "主线试读"),
             &focus_prompt,
-            &packet,
+            &focus_packet,
             |raw| focus(raw, candidate, field == "introduction")
         )
     )?;
@@ -330,3 +346,6 @@ fn separate_optional_branches_from_joint_conditions() {
     assert!(check(vec!["丁成立", "甲成立"], true).is_err());
     assert!(check(vec!["不存在"], true).is_err());
 }
+
+#[cfg(test)]
+mod opening_eval;
