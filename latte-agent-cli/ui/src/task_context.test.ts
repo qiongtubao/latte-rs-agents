@@ -296,7 +296,7 @@ it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",{action:"source_inventory",revision:"abc"});
   const claim={model:"reviewer",finding:{label:"wrong",field:"recap",quote:"函数总会返回零。",reason:"源码返回固定的六十四。"}};
   request.mockResolvedValueOnce(["reviewer"]).mockResolvedValueOnce({revision:"abc",parsed:true,claim_snapshot:"s2",
-    rows:[{id:"f",kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",claim}]});
+    rows:[{id:"f",priority:{level:"core",reason:"主问题"},kind:"返回",at:"a.c:3",code:"return 64;",note:"常量返回",claim}]});
   btn("加载正文核验模型")!.click();
   await vi.waitFor(()=>expect(btn("核验下一批")?.disabled).toBe(true));
   const select=dialog.querySelector<HTMLSelectElement>('[aria-label="正文核验模型"]')!;
@@ -304,6 +304,8 @@ it("源码事实按篇提取，区分旧稿补查和修订引用",async()=>{
   btn("核验下一批")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("解释错误 · 返回"));
   expect(dialog.textContent).toContain("小结 · 函数总会返回零。");
+  expect(dialog.textContent).toContain("核心已解释 0 / 1");
+  expect(dialog.textContent).toContain("先在理解验收中完成本篇试读");
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
     {action:"check_source_claims",revision:"abc",snapshot:"s1",model:"reviewer"});
 

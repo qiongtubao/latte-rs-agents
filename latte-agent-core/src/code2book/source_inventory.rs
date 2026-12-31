@@ -2,6 +2,7 @@
 //! is evidence of syntax, never a claim that the statement always runs.
 use super::*;
 pub(super) mod claims;
+pub(super) mod priority;
 use tree_sitter::Node;
 
 const LIMIT: usize = 24;
@@ -255,14 +256,16 @@ fn locked(
         return Err("源码版本已变化，请刷新目录".into());
     }
     let reference = format!("{id}/{ch}/{key}");
-    let src = &chapters(&book)
+    let article = chapters(&book)
         .find(|c| c.key == ch)
         .and_then(|c| c.articles.iter().find(|a| a.key == key))
-        .ok_or("目录缺少本篇")?
-        .source;
+        .ok_or("目录缺少本篇")?;
+    let src = &article.source;
     let m = material(cwd, &reference, &book)?;
     let mut data = build(cwd, &m, src);
     let digest = publication::sha256(compact(&data)?.as_bytes());
+    priority::assign(&book, article, &mut data);
+    let ranked_digest = publication::sha256(compact(&data)?.as_bytes());
     data["revision"] = json!(book.revision);
     if let Some(raw) = publication::read_regular(cwd, &published_draft(id, ch, key))? {
         let (board, _) = board_context::projection(cwd, &format!("docs/books/{id}/OUTLINE.md"))?;
@@ -277,7 +280,10 @@ fn locked(
             return Ok((data, None));
         }
         let draft: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        data["supplied"] = json!(draft["_blocks"]["teaching"]["inventory_hash"] == digest);
+        data["supplied"] = json!(
+            draft["_blocks"]["teaching"]["inventory_hash"] == digest
+                || draft["_blocks"]["teaching"]["inventory_hash"] == ranked_digest
+        );
         let hits = mentions(&data, &draft);
         for r in data["rows"].as_array_mut().unwrap() {
             r["mentions"] = hits[r["id"].as_str().unwrap()].clone();
@@ -365,4 +371,40 @@ mod tests {
         assert_eq!(list.rows.len(), LIMIT);
         assert_eq!(list.omitted, 3);
     }
+}
+
+// Called under the publication lock. Resolve the citation from the stored
+// assessment instead of accepting a paragraph, verdict or quote from the UI.
+pub(super) fn repair_source(
+    cwd: &Path,
+    id: &str,
+    ch: &str,
+    key: &str,
+    fact: &str,
+    token: Option<&str>,
+) -> Result<(Value, Value), String> {
+    let revision = snapshot(cwd, id)?.revision;
+    let (data, _) = locked(cwd, id, ch, key, &revision)?;
+    if token.is_some_and(|t| data["claim_snapshot"] != t) {
+        return Err("正文核验记录已变化，请重新提取".into());
+    }
+    let row = data["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["id"] == fact)
+        .ok_or("未找到源码事实")?;
+    let finding = &row["claim"]["finding"];
+    let field = match finding["label"].as_str() {
+        Some("missing") if row["priority"]["level"] == "core" => "explanation",
+        Some("wrong" | "unsupported") => finding["field"].as_str().ok_or("缺少引用位置")?,
+        Some("explained") if row["claim"]["disagreement"].is_string() => {
+            finding["field"].as_str().ok_or("缺少争议位置")?
+        }
+        _ => return Err("仅支持有引文的错误、越界或争议，以及核心遗漏".into()),
+    };
+    Ok((
+        json!({"id":fact,"field":field,"at":row["at"],"code":row["code"],"note":row["note"],"claim":row["claim"]}),
+        row["priority"].clone(),
+    ))
 }

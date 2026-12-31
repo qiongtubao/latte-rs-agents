@@ -24,6 +24,7 @@ class Editor(fixture.Writer):
             packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
             assert set(packet)=={"source","sections","later","checks","question"}
             assert 1<=len(packet["checks"])<=3 and "annotation" not in prompt and "_blocks" not in prompt
+            assert all(v["priority"] in ("core","later","support","incidental") for v in packet["checks"].values())
             status=self.server.claim
             quote=next(k for k,v in packet["sections"].items() if v["field"]=="example_result")
             if status=="invented":
@@ -47,6 +48,11 @@ class Editor(fixture.Writer):
                 checks["answer"]["label"]=self.server.audit
             return checks
         if "你是局部修订编辑" in prompt:
+            content=json.loads(prompt)[-1]["content"]
+            packet=json.loads(content[0]["text"] if isinstance(content,list) else content)
+            if packet.get("priority"):
+                assert packet["priority"]["level"] in ("support","core")
+                assert packet["field"]=="example_result" and packet["check"]["at"]=="a.c:1"
             assert "explanation" in prompt
             return self.server.patch
         if "你是只写过简单程序的初学者" in prompt or "你是独立的理解验收教师" in prompt:
@@ -203,6 +209,7 @@ def check(tmp, server):
         assert "版本" in api(url+"/review",dict(req,revision="old"),True)
         inventory=api(url+"/review",req)
         assert inventory["supplied"] and inventory["parsed"], inventory
+        assert any(row["priority"]["level"]=="core" for row in inventory["rows"])
         assert any(r["at"]=="a.c:1" and "return 64" in r["code"] and r.get("annotation") for r in inventory["rows"]),inventory
         assert api(url+"/review",req)==inventory
         claims=dict(req,action="check_source_claims",model="deepseek-v4-flash",snapshot=inventory["claim_snapshot"])
@@ -331,6 +338,15 @@ def check(tmp, server):
         assert bad["status"]=="revise"
         def repair(step,fail=False,**args):
             return api(url+"/review",dict(exam,action="repair_comprehension",snapshot=exam_token(),step=step,**args),fail)
+        source_item=regraded["rows"][0]["id"]
+        assert "核验记录" in repair("source",True,item=source_item,claim_snapshot="old")
+        assert repair("source",item=source_item,field="recap",claim_snapshot=regraded["claim_snapshot"])["saved"]
+        pinned=json.loads((root/"comprehension/ch/one.json").read_text())["repair"]
+        assert pinned["field"]=="example_result" and pinned["origin"]["id"]==source_item
+        assert pinned["origin"]["claim"]["finding"]["label"]=="wrong"
+        server.claim="explained"
+        api(url+"/review",dict(claims,snapshot=regraded["claim_snapshot"]))
+        assert "修订依据" in repair("confirm",True)
         assert "问题项" in repair("suggest",True,item="retell",field="recap")
         assert repair("suggest",item="retell",field="explanation")["saved"]
         assert "均通过" in repair("confirm",True)

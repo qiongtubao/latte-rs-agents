@@ -7564,7 +7564,8 @@ fn prepare_with_upstream(
     let local_digest = ARTICLE_RULES.local_digest(&steps, &payload)?;
     if let Some(a) = selected {
         teaching::handoff(a, &mut payload);
-        let inventory = source_inventory::build(cwd, &material, &a.source);
+        let mut inventory = source_inventory::build(cwd, &material, &a.source);
+        source_inventory::priority::assign(book, a, &mut inventory);
         if inventory["rows"].as_array().is_some_and(|rows| !rows.is_empty()) {
             payload["teaching_plan"]["source_inventory"] = inventory;
         }

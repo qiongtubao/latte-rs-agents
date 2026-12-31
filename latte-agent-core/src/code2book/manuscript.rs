@@ -124,7 +124,7 @@ fn revision_rejects_stale_or_invalid_reviews() {
 pub enum EditorialAction {
     CheckSourceClaims { revision: String, snapshot: String, model: String, fact: Option<String> },
     SourceInventory { revision: String },
-    RepairComprehension { snapshot: String, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
+    RepairComprehension { snapshot: String, claim_snapshot: Option<String>, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
     CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
     ReviseCheck { question: usize, snapshot: String, target: String, check: String, model: String, draft: Option<Value> },
@@ -374,8 +374,8 @@ pub async fn editorial_action(
         EditorialAction::CheckSourceClaims { revision, snapshot, model, fact } =>
             source_inventory::claims::run(cwd,resolver,id,ch,key_,&revision,&snapshot,&model,fact.as_deref()).await,
         EditorialAction::SourceInventory { revision } => source_inventory::view(cwd,id,ch,key_,&revision),
-        EditorialAction::RepairComprehension { snapshot,model,teacher,step,item,field,draft } => {
-            reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft).await
+        EditorialAction::RepairComprehension { snapshot,claim_snapshot,model,teacher,step,item,field,draft } => {
+            reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft,claim_snapshot.as_deref()).await
         }
         EditorialAction::CheckComprehension { snapshot, model, teacher, regrade } => {
             reader::comprehension::run(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,regrade).await

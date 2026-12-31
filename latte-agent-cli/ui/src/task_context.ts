@@ -5,12 +5,14 @@ import "./task_context.css";
 
 const claimLabels={explained:"已解释",missing:"遗漏",wrong:"解释错误",unsupported:"超出证据",deferred:"留到后文",unsure:"待判断"};
 type Claim={model:string;disagreement?:string;finding:{label:keyof typeof claimLabels;field:string;quote:string;reason:string}};
+const focusLabels={core:"核心",support:"辅助",later:"后续展开",incidental:"可略过"};
+type FactFocus={level:keyof typeof focusLabels;reason:string;target?:string};
 type SourceInventory={claim_snapshot?:string;revision:string;parsed:boolean;omitted:number;supplied?:boolean;stale?:boolean;
-  rows:{claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
+  rows:{priority?:FactFocus;claim?:Claim;id:string;kind:string;at:string;code:string;note:string;annotation?:string;mentions?:Record<string,string[]>}[]};
 type UnderstandingLabel="pass"|"misread"|"revise"|"unsure";
 type LessonEdit={replacement:string;question:string;answer:string};
 type Comprehension={
-  repair?:{warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
     trials:NonNullable<Comprehension["result"]>[]|null};
@@ -183,11 +185,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     finally{reading="";if(dialog.open)draw()}
   }
   const edits=new Map<string,LessonEdit>();
-  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;item?:string;field?:string;draft?:LessonEdit}){
+  async function testUnderstanding(a:Article,regrade=false,repair?:{step:string;claim_snapshot?:string;item?:string;field?:string;draft?:LessonEdit}){
     const exam=a.teaching!.comprehension!;
     if(reading)return;
     if(!models?.length&&repair?.step!=="confirm"){await askReader(a);return}
-    if(exam.repair&&(!repair||repair.step==="suggest")&&!window.confirm("此操作会替换当前局部方案和复测记录。继续吗？"))return;
+    if(exam.repair&&(!repair||repair.step==="suggest"||repair.step==="source")&&!window.confirm("此操作会替换当前局部方案和复测记录。继续吗？"))return;
     if(repair?.step==="confirm"&&!window.confirm("已核对原段、修订、两道题和作答，确认转入人工修订稿？仍需技术复审和发布确认。"))return;
     reading=a.key;
     readingError="";
@@ -195,10 +197,19 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     try{
       const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
       await getTransport().request("POST",`/api/books/${id}/manuscript/${ch}/${key}/review`,
-        {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:repair?.step==="audit"?auditor||teacher||selected:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
+        {action:repair?"repair_comprehension":"check_comprehension",snapshot:exam.snapshot,model:selected,teacher:repair?.step==="source"?claimModel:repair?.step==="audit"?auditor||teacher||selected:teacher||selected,...repair,...(regrade?{regrade:true}:{})});
+      if(repair?.step==="source"){
+        active="理解验收";query.value="";selected=selected||claimModel;
+      }
       if(dialog.open)await load();
     }catch(e){readingError=String(e)}
-    finally{reading="";if(dialog.open)draw()}
+    finally{
+      reading="";
+      if(dialog.open){
+        draw();
+        if(repair?.step==="source"&&active==="理解验收")list.querySelector<HTMLElement>('[data-repair="'+a.key+'"]')?.scrollIntoView?.({block:"start"});
+      }
+    }
   }
   async function editPlan(a:Article,index:number,snapshot:string,action:string,extra={},preview?:(v:CheckDraft)=>void){
     if(reading)return;
@@ -292,9 +303,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           if(!data.parsed||!data.rows.length)nodes.push(text("只展示能定位的事实，未识别的语句需人工核对。"));
           if(data.omitted)nodes.push(text("另有 "+data.omitted+" 项超出清单长度限制。"));
           const snapshot=data.claim_snapshot;
+          const core=data.rows.filter(f=>f.priority?.level==="core");
+          if(data.rows.some(f=>f.priority)){
+            nodes.push(text(Object.entries(focusLabels).map(([k,v])=>v+" "+data.rows.filter(f=>f.priority?.level===k).length).join(" · ")));
+            if(snapshot)nodes.push(text("核心已解释 "+core.filter(f=>f.claim?.finding.label==="explained"&&!f.claim.disagreement).length+" / "+core.length));
+          }
           if(snapshot&&data.rows.length){
             const checked=data.rows.filter(f=>f.claim);
-            const issues=checked.filter(f=>f.claim!.disagreement||!["explained","deferred"].includes(f.claim!.finding.label));
+            const issues=checked.filter(f=>f.claim!.disagreement||["wrong","unsupported","missing"].includes(f.claim!.finding.label)||
+              (f.priority?.level==="core"&&f.claim!.finding.label!=="explained"));
             nodes.push(text("正文核验 "+checked.length+" / "+data.rows.length+" · 需核对 "+issues.length+" 项"));
             if(!models?.length){
               const loadModels=button("加载正文核验模型",()=>void askReader(a));
@@ -311,7 +328,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const matches=audit?.revision===data.revision?audit.rows.filter(r=>r.quotes.some(q=>q.at===fact.at)):[];
             const claim=fact.claim;
             const finding=claim?.finding;
-            detail.append(element("summary",(finding?(claim?.disagreement?"有分歧 · ":"")+claimLabels[finding.label]+" · ":"")+fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
+            const focus=fact.priority;
+            detail.append(element("summary",(focus?focusLabels[focus.level]+" · ":"")+(finding?(claim?.disagreement?"有分歧 · ":"")+claimLabels[finding.label]+" · ":"")+fact.kind+" · "+fact.at),element("code",fact.code),text(fact.note));
+            if(focus){
+              detail.append(text("编辑建议 · "+focus.reason));
+              const target=lessons.find(x=>x.key===focus.target);
+              if(target)detail.append(text("建议承接篇目 · 尚需核对是否已登记"),link(target));
+            }
             if(claim&&finding){
               detail.open=!!claim.disagreement||!["explained","deferred"].includes(finding.label);
               if(finding.quote){
@@ -321,6 +344,16 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               }
               detail.append(text(claim.model+" · "+finding.reason));
               if(claim.disagreement)detail.append(text("此前判断 · "+claim.disagreement));
+              const actionable=["wrong","unsupported"].includes(finding.label)
+                ||(finding.label==="missing"&&focus?.level==="core")||(finding.label==="explained"&&claim.disagreement);
+              if(snapshot&&actionable){
+                if(!a.teaching?.comprehension?.result)detail.append(text("先在理解验收中完成本篇试读，才能生成修订和复测题。"));
+                else {
+                  const fix=button("依据此项生成局部修订",()=>void testUnderstanding(a,false,{step:"source",item:fact.id,claim_snapshot:snapshot}));
+                  fix.disabled=!!reading||!claimModel;
+                  detail.append(fix);
+                }
+              }
             }
             if(snapshot&&models?.length){
               const one=button(claim?"仅重评此项":"只核验此项",()=>void sourceFacts(a,{snapshot,fact:fact.id}));
@@ -407,7 +440,14 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               confirm.disabled=!!reading||dirty||!passed||!!plan!.warning||plan!.existing||!audit?.passed;
               hint.textContent=plan!.staged?"已转入人工修订稿，请在修订页技术复审后确认发布。":plan!.existing?"已有人工稿，请手动合并。":dirty?"内容已修改，需重新复测。":plan!.warning?plan!.warning:!passed?"原题和新题均通过后方可确认。":!audit?"两题已通过，请加载模型并审核技术事实差异。":!audit.passed?"技术事实存在冲突或证据不足，请核对源码。":"两题和技术审核通过，请核对源码、新题与作答后确认。";
             }
-            nodes.push(element("strong","局部修订 · "+plan.item+" · "+(fields[plan.field]||plan.field)),text("原段 · "+plan.before));
+            const heading=element("strong","局部修订 · "+(plan.origin?.at||plan.item)+" · "+(fields[plan.field]||plan.field));
+            heading.dataset.repair=a.key;nodes.push(heading);
+            if(plan.origin){
+              const {code,claim}=plan.origin;
+              nodes.push(element("code",code),text("核验依据 · "+claim.finding.reason));
+              if(claim.disagreement)nodes.push(text("此前判断 · "+claim.disagreement));
+            }
+            nodes.push(text("原段 · "+plan.before));
             for(const [key,name] of [["replacement","修订后"],["question","迁移新题"],["answer","新题参考答案"]] as const){
               const label=element("label",name);
               const box=element("textarea");
