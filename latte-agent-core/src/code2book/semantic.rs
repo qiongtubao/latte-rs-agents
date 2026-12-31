@@ -319,8 +319,8 @@ pub(super) async fn trial_call(
         agent.chat(&messages, None, WaitPolicy::NoWait),
     )
     .await
-    .map_err(|_| "试读超时，未产生结论")?
-    .map_err(|_| "试读模型不可用，请检查模型配置后重试")?;
+    .map_err(|_| format!("{role_name}（{name}）试读超时，未产生结论"))?
+    .map_err(|_| format!("{role_name}（{name}）试读模型不可用，请检查模型配置后重试"))?;
     Ok((completion.content, json!(name), json!(provider)))
 }
 

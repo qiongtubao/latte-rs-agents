@@ -1420,14 +1420,26 @@ pub(crate) struct SemanticTrial {
 
 // The role editor also lists disabled disk entries. Only offer models
 // the active resolver can actually build, without exposing credentials.
-pub(crate) async fn book_reader_models(State(state): State<AppState>) -> Json<Vec<String>> {
+pub(crate) async fn book_reader_models(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
     let backend = &state.backend;
     let mut names: Vec<_> = backend.merged.read().models.models.iter()
         .filter(|m| backend.resolver.build_model(&m.name).is_ok())
         .map(|m| m.name.clone()).collect();
     names.sort();
     names.dedup();
-    Json(names)
+    if query.get("roles").is_some_and(|v| v == "true") {
+        let preferred = |role: &str, exclude: Option<&str>| {
+            let (chain, _) = backend.resolver.role_model_assignment(role)?;
+            chain.into_iter().find(|name| names.contains(name) && Some(name.as_str()) != exclude)
+        };
+        let novice = preferred("novice", None);
+        let teacher = preferred("tutor", novice.as_deref());
+        return Json(serde_json::json!({"models":names,"novice":novice,"teacher":teacher}));
+    }
+    Json(serde_json::json!(names))
 }
 
 pub(crate) async fn book_memory_policy(

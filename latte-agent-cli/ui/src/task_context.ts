@@ -1,3 +1,4 @@
+import { examHistory } from "./exam_history";
 import { sectionEditor, type SectionReview } from "./section_review";
 import { pointDetails, type KnowledgePoint } from "./book_knowledge";
 import type { TaskView } from "./api";
@@ -169,6 +170,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     }catch(e){readingError=String(e)}
     finally{reading="";if(dialog.open)draw()}
   }
+  let preferredTeacher="";
+  function chooseNovice(model:string) {
+    selected=model;
+    if(!teacher || teacher===selected){
+      teacher=[preferredTeacher,...(models??[])].find(m=>m && m!==selected)??"";
+    }
+  }
   async function askReader(a:Article,route=false,readiness=false) {
     if(reading)return;
     reading=a.key;
@@ -176,7 +184,13 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
     draw();
     try {
       if(!models?.length){
-        models=await getTransport().request<string[]>("GET","/api/books/reader-models");
+        const catalog=await getTransport().request<string[]|{models:string[];novice?:string;teacher?:string}>(
+          "GET","/api/books/reader-models?roles=true");
+        models=Array.isArray(catalog)?catalog:catalog.models;
+        if(!Array.isArray(catalog)){
+          preferredTeacher=catalog.teacher||"";
+          chooseNovice(catalog.novice||"");
+        }
         if(!models.length)readingError="暂无可用的盲读模型";
       } else {
         const [id,ch,key]=a.reference.split("/").map(encodeURIComponent);
@@ -442,11 +456,11 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         for(const name of ["初学者","教师","技术审核"]){
           const select=element("select");
           select.setAttribute("aria-label",name+"模型");
-          select.add(new Option(name==="初学者"?"请选择":name==="教师"?"沿用初学者模型":"沿用教师模型",""));
-          for(const m of models)select.add(new Option(m,m));
+          select.add(new Option(name==="初学者"?"请选择":name==="教师"?(models.length>1?"自动选择不同模型":"仅一个模型，沿用初学者"):"沿用教师模型",""));
+          for(const m of models)if(name!=="教师"||m!==selected)select.add(new Option(m,m));
           select.value=name==="初学者"?selected:name==="教师"?teacher:auditor;
           select.disabled=!!reading;
-          select.onchange=()=>{if(name==="初学者")selected=select.value;else if(name==="教师")teacher=select.value;else auditor=select.value;draw()};
+          select.onchange=()=>{if(name==="初学者")chooseNovice(select.value);else if(name==="教师"){teacher=select.value;chooseNovice(selected);}else auditor=select.value;draw()};
           const label=element("label",name+" ");
           label.append(select);
           list.append(label);
@@ -471,9 +485,12 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         }
         nodes.push(text("主问题复述 · 独立练习 · "+(exam.terms?exam.terms+" 项术语要求":"无有效先修试读，仅检查复述和练习")),run);
         if(r){
+          if(exam.snapshot)nodes.push(examHistory(a.reference,exam.snapshot,r.learner,labels));
+          if(r.novice===r.teacher)nodes.push(text("这份报告的初学者与教师使用同一模型。可换一位教师复核原作答。"));
           if(models?.length){
             const retry=button("仅教师重评",()=>void testUnderstanding(a,true));
-            retry.disabled=!!reading||!(teacher||selected);
+            retry.disabled=!!reading||!(teacher||selected)||(models.length>1 && (teacher||selected)===r.novice);
+            if((teacher||selected)===r.novice)retry.title="请选用与原作答不同的教师模型";
             nodes.push(retry);
           }
           nodes.push(text("初学者 · "+r.novice+"　教师 · "+r.teacher),text("主问题 · "+r.question),
@@ -588,7 +605,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           for(const name of models) select.add(new Option(name,name));
           select.value=selected;
           select.disabled=!!reading;
-          select.onchange=()=>{selected=select.value;draw()};
+          select.onchange=()=>{chooseNovice(select.value);draw()};
           list.append(select);
         }
         for(const a of available){
@@ -831,7 +848,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
           for(const name of models)select.add(new Option(name,name));
           select.value=selected;
           select.disabled=!!reading;
-          select.onchange=()=>{selected=select.value;draw()};
+          select.onchange=()=>{chooseNovice(select.value);draw()};
           list.append(select);
         }
         if(readingError)list.append(text(readingError));

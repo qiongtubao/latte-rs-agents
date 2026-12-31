@@ -126,6 +126,7 @@ pub enum EditorialAction {
     SaveSectionEdit { snapshot:String, condition:Option<String>, explanation:String },
     SourceInventory { revision: String },
     RepairComprehension { snapshot: String, claim_snapshot: Option<String>, model: String, teacher: String, step: String, #[serde(default)] item: String, #[serde(default)] field: String, draft: Option<Value> },
+    ComprehensionHistory { snapshot: String },
     CheckComprehension { snapshot: String, model: String, teacher: String, #[serde(default)] regrade: bool },
     CheckReadiness { snapshot: String, model: String },
     ReviseCheck { question: usize, snapshot: String, target: String, check: String, model: String, draft: Option<Value> },
@@ -379,6 +380,8 @@ pub async fn editorial_action(
         EditorialAction::RepairComprehension { snapshot,claim_snapshot,model,teacher,step,item,field,draft } => {
             reader::comprehension::repair(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,&step,&item,&field,draft,claim_snapshot.as_deref()).await
         }
+        EditorialAction::ComprehensionHistory { snapshot } =>
+            reader::comprehension::history(cwd, id, ch, key_, &snapshot),
         EditorialAction::CheckComprehension { snapshot, model, teacher, regrade } => {
             reader::comprehension::run(cwd,resolver,id,ch,key_,&snapshot,&model,&teacher,regrade).await
         }

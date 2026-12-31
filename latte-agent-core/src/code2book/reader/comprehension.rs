@@ -25,6 +25,8 @@ struct Check {
 }
 #[derive(Serialize, Deserialize)]
 struct Report {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    terms: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repair: Option<Repair>,
     stamp: String,
@@ -317,13 +319,16 @@ pub(in crate::code2book) async fn run(
     // A changed rubric hides the old repair in the board. Preserve it before
     // replacing its parent report. Identical retries use the same archive.
     if let Some(previous) = &fresh.previous {
-        if previous.stamp != fresh.stamp || previous.repair.is_some() {
+        if hash(previous)? != hash(&report)? {
             archive(cwd, id, ch, key, previous)?;
         }
     }
     atomic_write(cwd, &fresh.file, &encode(&report)?)?;
     Ok(result)
 }
+
+mod history;
+pub(in crate::code2book) use history::history;
 
 fn archive(cwd: &Path, id: &str, ch: &str, key: &str, report: &Report) -> Result<(), String> {
     let digest = hash(report)?;
@@ -426,6 +431,9 @@ async fn evaluate(
                 .map_err(|_| "教师输出格式无效".to_string())
                 .and_then(|checks| {
                     let report = Report {
+                        terms: input.data["rubric"].as_object().unwrap().iter()
+                            .filter_map(|(id, goal)| Some((id.clone(), goal["term"].as_str()?.to_owned())))
+                            .collect(),
                         repair: None,
                         stamp: input.stamp.clone(),
                         novice: novice.clone(),
@@ -511,6 +519,7 @@ mod tests {
         (
             data,
             Report {
+                terms: BTreeMap::new(),
                 repair: None,
                 disputes: BTreeMap::new(),
                 novice: "reader".into(),

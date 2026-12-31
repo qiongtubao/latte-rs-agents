@@ -336,6 +336,16 @@ def check(tmp, server):
         server.patch=dict(replacement="返回语句直接交回整数六十四，每次调用结果都相同。",question="如果调用三次会怎样？",answer="新题答案专用，仍得到六十四。")
         bad=api(url+"/review",dict(exam,snapshot=exam_token()))
         assert bad["status"]=="revise"
+        history=dict(action="comprehension_history",snapshot=exam_token())
+        assert "刷新" in api(url+"/review",dict(history,snapshot=saved_exam),True)
+        rows=api(url+"/review",history)
+        assert len(rows)==1 and rows[0]["same"] and "stamp" not in rows[0],rows
+        assert any(c["label"]=="pass" and c["next"]=="revise" for c in rows[0]["checks"])
+        archived=next((root/"comprehension-history/ch/one").glob("*.json"))
+        content=archived.read_bytes()
+        archived.write_bytes(content.replace(b'"pass"', b'"unsure"'))
+        assert "摘要" in api(url+"/review",history,True)
+        archived.write_bytes(content)
         def repair(step,fail=False,**args):
             return api(url+"/review",dict(exam,action="repair_comprehension",snapshot=exam_token(),step=step,**args),fail)
         source_item=regraded["rows"][0]["id"]

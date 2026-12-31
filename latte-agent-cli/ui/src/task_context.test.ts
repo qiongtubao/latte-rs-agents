@@ -357,3 +357,27 @@ it.each(["fresh","restored","failed"])("更新失效先修后按最新材料决�
     ...(mode==="fresh"?[{action:"check_comprehension",snapshot:"new",model:"reader",teacher:"reader"}]:[])]);
   dialog.remove();
 });
+
+it("使用角色默认模型，改选初学者后避免教师和初学者重复", async()=>{
+  HTMLDialogElement.prototype.showModal=function(){this.open=true};
+  const root=task("R",null);
+  const article={reference:"b/c/A",key:"A",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:{},
+    teaching:{points:[],comprehension:{snapshot:"current",terms:1}}};
+  request.mockReset().mockResolvedValueOnce({book:"b",revision:"abc",planning:[],articles:[article]})
+    .mockResolvedValueOnce({models:["other","judge","reader"],novice:"reader",teacher:"judge"});
+  showTaskContext(root,[root],vi.fn());
+  const dialog=Array.from(document.querySelectorAll("dialog")).at(-1)!;
+  const btn=(name:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(name));
+  await vi.waitFor(()=>expect(btn("理解验收")).toBeTruthy());
+  btn("理解验收")!.click();
+  btn("加载验收模型")!.click();
+  const select=(name:string)=>dialog.querySelector<HTMLSelectElement>('[aria-label="'+name+'模型"]')!;
+  await vi.waitFor(()=>expect(select("教师")?.value).toBe("judge"));
+  expect(select("初学者").value).toBe("reader");
+  const novice=select("初学者");
+  novice.value="judge";
+  novice.dispatchEvent(new Event("change"));
+  expect(select("教师").value).toBe("other");
+  expect(Array.from(select("教师").options).map(o=>o.value)).not.toContain("judge");
+  dialog.remove();
+});
