@@ -14,50 +14,35 @@ struct Decision {
 }
 
 const OPENING: &str = r#"
-这是一段以提问开场的文字。程序会原样附上 original 中的问题，不要复述或抢答。只返回 JSON {"route":"local 或 bridge 或 reread 或 manual","reason":"处理理由","target":"后文篇目键或空字符串","scene":"场景","example":"条件例子","handoff":"后文提示"}。不输出 replacement。
-local 和 bridge 必须写 scene 和 example。scene 只写一句话，用实际请求串起两个角色，说明各自负责什么、交给谁、如何交还结果，给函数名加上通俗的身份说明。example 只写一个有源码支持的具体条件和结果，用读者日常语言说明，禁止写源码表达式或只说“看情况”。bridge 的 handoff 只用一句话说明后文将讲什么。其他情况 handoff 为空。reread 与 manual 三段均为空。每段带句末标点，三段合计尽量不超过 120 个字符。"#;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Opening {
-    route: String,
-    reason: String,
-    target: String,
-    scene: String,
-    example: String,
-    handoff: String,
-}
+原开场是一个独立问句。只输出 JSON {"route":"local 或 bridge 或 reread 或 manual","reason":"处理理由","target":"后文篇目键或空字符串","scene":"场景短语"}。
+local 和 bridge 的 scene 只写一个 2 至 40 字、以中文逗号收尾的场景短语。程序会紧接着拼上原问句。不要写完整陈述、函数职责、分支推演或答案。后续话题由 target 指路，不在开场预告。若问题只能在讲解里解决，选 manual。reread 与 manual 的 scene 留空。"#;
 
 fn opening_decision(raw: &str, question: &str) -> Result<Decision, String> {
-    let o: Opening =
-        decode(raw).map_err(|_| "请按开场格式返回 scene、example 和 handoff 等六个字段")?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Opening {
+        route: String,
+        reason: String,
+        target: String,
+        scene: String,
+    }
+    let o: Opening = decode(raw).map_err(|_| "请按开场格式返回 route、reason、target 和 scene")?;
+    let scene = o.scene.trim();
     let writing = matches!(o.route.as_str(), "local" | "bridge");
-    let mut replacement = String::new();
-    for (name, value, needed) in [
-        ("scene", o.scene, writing),
-        ("example", o.example, writing),
-        ("handoff", o.handoff, o.route == "bridge"),
-    ] {
-        let text = value.trim();
-        if (needed && text.chars().count() < 6)
-            || (!needed && !text.is_empty())
-            || text.contains(['?', '？'])
-        {
-            return Err(format!(
-                "{name} 内容与分流不匹配。按要求填写简短陈述或留空，不要重复原问题"
-            ));
+    let replacement = if writing {
+        if scene.trim_end_matches('，').chars().count() < 2 {
+            return Err("请提供一个具体场景短语".into());
         }
-        replacement.push_str(text);
-    }
-    if writing {
-        replacement.push_str(question);
-    }
-    Ok(Decision {
-        route: o.route,
-        reason: o.reason,
-        target: o.target,
-        replacement,
-    })
+        let text = format!("{scene}{question}");
+        check_lead(question, &text)?;
+        text
+    } else {
+        if !scene.is_empty() {
+            return Err("不改稿时请留空 scene".into());
+        }
+        String::new()
+    };
+    Ok(Decision { route: o.route, reason: o.reason, target: o.target, replacement })
 }
 
 pub(super) fn packet(
@@ -152,12 +137,8 @@ pub(super) async fn run(
     packet: &Value,
     plan: &mut Repair,
 ) -> Result<Value, String> {
-    let question = packet["original"].as_str().filter(|s| {
-        packet["field"] == "introduction"
-            && s.ends_with('？')
-            && s.matches('？').count() == 1
-            && s.chars().count() <= 96
-    });
+    let question = opening_anchor(packet["field"].as_str().unwrap_or_default(),
+        packet["original"].as_str().unwrap_or_default());
     let schema = if question.is_some() { OPENING } else { SCHEMA };
     let prompt = format!("{INSTRUCTIONS}\n{schema}");
     let (d, model) = checked_call(
@@ -233,12 +214,11 @@ fn rejects_unsupported_illustrations_and_overlong_openings() {
 }
 
 #[test]
-fn short_opening_keeps_question_and_requires_a_real_example_slot() {
-    let mut fields = json!({"route":"bridge","target":"b","reason":"条件后续会展开","scene":"入口把请求转交给分配函数。","example":"","handoff":"下一篇再看其他条件。"});
+fn short_opening_keeps_question_before_explanations() {
+    let mut fields = json!({"route":"bridge","target":"b","reason":"条件后续会展开","scene":"入口把请求转交给分配函数。"});
     assert!(opening_decision(&fields.to_string(), "已经执行了吗？").is_err());
-    fields["example"] = json!("请求太大时会转交备用函数。");
+    fields["scene"] = json!("第一次请求64字节时，");
     let result = opening_decision(&fields.to_string(), "已经执行了吗？").unwrap();
-    assert!(result
-        .replacement
-        .ends_with("下一篇再看其他条件。已经执行了吗？"));
+    assert_eq!(result.replacement,"第一次请求64字节时，已经执行了吗？");
+    assert_eq!(result.target,"b");
 }

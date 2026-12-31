@@ -98,22 +98,36 @@ impl Batch {
         guidance
     }
 
+    pub(super) fn opening_goal(&self) -> String {
+        let Some(opening) = self.teaching_plan.as_ref().and_then(|p| p.get("opening")) else {
+            return String::new();
+        };
+        let mut brief = opening.clone();
+        if call_diagram::entry_lesson(&self.material) {
+            if let Some((_, _, callback)) = local_facts::forwarded_callback(&self.material) {
+                brief["hook"] = json!(format!("看到 &{callback} 被传进去，{callback} 就执行了吗？"));
+            }
+        }
+        format!("开场规划 · {brief}\n以上只作教学目标。先想读者在这个场景会问什么，再写当前段。开场第一句只问一个具体问题，先不讲函数职责或列分支。示例验证同一问题，讲解说明原因，小结直接回答。不要在其他段落重复提问。\n")
+    }
+
     pub(super) fn goal_instruction(&self) -> String {
         if self.sentence.is_some() || self.notes_only() {
             return String::new();
         }
         let g = self.goals;
+        let opening = self.opening_goal();
         if self.body.is_some() {
             let recap = if worked_example::plan(&self.material).is_some() {
                 "只核对开场与给定小结能否一问一答。"
             } else {
                 g.recap
             };
-            format!("段落目标 · 开场：{} 小结：{recap}\n", g.opening)
+            format!("{opening}段落目标 · 开场：{} 小结：{recap}\n", g.opening)
         } else if self.example.is_some() {
-            format!("{}\n{}", g.body(self.example_check().is_some()), self.reader_handoff())
+            format!("{opening}{}\n{}", g.body(self.example_check().is_some()), self.reader_handoff())
         } else {
-            format!("段落目标 · 示例：{}\n", g.example)
+            format!("{opening}段落目标 · 示例：{}\n", g.example)
         }
     }
 }

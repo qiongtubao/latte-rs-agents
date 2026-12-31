@@ -48,6 +48,16 @@ pub(super) fn plan(a: &Article) -> Value {
         plan["points"][0]["test"] = scope["main"].clone();
         plan["scope"] = scope;
     }
+    // Plan the reader's question before the example. Do not copy the
+    // expected result or the secondary case into the opening.
+    let main = a.topic.as_ref().map(|t| t.question.as_str())
+        .or_else(|| plan.pointer("/scope/main").and_then(Value::as_str))
+        .unwrap_or_else(|| a.question.strip_prefix("本篇问答：").unwrap_or(&a.question));
+    let mut opening = json!({"question":main,"resolve_in":["explanation","recap"]});
+    if let Some(c) = &a.coverage {
+        opening["scene"] = json!(c.condition);
+    }
+    plan["opening"] = opening;
     plan
 }
 
@@ -71,7 +81,7 @@ pub(super) fn handoff(a: &Article, payload: &mut Value) {
     // Keep preceding lesson material out of local example and body passes.
     lesson.as_object_mut().unwrap().remove("prerequisites");
     lesson["guide"] = json!(
-        "本篇只教一个判断。用示例和正文说明判断依据，小结回答主问题。计划不是源码证据，未验证的前提不要当成结论，编号不写进正文。"
+        "先从 opening 的场景提一个读者能观察的问题。主例只演示这一问，讲解给出依据，小结直答。不要把目录里的函数清单或预期结果写进开场。计划不是源码证据，未验证的前提不要当成结论，编号不写进正文。"
     );
     payload["teaching_plan"] = lesson;
     if let Some(upstream) = payload["article_contract"]["upstream"].as_object_mut() {
@@ -211,6 +221,7 @@ mod tests {
     fn distinguish_reader_sequence_from_the_supplied_writing_context() {
         let a = article();
         let data = plan(&a);
+        assert_eq!(data["opening"],json!({"question":"何时返回？","scene":"缓存命中","resolve_in":["explanation","recap"]}));
         assert_eq!(data["points"].as_array().unwrap().len(), 3);
         assert_eq!(data["points"][0]["test"], "判断是否提前返回");
         assert_eq!(data["prerequisites"][0]["point"], "cache#claim");

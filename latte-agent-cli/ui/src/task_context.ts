@@ -16,7 +16,7 @@ type LessonEdit={replacement:string;question:string;answer:string};
 type Iteration={quote?:string;replacement?:string;route:"technical"|"teaching"|"local"|"bridge"|"reread"|"manual";reason:string;model:string;target:string;title?:string};
 type PassageFinding={label:"pass"|"revise"|"unsure";quote:string;reason:string;fix:string};
 type Comprehension={
-  repair?:{iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
+  repair?:{opening_late?:boolean;iteration?:Iteration;related?:string[];origin?:{at:string;code:string;claim:Claim};warning?:string;item:string;field:string;before:string;edit:LessonEdit;existing:boolean;staged:boolean;
     pedagogy?:{model:string;answers?:{question:string;answer:Omit<PassageFinding,"fix">&{field:string}}[];checks:{clarity:PassageFinding;focus:PassageFinding;additional?:PassageFinding[];optional_branches?:string[]}};
     audit?:{passed:boolean;error?:string;model:string;revision:string;
       rows:{basis?:{kind:"removed"|"exclusive"|"premise";quote:string};key:string;label:"supported"|"conflict"|"unsure";reason:string;quotes:{at:string;code:string}[]}[]};
@@ -31,6 +31,7 @@ type Article = {
   section_review?:SectionReview;
   knowledge?:Record<string,KnowledgePoint>|null;
   teaching?:{
+    opening?:{question:string;scene?:string};
     scope?:{main:string;question:string;checks:string[];reasons:string[]};
     points:{id:string;field:string;test:string;excerpt?:string;check?:string}[];
     prerequisites:{article:string;point:string;reading:boolean;writing:boolean}[];
@@ -591,7 +592,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
             const findings=report?[...terms,report.checks.focus]:[];
             const localFlag=findings.some(f=>f.label!=="pass");
             const flagged=localFlag||!!report?.answers?.some(c=>c.answer.label!=="pass");
-            const teach=button(reading===a.key?"正在复核…":"按试读意见修订并复测一次",
+            const teach=button(reading===a.key?"正在复核…":plan.opening_late?"精简开场并复测一次":"按试读意见修订并复测一次",
               ()=>void testUnderstanding(a,false,{step:"resolve_teaching",auditor:auditor||teacher||selected}));
             const acknowledge=document.createElement("input");
             acknowledge.type="checkbox";
@@ -684,9 +685,10 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 if(answer.quote)nodes.push(text((fields[answer.field]||answer.field)+"原文 · "+answer.quote));
                 nodes.push(text(answer.reason));
               }
-              if(flagged&&!plan.existing){
-                if(!localFlag)nodes.push(text("请核对讲解、示例或小结中的解答，保留开场设问。"));
-                if(localFlag&&models?.length&&passed&&audit?.passed){
+              if((flagged||plan.opening_late)&&!plan.existing){
+                if(plan.opening_late)nodes.push(text("原问题在段尾。精简时保留原问句，用简短场景引入，必要时在名称旁标注角色。"));
+                if(flagged&&!localFlag)nodes.push(text("请核对讲解、示例或小结中的解答，保留开场设问。"));
+                if((localFlag||plan.opening_late)&&models?.length&&passed&&audit?.passed){
                   nodes.push(teach,text("只改本段一处。技术复审、两题复测和独立试读全部通过后才替换候选。"));
                   const preview=teachingPreviews.get(exam.snapshot!);
                   if(preview){
@@ -698,7 +700,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
                 }
                 const label=document.createElement("label");
                 label.append(acknowledge,"已核对教学试读意见，保留这版文字");
-                nodes.push(label);
+                if(flagged)nodes.push(label);
               }
             }
             if(passed&&!plan.existing&&models?.length)nodes.push(review);
@@ -1029,6 +1031,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
         const invalid=state==="invalid";
         const status=invalid?"待复审":!a.summary?"计划讲解":plan.supplied?"已发布":"旧稿 · 未记录首次写作证据";
         const nodes=[link(a),element("strong"," · "+status)];
+        if(plan.opening){
+          const opening=element("details");
+          const readerQuestion=plan.readiness?.result?.question;
+          opening.append(element("summary","开场规划 · "+(readerQuestion||plan.opening.question)));
+          if(readerQuestion)opening.append(text("写作目标 · "+plan.opening.question));
+          if(plan.opening.scene)opening.append(text("主例条件 · "+plan.opening.scene));
+          opening.append(text("第一句提出读者能观察的问题，主例演示，讲解说明原因，小结回答。"));
+          nodes.push(opening);
+        }
         const readiness=plan.readiness;
         if(readiness){
           const run=button(reading===a.key?"试读中…":!models?.length?"加载先修试读模型":readiness.result?"重新试读先修知识":"先修试读",()=>void askReader(a,false,true));

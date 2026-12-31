@@ -203,7 +203,7 @@ it("先修试读区分待讲目标和前文解释，绑定当前材料",async()=
   HTMLDialogElement.prototype.showModal=function(){this.open=true};
   const root=task("R",null);
   const readiness={snapshot:"input1",prior:[],pending:["A"]};
-  const teaching={points:[],prerequisites:[],source:{path:"a.c",start:1,end:3},readiness};
+  const teaching={opening:{question:"缓存没命中怎么办？",scene:"第一次读取"},points:[],prerequisites:[],source:{path:"a.c",start:1,end:3},readiness};
   const article={reference:"b/c/B",key:"B",title:"缓存",question:"如何读取缓存？",after:[],suggestions:[],summary:null,teaching};
   const result={question:"手边没找到，还能再找一次吗？",items:[{term:"缓存",action:"introduce",article:"",reason:"先解释手边存放的内容。"}]};
   const book={book:"b",revision:"abc",planning:[],articles:[article]};
@@ -214,6 +214,8 @@ it("先修试读区分待讲目标和前文解释，绑定当前材料",async()=
   const btn=(label:string)=>Array.from(dialog.querySelectorAll("button")).find(b=>b.textContent?.startsWith(label));
   await vi.waitFor(()=>expect(btn("知识点依赖")).toBeTruthy());
   btn("知识点依赖")!.click();
+  expect(dialog.textContent).toContain("开场规划 · 缓存没命中怎么办？");
+  expect(dialog.textContent).toContain("主例条件 · 第一次读取");
   expect(dialog.textContent).toContain("尚无有效讲解 1 篇");
   btn("加载先修试读模型")!.click();
   await vi.waitFor(()=>expect(btn("先修试读")?.disabled).toBe(true));

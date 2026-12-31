@@ -293,6 +293,9 @@ fn inspect(cwd: &Path, row: &Value) -> Result<Input, String> {
                 state["repair"]["audit"] = revision::audit_view(cwd, id, ch, key, plan)
                     .unwrap_or_else(|e| json!({"passed":false,"error":e}));
                 state["repair"]["warning"] = json!(revision::warning(plan));
+                if revision::late_opening(plan) {
+                    state["repair"]["opening_late"] = json!(true);
+                }
                 state["repair"]["existing"] = json!(rev["version"] != 0);
                 state["repair"]["staged"] = json!(
                     rev["note"] == receipt(plan)? && rev["markdown"] == patch(&saved, &data, plan)?

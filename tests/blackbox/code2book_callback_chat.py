@@ -185,6 +185,7 @@ class Writer(BaseHTTPRequestHandler):
                 result["reader_questions"] = [LOCAL]
             return result
         if "本批只写一个可复现" in prompt:
+            assert "开场规划" in prompt and "resolve_in" in prompt
             assert "段落目标 · 示例" in prompt and "段落目标 · 讲解" not in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             result = dict(example_input="调用不需要参数的函数 alloc()",
@@ -205,6 +206,7 @@ class Writer(BaseHTTPRequestHandler):
             elif page == "three" and not self.server.choice:
                 assert "earlier_lessons" in prompt and "读懂返回值one" in prompt, prompt
                 self.server.bridges += 1
+            assert "开场规划" in prompt and "resolve_in" in prompt
             assert "段落目标 · 开场" in prompt and "小结：" in prompt
             assert "reading_goal" in prompt and "换一个与示例不同" not in prompt
             return dict(introduction=NEW_OPENING if self.server.choice else "调用 alloc() 时会得到多少？",

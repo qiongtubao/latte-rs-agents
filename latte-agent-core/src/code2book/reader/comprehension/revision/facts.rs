@@ -41,6 +41,17 @@ pub(super) fn packet(
     key: &str,
     p: &Repair,
 ) -> Result<Value, String> {
+    Ok(packet_with_roles(cwd, id, ch, key, p)?.0)
+}
+
+// Keep writing hints outside the evidence digest used by saved receipts.
+pub(super) fn packet_with_roles(
+    cwd: &Path,
+    id: &str,
+    ch: &str,
+    key: &str,
+    p: &Repair,
+) -> Result<(Value, BTreeMap<String, String>), String> {
     let book = crate::code2book::snapshot(cwd, id)?;
     let article = chapters(&book)
         .find(|c| c.key == ch)
@@ -117,7 +128,12 @@ pub(super) fn packet(
     if lines.is_empty() || compact(&packet)?.len() > 36000 {
         return Err("源码证据为空或超过 36000 字节，请缩小审核范围".into());
     }
-    Ok(packet)
+    let mut roles = BTreeMap::new();
+    if let (Some((callee, _, _)), Some(_)) = (local_facts::forwarded_callback(&m), &m.callback_routes) {
+        roles.insert(m.symbol.clone(), "接收请求并转交参数的入口".into());
+        roles.insert(callee.to_owned(), "接收参数并决定是否调用备用函数".into());
+    }
+    Ok((packet, roles))
 }
 
 fn validate_basis(data: &Value, basis: &Basis) -> Result<(), String> {
