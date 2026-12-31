@@ -301,6 +301,7 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
   type FollowDiagnosis={kind:string;title:string;detail:string;steps:{label:string;actual:string;expected:string}[]};
   type FollowUp={focus:string;quote?:string|null;error?:string;rows?:{question:string;actual:string;expected:string;reason:string;diagnosis?:FollowDiagnosis;warning?:string|null;status:"match"|"conflict"|"unknown"}[]};
   type ShortEdit={before:string;after:string;editor:string;saved:false;
+    concept?:{note:string;revision:string;sources:{path:string;line:number;text:string}[]}|null;
     recall?:{error:string}|{model:string;answer:{retell:string};follow?:FollowUp;rows:{title:string;actual:string;expected:string;status:"match"|"conflict"|"unknown";note:string}[]};
     probe?:{error:string}|{model:string;reason:string;rows:{question:string;expected:string;answer:string;passed:boolean}[]}};
   const shortEdits=new Map<string,ShortEdit>();
@@ -600,6 +601,15 @@ export function showTaskContext(root: TaskView, tasks: TaskView[], openTask: (id
               if(edit)item.append(text(`修改前 · ${edit.before.length} 字 · ${edit.before}`),
                 text(`修改后 · ${edit.after.length} 字 · ${edit.after}`),
                 text(`${edit.editor} · 仅预览，未经技术复审，未写入修订稿。`));
+              if(edit?.concept){
+                item.append(text("概念说明 · "+edit.concept.note));
+                const refs=element("details");
+                refs.append(element("summary","查看概念依据 · "+edit.concept.revision.slice(0,12)));
+                for(const src of edit.concept.sources)refs.append(text(src.path+" · 第 "+src.line+" 行"),element("pre",src.text));
+                item.append(refs);
+              }else if(edit?.concept===null&&field==="example_reason"&&edit.recall){
+                item.append(text("状态归属待核对 · 缺少可唯一确认的函数、声明或定义。"));
+              }
               const recall=edit?.recall;
               if(recall){
                 if("error" in recall)item.append(text("开放复述未完成 · "+recall.error));

@@ -8,6 +8,7 @@ const GUIDE: &str = r#"你是第一次读这段推演的初学者。input 和 ex
 #[serde(deny_unknown_fields)]
 struct Recall {
     retell: String,
+    scope: Option<String>,
     condition: Option<String>,
     exit: Option<usize>,
     paths: Option<Vec<(Option<bool>, Option<bool>)>>,
@@ -32,13 +33,19 @@ pub(super) async fn run(
     m: &Material,
     deadline: tokio::time::Instant,
     chart: &callback::continuation::decision::Chart<'_>,
+    concept: Option<&concept::Concept>,
 ) -> Result<Value, String> {
-    let data = json!({"input":d.example_input,"example":d.example_reason});
+    let mut data = json!({"input":d.example_input,"example":d.example_reason});
+    let mut guide = GUIDE.to_owned();
+    if let Some(c) = concept {
+        data["note"] = json!(c.note);
+        guide.push_str("另有读者可见的概念说明 note。结合它，在复述里解释右侧函数读取谁的状态。额外提供 scope 键，仅填共享、线程私有或无法确定。");
+    }
     let (answer, name) = checked_call(
         resolver,
         novice,
         ("book_guard_retell", "开放复述"),
-        GUIDE,
+        &guide,
         &data,
         parse,
     )
@@ -53,7 +60,10 @@ pub(super) async fn run(
     );
     let challenge = chart.challenge(&answer.retell, rows.as_array().ok_or("缺少复述核对结果")?);
     if let Some(facts) = rows.as_array_mut() {
-        facts.extend(check_lines(&answer.retell, m.start_line, &m.code))
+        facts.extend(check_lines(&answer.retell, m.start_line, &m.code));
+        if let Some(c) = concept {
+            facts.push(c.grade(answer.scope.as_deref(), &answer.retell))
+        }
     }
     // A follow-up cannot change the original grade or consume the time needed
     // to return it. No first-round verdict or expected answer is sent.

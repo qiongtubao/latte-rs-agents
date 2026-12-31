@@ -8,7 +8,7 @@ mod cases;
 pub(in crate::code2book) struct Chart<'a> {
     first_exit: usize,
     left: String,
-    negated: String,
+    pub(in crate::code2book) negated: String,
     lookup_line: usize,
     lookup: &'a str,
     second_exit: usize,

@@ -603,7 +603,7 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   btn("整篇试读")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("发布稿第 7 行 · a --> b"));
   expect(dialog.textContent).toContain("建议 · 改为返回给入口");
-  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,recall:{model:"reader",answer:{retell:"左侧为假时继续判断"},follow:{focus:"右侧是否执行？",quote:"左侧为假时继续判断",rows:[{question:"假设左侧为假",status:"match",actual:"跳过 / 继续",expected:"跳过 / 继续",reason:"左侧已决定结果"},{question:"第二题",status:"unknown",actual:"真 / 返回",expected:"真 / 返回",reason:"|| 左侧",warning:"核对运算符",diagnosis:{kind:"explanation",title:"解释与字段矛盾",detail:"请先复核作答",steps:[{label:"右侧结果",actual:"真",expected:"跳过"}]}}]},rows:[{title:"判断条件",actual:"a || b",expected:"a && b",status:"conflict",note:"左侧为假时跳过右侧"}]},probe:{model:"reader",reason:"两种可能",rows:[{question:"是否执行？",answer:"跳过",expected:"无法确定",passed:false}]}});
+  request.mockResolvedValueOnce({before:"示例",after:"精简",editor:"teacher",saved:false,concept:{note:"共享变量",revision:"abc",sources:[{path:"state.c",line:4,text:"state_t state = ready;"}]},recall:{model:"reader",answer:{retell:"左侧为假时继续判断"},follow:{focus:"右侧是否执行？",quote:"左侧为假时继续判断",rows:[{question:"假设左侧为假",status:"match",actual:"跳过 / 继续",expected:"跳过 / 继续",reason:"左侧已决定结果"},{question:"第二题",status:"unknown",actual:"真 / 返回",expected:"真 / 返回",reason:"|| 左侧",warning:"核对运算符",diagnosis:{kind:"explanation",title:"解释与字段矛盾",detail:"请先复核作答",steps:[{label:"右侧结果",actual:"真",expected:"跳过"}]}}]},rows:[{title:"判断条件",actual:"a || b",expected:"a && b",status:"conflict",note:"左侧为假时跳过右侧"}]},probe:{model:"reader",reason:"两种可能",rows:[{question:"是否执行？",answer:"跳过",expected:"无法确定",passed:false}]}});
   btn("预览精简示例")!.click();
   await vi.waitFor(()=>expect(dialog.textContent).toContain("未写入修订稿"));
   expect(request).toHaveBeenLastCalledWith("POST","/api/books/b/manuscript/c/A/review",
@@ -614,6 +614,9 @@ it("整篇试读只发送独立版本和初学者模型，保留复述结果",as
   expect(dialog.textContent).toContain("一致 · 追问作答「跳过 / 继续」");
   expect(dialog.textContent).toContain("复述原句 · 左侧为假时继续判断");
   expect(dialog.textContent).toContain("核对运算符");
+  expect(dialog.textContent).toContain("概念说明 · 共享变量");
+  expect(dialog.textContent).toContain("state.c · 第 4 行");
+  expect(dialog.textContent).toContain("state_t state = ready;");
   expect(dialog.textContent).toContain("右侧结果 · 不一致 · 作答「真」 · 源码「跳过」");
   const detail=Array.from(dialog.querySelectorAll("summary")).find(s=>s.textContent==="逐项核对 · 解释与字段矛盾");
   expect(detail?.closest("details")?.open).toBe(true);
